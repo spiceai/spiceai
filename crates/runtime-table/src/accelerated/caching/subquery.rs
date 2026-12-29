@@ -26,7 +26,7 @@ use datafusion::{
     catalog::Session,
     common::{
         DFSchemaRef,
-        tree_node::{Transformed, TreeNodeRecursion},
+        tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     config::ConfigOptions,
     datasource::DefaultTableSource,
@@ -42,9 +42,7 @@ use datafusion::{
         utils::{conjunction, split_conjunction},
     },
     optimizer::{
-        AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerContext, OptimizerRule,
-        analyzer::type_coercion::TypeCoercion, push_down_filter::PushDownFilter,
-        simplify_expressions::SimplifyExpressions,
+        AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule, push_down_filter::PushDownFilter,
     },
     physical_expr::EquivalenceProperties,
     physical_plan::{
@@ -64,21 +62,26 @@ use super::super::{AcceleratedTable, RefreshMode};
 #[derive(Debug)]
 pub struct RequestSubqueries;
 
-fn caching_scan(mut plan: &LogicalPlan) -> Option<&AcceleratedTable> {
+fn caching_scan(mut plan: &LogicalPlan) -> bool {
     while let LogicalPlan::SubqueryAlias(alias) = plan {
         plan = &alias.input;
     }
+    if let LogicalPlan::Extension(ext) = plan {
+        return ext.node.as_any().is::<PartitionedScan>();
+    }
     let LogicalPlan::TableScan(scan) = plan else {
-        return None;
+        return false;
     };
-    let source = scan.source.downcast_ref::<DefaultTableSource>()?;
+    let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+        return false;
+    };
     if !scan
         .source
         .schema()
         .metadata()
         .contains_key(arrow_tools::metadata_keys::HTTP_RESPONSE_STATUS_METADATA_KEY)
     {
-        return None;
+        return false;
     }
     // The federation analyzer can already have pushed a request expression
     // into the scan. That scan already handles or rejects the expression.
@@ -87,40 +90,84 @@ fn caching_scan(mut plan: &LogicalPlan) -> Option<&AcceleratedTable> {
         .iter()
         .any(util::expr::cannot_be_evaluated_at_scan)
     {
-        return None;
+        return false;
     }
     spice_table::find_layer::<AcceleratedTable>(
         source.table_provider.as_ref(),
         spice_table::LayerWalk::Read,
     )
-    .filter(|table| table.refresh_mode == RefreshMode::Caching)
+    .is_some_and(|table| table.refresh_mode == RefreshMode::Caching)
 }
 
-// On a scheduler, capture the request before the partition analyzer replaces
-// the accelerated table with Flight SQL scans. Those scans remain inputs, so
-// the scheduler sends literal constraints to the assigned executors.
+// A scheduler replaces the accelerated table with Flight SQL scans during
+// analysis. Mark its location until optimization, so the same rule can bind
+// requests after normal type coercion and checked expression simplification
+// on both the scheduler and a single instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
+struct PartitionedScan(Arc<LogicalPlan>);
+
+impl UserDefinedLogicalNodeCore for PartitionedScan {
+    fn name(&self) -> &'static str {
+        "PartitionedCachingScan"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        vec![&self.0]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        self.0.schema()
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        Vec::new()
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("PartitionedCachingScan")
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        exprs: Vec<Expr>,
+        mut inputs: Vec<LogicalPlan>,
+    ) -> Result<Self> {
+        if !exprs.is_empty() || inputs.len() != 1 {
+            return Err(DataFusionError::Internal(
+                "Invalid partitioned caching scan".into(),
+            ));
+        }
+        Ok(Self(Arc::new(inputs.remove(0))))
+    }
+}
+
+fn mark_scan(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    match plan {
+        LogicalPlan::TableScan(_) => Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+            node: Arc::new(PartitionedScan(Arc::new(plan))),
+        }))),
+        LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Filter(_) => {
+            plan.map_children(mark_scan)
+        }
+        _ => Ok(Transformed::no(plan)),
+    }
+}
+
 impl AnalyzerRule for RequestSubqueries {
     fn name(&self) -> &'static str {
         "partitioned_caching_request_subqueries"
     }
 
-    fn analyze(&self, plan: LogicalPlan, options: &ConfigOptions) -> Result<LogicalPlan> {
-        let config = OptimizerContext::new_with_config_options(Arc::new(options.clone()));
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         Ok(plan
-            .transform_down_with_subqueries(|p| {
-                // Partition routing precedes normal type coercion. Coerce the
-                // comparison while both operands are visible (e.g. IN (SELECT
-                // NULL)), then eliminate constant branches before binding.
-                if let LogicalPlan::Filter(f) = &p
+            .transform_up_with_subqueries(|plan| {
+                if let LogicalPlan::Filter(f) = &plan
                     && util::expr::cannot_be_evaluated_at_scan(&f.predicate)
-                    && super::names_request_column(&f.predicate)
                     && request_below(&f.input, true)
                 {
-                    let typed = TypeCoercion::new().analyze(p, options)?;
-                    let simplified = SimplifyExpressions::new().rewrite(typed, &config)?;
-                    return self.rewrite(simplified.data, &config);
+                    return mark_scan(plan);
                 }
-                self.rewrite(p, &config)
+                Ok(Transformed::no(plan))
             })?
             .data)
     }
@@ -137,7 +184,7 @@ fn request_below(mut plan: &LogicalPlan, mut subquery: bool) -> bool {
                 subquery |= util::expr::cannot_be_evaluated_at_scan(&f.predicate);
                 plan = &f.input;
             }
-            _ => return subquery && caching_scan(plan).is_some(),
+            _ => return subquery && caching_scan(plan),
         }
     }
 }
@@ -156,16 +203,19 @@ impl OptimizerRule for RequestSubqueries {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Extension(ext) = &plan
+            && let Some(scan) = ext.node.as_any().downcast_ref::<PartitionedScan>()
+        {
+            return Ok(Transformed::yes(scan.0.as_ref().clone()));
+        }
         let LogicalPlan::Filter(filter) = &plan else {
             return Ok(Transformed::no(plan));
         };
         let subquery = util::expr::cannot_be_evaluated_at_scan(&filter.predicate);
-        if !subquery && !super::names_request_column(&filter.predicate) {
-            return Ok(Transformed::no(plan));
-        }
         if !request_below(&filter.input, subquery) {
             return Ok(Transformed::no(plan));
         }
+        let direct = caching_scan(&filter.input);
         // Keep ordinary response filters with the lookup. A conditional
         // request can simplify to TRUE, leaving just those filters. Response
         // subqueries still go through DataFusion's normal decorrelation.
@@ -173,7 +223,11 @@ impl OptimizerRule for RequestSubqueries {
             .into_iter()
             .cloned()
             .partition(|e| {
-                !util::expr::cannot_be_evaluated_at_scan(e) || super::names_request_column(e)
+                !util::expr::cannot_be_evaluated_at_scan(e)
+                    || super::names_request_column(e)
+                    // A projection can rename a request column. Resolve
+                    // uncorrelated predicates before classifying by name.
+                    || (!direct && !correlated(e))
             });
         let Some(predicate) = conjunction(request) else {
             return Ok(Transformed::no(plan));
@@ -200,7 +254,7 @@ impl OptimizerRule for RequestSubqueries {
                 config,
             );
         }
-        if caching_scan(&filter.input).is_none() {
+        if !direct {
             return PushDownFilter::new().rewrite(plan, config);
         }
 
@@ -221,6 +275,19 @@ impl OptimizerRule for RequestSubqueries {
         });
         Ok(Transformed::yes(node))
     }
+}
+
+fn correlated(expr: &Expr) -> bool {
+    expr.exists(|e| {
+        Ok(match e {
+            Expr::Exists(query) => !query.subquery.outer_ref_columns.is_empty(),
+            Expr::InSubquery(list) => !list.subquery.outer_ref_columns.is_empty(),
+            Expr::ScalarSubquery(query) => !query.outer_ref_columns.is_empty(),
+            Expr::OuterReferenceColumn(_, _) | Expr::SetComparison(_) => true,
+            _ => false,
+        })
+    })
+    .unwrap_or(true)
 }
 
 fn unsupported() -> DataFusionError {
