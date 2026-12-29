@@ -112,14 +112,36 @@ steps:
   - assert-log:
       count: { "Dataset otel_logs registered \\(otlp:logs\\)": 2 }
     eventually: 30s
-  # While the dataset is taken down and registered again, for a few
-  # milliseconds, an export is refused as retryable.
-  - stop-background: { id: redefined, allow: ["dataset 'otel_logs' is not loaded yet, so this export was not stored; retry the export"] }
-  - query: >
-      SELECT count(*) = ${captured.redefined_acked_records} AS acknowledged_read,
+  # While the dataset is replaced, a request to the old, closed log or a
+  # not-yet-loaded replacement is refused so the exporter can retry it.
+  - stop-background:
+      id: redefined
+      allow:
+        - "^export [0-9]+ refused: 503 Service Unavailable: .*dataset 'otel_logs' is not loaded yet, so this export was not stored; retry the export"
+        - "^export [0-9]+ refused: 503 Service Unavailable: .*was not stored in dataset 'otel_logs'; retry the export[.] Cause: its ingest log could not be written: the log is closed"
+  - &redefined_acknowledged
+    query: >
+      SELECT ${captured.redefined_acked_records} > 0 AS acknowledged_any,
+        count(*) = ${captured.redefined_acked_records} AS acknowledged_read,
         count(*) = count(DISTINCT body) AS each_once FROM otel_logs
       WHERE split_part(body, '/', 2) = 'redefined'
         AND CAST(split_part(body, '/', 3) AS BIGINT) IN (${captured.redefined_acked_exports})
+    protocols: [flight, http]
+    expect: { rows: [['true', 'true', 'true']] }
+  - &redefined_total
+    query: >
+      SELECT count(*) = ${captured.redefined_acked_records} AS no_refused_export_stored
+      FROM otel_logs WHERE split_part(body, '/', 2) = 'redefined'
+    protocols: [flight, http]
+    expect: { rows: [['true']] }
+  - background: { id: after, otlp-logs: { exports: 10, records: 20 }, concurrency: 2 }
+  - stop-background: after
+  - &after_read
+    query: >
+      SELECT count(*) = 200 AS replacement_accepts_exports,
+        count(*) = count(DISTINCT body) AS each_once
+      FROM otel_logs WHERE split_part(body, '/', 2) = 'after'
+    protocols: [flight, http]
     expect: { rows: [['true', 'true']] }
 
   # Killed while it takes exports, 8 at a time.
@@ -149,6 +171,7 @@ steps:
           WHERE regexp_like(body, '^${variant.name}/[a-z]+/[1-9][0-9]*/1?[0-9]$')
             AND CAST(split_part(body, '/', 3) AS BIGINT) <= CASE split_part(body, '/', 2)
               WHEN 'first' THEN 200 WHEN 'fresh' THEN 10 WHEN 'redefined' THEN 4000
+              WHEN 'after' THEN 10
               WHEN 'load' THEN 4000 WHEN 'last' THEN 40 ELSE 0 END
         ) AS none_invented,
         min(records) AS fewest, max(records) AS most
@@ -158,6 +181,9 @@ steps:
       ) AS sent
     protocols: [flight, http]
     expect: { rows: [['true', '4000', 'true', 'true', '20', '20']] }
+  - *redefined_acknowledged
+  - *redefined_total
+  - *after_read
   - assert-log: { contains: "Replaying \\d+ acknowledged OpenTelemetry log exports of dataset 'otel_logs' from its ingest log" }
 
   # A DELETE applies to the exports acknowledged before it, whether or not
@@ -187,9 +213,15 @@ steps:
     expect: { rows: [['0']] }
   - *load_acknowledged
   - *each_once
+  - *redefined_acknowledged
+  - *redefined_total
+  - *after_read
   # A clean stop commits the log, and a start after it replays nothing.
   - restart: {}
   - <<: *none_gone
     expect: { rows: [['0']] }
   - *load_acknowledged
   - *each_once
+  - *redefined_acknowledged
+  - *redefined_total
+  - *after_read
