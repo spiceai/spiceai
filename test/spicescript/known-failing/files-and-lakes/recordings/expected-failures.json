@@ -1,19 +1,123 @@
 {
-  "iceberg-catalog-access": [
+  "file-hive-partition-equality-escaped": [
     {
-      "run": "iceberg-catalog-access",
-      "who": "default",
-      "key": "spice-exec: INSERT INTO ice.${sources.ice.namespace}.t (id, v) VALUES (2, 'into read catalog')",
-      "kind": "error",
-      "signature": "the statement succeeded, but the script expected an error: [{\"count\":1}]",
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'x=y'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
       "group": "files-and-lakes"
     },
     {
-      "run": "iceberg-catalog-access",
-      "who": "default",
-      "key": "source-query: {\"ice\":\"SELECT count(*) AS n, max(id) AS m FROM t\"}",
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a+b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'it''s'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a:b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a&b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a,b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a;b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a@b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a$b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a(b)'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a!b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'a~b'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT \"Id\", \"Region\", yr FROM h WHERE \"Region\" = 'plain' AND yr = 'x=y'",
+      "kind": "empty",
+      "signature": "Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "query: SELECT count(*) AS n FROM h WHERE \"Region\" = 'x=y'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1\\\"\", actual: \"\\\"0\\\"\" }",
+      "group": "files-and-lakes"
+    },
+    {
+      "run": "file-hive-partition-equality-escaped",
+      "who": "federated",
+      "key": "explain: SELECT \"Id\" FROM h WHERE \"Region\" = 'x=y'",
       "kind": "other",
-      "signature": "the source answered [[Some(\"2\"), Some(\"2\")]], expected [[Some(\"1\"), Some(\"1\")]]",
+      "signature": "the plan lacks [\"file_type=parquet\"]:",
       "group": "files-and-lakes"
     }
   ],
