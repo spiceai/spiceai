@@ -279,6 +279,13 @@ async fn write_and_warm(provider: &Arc<CayenneTableProvider>) -> String {
     for k in 0..WRITES {
         upsert_write(provider, k).await;
     }
+    // The maintenance after a write records the table's statistics, and a later
+    // record retires the blob of the one before it. Finished here, it retires
+    // no file while a test waits for those its merge retired.
+    provider
+        .drain_in_flight_maintenance()
+        .await
+        .expect("finish the writes' maintenance");
     assert_eq!(
         provider.protected_snapshots.load().len(),
         usize::try_from(WRITES).expect("writes fit usize"),
@@ -1846,10 +1853,11 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
     // hooks with nothing deleted, so they are installed after it.
     provider.sweep_retired_files_now().await;
     // The follow-up waiting for the replaced snapshots forgets them while the
-    // files are not due, and arms no other.
-    provider.elapse_replaced_snapshot_retention();
+    // files are not due. The merge's own sweep may arm one for the retention as
+    // it was before, so every turn ends the retention again.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        provider.elapse_replaced_snapshot_retention();
         let replaced = provider
             .catalog
             .replaced_snapshots(&table_id)
@@ -1940,10 +1948,12 @@ async fn a_sweep_due_while_the_deletion_claim_is_held_runs_once_it_is_free() {
         "precondition: the first pass armed a follow-up sweep"
     );
     // The replaced snapshots are forgotten while the files are not due, so the
-    // follow-up sweep is the only pass left.
-    provider.elapse_replaced_snapshot_retention();
+    // follow-up sweep is the only pass left. The merge's own sweep may arm a
+    // follow-up for them for the retention as it was before, so every turn ends
+    // the retention again.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        provider.elapse_replaced_snapshot_retention();
         let replaced = provider
             .catalog
             .replaced_snapshots(&table_id)
