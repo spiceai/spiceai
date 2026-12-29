@@ -752,8 +752,9 @@ mod tests {
                 .expect("the dataset is ready within a minute")
                 .expect("the stream stays open")
                 .expect("no stream error");
+            let ready = envelope.is_dataset_ready();
             envelope.commit().await.expect("commit");
-            if envelope.is_dataset_ready() {
+            if ready {
                 break;
             }
         }
