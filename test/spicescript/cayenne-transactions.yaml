@@ -5,7 +5,8 @@ description: >
   A SQL transaction (`BEGIN; SELECT assert(<gate>); UPDATE …; INSERT …;
   COMMIT;`) that writes two Cayenne accelerations commits both or neither,
   with each answer checked against the same transactions run on PostgreSQL. A
-  gate that fails after both writes leaves both tables as they were. The
+  gate that fails after both writes leaves both tables as they were, and a
+  write wrapped in EXPLAIN ANALYZE, which no transaction stages, is refused. The
   committed state survives a graceful restart and a kill. The SQLite metastore
   and the object-native one, local and in an S3 state location, give
   identical answers. In the object-native metastore each dataset has its own
@@ -74,6 +75,13 @@ steps:
     expect-error: true
   - query: SELECT id, balance FROM accounts
     oracle-sql: SELECT id, balance FROM accounts_model
+  - query: SELECT id, account, amount FROM ledger
+    oracle-sql: SELECT id, account, amount FROM ledger_model
+
+  # A write inside EXPLAIN ANALYZE would run with its statement, which nothing
+  # stages, so the transaction is refused and the table stays as it was.
+  - spice-exec: 'BEGIN; EXPLAIN ANALYZE INSERT INTO ledger VALUES (3, 1, -500); SELECT assert(false); COMMIT;'
+    expect-error: 'transactions do not support EXPLAIN ANALYZE of a write (v1 supports gated INSERT/UPDATE writes)'
   - query: SELECT id, account, amount FROM ledger
     oracle-sql: SELECT id, account, amount FROM ledger_model
 
