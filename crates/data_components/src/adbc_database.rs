@@ -344,7 +344,14 @@ impl AdbcStatement {
         let mut statement = self.connection.new_statement()?;
         statement.set_sql_query(format!("SELECT * FROM ({}\n) LIMIT 0", self.sql))?;
         let schema = statement.execute()?.schema();
-        // `DuckDB` renames a repeated column of a subquery.
+        // `DuckDB` renames a repeated column of a subquery: a second `id` to `id_1`.
+        let may_be_renamed = |name: &str| {
+            name.rsplit_once('_')
+                .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if !schema.fields().iter().any(|f| may_be_renamed(f.name())) {
+            return Ok(schema.as_ref().clone());
+        }
         let names = self.described_columns("column_name")?;
         if names.len() != schema.fields().len() {
             return Err(changed());
@@ -805,6 +812,7 @@ mod tests {
         let mut connection = duckdb();
         for sql in [
             "SELECT 1 AS id, 2::HUGEINT AS id -- a comment",
+            "SELECT 1 AS id, 2::HUGEINT AS \"ID\", 3 AS id_1, 4 AS id, 5 AS \"id_é\"",
             "SELECT sum(i) AS \"S s\", [1::UHUGEINT] AS l, {'h': 1::HUGEINT} AS s FROM range(3) r(i)",
             "WITH c AS (SELECT 1.5::DECIMAL(10, 2) AS d) SELECT d, 'a' AS t FROM c ORDER BY d LIMIT 1",
             "VALUES (1::HUGEINT, TIMESTAMPTZ '2026-01-01 00:00:00+00')",
