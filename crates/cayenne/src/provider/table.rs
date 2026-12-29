@@ -38702,10 +38702,9 @@ impl CayenneTableProvider {
     /// [`crate::metadata::VortexConfig::data_file_digests`]). Computing a digest
     /// reads the file back, so an object-store table does it only on request.
     pub(crate) fn records_data_file_digests(&self) -> bool {
-        self.integrity_checksums()
-            || (self.context.data_file_digests()
-                && !self.data_in_store()
-                && !self.data_in_object_native_location())
+        !self.data_in_object_native_location()
+            && (self.context.integrity_checksums()
+                || (self.context.data_file_digests() && !self.data_in_store()))
     }
 
     /// How many data files this table has read back to compute a digest their

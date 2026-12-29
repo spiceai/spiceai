@@ -1182,10 +1182,20 @@ async fn test_corrupt_framed_wal_discarded_on_recovery_impl(
 // Integrity checksums (#11639): a corrupted Vortex DATA file is detected on
 // read as a fault (error), never returned as silently-wrong rows. The digest
 // is computed at flush (here via the overwrite path, which authors the
-// manifest) and verified before the file is first scanned.
+// manifest) and verified before the file is first scanned. An object-native
+// table records no digest; its reads check the file's `ETag`.
 // ============================================================================
 
 test_on_data_store!(test_corrupt_data_file_detected_on_read_impl);
+
+#[test]
+fn test_corrupt_data_file_detected_by_its_etag_in_the_object_native_location() -> Result<(), String>
+{
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_corrupt_data_file_detected_on_read_impl,
+    )
+}
 
 async fn test_corrupt_data_file_detected_on_read_impl(
     fixture: common::TestFixture,
@@ -1199,23 +1209,30 @@ async fn test_corrupt_data_file_detected_on_read_impl(
     let (table, ctx) = setup_table_with_context(&fixture, "data_corrupt", vortex_config).await;
 
     // Overwrite writes fresh `.vortex` files AND authors the manifest, which
-    // (with integrity on) computes and stores each file's digest.
+    // (with integrity on) records what a read checks each file against.
     overwrite_batch(&table, make_batch(&[1, 2, 3, 4], &["a", "b", "c", "d"])).await?;
 
     // Locate the published data file via the manifest — the same source
     // `verify_data_file_integrity` reads — so this does not depend on the
     // provider's in-memory current-snapshot id (the overwrite advances it on a
-    // clone). Asserting a digest was recorded also proves the compute-at-flush
-    // path ran.
+    // clone).
     let meta = table.metadata();
     let files = fixture
         .catalog
         .get_all_snapshot_files(&meta.table_id)
         .await?;
+    let object_native = cayenne::metastore_layout::is_object_native_data_path(&meta.path);
     let digested = files
         .iter()
-        .find(|f| f.digest.is_some())
-        .expect("overwrite with integrity on must record a digested data file in the manifest");
+        .find(|f| f.digest.is_some() != object_native && f.e_tag.is_some() == object_native)
+        .unwrap_or_else(|| {
+            panic!(
+                "a data file has a digest, or in the object-native location only an ETag: {files:?}"
+            )
+        });
+    if object_native {
+        assert_eq!(table.data_file_digest_reads(), 0);
+    }
     let stored = fixture
         .data_store
         .snapshot_data_files(
@@ -1248,10 +1265,12 @@ async fn test_corrupt_data_file_detected_on_read_impl(
         panic!("expected a detected-fault error reading a corrupted data file, got Ok");
     };
     let msg = err.to_string();
-    assert!(
-        msg.contains("integrity check FAILED") || msg.to_lowercase().contains("corruption"),
-        "expected an integrity/corruption error, got: {msg}"
-    );
+    let expected = if object_native {
+        "changed after Spice wrote it"
+    } else {
+        "integrity check FAILED"
+    };
+    assert!(msg.contains(expected), "expected '{expected}', got: {msg}");
 
     Ok(())
 }

@@ -1468,7 +1468,7 @@ pub struct VortexConfig {
     /// serving silently wrong rows. Queries never re-hash files in this mode.
     ///
     /// `cayenne_integrity_checksums: false` turns it off, along with the `ETag`
-    /// check on an object-native table's data files, which have no digests; other
+    /// check on an object-native table's data files, which record no digests; other
     /// tables whose data is in object storage compute digests only with
     /// [`Self::integrity_checksums`] on, since computing one reads the file
     /// back from the store.

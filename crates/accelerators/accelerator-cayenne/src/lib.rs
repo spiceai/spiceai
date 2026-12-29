@@ -4610,7 +4610,7 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
             .one_of(&["true", "false"])
             .default("true"),
         ParameterSpec::component("integrity_checksums")
-            .description("Checks that data files have not changed since Cayenne wrote them. Tables in `runtime.state.location` compare ETags; 'true' is the same as the default. Other tables compare content digests of local files; 'true' also covers object storage and write-ahead log records. Set 'false' to turn the checks off."),
+            .description("Checks that data files have not changed since Cayenne wrote them. Tables in `runtime.state.location` compare ETags, except in read-only copies; 'true' is the same as the default. Other tables compare content digests of local files; 'true' also covers object storage and write-ahead log records. Set 'false' to turn the checks off."),
         ParameterSpec::component("datalake_location")
             .description("Object-store URL prefix for the datalake tier, e.g. 's3://bucket/prefix' — the storage-cascade bottom tier. When set, a background tiering loop moves warm local-disk data to read-optimized, Hilbert-clustered Vortex files on this store, and queries span warm + datalake with per-tier pushdown. Unset (default) disables the tier. Requires key-based deletes and a primary key (auto-resolved). Partitioned and position-delete tables are not supported."),
         ParameterSpec::component("cluster_by")
