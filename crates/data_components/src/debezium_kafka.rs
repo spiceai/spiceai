@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::kafka::{
@@ -166,6 +167,7 @@ impl DebeziumKafka {
         runtime_metrics::acceleration::seed_cdc_decode_errors(&dataset_name);
         changes_after_catch_up(consumer, Arc::clone(&self.schema), move |mut catch_up| {
             let signal_schema = Arc::clone(&schemas.table);
+            let mut deletes = LastDeletes::new();
             let batches = consumer
                 .stream_json_and_tombstones::<ChangeEventKey, ChangeEvent>()
                 .chunks_timeout(batching.0, batching.1);
@@ -222,6 +224,7 @@ impl DebeziumKafka {
                                     &messages,
                                     &extra_offsets,
                                     &mut catch_up,
+                                    &mut deletes,
                                 ));
                                 messages.clear();
                                 extra_offsets.clear();
@@ -245,6 +248,7 @@ impl DebeziumKafka {
                         &messages,
                         &extra_offsets,
                         &mut catch_up,
+                        &mut deletes,
                     ));
                 }
                 items.extend(catch_up.ready_signal(&signal_schema));
@@ -275,6 +279,13 @@ impl ChunkSchemas {
         }
     }
 }
+
+/// The key of the message read last from each partition, where that is a delete event.
+///
+/// Debezium follows a delete event with a tombstone for the same key, which has nothing
+/// to add: the event deleted the row, or was refused. A refused one can name, by its key,
+/// another row than the one the source deleted, so its tombstone must not delete either.
+type LastDeletes = HashMap<i32, serde_json::Value>;
 
 struct DecodeChunk<'a> {
     dataset_name: &'a str,
@@ -411,29 +422,27 @@ fn decode_debezium_chunk(
     messages: &[KafkaMessage<'static, ChangeEventKey, Option<ChangeEvent>>],
     extra_offsets: &[(String, i32, i64)],
     catch_up: &mut CatchUp,
+    deletes: &mut LastDeletes,
 ) -> Result<ChangeEnvelope, cdc::StreamError> {
     let mut decoded = Vec::with_capacity(messages.len());
-    // The key of the delete decoded last. Debezium follows each delete with a tombstone
-    // for the same key, which has nothing left to delete.
-    let mut just_deleted: Option<&serde_json::Value> = None;
     for message in messages {
-        let deleted = just_deleted.take();
+        let deleted = deletes.remove(&message.partition());
         let batch = match (message.value(), message.key()) {
             (Some(change), key) => {
-                let batch = decode_one_change(
+                if let (Op::Delete, Some(key)) = (change.payload.op, key) {
+                    deletes.insert(message.partition(), key.payload.clone());
+                }
+                decode_one_change(
                     &ctx.schemas.table,
                     ctx.primary_keys,
                     change,
                     ctx.projection,
                     ctx.column_defaults,
-                );
-                if batch.is_ok() && matches!(change.payload.op, Op::Delete) {
-                    just_deleted = key.map(|key| &key.payload);
-                }
-                batch
+                )
             }
             (None, Some(key))
-                if deleted != Some(&key.payload) && key_identifies_rows(key, ctx.primary_keys) =>
+                if deleted.as_ref() != Some(&key.payload)
+                    && key_identifies_rows(key, ctx.primary_keys) =>
             {
                 decode_tombstone(ctx.schemas, ctx.primary_keys, key, ctx.projection)
             }
