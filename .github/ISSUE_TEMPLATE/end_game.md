@@ -141,6 +141,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [DuckLake Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/ducklake/README.md)
      - [ ] [MSSQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/mssql/README.md)
      - [ ] [MySQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/mysql/README.md)
+     - [ ] [Oracle Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/oracle/README.md)
      - [ ] [PostgreSQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/postgres/README.md)
      - [ ] [PostgreSQL Catalog CDC](https://github.com/spiceai/cookbook/blob/trunk/catalogs/postgres-cdc/README.md)
 
