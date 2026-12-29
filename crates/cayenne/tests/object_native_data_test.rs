@@ -22,24 +22,26 @@ limitations under the License.
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use arrow::array::{Array, Int64Array};
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cayenne::metadata::{
-    CdcDurability, CreateTableOptions, DeletionMode, ObjectStoreConfig, VortexConfig,
+    CdcDurability, CreateTableOptions, DeleteFile, DeletionMode, ObjectStoreConfig, VortexConfig,
 };
 use cayenne::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
+use cayenne::optimizer_rules::CayenneFileAggregateCacheRewriter;
 use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::datasource::TableProvider;
-use datafusion::prelude::{SessionContext, col, lit};
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion_table_providers::util::{
     column_reference::ColumnReference, on_conflict::OnConflict,
 };
@@ -48,8 +50,9 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions,
 };
 use object_store_sim::Op;
 use object_store_sim::fault::{Fault, FaultStore};
@@ -70,7 +73,14 @@ struct CountingStore {
     forbidden_hits: AtomicUsize,
     /// COPY and RENAME requests, of any key.
     copies: AtomicUsize,
+    /// A GET of this object waits until this many of its bytes are asked for at
+    /// once, for [`HELD_GET`] at most.
+    held: parking_lot::RwLock<(String, u64)>,
+    held_bytes: AtomicU64,
+    most_held_bytes: AtomicU64,
 }
+
+const HELD_GET: Duration = Duration::from_secs(2);
 
 impl CountingStore {
     fn new() -> Self {
@@ -82,7 +92,39 @@ impl CountingStore {
             forbidden: parking_lot::RwLock::new(String::new()),
             forbidden_hits: AtomicUsize::new(0),
             copies: AtomicUsize::new(0),
+            held: parking_lot::RwLock::new((String::new(), 0)),
+            held_bytes: AtomicU64::new(0),
+            most_held_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Holds each ranged GET of `key` from now on until `bytes` of it are asked
+    /// for at once, except those too small to read rows.
+    fn hold(&self, key: &str, bytes: u64) {
+        *self.held.write() = (key.to_string(), bytes);
+        self.most_held_bytes.store(0, Ordering::SeqCst);
+    }
+
+    /// The most bytes of the held object asked for at once.
+    fn most_held_bytes(&self) -> u64 {
+        self.most_held_bytes.load(Ordering::SeqCst)
+    }
+
+    async fn wait_if_held(&self, location: &Path, bytes: u64) {
+        let wanted = {
+            let held = self.held.read();
+            if held.0 != location.as_ref() || bytes < 1 << 18 {
+                return;
+            }
+            held.1
+        };
+        let in_flight = self.held_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.most_held_bytes.fetch_max(in_flight, Ordering::SeqCst);
+        let deadline = Instant::now() + HELD_GET;
+        while self.most_held_bytes() < wanted && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.held_bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
     /// Count every request under `prefix` from now on.
@@ -175,6 +217,9 @@ impl ObjectStore for CountingStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         self.note(Some(location));
+        if let Some(GetRange::Bounded(range)) = &options.range {
+            self.wait_if_held(location, range.end - range.start).await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -184,6 +229,8 @@ impl ObjectStore for CountingStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         self.note(Some(location));
+        let bytes = ranges.iter().map(|range| range.end - range.start).sum();
+        self.wait_if_held(location, bytes).await;
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -406,7 +453,7 @@ async fn create_in_with_deletion_vectors(
     let catalog = open_catalog_at(&store, &format!("{root}/state/cayenne/v1")).await;
     let folder = new_dataset_folder(name);
     let data_prefix = format!("{}/{folder}/data", catalog.datasets_prefix());
-    let setup = Setup {
+    let mut setup = Setup {
         counting,
         store,
         faults,
@@ -430,6 +477,8 @@ async fn create_in_with_deletion_vectors(
             .await
             .expect("create the table"),
     );
+    setup.data_url = table.table_path_str().to_string();
+    setup.data_prefix = crate::common::data_prefix_in(root, &table);
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
     (setup, catalog, table, ctx)
@@ -579,7 +628,12 @@ async fn add_dataset_with_retention(
     );
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
-    (data_url, data_prefix, table, ctx)
+    (
+        table.table_path_str().to_string(),
+        crate::common::data_prefix_in("s3://bucket", &table),
+        table,
+        ctx,
+    )
 }
 
 /// `<location>/cayenne/v1/datasets` from a dataset's data prefix.
@@ -839,7 +893,9 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
         .expect("truncate the data file");
 
     drop((table, ctx, catalog));
-    let (_catalog, _table, ctx) = reopen_in(&setup.store, &setup.data_url, "truncated").await;
+    let (reopened, reopened_table, ctx) =
+        reopen_in(&setup.store, &setup.data_url, "truncated").await;
+    setup.counting.forbid(&victim);
     let result = ctx
         .sql("SELECT id, v FROM truncated")
         .await
@@ -860,6 +916,47 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
     let object = victim
         .strip_prefix(&format!("{}/", setup.data_prefix))
         .expect("the file is under the data prefix");
+    let expected = format!(
+        "Failed to query dataset 'truncated' (cayenne): data file '{object}' in '{}' is unreadable (it changed after Spice wrote it), so {PARTIAL}. Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        setup.data_url
+    );
+    assert!(
+        message.contains(&expected),
+        "expected {expected}, got {message}"
+    );
+
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        1,
+        "a 412 must not be retried"
+    );
+
+    // Without If-Match the range check must still catch the short read.
+    drop((ctx, reopened_table, reopened));
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        data_file_digests: false,
+        ..vortex_config()
+    };
+    let table = builder(&setup, Arc::new(open_catalog(&setup.store).await), &ctx)
+        .with_context(cayenne::CayenneContext::new(
+            &config,
+            ctx.runtime_env(),
+            "truncated",
+        ))
+        .open("truncated")
+        .await
+        .expect("reopen without version checks");
+    ctx.register_table("truncated", Arc::new(table))
+        .expect("register");
+    let message = ctx
+        .sql("SELECT id, v FROM truncated")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect_err("a short read must still fail")
+        .to_string();
     let head = format!(
         "Failed to query dataset 'truncated' (cayenne): data file '{object}' in '{}' is unreadable (it has {kept} bytes, fewer than the ",
         setup.data_url
@@ -1721,6 +1818,12 @@ impl KeyedSetup {
         )
     }
 
+    /// Reads the data path `table` was created at.
+    fn created(&mut self, table: &CayenneTableProvider) {
+        self.data_url = table.table_path_str().to_string();
+        self.data_prefix = crate::common::data_prefix_in("s3://bucket", table);
+    }
+
     /// The bucket, or the bucket behind `latency` for every request.
     fn store(&self, latency: Option<Duration>) -> Arc<dyn ObjectStore> {
         let bucket: Arc<dyn ObjectStore> = Arc::clone(&self.bucket) as Arc<dyn ObjectStore>;
@@ -1752,7 +1855,7 @@ impl KeyedSetup {
     }
 
     async fn create(
-        &self,
+        &mut self,
         name: &str,
         store: &Arc<dyn ObjectStore>,
         catalog: Arc<dyn MetadataCatalog>,
@@ -1775,6 +1878,7 @@ impl KeyedSetup {
                 .await
                 .expect("create the keyed table"),
         );
+        self.created(&table);
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");
         (table, ctx)
@@ -1936,7 +2040,7 @@ async fn sorted_rows(ctx: &SessionContext, name: &str) -> Vec<(i64, i64)> {
 /// acknowledged rows, with no reload.
 async fn change_stream_reopens_from_the_store_alone(durability: CdcDurability) {
     let name = "cdc_orders";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2077,7 +2181,7 @@ async fn cdc_delete_key_list(table: &Arc<CayenneTableProvider>, ids: &[i64]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
     let name = "cdc_inline_key_deletes";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2195,7 +2299,7 @@ async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bake_keeps_the_key_deletes_that_hide_inline_rows() {
     let name = "cdc_inline_key_deletes_bake";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2302,7 +2406,7 @@ async fn sql_delete_count(ctx: &SessionContext, name: &str, id: i64) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
     let name = "cdc_inline_scope_deletes";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2484,7 +2588,7 @@ async fn a_rewrite_between_a_bursts_commit_and_its_publish_counts_its_rows_once(
 async fn a_checkpoint_writes_one_deletion_vector_object_per_commit() {
     const TRANSACTIONS: i64 = 40;
     let name = "dv_per_checkpoint";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2548,7 +2652,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
     const UPSERTS: i64 = 200;
     const DELAY: Duration = Duration::from_millis(20);
     let name = "dv_open";
-    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
+    let (mut setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     // No compaction, so every vector the upserts write is still there at open.
@@ -2611,7 +2715,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
 async fn a_failed_deletion_vector_read_at_open_is_an_error_not_more_rows() {
     const UPSERTS: i64 = 20;
     let name = "dv_fault";
-    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
+    let (mut setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2680,7 +2784,7 @@ async fn a_failed_deletion_vector_read_at_open_is_an_error_not_more_rows() {
 async fn every_new_query_session_reads_the_datasets_files() {
     const SESSIONS: usize = 200;
     let name = "sessions";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -3646,7 +3750,7 @@ async fn run_seal_arm(seal: bool) -> SealArm {
         Field::new("v", DataType::Int64, false),
         Field::new("note", DataType::Utf8, false),
     ]));
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(Some(DELAY));
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let ctx = SessionContext::new();
@@ -3667,6 +3771,7 @@ async fn run_seal_arm(seal: bool) -> SealArm {
             .await
             .expect("create"),
     );
+    setup.created(&table);
     table.install_slot_advancer(Arc::new(NoopSlotAdvancer));
     let (log_before, log_objects_before) =
         bytes_and_objects(&setup.bucket, &setup.data_prefix, false).await;
@@ -3845,6 +3950,123 @@ async fn a_first_keyed_load_with_repeated_keys_names_only_the_files_it_keeps() {
     );
 }
 
+/// Refreshes a dataset that deletes by position twice, from rows `0..4000`, of
+/// which `repeated` arrive a second time with a higher `v`, and returns the
+/// deletion vectors that hide the first copies. One row per key, the last to
+/// arrive, is read after each refresh, after a restart, after a full compaction,
+/// and after another restart.
+async fn refresh_with_repeated_keys(
+    repeated: std::ops::Range<i64>,
+    deletion_vectors: InlineDeletionVectors,
+) -> Vec<DeleteFile> {
+    let (mut setup, catalog, _table, _ctx) = create("anchor").await;
+    setup.deletion_vectors = deletion_vectors;
+    let config = VortexConfig {
+        deletion_mode: DeletionMode::Position,
+        compaction_trigger_files: 1_000_000,
+        compaction_trigger_protected_snapshots: 1_000_000,
+        compaction_trigger_snapshot_age_ms: 0,
+        compaction_background_interval_ms: 0,
+        ..vortex_config()
+    };
+    let (data_url, _, table, ctx) =
+        add_dataset_with_config(&setup, &catalog, "refreshed", &["id"], config).await;
+    let table_id = catalog
+        .get_table("refreshed")
+        .await
+        .expect("table")
+        .table_id;
+    let rows = |ids: std::ops::Range<i64>, add: i64| {
+        rows_batch(&ids.map(|id| (id, id * 10 + add)).collect::<Vec<_>>())
+    };
+    let mut expected = (0, 0);
+    for add in [10_000, 20_000] {
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![rows(0..4000, 0), rows(repeated.clone(), add)]],
+            schema(),
+            None,
+        )
+        .expect("input");
+        let insert = table
+            .insert_into(
+                &ctx.state(),
+                input,
+                datafusion_expr::dml::InsertOp::Overwrite,
+            )
+            .await
+            .expect("plan the refresh");
+        datafusion::physical_plan::collect(insert, ctx.task_ctx())
+            .await
+            .expect("refresh");
+        expected = (
+            4000,
+            expected_sum(0, 3999) + add * (repeated.end - repeated.start),
+        );
+        assert_eq!(
+            count_and_sum(&ctx, "refreshed").await,
+            expected,
+            "refreshed, {add} added"
+        );
+    }
+    let vectors = catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("deletion vectors");
+    table.drain_in_flight_maintenance().await.expect("drain");
+    drop((table, ctx, catalog));
+
+    let (catalog, table, ctx) = reopen_in(&setup.store, &data_url, "refreshed").await;
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "restarted"
+    );
+    assert!(
+        table.force_full_compaction().await.expect("compact"),
+        "it rewrote the files"
+    );
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "compacted"
+    );
+    table.drain_in_flight_maintenance().await.expect("drain");
+    drop((table, ctx, catalog));
+
+    let (_catalog, _table, ctx) = reopen_in(&setup.store, &data_url, "refreshed").await;
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "restarted after the compaction"
+    );
+    vectors
+}
+
+/// A refresh that hides repeated keys in one data file records one deletion
+/// vector.
+#[tokio::test]
+async fn a_refresh_with_a_repeated_key_in_one_file_keeps_its_last_row() {
+    let vectors = refresh_with_repeated_keys(0..1, InlineDeletionVectors::default()).await;
+    assert_eq!(vectors.len(), 1);
+}
+
+/// A refresh that hides repeated keys in several data files records a deletion
+/// vector for each, all in its one commit.
+#[tokio::test]
+async fn a_refresh_with_repeated_keys_in_several_files_keeps_their_last_rows() {
+    let vectors = refresh_with_repeated_keys(0..4000, InlineDeletionVectors::default()).await;
+    assert!(vectors.len() > 1, "the refresh wrote several data files");
+    assert!(vectors.iter().all(DeleteFile::is_inline));
+}
+
+/// The same with the deletion vectors in objects instead of in the record.
+#[tokio::test]
+async fn a_refresh_with_repeated_keys_and_vector_objects_keeps_their_last_rows() {
+    let vectors = refresh_with_repeated_keys(0..4000, InlineDeletionVectors::Never).await;
+    assert!(vectors.len() > 1, "the refresh wrote several data files");
+    assert!(!vectors.iter().any(DeleteFile::is_inline));
+}
+
 /// A dataset's data path is recorded relative to the location and read back
 /// resolved against the URL the catalog was opened at: the catalog recognizes
 /// its datasets' data in both forms, and only under that URL, so a drop deletes
@@ -4012,7 +4234,7 @@ async fn deletion_vectors_stay_bounded_under_a_steady_change_stream() {
     // Eight cycles of vectors: what one slow rewrite may leave beyond the floor.
     const FLOOR_SLACK: usize = 16;
     let name = "dv_churn";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -4289,7 +4511,16 @@ async fn writes_and_maintenance_of_a_placed_dataset_list_nothing() {
             .expect("stored table")
             .current_snapshot_id
     };
+    let retired_count = || async {
+        catalog
+            .retired_files(&events_id)
+            .await
+            .expect("read the retirement record")
+            .unwrap_or_default()
+            .len()
+    };
     let before_compaction = current().await;
+    let retired_before_compaction = retired_count().await;
     for first in (3001..=6000).step_by(1000) {
         run(
             &ctx,
@@ -4313,7 +4544,10 @@ async fn writes_and_maintenance_of_a_placed_dataset_list_nothing() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     settle(&tables).await;
-    let compacted = current().await != before_compaction;
+    // A compaction rewrites the snapshot under a new id, or, committed in
+    // place, keeps the id and retires the files it merged; appends retire none.
+    let compacted =
+        current().await != before_compaction || retired_count().await > retired_before_compaction;
     phases.push(lists_of(&setup, &watched, "compaction"));
 
     // A position delete writes a deletion vector. Its scan reads the files the
@@ -4990,6 +5224,7 @@ async fn timed_table(
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
     table.wait_for_orphan_sweep().await;
+    let url = table.table_path_str().to_string();
     (setup, url, table, ctx)
 }
 
@@ -5347,6 +5582,20 @@ async fn a_subset_compaction_copies_nothing() {
         )
         .await;
     }
+    // Statistics of a write are stored in the background, and an update retires
+    // the statistics object it replaces. Let the queued updates finish here, and
+    // leave out below what they retired.
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the queued statistics updates");
+    let retired_before: std::collections::BTreeSet<String> = catalog
+        .retired_files(&table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("a committed retirement record")
+        .into_iter()
+        .collect();
     let before = catalog
         .get_table("events")
         .await
@@ -5412,6 +5661,7 @@ async fn a_subset_compaction_copies_nothing() {
         .expect("read the retirement record")
         .unwrap_or_default()
         .into_iter()
+        .filter(|key| !retired_before.contains(key))
         .collect();
 
     // Within T, the earlier reader can still open every input file.
@@ -5435,7 +5685,8 @@ async fn a_subset_compaction_copies_nothing() {
             compacted,
             path,
             copies,
-            before != after,
+            // Committed in place: the snapshot keeps its id.
+            before == after,
             // The picked files are retired, and the rest are carried under their keys.
             !retired.is_empty(),
             source_files.difference(&retired).count() > 0,
@@ -5460,13 +5711,11 @@ async fn a_subset_compaction_copies_nothing() {
             (16_000, expected_sum(1, 16_000)),
             (16_000, expected_sum(1, 16_000)),
         ),
-        "compacted by the subset path, copies, a new snapshot, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
+        "compacted by the subset path, copies, the snapshot kept, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
     );
-    // The pass schedules a follow-up pass, which can commit after the sweep
-    // above observed the retired files and retire more. Let it finish and keep
-    // further passes off, and observe what it retired, so the retention
-    // elapsed below covers every retired file.
-    let settled = table.hold_compaction().await;
+    // Work that runs in the background can still retire a file. Let it finish and
+    // sweep once more: the retention below elapses only for files a sweep has seen.
+    table.drain_in_flight_maintenance().await.expect("drain");
     table.sweep_retired_files_now().await;
     table.elapse_data_file_retention();
     table.sweep_retired_files_now().await;
@@ -5481,7 +5730,6 @@ async fn a_subset_compaction_copies_nothing() {
         count_and_sum(&ctx, "events").await,
         (16_000, expected_sum(1, 16_000))
     );
-    drop(settled);
 }
 
 /// A query that runs while a subset compaction is encoding reads every file of
@@ -6259,6 +6507,7 @@ async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
         .await
         .expect("create indexed table"),
     );
+    let data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
     ctx.register_table("docs", Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register indexed table");
 
@@ -6378,7 +6627,7 @@ async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
         header
             .terms
             .iter()
-            .map(|term| term.term)
+            .map(|term| term.term.as_str())
             .collect::<Vec<_>>(),
         vec!["blue", "red"]
     );
@@ -7018,4 +7267,172 @@ async fn an_unreadable_unsketched_file_leaves_only_itself_unsketched() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     table.quiesce().await;
+}
+
+/// A repeated aggregate over more files than the scan has partitions takes all
+/// but the newest file from the per-file aggregate cache. It reads that one
+/// file several ranges at a time, not one range after another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_one_file_an_aggregate_reads_is_read_several_ranges_at_a_time() {
+    a_new_file_is_read_several_ranges_at_a_time(1, false).await;
+}
+
+/// With as many new files as the scan has partitions, each file's share of the
+/// decoding is one range at a time. A filtered aggregate still has several ranges
+/// of each in flight, because it waits for the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_of_many_files_an_aggregate_reads_has_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, false).await;
+}
+
+/// Files at the edge of a filter's range are not cached: the ordinary scan reads
+/// them, with several ranges of each in flight too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_at_the_edge_of_a_range_have_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, true).await;
+}
+
+/// Runs a cached aggregate again after `new_files` more files are written. With
+/// `edge`, its filter keeps every `id` of a new file but the last.
+async fn a_new_file_is_read_several_ranges_at_a_time(new_files: u64, edge: bool) {
+    const CACHED_FILES: i64 = 12;
+    /// Text that does not compress. The file stores it in ranges of 1 MiB, and a
+    /// scan split of 8,192 rows lies in at most two of them.
+    const BODY_BYTES: usize = 128;
+    const NEW_ROWS: i64 = 32_768;
+    /// 2.5 MiB, more than the two ranges of one split.
+    const MORE_THAN_ONE_SPLIT: u64 = 5 << 19;
+
+    let (setup, catalog, _, _) = create("other").await;
+    let datasets = catalog_datasets_prefix(&setup.data_prefix);
+    let data_prefix = format!("{datasets}/{}/data", new_dataset_folder("logs"));
+    let data_url = format!("s3://bucket/{data_prefix}");
+    let state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(8))
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            // Not through `setup.faults`, which serves one GET at a time.
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data url"),
+                store: Arc::clone(&setup.counting) as Arc<dyn ObjectStore>,
+            },
+        )
+        .create(CreateTableOptions {
+            table_name: "logs".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_trigger_files: 1_000_000,
+                compaction_trigger_protected_snapshots: 1_000_000,
+                compaction_trigger_snapshot_age_ms: 0,
+                compaction_background_interval_ms: 0,
+                write_concurrency: Some(1),
+                ..vortex_config()
+            },
+        })
+        .await
+        .expect("create the table"),
+    );
+    let data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
+    ctx.register_table("logs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut body = || {
+        let mut text = String::with_capacity(BODY_BYTES);
+        while text.len() < BODY_BYTES {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            text.push(char::from(
+                b' ' + u8::try_from(random % 95).expect("below 95"),
+            ));
+        }
+        text
+    };
+    let bound = if edge {
+        1_000_000 + NEW_ROWS - 1
+    } else {
+        i64::MAX
+    };
+    let edge_filter = if edge {
+        format!(" AND id < {bound}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT count(*), coalesce(sum(id), 0) FROM logs WHERE body LIKE '%a7%'{edge_filter}"
+    );
+    let mut expected = (0, 0);
+    let mut write = async |ids: Range<i64>| {
+        // A row past the filter's bound matches its text, so only the bound keeps it out.
+        let bodies: Vec<String> = ids
+            .clone()
+            .map(|id| if id < bound { body() } else { "a7".to_string() })
+            .collect();
+        for (id, body) in ids.clone().zip(&bodies) {
+            if body.contains("a7") && id < bound {
+                expected = (expected.0 + 1, expected.1 + id);
+            }
+        }
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids)),
+                Arc::new(StringArray::from(bodies)),
+            ],
+        )
+        .expect("rows");
+        crate::common::insert_batch(table.as_ref(), rows)
+            .await
+            .expect("insert a file");
+        expected
+    };
+
+    let mut answer = (0, 0);
+    for file in 0..CACHED_FILES {
+        answer = write(file * 100..(file + 1) * 100).await;
+    }
+    // The second run of a shape keeps its files' states whatever their size.
+    for _ in 0..2 {
+        assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
+    }
+    let before = objects_under(&setup, &data_prefix, ".vortex").await;
+    for _ in 0..new_files {
+        answer = write(1_000_000..1_000_000 + NEW_ROWS).await;
+    }
+    let new: Vec<String> = objects_under(&setup, &data_prefix, ".vortex")
+        .await
+        .into_iter()
+        .filter(|key| !before.contains(key))
+        .collect();
+    assert_eq!(new.len() as u64, new_files, "an insert writes one file");
+
+    setup.counting.hold(&new[0], MORE_THAN_ONE_SPLIT);
+    let counters = table.file_aggregate_cache_counters();
+    assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
+    let after = table.file_aggregate_cache_counters();
+    assert_eq!(
+        (after.hits - counters.hits, after.fills - counters.fills),
+        (12, if edge { 0 } else { new_files }),
+        "every file but the new ones is answered from the cache"
+    );
+    let most = setup.counting.most_held_bytes();
+    assert!(
+        most >= MORE_THAN_ONE_SPLIT,
+        "the new file was read one split at a time: at most {most} bytes were asked for at once"
+    );
 }

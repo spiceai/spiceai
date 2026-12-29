@@ -553,12 +553,14 @@ impl ToolUsingResponses {
         Ok(make_responses_stream(
             Span::current(),
             RequestContext::current(AsyncMarker::new().await),
-            Self::new(
-                Arc::clone(&self.inner_responses),
-                self.openai_tools.clone(),
-                self.tools.clone(),
+            // Every field by name, so that one added later cannot be left at its default here.
+            Self {
+                inner_responses: Arc::clone(&self.inner_responses),
+                openai_tools: self.openai_tools.clone(),
+                tools: self.tools.clone(),
                 recursion_limit,
-            ),
+                result_budget: self.result_budget,
+            },
             req,
             s,
         ))

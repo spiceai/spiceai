@@ -1,0 +1,41 @@
+name: graphql-streaming
+duration: 6s
+description: >
+  A paginated `graphql:` dataset streams: the rows of a page reach the query
+  before the next page arrives. A query that the first page answers returns
+  while the endpoint still holds back the second, which turns out to be a
+  refusal, and a query that needs every page fails with that refusal.
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: graphql-streaming
+  # One partition, so that no repartitioning gathers the rows of several pages into
+  # one batch before the query sees them.
+  runtime: { query: { target_partitions: 1 } }
+  datasets:
+    - from: 'graphql:${sources.api.url}/items'
+      name: items
+      params: { json_pointer: /data/items/nodes, graphql_query: 'query { items(first: 2) { nodes { id } pageInfo { hasNextPage endCursor } } }' }
+
+steps:
+  - source-exec:
+      api: '{ path: /items, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":false,"endCursor":"a"}}}}'' }'
+  - start: {}
+  # The filter keeps the limit out of the scan, which would otherwise never ask for a
+  # second page.
+  - explain: SELECT id FROM items WHERE id > 0 LIMIT 2
+    contains: [GraphQLTableProviderExec]
+    omits: ['GraphQLTableProviderExec limit', RepartitionExec]
+  - source-exec:
+      api: &refused-second-page
+        - '{ path: /items, status: 403, delay-ms: 5000, body: ''{"message":"no more pages"}'' }'
+        - '{ path: /items, times: 1, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":"a"}}}}'' }'
+  - query: SELECT id FROM items WHERE id > 0 LIMIT 2
+    expect: { rows: [[1], [2]] }
+  # A sort needs every page.
+  - source-exec: { api: *refused-second-page }
+  - query: SELECT id FROM items WHERE id > 0 ORDER BY id LIMIT 2
+    expect-error: "Failed to query dataset 'items' (graphql). The API failed with status code 403 Forbidden."

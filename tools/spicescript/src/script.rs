@@ -568,6 +568,11 @@ pub enum Action {
     WaitReady {
         timeout: Duration,
     },
+    /// Freeze `spiced` where it is, or, with a lock, at a moment it holds that
+    /// lock file (or holds none of them), until `resume-spiced`.
+    PauseSpiced(Option<PauseLock>),
+    /// Let a paused `spiced` run again.
+    ResumeSpiced,
     /// Change the running instance's spicepod file in place, without a
     /// restart (for a runtime started with `--pods-watcher-enabled`).
     EditSpicepod(VariantSpec),
@@ -791,6 +796,8 @@ impl Action {
                 | Self::Kill { .. }
                 | Self::Restart { .. }
                 | Self::WaitReady { .. }
+                | Self::PauseSpiced(_)
+                | Self::ResumeSpiced
                 | Self::KillExecutor(_)
                 | Self::StartExecutors
                 | Self::AddExecutor
@@ -1098,6 +1105,8 @@ pub struct HttpStep {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// The body as bytes, for one that is not text (`body-hex`), such as protobuf.
+    pub body_bytes: Option<Vec<u8>>,
     pub status: Option<u16>,
     /// Response headers that must be present, each holding the value given
     /// (as a substring, so a list-valued header such as `vary` matches one
@@ -1109,6 +1118,9 @@ pub struct HttpStep {
     /// Response headers that must be absent.
     pub lacks_headers: Vec<String>,
     pub body_contains: Option<String>,
+    /// The bytes the body must be, each of them (`expect: { body-hex }`), for a body that
+    /// is not text.
+    pub expect_body_bytes: Option<Vec<u8>>,
     /// Patterns the body must match, and must not match.
     pub body_matches: Vec<regex::Regex>,
     pub body_lacks: Vec<regex::Regex>,
@@ -1193,6 +1205,18 @@ impl std::fmt::Display for LineCount {
             Self::AtMost(n) => write!(f, "<= {n}"),
         }
     }
+}
+
+/// The lock files that choose the moment `pause-spiced` freezes at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseLock {
+    /// An absolute path; `*` in a component matches any run of characters.
+    pub path: String,
+    /// `while-locked`: freeze while a matching file is locked;
+    /// `while-unlocked`: while none is.
+    pub locked: bool,
+    /// How long to look for such a moment.
+    pub timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2116,6 +2140,8 @@ const ACTIONS: &[&str] = &[
     "upgrade",
     "downgrade",
     "wait-ready",
+    "pause-spiced",
+    "resume-spiced",
     "edit-spicepod",
     "flight-put",
     "flight-exec",
@@ -2191,6 +2217,8 @@ const UPSTREAM_ONLY: &[&str] = &[
     "start-executors",
     "add-executor",
     "edit-spicepod",
+    "pause-spiced",
+    "resume-spiced",
 ];
 
 /// What a load's `faults:` may run: steps that start, stop or wait on
@@ -2390,6 +2418,14 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 .duration_in(&arg, "timeout")?
                 .unwrap_or(Duration::from_mins(2)),
         },
+        "pause-spiced" => Action::PauseSpiced(pause_lock(&arg)?),
+        "resume-spiced" => {
+            ensure!(
+                arg.as_object().is_some_and(Map::is_empty),
+                "`resume-spiced` takes no options: `resume-spiced: {{}}`"
+            );
+            Action::ResumeSpiced
+        }
         "start-source" => Action::StartSource(string_arg(&arg, name)?),
         "stop-source" => Action::StopSource(string_arg(&arg, name)?),
         "pause-source" => Action::PauseSource(string_arg(&arg, name)?),
@@ -2909,9 +2945,21 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let mut inner = Opts::of_mapping(arg, "`http` takes a mapping with a `path`")?;
             let path = inner.string("path")?.context("`http` needs a `path`")?;
             let body = inner.string("body")?;
+            let body_bytes = hex_bytes(inner.string("body-hex")?)?;
+            ensure!(
+                body.is_none() || body_bytes.is_none(),
+                "an `http` step takes `body` or `body-hex`, not both"
+            );
             let method = inner
                 .string("method")?
-                .unwrap_or_else(|| if body.is_some() { "POST" } else { "GET" }.to_string())
+                .unwrap_or_else(|| {
+                    if body.is_some() || body_bytes.is_some() {
+                        "POST"
+                    } else {
+                        "GET"
+                    }
+                    .to_string()
+                })
                 .to_ascii_uppercase();
             let pairs = |v: Option<Value>, key: &str| -> Result<Vec<(String, String)>> {
                 let map: std::collections::BTreeMap<String, String> = v
@@ -2944,6 +2992,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let mut headers_match = Vec::new();
             let mut json = Vec::new();
             let mut refused = false;
+            let mut expect_body_bytes = None;
             let (status, expect_headers, lacks_headers, body_contains) = match opts.take("expect") {
                 None => (None, Vec::new(), Vec::new(), None),
                 Some(Value::Object(e)) => {
@@ -2971,6 +3020,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                         )?
                         .unwrap_or_default();
                     let body_contains = e.string("body-contains")?;
+                    expect_body_bytes = hex_bytes(e.string("body-hex")?)?;
                     for (key, into) in [
                         ("body-matches", &mut body_matches),
                         ("body-lacks", &mut body_lacks),
@@ -3026,11 +3076,13 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 query,
                 headers,
                 body,
+                body_bytes,
                 status,
                 expect_headers,
                 headers_match,
                 lacks_headers,
                 body_contains,
+                expect_body_bytes,
                 body_matches,
                 body_lacks,
                 json,
@@ -3621,6 +3673,19 @@ fn one_or_many(value: Option<Value>, key: &str, expected: &str) -> Result<Vec<St
     }
 }
 
+/// The bytes `digits` gives as hexadecimal digits, two per byte, as a `body-hex` holds a
+/// body that is not text. White space between digits lets a long body wrap across lines.
+fn hex_bytes(digits: Option<String>) -> Result<Option<Vec<u8>>> {
+    digits
+        .map(|digits| {
+            let digits: String = digits.split_whitespace().collect();
+            hex::decode(&digits).with_context(
+                || "`body-hex` holds the body's bytes as hexadecimal digits, two per byte",
+            )
+        })
+        .transpose()
+}
+
 fn compile_patterns(key: &str, patterns: &[String]) -> Result<Vec<regex::Regex>> {
     patterns
         .iter()
@@ -3639,6 +3704,37 @@ fn string_arg(arg: &Value, action: &str) -> Result<String> {
     arg.as_str()
         .map(str::to_string)
         .ok_or_else(|| anyhow!("`{action}` takes a string"))
+}
+
+/// `pause-spiced`'s options: none, or `while-locked` or `while-unlocked` with
+/// a path, and the `timeout` to find such a moment within.
+fn pause_lock(arg: &Value) -> Result<Option<PauseLock>> {
+    const USAGE: &str = "`pause-spiced` takes `{}`, or one of `while-locked: <path>` and `while-unlocked: <path>` with an optional `timeout`";
+    let options = arg.as_object().context(USAGE)?;
+    if options.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        options
+            .keys()
+            .all(|key| matches!(key.as_str(), "while-locked" | "while-unlocked" | "timeout")),
+        USAGE
+    );
+    let (path, locked) = match (options.get("while-locked"), options.get("while-unlocked")) {
+        (Some(path), None) => (path, true),
+        (None, Some(path)) => (path, false),
+        _ => bail!(USAGE),
+    };
+    let timeout = match options.get("timeout") {
+        None => Duration::from_mins(2),
+        Some(value) => humantime::parse_duration(value.as_str().context(USAGE)?)
+            .context("`pause-spiced` has an invalid `timeout`")?,
+    };
+    Ok(Some(PauseLock {
+        path: path.as_str().context(USAGE)?.to_string(),
+        locked,
+        timeout,
+    }))
 }
 
 fn parse_signal(v: Option<&Value>) -> Result<Option<KillSignal>> {
@@ -5101,6 +5197,43 @@ steps:
     }
 
     #[test]
+    fn pause_spiced_takes_one_lock_condition() {
+        let lock = |yaml: &str| {
+            pause_lock(&yaml::from_str::<Value>(yaml).expect("valid YAML"))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(lock("{}"), Ok(None));
+        assert_eq!(
+            lock("{ while-locked: /s/t-*/head#0 }"),
+            Ok(Some(PauseLock {
+                path: "/s/t-*/head#0".into(),
+                locked: true,
+                timeout: Duration::from_mins(2),
+            }))
+        );
+        assert_eq!(
+            lock("{ while-unlocked: '/s/*#0', timeout: 5s }"),
+            Ok(Some(PauseLock {
+                path: "/s/*#0".into(),
+                locked: false,
+                timeout: Duration::from_secs(5),
+            }))
+        );
+        for refused in [
+            "{ timeout: 5s }",
+            "{ while-locked: /a, while-unlocked: /b }",
+            "{ while-lock: /a }",
+            "head",
+        ] {
+            let error = lock(refused).expect_err(refused);
+            assert!(
+                error.starts_with("`pause-spiced` takes `{}`, or one of"),
+                "{refused}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn a_load_refuses_what_it_cannot_check_or_time() {
         for (load, message) in [
             (
@@ -5185,5 +5318,72 @@ steps:
             format!("{err:#}").contains("exactly one action key"),
             "{err:#}"
         );
+    }
+
+    /// `body-hex` is the body's bytes, two digits each, with white space between them
+    /// ignored; it replaces `body`, and makes the request a POST as `body` does.
+    #[test]
+    fn an_http_step_takes_a_body_as_hexadecimal_bytes() {
+        let base = "name: t\nspicepod: {}\nsteps:\n";
+        let script = Script::parse(&format!(
+            "{base}  - http:\n      path: /v1development/profiles\n      body-hex: >-\n        0a00 FF\n        7f\n"
+        ))
+        .expect("script parses");
+        let Action::Http(step) = &script.steps[0].action else {
+            panic!("an http step, got {:?}", script.steps[0].action);
+        };
+        assert_eq!(step.body_bytes, Some(vec![0x0a, 0x00, 0xff, 0x7f]));
+        assert_eq!(step.body, None);
+        assert_eq!(step.method, "POST");
+
+        let text = Script::parse(&format!("{base}  - http: {{ path: /p, body: abc }}\n"))
+            .expect("script parses");
+        let Action::Http(step) = &text.steps[0].action else {
+            panic!("an http step, got {:?}", text.steps[0].action);
+        };
+        assert_eq!(
+            (step.body.as_deref(), &step.body_bytes),
+            (Some("abc"), &None)
+        );
+
+        // The same under `expect`: the bytes the response's body must be.
+        let expected = Script::parse(&format!(
+            "{base}  - http:\n      path: /p\n    expect:\n      body-hex: >-\n        0a83 01\n        7F\n"
+        ))
+        .expect("script parses");
+        let Action::Http(step) = &expected.steps[0].action else {
+            panic!("an http step, got {:?}", expected.steps[0].action);
+        };
+        assert_eq!(step.expect_body_bytes, Some(vec![0x0a, 0x83, 0x01, 0x7f]));
+        assert_eq!((&step.body, &step.body_bytes), (&None, &None));
+        assert_eq!(step.method, "GET");
+        let err = Script::parse(&format!(
+            "{base}  - http: {{ path: /p }}\n    expect: {{ body-hex: '0a0' }}\n"
+        ))
+        .expect_err("the step must be rejected");
+        assert!(
+            format!("{err:#}")
+                .contains("`body-hex` holds the body's bytes as hexadecimal digits, two per byte"),
+            "{err:#}"
+        );
+
+        for (step, expected) in [
+            (
+                "{ path: /p, body-hex: '0a0' }",
+                "`body-hex` holds the body's bytes as hexadecimal digits, two per byte",
+            ),
+            (
+                "{ path: /p, body-hex: 'zz' }",
+                "`body-hex` holds the body's bytes as hexadecimal digits, two per byte",
+            ),
+            (
+                "{ path: /p, body: a, body-hex: '0a' }",
+                "an `http` step takes `body` or `body-hex`, not both",
+            ),
+        ] {
+            let err = Script::parse(&format!("{base}  - http: {step}\n"))
+                .expect_err("the step must be rejected");
+            assert!(format!("{err:#}").contains(expected), "{step}: {err:#}");
+        }
     }
 }

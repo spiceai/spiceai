@@ -1076,6 +1076,404 @@
         "x": 0,
         "y": 20
       },
+      "id": 220,
+      "panels": [],
+      "title": "✍️ Data Writes",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 70,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 21
+      },
+      "id": 221,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (protocol) (increase(query_executions{instance=~\"($instances)\", tags=~\"(.+,)?write(,.+)?\"}[$__rate_interval]))",
+          "legendFormat": "{{protocol}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "description": "Statements that run an INSERT, UPDATE, DELETE, MERGE or TRUNCATE, by protocol. Refused and failed statements are included; the failures panel shows them alone.",
+      "title": "SQL Write Statements",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 6,
+        "y": 21
+      },
+      "id": 222,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile($percentile, sum by (le, protocol) (rate(query_duration_ms_bucket{instance=~\"($instances)\", tags=~\"(.+,)?write(,.+)?\"}[$__rate_interval])))\n",
+          "legendFormat": "{{protocol}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "description": "Duration of the statements that run an INSERT, UPDATE, DELETE, MERGE or TRUNCATE, including refused and failed ones.",
+      "title": "SQL Write Duration by Protocol",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 12,
+        "y": 21
+      },
+      "id": 223,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (err_code) (increase(query_failures{instance=~\"($instances)\", tags=~\"(.+,)?write(,.+)?\"}[$__rate_interval]) > 0)",
+          "legendFormat": "{{err_code}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "description": "Statements that run an INSERT, UPDATE, DELETE, MERGE or TRUNCATE and were refused or failed.",
+      "title": "SQL Write Failures by Error Code",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "bars",
+            "fillOpacity": 70,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 18,
+        "y": 21
+      },
+      "id": 224,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (dataset) (increase(flight_do_put_rows_written{instance=~\"($instances)\"}[$__rate_interval]))",
+          "legendFormat": "{{dataset}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "description": "Rows that arrived over Flight DoPut. A row is counted when its batch arrives, before the write to the dataset completes.",
+      "title": "Flight DoPut Rows Received by Dataset",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      },
       "id": 210,
       "panels": [],
       "title": "\ud83d\udcc8 Data Throughput",
@@ -1142,7 +1540,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 21
+        "y": 28
       },
       "id": 211,
       "options": {
@@ -1249,7 +1647,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 21
+        "y": 28
       },
       "id": 212,
       "options": {
@@ -1289,7 +1687,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 28
+        "y": 35
       },
       "id": 300,
       "panels": [],
@@ -1336,7 +1734,7 @@
         "h": 7,
         "w": 9,
         "x": 0,
-        "y": 29
+        "y": 36
       },
       "id": 302,
       "options": {
@@ -1441,7 +1839,7 @@
         "h": 7,
         "w": 7,
         "x": 9,
-        "y": 29
+        "y": 36
       },
       "id": 304,
       "options": {
@@ -1537,7 +1935,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 29
+        "y": 36
       },
       "id": 305,
       "options": {
@@ -1608,7 +2006,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 36
+        "y": 43
       },
       "id": 303,
       "options": {
@@ -1681,7 +2079,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 36
+        "y": 43
       },
       "id": 306,
       "options": {
@@ -1787,7 +2185,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 36
+        "y": 43
       },
       "id": 919,
       "options": {
@@ -1825,7 +2223,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 43
+        "y": 50
       },
       "id": 400,
       "panels": [],
@@ -1870,7 +2268,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 44
+        "y": 51
       },
       "id": 401,
       "options": {
@@ -1986,7 +2384,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 44
+        "y": 51
       },
       "id": 402,
       "options": {
@@ -2113,7 +2511,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 44
+        "y": 51
       },
       "id": 403,
       "options": {
@@ -2219,7 +2617,7 @@
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 52
+        "y": 59
       },
       "id": 404,
       "options": {
@@ -2314,7 +2712,7 @@
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 52
+        "y": 59
       },
       "id": 405,
       "options": {
@@ -2409,7 +2807,7 @@
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 52
+        "y": 59
       },
       "id": 406,
       "options": {
@@ -2449,7 +2847,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 58
+        "y": 65
       },
       "id": 1000,
       "panels": [],
@@ -2517,7 +2915,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 59
+        "y": 66
       },
       "id": 1001,
       "options": {
@@ -2615,7 +3013,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 59
+        "y": 66
       },
       "id": 1002,
       "options": {
@@ -2712,7 +3110,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 59
+        "y": 66
       },
       "id": 1003,
       "options": {
@@ -2810,7 +3208,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 67
+        "y": 74
       },
       "id": 1004,
       "options": {
@@ -2908,7 +3306,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 67
+        "y": 74
       },
       "id": 1005,
       "options": {
@@ -3006,7 +3404,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 74
+        "y": 81
       },
       "id": 1006,
       "options": {
@@ -3104,7 +3502,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 74
+        "y": 81
       },
       "id": 1007,
       "options": {
@@ -3201,7 +3599,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 74
+        "y": 81
       },
       "id": 1008,
       "options": {
@@ -3244,7 +3642,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 82
+        "y": 89
       },
       "id": 600,
       "panels": [
@@ -3309,7 +3707,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 83
+            "y": 90
           },
           "id": 601,
           "options": {
@@ -3405,7 +3803,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 83
+            "y": 90
           },
           "id": 602,
           "options": {
@@ -3449,7 +3847,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 83
+        "y": 90
       },
       "id": 700,
       "panels": [
@@ -3514,7 +3912,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 91
+            "y": 98
           },
           "id": 701,
           "options": {
@@ -3610,7 +4008,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 91
+            "y": 98
           },
           "id": 702,
           "options": {
@@ -3706,7 +4104,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 91
+            "y": 98
           },
           "id": 703,
           "options": {
@@ -3815,7 +4213,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 98
+            "y": 105
           },
           "id": 704,
           "options": {
@@ -3910,7 +4308,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 98
+            "y": 105
           },
           "id": 705,
           "options": {
@@ -3954,7 +4352,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 84
+        "y": 91
       },
       "id": 906,
       "panels": [
@@ -4023,7 +4421,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 106
+            "y": 113
           },
           "id": 908,
           "options": {
@@ -4120,7 +4518,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 106
+            "y": 113
           },
           "id": 909,
           "options": {
@@ -4162,7 +4560,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 85
+        "y": 92
       },
       "id": 800,
       "panels": [
@@ -4227,7 +4625,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 114
+            "y": 121
           },
           "id": 801,
           "options": {
@@ -4322,7 +4720,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 114
+            "y": 121
           },
           "id": 802,
           "options": {
@@ -4417,7 +4815,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 121
+            "y": 128
           },
           "id": 803,
           "options": {
@@ -4512,7 +4910,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 121
+            "y": 128
           },
           "id": 804,
           "options": {
@@ -4556,7 +4954,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 86
+        "y": 93
       },
       "id": 1100,
       "panels": [
@@ -4621,7 +5019,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 87
+            "y": 94
           },
           "id": 1101,
           "options": {
@@ -4763,7 +5161,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 87
+            "y": 94
           },
           "id": 1102,
           "options": {
@@ -4872,7 +5270,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 87
+            "y": 94
           },
           "id": 1103,
           "options": {
@@ -4983,7 +5381,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 95
+            "y": 102
           },
           "id": 1104,
           "options": {
@@ -5092,7 +5490,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 95
+            "y": 102
           },
           "id": 1105,
           "options": {
@@ -5201,7 +5599,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 95
+            "y": 102
           },
           "id": 1106,
           "options": {
@@ -5259,7 +5657,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 87
+        "y": 94
       },
       "id": 915,
       "panels": [
@@ -5328,7 +5726,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 130
+            "y": 137
           },
           "id": 916,
           "options": {
@@ -5425,7 +5823,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 130
+            "y": 137
           },
           "id": 917,
           "options": {
@@ -5522,7 +5920,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 130
+            "y": 137
           },
           "id": 918,
           "options": {
@@ -5564,7 +5962,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 88
+        "y": 95
       },
       "id": 920,
       "panels": [
@@ -5629,7 +6027,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 138
+            "y": 145
           },
           "id": 921,
           "options": {
@@ -5726,7 +6124,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 138
+            "y": 145
           },
           "id": 922,
           "options": {
@@ -5845,7 +6243,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 146
+            "y": 153
           },
           "id": 923,
           "options": {
@@ -5942,7 +6340,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 146
+            "y": 153
           },
           "id": 924,
           "options": {
@@ -6039,7 +6437,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 146
+            "y": 153
           },
           "id": 925,
           "options": {
@@ -6136,7 +6534,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 154
+            "y": 161
           },
           "id": 926,
           "options": {
@@ -6233,7 +6631,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 154
+            "y": 161
           },
           "id": 927,
           "options": {
@@ -6330,7 +6728,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 154
+            "y": 161
           },
           "id": 928,
           "options": {
@@ -6387,7 +6785,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 89
+        "y": 96
       },
       "id": 914,
       "panels": [
@@ -6455,7 +6853,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 162
+            "y": 169
           },
           "id": 910,
           "options": {
@@ -6553,7 +6951,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 162
+            "y": 169
           },
           "id": 911,
           "options": {
@@ -6651,7 +7049,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 170
+            "y": 177
           },
           "id": 912,
           "options": {
@@ -6749,7 +7147,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 170
+            "y": 177
           },
           "id": 913,
           "options": {
@@ -6792,7 +7190,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 90
+        "y": 97
       },
       "id": 900,
       "panels": [
@@ -6856,7 +7254,7 @@
             "h": 7,
             "w": 8,
             "x": 0,
-            "y": 361
+            "y": 368
           },
           "id": 901,
           "options": {
@@ -6951,7 +7349,7 @@
             "h": 7,
             "w": 8,
             "x": 8,
-            "y": 361
+            "y": 368
           },
           "id": 902,
           "options": {
@@ -7046,7 +7444,7 @@
             "h": 7,
             "w": 8,
             "x": 16,
-            "y": 361
+            "y": 368
           },
           "id": 903,
           "options": {
@@ -7141,7 +7539,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 368
+            "y": 375
           },
           "id": 904,
           "options": {
@@ -7268,7 +7666,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 368
+            "y": 375
           },
           "id": 905,
           "options": {
@@ -7301,6 +7699,115 @@
           ],
           "title": "Worker Panics",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "State of each catalog on each instance. A catalog whose source cannot be reached stays in Error while Spice retries it.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "custom": {
+                "fillOpacity": 70,
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineWidth": 0,
+                "spanNulls": false
+              },
+              "mappings": [
+                {
+                  "options": {
+                    "0": {
+                      "color": "blue",
+                      "index": 0,
+                      "text": "Initializing"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "Ready"
+                    },
+                    "2": {
+                      "color": "gray",
+                      "index": 2,
+                      "text": "Disabled"
+                    },
+                    "3": {
+                      "color": "red",
+                      "index": 3,
+                      "text": "Error"
+                    },
+                    "4": {
+                      "color": "yellow",
+                      "index": 4,
+                      "text": "Refreshing"
+                    },
+                    "5": {
+                      "color": "orange",
+                      "index": 5,
+                      "text": "ShuttingDown"
+                    }
+                  },
+                  "type": "value"
+                }
+              ],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "text"
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 382
+          },
+          "id": 907,
+          "options": {
+            "alignValue": "left",
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "mergeValues": true,
+            "rowHeight": 0.9,
+            "showValue": "auto",
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "max by (catalog, instance) (catalog_load_state{instance=~\"($instances)\"})",
+              "legendFormat": "{{catalog}} ({{instance}})",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Catalog Load State",
+          "type": "state-timeline"
         }
       ],
       "title": "\ud83d\udd04 Resource Loading",

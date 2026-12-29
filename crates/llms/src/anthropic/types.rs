@@ -523,6 +523,7 @@ pub enum ToolChoiceType {
     Auto,
     Any,
     Tool,
+    None,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -531,7 +532,9 @@ pub struct ToolChoiceParam {
     pub choice_type: ToolChoiceType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    pub disable_parallel_tool_use: bool,
+    /// `None` for [`ToolChoiceType::None`], which Anthropic accepts no other field with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_parallel_tool_use: Option<bool>,
 }
 
 impl ToolChoiceParam {
@@ -539,7 +542,7 @@ impl ToolChoiceParam {
         Self {
             choice_type: ToolChoiceType::Auto,
             name: None,
-            disable_parallel_tool_use,
+            disable_parallel_tool_use: Some(disable_parallel_tool_use),
         }
     }
 
@@ -547,7 +550,7 @@ impl ToolChoiceParam {
         Self {
             choice_type: ToolChoiceType::Any,
             name: None,
-            disable_parallel_tool_use,
+            disable_parallel_tool_use: Some(disable_parallel_tool_use),
         }
     }
 
@@ -555,7 +558,15 @@ impl ToolChoiceParam {
         Self {
             choice_type: ToolChoiceType::Tool,
             name: Some(name),
-            disable_parallel_tool_use,
+            disable_parallel_tool_use: Some(disable_parallel_tool_use),
+        }
+    }
+
+    pub fn none() -> Self {
+        Self {
+            choice_type: ToolChoiceType::None,
+            name: None,
+            disable_parallel_tool_use: None,
         }
     }
 }

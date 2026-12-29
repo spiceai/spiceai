@@ -236,7 +236,7 @@ fn make_dataset(
         ..Acceleration::default()
     };
     if let Some(dir) = partitioned_in {
-        acceleration.mode = Mode::File;
+        acceleration.mode = Some(Mode::File);
         acceleration.partition_by = vec![PartitionedBy {
             name: "bucket".to_string(),
             expression: format!("bucket(4, {})", ds.primary_key),
@@ -1052,7 +1052,7 @@ fn snapshot_dataset(port: usize, mode: Mode, dir: &Path) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".into()),
-        mode,
+        mode: Some(mode),
         refresh_mode: Some(RefreshMode::Changes),
         primary_key: Some("(tenant, id)".into()),
         params: Some(Params::from_string_map(HashMap::from([

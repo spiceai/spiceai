@@ -261,7 +261,7 @@ fn readers(table_root: &Path, change: Change) -> anyhow::Result<(Vec<Dataset>, V
     cayenne.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: spicepod::acceleration::Mode::Memory,
+        mode: Some(spicepod::acceleration::Mode::Memory),
         ..Acceleration::default()
     });
     let datasets = vec![

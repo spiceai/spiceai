@@ -37,16 +37,6 @@
       "group": "cayenne"
     }
   ],
-  "cayenne-keyless-transaction-restart": [
-    {
-      "run": "cayenne-keyless-transaction-restart",
-      "who": "sqlite",
-      "key": "query: SELECT id, body FROM notes ORDER BY id #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
-      "group": "cayenne"
-    }
-  ],
   "cayenne-partition-key-move": [
     {
       "run": "cayenne-partition-key-move",
@@ -253,7 +243,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #9",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -261,7 +251,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #10",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -269,7 +259,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #11",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1003, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1008, actual: 1009 }",
       "group": "cayenne"
     },
     {
@@ -277,7 +267,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT region) AS r FROM ev",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"s\", row_number: 1, expected: \"\\\"1500536\\\"\", actual: \"\\\"1500540\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1008\\\"\", actual: \"\\\"1009\\\"\" }",
       "group": "cayenne"
     },
     {
@@ -285,7 +275,7 @@
       "who": "upsert-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #12",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1005, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1011, actual: 1012 }",
       "group": "cayenne"
     },
     {
@@ -341,7 +331,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #9",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -349,7 +339,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #10",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -357,7 +347,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #11",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1003, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1008, actual: 1009 }",
       "group": "cayenne"
     },
     {
@@ -365,7 +355,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT region) AS r FROM ev",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"s\", row_number: 1, expected: \"\\\"1500536\\\"\", actual: \"\\\"1500540\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1008\\\"\", actual: \"\\\"1009\\\"\" }",
       "group": "cayenne"
     },
     {
@@ -373,7 +363,7 @@
       "who": "drop-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #12",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1005, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1011, actual: 1012 }",
       "group": "cayenne"
     },
     {
@@ -429,7 +419,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #9",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -437,7 +427,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #10",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 3, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 8, actual: 9 }",
       "group": "cayenne"
     },
     {
@@ -445,7 +435,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #11",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1003, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1008, actual: 1009 }",
       "group": "cayenne"
     },
     {
@@ -453,7 +443,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT region) AS r FROM ev",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"s\", row_number: 1, expected: \"\\\"1500536\\\"\", actual: \"\\\"1500540\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1008\\\"\", actual: \"\\\"1009\\\"\" }",
       "group": "cayenne"
     },
     {
@@ -461,7 +451,7 @@
       "who": "keep-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #12",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1005, expected: \"\\\"3\\\"\", actual: \"\\\"4\\\"\" }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1011, actual: 1012 }",
       "group": "cayenne"
     },
     {
@@ -470,54 +460,6 @@
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #13",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: RowCountMismatch { expected: 511, actual: 512 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #9",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 11, actual: 15 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #10",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 11, actual: 15 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #11",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1011, actual: 1018 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT region) AS r FROM ev",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"1011\\\"\", actual: \"\\\"1018\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #12",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1014, actual: 1021 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-writes-known[layout=partitioned,mode=file,policy=none]",
-      "who": "none-partitioned",
-      "key": "query: SELECT id, region, name, v, f, ts FROM ev #13",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 514, actual: 521 }",
       "group": "cayenne"
     },
     {
@@ -533,7 +475,7 @@
       "who": "none-partitioned",
       "key": "query: SELECT count(*) AS n FROM ev",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"521\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"514\\\"\" }",
       "group": "cayenne"
     },
     {
@@ -541,7 +483,7 @@
       "who": "none-partitioned",
       "key": "query: SELECT id, region, name, v, f, ts FROM ev #14",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 688 }",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 515 }",
       "group": "cayenne"
     },
     {
@@ -1285,47 +1227,129 @@
       "group": "cayenne"
     }
   ],
-  "object-native-data-file-damage": [
+  "object-native-writer-paused-in-publication": [
     {
-      "run": "object-native-data-file-damage",
-      "who": "local",
-      "key": "query: SELECT * FROM facts #2",
-      "kind": "error",
-      "signature": "the query succeeded, but the script expected an error:",
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "query: SELECT count(*) AS n FROM orders WHERE o_id BETWEEN 5001 AND 5100",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"0\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "assert-status: {\"dataset\":\"orders\",\"fields\":{\"writer\":\"${instances.b.id}\"}}",
+      "kind": "status",
+      "signature": "expected `writer` to be '<instance>', saw {\"acceleration_enabled\":true,\"from\":\"postgres:public.orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"}",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"holds its writer lease but could not take the dataset over\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "with": {
+        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/head': local writes remained busy\"]}",
+        "capture": "(?m)^ +(\\S+Z .*)$",
+        "cause-capture": "(?m)^ +(\\S+Z .*)$"
+      }
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_head]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/head': local writes remained busy\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "query: SELECT count(*) AS n FROM orders WHERE o_id BETWEEN 5001 AND 5100",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"100\\\"\", actual: \"\\\"0\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "assert-status: {\"dataset\":\"orders\",\"fields\":{\"writer\":\"${instances.b.id}\"}}",
+      "kind": "status",
+      "signature": "expected `writer` to be '<instance>', saw {\"acceleration_enabled\":true,\"from\":\"postgres:public.orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"}",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"holds its writer lease but could not take the dataset over\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "with": {
+        "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/[^/]*': local writes remained busy\"]}",
+        "capture": "(?m)^ +(\\S+Z .*)$",
+        "cause-capture": "(?m)^ +(\\S+Z .*)$"
+      }
+    },
+    {
+      "run": "object-native-writer-paused-in-publication[paused=holding_timestamps]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":[\"could not take the dataset over.*/orders-[^/]*/[^/]*': local writes remained busy\"]}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
       "group": "cayenne"
     }
   ],
-  "cayenne-full-refresh-repeated-keys": [
+  "file-parquet-uuid-acceleration": [
     {
-      "run": "cayenne-full-refresh-repeated-keys",
-      "who": "default",
-      "key": "query: SELECT id, val FROM items ORDER BY id #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"val\", row_number: 2, expected: \"\\\"-1\\\"\", actual: \"\\\"1\\\"\" }",
+      "run": "file-parquet-uuid-acceleration",
+      "who": "dataset-setting",
+      "key": "assert-status: {\"dataset\":\"ids\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=false message=Not served: waits for its source because it uses the `file` connector. Cause: Failed to initialize data connector: Failed to load the dataset ids (file). Unsupp…",
       "group": "cayenne"
     },
     {
-      "run": "cayenne-full-refresh-repeated-keys",
-      "who": "default",
-      "key": "assert-log: {\"lacks\":[\"stopped accepting changes\",\"deletion vector id .* is new\"]}",
-      "kind": "other",
-      "signature": "2 log problems in <path>",
+      "run": "file-parquet-uuid-acceleration",
+      "who": "dataset-setting",
+      "key": "query: SELECT \"Id\", t_uuid IS NULL AS z FROM ids ORDER BY \"Id\"",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.ids' not found: table 'spice.public.ids' not found",
       "group": "cayenne"
     },
     {
-      "run": "cayenne-full-refresh-repeated-keys",
-      "who": "one-cpu",
-      "key": "query: SELECT id, val FROM items ORDER BY id #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"val\", row_number: 2, expected: \"\\\"-1\\\"\", actual: \"\\\"1\\\"\" }",
+      "run": "file-parquet-uuid-acceleration",
+      "who": "dataset-setting",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT t_uuid) AS d FROM ids",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.ids' not found: table 'spice.public.ids' not found",
       "group": "cayenne"
     },
     {
-      "run": "cayenne-full-refresh-repeated-keys",
-      "who": "one-cpu",
-      "key": "assert-log: {\"lacks\":[\"stopped accepting changes\",\"deletion vector id .* is new\"]}",
-      "kind": "other",
-      "signature": "2 log problems in <path>",
+      "run": "file-parquet-uuid-acceleration",
+      "who": "cayenne-setting",
+      "key": "assert-status: {\"dataset\":\"ids\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Arrow error: Cast error: Casting from FixedSizeBinary(16) to Utf8 not supported. Ensure the datase…",
+      "group": "cayenne"
+    },
+    {
+      "run": "file-parquet-uuid-acceleration",
+      "who": "cayenne-setting",
+      "key": "query: SELECT \"Id\", t_uuid IS NULL AS z FROM ids ORDER BY \"Id\"",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for ids: Acceleration not ready; loading initial data for ids",
+      "group": "cayenne"
+    },
+    {
+      "run": "file-parquet-uuid-acceleration",
+      "who": "cayenne-setting",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT t_uuid) AS d FROM ids",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for ids: Acceleration not ready; loading initial data for ids",
       "group": "cayenne"
     }
   ]

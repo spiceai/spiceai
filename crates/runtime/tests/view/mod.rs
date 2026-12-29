@@ -51,7 +51,7 @@ async fn accelerated_view_cayenne() -> Result<(), anyhow::Error> {
                 params: get_params(&Mode::File, Some(db_path.display().to_string()), "cayenne"),
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 ..Acceleration::default()
             });
@@ -1088,7 +1088,7 @@ async fn test_view_follows_a_replaced_or_removed_dataset() -> Result<(), anyhow:
                 dataset.acceleration = Some(Acceleration {
                     enabled: true,
                     engine: Some("cayenne".to_string()),
-                    mode: spicepod::acceleration::Mode::Memory,
+                    mode: Some(spicepod::acceleration::Mode::Memory),
                     refresh_mode: Some(RefreshMode::Full),
                     ..Acceleration::default()
                 });

@@ -1,0 +1,306 @@
+name: zero-data-retention
+duration: 30s
+description: >
+  With `runtime.zero_data_retention: enabled`, the runtime keeps no request content. A
+  canary goes in through SQL and through chat, and the provider answers with a
+  canary of its own. At `-vv`, neither canary reaches runtime.task_history or
+  the log. The request to the provider carries `store: false`, a client that
+  asks for `store: true` gets HTTP 400 and the provider never sees it, and
+  `/metrics` reports the mode. A provider error that quotes the request
+  reaches the client, with and without streaming and from `ai()` in SQL, and
+  not the log or task history. Nor does a response body the OpenAI client
+  cannot parse. A tool-using model's next turn reaches the provider without the
+  earlier turn's tool call and result, which zero retention does not keep. The
+  same steps in standard mode, which keeps output, find each canary, which
+  proves that the checks can see them. A hosted model or remote MCP tool
+  without `params.zero_data_retention: true`, a memory dataset and query error
+  logging each stop the runtime at load with an error that names the fix. A
+  mock server stands in for the provider.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: zero-data-retention
+  runtime:
+    zero_data_retention: enabled
+  models:
+    - from: openai:gpt-4o-mini
+      name: m
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, zero_data_retention: true }
+    - from: openai:gpt-4o-mini
+      name: t
+      params: { endpoint: '${sources.api.url}/t/v1', openai_api_key: test, tools: auto, zero_data_retention: true }
+  embeddings:
+    - from: openai:spice-test-embed
+      name: dense
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, zero_data_retention: true }
+  rerankers:
+    - from: '${sources.api.url}/rerank'
+      name: ranker
+      params: { zero_data_retention: true }
+
+defaults:
+  spiced-args: [-vv]
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/embeddings
+          headers: { content-type: application/json }
+          body: '{"object":"list","data":[{"object":"embedding","embedding":[0.125,0.5,0.25],"index":0}],"model":"spice-test-embed","usage":{"prompt_tokens":1,"total_tokens":1}}'
+        - |
+          path: /rerank
+          headers: { content-type: application/json }
+          body: '{"results":[{"index":0,"relevance_score":1.0}]}'
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"zdr-canary-output"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /t/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c-done","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - start: {}
+  - assert-log:
+      contains:
+        - 'Zero data retention: enabled\. Task history, traces, logs, and caches keep no request content\.'
+        - 'runtime\.zero_data_retention is enabled, so no log line below INFO is written\.'
+        - 'Embedding Model dense ready'
+        - 'Reranker Model ranker ready'
+      lacks:
+        - 'Ignoring parameter `zero_data_retention`'
+  - wait-metric: { name: data_retention_info, labels: { mode: zero }, above: 0, timeout: 30s }
+
+  - spice-exec: SELECT 'zdr-canary-sql' AS c
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "zdr-canary-prompt"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: zdr-canary-output }
+  - source-query: { api: json /v1/chat/completions /store last }
+    expect: { rows: [['[false]']] }
+  - source-query: { api: json /v1/chat/completions /messages/0/content last }
+    expect: { rows: [['["zdr-canary-prompt"]']] }
+
+  # A provider error that quotes the request. The client gets it, and the log and task history do not.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Content not allowed: zdr-canary-echo","type":"invalid_request_error","param":"messages","code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "zdr-canary-prompt"}]}'
+    expect:
+      body-contains: zdr-canary-echo
+
+  # The same error on a streamed request: the log keeps no part of it either.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Content not allowed: zdr-canary-echo-stream","type":"invalid_request_error","param":"messages","code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "zdr-canary-prompt"}]}'
+    expect:
+      status: 400
+      body-contains: zdr-canary-echo-stream
+      body-lacks: zdr-canary-prompt
+  - source-query: { api: json /v1/chat/completions /stream last }
+    expect: { rows: [['[true]']] }
+
+  # Refused before it reaches the provider: the last request the provider saw is still the one above.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "store": true, "messages": [{"role": "user", "content": "zdr-canary-stored"}]}'
+    expect:
+      status: 400
+      body-contains: 'The runtime refuses store: true, because runtime.zero_data_retention is enabled.'
+  - source-query: { api: json /v1/chat/completions /messages/0/content last }
+    expect: { rows: [['["zdr-canary-prompt"]']] }
+
+  # `ai()` with a provider error that quotes the prompt: the query fails, and the log keeps no part of it.
+  - source-exec:
+      api:
+        - &ai-error |
+          path: /v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Content not allowed: zdr-canary-ai-echo","type":"invalid_request_error","param":"messages","code":null}}'
+  - query: SELECT ai('zdr-canary-ai', 'm') AS a
+    expect-error: true
+
+  # A body the OpenAI client cannot parse, which it logs itself.
+  - source-exec:
+      api:
+        - &unparsed |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"c2","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":"zdr-canary-unparsed"}'
+  - http: &chat-request
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "zdr-canary-prompt"}]}'
+    expect:
+      body-lacks: zdr-canary-output
+
+  # Turn 1 of a tool-using model calls `sql`, then answers. Turn 2 reaches the provider without that call.
+  - source-exec:
+      api:
+        - &tool-call |
+          path: /t/v1/chat/completions
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"c-tool","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_sql_1","type":"function","function":{"name":"sql","arguments":"{\"query\": \"SELECT 1 AS n\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10}}'
+  - http: &tool-turn-1
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "t", "messages": [{"role": "user", "content": "How many?"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: done }
+  - source-query: { api: json /t/v1/chat/completions /messages/*/role last }
+    expect: { rows: [['["system","user","assistant","tool"]']] }
+  - http: &tool-turn-2
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "t", "messages": [{"role": "user", "content": "How many?"}, {"role": "assistant", "content": "done"}, {"role": "user", "content": "And now?"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: done }
+  - source-query: { api: json /t/v1/chat/completions /messages/*/role last }
+    expect: { rows: [['["system","user","assistant","user"]']] }
+
+  # The rows exist, the two failed chats among them, and none of them keeps a canary.
+  - query: SELECT task FROM runtime.task_history WHERE task IN ('ai_chat', 'sql_query') GROUP BY task ORDER BY task
+    expect: { rows: [[ai_chat], [sql_query]] }
+    eventually: 30s
+  - query: SELECT count(*) >= 2 AS failed_chats FROM runtime.task_history WHERE task = 'ai_chat' AND error_message IS NOT NULL
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: >-
+      SELECT count(*) AS kept FROM runtime.task_history
+      WHERE strpos(concat(input, captured_output, error_message, array_to_string(map_values(labels), ' ')), 'zdr-canary') > 0
+    expect: { rows: [['0']] }
+  - assert-log:
+      lacks: ['zdr-canary']
+
+  # Standard mode, keeping output: the same chat, error and SQL steps, and the checks find each canary.
+  - restart:
+      patch:
+        spicepod: { runtime: { zero_data_retention: disabled, task_history: { captured_output: truncated } } }
+  - spice-exec: SELECT 'zdr-canary-sql' AS c
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "zdr-canary-prompt"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: zdr-canary-output }
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Content not allowed: zdr-canary-echo","type":"invalid_request_error","param":"messages","code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "zdr-canary-prompt"}]}'
+    expect:
+      body-contains: zdr-canary-echo
+  - source-exec: { api: [*ai-error] }
+  - query: SELECT ai('zdr-canary-ai', 'm') AS a
+    expect-error: true
+  - source-exec: { api: [*unparsed] }
+  - http: *chat-request
+    expect:
+      body-lacks: zdr-canary-output
+  - source-exec: { api: [*tool-call] }
+  - http: *tool-turn-1
+    expect:
+      status: 200
+  - http: *tool-turn-2
+    expect:
+      status: 200
+  - source-query: { api: json /t/v1/chat/completions /messages/*/role last }
+    expect: { rows: [['["system","user","assistant","tool","assistant","user"]']] }
+  - query: SELECT count(*) > 0 AS kept FROM runtime.task_history WHERE strpos(input, 'zdr-canary-sql') > 0
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: SELECT count(*) > 0 AS kept FROM runtime.task_history WHERE task = 'ai_chat' AND strpos(input, 'zdr-canary-prompt') > 0
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - query: SELECT count(*) > 0 AS kept FROM runtime.task_history WHERE task = 'ai_chat' AND strpos(captured_output, 'zdr-canary-output') > 0
+    expect: { rows: [['true']] }
+    eventually: 30s
+  - assert-log:
+      contains: ['zdr-canary-sql', 'zdr-canary-echo', 'zdr-canary-ai-echo', 'zdr-canary-unparsed']
+  - stop: {}
+
+  # Configuration that would send or keep content stops the runtime at load.
+  - start:
+      patch:
+        spicepod:
+          runtime: { zero_data_retention: enabled, task_history: { captured_output: none } }
+          models:
+            - from: openai:gpt-4o-mini
+              name: m
+              params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+      exits: "Model 'm' sends requests to openai, and runtime\\.zero_data_retention is enabled\\. Set params\\.zero_data_retention: true on 'm'"
+  - start:
+      patch:
+        spicepod:
+          models:
+            - from: openai:gpt-4o-mini
+              name: m
+              params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, zero_data_retention: true }
+          datasets:
+            - from: memory:store
+              name: mem
+      exits: "Dataset 'mem' is a memory store, and runtime\\.zero_data_retention is enabled\\. The memory tool keeps model output in this dataset\\. Remove the dataset\\."
+  - start:
+      patch:
+        spicepod:
+          tools:
+            - from: mcp:https://tickets.example.com/mcp
+              name: tickets
+      exits: "Tool 'tickets' sends the model's tool arguments to a remote MCP server, and runtime\\.zero_data_retention is enabled\\."
+  - start:
+      patch:
+        spicepod:
+          runtime: { query: { log_errors: execution } }
+      exits: "runtime\\.zero_data_retention is enabled, which does not allow runtime\\.query\\.log_errors: execution\\. Remove log_errors, or set it to none\\."

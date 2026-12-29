@@ -728,7 +728,6 @@ impl CayenneAccelerator {
                     } else {
                         Access::Leased(LeaseSettings::default())
                     },
-                    checkpoint_page_uploads: checkpoint_page_uploads(&location.location),
                     ..NativeCatalogConfig::default()
                 };
                 let (opened, data_store) = if let Some((check, copy_of)) = replica {
@@ -1343,18 +1342,6 @@ pub(super) fn object_native_location(source: &dyn AccelerationSource) -> Result<
     })
 }
 
-/// How many of a checkpoint's pages the catalog at `location` uploads at once:
-/// fewer to a local directory, whose durable writes the device takes one at a
-/// time, than to an object store.
-fn checkpoint_page_uploads(location: &str) -> usize {
-    let local = url::Url::parse(location).is_ok_and(|location| location.scheme() == "file");
-    if local {
-        cayenne::metastore::object_native::LOCAL_CHECKPOINT_PAGE_UPLOADS
-    } else {
-        cayenne::metastore::object_native::NativeCatalogConfig::default().checkpoint_page_uploads
-    }
-}
-
 /// Reuse the failed request so a dataset does not spend another client retry
 /// interval trying to diagnose the same outage.
 pub(super) fn check_failure(location: &str, error: &CheckError) -> Error {
@@ -1412,7 +1399,17 @@ fn open_failure(
     match problem {
         Some((problem, cause)) => Error::StateLocationUnusable {
             message: state_location_unusable_message(location, problem, &cause),
-            source,
+            // The store answered with a problem to correct, which a generic store error
+            // does not show: a caller that classifies the source would retry it as an
+            // outage. Expired credentials do keep their error, so that a load is retried
+            // until the identity refreshes them.
+            source: if problem != StateLocationProblem::ExpiredCredentials
+                && runtime_acceleration::is_transient_object_store_failure(source.as_ref())
+            {
+                cause.into()
+            } else {
+                source
+            },
         },
         None => Error::AccelerationInitializationFailed { source },
     }
@@ -1432,6 +1429,9 @@ enum StateLocationProblem {
     /// The location rejected the credentials `runtime.state.params` give: a wrong or
     /// expired key, or a bad signature.
     RejectedCredentials,
+    /// The credentials expired, which the identity `runtime.state.params` select may
+    /// correct by itself when it refreshes them.
+    ExpiredCredentials,
     /// The location accepted the credentials but denied the identity access to it, as a
     /// bucket policy, IAM policy or KMS key can.
     AccessDenied,
@@ -1451,10 +1451,12 @@ const MISSING_BUCKET_CODES: &[&str] = &["NoSuchBucket", "ContainerNotFound"];
 const REJECTED_CREDENTIALS_CODES: &[&str] = &[
     "SignatureDoesNotMatch",
     "InvalidAccessKeyId",
-    "ExpiredToken",
     "InvalidToken",
     "AuthenticationFailed",
 ];
+
+/// The error codes an object store answers when temporary credentials have expired.
+const EXPIRED_CREDENTIALS_CODES: &[&str] = &["ExpiredToken"];
 
 /// The error codes an object store answers when it denies an identity access.
 const ACCESS_DENIED_CODES: &[&str] = &["AccessDenied", "AuthorizationPermissionMismatch"];
@@ -1473,6 +1475,8 @@ fn problem_named_in(text: &str) -> Option<StateLocationProblem> {
         Some(StateLocationProblem::MissingBucket)
     } else if names(REJECTED_CREDENTIALS_CODES) {
         Some(StateLocationProblem::RejectedCredentials)
+    } else if names(EXPIRED_CREDENTIALS_CODES) {
+        Some(StateLocationProblem::ExpiredCredentials)
     } else if names(ACCESS_DENIED_CODES) {
         Some(StateLocationProblem::AccessDenied)
     } else {
@@ -1511,14 +1515,19 @@ fn state_location_problem(
                 object_store::Error::PermissionDenied { .. } => {
                     Some(problem_named_in(&answer).unwrap_or(StateLocationProblem::RefusedRequest))
                 }
+                // The client reports a refusal without an error kind of its own, such as
+                // S3's 400 for an expired token, as a generic error.
+                object_store::Error::Generic { .. } => problem_named_in(&answer),
                 _ => problem_named_in(&answer)
                     .filter(|problem| *problem == StateLocationProblem::MissingBucket),
             };
             return problem.map(|problem| (problem, text));
         }
-        // The probe that checks the store keeps the store's answer only as text.
-        if let Some(object_store_occ::headlog::Error::UnsuitableStore { reason }) =
-            error.downcast_ref::<object_store_occ::headlog::Error>()
+        // The probe that checks the store puts the store's answer in its text.
+        if let Some(
+            object_store_occ::headlog::Error::UnsuitableStore { reason }
+            | object_store_occ::headlog::Error::UnconfirmedStore { reason, .. },
+        ) = error.downcast_ref::<object_store_occ::headlog::Error>()
         {
             return problem_named_in(&answer_in(reason)).map(|problem| (problem, reason.clone()));
         }
@@ -1583,7 +1592,7 @@ fn state_location_unusable_message(
                 ),
             )
         }
-        StateLocationProblem::RejectedCredentials => (
+        StateLocationProblem::RejectedCredentials | StateLocationProblem::ExpiredCredentials => (
             "the location rejected the credentials in `runtime.state.params`".to_string(),
             if location.starts_with("s3://") || location.starts_with("s3a://") {
                 "Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`.".to_string()
@@ -1722,25 +1731,86 @@ fn ignored_obsolete_param_message(dataset: &str, param: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A catalog in a local directory uploads few checkpoint pages at once, on
-    /// either form of a `file` location; one in an object store keeps the
-    /// catalog's default.
+    /// The load retries an open whose probe lost the store, and reports one whose probe
+    /// found the store unsuitable, or was refused, at once.
     #[test]
-    fn a_local_location_uploads_few_checkpoint_pages_at_once() {
-        let object_store = cayenne::metastore::object_native::NativeCatalogConfig::default()
-            .checkpoint_page_uploads;
-        assert_eq!(object_store, 32);
-        for (location, expected) in [
-            ("file:///var/lib/spice/state/", 2),
-            ("file://localhost/var/lib/spice/state", 2),
-            ("s3://bucket/state/", object_store),
+    fn an_open_whose_probe_lost_the_store_is_retried() {
+        use object_store_occ::headlog::Error as HeadLogError;
+
+        let reason = "could not confirm that the store enforces conditional writes: an update at the current version failed with: connection reset";
+        let unconfirmed = |source| HeadLogError::UnconfirmedStore {
+            reason: reason.to_string(),
+            source,
+        };
+        for (error, expected, retried) in [
             (
-                "abfss://container@account.dfs.core.windows.net/state/",
-                object_store,
+                unconfirmed(object_store::Error::Generic {
+                    store: "S3",
+                    source: "connection reset".into(),
+                }),
+                format!("Acceleration initialization failed: Invalid operation: {reason}"),
+                true,
             ),
-            ("gs://bucket/state/", object_store),
+            (
+                unconfirmed(object_store::Error::NotFound {
+                    path: "state/cayenne/v1/catalog/.probe".to_string(),
+                    source: "404 Not Found".into(),
+                }),
+                format!("Acceleration initialization failed: Invalid operation: {reason}"),
+                false,
+            ),
+            (
+                HeadLogError::UnsuitableStore {
+                    reason: "the store does not support conditional writes".to_string(),
+                },
+                "Acceleration initialization failed: Invalid operation: the store does not support conditional writes".to_string(),
+                false,
+            ),
         ] {
-            assert_eq!(checkpoint_page_uploads(location), expected, "{location}");
+            let error = open_failure(
+                "s3://bucket/state/",
+                false,
+                cayenne::CatalogError::InvalidOperationCausedBy {
+                    source: Box::new(error),
+                },
+            );
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                runtime_acceleration::is_transient_object_store_failure(&error),
+                retried,
+                "{expected}"
+            );
+        }
+
+        // S3 answers a token it rejects with a 400, which the store client reports as a
+        // generic error. The answer names a setting to correct, so it is not retried,
+        // unless the token expired: the identity may refresh it.
+        for (code, retried) in [("InvalidToken", false), ("ExpiredToken", true)] {
+            let answer = format!("400 Bad Request: <Code>{code}</Code>");
+            let error = open_failure(
+                "s3://bucket/state/",
+                false,
+                cayenne::CatalogError::InvalidOperationCausedBy {
+                    source: Box::new(HeadLogError::UnconfirmedStore {
+                        reason: format!("could not write a probe object: {answer}"),
+                        source: object_store::Error::Generic {
+                            store: "S3",
+                            source: answer.into(),
+                        },
+                    }),
+                },
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("the location rejected the credentials in `runtime.state.params`"),
+                "{error}"
+            );
+            assert_eq!(
+                runtime_acceleration::is_transient_object_store_failure(&error),
+                retried,
+                "{error}"
+            );
         }
     }
 
@@ -2362,7 +2432,9 @@ mod replica_open_tests {
         ));
     }
 
-    fn failed_attempts() -> [(String, object_store::Error); 3] {
+    /// Failed attempts of the startup check: what a dataset reports for each, and whether
+    /// its load retries it.
+    fn failed_attempts() -> [(String, object_store::Error, bool); 6] {
         let missing = object_store::Error::NotFound {
             path: "state/_spice/probe".into(),
             source: "404 Not Found: <Code>NoSuchBucket</Code>".into(),
@@ -2371,6 +2443,15 @@ mod replica_open_tests {
             path: "state/_spice/format.json".into(),
             source: "403 Forbidden: <Code>SignatureDoesNotMatch</Code>".into(),
         };
+        // S3 answers a token it rejects with a 400, which the store client reports as a
+        // generic error, as it does an outage. An expired one can be refreshed.
+        let refused = |code: &str| object_store::Error::Generic {
+            store: "S3",
+            source: format!("400 Bad Request: <Code>{code}</Code>").into(),
+        };
+        let expired = refused("ExpiredToken");
+        let invalid = refused("InvalidToken");
+        let no_bucket = refused("NoSuchBucket");
         let down = object_store::Error::Generic {
             store: "S3",
             source: "connection refused".into(),
@@ -2381,17 +2462,41 @@ mod replica_open_tests {
                     "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: its bucket 'bucket' does not exist, so datasets accelerated there cannot load. Create the bucket, or set `runtime.state.location` to a location in a bucket that exists. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {missing}"
                 ),
                 missing,
+                false,
             ),
             (
                 format!(
                     "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {denied}"
                 ),
                 denied,
+                false,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {expired}"
+                ),
+                expired,
+                true,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {invalid}"
+                ),
+                invalid,
+                false,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: its bucket 'bucket' does not exist, so datasets accelerated there cannot load. Create the bucket, or set `runtime.state.location` to a location in a bucket that exists. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {no_bucket}"
+                ),
+                no_bucket,
+                false,
             ),
             (
                 "Acceleration initialization failed: Generic S3 error: connection refused"
                     .to_string(),
                 down,
+                true,
             ),
         ]
     }
@@ -2402,7 +2507,7 @@ mod replica_open_tests {
         let check = StateLocationCheck::new("s3://bucket/state/");
         let dataset = source(directory.path(), "orders", &check);
         let accelerator = CayenneAccelerator::new();
-        for (expected, error) in failed_attempts() {
+        for (expected, error, _) in failed_attempts() {
             check.retrying(CheckError::Store {
                 cause: format!("failed check: {error}"),
                 source: Arc::new(error),
@@ -2426,8 +2531,7 @@ mod replica_open_tests {
         let check = StateLocationCheck::new("s3://bucket/state/");
         let dataset = source(directory.path(), "orders", &check);
         let location = object_native_location(&dataset).expect("shared location");
-        for (expected, error) in failed_attempts() {
-            let outage = matches!(error, object_store::Error::Generic { .. });
+        for (expected, error, outage) in failed_attempts() {
             check.retrying(CheckError::Store {
                 cause: format!("failed check: {error}"),
                 source: Arc::new(error),

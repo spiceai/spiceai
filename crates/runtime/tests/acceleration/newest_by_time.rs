@@ -125,7 +125,7 @@ async fn load_with(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: mode.clone(),
+        mode: Some(mode.clone()),
         refresh_mode: Some(refresh),
         refresh_append_overlap: Some("7d".to_string()),
         params: (!params.is_empty()).then(|| Params::from_string_map(params)),
@@ -637,7 +637,7 @@ async fn a_synchronized_child_keeps_the_same_versions_as_its_parent() {
             parent.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Full),
                 params: Some(Params::from_string_map(
                     [
