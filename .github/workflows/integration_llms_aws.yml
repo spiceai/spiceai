@@ -250,7 +250,7 @@ jobs:
             exit 1
           fi
 
-          # xAI answers HTTP 402 to every request of an account without credit, so its tests cannot
+          # xAI answers HTTP 402 to a valid request of an account without credit, so its tests cannot
           # run then: skip them and say so. Any other answer, or none, leaves them in the run, and so
           # does a run of xAI alone, which would test nothing. The key goes in through stdin, because
           # a process list shows arguments.
