@@ -1,5 +1,5 @@
 name: refresh-search-cache-window
-duration: 10s
+duration: 2s
 description: >
   A refresh never lets the search results cache answer with a result read
   before it. Once the refreshed rows are readable, a `/v1/search` cached before

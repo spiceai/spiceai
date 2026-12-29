@@ -1,5 +1,5 @@
 name: cdc-search-cache-window
-duration: 9s
+duration: 6s
 description: >
   Applying a change from the source never lets the search results cache answer
   with a result read before the change. Once a changed row is readable through

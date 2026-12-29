@@ -1,5 +1,5 @@
 name: refresh-search-cache-slow-source
-duration: 42s
+duration: 41s
 description: >
   A refresh keeps its dataset out of the search results cache only while it
   publishes, not while it reads its source. The source takes half a second for
