@@ -515,11 +515,14 @@ fn reopen_once_acted_on(
         // unreadable one commit first. One log holds the directory at a time, so this one
         // closes before the next opens.
         let mut committed = log.committed.subscribe();
-        let _ = committed.wait_for(|at| *at >= through).await;
+        tokio::select! {
+            () = stager.stopping.cancelled() => return,
+            _ = committed.wait_for(|at| *at >= through) => {}
+        }
         drop(committed);
         log.close().await;
         stager.forget_log(log).await;
-        while stager.ingest_log(&df, signal).await.is_err() {
+        while !stager.stopping.is_cancelled() && stager.ingest_log(&df, signal).await.is_err() {
             tokio::time::sleep(LOG_RECHECK).await;
         }
     })
@@ -669,19 +672,25 @@ impl IngestLog {
 
     /// Ends the log's committer: it starts no batch, and this returns once the batches it has
     /// open are answered. The exports that are not committed then stay in the log.
-    pub(super) async fn close(&self) {
-        if let Err(error) = self
+    /// Only a successful final sync and completed committer allow the
+    /// compatibility marker to be cleared. A successful commit retry can
+    /// clear an admission refusal, but cannot repair a failed final sync.
+    pub(super) async fn close(&self) -> bool {
+        let stopped = self
             .start_close()
             .await
-            .unwrap_or(Err(ingest_wal::Error::Closed))
-        {
+            .unwrap_or(Err(ingest_wal::Error::Closed));
+        if let Err(error) = &stopped {
             tracing::debug!("The ingest log could not record its last sync: {error}");
-            self.refuse(&error.to_string());
         }
         let mut committer = self.committer.lock().await;
-        if let Some(running) = committer.take() {
-            let _ = running.await;
+        if let Some(running) = committer.take()
+            && let Err(error) = running.await
+        {
+            tracing::debug!("The ingest log committer stopped: {error}");
+            return false;
         }
+        stopped.is_ok()
     }
 
     /// Stop admission even when the shutdown budget leaves no time to join.
@@ -698,7 +707,7 @@ impl IngestLog {
     /// returns whether it did. A log with an export still being appended, one not committed,
     /// or a file that cannot be read stays as it is.
     fn seal_if_committed(&self) -> bool {
-        if self.unreadable.is_some() || self.refusing.lock().is_some() {
+        if self.unreadable.is_some() {
             return false;
         }
         let mut appends = self.appends.lock();

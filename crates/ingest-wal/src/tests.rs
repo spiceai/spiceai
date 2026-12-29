@@ -1206,12 +1206,20 @@ fn restoring_a_header_preserves_the_last_witness() {
 
 #[test]
 fn the_copy_of_a_full_segment_replays_the_last_readable_record() {
+    // The end of the group leaves no room, exactly one frame header,
+    // or more than one frame header before the next block.
+    for length in [2016, 1984, 1952] {
+        check_last_readable_record(length);
+    }
+}
+
+fn check_last_readable_record(length: usize) {
     let opts = options(2, 2);
     let disk = SimDisk::default();
     let mut engine = open(&disk, opts, 1).0.expect("open");
     let first = payload(1, 100);
     let broken = payload(2, 2016);
-    let last = payload(3, 2016);
+    let last = payload(3, length);
     assert_eq!(engine.append(&[&first]).expect("first segment"), 1);
     assert_eq!(engine.append(&[&broken, &last]).expect("fill segment"), 2);
     idle(&mut engine);
@@ -1227,6 +1235,28 @@ fn the_copy_of_a_full_segment_replays_the_last_readable_record() {
     let engine = engine.expect("adopt the copy");
     assert_eq!(engine.skipped(), 1);
     assert_eq!(engine.next_seq(), 4);
+}
+
+#[test]
+fn a_partial_terminal_witness_does_not_hide_synced_records() {
+    let opts = options(2, 2);
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    for seq in 1..=2 {
+        assert_eq!(engine.append(&[&payload(seq, 100)]).expect("append"), 1);
+    }
+    idle(&mut engine);
+    drop(engine);
+    let mut segment = disk.remove(1).expect("full segment");
+    let witness = &mut segment[BLOCK - crate::format::FRAME_HEADER..BLOCK];
+    let intact = witness.to_vec();
+    witness[16..].fill(0);
+    assert_ne!(witness, intact.as_slice());
+    assert_ne!(witness, &[0; crate::format::FRAME_HEADER]);
+    disk.put(1, segment);
+    let (engine, records) = open(&disk, opts, 1);
+    assert_eq!(records, vec![(1, payload(1, 100)), (2, payload(2, 100))]);
+    assert_eq!(engine.expect("reopen").next_seq(), 3);
 }
 
 #[test]

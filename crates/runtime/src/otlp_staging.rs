@@ -546,6 +546,11 @@ pub(crate) async fn commit_ingest_logs(
         .extract_if(|(owner, _, _), _| *owner == session)
         .map(|(_, stager)| stager)
         .collect();
+    // Once this runtime no longer takes requests, drain its lanes and
+    // fence repair tasks before looking up the last attachment.
+    for stager in &stagers {
+        stager.stopping.cancel();
+    }
     let mut uncommitted = Vec::new();
     for stager in stagers {
         let log = match &*stager.log.read().await {
@@ -553,14 +558,26 @@ pub(crate) async fn commit_ingest_logs(
             _ => continue,
         };
         if log.committed_by(deadline).await {
-            log.close().await;
-            log.release(&stager.name.get()).await;
-            stager.forget_log(log).await;
+            if log.close().await {
+                log.release(&stager.name.get()).await;
+            } else {
+                uncommitted.push(stager.name.get());
+            }
         } else {
-            drop(log.start_close());
-            stager.forget_log(log).await;
-            uncommitted.push(stager.name.get());
+            let stopped = log.start_close();
+            let dataset = stager.name.get();
+            uncommitted.push(dataset.clone());
+            // The shutdown budget has elapsed. Observe the writer's
+            // answer without retaining the log's directory lock.
+            tokio::spawn(async move {
+                if let Err(error) = stopped.await.unwrap_or(Err(ingest_wal::Error::Closed)) {
+                    tracing::debug!(
+                        "The ingest log of dataset '{dataset}' could not record its last sync: {error}"
+                    );
+                }
+            });
         }
+        stager.forget_log(log).await;
     }
     uncommitted
 }
@@ -605,6 +622,7 @@ struct Stager {
     /// Slice numbers restart at zero when a runtime starts, even when the
     /// previous runtime sharing the process has committed to the same table.
     id: uuid::Uuid,
+    stopping: tokio_util::sync::CancellationToken,
     /// The name its lanes stage and send batches under.
     name: DatasetName,
     /// Exports waiting for a lane.
@@ -934,6 +952,11 @@ impl Stager {
             return known;
         }
         let mut state = self.log.write().await;
+        // A repair can race shutdown between forgetting the damaged log
+        // and acquiring this lock again. Never open a detached stager.
+        if self.stopping.is_cancelled() {
+            return Err(ingest_wal::Error::Closed.to_string());
+        }
         if let Some(known) = state.known(df) {
             return known;
         }
@@ -967,6 +990,7 @@ impl Stager {
     fn new(table: &TableReference) -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
+            stopping: tokio_util::sync::CancellationToken::new(),
             name: DatasetName::new(table),
             waiting: parking_lot::Mutex::new(Waiting::default()),
             changed: Notify::new(),
@@ -1234,6 +1258,9 @@ async fn run_lane(
         }
         tokio::select! {
             biased;
+            () = stager.stopping.cancelled(), if state.staging.is_none()
+                && state.in_flight.is_empty() && state.waiting.is_empty()
+                && stager.waiting.lock().exports.is_empty() => return,
             outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
             batch = staged_batch(&mut state.staging) => state.sent_staged(batch),
             () = changed.as_mut(), if room => {}
@@ -2523,6 +2550,36 @@ mod tests {
             logged_out_of_order: Arc::new(AtomicBool::new(false)),
             last_staged: None,
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_retires_only_the_lanes_of_its_own_session() {
+        let left = idle_lane(&empty_stager()).await.df;
+        let right = idle_lane(&empty_stager()).await.df;
+        let name = TableReference::bare("same_name");
+        let signal = OtlpSignal::Logs;
+        let left_queue = stager(&left, &name, signal);
+        let right_queue = stager(&right, &name, signal);
+        assert_ne!(
+            slice_name(left_queue.id, signal, 0, 0),
+            slice_name(right_queue.id, signal, 0, 0)
+        );
+        let retired = Arc::downgrade(&left_queue);
+        drop(left_queue);
+        let stopped = commit_ingest_logs(&left, tokio::time::Instant::now()).await;
+        assert!(stopped.is_empty(), "{stopped:?}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while retired.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all the first session's lanes must drop their queue");
+        assert!(Arc::ptr_eq(&right_queue, &stager(&right, &name, signal)));
+        assert!(!right_queue.stopping.is_cancelled());
+        let stopped = commit_ingest_logs(&right, tokio::time::Instant::now()).await;
+        assert!(stopped.is_empty(), "{stopped:?}");
+        assert!(right_queue.stopping.is_cancelled());
     }
 
     /// A batch of `lane` sent and never answered.

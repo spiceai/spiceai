@@ -241,7 +241,7 @@ fn only_released(image: &[u8], expected: u64, log_id: &LogId) -> bool {
 
 /// The copy kept beside the segment in `image`: the frames of it that were read, at `read`, where
 /// they are in the segment. `read` also has the header of each frame that was not read and whose
-/// stated length led to one that was. After the last of them, at `pos`, a witness states that
+/// stated length led to one that was. At the next block or in the header, a witness states that
 /// every record before `next` was acknowledged, so that a log that goes on from the copy numbers
 /// no record as one the segment held.
 fn kept_copy(
@@ -268,6 +268,9 @@ fn kept_copy(
         0,
         &[],
     );
+    // Recovery searches block boundaries after a damaged frame. Its
+    // length and the lengths of the frames that follow cannot be trusted.
+    let pos = pos.next_multiple_of(BLOCK);
     if let Some(place) = copy.get_mut(pos..pos + witness.len()) {
         place.copy_from_slice(&witness);
     } else {
