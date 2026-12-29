@@ -1205,6 +1205,19 @@ mod tests {
         ids
     }
 
+    /// How long a test waits for something that must happen.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// How long a test watches for something that must not happen.
+    const WATCH: std::time::Duration = std::time::Duration::from_millis(250);
+
+    /// What `wait` resolves to, or a panic naming `what` once [`WAIT`] has passed.
+    async fn within<T>(what: &str, wait: impl Future<Output = T>) -> T {
+        tokio::time::timeout(WAIT, wait)
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {WAIT:?} waiting for {what}"))
+    }
+
     /// A write's input that sends `ids`, then, when the sink asks for more, says
     /// so on `asked` and does not end until `release`.
     fn input_that_ends_on_release(
@@ -1248,15 +1261,18 @@ mod tests {
             Arc::new(tokio::sync::Notify::new()),
         );
         release.notify_one();
-        sink.insert_into(
-            input_that_ends_on_release(
-                schema,
-                vec![10, 11],
-                Arc::clone(&asked),
-                Arc::clone(&release),
+        within(
+            "the seeding write to return",
+            sink.insert_into(
+                input_that_ends_on_release(
+                    schema,
+                    vec![10, 11],
+                    Arc::clone(&asked),
+                    Arc::clone(&release),
+                ),
+                InsertOp::Overwrite,
+                &util::session_state::session_context().state(),
             ),
-            InsertOp::Overwrite,
-            &util::session_state::session_context().state(),
         )
         .await
         .unwrap_or_else(|error| panic!("{name}: seeding failed: {error:?}"));
@@ -1290,19 +1306,29 @@ mod tests {
                         .await
                 }
             });
-            asked.notified().await;
-            // The sink has taken every row and asked for more. Give a writer that
-            // publishes rows as they arrive the time to do so before looking: this
-            // asserts that something does not happen, which only a wait can show.
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            assert_eq!(
-                table_ids(&table).await,
-                before,
-                "{name}: the {write} must publish nothing before its input ends"
-            );
+            within(
+                "the write to take its rows and ask for more",
+                asked.notified(),
+            )
+            .await;
+            // The sink has taken every row and asked for more. No event says that a
+            // writer will not publish before its input ends, so watch the table for
+            // `WATCH` and fail at the first read that shows anything of the write.
+            let watch_until = std::time::Instant::now() + WATCH;
+            loop {
+                assert_eq!(
+                    table_ids(&table).await,
+                    before,
+                    "{name}: the {write} must publish nothing before its input ends"
+                );
+                if std::time::Instant::now() >= watch_until {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
 
             release.notify_one();
-            pending
+            within("the write to return", pending)
                 .await
                 .expect("the write task should not panic")
                 .unwrap_or_else(|error| panic!("{name}: {write} failed: {error:?}"));

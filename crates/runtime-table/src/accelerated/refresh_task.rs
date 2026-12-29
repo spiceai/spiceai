@@ -9070,6 +9070,34 @@ mod publication_tests {
         }
     }
 
+    /// How long a test waits for something that must happen.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// What `wait` resolves to, or a panic naming `what` once [`WAIT`] has passed.
+    async fn within<T>(what: &str, wait: impl Future<Output = T>) -> T {
+        tokio::time::timeout(WAIT, wait)
+            .await
+            .unwrap_or_else(|_| panic!("timed out after {WAIT:?} waiting for {what}"))
+    }
+
+    /// What became of a write's input.
+    #[derive(Default)]
+    struct InputFate {
+        /// The input ended: the write read it to its end.
+        ended: std::sync::atomic::AtomicBool,
+        /// The write let go of the input, ended or not.
+        dropped: Notify,
+    }
+
+    /// Says on [`InputFate::dropped`] that the input it travels in is gone.
+    struct InputGone(Arc<InputFate>);
+
+    impl Drop for InputGone {
+        fn drop(&mut self) {
+            self.0.dropped.notify_one();
+        }
+    }
+
     struct Fixture {
         task: Arc<RefreshTask>,
         accelerator: Arc<dyn TableProvider>,
@@ -9165,7 +9193,7 @@ mod publication_tests {
             let update = rows(&f.schema, vec![1, 2, 3]);
             async move { task.write_streaming_data_update(None, update, None).await }
         });
-        f.published.notified().await;
+        within("the write to publish its rows", f.published.notified()).await;
 
         assert_eq!(
             row_count(&f.accelerator).await,
@@ -9183,7 +9211,7 @@ mod publication_tests {
         );
 
         f.release.notify_one();
-        write
+        within("the refresh write to return", write)
             .await
             .expect("the write task should not panic")
             .expect("the refresh write should succeed");
@@ -9215,10 +9243,12 @@ mod publication_tests {
             let update = rows(&f.schema, vec![1, 2, 3]);
             async move { task.write_streaming_data_update(None, update, None).await }
         });
-        f.published.notified().await;
+        within("the write to publish its rows", f.published.notified()).await;
         write.abort();
         assert!(
-            write.await.is_err_and(|e| e.is_cancelled()),
+            within("the cancelled refresh to stop", write)
+                .await
+                .is_err_and(|e| e.is_cancelled()),
             "the refresh was cancelled"
         );
         let read_while_landing = std::time::Instant::now();
@@ -9270,27 +9300,39 @@ mod publication_tests {
         let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
         let cached_before = std::time::Instant::now();
         let (asked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let input = Arc::new(InputFate::default());
         let update = rows_held_open(
             &f.schema,
             vec![1, 2, 3],
             UpdateType::Overwrite,
             Arc::clone(&asked),
             Arc::clone(&release),
+            Arc::clone(&input),
         );
         let write = tokio::spawn({
             let task = Arc::clone(&f.task);
             async move { task.write_streaming_data_update(None, update, None).await }
         });
-        asked.notified().await;
+        within(
+            "the write to take its rows and ask for more",
+            asked.notified(),
+        )
+        .await;
         write.abort();
         assert!(
-            write.await.is_err_and(|e| e.is_cancelled()),
+            within("the cancelled refresh to stop", write)
+                .await
+                .is_err_and(|e| e.is_cancelled()),
             "the refresh was cancelled"
         );
         // Were the write still running, ending its input now would let it publish.
         release.notify_one();
         f.release.notify_one();
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        within("the write to let go of its input", input.dropped.notified()).await;
+        assert!(
+            !input.ended.load(Ordering::Acquire),
+            "the write let go of its input before the input ended, so it read no end to publish at"
+        );
         assert_eq!(
             row_count(&f.accelerator).await,
             0,
@@ -9332,19 +9374,24 @@ mod publication_tests {
     }
 
     /// Rows a write sends, then holds its input open until `release`, saying on
-    /// `asked` when the sink has taken the rows and asked for more.
+    /// `asked` when the sink has taken the rows and asked for more, and in `fate`
+    /// whether the input ended and when the write let go of it.
     fn rows_held_open(
         schema: &SchemaRef,
         ids: Vec<i32>,
         update_type: UpdateType,
         asked: Arc<Notify>,
         release: Arc<Notify>,
+        fate: Arc<InputFate>,
     ) -> StreamingDataUpdate {
         let batch = RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int32Array::from(ids))])
             .expect("batch should be created");
+        let gone = InputGone(Arc::clone(&fate));
         let end = futures::stream::once(async move {
+            let _gone = gone;
             asked.notify_one();
             release.notified().await;
+            fate.ended.store(true, Ordering::Release);
         })
         .filter_map(|()| async { None::<datafusion::error::Result<RecordBatch>> });
         let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
@@ -9454,15 +9501,20 @@ mod publication_tests {
             update_type,
             Arc::clone(&asked),
             Arc::clone(&release),
+            Arc::default(),
         );
         let write = tokio::spawn({
             let task = Arc::clone(&task);
             async move { task.write_streaming_data_update(None, update, None).await }
         });
-        asked.notified().await;
+        within(
+            "the write to take its rows and ask for more",
+            asked.notified(),
+        )
+        .await;
         let refused = search.tables_changed_since(&docs, cached_before);
         release.notify_one();
-        write
+        within("the refresh write to return", write)
             .await
             .expect("the write task should not panic")
             .expect("the refresh write should succeed");
