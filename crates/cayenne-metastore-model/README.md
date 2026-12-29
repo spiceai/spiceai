@@ -64,6 +64,12 @@ Retirement graphs have a 30-minute watchdog for the combined scan, restore-point
 and retention-clock interleavings; other graphs keep the 9-minute watchdog.
 A watchdog timeout is incomplete, never an exhaustive safety result.
 
+Some runs explore one state for each `representative`, which joins states that
+differ only in facts no later step or property reads. The `representative_tests`
+unit tests compare joined states' properties and next steps on part of the graph.
+A change to what a step or a property reads may need a change to the
+representative.
+
 ## Exploring runs in the Stateright Explorer
 
 `serve <run> [address]` checks a run as `run` does, then serves the

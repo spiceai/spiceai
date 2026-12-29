@@ -5033,7 +5033,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "lifecycle-composed" => v.visit(
             dataset_lifecycle::composed::Protocol::new(r.mode, r.bound),
             r,
-            None,
+            Some(dataset_lifecycle::composed::Protocol::representative),
         ),
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
@@ -5041,9 +5041,12 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "dataset-drop" => v.visit(dataset_drop::Protocol::new(r.mode), r, None),
         "registry-create" => v.visit(registry_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
-        "standby" if r.mode.contains("reads") => {
-            v.visit(standby::reads::Protocol::new(r.mode), r, None)
-        }
+        "standby" if r.mode.contains("reads") => v.visit(
+            standby::reads::Protocol::new(r.mode),
+            r,
+            (r.mode == "standby-reads-boot-clock")
+                .then_some(standby::reads::Protocol::representative),
+        ),
         "schema" => v.visit(schema::Protocol::new(r.mode), r, None),
         "standby" => v.visit(standby::Protocol::new(r.mode), r, None),
         "write-units" => v.visit(write_units::Protocol::new(r.mode), r, None),
@@ -5656,5 +5659,108 @@ mod run_kind_tests {
             .map(|s| (*s).to_string())
             .collect();
         assert_eq!(listed, named);
+    }
+}
+
+#[cfg(test)]
+mod representative_tests {
+    use super::{Representative, dataset_lifecycle::composed, standby::reads};
+    use stateright::Model;
+    use std::collections::hash_map::{DefaultHasher, Entry};
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::hash::{Hash, Hasher};
+
+    fn hash<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Visits `limit` states of the graph without the reduction, alternating
+    /// seeded picks among all pending states and among the latest. Asserts that
+    /// states with one representative have the same properties and the same next
+    /// representatives. A step that only drops witness flags is no step.
+    fn assert_representative_is_exact<M>(
+        model: &M,
+        representative: Representative<M::State>,
+        without_witnesses: fn(&M::State) -> M::State,
+        limit: usize,
+    ) where
+        M: Model,
+        M::State: Clone + std::fmt::Debug + Hash,
+    {
+        let properties = model.properties();
+        let mut stack = model.init_states();
+        let mut seen: HashSet<u64> = stack.iter().map(hash).collect();
+        let mut classes = HashMap::new();
+        let mut joined = 0_usize;
+        let (mut visited, mut rng) = (0, 1_u64);
+        while visited < limit && !stack.is_empty() {
+            visited += 1;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let pick = usize::try_from(rng).unwrap_or(0)
+                % if visited % 2 == 0 {
+                    stack.len()
+                } else {
+                    stack.len().min(1_000)
+                };
+            let state = stack.swap_remove(stack.len() - 1 - pick);
+            let mut actions = vec![];
+            model.actions(&state, &mut actions);
+            let mut next = BTreeSet::new();
+            for action in actions {
+                if let Some(after) = model.next_state(&state, action) {
+                    next.insert(hash(&representative(&after)));
+                    if seen.insert(hash(&after)) {
+                        stack.push(after);
+                    }
+                }
+            }
+            let class = hash(&representative(&state));
+            next.remove(&class);
+            next.remove(&hash(&representative(&without_witnesses(&state))));
+            let holds: Vec<bool> = properties
+                .iter()
+                .map(|p| (p.condition)(model, &state))
+                .collect();
+            let behavior = hash(&(holds, next));
+            match classes.entry(class) {
+                Entry::Vacant(entry) => {
+                    entry.insert(behavior);
+                }
+                Entry::Occupied(entry) => {
+                    joined += 1;
+                    assert_eq!(
+                        *entry.get(),
+                        behavior,
+                        "a state behaves differently from another with its representative: {state:?}"
+                    );
+                }
+            }
+        }
+        assert!(joined > 0, "the representative joined no states");
+        println!("{visited} states visited, {joined} joined");
+    }
+
+    #[test]
+    fn standby_reads_boot_clock_representative_is_exact() {
+        assert_representative_is_exact(
+            &reads::Protocol::new("standby-reads-boot-clock"),
+            reads::Protocol::representative,
+            reads::State::without_witnesses,
+            1_000_000,
+        );
+    }
+
+    #[test]
+    fn composed_byte_window_representative_is_exact() {
+        assert_representative_is_exact(
+            &composed::Protocol::new("prepare-cutoff-cap-expiry-byte-window-metadata-prefix", 5),
+            composed::Protocol::representative,
+            composed::State::without_witnesses,
+            50_000,
+        );
     }
 }
