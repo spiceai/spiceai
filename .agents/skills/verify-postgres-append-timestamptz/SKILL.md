@@ -69,13 +69,15 @@ datasets:
 4. Read the refresh statement from `docker logs` (`log_statement=all`).
 5. `EXPLAIN (ANALYZE, BUFFERS)` that statement in `psql`.
 6. Compare the refresh row count Spice loaded with the `psql` count of the same predicate, and the accelerated `count(*)` with `psql`.
-7. Repeat steps 1–6 after `ALTER DATABASE postgres SET TimeZone = 'Asia/Seoul'`, with a new `spiced` so its pool opens sessions in that zone.
+7. Also `EXPLAIN (ANALYZE, BUFFERS)` the same bound with `OR "ts" IS NULL`, the append filter that also reads a NULL time. Allow `ts` to be NULL and insert a few NULL rows first, then compare that predicate's `psql` count with the rows the plan returns.
+8. Repeat steps 1–7 after `ALTER DATABASE postgres SET TimeZone = 'Asia/Seoul'`, with a new `spiced` so its pool opens sessions in that zone.
 
 ## Pass
 
 - The refresh SQL compares the bare column to a `TIMESTAMP WITH TIME ZONE` literal whose text carries `+00:00`. It does not contain `AT TIME ZONE` on the column, and it does not cast the bound to `TIMESTAMP` without time zone.
 - `EXPLAIN (ANALYZE)` shows an Index Scan or Bitmap scan on `events_ts_idx`, with an `Index Cond` on `ts`.
-- Rows loaded by the refresh, the predicate count in `psql`, and the accelerated count all match.
+- The `OR "ts" IS NULL` form uses a BitmapOr of index scans on `events_ts_idx`, one for the comparison and one for `ts IS NULL`.
+- Rows loaded by the refresh, the predicate count in `psql`, and the accelerated count all match. The `OR "ts" IS NULL` predicate count includes the NULL rows.
 - The same holds with server `TimeZone = 'Asia/Seoul'`.
 
 A trunk build fails the SQL and plan checks: the statement is shaped like `"ts" AT TIME ZONE 'UTC' > CAST('…+00:00' AS TIMESTAMP)` and `EXPLAIN` shows a Seq Scan.

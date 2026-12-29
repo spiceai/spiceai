@@ -359,7 +359,7 @@ mod tests {
 
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::common::DFSchema;
-    use datafusion::logical_expr::Operator;
+    use datafusion::logical_expr::{Operator, col};
     use datafusion::sql::unparser::Unparser;
     use datafusion::sql::unparser::dialect::{Dialect, PostgreSqlDialect};
     use util::timestamp_filter::{TimestampFilterConvert, data_type_to_timestamp_format};
@@ -369,20 +369,31 @@ mod tests {
     /// 2021-05-03 00:00:00 UTC, the bound the timestamp-filter tests use.
     const BOUND_NANOS: i128 = 1_620_000_000_000_000_000;
 
+    fn append_filter(column: &str, data_type: &DataType) -> datafusion::logical_expr::Expr {
+        let format = data_type_to_timestamp_format(data_type, None).expect("timestamp format");
+        TimestampFilterConvert::new(column.to_string(), format, None, None)
+            .convert(BOUND_NANOS, Operator::Gt)
+    }
+
+    fn unparse_expr(
+        dialect: &dyn Dialect,
+        schema: &DFSchema,
+        filter: &datafusion::logical_expr::Expr,
+    ) -> String {
+        Unparser::new(dialect)
+            .with_schema(Arc::new(schema.clone()))
+            .expr_to_sql(filter)
+            .expect("unparse append filter")
+            .to_string()
+    }
+
     fn unparse(
         dialect: &dyn Dialect,
         schema: &DFSchema,
         column: &str,
         data_type: &DataType,
     ) -> String {
-        let format = data_type_to_timestamp_format(data_type, None).expect("timestamp format");
-        let filter = TimestampFilterConvert::new(column.to_string(), format, None, None)
-            .convert(BOUND_NANOS, Operator::Gt);
-        Unparser::new(dialect)
-            .with_schema(Arc::new(schema.clone()))
-            .expr_to_sql(&filter)
-            .expect("unparse append filter")
-            .to_string()
+        unparse_expr(dialect, schema, &append_filter(column, data_type))
     }
 
     fn schema_of(column: &str, data_type: DataType) -> DFSchema {
@@ -420,6 +431,26 @@ mod tests {
         assert_eq!(
             sql,
             "(\"ts\" AT TIME ZONE 'UTC' > CAST('2021-05-03T00:00:00+00:00' AS TIMESTAMP))"
+        );
+    }
+
+    /// The append filter that also reads rows whose time is NULL, the form
+    /// `time > mark OR time IS NULL`. The comparison stays on the bare
+    /// `timestamptz` column, so the index can serve both arms.
+    #[test]
+    fn append_timestamptz_filter_or_null_keeps_the_bare_column() {
+        let data_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let schema = schema_of("ts", data_type.clone());
+        let filter = append_filter("ts", &data_type).or(col("ts").is_null());
+        let sql = unparse_expr(&SpicePostgreSqlDialect::new(), &schema, &filter);
+
+        assert_eq!(
+            sql,
+            "((\"ts\" > CAST('2021-05-03T00:00:00+00:00' AS TIMESTAMP WITH TIME ZONE)) OR \"ts\" IS NULL)"
+        );
+        assert!(
+            !sql.contains("AT TIME ZONE"),
+            "wrapping the column hides it from a timestamptz index: {sql}"
         );
     }
 
