@@ -16608,6 +16608,12 @@ impl CayenneTableProvider {
         self.retention_elapsed.notify_waiters();
     }
 
+    /// Test-only: when this process started the retention of retired file `key`.
+    #[cfg(test)]
+    pub(crate) fn retired_file_timer(&self, key: &str) -> Option<Instant> {
+        self.retired_file_timers.lock().get(key).copied()
+    }
+
     /// Test-only: end the retention of every replaced snapshot this process has
     /// observed, leaving retired files' timers as they are, and wake the
     /// follow-up waiting for it.

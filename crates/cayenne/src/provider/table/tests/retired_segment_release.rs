@@ -1880,6 +1880,7 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
 
     // Ending the retention hastens that follow-up, which runs the pass.
     provider.elapse_data_file_retention();
+    let elapsed_at = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(30);
     while !finished.load(Ordering::Acquire) {
         assert!(
@@ -1901,13 +1902,65 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
         if left.is_empty() {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the deferred forget was never retried: {} file(s) still retired 30s after the deferral ended: {left:?}",
-            left.len()
-        );
+        if Instant::now() >= deadline {
+            let since_elapse = elapsed_at.elapsed();
+            let ages: Vec<(String, Option<Duration>)> = left
+                .iter()
+                .map(|key| {
+                    (
+                        key.clone(),
+                        provider.retired_file_timer(key).map(|t| t.elapsed()),
+                    )
+                })
+                .collect();
+            panic!(
+                "the deferred forget was never retried: {} file(s) still retired 30s after the deferral ended: {left:?}; in before: {:?}; timer ages {ages:?}; retention ended {since_elapse:?} ago",
+                left.len(),
+                left.iter()
+                    .map(|key| before.contains(key))
+                    .collect::<Vec<_>>()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Two observers that read the retired set on either side of a commit can
+/// finish in the other order. The older read, applied last, leaves the timers
+/// of the files that commit retired as they are, so their retention is not
+/// restarted. A newer read that no longer names a file stops timing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_retired_set_observed_last_keeps_the_newer_sets_timers() {
+    let (provider, _, _) = create_in("older_retired_set_last", Keys::Keyed).await;
+    let kept = "kept_00000.vortex".to_string();
+    let retired_between = "retired_between_00000.vortex".to_string();
+
+    provider
+        .observe_retired_files(&[kept.clone(), retired_between.clone()], Some(2))
+        .await;
+    let started = provider
+        .retired_file_timer(&retired_between)
+        .expect("the newer set times the file its commit retired");
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    provider
+        .observe_retired_files(std::slice::from_ref(&kept), Some(1))
+        .await;
+    assert_eq!(
+        provider.retired_file_timer(&retired_between),
+        Some(started),
+        "an older retired set observed last restarted the retention of a file a later commit retired"
+    );
+
+    provider
+        .observe_retired_files(std::slice::from_ref(&kept), Some(3))
+        .await;
+    assert_eq!(
+        provider.retired_file_timer(&retired_between),
+        None,
+        "a newer retired set that no longer names a file stops timing it"
+    );
+    assert!(provider.retired_file_timer(&kept).is_some());
 }
 
 /// A retired-file sweep that comes due while another holder has the deletion
