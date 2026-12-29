@@ -30,7 +30,7 @@ use super::{
 };
 use arrow::{
     array::RecordBatch,
-    datatypes::SchemaRef,
+    datatypes::{DataType, Schema, SchemaRef},
     error::ArrowError,
     json::{ReaderBuilder, reader::infer_json_schema_from_iterator},
 };
@@ -843,7 +843,7 @@ pub fn unnest_json_object_to_depth(
         Value::Array(arr) => Ok(arr),
         other => Err(Error::InvalidObjectAccess {
             // unnesting any other type is invalid
-            message: format!("Unsupported unnest type: {other}"),
+            message: format!("Unsupported unnest type: {}", json_type_name(&other)),
         }),
     }
 }
@@ -1216,8 +1216,14 @@ impl GraphQLClient {
             return Ok(Arc::new(arrow::datatypes::Schema::empty()));
         }
 
-        let inferred = infer_json_schema_from_iterator(rows.iter().map(Result::Ok))
-            .context(ArrowInternalSnafu)?;
+        // Arrow's inference error quotes the values it could not reconcile, so only a
+        // structural description of the records is reported.
+        let inferred =
+            infer_json_schema_from_iterator(rows.iter().map(Result::Ok)).map_err(|_| {
+                Error::RecordSchemaMismatch {
+                    message: schema_inference_failure_message(rows),
+                }
+            })?;
         Ok(with_declared_types(
             Arc::new(inferred),
             self.declared_types.as_deref(),
@@ -1227,13 +1233,17 @@ impl GraphQLClient {
     /// The error for a response row that does not decode into `Self`'s schema. A type taken
     /// from the first response is only as wide as the values it held, which the dataset can
     /// widen; a configured schema is not the user's to change.
-    fn row_decode_error(&self, source: ArrowError) -> Error {
+    ///
+    /// `diagnosis` names the field and the types (see [`record_schema_mismatch_message`]).
+    /// Arrow's own decode error quotes the value that failed, so it is not part of either
+    /// error.
+    fn row_decode_error(&self, diagnosis: String) -> Error {
         if self.schema.is_some() {
-            return Error::ArrowInternal { source };
+            return Error::RecordSchemaMismatch { message: diagnosis };
         }
         Error::ValueDoesNotFitColumn {
             dataset: self.dataset_label(),
-            source,
+            message: diagnosis,
         }
     }
 
@@ -1568,12 +1578,10 @@ impl GraphQLClient {
                 }
             })?;
 
-        // Full payload is only useful when debugging a malformed page; per-page
-        // timing lives on the `GraphQL page fetch` line above.
-        tracing::trace!(
-            "GraphQL response: {}",
-            serde_json::to_string_pretty(&response).unwrap_or_else(|_| format!("{response:?}"))
-        );
+        // The structure, never the values: a page holds the records the dataset's
+        // credentials can read, and the log reaches a wider audience than the dataset.
+        // Per-page timing lives on the `GraphQL page fetch` line above.
+        tracing::trace!("GraphQL response structure: {}", json_shape(&response));
 
         // Check for errors before processing data
         handle_http_error(status, &response, retry_after)?;
@@ -1688,6 +1696,7 @@ impl GraphQLClient {
         if json_pointer.is_empty() {
             return Err(Error::InvalidJsonPointer {
                 pointer: String::new(),
+                found: String::new(),
             });
         }
 
@@ -1850,17 +1859,15 @@ impl GraphQLClient {
         let extracted_data = response
             .pointer(json_pointer)
             .ok_or_else(|| {
-                tracing::debug!("No data at '{json_pointer}' in the GraphQL response: {response}");
+                // The response holds the records the dataset's credentials can read, so the error
+                // describes it by structure and gives each reported error's bounded message.
                 // `null` and `[]` report no error, and an array of errors has already failed the
                 // request, so this is an `errors` in some other shape.
-                match response.get("errors").filter(|errors| {
-                    !errors.is_null() && errors.as_array().is_none_or(|e| !e.is_empty())
-                }) {
-                    Some(errors) => Error::ErrorsWithoutData {
-                        errors: errors.to_string(),
-                    },
+                match graphql_errors_summary(response) {
+                    Some(errors) => Error::ErrorsWithoutData { errors },
                     None => Error::InvalidJsonPointer {
                         pointer: json_pointer.to_string(),
+                        found: unresolved_pointer_location(json_pointer, response),
                     },
                 }
             })?
@@ -1886,8 +1893,11 @@ impl GraphQLClient {
         let mut unwrapped = match extracted_data {
             Value::Array(val) => Ok(val),
             obj @ Value::Object(_) => Ok(vec![obj]),
-            _ => Err(Error::InvalidObjectAccess {
-                message: format!("GraphQL response has unexpected format. Response {response:?}"),
+            other => Err(Error::InvalidObjectAccess {
+                message: format!(
+                    "The data at '{json_pointer}' is {}, not an object or an array of objects. Set the dataset's `json_pointer` to the path of the rows in the response.",
+                    json_type_name(&other)
+                ),
             }),
         }?;
 
@@ -1934,8 +1944,13 @@ impl GraphQLClient {
             match batch_result {
                 Ok(batch) => res.extend(batch),
                 Err(e) => {
+                    // Arrow's decode error quotes the value that failed, which can be any
+                    // subtree of the record, so its text reaches neither the log nor the
+                    // returned error. The diagnosis names the field and the types instead.
+                    let diagnosis = record_schema_mismatch_message(&e, &v, &schema);
+
                     // Check if there are errors in the original response that might explain the schema mismatch
-                    let error_context = if let Some(errors) = response.get("errors") {
+                    let error_context = if let Some(errors) = graphql_errors_summary(response) {
                         format!(
                             "The API returned errors: {errors}. This may have caused the data schema to be incomplete or malformed."
                         )
@@ -1944,12 +1959,13 @@ impl GraphQLClient {
                     };
 
                     tracing::error!(
-                        "Failed to read a row of the GraphQL response for {}: {e}. {error_context}",
-                        self.dataset_label()
+                        "Failed to read a row of the GraphQL response for {}: {diagnosis} {error_context} Structure of the failing record: {}",
+                        self.dataset_label(),
+                        json_shape(&v)
                     );
-                    tracing::debug!("The row is {v}, read with schema {schema:?}");
+                    tracing::debug!("The row is read with schema {schema:?}");
 
-                    return Err(self.row_decode_error(e));
+                    return Err(self.row_decode_error(diagnosis));
                 }
             }
         }
@@ -2301,23 +2317,17 @@ fn map_retriable_error(
 fn check_health_payload(json_pointer: &str, response: &Value) -> Result<()> {
     match response.pointer(json_pointer) {
         Some(Value::Null) => {
-            tracing::debug!(
-                "Health check resolved '{json_pointer}' to null. Full response: {}",
-                serde_json::to_string_pretty(response).unwrap_or_else(|_| format!("{response:?}"))
-            );
+            tracing::debug!("Health check resolved '{json_pointer}' to null.");
 
             Err(Error::ResourceNotFound {
                 message: "The API answered with no such resource. Verify every name in the dataset's 'from' path exists and the credentials can see it. For details, visit: https://spiceai.org/docs/components/data-connectors/graphql".to_string(),
             })
         }
         Some(_) => Ok(()),
-        None => {
-            tracing::debug!("No data at '{json_pointer}' in the health check response: {response}");
-
-            Err(Error::InvalidJsonPointer {
-                pointer: json_pointer.to_string(),
-            })
-        }
+        None => Err(Error::InvalidJsonPointer {
+            pointer: json_pointer.to_string(),
+            found: unresolved_pointer_location(json_pointer, response),
+        }),
     }
 }
 
@@ -2647,6 +2657,265 @@ fn handle_graphql_query_error(response: &Value, query: &str) -> Result<()> {
     Ok(())
 }
 
+/// Most fields of an object that [`json_shape`] names, and the longest field
+/// name any diagnostic prints.
+const JSON_SHAPE_MAX_FIELDS: usize = 32;
+const JSON_SHAPE_MAX_FIELD_NAME_CHARS: usize = 64;
+
+/// Most `errors` entries, and characters of each entry's message, that
+/// [`graphql_errors_summary`] reports.
+const GRAPHQL_ERRORS_MAX_ENTRIES: usize = 3;
+const GRAPHQL_ERRORS_MAX_MESSAGE_CHARS: usize = 200;
+
+/// Whether a field name is one diagnostics may print: a GraphQL name
+/// (`[_A-Za-z][_0-9A-Za-z]*`) of at most [`JSON_SHAPE_MAX_FIELD_NAME_CHARS`]
+/// characters. Other keys can be data (a map keyed by email address, say) or
+/// hold control characters that would forge log lines, so they are only counted.
+fn is_graphql_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= JSON_SHAPE_MAX_FIELD_NAME_CHARS
+        && chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// The response's top-level `errors` member for an error message, or `None` when
+/// it is absent, `null` or empty. Only each entry's `message` is used, escaped
+/// and bounded, for at most [`GRAPHQL_ERRORS_MAX_ENTRIES`] entries. An `errors`
+/// member that is one string is the API's message, and is escaped and bounded as
+/// an entry's is; one of any other type is described by its structure.
+fn graphql_errors_summary(response: &Value) -> Option<String> {
+    let errors = response.get("errors")?;
+    let entries = match errors {
+        Value::Null => return None,
+        Value::Array(entries) if entries.is_empty() => return None,
+        Value::Array(entries) => entries,
+        Value::String(message) => return Some(bounded_error_message(message)),
+        other => return Some(json_shape(other)),
+    };
+    let mut parts: Vec<String> = entries
+        .iter()
+        .take(GRAPHQL_ERRORS_MAX_ENTRIES)
+        .map(|entry| match entry.get("message").and_then(Value::as_str) {
+            Some(message) => bounded_error_message(message),
+            None => "an entry without a message".to_string(),
+        })
+        .collect();
+    if entries.len() > GRAPHQL_ERRORS_MAX_ENTRIES {
+        parts.push(format!(
+            "... {} more",
+            entries.len() - GRAPHQL_ERRORS_MAX_ENTRIES
+        ));
+    }
+    Some(parts.join("; "))
+}
+
+/// An error message the API reported, escaped, quoted, and cut to
+/// [`GRAPHQL_ERRORS_MAX_MESSAGE_CHARS`] characters.
+fn bounded_error_message(message: &str) -> String {
+    let bounded: String = message
+        .chars()
+        .take(GRAPHQL_ERRORS_MAX_MESSAGE_CHARS)
+        .collect();
+    let ellipsis = if message
+        .chars()
+        .nth(GRAPHQL_ERRORS_MAX_MESSAGE_CHARS)
+        .is_some()
+    {
+        "..."
+    } else {
+        ""
+    };
+    format!("{bounded:?}{ellipsis}")
+}
+
+/// A column type for diagnostics. A nested type is named by its JSON
+/// counterpart, because its display lists child field names, which can be data.
+fn column_type_name(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Struct(_) | DataType::Map(..) => "object".to_string(),
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(..)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_) => "array".to_string(),
+        other if other.is_nested() => "a nested type".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Why a record failed to decode into the table's schema, from Arrow's decode
+/// error, the record and the schema, without the record's values.
+///
+/// Arrow names the field path in its error ("whilst decoding field 'a': whilst
+/// decoding field 'b': ..."), then quotes the offending value. Only the path is
+/// read, and each segment is confirmed against the schema before it is used, so
+/// nothing from the error text is printed; the JSON type found and the column
+/// type expected come from the record and the schema.
+fn record_schema_mismatch_message(error: &ArrowError, record: &Value, schema: &Schema) -> String {
+    let mut text = match error {
+        ArrowError::JsonError(text) => text.as_str(),
+        _ => "",
+    };
+    let mut names: Vec<&str> = Vec::new();
+    while let Some(rest) = text.strip_prefix("whilst decoding field '") {
+        let Some(end) = rest.find("': ") else {
+            break;
+        };
+        names.push(&rest[..end]);
+        text = &rest[end + 3..];
+    }
+
+    let mut fields = schema.fields();
+    let mut value = Some(record);
+    let mut path: Vec<&str> = Vec::new();
+    let mut expected: Option<&DataType> = None;
+    for name in names {
+        let Some(field) = fields.iter().find(|field| field.name() == name) else {
+            break;
+        };
+        path.push(field.name().as_str());
+        expected = Some(field.data_type());
+        value = value.and_then(|value| value.get(name));
+        let DataType::Struct(children) = field.data_type() else {
+            break;
+        };
+        fields = children;
+    }
+
+    let Some(expected) = expected else {
+        return "A record in the response does not match the table's schema.".to_string();
+    };
+    let field = if path.iter().all(|name| is_graphql_name(name)) {
+        format!("field '{}'", path.join("."))
+    } else {
+        "a field".to_string()
+    };
+    let found = value.map_or("no value", json_type_name);
+    format!(
+        "A record's {field} is {found}, which does not fit the table's column type {}. Check whether the API's response changed since the dataset was loaded.",
+        column_type_name(expected)
+    )
+}
+
+/// Why no table schema could be inferred from a page's records, by structure:
+/// a record that is not an object, or a top-level field that is an object in one
+/// record and an array or scalar in another.
+fn schema_inference_failure_message(records: &[Value]) -> String {
+    /// The kind of value schema inference cannot combine across records.
+    fn kind(value: &Value) -> Option<&'static str> {
+        match value {
+            Value::Null => None,
+            Value::Object(_) => Some("object"),
+            Value::Array(_) => Some("array"),
+            _ => Some("scalar"),
+        }
+    }
+
+    if let Some((index, record)) = records
+        .iter()
+        .enumerate()
+        .find(|(_, record)| !record.is_object())
+    {
+        return format!(
+            "Record {index} at the dataset's `json_pointer` is {}, not an object, so no table schema can be inferred. Set the dataset's `json_pointer` to the path of the rows in the response.",
+            json_type_name(record)
+        );
+    }
+
+    let mut first_kind: std::collections::HashMap<&str, &'static str> =
+        std::collections::HashMap::new();
+    for fields in records.iter().filter_map(Value::as_object) {
+        for (name, value) in fields {
+            let Some(found) = kind(value) else {
+                continue;
+            };
+            let seen = *first_kind.entry(name.as_str()).or_insert(found);
+            if seen != found {
+                let field = if is_graphql_name(name) {
+                    format!("field '{name}'")
+                } else {
+                    "a field".to_string()
+                };
+                return format!(
+                    "No table schema can be inferred from the response: {field} is {seen} in one record and {found} in another."
+                );
+            }
+        }
+    }
+    "No table schema can be inferred from the response: a nested field has JSON types that cannot be combined into one column type.".to_string()
+}
+
+/// The JSON type of a value, as diagnostics name it.
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// The structure of a JSON value for logs and errors: its type, an array's
+/// length, and an object's field names with each field's type, bounded in
+/// size. Never the values: a GraphQL response holds the records the dataset's
+/// credentials can read, and logs and errors reach a wider audience than the
+/// dataset does.
+fn json_shape(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => {
+            // Only GraphQL names are printed (see `is_graphql_name`); other keys,
+            // and fields past the cap, are counted.
+            let mut parts: Vec<String> = Vec::new();
+            let mut more = 0usize;
+            for (name, field) in fields {
+                if parts.len() < JSON_SHAPE_MAX_FIELDS && is_graphql_name(name) {
+                    parts.push(format!("{name}: {}", json_type_name(field)));
+                } else {
+                    more += 1;
+                }
+            }
+            if more > 0 {
+                parts.push(format!("... {more} more"));
+            }
+            format!("object {{{}}}", parts.join(", "))
+        }
+        Value::Array(items) => format!("array of {} items", items.len()),
+        other => json_type_name(other).to_string(),
+    }
+}
+
+/// Where a response stops matching a `json_pointer` that does not resolve in it: the
+/// longest prefix of the pointer that does resolve, and the structure found there
+/// (see [`json_shape`]), so the user can see where the response and the configuration
+/// part ways without the response's data.
+fn unresolved_pointer_location(json_pointer: &str, response: &Value) -> String {
+    let mut resolved = "";
+    if json_pointer.starts_with('/') {
+        for (end, _) in json_pointer
+            .match_indices('/')
+            .skip(1)
+            .chain(std::iter::once((json_pointer.len(), "")))
+        {
+            let prefix = &json_pointer[..end];
+            if response.pointer(prefix).is_none() {
+                break;
+            }
+            resolved = prefix;
+        }
+    }
+    let at = response.pointer(resolved).unwrap_or(response);
+    let location = if resolved.is_empty() {
+        "The response is".to_string()
+    } else {
+        format!("The response ends at '{resolved}', which is")
+    };
+    format!("{location} {}.", json_shape(at))
+}
+
 /// Characters kept from the start of a body, and on each side of the parse
 /// failure, in a JSON decode preview.
 const JSON_PREVIEW_HEAD: usize = 512;
@@ -2830,7 +3099,8 @@ mod tests {
         }
 
         /// A path that does not resolve means the query and the pointer disagree,
-        /// which no response will fix.
+        /// which no response will fix. The message names the path, the fix, and where
+        /// the response ends, by structure and without its values.
         #[test]
         fn a_pointer_the_query_does_not_answer_fails() {
             let err = check_health_payload(
@@ -2839,9 +3109,223 @@ mod tests {
             )
             .expect_err("a pointer the query does not answer is a misconfiguration");
 
+            assert_eq!(
+                err.to_string(),
+                "The GraphQL response has no data at '/data/healthCheckProbe'. Set `json_pointer` to the path of the rows in the response, for example `/data/items`. The response ends at '/data', which is object {somethingElse: object}. See: https://spiceai.org/docs/components/data-connectors/graphql"
+            );
+        }
+
+        /// With no response to describe, the message goes from the fix to the link.
+        #[test]
+        fn a_pointer_error_without_a_response_describes_none() {
+            let err = super::super::Error::InvalidJsonPointer {
+                pointer: "/data/items".to_string(),
+                found: String::new(),
+            };
+
+            assert_eq!(
+                err.to_string(),
+                "The GraphQL response has no data at '/data/items'. Set `json_pointer` to the path of the rows in the response, for example `/data/items`. See: https://spiceai.org/docs/components/data-connectors/graphql"
+            );
+        }
+    }
+
+    /// Diagnostics describe a response by its structure: a response holds the
+    /// records the dataset's credentials can read, and the values must not
+    /// reach logs or errors.
+    mod response_structure {
+        use serde_json::json;
+
+        use crate::graphql::client::{
+            JSON_SHAPE_MAX_FIELDS, graphql_errors_summary, json_shape,
+            record_schema_mismatch_message, schema_inference_failure_message,
+            unresolved_pointer_location,
+        };
+
+        #[test]
+        fn an_unresolved_pointer_names_where_the_response_ends_without_its_values() {
+            let response = json!({
+                "data": {
+                    "other": [{"id": 1, "ssn": "CANARY-ROW"}],
+                    "owner": "CANARY-SIBLING"
+                }
+            });
+
+            assert_eq!(
+                unresolved_pointer_location("/data/items/0", &response),
+                "The response ends at '/data', which is object {other: array, owner: string}."
+            );
+        }
+
+        #[test]
+        fn a_pointer_that_resolves_nothing_describes_the_whole_response() {
+            let response = json!({"errors": "CANARY", "extensions": {"cost": 1}});
+
+            assert_eq!(
+                unresolved_pointer_location("/data", &response),
+                "The response is object {errors: string, extensions: object}."
+            );
+        }
+
+        #[test]
+        fn a_wide_object_names_a_bounded_number_of_fields() {
+            let fields: serde_json::Map<String, serde_json::Value> = (0..JSON_SHAPE_MAX_FIELDS + 3)
+                .map(|i| (format!("f{i:03}"), json!("CANARY")))
+                .collect();
+            let shape = json_shape(&serde_json::Value::Object(fields));
+
             assert!(
-                err.to_string().contains("/data/healthCheckProbe"),
-                "the message names the path that did not resolve: {err}"
+                shape.ends_with(", f031: string, ... 3 more}"),
+                "the first {JSON_SHAPE_MAX_FIELDS} fields are named and the rest counted: {shape}"
+            );
+            assert!(
+                !shape.contains("f032"),
+                "fields past the cap are not named: {shape}"
+            );
+            assert!(!shape.contains("CANARY"), "values are never shown: {shape}");
+        }
+
+        #[test]
+        fn scalars_and_arrays_are_named_by_type() {
+            assert_eq!(json_shape(&json!("CANARY")), "string");
+            assert_eq!(json_shape(&json!([1, 2, 3])), "array of 3 items");
+            assert_eq!(json_shape(&json!(null)), "null");
+        }
+
+        #[test]
+        fn keys_that_are_not_graphql_names_are_counted_not_printed() {
+            let shape = json_shape(&json!({
+                "other": [1],
+                "CANARY-KEY-alice@example.com": {"id": 1},
+                "evil\n2026-01-01T00:00:00Z ERROR runtime: FORGED": 1
+            }));
+
+            assert_eq!(shape, "object {other: array, ... 2 more}");
+        }
+
+        /// Decode `record` into the schema inferred from `loaded`, as a page after
+        /// the first is decoded, and return Arrow's real decode error.
+        fn decode_error(
+            loaded: &serde_json::Value,
+            record: &serde_json::Value,
+        ) -> (arrow::error::ArrowError, arrow::datatypes::Schema) {
+            let schema =
+                arrow::json::reader::infer_json_schema_from_iterator(std::iter::once(Ok::<
+                    _,
+                    arrow::error::ArrowError,
+                >(
+                    loaded
+                )))
+                .expect("the loaded record infers a schema");
+            let buf = record.to_string();
+            let error = arrow::json::ReaderBuilder::new(std::sync::Arc::new(schema.clone()))
+                .build(std::io::Cursor::new(buf.as_bytes()))
+                .expect("the reader builds")
+                .collect::<Result<Vec<_>, _>>()
+                .expect_err("the record does not fit the schema");
+            (error, schema)
+        }
+
+        #[test]
+        fn a_schema_mismatch_names_the_field_and_types_without_the_value() {
+            let loaded = json!({"id": 1, "note": "ok", "profile": {"city": "ok"}});
+            let cases = [
+                (
+                    json!({"id": "CANARY-STRING", "note": "CANARY-NOTE"}),
+                    "A record's field 'id' is string, which does not fit the table's column type Int64.",
+                ),
+                (
+                    json!({"id": {"ssn": "CANARY-SSN", "cards": ["CANARY-CARD"]}}),
+                    "A record's field 'id' is object, which does not fit the table's column type Int64.",
+                ),
+                (
+                    json!({"id": [{"ssn": "CANARY-SSN"}]}),
+                    "A record's field 'id' is array, which does not fit the table's column type Int64.",
+                ),
+                (
+                    json!({"id": 1, "profile": "CANARY-PROFILE"}),
+                    "A record's field 'profile' is string, which does not fit the table's column type object.",
+                ),
+                (
+                    json!({"id": 1, "profile": {"city": {"zip": "CANARY-ZIP"}}}),
+                    "A record's field 'profile.city' is object, which does not fit the table's column type Utf8.",
+                ),
+            ];
+            for (record, expected) in cases {
+                let (error, schema) = decode_error(&loaded, &record);
+                assert!(
+                    error.to_string().contains("CANARY"),
+                    "Arrow's own error quotes the value, which is why it is not used: {error}"
+                );
+                let message = record_schema_mismatch_message(&error, &record, &schema);
+                assert!(
+                    message.starts_with(expected),
+                    "for {record}: expected {expected:?}, got {message:?}"
+                );
+                assert!(
+                    !message.contains("CANARY"),
+                    "values are never shown: {message}"
+                );
+            }
+        }
+
+        #[test]
+        fn graphql_errors_are_summarised_by_bounded_messages() {
+            let long = "x".repeat(1000);
+            let response = json!({"errors": [
+                {"message": "first\nline", "extensions": {"value": "CANARY-EXT"}},
+                {"path": ["CANARY-PATH"]},
+                {"message": long},
+                {"message": "CANARY-FOURTH"}
+            ]});
+            let summary = graphql_errors_summary(&response).expect("errors are present");
+
+            assert!(summary.starts_with("\"first\\nline\"; an entry without a message; \"xxx"));
+            assert!(summary.ends_with("...; ... 1 more"), "{summary}");
+            assert!(!summary.contains("CANARY"), "{summary}");
+            assert!(!summary.contains('\n'), "{summary}");
+
+            assert_eq!(graphql_errors_summary(&json!({"errors": []})), None);
+            assert_eq!(graphql_errors_summary(&json!({"errors": null})), None);
+            assert_eq!(
+                graphql_errors_summary(&json!({"errors": {"CANARY-KEY-a@b": "CANARY"}})),
+                Some("object {... 1 more}".to_string())
+            );
+        }
+
+        /// An `errors` member that is one string is the API's message: it is shown as an
+        /// entry's message is, escaped and bounded.
+        #[test]
+        fn a_string_of_errors_is_shown_as_a_bounded_message() {
+            assert_eq!(
+                graphql_errors_summary(&json!({"errors": "Rate limit\nexceeded"})),
+                Some("\"Rate limit\\nexceeded\"".to_string())
+            );
+            let long = "x".repeat(1000);
+            assert_eq!(
+                graphql_errors_summary(&json!({"errors": long})),
+                Some(format!("\"{}\"...", "x".repeat(200)))
+            );
+        }
+
+        #[test]
+        fn a_schema_inference_failure_describes_records_by_structure() {
+            assert_eq!(
+                schema_inference_failure_message(&[json!({"id": 1}), json!("CANARY")]),
+                "Record 1 at the dataset's `json_pointer` is string, not an object, so no table schema can be inferred. Set the dataset's `json_pointer` to the path of the rows in the response."
+            );
+
+            let records = [json!({"id": 1}), json!({"id": {"ssn": "CANARY"}})];
+            assert!(
+                arrow::json::reader::infer_json_schema_from_iterator(
+                    records.iter().map(Ok::<_, arrow::error::ArrowError>)
+                )
+                .is_err(),
+                "Arrow cannot combine a scalar and an object"
+            );
+            assert_eq!(
+                schema_inference_failure_message(&records),
+                "No table schema can be inferred from the response: field 'id' is scalar in one record and object in another."
             );
         }
     }

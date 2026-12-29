@@ -95,9 +95,15 @@ pub enum Error {
     NoJsonPointerFound {},
 
     #[snafu(display(
-        "The GraphQL response has no data at '{pointer}'. Set `json_pointer` to the path of the rows in the response, for example `/data/items`. See: https://spiceai.org/docs/components/data-connectors/graphql"
+        "The GraphQL response has no data at '{pointer}'. Set `json_pointer` to the path of the rows in the response, for example `/data/items`.{} See: https://spiceai.org/docs/components/data-connectors/graphql",
+        following_sentence(found)
     ))]
-    InvalidJsonPointer { pointer: String },
+    InvalidJsonPointer {
+        pointer: String,
+        /// Where the response stops matching the pointer, by structure and without its
+        /// values. Empty when there is no response to describe.
+        found: String,
+    },
 
     /// The response has an `errors` entry and no data where the rows should be.
     #[snafu(display("The GraphQL API returned errors and no data: {errors}"))]
@@ -106,14 +112,21 @@ pub enum Error {
     #[snafu(display("Failed to process GraphQL response: {source}"))]
     ArrowInternal { source: ArrowError },
 
+    /// The records in a response do not fit the table's schema. `message` names
+    /// the field and the JSON and column types involved, never a record's values:
+    /// Arrow's own decode error quotes the offending value, so it is not kept.
+    #[snafu(display("Failed to process GraphQL response: {message}"))]
+    RecordSchemaMismatch { message: String },
+
     /// A row holds a value that the type inferred from the first response cannot hold.
+    /// `message` names the field and the types, as [`Error::RecordSchemaMismatch`] does.
     #[snafu(display(
-        "Failed to read the GraphQL response for {dataset}: {source}. Column types are set from the values returned when the dataset loads. If the field was null or a whole number then, declare its type in `columns[*].type`, for example `Float64`. See: https://spiceai.org/docs/components/data-connectors/graphql#types"
+        "Failed to read the GraphQL response for {dataset}: {message} Column types are set from the values returned when the dataset loads. If the field was null or a whole number then, declare its type in `columns[*].type`, for example `Float64`. See: https://spiceai.org/docs/components/data-connectors/graphql#types"
     ))]
     ValueDoesNotFitColumn {
         /// `dataset 'name'`, or `this dataset` when the client has no dataset name.
         dataset: String,
-        source: ArrowError,
+        message: String,
     },
 
     /// The endpoint says more rows follow the ones read, but gives no way to request them.
@@ -211,6 +224,15 @@ pub enum RefusalKind {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// `sentence` after a space, to follow another sentence of a message, or nothing when it is empty.
+fn following_sentence(sentence: &str) -> String {
+    if sentence.is_empty() {
+        String::new()
+    } else {
+        format!(" {sentence}")
+    }
+}
 
 /// Determines if a GraphQL error is retriable (transient).
 ///
@@ -640,6 +662,7 @@ mod tests {
             Error::NoJsonPointerFound {},
             Error::InvalidJsonPointer {
                 pointer: "/invalid".to_string(),
+                found: String::new(),
             },
             Error::InvalidObjectAccess {
                 message: "Invalid access".to_string(),
