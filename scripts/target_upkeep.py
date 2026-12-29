@@ -40,6 +40,11 @@ UNIT = re.compile(r"[0-9a-f]{16}")
 G = 1 << 30
 
 
+def read(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
 def blocks(p):
     try:
         return os.lstat(p).st_blocks * 512
@@ -178,17 +183,17 @@ def unit_graph(pdir):
             p = os.path.join(d, f)
             try:
                 if f.endswith(".json"):
-                    for dep in json.load(open(p)).get("deps", []):
+                    for dep in json.loads(read(p)).get("deps", []):
                         v = int(dep[3]).to_bytes(8, "little").hex()
                         needs[h].add(v)
                         named[h].add((v, dep[1]))
                 elif not f.startswith(("dep-", "output-")) and "." not in f:
-                    v = open(p).read().strip()
+                    v = read(p).strip()
                     if re.fullmatch(r"[0-9a-f]{16}", v):
                         own[v] = h
                         hashless.discard(h)
             except (OSError, ValueError, TypeError, IndexError):
-                pass
+                pass  # unreadable: the unit stays in hashless, or its edges go by crate name
     graph = {h: {own[v] for v in vs if v in own} for h, vs in needs.items()}
     # An edge whose value no unit holds (the dependency lost its hash file in a
     # build cut short, or was rebuilt in place since): by crate name instead,
@@ -211,7 +216,7 @@ def lock_keys(path):
     # A package whose dependency list changed is re-keyed too (a unit's hash
     # covers its dependencies), even when its own version did not move.
     return {(p["name"], p.get("version"), p.get("source"), p.get("checksum"), tuple(sorted(p.get("dependencies", []))))
-            for p in tomllib.load(open(path, "rb"))["package"]}
+            for p in tomllib.loads(read(path))["package"]}
 
 
 def feature_lines(path):
@@ -233,7 +238,7 @@ def evict(target, new_lock, new_features, olds):
     # The fallback: the lockfile's package graph, which cannot tell a
     # dev-dependency or a platform's dependency from one a unit was built with.
     rdeps = collections.defaultdict(set)
-    for p in tomllib.load(open(new_lock, "rb"))["package"]:
+    for p in tomllib.loads(read(new_lock))["package"]:
         for d in p.get("dependencies", []):
             rdeps[d.split(" ")[0]].add(p["name"])
     freed = n = 0
@@ -319,10 +324,10 @@ def prune(target, stamp):
 
 def build_inputs():
     """What re-keys every unit at once, beside the toolchain: profiles and cargo config."""
-    print(repr(tomllib.load(open("Cargo.toml", "rb")).get("profile")))
+    print(repr(tomllib.loads(read("Cargo.toml")).get("profile")))
     for f in (".cargo/config.toml", ".cargo/config"):
         if os.path.exists(f):
-            print(open(f).read())
+            print(read(f))
 
 
 if __name__ == "__main__":
