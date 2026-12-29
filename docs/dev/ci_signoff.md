@@ -1113,7 +1113,7 @@ stays off.
 | Amber | `make signoff-amber` | the same checks in your own Amber box, without the targeted pre-checks (`--targeted` restores them); your machine posts `signoff` |
 | Pull request | `pull_request` | **Attestation** (validates the sign-off, or auto-passes a branch with no Rust-affecting files, a pure revert, or a single-commit Dependabot bump) + PR hygiene; merge-queue check names report lightweight skipped/passthrough results |
 | Merge queue | `merge_group` | the full required suite (below) |
-| Twice a day | `schedule` | the checks that are not required (below), on trunk |
+| Twice a day | `schedule` | checks that are not required (below), on trunk |
 | Manual dispatch of `pr.yml` | `workflow_dispatch` | the heavy jobs, and **`Attestation` fails on purpose** — a dispatch carries no pull request payload, so there is no sign-off to read and no verdict it can honestly reach |
 
 `Attestation` failing on a dispatch is deliberate: it is the only gate a pull
@@ -1143,8 +1143,9 @@ Required checks in the merge queue (the `trunk` ruleset):
 and a required check nothing reports blocks every pull request instead of
 passing it. Re-enable the workflow before adding it back to `REQUIRED_CHECKS`.
 
-Checks that are not required do not run on pull requests or in the merge queue.
-They run twice a day on trunk instead:
+The merge queue runs only required checks, plus `Trunk Health`, which runs there
+because blocking merges is its purpose. These checks are not required, so they run
+twice a day on trunk, not on pull requests or in the queue:
 
 - `trunk_tests.yml` calls the WAL suite, the chDB lane, the Cayenne object-native
   set, the Elasticsearch tests, the Helm lint, the workflow lockfile and
@@ -1156,8 +1157,9 @@ They run twice a day on trunk instead:
 Most also run on pushes to trunk. The jobs of `integration.yml` that no required
 check covers (AWS SDK, credential bridge, data components, partition table) run on
 every push to trunk and in the nightly dispatch. To check a branch before queueing
-it, dispatch the workflow on that branch. `Trunk Health` is the exception: it runs
-in the merge queue because blocking merges is its purpose.
+it, dispatch the workflow on that branch. Path-filtered script and configuration
+checks that never ran in the queue, such as `workflow_yaml_check.yml`, still run on
+pull requests.
 
 GitHub uses one required-checks list both before queue entry and on the merge
 queue commit. Therefore every required workflow triggers on both `pull_request`
