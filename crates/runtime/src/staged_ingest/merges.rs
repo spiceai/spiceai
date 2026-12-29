@@ -396,7 +396,7 @@ impl Merger {
                 Ok(Some(merge)) => merge,
                 Ok(None) => {
                     self.pause(dataset, writer, |pause| {
-                        pause.idle_until = Some(now + ASK_EVERY)
+                        pause.idle_until = Some(now + ASK_EVERY);
                     });
                     return (now, Asked::Nothing);
                 }
