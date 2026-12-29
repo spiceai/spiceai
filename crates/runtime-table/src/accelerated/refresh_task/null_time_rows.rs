@@ -322,10 +322,11 @@ impl NullTimeRows {
         let Ok(expired) = expired
             .evaluate(&rows)
             .and_then(|expired| expired.into_array(rows.num_rows()))
+            .and_then(|expired| as_boolean_array(&expired).cloned())
         else {
             return Ok(rows);
         };
-        let keep: BooleanArray = as_boolean_array(&expired)?
+        let keep: BooleanArray = expired
             .iter()
             .map(|expired| Some(expired != Some(true)))
             .collect();
@@ -639,6 +640,24 @@ mod tests {
             .await;
             rows.sort_unstable();
             assert_eq!(rows, [(3, None, 0), (4, Some(200), 9)], "key {key:?}");
+        }
+    }
+
+    /// A retention pass whose condition is not boolean fails and deletes nothing, so the refresh
+    /// keeps the rows with a NULL time, too.
+    #[tokio::test]
+    async fn a_retention_condition_that_is_not_boolean_keeps_null_time_rows() {
+        let schema = schema(true);
+        for condition in [lit(ScalarValue::Null), ident("val")] {
+            let refresh = append().retention_delete_expr(Some(condition.clone()));
+            let mut rows = appended(
+                table(&schema, &[(2, None, 9), (3, Some(200), 0)], &[]).await,
+                table(&schema, &[(1, Some(100), 0)], &[]).await,
+                &refresh,
+            )
+            .await;
+            rows.sort_unstable();
+            assert_eq!(rows, [(2, None, 9), (3, Some(200), 0)], "WHERE {condition}");
         }
     }
 
