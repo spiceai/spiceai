@@ -296,38 +296,33 @@ impl OptimizerRule for RequestSubqueries {
 // Correlated predicates must stay above their defining projection. Follow
 // aliases by field index without moving the predicate through that scope.
 fn references_request(expr: &Expr, input: &LogicalPlan) -> Result<bool> {
-    expr.exists(|e| {
-        let outer = match e {
-            Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => {
-                let index = input.schema().index_of_column(column)?;
-                let mut plan = input;
-                loop {
-                    match plan {
-                        LogicalPlan::SubqueryAlias(a) => plan = &a.input,
-                        LogicalPlan::Filter(f) => plan = &f.input,
-                        LogicalPlan::Projection(p) => {
-                            return references_request(&p.expr[index], &p.input);
-                        }
-                        _ => {
-                            let name = plan.schema().field(index).name().as_str();
-                            return Ok(super::REQUEST_KEY_COLUMNS.contains(&name)
-                                || name == "request_headers");
-                        }
+    // Only columns on this side of the comparison can select the request.
+    // A column used solely by an EXISTS subquery can be a response filter.
+    for column in expr.column_refs() {
+        let index = input.schema().index_of_column(column)?;
+        let mut plan = input;
+        loop {
+            match plan {
+                LogicalPlan::SubqueryAlias(a) => plan = &a.input,
+                LogicalPlan::Filter(f) => plan = &f.input,
+                LogicalPlan::Projection(p) => {
+                    let projected = p.expr.get(index).ok_or_else(unsupported)?;
+                    if references_request(projected, &p.input)? {
+                        return Ok(true);
                     }
+                    break;
+                }
+                _ => {
+                    let name = plan.schema().field(index).name().as_str();
+                    if super::REQUEST_KEY_COLUMNS.contains(&name) || name == "request_headers" {
+                        return Ok(true);
+                    }
+                    break;
                 }
             }
-            Expr::Exists(query) => &query.subquery.outer_ref_columns,
-            Expr::InSubquery(list) => &list.subquery.outer_ref_columns,
-            Expr::ScalarSubquery(query) => &query.outer_ref_columns,
-            _ => return Ok(false),
-        };
-        for column in outer {
-            if references_request(column, input)? {
-                return Ok(true);
-            }
         }
-        Ok(false)
-    })
+    }
+    Ok(false)
 }
 
 fn correlated(expr: &Expr) -> bool {
