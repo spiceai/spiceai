@@ -314,6 +314,66 @@ mod tests {
         assert_eq!(memory.reserved(), cap + 1024);
     }
 
+    const MIB: usize = 1024 * 1024;
+
+    fn sort_context(memory: &Arc<dyn MemoryPool>) -> Arc<datafusion::execution::TaskContext> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(memory))
+            .build_arc()
+            .expect("runtime builds");
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.sort_spill_reservation_bytes = MIB;
+        Arc::new(
+            datafusion::execution::TaskContext::default()
+                .with_session_config(config)
+                .with_runtime(runtime),
+        )
+    }
+
+    /// A sort of `partitions` partitions, each holding the keys 2 and 1.
+    fn parallel_sort(
+        partitions: usize,
+        context: &datafusion::execution::TaskContext,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![2, 1]))],
+        )
+        .expect("batch");
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &vec![vec![batch]; partitions],
+            schema,
+            None,
+        )
+        .expect("source");
+        util::stream_utils::sort_plan(input, &["k".to_string()], context).expect("plan builds")
+    }
+
+    /// Parallel sorts reserve memory for their merge from the share of the pool
+    /// that spillable operators may use, so a scan still gets all the headroom.
+    /// Regression test for #17602.
+    #[tokio::test]
+    async fn a_reserved_merge_leaves_the_headroom_to_scans() {
+        let pool_size = 1032 * MIB;
+        let memory = pool(pool_size);
+        let context = sort_context(&memory);
+        let merge = parallel_sort(4, &context)
+            .execute(0, context)
+            .expect("plan executes");
+        assert_eq!(memory.reserved(), 32 * MIB, "the merge of four sorts");
+
+        let sorter = MemoryConsumer::new("ExternalSorter[0]")
+            .with_can_spill(true)
+            .register(&memory);
+        while sorter.try_grow(MIB / 2).is_ok() {}
+        let scan = MemoryConsumer::new("cayenne_scan").register(&memory);
+        scan.try_grow(spillable_headroom_bytes(pool_size))
+            .expect("the scan gets the headroom");
+        drop((merge, sorter, scan));
+        assert_eq!(memory.reserved(), 0);
+    }
+
     #[test]
     fn unspillable_can_fill_the_pool() {
         let pool_size = 4096;
