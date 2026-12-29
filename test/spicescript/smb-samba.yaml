@@ -3,7 +3,8 @@ duration: 33s
 description: >
   A folder on a Samba server returns the rows of every file below it, whatever the
   names of its files and folders, and keeps returning them after queries that stop
-  early or meet a file the user may not read, after the server closes idle connections, disconnects the share, or restarts.
+  early or meet a file the user may not read, after the server closes idle
+  connections, disconnects the share, or restarts.
   A refused login, an unknown share and a stopped server each say so.
 
 sources:
