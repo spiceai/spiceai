@@ -1,0 +1,61 @@
+name: Setup SQL Server TPC-DS
+description: 'Starts a local SQL Server container and loads TPC-DS data generated with dsdgen'
+inputs:
+  scale-factor:
+    description: 'TPC-DS scale factor to generate'
+    default: '1'
+  database:
+    description: 'Database to create'
+    default: 'tpcds_sf1'
+  sa-password:
+    description: 'Password for the sa login of the local container'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Generate TPC-DS data
+      shell: bash
+      working-directory: test/tpc-bench
+      env:
+        DBGEN_SCALE: ${{ inputs.scale-factor }}
+      run: |
+        sudo apt-get update -y
+        sudo apt-get install -y git make gcc flex bison byacc
+        make tpcds-init
+        make tpcds-gen
+
+    - name: Start SQL Server container
+      shell: bash
+      env:
+        MSSQL_SA_PASSWORD: ${{ inputs.sa-password }}
+      run: |
+        docker rm -f mssql-tpcds >/dev/null 2>&1 || true
+        docker run -d --name mssql-tpcds \
+          -p 1433:1433 \
+          -e ACCEPT_EULA=Y \
+          -e MSSQL_SA_PASSWORD \
+          -v "${PWD}/test/tpc-bench/tpcds-kit/tools/tmp/data:/data:ro" \
+          mcr.microsoft.com/mssql/server:2022-CU27-GDR2-ubuntu-22.04@sha256:11927f5edc5122658e90b3a80ee36e8aef779310bf771415c1d89271859c73fd
+        for i in $(seq 1 60); do
+          if SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" docker exec -e SQLCMDPASSWORD mssql-tpcds \
+            /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -l 5 -b -Q 'SELECT 1' >/dev/null 2>&1; then
+            echo 'SQL Server is ready.'
+            exit 0
+          fi
+          echo "Waiting for SQL Server... ($i/60)"
+          sleep 5
+        done
+        echo '::error::SQL Server did not accept connections in time.'
+        docker logs --tail 50 mssql-tpcds
+        exit 1
+
+    - name: Load TPC-DS data
+      shell: bash
+      env:
+        MSSQL_SA_PASSWORD: ${{ inputs.sa-password }}
+        DB_NAME: ${{ inputs.database }}
+      run: |
+        kit=test/tpc-bench/tpcds-kit/tools
+        bash test/tpc-bench/mssql-tpcds/load.sh mssql-tpcds "$DB_NAME" "$kit" "$kit/tmp/data"
+        rm -rf "$kit/tmp/data"/*.dat

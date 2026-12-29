@@ -157,6 +157,24 @@ pub enum CatalogError {
         file: String,
     },
 
+    /// A change built from the table's earlier state lost to a change committed
+    /// or buffered since: a compaction committed in place whose inputs or their
+    /// deletes changed, or a position delete that names a data file such a
+    /// compaction retired. Nothing was changed: a compaction picks again, and
+    /// a write fails with this error, so its caller can retry it.
+    #[snafu(display(
+        "Failed to change {table}: another change to it landed first, so nothing was changed; retry the change. Cause: {guard}"
+    ))]
+    ChangeOvertaken {
+        /// The table the change was for
+        table_id: String,
+        /// How the message names the table: its name in single quotes, or,
+        /// once the catalog no longer names it, its id in backticks
+        table: String,
+        /// What the other change altered
+        guard: String,
+    },
+
     /// A datalake move's commit found a protected snapshot or an inline entry
     /// of the table that the move did not read: a writer committed it after the
     /// move read the table, so the move's output lacks its rows, and the commit
@@ -881,6 +899,14 @@ impl DataWriteGate {
         AfterSuspension::Resumed
     }
 
+    /// Whether this table never writes again: the instance does not write, or
+    /// only at a newer generation, even while that generation is suspended.
+    pub(crate) fn ended(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // The phase before the generation, as in `after_suspension`.
+        self.state.phase.load(Ordering::Acquire) == GATE_CLOSED || self.opened_before_takeover()
+    }
+
     /// Whether this table's writes were suspended for a late lease renewal
     /// since its gate was bound, or are refused for one now: a write the gate
     /// stopped meanwhile failed because this instance could not confirm its
@@ -1351,6 +1377,15 @@ impl Default for CommitReceipts {
 }
 
 impl CommitReceipts {
+    /// Receipts of their own, which join no enclosing scope's. For a change let
+    /// to join another commit ([`MetadataCatalog::commit_pending_for_joining`]):
+    /// a flush may leave such a change out of what it waits for, which must
+    /// never happen to a change the enclosing scope buffered.
+    #[must_use]
+    pub fn separate() -> Self {
+        Self(Arc::new(ScopeChanges::default()))
+    }
+
     /// Run `work` within these receipts.
     pub async fn within<F: std::future::Future>(&self, work: F) -> F::Output {
         SCOPE_CHANGES.scope(Arc::clone(&self.0), work).await
@@ -1726,7 +1761,7 @@ pub async fn commit_at_acknowledgement_for(
 /// What [`MetadataCatalog::follow_commits`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FollowedCommits {
-    /// The revision of the committed state, which changes whenever it does.
+    /// The catalog's revision. The commit of a change buffered earlier keeps it.
     pub revision: u64,
     /// When the writer prepared the oldest commit after the caller's
     /// `served_revision`, as Unix milliseconds on the writer's clock; `None`
@@ -1829,8 +1864,26 @@ pub trait MetadataCatalog: Send + Sync {
 
     /// As [`Self::commit_pending`], for the changes to one table: what a
     /// single dataset's acknowledgement depends on. Changes to other tables may
-    /// stay pending. No default, as for [`Self::commit_pending`].
+    /// stay pending, and so may a change of the table that another caller lets
+    /// join a commit ([`Self::commit_pending_for_joining`]), which nothing this
+    /// caller acknowledges depends on. No default, as for
+    /// [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
+
+    /// As [`Self::commit_pending_for`], for a change nobody waits on, such as a
+    /// compaction's: for up to `join_for`, a commit another change begins may
+    /// carry it, and only then does it begin a commit of its own. A catalog that
+    /// commits one record at a time would otherwise make a write that arrives
+    /// meanwhile wait for that commit before its own. Call it in the deferred
+    /// scope that buffered the change ([`with_deferred_commits`]), which is how
+    /// the catalog tells it from other callers' changes, and holding nothing a
+    /// write needs, or no such commit can begin. No default, as for
+    /// [`Self::commit_pending`].
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()>;
 
     /// Wait until every change this catalog has begun has finished or been
     /// abandoned, a change whose caller stopped waiting for it included, so a
@@ -1877,12 +1930,13 @@ pub trait MetadataCatalog: Send + Sync {
     /// Bring this instance's view of `table_id` up to the commits another
     /// instance made to it: on a replica of an object-native location, one
     /// conditional read of the dataset head, and the records after it when it
-    /// moved. Returns the revision of the committed state afterwards, which
-    /// changes whenever that state does: a table reloads what it caches from
-    /// the catalog when the revision differs from the one it last loaded at,
-    /// so a reload that failed, or another table's follow, is caught up by the
-    /// next call. A metastore this instance alone writes is always current and
-    /// returns a constant.
+    /// moved. Returns the catalog's revision afterwards: a table reloads what
+    /// it caches from the catalog when the revision differs from the one it
+    /// last loaded at, so a reload that failed, or another table's follow, is
+    /// caught up by the next call. The commit of a change buffered earlier does
+    /// not change the revision, so a table also compares the committed state
+    /// where it has one. A metastore this instance alone writes is always
+    /// current and returns a constant.
     ///
     /// No default: a wrapper must forward it, or its replica never sees new
     /// commits.
@@ -2356,6 +2410,29 @@ pub trait MetadataCatalog: Send + Sync {
         table_statistics: Option<StatisticsCommit<'_>>,
     ) -> CatalogResult<()>;
 
+    /// Commit a compaction in place on `snapshot_id`, the table's current
+    /// snapshot: `inputs` (paths as its manifest names them) leave it,
+    /// `outputs.files` join it under `snapshot_id` whatever snapshot they were
+    /// written for, and `applied_deletes`, the ids of the position deletes the
+    /// outputs already apply, retire with the inputs. Every other file of the
+    /// snapshot keeps its entry, so files appended while the compaction ran
+    /// need no carrying, and the snapshot id does not change.
+    ///
+    /// Returns [`CatalogError::ChangeOvertaken`], having changed nothing, when
+    /// `snapshot_id` is no longer current, an input is no longer in it, or the
+    /// position deletes on the inputs are not exactly `applied_deletes`. A
+    /// catalog without the object-native log returns
+    /// [`CatalogError::InvalidOperationNoSource`]: its compactions commit a new
+    /// snapshot instead.
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()>;
+
     /// Atomically swap a subset of protected snapshots for a single merged
     /// snapshot (fast protected-snapshot compaction, "Step 1").
     ///
@@ -2609,8 +2686,9 @@ pub trait MetadataCatalog: Send + Sync {
 
     /// Forget retired files of `table_id` that are deleted, by key, with their
     /// manifest rows and file statistics, in one commit. Returns `false` and
-    /// commits nothing when the catalog keeps no retirement record or an
-    /// unresolved transaction reserves the table; a later sweep forgets them.
+    /// commits nothing when the catalog keeps no retirement record, an
+    /// unresolved transaction reserves the table, or a change to the table is
+    /// not committed yet; a later sweep forgets them.
     async fn forget_retired_files(&self, table_id: &str, keys: &[String]) -> CatalogResult<bool>;
 
     /// The snapshots of `table_id` a committed record took out of the live set
@@ -3281,6 +3359,32 @@ mod gate_tests {
         if let Some(hook) = READ_HOOK.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
+    }
+
+    /// A table opened before a change of writer never writes again, also while
+    /// the instance, the writer again, waits for its lease renewal.
+    #[test]
+    fn a_superseded_table_has_ended_through_every_later_phase() {
+        let gate = DataWriteGate::open();
+        let (table, unbound) = (gate.for_table(), gate.clone());
+        assert!(!table.ended(), "the instance writes");
+        assert!(gate.suspend(), "an open gate is suspended");
+        assert!(!table.ended(), "the renewal may still land");
+        gate.set(false);
+        assert!(
+            table.ended() && unbound.ended(),
+            "the instance stopped writing"
+        );
+        gate.set(true);
+        assert!(
+            table.ended() && !unbound.ended(),
+            "a newer generation writes"
+        );
+        assert!(gate.suspend(), "an open gate is suspended");
+        assert!(
+            table.ended() && !unbound.ended(),
+            "and waits for its renewal"
+        );
     }
 
     /// Only a takeover after the table opened outdates it: a renewal that lands

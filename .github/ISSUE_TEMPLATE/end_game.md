@@ -94,6 +94,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [Git](https://github.com/spiceai/cookbook/blob/trunk/git/README.md)
      - [ ] [GitHub](https://github.com/spiceai/cookbook/blob/trunk/github/README.md)
      - [ ] [Glue](https://github.com/spiceai/cookbook/tree/trunk/glue/README.md)
+     - [ ] [Google Cloud Storage (GCS)](https://github.com/spiceai/cookbook/blob/trunk/gcs/README.md)
      - [ ] [GraphQL](https://github.com/spiceai/cookbook/blob/trunk/graphql/README.md)
      - [ ] [HTTP](https://github.com/spiceai/cookbook/blob/trunk/http/README.md)
      - [ ] [Hugging Face Datasets](https://github.com/spiceai/cookbook/blob/trunk/huggingface/README.md)
@@ -114,6 +115,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [Elasticsearch](https://github.com/spiceai/cookbook/blob/trunk/elasticsearch/connector/README.md)
      - [ ] [Kafka](https://github.com/spiceai/cookbook/blob/trunk/kafka/README.md)
      - [ ] [MongoDB](https://github.com/spiceai/cookbook/blob/trunk/mongodb/connector/README.md)
+     - [ ] [MongoDB Change Streams](https://github.com/spiceai/cookbook/blob/trunk/mongodb/change-streams/README.md)
      - [ ] [ODBC](https://github.com/spiceai/cookbook/blob/trunk/odbc/README.md)
      - [ ] [Oracle](https://github.com/spiceai/cookbook/blob/trunk/oracle/README.md)
      - [ ] [PlanetScale (MySQL)](https://github.com/spiceai/cookbook/blob/trunk/mysql/planetscale/README.md)
@@ -129,6 +131,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] Update accelerator status per [Accelerator RC Criteria](https://github.com/spiceai/spiceai/blob/trunk/docs/criteria/accelerators/rc.md)
 
    - **Catalog Connectors**
+     - [ ] [ADBC Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/adbc/README.md)
      - [ ] [Databricks Unity Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/databricks/README.md)
      - [ ] [Spice.ai Cloud Platform Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/spiceai/README.md)
      - [ ] [Unity Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/unity_catalog/README.md)
@@ -139,6 +142,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [MSSQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/mssql/README.md)
      - [ ] [MySQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/mysql/README.md)
      - [ ] [PostgreSQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/postgres/README.md)
+     - [ ] [PostgreSQL Catalog CDC](https://github.com/spiceai/cookbook/blob/trunk/catalogs/postgres-cdc/README.md)
 
    - **AI/ML Models**
      - [ ] [Searching GitHub files with Spice](https://github.com/spiceai/cookbook/tree/trunk/search_github_files)
@@ -156,6 +160,8 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [Spice.ai Model](https://github.com/spiceai/cookbook/blob/trunk/models/spiceai/README.md)
      - [ ] [xAI Model](https://github.com/spiceai/cookbook/blob/trunk/models/xai/README.md)
      - [ ] [Filesystem Model](https://github.com/spiceai/cookbook/blob/trunk/models/filesystem/README.md)
+     - [ ] [Local Embedding Model](https://github.com/spiceai/cookbook/blob/trunk/embeddings/filesystem/README.md)
+     - [ ] [Spice.ai Embedding Model](https://github.com/spiceai/cookbook/blob/trunk/embeddings/spiceai/README.md)
      - [ ] [OpenAI Responses API](https://github.com/spiceai/cookbook/blob/trunk/openai-responses-api/README.md)
      - [ ] [MCP Server](https://github.com/spiceai/cookbook/blob/trunk/mcp-server/README.md)
      - [ ] [LLM Judge](https://github.com/spiceai/cookbook/blob/trunk/llm-judge/README.md)
@@ -258,7 +264,7 @@ For release lines 2.4 and earlier, follow the release steps in that branch's cop
 In these steps, `{version}` is the version in `version.txt` on the release branch, without a leading `v` (for example `1.0.0-rc.1`).
 
 - [ ] Cherry-pick the release notes (`docs/release_notes/v{version}.md`) onto the release branch. Without them, `publish_release` publishes a stable version as a pre-release.
-- [ ] Check the release branch head has a green `trunk-tests` status, the full post-merge suite. If it has none yet, run `gh workflow run trunk_tests.yml -f branch=release/{major.minor}` and wait for it.
+- [ ] Check the release branch head has a green `trunk-tests` status, the full post-merge suite. If it has none yet, run `gh workflow run trunk_tests.yml --ref release/{major.minor} -f branch=release/{major.minor}` and wait for it.
 - [ ] Run [build_release](https://github.com/spiceai/spiceai/actions/workflows/build_release.yml) on the release branch with `release_version` set to `{version}`. Don't create or push the release tag: `publish_release` creates it. Its `Release health` job refuses a commit without a green `trunk-tests` status; set `unhealthy_reason` only for a known flake or infrastructure fault.
   - [ ] Wait for the [build_release run](https://github.com/spiceai/spiceai/actions/workflows/build_release.yml) to finish successfully.
 - [ ] Create a [draft GitHub Release](https://github.com/spiceai/spiceai/releases/new) with the new tag `v{version}`, targeting the release branch. Leave the description empty to use the checked-in release notes, or paste the notes. Don't set the pre-release or latest options: `publish_release` sets them when it publishes.

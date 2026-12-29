@@ -237,7 +237,7 @@ async fn replica_open_skips_orphan_dv_sweep() {
                         table_id: table_id.to_string(),
                         source_data_file_path: None,
                         path_is_relative: false,
-                        format: "arrow_ipc".to_string(),
+                        format: "inline".to_string(),
                         delete_count: 0,
                         file_size_bytes: 0,
                         deletion_type: DeletionType::KeyBased,
@@ -694,7 +694,7 @@ async fn a_replica_serves_one_row_per_key_after_a_transaction_replaces_an_inline
         let token = table.transaction_write_token().await;
         txn.register(
             table.table_id().to_string(),
-            token,
+            token.clone(),
             table.clone_for_write_operations(),
         );
         let batch = arrow::array::RecordBatch::try_new(
@@ -1026,6 +1026,66 @@ async fn a_replica_refreshes_its_view_in_the_background_while_queried() {
         "B's next query shows A's commit"
     );
     assert_eq!(head_polls(&requests, before), 0, "and reads nothing itself");
+}
+
+/// The background refresh of a queried replica starts a round every half lag,
+/// however long the round before it took to read the head, so the next view is
+/// built before this one is older than the lag. A round that takes longer than
+/// that ends before the next one starts, and a failed one is followed by a whole
+/// pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_starts_its_refresh_rounds_half_a_lag_apart() {
+    let lag = std::time::Duration::from_secs(4);
+    let half = lag / 2;
+    let (_a, b, table, requests) =
+        writer_and_replica_with(ScanViewReuse::UntilInvalidated, Some(lag)).await;
+    let is_head = |path: &Path| path.filename() == Some("head");
+    // When the next round reads the head. The read is held from then on.
+    let next_round = async || {
+        tokio::time::timeout(lag * 2, requests.wait_gated(1))
+            .await
+            .expect("a round reads the head");
+        std::time::Instant::now()
+    };
+    b.count_and_sum().await;
+    requests.gate_polls(is_head);
+    table.init_scan_view_cache();
+
+    let mut started = next_round().await;
+    // The shortest pause between two rounds.
+    let pause = std::time::Duration::from_millis(100);
+    for (held, expected) in [(half * 3 / 4, half), (half * 3 / 2, half * 3 / 2 + pause)] {
+        tokio::time::sleep(held).await;
+        let from = requests.log().len();
+        requests.open_reads();
+        while head_polls(&requests, from) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Keeps the table in use, and waits for the round if its view is needed.
+        b.count_and_sum().await;
+        requests.gate_polls(is_head);
+        let next = next_round().await;
+        let apart = next - started;
+        assert!(
+            apart >= expected && apart < expected + half / 2,
+            "a round that took {held:?} began {apart:?} before the next one"
+        );
+        started = next;
+    }
+
+    tokio::time::sleep(half / 2).await;
+    requests.fail_while(Op::GetConditional, is_head);
+    let failed = std::time::Instant::now();
+    requests.open_reads();
+    tokio::time::sleep(half / 4).await;
+    requests.clear_rules();
+    requests.gate_polls(is_head);
+    let apart = next_round().await - failed;
+    assert!(
+        apart >= half,
+        "the next round began {apart:?} after a failed one"
+    );
+    requests.open_reads();
 }
 
 /// A replica built without a view lag, or with a zero one
@@ -3554,4 +3614,160 @@ async fn a_same_location_replica_keeps_the_last_adoption_delay() {
     assert!(delay >= Duration::from_millis(30), "{delay:?}");
     assert_eq!(replica.count_and_sum().await, expected(1..=101));
     assert_eq!(table.replica_lag(), Some(delay));
+}
+
+/// A query through a table another instance opened before the dataset was
+/// dropped, once its folder is deleted and the dataset is created again with
+/// the dropped dataset's path. `lag` is how old a view its scans may reuse.
+async fn select_after_a_dataset_is_created_again(lag: Option<std::time::Duration>) {
+    use futures::TryStreamExt;
+    use std::time::Duration;
+    const WITHIN: Duration = Duration::from_secs(30);
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&objects),
+            Path::from(crate::common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                dropped_grace: Duration::from_millis(100),
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("open the writer's catalog"),
+    );
+    let writer = Instance {
+        catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx: SessionContext::new(),
+    };
+    let options = |base_path: String| CreateTableOptions {
+        table_name: TABLE.to_string(),
+        schema: schema(),
+        primary_key: Vec::new(),
+        on_conflict: None,
+        base_path,
+        partition_column: None,
+        vortex_config: VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            ..VortexConfig::default()
+        },
+    };
+    let data_url = crate::common::location_data_url(&catalog, TABLE);
+    let first = writer
+        .builder(&objects, &data_url)
+        .create(options(data_url.clone()))
+        .await
+        .expect("create the dataset");
+    let dropped = first.table_path_str().to_string();
+    let first_log = catalog.dataset_log(TABLE).expect("its log");
+    writer.register(first);
+    writer.insert(1, 100).await.expect("insert 1..=100");
+
+    let (replica, _) = Instance::open(&objects, Access::Replica).await;
+    let mut builder = replica.builder(&objects, &dropped);
+    if let Some(lag) = lag {
+        builder = builder.with_replica_view_lag(lag);
+    }
+    let table = Arc::new(builder.open(TABLE).await.expect("open the replica"));
+    table.init_scan_view_cache();
+    replica
+        .ctx
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    let select = |when: &'static str| {
+        let ctx = replica.ctx.clone();
+        async move {
+            let read = async {
+                let batches = ctx
+                    .sql(&format!(
+                        "SELECT count(id), coalesce(sum(v), 0) FROM {TABLE} WHERE v > 0"
+                    ))
+                    .await?
+                    .collect()
+                    .await?;
+                let value = |column: usize| {
+                    batches[0]
+                        .column(column)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("Int64")
+                        .value(0)
+                };
+                Ok::<_, datafusion::error::DataFusionError>((value(0), value(1)))
+            };
+            let read = tokio::time::timeout(WITHIN, read)
+                .await
+                .unwrap_or_else(|_| panic!("the SELECT {when} returns"));
+            eprintln!("SELECT on the old replica (view lag {lag:?}) {when}: {read:?}");
+            read
+        }
+    };
+    let old = expected(1..=100);
+    assert_eq!(
+        select("before the drop").await.expect("the replica reads"),
+        old,
+        "precondition: the replica serves the dataset"
+    );
+
+    writer.ctx.deregister_table(TABLE).expect("deregister");
+    assert!(catalog.drop_table(TABLE).await.expect("drop the dataset"));
+    let stored = || async {
+        objects
+            .list(Some(&first_log))
+            .map_ok(|object| object.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list the dropped folder")
+    };
+    let started = std::time::Instant::now();
+    while !stored().await.is_empty() {
+        assert!(started.elapsed() < WITHIN, "the dropped folder is deleted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    match select("once the folder is deleted").await {
+        Ok(rows) => assert_eq!(rows, old, "the replica answers with other rows"),
+        Err(error) => {
+            let error = format!("{error:?}");
+            assert!(
+                error.contains("NotFound") && error.contains(first_log.as_ref()),
+                "not the dropped log's missing object: {error}"
+            );
+        }
+    }
+
+    let second = writer
+        .builder(&objects, &dropped)
+        .create(options(dropped.clone()))
+        .await
+        .expect("create the dataset again");
+    writer.register(second);
+    writer.insert(1001, 1010).await.expect("insert 1001..=1010");
+    assert_eq!(writer.count_and_sum().await, expected(1001..=1010));
+    let read = select("once the dataset is created again").await;
+    let again = select("a second time").await;
+    assert_eq!(
+        stored().await,
+        Vec::<Path>::new(),
+        "nothing is stored where the replica still looks"
+    );
+    for read in [read, again] {
+        let error = format!("{:?}", read.expect_err("the old replica answers with rows"));
+        assert!(
+            error.contains("NotFound") && error.contains(first_log.as_ref()),
+            "not the dropped log's missing object: {error}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_select_on_a_dropped_datasets_replica_fails_once_it_is_created_again() {
+    select_after_a_dataset_is_created_again(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_select_through_a_cached_view_of_a_dropped_dataset_fails_once_it_is_created_again() {
+    select_after_a_dataset_is_created_again(Some(std::time::Duration::from_millis(50))).await;
 }

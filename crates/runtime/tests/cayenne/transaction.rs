@@ -746,7 +746,11 @@ async fn test_txn_occ_conflict_stale_token() -> Result<(), anyhow::Error> {
             // Capture a begin token, then stage an upsert against it (off-lock).
             let stale_token = provider.transaction_write_token().await;
             let staged = provider
-                .begin_staged_upsert_occ(stale_token, single_row_stream(&schema, "a", 99), 1)
+                .begin_staged_upsert_occ(
+                    stale_token.clone(),
+                    single_row_stream(&schema, "a", 99),
+                    1,
+                )
                 .await?;
 
             // Concurrently advance the same key PAST the captured token (a plain
@@ -856,7 +860,7 @@ async fn test_txn_inline_tombstone_commits() -> Result<(), anyhow::Error> {
             // Gated upsert a=0 -> a=10 through the fused commit path.
             let token = provider.transaction_write_token().await;
             let staged = provider
-                .begin_staged_upsert_occ(token, single_row_stream(&schema, "a", 10), 1)
+                .begin_staged_upsert_occ(token.clone(), single_row_stream(&schema, "a", 10), 1)
                 .await?;
             let txn = CayenneTransaction::new();
             txn.register(

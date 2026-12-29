@@ -526,7 +526,7 @@ impl Inner {
     /// leaves the batch index to grow until a later one lands.
     pub(super) async fn accepted(&mut self, commit: u64, record: Record) {
         self.stop = None;
-        self.committed_record(&record);
+        self.committed_record(commit, &record);
         // The record landed with every change it carried.
         self.unconfirmed = None;
         self.since_floor.push((commit, vec![record]));
