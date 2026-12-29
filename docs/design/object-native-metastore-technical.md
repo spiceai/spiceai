@@ -1772,6 +1772,12 @@ the way Cayenne commits a native full-text run: each segment is an index run,
 recorded in the commit that makes its rows live, so SQL and search answer the
 same commit on every instance. No action, object kind, or sweep is added.
 
+Until it is built, each instance that searches through Tantivy keeps an index
+of its own. The writer publishes it with a write's rows (the last item below).
+A replica rebuilds it from the table after each version switch, so on a replica
+search trails SQL for the time of that rebuild. The `search-runs` model checks
+the designed switch. It does not cover that rebuild.
+
 - **A segment is one run.** A write builds one Tantivy segment over the rows it
   writes to data files, and stores each document's row address (the data file
   and the row's physical position) in a fast field. The segment's files are
