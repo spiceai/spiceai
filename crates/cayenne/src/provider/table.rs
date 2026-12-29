@@ -7195,7 +7195,15 @@ impl Drop for OwedSupersedes<'_> {
 }
 
 pub(crate) fn record_cayenne_write_phase(table_name: &str, phase: &'static str, start: Instant) {
-    let elapsed = start.elapsed();
+    record_cayenne_write_phase_duration(table_name, phase, start.elapsed());
+}
+
+/// [`record_cayenne_write_phase`] for a phase that ran in more than one part.
+pub(crate) fn record_cayenne_write_phase_duration(
+    table_name: &str,
+    phase: &'static str,
+    elapsed: Duration,
+) {
     tracing::debug!(
         table = table_name,
         phase,
@@ -62633,6 +62641,15 @@ impl CayenneTableProvider {
             .await
     }
 
+    /// Whether a change stream holds rows in the table's in-memory tier.
+    pub(crate) fn mem_tier_holds_rows(&self) -> bool {
+        !self
+            .mem_tier
+            .shards()
+            .iter()
+            .all(|shard| shard.load().is_empty())
+    }
+
     /// Materialize the in-memory CDC tier before a scanning delete, the way
     /// [`Self::checkpoint_inlined_data_if_present_for_delete`] materializes the
     /// inline corpus: the deletion-vector sink scans durable tiers only, and it
@@ -62658,15 +62675,6 @@ impl CayenneTableProvider {
     /// `lock_current_snapshot_for_apply`. Waiting for that registration to clear
     /// under the held lock therefore blocks the publish being waited for, and a
     /// DELETE that raced one could only end in the drain's timeout.
-    /// Whether a change stream holds rows in the table's in-memory tier.
-    pub(crate) fn mem_tier_holds_rows(&self) -> bool {
-        !self
-            .mem_tier
-            .shards()
-            .iter()
-            .all(|shard| shard.load().is_empty())
-    }
-
     pub(crate) async fn checkpoint_mem_tier_for_delete(&self) -> datafusion_common::Result<()> {
         self.checkpoint_mem_tier_holding_write_lock()
             .await

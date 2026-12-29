@@ -4253,7 +4253,7 @@ async fn a_held_update_that_writes_back_fewer_rows_than_it_matched_changes_nothi
 /// An UPDATE that commits its rows as it writes them (the insert leg alone, on
 /// an upsert table) has no written check: its insert has committed by then, so
 /// an error would invite a retry. One replacement row is left out, and the
-/// UPDATE reports the rows it matched, as on trunk.
+/// UPDATE reports the rows it matched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_update_outside_a_held_change_has_no_written_check() {
     use crate::provider::update_exec::{REPLACEMENT_FAULTS, ReplacementFault};

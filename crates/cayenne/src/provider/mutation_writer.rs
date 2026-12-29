@@ -83,7 +83,10 @@ use super::mem_tier_budget;
 use super::on_conflict::{PostValidationState, PreparedShardedInsertStream};
 use super::pk_index::PkDigestSet;
 use super::staging_wal::{CayenneStagedAppend, PreparedStagedAppend, StagingWalTargetKind};
-use super::table::{CayenneCdcWrite, CayenneTableProvider, record_cayenne_write_phase};
+use super::table::{
+    CayenneCdcWrite, CayenneTableProvider, record_cayenne_write_phase,
+    record_cayenne_write_phase_duration,
+};
 use super::uncommitted_files::FinalKeyTarget;
 
 /// Record METRIC 4 (`cayenne_cdc_burst_rows` / `cayenne_cdc_burst_bytes`) for one
@@ -384,6 +387,8 @@ struct WrittenSnapshotPublish {
     update: super::on_conflict::OnConflictUpdate,
     /// The protected snapshot and its sequence.
     snapshot: (String, i64),
+    /// The time the `publish` phase took before it was left for the commit.
+    publish_before_commit: std::time::Duration,
 }
 
 /// What a write whose rows are already visible hands to
@@ -1701,6 +1706,7 @@ impl<'a> AppendMutationWriter<'a> {
         let live_rows_delta = i64::try_from(rows)
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
+        let context = Arc::clone(self.context);
         self.table
             .publish_when_committed(async move {
                 let published_live_rows_delta = {
@@ -1708,6 +1714,7 @@ impl<'a> AppendMutationWriter<'a> {
                     if let Some(WrittenSnapshotPublish {
                         update,
                         snapshot: (snapshot_id, sequence),
+                        publish_before_commit,
                     }) = publish
                     {
                         let _fence = table.listing_fence_for_publish().await;
@@ -1716,6 +1723,11 @@ impl<'a> AppendMutationWriter<'a> {
                             .commit_on_conflict_publish(update, Some((&snapshot_id, sequence)))
                             .await;
                         record_cayenne_write_phase(table.table_name(), "publish_cas", cas_start);
+                        // The wait for the held change's commit is not part of
+                        // the publish.
+                        let publish = publish_before_commit + cas_start.elapsed();
+                        record_cayenne_write_phase_duration(table.table_name(), "publish", publish);
+                        context.record_publish_latency(publish);
                     }
                     reserved_live_rows_delta.published(table.statistics_epoch())
                 };
@@ -1741,6 +1753,20 @@ impl<'a> AppendMutationWriter<'a> {
         post_validation: &Arc<ParkingMutex<Option<PostValidationState>>>,
         reserved_live_rows_delta: super::maintenance::OutstandingLiveRowsDelta,
     ) -> Result<u64> {
+        // As in `publish_written_snapshot`: conflict deletions are visible once
+        // applied, so a held change, whose rows stay hidden until it commits,
+        // cannot carry them.
+        if held_change_owner_commits()
+            && post_validation
+                .lock()
+                .as_ref()
+                .is_some_and(|state| !state.on_conflict_deletions.is_empty())
+        {
+            return Err(super::Error::Internal {
+                table: self.table.table_name().to_string(),
+                message: "a held UPDATE's new rows replaced existing rows on conflict, which it cannot keep hidden until it commits".to_string(),
+            });
+        }
         let (rows, writer_ops, stats_acc, append_sequence) =
             self.publish_staged_plain_append(staged).await?;
 
@@ -2017,6 +2043,7 @@ impl<'a> AppendMutationWriter<'a> {
             return Ok(Some(WrittenSnapshotPublish {
                 update,
                 snapshot: (new_snapshot_id.to_string(), new_sequence),
+                publish_before_commit: publish_start.elapsed(),
             }));
         }
         // Atomically publish the deletion-cache update and the protected snapshot
