@@ -321,13 +321,17 @@ impl FTPObjectStore {
             Some(dir_path)
         };
 
-        let list = conn
-            .nlst(path)
-            .await
-            .map_err(|e| object_store::Error::NotFound {
-                path: dir_path.to_string(),
-                source: e.into(),
-            })?;
+        let list = conn.nlst(path).await.map_err(|error| match &error {
+            FtpError::UnexpectedResponse(response)
+                if response.status == Status::FileUnavailable =>
+            {
+                object_store::Error::NotFound {
+                    path: dir_path.to_string(),
+                    source: error.into(),
+                }
+            }
+            _ => generic_error(STORE_NAME, error),
+        })?;
 
         let mut entries = Vec::new();
 
@@ -643,19 +647,22 @@ impl ObjectStore for FTPObjectStore {
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let config = Arc::clone(&self.inner.config);
         let root = location.map_or_else(String::new, Path::to_string);
+        let requested_root = root.clone();
 
         list_recursive(root, move |directory| {
             let config = Arc::clone(&config);
+            let at_root = directory == requested_root;
             async move {
                 // FTP is a stateful protocol where commands like NLST, SIZE, and MDTM modify
                 // connection state, so each directory is listed on a fresh connection.
                 let mut client = config.get_fresh_client().await?;
                 match Self::list_directory(&mut client, &directory).await {
-                    Ok(entries) => Ok::<_, object_store::Error>(entries),
-                    Err(e) => {
-                        tracing::warn!("Failed to list directory {directory}: {e}");
+                    Err(object_store::Error::NotFound { path, .. })
+                        if at_root && path == directory =>
+                    {
                         Ok(Vec::new())
                     }
+                    result => result,
                 }
             }
         })
