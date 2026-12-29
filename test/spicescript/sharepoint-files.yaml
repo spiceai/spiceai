@@ -4,7 +4,8 @@ description: >
   A `sharepoint://` CSV dataset returns the files' rows, queried directly and
   accelerated, and a refresh loads a file added later. SharePoint's eTags hold a
   comma, as this server's do. Two drives read with different tokens each return
-  their own rows. A file replaced between two reads of one scan fails the query.
+  their own rows. A file replaced between two reads of one scan fails the query,
+  whichever of the scan's downloads it is replaced before.
   Of two datasets that read one drive form with different tokens, one is refused.
   The server stands in for Microsoft Graph behind an HTTPS proxy; `spiced` trusts
   its certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
@@ -43,7 +44,7 @@ sources:
         ROOT = '/srv/graph'
         TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1']}
         for path, text in {'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
-                           'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
+                           'me/pair/p.csv': 'x,y\n1,2\n', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
             os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
             with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
         with open('/tmp/graph.pem', 'w') as f: f.write(os.environ['GRAPH_CERT'] + os.environ['GRAPH_KEY'])
@@ -87,6 +88,12 @@ sources:
                 if m[3] == '/children':
                     return self.answer(200, {'value': [item(f'{target}/{name}') for name in sorted(os.listdir(target))]})
                 if m[3] is None: return self.answer(200, item(target))
+                # /tmp/swap holds N: the file changes right before its Nth download from now.
+                if target.endswith('/p.csv') and os.path.exists('/tmp/swap'):
+                    with open('/tmp/swap') as f: left = int(f.read()) - 1
+                    with open('/tmp/swap', 'w') as f: f.write(str(left))
+                    if left == 0:
+                        with open(target, 'w') as f: f.write('y,x\n2,1\n')
                 with open(target, 'rb') as f: body = f.read()
                 r = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers['Range'] or '')
                 if not r: return self.answer(200, body)
@@ -124,6 +131,9 @@ spicepod:
       name: loaded
       params: { sharepoint_bearer_token: token-me, file_format: csv }
       acceleration: { enabled: true }
+    - from: sharepoint://me/pair/
+      name: pair
+      params: { sharepoint_bearer_token: token-me, file_format: csv }
     - from: sharepoint://drives/b!d1/reports/
       name: other_drive
       params: { sharepoint_bearer_token: token-d1, file_format: csv }
@@ -156,7 +166,7 @@ steps:
   - source-exec:
       graph: touch /tmp/replacing
     only: files
-  - query: SELECT id, "Name" FROM direct ORDER BY id
+  - query: SELECT id, "Name" FROM direct WHERE id > 0 ORDER BY id
     expect-error: 'changed during scan'
     only: files
   - source-exec:
@@ -164,6 +174,30 @@ steps:
     only: files
   - query: SELECT id, "Name" FROM direct ORDER BY id
     expect: { rows: [[1, ann], [2, bob], [3, cat], [4, eve]] }
+    only: files
+  - query: SELECT x, y FROM pair
+    expect: { rows: [[1, 2]] }
+    only: files
+  - source-exec:
+      graph: printf 'x,y\n1,2\n' > /srv/graph/me/pair/p.csv; echo 1 > /tmp/swap
+    only: files
+  - query: SELECT x, y FROM pair WHERE x < 11
+    expect-error: 'changed during scan'
+    only: files
+  - source-exec:
+      graph: printf 'x,y\n1,2\n' > /srv/graph/me/pair/p.csv; echo 2 > /tmp/swap
+    only: files
+  - query: SELECT x, y FROM pair WHERE x < 12
+    expect-error: 'changed during scan'
+    only: files
+  - source-exec:
+      graph: printf 'x,y\n1,2\n' > /srv/graph/me/pair/p.csv; echo 3 > /tmp/swap
+    only: files
+  - query: SELECT x, y FROM pair WHERE x < 13
+    expect-error: 'changed during scan'
+    only: files
+  - query: SELECT x, y FROM pair WHERE x < 20
+    expect: { rows: [[1, 2]] }
     only: files
   - start: { ready: false }
     only: two-accounts

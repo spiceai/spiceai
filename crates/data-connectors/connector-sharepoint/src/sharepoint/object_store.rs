@@ -417,6 +417,23 @@ impl ObjectStore for SharepointObjectStore {
             location,
         )?;
 
+        // Microsoft Graph cannot make a download conditional on a version
+        // (https://learn.microsoft.com/en-us/graph/api/driveitem-get-content#request-headers),
+        // so the file must still be the requested one once its download has started.
+        if options.if_match.is_some() {
+            let after = with_original_location(
+                head_drive_item(&self.client, &drive, &in_drive).await,
+                location,
+            )?;
+            check_preconditions(
+                &options,
+                &ObjectMeta {
+                    e_tag: after.e_tag,
+                    ..object_meta
+                },
+            )?;
+        }
+
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream),
             attributes: Attributes::default(),
