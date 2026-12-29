@@ -1576,16 +1576,14 @@ impl GitClient {
             let found = repo.find_reference(name).ok()?;
             Some(found.peel_to_commit().context(GitSnafu).map(|c| c.id()))
         };
-        let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
-        let local_branch = format!("refs/heads/{branch}");
-        let fetched_branch = format!("refs/remotes/origin/{branch}");
+        let fetched_branch = |name: &str| commit_of(&format!("refs/remotes/origin/{name}"));
 
-        let fetched = if reference == "HEAD" {
-            commit_of(FETCHED_HEAD)
-        } else if reference == local_branch {
-            commit_of(&fetched_branch)
-        } else {
-            None
+        let fetched = match reference.strip_prefix("refs/heads/") {
+            // `refs/remotes/origin/HEAD` is a link that a clone makes, not a branch.
+            Some("HEAD") => None,
+            Some(branch) => fetched_branch(branch),
+            None if reference == "HEAD" => commit_of(FETCHED_HEAD),
+            None => None,
         };
         if let Some(commit) = fetched.or_else(|| commit_of(reference)) {
             return commit;
@@ -1600,10 +1598,10 @@ impl GitClient {
         }
 
         // The default branch comes before a tag of the same name, and a tag before any other branch.
-        commit_of(&local_branch)
-            .map(|local| commit_of(&fetched_branch).unwrap_or(local))
+        commit_of(&format!("refs/heads/{reference}"))
+            .map(|local| fetched_branch(reference).unwrap_or(local))
             .or_else(|| commit_of(&format!("refs/tags/{reference}")))
-            .or_else(|| commit_of(&fetched_branch))
+            .or_else(|| fetched_branch(reference))
             .unwrap_or_else(|| {
                 Err(Error::InvalidConfiguration {
                     message: format!("Could not resolve reference '{reference}' to a commit"),
@@ -3844,6 +3842,15 @@ mod tests {
                 assert_eq!(strings(&batch, "path"), [file], "{name}");
             }
         }
+        // `refs/remotes/origin/HEAD` is a link that the clone makes, not a branch of the remote.
+        let error = load_reference(&remote, &clone, "refs/heads/HEAD")
+            .await
+            .expect_err("no such branch")
+            .to_string();
+        assert!(
+            error.contains("Could not resolve reference 'refs/heads/HEAD' to a commit"),
+            "{error}"
+        );
     }
 
     /// A dataset with no reference reads the remote's `HEAD`, whatever it points at now.
