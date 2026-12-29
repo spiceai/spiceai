@@ -1,5 +1,5 @@
 name: oracle
-duration: 300s
+duration: 292s
 tags: [long]
 description: >
   An `oracle:` dataset streams, and it survives an outage. Oracle fails on the
@@ -96,7 +96,7 @@ steps:
   # The database stops while the datasets are loaded.
   - source-exec: *stop-database
   - query: SELECT "ID", "V" FROM federated
-    expect-error: "@@DOWN@@"
+    expect-error: connect
   - query: SELECT "ID", "V" FROM accelerated
     expect: { rows: [['1', one], ['2', null], ['3', three]] }
 
