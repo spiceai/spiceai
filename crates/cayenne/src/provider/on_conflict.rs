@@ -1409,6 +1409,18 @@ impl PkDeletionSnapshot {
         }
     }
 
+    /// Whether it may hold a delete above `after` and at or below `through`:
+    /// `false` only when it holds none.
+    pub(crate) fn holds_delete_between(&self, after: i64, through: i64) -> bool {
+        match self {
+            Self::PositionBased => false,
+            Self::Int64Pk { tombstones } => tombstones.holds_delete_between(after, through),
+            Self::RowConverterBased { tombstones } => {
+                tombstones.holds_delete_between(after, through)
+            }
+        }
+    }
+
     /// The highest delete sequence reflected in THIS coherent snapshot.
     ///
     /// Because every deletion update builds an extended index followed by a single

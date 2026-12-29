@@ -328,6 +328,11 @@ operational limit, and it needs much less than many writers do. Maintenance reco
 new sequence numbers (decision L4), so with one ingest writer they need no
 key footprints and no answer to decision C6 (model: `remote-maintenance*`).
 
+**Built:** the writer hands merges of protected snapshots to other instances and
+commits what they return in its next commit, so those merges leave its CPU and
+I/O without racing its commits.
+*Details:* [Merges the writer hands out](object-native-metastore-technical.md#merges-the-writer-hands-out).
+
 **Delivers:**
 
 - **Maintenance on any node,** under leases over file sets, racing the writer
