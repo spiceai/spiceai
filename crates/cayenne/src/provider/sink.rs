@@ -932,7 +932,15 @@ impl CayenneDataSink {
         let target_partitions = context.session_config().target_partitions();
         let mut prepared = self.table.begin_overwrite(data, target_partitions).await?;
         // The whole input is written, so every index entry it produced is staged.
-        prepared.publish_with(super::publication::prepare(self.table.publication_slot()).await?);
+        match super::publication::prepare(self.table.publication_slot()).await {
+            Ok(publication) => prepared.publish_with(publication),
+            Err(error) => {
+                // Nothing committed names the snapshot this write staged. Its removal
+                // is best effort, and the write's own error is the one to report.
+                drop(prepared.rollback().await);
+                return Err(error);
+            }
+        }
         // The durable commit and the publish run on one task that owns the
         // prepared overwrite. A caller dropped while `COMMIT` is in flight drops
         // only this handle: the metastore may still commit, and the task still
@@ -2633,6 +2641,83 @@ mod tests {
                 "{case}: the write did not commit"
             );
         }
+    }
+
+    /// An overwrite written to data files that a participant rejects removes the snapshot
+    /// it staged: the table's folder holds the files it held before the write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overwrite_a_participant_rejects_removes_the_snapshot_it_staged() {
+        fn files_under(dir: &std::path::Path) -> Vec<String> {
+            let mut files = Vec::new();
+            let mut pending = vec![dir.to_path_buf()];
+            while let Some(dir) = pending.pop() {
+                for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else {
+                        files.push(path.display().to_string());
+                    }
+                }
+            }
+            files.sort();
+            files
+        }
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let ctx = SessionContext::new();
+        // No inline tier, so the overwrite stages a snapshot of data files.
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, context, schema) = seeded_publication_table_with(config, &temp, &ctx).await;
+        let data_dir = temp.path().join("data");
+        let before = files_under(&data_dir);
+        assert!(!before.is_empty(), "the seeded rows are in data files");
+
+        let seen = Arc::new(parking_lot::Mutex::new(Seen::default()));
+        let _attached = provider
+            .publication_slot()
+            .attach(vec![Arc::new(Watching {
+                table: provider.clone_for_write(),
+                memory_mode: false,
+                cannot_prepare: true,
+                seen,
+            })
+                as Arc<dyn data_publication_api::PublicationParticipant>])
+            .expect("an idle slot accepts the write's participants");
+        let sink = CayenneDataSink::new(
+            provider.clone_for_write(),
+            InsertOp::Overwrite,
+            Arc::clone(&schema),
+            Arc::clone(&context),
+        );
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter([Ok(keyed_batch(&schema, &[(3, 30), (4, 40), (5, 50)]))]),
+        ));
+        let error = sink
+            .write_all(stream, &refresh_write_context(&ctx))
+            .await
+            .expect_err("the participant fails the write");
+        assert!(
+            error.to_string().contains(
+                "Failed to finalize index 'watching' after writing: the index cannot flush."
+            ),
+            "{error}"
+        );
+
+        assert_eq!(
+            keyed_rows(&ctx, &provider).await,
+            [(1, 10), (2, 20)],
+            "the rejected write did not commit"
+        );
+        assert_eq!(
+            files_under(&data_dir),
+            before,
+            "the rejected write left its files"
+        );
     }
 
     /// An append written to data files that a participant rejects leaves nothing for
