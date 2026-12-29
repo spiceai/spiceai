@@ -1702,7 +1702,11 @@ input, and the pass has no delete to check or retire:
   carries the record along. One that asks in the instant between the buffering and the
   wait does wait for the record, which can cost it a round trip. A table without a
   primary key holds its writers, so no such commit can come and the pass commits at
-  once. Model: `commit-joining-ordered-3-exhaust` holds;
+  once. A buffered record is taken back when its commit is known not to have landed, and
+  the snapshot keeps its id, so a read that sees buffered changes (a held change's legs)
+  neither answers from nor fills the table's cached listing of the snapshot, which would
+  otherwise name the pass's outputs after it deletes them. Model:
+  `commit-joining-ordered-3-exhaust` holds;
   `commit-joining-marks-scope-2-exhaust` (a pass run in a write's scope lets that
   write's change join as well) finds a write acknowledged before its change commits, and
   `commit-joining-keeps-dependents-2-exhaust` (a failed commit leaves the changes

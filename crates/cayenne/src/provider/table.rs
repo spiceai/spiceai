@@ -22879,6 +22879,19 @@ impl CayenneTableProvider {
         self.mark_maintained_aggregates_stale();
     }
 
+    /// Whether this task's scans may answer from, and fill,
+    /// [`Self::cached_snapshot_listing`]. The listing describes committed
+    /// state, keyed by snapshot id. A read inside
+    /// [`crate::catalog::read_buffered`] (a held change's legs) sees changes
+    /// not committed yet, which may be taken back: a compaction committed in
+    /// place changes a snapshot's files without changing its id, so a listing
+    /// of its buffered record would outlive the take-back and name files the
+    /// pass deleted, and a committed listing would miss the files the
+    /// buffered state reads.
+    fn shares_snapshot_listing(&self) -> bool {
+        !crate::catalog::reads_buffered()
+    }
+
     /// The cached snapshot listing unless a refresh expired it: an expired one
     /// stays in the slot only as the next listing's statistics source. Its
     /// snapshot and directory generation are the caller's to check.
@@ -55073,7 +55086,8 @@ impl CayenneTableProvider {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
         let positions = self.pk_deletion_strategy.position_cache().load_full();
-        let listing = if let Some(cached) = self.unexpired_snapshot_listing()
+        let listing = if self.shares_snapshot_listing()
+            && let Some(cached) = self.unexpired_snapshot_listing()
             && cached.snapshot_id == snapshot_id
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
@@ -65366,7 +65380,9 @@ impl CayenneTableProvider {
             || self.pk_deletion_strategy.position_cache().load_full(),
             |captured| Arc::clone(&captured.positions),
         );
+        let shares_listing = self.shares_snapshot_listing();
         if collect_stats
+            && shares_listing
             && let Some(cached) = self.unexpired_snapshot_listing()
             && cached.statistics_schema == request.file_statistics_schema
             && cached.snapshot_id == request.snapshot_id
@@ -65528,7 +65544,9 @@ impl CayenneTableProvider {
             // A listing of a snapshot still being built is never stored: its
             // placeholder rows would answer every scan of the snapshot once
             // the commit makes it current or protected.
+            // Nor is one a buffered read built ([`Self::shares_snapshot_listing`]).
             if !uncommitted
+                && shares_listing
                 && request
                     .captured_files
                     .is_none_or(|captured| captured.whole_snapshot)
