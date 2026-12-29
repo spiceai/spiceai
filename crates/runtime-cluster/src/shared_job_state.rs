@@ -1592,7 +1592,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        use arrow::array::{ArrayRef, RecordBatch, StringArray};
+        use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
         use arrow_flight::encode::FlightDataEncoderBuilder;
         use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
         use arrow_flight::{FlightData, Ticket};
@@ -1615,6 +1615,7 @@ mod tests {
             PartitionId, PartitionLocation, PartitionStats,
         };
         use ballista_core::serving::{BoxedFlightStream, ResultBackend, ServingFlightService};
+        use ballista_core::utils::write_stream_to_disk;
         use ballista_executor::{
             execution_loop, executor::Executor, flight_service::BallistaFlightService,
             health::ExecutorHealth,
@@ -1627,6 +1628,8 @@ mod tests {
         use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
         use ballista_scheduler::scheduler_server::event::QueryStageSchedulerEvent;
         use ballista_scheduler::scheduler_server::{SchedulerServer, job_state_event};
+        use ballista_scheduler::state::execution_graph::execution_graph_to_bytes;
+        use ballista_scheduler::state::execution_stage::ExecutionStage;
         use datafusion::common::JoinType;
         use datafusion::datasource::MemTable;
         use datafusion::error::DataFusionError;
@@ -1634,6 +1637,8 @@ mod tests {
         use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
         use datafusion::physical_plan::coop::CooperativeExec;
         use datafusion::physical_plan::joins::{CrossJoinExec, NestedLoopJoinExec};
+        use datafusion::physical_plan::metrics::Time;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
         use datafusion::physical_plan::{
             ExecutionPlan, Partitioning, SendableRecordBatchStream, common::collect, displayable,
             empty::EmptyExec, union::UnionExec,
@@ -2441,6 +2446,102 @@ mod tests {
                 matches!(during_save, Some(Status::Running(_))),
                 "the cancel did not wait for a save: {during_save:?}"
             );
+        }
+
+        /// A scheduler that is shutting down must leave new and orphaned jobs to its peers.
+        #[tokio::test]
+        async fn a_draining_scheduler_takes_no_new_or_recovered_job() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let (submitter, job) = (test_state_on(Arc::clone(&store)), JobId::new("j"));
+            submitter.accept_job(&job, "test", 0).expect("accept");
+            submitter
+                .submit_job(job.clone(), &running_graph(&submitter, "s"), None)
+                .await
+                .expect("submit");
+            let cluster = Arc::new(InMemoryClusterState::default());
+            let cluster = BallistaCluster::new(cluster, Arc::new(test_state_on(store)));
+            let scheduler = scheduler(cluster).await;
+            scheduler.start_draining();
+
+            let ctx = SessionContext::new_with_config(SessionConfig::new_with_ballista());
+            let query = ctx.sql("SELECT 1").await.expect("the query plans");
+            let new_job = scheduler
+                .submit_job_with_id("new", "", Arc::new(ctx), query.logical_plan(), None)
+                .await;
+            let new_job = new_job.map(|_| ()).expect_err("no new job");
+            let recovered = scheduler.recover_job(&job).await;
+            let recovered = recovered.map(|_| ()).expect_err("no recovered job");
+            for refused in [new_job, recovered] {
+                assert!(
+                    matches!(&refused, BallistaError::GrpcError(status)
+                        if status.code() == tonic::Code::Unavailable),
+                    "{refused}"
+                );
+            }
+            assert_eq!(scheduler.state.task_manager.running_job_number(), 0);
+        }
+
+        /// The plan of a stage that has succeeded does not change, so only the first save of
+        /// its job encodes it.
+        #[tokio::test]
+        async fn a_succeeded_stages_plan_is_encoded_once() {
+            let state = test_state_on(Arc::new(InMemory::new()));
+            let graph = running_graph(&state, "s");
+            let ExecutionStage::Successful(succeeded) = &graph.stages()[&1] else {
+                panic!("the stage has not succeeded");
+            };
+            succeeded
+                .encoded_plan
+                .set(b"the plan kept from an earlier save".to_vec())
+                .expect("no save has encoded the plan yet");
+            let kept = succeeded.encoded_plan.get().expect("the kept plan");
+            let saved = execution_graph_to_bytes(graph.as_ref(), &state.codec);
+            let saved = saved.expect("encode the graph");
+            assert!(
+                saved.windows(kept.len()).any(|bytes| bytes == kept),
+                "the save encoded the plan again"
+            );
+
+            let graph = running_graph(&state, "s");
+            execution_graph_to_bytes(graph.as_ref(), &state.codec).expect("encode the graph");
+            let ExecutionStage::Successful(succeeded) = &graph.stages()[&1] else {
+                panic!("the stage has not succeeded");
+            };
+            assert!(
+                succeeded.encoded_plan.get().is_some(),
+                "the save kept no plan"
+            );
+        }
+
+        /// Rows that arrive while an earlier write is under way must not wait in memory for
+        /// the next batch of a slow source.
+        #[tokio::test]
+        async fn a_shuffle_writer_writes_what_it_holds_while_its_input_waits() {
+            let rows = Int64Array::from_iter_values(0..1_000_000);
+            let batch = RecordBatch::try_from_iter([("v", Arc::new(rows) as ArrayRef)]);
+            let batch = batch.expect("batch");
+            // The second batch arrives during the write of the first, and no third ever does.
+            let input = stream::iter([Ok(batch.clone()), Ok(batch.clone())]);
+            let input = input.chain(stream::pending());
+            let mut input: SendableRecordBatchStream =
+                Box::pin(RecordBatchStreamAdapter::new(batch.schema(), input));
+
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("data.arrow");
+            let write_time = Time::new();
+            let write = write_stream_to_disk(&mut input, &path, &write_time, 8, None);
+            let both_written = async {
+                // One million eight-byte values per batch.
+                while std::fs::metadata(&path).map_or(0, |file| file.len()) < 16_000_000 {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = write => panic!("the input has not ended"),
+                written = timeout(Duration::from_secs(10), both_written) => {
+                    written.expect("the second batch is on disk");
+                }
+            }
         }
 
         /// A later poll can start a stage whose event was lost. Until one does, the
