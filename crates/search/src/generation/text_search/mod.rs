@@ -1279,6 +1279,57 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// A conjunction inside an `OR` adds neither rows nor score to documents that hold only one of
+    /// its terms: <https://github.com/quickwit-oss/tantivy/issues/3086>.
+    #[test]
+    fn a_nested_conjunction_does_not_match_or_score_a_partial_match() {
+        for (last, expected) in [
+            ("driver left pad", vec![0, 6000]),
+            ("driver left other", vec![0, 6000, 6001]),
+        ] {
+            let mut builder = Schema::builder();
+            let content = builder.add_text_field("content", TEXT);
+            let index = Index::create_in_ram(builder.build());
+            let mut writer: tantivy::IndexWriter = index
+                .writer_with_num_threads(1, 15_000_000)
+                .expect("index writer");
+            for id in 0..=6001 {
+                let text = match id {
+                    0 | 6000 => "driver other pad",
+                    1..=3 => "right pad pad",
+                    5000 => "left right pad",
+                    6001 => last,
+                    _ => "pad pad pad",
+                };
+                writer
+                    .add_document(tantivy::doc!(content => text))
+                    .expect("add document");
+            }
+            writer.commit().expect("commit segment");
+            let searcher = index.reader().expect("index reader").searcher();
+            assert_eq!(searcher.segment_readers().len(), 1);
+
+            let parser = QueryParser::for_index(&index, vec![content]);
+            let query = parse_user_query(&parser, "driver AND ((left AND right) OR other)")
+                .expect("query parses");
+            let mut hits = searcher
+                .search(
+                    &query,
+                    &tantivy::collector::TopDocs::with_limit(10).order_by_score(),
+                )
+                .expect("search");
+            hits.sort_by_key(|(_, address)| address.doc_id);
+
+            let ids: Vec<_> = hits.iter().map(|(_, address)| address.doc_id).collect();
+            assert_eq!(ids, expected, "last document {last:?}");
+            assert!(
+                hits.windows(2)
+                    .all(|pair| pair[0].0.total_cmp(&pair[1].0).is_eq()),
+                "equal documents score alike: {hits:?}"
+            );
+        }
+    }
+
     /// Documents tied on score at the `limit` cutoff are chosen by primary key, not by where the
     /// index happened to write them. Tantivy alone breaks ties by `DocAddress`, which made
     /// `text_search(supplier, 'notornis', s_comment, 5)` return a different set of rows on each
