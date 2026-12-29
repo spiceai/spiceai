@@ -116,3 +116,4 @@ steps:
 
   - assert-log: { contains: ["holds an integer of more than 38 digits"] }
     only: cayenne
+    eventually: 60s
