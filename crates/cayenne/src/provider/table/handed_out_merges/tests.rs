@@ -287,6 +287,28 @@ impl Pair {
         .expect("the writer merges the snapshots itself");
     }
 
+    /// Waits for the maintenance the writes queued, whose passes would merge what
+    /// an instance gave back.
+    async fn drain_writes_maintenance(&self) {
+        let table = &self.writer.table;
+        table
+            .flush_pending_maintenance()
+            .await
+            .expect("drain the writes' maintenance");
+        table
+            .manifest_rebuild_pending
+            .store(false, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while table.post_write_compaction_state.load(Ordering::SeqCst)
+                != super::super::COALESCED_TASK_IDLE
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the writes' passes end");
+    }
+
     fn live(&self) -> BTreeSet<String> {
         self.writer
             .table
@@ -639,27 +661,40 @@ async fn a_return_whose_commit_stops_leaves_the_merge_to_the_writer() {
     pair.assert_rows().await;
 }
 
-/// Refused after its time ran out, a merge still goes to the writer when no
+/// Not committed after its time ran out, a merge still goes to the writer when no
 /// timer or write runs a pass.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_return_has_the_writer_merge_its_inputs() {
-    let pair = Pair::compacting_every("handed_out_refused_idle", 9, 0).await;
-    let merge = pair.hand_out().await;
-    let mut merged = pair.merge(&merge).await;
-    let table = &pair.writer.table;
-    table
-        .flush_pending_maintenance()
-        .await
-        .expect("drain the writes' maintenance");
-    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
-        assigned.expires_at = Instant::now();
+async fn a_return_that_does_not_commit_has_the_writer_merge_its_inputs() {
+    for (name, overtaken) in [
+        ("handed_out_refused_idle", false),
+        ("handed_out_overtaken_idle", true),
+    ] {
+        let pair = Pair::compacting_every(name, 9, 0).await;
+        let merge = pair.hand_out().await;
+        let mut merged = pair.merge(&merge).await;
+        let table = &pair.writer.table;
+        pair.drain_writes_maintenance().await;
+        // Later upserts deleted keys of the oldest input, after this cutoff.
+        let oldest = merge.inputs.iter().map(|input| input.threshold).min();
+        let oldest = oldest.expect("inputs");
+        for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+            assigned.expires_at = Instant::now();
+            if overtaken {
+                assigned.cutoff = oldest;
+            }
+        }
+        table.expire_handed_out_merges();
+        assert_eq!(table.protected_merge_claims.lock().view().len(), 0);
+        if overtaken {
+            merged.cutoff = oldest;
+            assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
+        } else {
+            merged.rows_deleted -= 1;
+            refused(&pair.commit(&merged).await);
+        }
+        pair.assert_leaves(&merge).await;
+        pair.assert_rows().await;
     }
-    table.expire_handed_out_merges();
-    assert_eq!(table.protected_merge_claims.lock().view().len(), 0);
-    merged.rows_deleted -= 1;
-    refused(&pair.commit(&merged).await);
-    pair.assert_leaves(&merge).await;
-    pair.assert_rows().await;
 }
 
 /// Without a periodic compactor or another write, the writer still merges what
@@ -675,24 +710,7 @@ async fn a_writer_without_a_timer_takes_a_lost_merge_back() {
         SHORTEST_INTERVAL,
         "the interval other instances are given"
     );
-    // The maintenance that the writes queued ends first: it would take the merge
-    // back too.
-    table
-        .flush_pending_maintenance()
-        .await
-        .expect("drain the writes' maintenance");
-    table
-        .manifest_rebuild_pending
-        .store(false, Ordering::Release);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while table.post_write_compaction_state.load(Ordering::SeqCst)
-            != super::super::COALESCED_TASK_IDLE
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the writes' passes end");
+    pair.drain_writes_maintenance().await;
     let soon = Instant::now() + Duration::from_millis(500);
     for assigned in table.handed_out_merges.lock().assigned.values_mut() {
         assigned.expires_at = soon;

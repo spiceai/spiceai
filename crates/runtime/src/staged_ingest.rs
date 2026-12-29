@@ -2899,23 +2899,33 @@ pub(crate) mod tests {
             ..commit_request()
         };
         let queued = u32::try_from(PUBLISHER_QUEUE_PERMITS).expect("a small bound");
-        for (held, queue, sent) in [
-            (
-                &publisher.merge_admission,
-                &publisher.merge_queue,
-                commit_request(),
-            ),
-            (&publisher.admission, &publisher.queue, merge()),
+        let batches = (&publisher.admission, &publisher.queue);
+        let merges = (&publisher.merge_admission, &publisher.merge_queue);
+        for (own, other, sent, waits) in [
+            (batches, merges, commit_request(), false),
+            (batches, merges, commit_request(), true),
+            (merges, batches, merge(), false),
+            (merges, batches, merge(), true),
         ] {
-            let _places = Arc::clone(held)
+            let _places = Arc::clone(other.0)
                 .acquire_many_owned(all)
                 .await
-                .expect("every place");
-            let _queue = queue.try_acquire_many(queued).expect("the whole queue");
-            let answer = tokio::time::timeout(
-                Duration::from_secs(10),
-                publisher.publish(tonic::Request::new(sent)),
-            )
+                .expect("every place of the other kind");
+            let _queue = other.1.try_acquire_many(queued).expect("the whole queue");
+            let own_places = waits.then(|| {
+                Arc::clone(own.0)
+                    .try_acquire_many_owned(all)
+                    .expect("every place of its own kind")
+            });
+            let frees_a_place = async {
+                while waits && own.1.available_permits() == PUBLISHER_QUEUE_PERMITS {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                drop(own_places);
+            };
+            let (answer, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(publisher.publish(tonic::Request::new(sent)), frees_a_place)
+            })
             .await
             .expect("answered without a place of the other kind");
             assert_eq!(
