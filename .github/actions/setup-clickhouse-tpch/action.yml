@@ -1,0 +1,60 @@
+name: Setup ClickHouse TPC-H
+description: 'Starts a local ClickHouse container and loads TPC-H data identical to dbgen'
+inputs:
+  scale-factor:
+    description: 'TPC-H scale factor to generate'
+    default: '1'
+  database:
+    description: 'Database to create'
+    default: 'tpch_sf1'
+  password:
+    description: 'Password for the bench user of the local container'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Generate TPC-H data
+      shell: bash
+      working-directory: test/tpc-bench
+      env:
+        DBGEN_SCALE: ${{ inputs.scale-factor }}
+      run: make tpch-fleet-gen
+
+    # Host port 19000, as 9000 is MinIO's.
+    - name: Start ClickHouse container
+      shell: bash
+      env:
+        CLICKHOUSE_USER: bench
+        CLICKHOUSE_PASSWORD: ${{ inputs.password }}
+      run: |
+        docker rm -f clickhouse-tpch >/dev/null 2>&1 || true
+        docker run -d --name clickhouse-tpch \
+          -p 127.0.0.1:19000:9000 \
+          --ulimit nofile=262144:262144 \
+          -e CLICKHOUSE_USER \
+          -e CLICKHOUSE_PASSWORD \
+          docker.io/clickhouse/clickhouse-server:26.3@sha256:232a7ff4126e858736e54ad25541decda3afe68e28ea45853bd5d1b6248ce6dc
+        # Over the published port's address: the image's setup server listens on 127.0.0.1 only.
+        for i in $(seq 1 60); do
+          if docker exec -e CLICKHOUSE_USER -e CLICKHOUSE_PASSWORD clickhouse-tpch \
+            sh -c 'clickhouse-client --host "$(hostname -i | cut -d" " -f1)" --query "SELECT 1"' >/dev/null 2>&1; then
+            echo 'ClickHouse is ready.'
+            exit 0
+          fi
+          echo "Waiting for ClickHouse... ($i/60)"
+          sleep 2
+        done
+        echo '::error::ClickHouse did not accept connections in time.'
+        docker logs --tail 50 clickhouse-tpch
+        exit 1
+
+    - name: Load TPC-H data
+      shell: bash
+      env:
+        CLICKHOUSE_USER: bench
+        CLICKHOUSE_PASSWORD: ${{ inputs.password }}
+        DB_NAME: ${{ inputs.database }}
+      run: |
+        bash test/tpc-bench/clickhouse/load_tpch.sh clickhouse-tpch "$DB_NAME" test/tpc-bench/tmp/fleet
+        rm -f test/tpc-bench/tmp/fleet/*.tbl
