@@ -126,6 +126,19 @@ fn ntlmv2_hash(username: &str, password: &str, domain: &str) -> [u8; 16] {
     crypto::hmac_md5(&nt_hash, &ud_utf16)
 }
 
+/// The domain and the user of a login: NTLM sends and hashes them apart, so a
+/// `DOMAIN\user` name is split unless the domain is set on its own. A
+/// `user@domain` name is one name to the server and stays whole.
+#[must_use]
+pub fn login_domain_and_user<'a>(username: &'a str, domain: &'a str) -> (&'a str, &'a str) {
+    if domain.is_empty()
+        && let Some(split) = username.split_once('\\')
+    {
+        return split;
+    }
+    (domain, username)
+}
+
 /// Build the NTLMSSP Authenticate (Type 3) message.
 /// Returns `(message_bytes, session_base_key)`.
 #[must_use]

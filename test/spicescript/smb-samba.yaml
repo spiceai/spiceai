@@ -3,7 +3,7 @@ duration: 33s
 description: >
   A folder on a Samba server returns the rows of every file below it, whatever the
   names of its files and folders, and keeps returning them after queries that stop
-  early, after the server closes idle connections, disconnects the share, or restarts.
+  early or meet a file the user may not read, after the server closes idle connections, disconnects the share, or restarts.
   A refused login, an unknown share and a stopped server each say so.
 
 sources:
@@ -74,6 +74,9 @@ spicepod:
     - from: smb://127.0.0.1/data/regions/
       name: regions
       params: { <<: *smb, hive_partitioning_enabled: 'true' }
+    - from: smb://127.0.0.1/data/unreadable/
+      name: unreadable
+      params: *smb
     - from: smb://127.0.0.1/nowhere/
       name: no_share
       params: *smb
@@ -99,7 +102,11 @@ steps:
         for f in $(seq 0 15); do awk -v f=$f 'BEGIN { print "id,amount,note"; for (i = 1; i <= 20000; i++) printf "%d,%d,file-%02d-row-%05d\n", f * 20000 + i, f + 1, f, i }' > large/$f.csv; done
         printf 'id\n1\n2\n' > regions/region=eu/a.csv
         printf 'id\n3\n' > regions/region=us/a.csv
+        mkdir unreadable
+        printf 'id\n1\n' > unreadable/a.csv
+        printf 'id\n2\n' > unreadable/b.csv
         chmod -R a+rX /srv/data
+        chmod 600 unreadable/b.csv
   # no_share and wrong_password never load, so /v1/ready stays false.
   - start: { ready: false }
 
@@ -118,6 +125,22 @@ steps:
     expect: { rows: [['1200', '720600']] }
   - query: SELECT region, count(*) AS n, sum(id) AS s FROM regions GROUP BY region ORDER BY region
     expect: { rows: [[eu, '2', '3'], [us, '1', '3']] }
+
+  # A file the user may not read fails its own query, and no query after it.
+  - query: &unreadable SELECT count(*) AS n FROM unreadable
+    expect-error: access denied
+  - query: *orders
+    expect: *orders_rows
+  - query: *unreadable
+    expect-error: access denied
+  - query: *orders
+    expect: *orders_rows
+  - query: *orders
+    expect: *orders_rows
+  - query: *orders
+    expect: *orders_rows
+  - query: *orders
+    expect: *orders_rows
 
   # A query that stops early leaves reads unfinished on the connections others use.
   - background: { id: early, query: SELECT id FROM large LIMIT 1, concurrency: 8 }

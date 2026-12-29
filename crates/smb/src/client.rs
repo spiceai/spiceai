@@ -428,11 +428,13 @@ impl SmbClient {
         })?;
 
         // ── Step 3: Session Setup (NTLM Auth) ──
+        let (domain, username) =
+            auth::login_domain_and_user(&self.config.username, &self.config.domain);
         let (ntlm_auth, session_base_key) = auth::build_authenticate_message(
             &challenge,
-            &self.config.username,
+            username,
             &self.config.password,
-            &self.config.domain,
+            domain,
             &self.config.workstation,
         );
         let spnego_auth = auth::wrap_spnego_auth(&ntlm_auth);
@@ -1967,17 +1969,40 @@ mod tests {
     }
 
     async fn connect_client(port: u16) -> io::Result<Arc<SmbClient>> {
+        connect_as(port, TEST_USERNAME, TEST_DOMAIN).await
+    }
+
+    async fn connect_as(port: u16, username: &str, domain: &str) -> io::Result<Arc<SmbClient>> {
         SmbClient::connect(SmbConfig {
             server: "127.0.0.1".to_string(),
             port,
-            username: TEST_USERNAME.to_string(),
+            username: username.to_string(),
             password: TEST_PASSWORD.to_string(),
-            domain: TEST_DOMAIN.to_string(),
+            domain: domain.to_string(),
             workstation: "TESTWS".to_string(),
             max_io_size: 0,
             read_timeout: Some(Duration::from_secs(5)),
         })
         .await
+    }
+
+    /// The server derives its key from the user and the domain it has on record,
+    /// so it accepts the request only when the client sent them apart.
+    #[tokio::test]
+    async fn a_domain_in_the_user_name_logs_in_as_that_user_of_the_domain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let server = tokio::spawn(run_mock_server(
+            listener,
+            TreeConnectBehavior::SignCorrectly,
+        ));
+
+        let user = format!(r"{TEST_DOMAIN}\{TEST_USERNAME}");
+        let client = connect_as(port, &user, "").await.expect("log in");
+        let tree = client.tree_connect("data").await.expect("tree connect");
+
+        assert_eq!(tree, TEST_TREE_ID);
+        assert!(server.await.expect("mock server task"));
     }
 
     /// Run the full handshake plus one TREE_CONNECT against the mock server.

@@ -2,7 +2,7 @@ name: smb-two-users
 duration: 6s
 description: >
   Two datasets on one Samba server that log in as different users each read the share
-  their own user may read.
+  their own user may read. A user name with its domain logs in as that user.
 
 sources:
   nas:
@@ -57,6 +57,9 @@ spicepod:
     - from: smb://127.0.0.1/bob/rows/
       name: bobs
       params: { <<: *smb, smb_user: bob, smb_pass: bob-pw }
+    - from: smb://127.0.0.1/bob/rows/
+      name: bobs_with_domain
+      params: { <<: *smb, smb_user: 'WORKGROUP\bob', smb_pass: bob-pw }
 
 steps:
   - source-exec:
@@ -70,5 +73,8 @@ steps:
     eventually: 30s
     expect: { rows: [['1'], ['2']] }
   - query: SELECT id FROM bobs ORDER BY id
+    eventually: 30s
+    expect: { rows: [['3']] }
+  - query: SELECT id FROM bobs_with_domain ORDER BY id
     eventually: 30s
     expect: { rows: [['3']] }
