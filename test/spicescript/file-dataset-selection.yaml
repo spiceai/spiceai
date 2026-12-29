@@ -4,8 +4,8 @@ description: >
   A text dataset whose `from` names one file reads that file only: not one whose
   name contains it, one of the same name in a subfolder, or one that its name
   matches as a regular expression. Its metadata table lists only that file, and
-  returns the columns a query names. A dataset on the folder reads every `.txt`
-  file below it.
+  returns the columns a query names. A dataset on a folder reads every `.txt`
+  file below it, also when the folder's name holds a dot.
 
 sources:
   lake: { kind: files }
@@ -29,6 +29,10 @@ spicepod:
     - from: 'file:${sources.lake.path}/notes/'
       name: folder
       params: { file_format: txt }
+    - from: 'file:${sources.lake.path}/notes.v1/'
+      name: dotted_folder
+      has_metadata_table: true
+      params: { file_format: txt }
 
 steps:
   - source-exec:
@@ -39,6 +43,8 @@ steps:
         notes/archive/n.txt: subfolder
         notes/report(1).txt: with parentheses
         notes/report1.txt: without parentheses
+        notes.v1/a.txt: first
+        notes.v1/sub/b.txt: second
   - start: {}
   - query: SELECT content FROM one
     expect: { rows: [['the file']] }
@@ -52,3 +58,7 @@ steps:
     expect: { rows: [['with parentheses']] }
   - query: SELECT content FROM folder ORDER BY content
     expect: { rows: [['longer name'], ['subfolder'], ['the file'], ['with parentheses'], ['without parentheses']] }
+  - query: SELECT content FROM dotted_folder ORDER BY content
+    expect: { rows: [['first'], ['second']] }
+  - query: SELECT count(*) AS files FROM metadata.dotted_folder
+    expect: { rows: [[2]] }
