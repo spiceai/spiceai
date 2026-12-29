@@ -228,18 +228,17 @@ impl RunHeaderCache {
             }
             for block in needed {
                 let key = (run.path.clone(), page, block);
-                let entry = match self.blocks.get(&key).filter(|_| !scan) {
-                    Some(entry) => entry,
-                    None => {
-                        tokio::task::consume_budget().await;
-                        let entry = Arc::new(DecodedBlock::new(
-                            decoded.decode_block(block).context(FormatSnafu)?,
-                        ));
-                        if !scan {
-                            self.blocks.insert(key, Arc::clone(&entry));
-                        }
-                        entry
+                let entry = if let Some(entry) = self.blocks.get(&key).filter(|_| !scan) {
+                    entry
+                } else {
+                    tokio::task::consume_budget().await;
+                    let entry = Arc::new(DecodedBlock::new(
+                        decoded.decode_block(block).context(FormatSnafu)?,
+                    ));
+                    if !scan {
+                        self.blocks.insert(key, Arc::clone(&entry));
                     }
+                    entry
                 };
                 blocks.insert((page, block), entry);
             }
@@ -542,7 +541,10 @@ mod tests {
         };
         assert!(partial.get_many(&index, &["t100"]).is_err());
         // Every block is loaded; with no page loaded, every term a page can hold is missing.
-        assert!(loaded.uncovered(&index, &["t100", "a", "t063"]).is_empty());
+        assert_eq!(
+            loaded.uncovered(&index, &["t100", "a", "t063"]),
+            [] as [&str; 0]
+        );
         assert_eq!(
             partial.uncovered(&index, &["t100", "a", "t063"]),
             ["t063", "t100"]

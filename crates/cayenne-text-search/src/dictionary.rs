@@ -74,7 +74,8 @@ fn encode_page(blocks: &[EncodedBlock]) -> Vec<u8> {
         write_varint(&mut index, block.positions_byte_offset);
         offset += block.bytes.len() as u64;
     }
-    let mut page = Vec::with_capacity(index.len() + offset as usize + 8);
+    let data_len: usize = blocks.iter().map(|block| block.bytes.len()).sum();
+    let mut page = Vec::with_capacity(index.len() + data_len + 8);
     write_varint(&mut page, index.len() as u64);
     write_varint(&mut page, blocks.len() as u64);
     page.extend_from_slice(&index);

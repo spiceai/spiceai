@@ -851,7 +851,7 @@ impl<'a> RunHeader<'a> {
                 positions_bytes: positions_start..row_lengths_start,
             },
         )?;
-        Ok(Self { dictionary, files })
+        Ok(Self { files, dictionary })
     }
 
     /// The end of the dictionary index, from the first bytes of a run, or `None` when

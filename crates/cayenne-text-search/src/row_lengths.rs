@@ -23,8 +23,11 @@ use snafu::{OptionExt, ensure};
 use crate::listing::{bit_width, pack, unpack};
 use crate::{Input, InvalidRunSnafu, Result, SizeOverflowSnafu, WORD};
 
+/// [`ROW_LENGTH_BLOCK`] as an in-memory length.
+const ROW_LENGTH_BLOCK_LEN: usize = 128;
+
 /// Rows per row-lengths block. Only a file's last block can be smaller.
-pub const ROW_LENGTH_BLOCK: u64 = 128;
+pub const ROW_LENGTH_BLOCK: u64 = ROW_LENGTH_BLOCK_LEN as u64;
 
 /// Blocks of a file with `row_count` rows.
 fn block_count(row_count: u64) -> u64 {
@@ -38,8 +41,8 @@ fn block_rows(row_count: u64, block: u64) -> u64 {
 
 /// Encode one file's row lengths: the block offset index, then the blocks.
 pub(crate) fn encode_row_lengths(lengths: &[u64]) -> Vec<u8> {
-    let blocks = lengths.chunks(ROW_LENGTH_BLOCK as usize);
-    let index_bytes = blocks.len() * WORD as usize;
+    let blocks = lengths.chunks(ROW_LENGTH_BLOCK_LEN);
+    let index_bytes = blocks.len() * size_of::<u64>();
     let mut data = Vec::new();
     let mut index = Vec::with_capacity(index_bytes);
     for block in blocks {
@@ -196,7 +199,7 @@ mod tests {
                     .expect("decode block");
                 assert_eq!(
                     values[(row % ROW_LENGTH_BLOCK) as usize],
-                    lengths[row as usize]
+                    lengths[usize::try_from(row).expect("row")]
                 );
             }
             assert!(bytes.len() as u64 >= min_row_lengths_bytes(rows).expect("min"));
@@ -209,8 +212,9 @@ mod tests {
         let bytes = encode_row_lengths(&lengths);
         // Ten blocks: an 8-byte offset, a width byte and 128 values of 8 bits each.
         assert_eq!(bytes.len(), 10 * (8 + 1 + 128));
-        assert!(decode_row_lengths(&bytes[..bytes.len() - 1], 1280).is_err());
-        assert!(decode_row_lengths(&bytes, 1281).is_err());
+        decode_row_lengths(&bytes[..bytes.len() - 1], 1280)
+            .expect_err("truncated row lengths must not decode");
+        decode_row_lengths(&bytes, 1281).expect_err("a wrong row count must not decode");
     }
 
     #[test]
