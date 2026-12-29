@@ -1,0 +1,44 @@
+name: mysql-catalog-tls
+duration: 20s
+description: >
+  A MySQL catalog lists and reads its tables over TLS when `mysql_sslmode` asks
+  for it, whether the server is given as a connection string or as individual
+  parameters. Each catalog connects as a user MySQL accepts only over TLS.
+
+sources:
+  src: { kind: mysql }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-catalog-tls
+  catalogs:
+    - from: mysql
+      name: by_url
+      params:
+        mysql_connection_string: 'mysql://u_${sources.src.namespace}:pw@127.0.0.1:${sources.src.params.mysql_tcp_port}/${sources.src.namespace}'
+        mysql_sslmode: preferred
+    - from: mysql
+      name: by_params
+      params: { $merge: '${sources.src.params}', mysql_user: 'p_${sources.src.namespace}', mysql_pass: pw, mysql_sslmode: preferred }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id INT PRIMARY KEY, v TEXT);
+        INSERT INTO t VALUES (1, 'one'), (2, NULL), (3, 'three');
+        CREATE USER 'u_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw' REQUIRE SSL;
+        CREATE USER 'p_${sources.src.namespace}'@'%' IDENTIFIED BY 'pw' REQUIRE SSL;
+        GRANT SELECT ON t TO 'u_${sources.src.namespace}'@'%', 'p_${sources.src.namespace}'@'%';
+  - start: { ready: false }
+  - query: SELECT * FROM by_params."${sources.src.namespace}".t
+    oracle-sql: SELECT * FROM t
+    eventually: 60s
+  - query: SELECT * FROM by_url."${sources.src.namespace}".t
+    oracle-sql: SELECT * FROM t
+    eventually: 60s
+  - query: SELECT table_catalog, table_name FROM information_schema.tables WHERE table_catalog IN ('by_url', 'by_params') AND table_schema <> 'information_schema' ORDER BY 1
+    expect: { rows: [[by_params, t], [by_url, t]] }

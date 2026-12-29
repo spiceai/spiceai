@@ -284,10 +284,6 @@ impl Rig {
 
     async fn create(&self, name: &str, compaction_trigger_files: usize) -> Table {
         let base_path = self.fixture.data_store.base_path(name);
-        let data_prefix =
-            Path::from_url_path(url::Url::parse(&base_path).expect("data url").path())
-                .expect("data prefix")
-                .to_string();
         let ctx = SessionContext::new();
         let provider = Arc::new(
             self.fixture
@@ -308,6 +304,13 @@ impl Rig {
                 .await
                 .expect("create the table"),
         );
+        let data_prefix = Path::from_url_path(
+            url::Url::parse(provider.table_path_str())
+                .expect("data url")
+                .path(),
+        )
+        .expect("data prefix")
+        .to_string();
         ctx.register_table(name, Arc::clone(&provider) as Arc<dyn TableProvider>)
             .expect("register");
         Table {
@@ -644,9 +647,11 @@ async fn subset_compaction(rig: &Rig) {
         .await
         .expect("drain");
     let (_, new_snapshot) = rig.current_snapshot(&table.name).await;
+    // In the state location the compaction commits in place and keeps the
+    // snapshot; elsewhere it publishes a new one.
     assert!(
-        compacted && new_snapshot != old_snapshot,
-        "{}: the compaction ran and published a new snapshot",
+        compacted && (new_snapshot == old_snapshot) == table.provider.commits_in_state_location(),
+        "{}: the compaction ran, keeping the snapshot exactly when it commits in place",
         rig.label
     );
     rig.assert_not_adopted(&table, &orphan, "subset compaction")

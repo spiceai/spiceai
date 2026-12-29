@@ -1686,6 +1686,9 @@ pub trait ListingTableConnector: DataConnector {
                 .with_escape(escape)
                 .with_schema_infer_max_rec(schema_infer_max_rec)
                 .with_delimiter(delimiter)
+                // A quoted value may hold a line break, and a byte range that
+                // starts inside one reads the rest of the value as a record.
+                .with_newlines_in_values(true)
                 .with_file_compression_type(file_compression_type),
         ))
     }
@@ -3248,7 +3251,13 @@ fn to_listing_table_url(
     dataconnector: &str,
 ) -> DataConnectorResult<SensitiveListingTableUrl> {
     let mut new_url = original_url.clone();
-    new_url.set_path(&format!("/{path}"));
+    // `set_path` keeps a `%` as written, so a name that holds one (`Region=50%25`, as a
+    // Hive writer escapes `50%`) would be read back as its decoded form, another object.
+    if let Ok(mut segments) = new_url.path_segments_mut() {
+        segments.clear().extend(path.parts());
+    } else {
+        new_url.set_path(&format!("/{path}"));
+    }
 
     let sensitive_url = ListingTableUrl::parse(&new_url).boxed().context(
         crate::UnableToGetSchemaInternalSnafu {
@@ -3401,6 +3410,37 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// The URL an object's schema is read from names that object, whatever its name holds.
+    #[test]
+    fn to_listing_table_url_names_the_same_object() {
+        let dataset = DatasetSpec::new("s3://bucket/t/".to_string(), TableReference::bare("t"));
+        for original in ["s3://bucket/t/#secret", "file:///data/t/"] {
+            let original = Url::parse(original).expect("a valid URL");
+            for name in [
+                "plain.parquet",
+                "Region=50%25/data.parquet",
+                "Region=north%20west/yr=2024/data.parquet",
+                "Region=%C3%A9/data.parquet",
+                "a b/c#d/e?f/g+h/i'j.parquet",
+                "back\\slash/é日本.parquet",
+            ] {
+                let path = Path::parse(format!("data/t/{name}")).expect("a valid object path");
+                let url = to_listing_table_url(&original, &path, &dataset, "test")
+                    .expect("a listing table URL");
+                assert_eq!(
+                    url.expose_sensitive_url().prefix(),
+                    &path,
+                    "{name} under {original}"
+                );
+                assert_eq!(
+                    url.expose_sensitive_url().get_url().fragment(),
+                    original.fragment()
+                );
+                assert_eq!(url.sanitized_url().fragment(), None);
+            }
+        }
+    }
 
     #[derive(Debug)]
     struct TestConnector {

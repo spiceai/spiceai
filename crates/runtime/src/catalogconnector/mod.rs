@@ -23,13 +23,13 @@ use std::{
 
 use crate::{
     Runtime,
-    component::{ComponentInitialization, catalog::Catalog},
+    component::{ComponentInitialization, access::AccessMode, catalog::Catalog},
     dataconnector::{ConnectorComponent, parameters::ConnectorParams},
     parameters::{ParameterSpec, Parameters},
 };
 use async_trait::async_trait;
-use data_components::RefreshableCatalogProvider;
 pub use data_components::RefreshingCatalogProvider;
+use data_components::{CatalogChangeListener, RefreshableCatalogProvider};
 use datafusion::catalog::CatalogProvider;
 use deferred::DeferredCatalogProvider;
 use snafu::prelude::*;
@@ -37,10 +37,7 @@ use tokio::sync::Mutex;
 
 /// Discards cached plans and results when a catalog refresh replaces or removes a table,
 /// so a repeated query plans against the table the catalog lists now.
-#[cfg(any(feature = "databricks", feature = "delta_lake"))]
-pub(crate) fn clear_caches_on_catalog_change(
-    runtime: &Runtime,
-) -> data_components::unity_catalog::provider::CatalogChangeListener {
+pub(crate) fn clear_caches_on_catalog_change(runtime: &Runtime) -> CatalogChangeListener {
     let df = Arc::downgrade(&runtime.df);
     Arc::new(move || {
         let df = std::sync::Weak::clone(&df);
@@ -125,6 +122,16 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. `access: {access}` is not supported, because {reason}"
+    ))]
+    WritesNotSupported {
+        connector: String,
+        connector_component: ConnectorComponent,
+        access: &'static str,
+        reason: String,
+    },
+
+    #[snafu(display(
         "Failed to load the {connector_component} ({connector}). An unknown Catalog Connector Error occurred: {}",
         redact::redact_message_credentials(&source.to_string())
     ))]
@@ -157,7 +164,9 @@ impl Error {
     pub fn is_configuration_error(&self) -> bool {
         matches!(
             self,
-            Error::InvalidConfiguration { .. } | Error::InvalidConfigurationNoSource { .. }
+            Error::InvalidConfiguration { .. }
+                | Error::InvalidConfigurationNoSource { .. }
+                | Error::WritesNotSupported { .. }
         )
     }
 
@@ -519,6 +528,13 @@ impl CatalogConnectorFactory {
 pub trait CatalogConnector: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 
+    /// `None` when the tables of `catalog` accept `INSERT`, `UPDATE` or `DELETE`.
+    /// Otherwise the reason and the fix, completing "`access: …` is not
+    /// supported, because …" in the error that a catalog whose `access` allows
+    /// writes fails to load with. A connector with no writable table answers
+    /// [`connector_only_reads`].
+    fn writes_unsupported(&self, catalog: &Catalog) -> Option<String>;
+
     /// Parameters this catalog was built with, so errors that reach the status
     /// API, logs, or task history can replace resolved secret values with `***`.
     ///
@@ -555,12 +571,44 @@ fn redact_catalog_error(connector: &dyn CatalogConnector, err: Error) -> Error {
     }
 }
 
+/// The [`CatalogConnector::writes_unsupported`] answer of a connector with no
+/// writable table.
+pub(crate) fn connector_only_reads(catalog: &Catalog) -> String {
+    only_reads(&catalog.provider)
+}
+
+fn only_reads(connector: &str) -> String {
+    format!(
+        "the `{connector}` catalog connector only reads. Set `access: read`. See: https://spiceai.org/docs/reference/spicepod/catalogs#access"
+    )
+}
+
+fn access_name(access: AccessMode) -> &'static str {
+    match access {
+        AccessMode::Read => "read",
+        AccessMode::ReadWrite => "read_write",
+        AccessMode::ReadWriteCreate => "read_write_create",
+    }
+}
+
 pub async fn get_catalog_provider(
     connector: Arc<dyn CatalogConnector>,
     runtime: Arc<Runtime>,
     catalog: &Catalog,
     refresh_interval: Option<Duration>,
 ) -> Result<Arc<dyn CatalogProvider>> {
+    if catalog.access.allows_write()
+        && let Some(reason) = connector.writes_unsupported(catalog)
+    {
+        return WritesNotSupportedSnafu {
+            connector: catalog.provider.clone(),
+            connector_component: ConnectorComponent::from(catalog),
+            access: access_name(catalog.access),
+            reason,
+        }
+        .fail();
+    }
+
     if connector.initialization().is_on_trigger() {
         return Ok(Arc::new(DeferredCatalogProvider::new(
             runtime,
@@ -569,6 +617,7 @@ pub async fn get_catalog_provider(
         )));
     }
 
+    let on_change = clear_caches_on_catalog_change(&runtime);
     let provider = match Arc::clone(&connector)
         .refreshable_catalog_provider(runtime, catalog)
         .await
@@ -578,6 +627,7 @@ pub async fn get_catalog_provider(
     };
 
     let provider = RefreshingCatalogProvider::new(catalog.name.clone(), provider)
+        .with_change_listener(on_change)
         .start_refresh(refresh_interval);
     Ok(Arc::new(provider))
 }
@@ -589,6 +639,41 @@ mod tests {
 
     static REGISTRY_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
         LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    #[test]
+    fn a_refused_write_access_names_the_access_the_connector_and_the_fix() {
+        let refused = |access, connector: &str| Error::WritesNotSupported {
+            connector: connector.to_string(),
+            connector_component: ConnectorComponent::Catalog(Arc::new(
+                crate::component::catalog::CatalogSpec {
+                    provider: connector.to_string(),
+                    catalog_id: None,
+                    from: connector.to_string(),
+                    name: "sales".to_string(),
+                    access,
+                    orig_include: Vec::new(),
+                    include: None,
+                    orig_exclude: Vec::new(),
+                    exclude: None,
+                    params: HashMap::new(),
+                    dataset_params: HashMap::new(),
+                    acceleration: None,
+                },
+            )),
+            access: access_name(access),
+            reason: only_reads(connector),
+        };
+        let read_write = refused(AccessMode::ReadWrite, "pg");
+        assert!(read_write.is_configuration_error());
+        assert_eq!(
+            read_write.to_string(),
+            "Cannot setup the catalog sales (pg) with an invalid configuration. `access: read_write` is not supported, because the `pg` catalog connector only reads. Set `access: read`. See: https://spiceai.org/docs/reference/spicepod/catalogs#access"
+        );
+        assert_eq!(
+            refused(AccessMode::ReadWriteCreate, "mysql").to_string(),
+            "Cannot setup the catalog sales (mysql) with an invalid configuration. `access: read_write_create` is not supported, because the `mysql` catalog connector only reads. Set `access: read`. See: https://spiceai.org/docs/reference/spicepod/catalogs#access"
+        );
+    }
 
     #[derive(Debug)]
     struct ChainedError {

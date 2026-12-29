@@ -1,0 +1,154 @@
+name: catalog-write-support
+duration: 10s
+description: >
+  A catalog that only reads does not load with `access: read_write` or
+  `access: read_write_create`: one on a connector with no writable table
+  (PostgreSQL, MySQL, ADBC), and an Iceberg catalog read from a storage
+  location, which has no catalog service to commit to. The log names the
+  access, the reason and the fix once, the catalog's tables are not
+  registered, Spice is not ready, and the source keeps its rows. The same
+  catalog with `access: read` loads beside it and answers like the source. A
+  reload that raises that catalog to `access: read_write` is refused the same
+  way and leaves it loaded, readable and read-only. A reload that puts a
+  catalog that only reads under the name of a writable one, still with
+  `access: read_write`, is refused too: the catalog loaded before keeps
+  answering reads and takes no more writes. Setting both to `access: read`
+  loads them, and Spice is ready. Putting the writable catalog back under its
+  name gives it its writes back.
+
+sources:
+  pg: { kind: postgres }
+  my: { kind: mysql }
+  duck: { kind: duckdb }
+  ice: { kind: iceberg }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: catalog-write-support
+  catalogs:
+    - &pg { from: 'pg:postgres', name: pg_read, include: ['public.*'], params: '${sources.pg.params}' }
+    - { <<: *pg, name: pg_write, access: read_write }
+    - { <<: *pg, name: pg_create, access: read_write_create }
+    - &my { from: mysql, name: my_read, include: ['${sources.my.namespace}.*'], params: '${sources.my.params}' }
+    - { <<: *my, name: my_write, access: read_write }
+    - { from: adbc, name: duck_write, access: read_write, include: ['main.*'], params: '${sources.duck.adbc_params}' }
+    - { from: 'iceberg:file://${instance.dir}/warehouse', name: lake_write, access: read_write }
+    - &lake { from: 'iceberg:${sources.ice.catalog}/v1/namespaces', name: lake, access: read_write, include: ['${sources.ice.namespace}.*'], params: '${sources.ice.params}' }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec: { pg: "CREATE TABLE items (id int PRIMARY KEY, v text); INSERT INTO items VALUES (1, 'a')" }
+  - source-exec: { my: "CREATE TABLE items (id int PRIMARY KEY, v text); INSERT INTO items VALUES (1, 'a')" }
+  - source-exec: { duck: "CREATE TABLE items (id INTEGER, v VARCHAR); INSERT INTO items VALUES (1, 'a')" }
+  - source-exec: { ice: "CREATE TABLE t (id INTEGER, v VARCHAR); INSERT INTO t VALUES (1, 'seed')" }
+  # A catalog that cannot load keeps Spice from being ready.
+  - start: { ready: false }
+
+  - query: SELECT id, v FROM pg_read.public.items
+    expect: { oracle: pg }
+    oracle-sql: SELECT id, v FROM items
+    eventually: 30s
+  - query: SELECT id, v FROM my_read."${sources.my.namespace}".items
+    expect: { oracle: my }
+    oracle-sql: SELECT id, v FROM items
+    eventually: 30s
+
+  - assert-log:
+      count:
+        'Cannot setup the catalog pg_write \(pg\) with an invalid configuration\. `access: read_write` is not supported, because the `pg` catalog connector only reads\. Set `access: read`\. See: https://spiceai\.org/docs/reference/spicepod/catalogs#access': 1
+        'Cannot setup the catalog pg_create \(pg\) with an invalid configuration\. `access: read_write_create` is not supported, because the `pg` catalog connector only reads\. Set `access: read`\. See: https://spiceai\.org/docs/reference/spicepod/catalogs#access': 1
+        'Cannot setup the catalog my_write \(mysql\) with an invalid configuration\. `access: read_write` is not supported, because the `mysql` catalog connector only reads\. Set `access: read`\. See: https://spiceai\.org/docs/reference/spicepod/catalogs#access': 1
+        'Cannot setup the catalog duck_write \(adbc\) with an invalid configuration\. `access: read_write` is not supported, because the `adbc` catalog connector only reads\. Set `access: read`\. See: https://spiceai\.org/docs/reference/spicepod/catalogs#access': 1
+        'Cannot setup the catalog lake_write \(iceberg\) with an invalid configuration\. `access: read_write` is not supported, because an Iceberg catalog read from a storage location \(`file://`, `s3://`, `s3a://`, `gs://` or `gcs://`\) has no catalog service to commit writes to\. Set `access: read`, or use an Iceberg REST catalog\. See: https://spiceai\.org/docs/components/catalogs/iceberg': 1
+    eventually: 30s
+
+  - spice-exec: INSERT INTO pg_write.public.items VALUES (2, 'b')
+    expect-error: "table 'pg_write.public.items' not found"
+  - spice-exec: INSERT INTO pg_create.public.items VALUES (3, 'c')
+    expect-error: "table 'pg_create.public.items' not found"
+  - spice-exec: INSERT INTO my_write."${sources.my.namespace}".items VALUES (2, 'b')
+    expect-error: "table 'my_write.${sources.my.namespace}.items' not found"
+  - spice-exec: INSERT INTO duck_write.main.items VALUES (2, 'b')
+    expect-error: "table 'duck_write.main.items' not found"
+  - spice-exec: INSERT INTO pg_read.public.items VALUES (4, 'd')
+    expect-error: "INSERT operations are not allowed on read-only"
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+
+  # The writable catalog takes a write.
+  - query: SELECT id, v FROM lake.${sources.ice.namespace}.t
+    expect: { oracle: ice }
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  - spice-exec: "INSERT INTO lake.${sources.ice.namespace}.t (id, v) VALUES (2, 'before reload')"
+
+  # A reload: `pg_read` asks for write access, and a PostgreSQL catalog takes
+  # the writable catalog's name and its access.
+  - edit-spicepod:
+      spicepod:
+        catalogs:
+          - { <<: *pg, access: read_write }
+          - { <<: *pg, name: lake, access: read_write }
+  - assert-log:
+      count:
+        'Cannot setup the catalog pg_read \(pg\) with an invalid configuration\. `access: read_write` is not supported, because the `pg` catalog connector only reads\. Set `access: read`\. See: https://spiceai\.org/docs/reference/spicepod/catalogs#access': 1
+        'Cannot setup the catalog lake \(pg\) with an invalid configuration\. `access: read_write` is not supported, because the `pg` catalog connector only reads\. Set `access: read`\. See: https://spiceai\.org/docs/reference/spicepod/catalogs#access': 1
+    eventually: 30s
+  - spice-exec: INSERT INTO pg_read.public.items VALUES (5, 'e')
+    expect-error: "INSERT operations are not allowed on read-only"
+  - query: SELECT id, v FROM pg_read.public.items
+    expect: { oracle: pg }
+    oracle-sql: SELECT id, v FROM items
+  - spice-exec: "INSERT INTO lake.${sources.ice.namespace}.t (id, v) VALUES (3, 'after refused reload')"
+    expect-error: "INSERT operations are not allowed on read-only"
+  - query: SELECT id, v FROM lake.${sources.ice.namespace}.t
+    expect: { oracle: ice }
+    oracle-sql: SELECT id, v FROM t
+  - source-query: { ice: 'SELECT id, v FROM t ORDER BY id' }
+    expect: { rows: [['1', seed], ['2', before reload]] }
+
+  # Corrected: both load, read-only, and Spice is ready.
+  - edit-spicepod:
+      spicepod:
+        catalogs:
+          - *pg
+          - { <<: *pg, name: lake }
+  - query: SELECT id, v FROM lake.public.items
+    expect: { oracle: pg }
+    oracle-sql: SELECT id, v FROM items
+    eventually: 30s
+  - spice-exec: INSERT INTO lake.public.items VALUES (6, 'f')
+    expect-error: "INSERT operations are not allowed on read-only"
+  - query: SELECT id, v FROM pg_read.public.items
+    expect: { oracle: pg }
+    oracle-sql: SELECT id, v FROM items
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s
+
+  # Restored: the Iceberg catalog has its name back and takes writes again.
+  - edit-spicepod:
+      spicepod:
+        catalogs:
+          - *pg
+          - *lake
+  # An INSERT of no rows shows when the reload has applied, and writes nothing
+  # however often it runs.
+  - query: "INSERT INTO lake.${sources.ice.namespace}.t SELECT 9, 'never' WHERE false"
+    expect: { rows: [[0]] }
+    eventually: 30s
+  - spice-exec: "INSERT INTO lake.${sources.ice.namespace}.t (id, v) VALUES (4, 'after restore')"
+  - source-query: { ice: 'SELECT id, v FROM t ORDER BY id' }
+    expect: { rows: [['1', seed], ['2', before reload], ['4', after restore]] }
+    eventually: 30s
+
+  - source-query: { pg: 'SELECT id, v FROM items ORDER BY id' }
+    expect: { rows: [['1', a]] }
+  - source-query: { my: 'SELECT id, v FROM items ORDER BY id' }
+    expect: { rows: [['1', a]] }
+  - stop: {}
+  - source-query: { duck: 'SELECT id, v FROM items ORDER BY id' }
+    expect: { rows: [['1', a]] }

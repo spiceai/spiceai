@@ -800,8 +800,9 @@ when the protection is dropped; each departure keeps its delta under a new
 generation, and the sweep times and forgets a snapshot by snapshot and
 generation.
 The sweep forgets a replaced snapshot strictly after T on its own timer, with
-the snapshots that resolve through it, and a forgotten retired file leaves
-every delta. A restart loses the timers.
+the snapshots that resolve through it. A separate file pass, on its own timers,
+forgets a retired file strictly after T, with every kept snapshot whose delta
+names it and those resolving through them. A restart loses the timers.
 
 The oracle is each snapshot's manifest when a record replaced it, recorded by
 that record and never derived from a delta. A query of a snapshot protected
@@ -814,6 +815,7 @@ that one file from what the current snapshot's queries captured.
 |---|---|
 | A query resolves its snapshot's manifest exactly within T | In every state, every query started at most T ago resolves its snapshot: a replaced or protected-again one to exactly its manifest when it was replaced, and every one to every entry it captured that no in-place change has touched since. A query is dropped once T has passed, and the running queries are kept sorted, so the order they started in is not state |
 | Every kept replaced snapshot resolves | No delta's chain reaches a forgotten snapshot |
+| Every kept replaced snapshot resolves to the manifest it had when replaced | In every state, every kept replaced snapshot resolves to exactly the oracle recorded when it was replaced |
 | A live file's range covers its commit sequences | Every file of a live snapshot carries a range that contains its own sequences (an append's `seq`, a merge's inputs' range) |
 
 Bounds: three files, four snapshots, three ticks with T = 2, one in-place
@@ -824,10 +826,15 @@ them: `snapshot-deltas` has two queries and one restart, and
 again. A restart only clears the sweep's timers, which delays a forget; a
 revival keeps the snapshot under a new generation, which restarts its timer;
 neither shortens the other's wait. The controls, which fail fast, have two
-queries, one restart and one revival.
-`snapshot-deltas` holds exhaustively (38,866,638 unique states, about 43
-seconds), and so does `snapshot-deltas-revival` (32,637,771 unique states,
-about 31 seconds). Controls:
+queries, one restart and one revival. With three ticks and T = 2, only what a
+pass observed at tick 0 can be forgotten, so each run has one forget epoch and
+nothing happens after it. `snapshot-deltas-file-forget-keeps-snapshot` fails
+only the kept-manifest property, not the query property: no query within T
+reads the snapshot left without its file. The route by which production read
+one, memory naming a snapshot older than T, is not modeled.
+`snapshot-deltas` holds exhaustively (72,521,203 unique states, about 76
+seconds), and so does `snapshot-deltas-revival` (61,880,401 unique states,
+about 65 seconds). Controls:
 
 | Run | Removes | Fails |
 |---|---|---|
@@ -838,7 +845,8 @@ about 31 seconds). Controls:
 | `snapshot-deltas-no-rebase` | the rebase before an in-place change | resolve: query, append, restat, append to the successor |
 | `snapshot-deltas-carry-no-version-check` | the carry's version check | range: two appends, plan, append, publish |
 | `snapshot-deltas-timer-by-id` | the generation in the sweep's timer key | resolve: append, restat, sweep, protect again, three ticks, query, unprotect, sweep |
-| `snapshot-deltas-no-cascade`, `snapshot-deltas-no-cascade-revival` | the cascade on forget | holds (rule not required): the sweep observes all replaced snapshots in one pass, and one that resolves through S was replaced before S, so it is due no later; a snapshot protected again and replaced again takes the current snapshot as its successor, so it resolves through nothing older |
+| `snapshot-deltas-file-forget-keeps-snapshot` | forgetting the kept snapshots whose deltas name a forgotten retired file | kept: append, restat, remove, file pass, three ticks, file pass |
+| `snapshot-deltas-no-cascade`, `snapshot-deltas-no-cascade-revival` | the cascade on forget | resolves: two appends, two restats, remove, file pass, three ticks, file pass. The snapshot pass alone never needs the cascade (one that resolves through S was replaced before S, so it is due no later), but a file an in-place change retired may be named only by a later snapshot's delta, which earlier snapshots resolve through |
 
 Limits: one table; one compaction plan at a time, which merges the two oldest
 files and stamps one range on the rest; leases and the head CAS are not
@@ -1335,25 +1343,28 @@ history: a cancel followed by a crash is explored only by the deep runs, whose
 budget of two covers every pair. Each run must reach `cancel after staging` (a cancel
 that drops staged changes), except the SQLite runs, whose engine stages none.
 
-All six mutations are based on `mem-tier-seal-delete-only`. Five are negative
+All six mutations are based on `mem-tier-seal-delete-only`. Three are negative
 controls: they keep requiring their named downstream failure even if exhaustive
 exploration finds none, and a missing failure is reported rather than relabeled
 safe or hidden. `mem-tier-cancel-no-flush` reloads after a cancel without committing what the
 table buffered, so a later commit carries the cancelled operation's changes
 into a catalog the reloaded table never read; it requires `recovered reads
-match the source`. The sixth, `mem-tier-late-stamp`, is a `rule-not-required` run:
-it expects to hold, because its
-mutation is unobservable rather than unexplored: an insert stamp makes a row
+match the source`. The other three, `mem-tier-late-stamp`, `mem-tier-no-insert-records`
+and `mem-tier-no-one-call`, are `rule-not-required` runs: they expect to hold.
+The first two mutate insert stamps, which is
+unobservable rather than unexplored: an insert stamp makes a row
 visible only on the current snapshot's scan, and only while no protected
-snapshot exists (`table.rs`, `InsertRecordHandling`; the key-delete pushdown
-also reads stamps, but only to skip keys before that filter), and every
+snapshot exists (`table.rs`, `InsertRecordHandling`), and every
 checkpoint that writes
 insert records also publishes a protected snapshot. A full rewrite removes that
-snapshot only together with every stamp at or below its cutoff. The run checks
-that a late stamp stays safe under that rule; the
+snapshot only together with every stamp at or below its cutoff. The runs check
+that a late or missing stamp stays safe under that rule; the
 [object-native design](../../docs/design/object-native-metastore-technical.md#commit-numbers-and-sequence-numbers)
 records why a design that read the stamp elsewhere would make it required
-again. Bounds
+again. `mem-tier-no-one-call` splits two calls. A crash inside a split seal leaves
+its applies unacknowledged, and their redelivery repairs what the first call wrote. A
+crash inside a split checkpoint loses its insert records, which nothing reads, as in
+`mem-tier-no-insert-records`. Bounds
 are three source applies, two seals, two explicit checkpoints, two bakes,
 one full-rewrite attempt and one crash/recovery, with budgets retained across
 restart. The second seal is what lets a later seal acknowledge an apply that
@@ -1427,7 +1438,7 @@ arm; ordinary compaction with zero output returns without publication. No cold
 tier, replacement writer or append-to-current writer is modeled, so the cold cap,
 current-directory generation guard and replacement CAS cannot change in flight.
 
-The full rewrite scan skips query-only tombstone pushdown. Its durable fenced
+The full rewrite's durable fenced
 commit removes delete-vector catalog entries with DELETE sequence <= cutoff
 (including each removed vector's reinsert stamp), removes standalone insert
 records with INSERT sequence <= cutoff, unregisters exactly the folded protected
@@ -1478,12 +1489,11 @@ Mandatory positive witnesses cover checkpoint stage/flush, stage/crash before
 publish, recovered seal shadow, bake/prune/reinsert/checkpoint, a bake whose tag
 the pruned-delete floor raises, full rewrite,
 an apply overlapping rewrite, and a later protected snapshot retained by rewrite.
-The optional `protected survivor excluded by pushdown` diagnostic is hypothesis B.
 
 | Control | Mutation | Required failure |
 |---|---|---|
-| `mem-tier-no-one-call` | Stage seal shadow before pure vectors; stage checkpoint insert records after snapshot/vectors/clear, allowing flush/crash between | `recovered reads match the source` |
-| `mem-tier-no-insert-records` | Omit checkpoint insert records and hidden-key RAM upgrade, retaining checkpoint vector stamps | `recovered reads match the source` |
+| `mem-tier-no-one-call` | Stage seal shadow before pure vectors; stage checkpoint insert records after snapshot/vectors/clear, allowing flush/crash between | none: holds (see above) |
+| `mem-tier-no-insert-records` | Omit checkpoint insert records and hidden-key RAM upgrade, retaining checkpoint vector stamps | none: holds (see above) |
 | `mem-tier-no-capture-reservation` | Reserve the pure-delete seal's shadow sequence after releasing capture | `recovered reads match the source` |
 | `mem-tier-no-pruned-floor` | Tag a bake from the RAM index's delete max alone, without the pruned-delete floor | `recovered reads match the source` |
 | `mem-tier-late-stamp` | Reserve a fresh insert-record stamp at checkpoint staging after a post-capture apply | none: holds (see above) |
@@ -1511,9 +1521,9 @@ independent of these physical bookkeeping rules.
 
 Split staging and omitted insert records are checked as catalog-content
 properties in replay even when reinsert vectors or source redelivery preserve the
-logical rows. A trace that preserves rows is not a data-loss reproduction. The
-control runs retain their original required row-failure predicates; missing
-failures must be reported, never relabeled or hidden. Historical control JSONL
+logical rows. A trace that preserves rows is not a data-loss reproduction. A
+control whose required row failure is missing is reported, never relabeled or hidden;
+the `rule-not-required` runs have none. Historical control JSONL
 schedules remain useful for driving partial-publication interleavings, but their
 old FAIL labels are not a verdict of a revised model.
 
@@ -1526,16 +1536,15 @@ plus the existing worktree changes (locations relative to `crates/cayenne/src/`)
 | Upsert existing-key or delete-side probe; delete always; tier has no inserts | `provider/table.rs:16901`, `:17147`, `:35344`, `:35537`, `:36027` |
 | Independent delete/insert max, delete-side-only tombstone probe | `provider/deletion_index.rs:253` (`merged_entry`), `:1528`; `provider/delete/filter_exec.rs:193` |
 | Main applies reinserts only without protected plans; protected cutoff ignores reinserts | `provider/table.rs:43328`, `:41553`; `provider/delete/filter_exec.rs:156` |
-| Sequence-blind pushdown shared by file scans, separate memory filters | `provider/table.rs:42327`, `:43025`; `provider/file_pruning.rs:128`; `provider/table.rs:33630`, `:34869`, `:34935` |
+| Separate memory filters | `provider/table.rs:33630`, `:34869`, `:34935` |
 | Merge tier tombstones by delete max into file-side scan index | `provider/table.rs:33868` (`merged_deletions_for_build`) |
 | Seal capture/reservation, shadow and grouped vectors, mark/ack | `provider/table.rs:37249`–`:37434`; `metastore/object_native.rs:1891` |
 | Checkpoint capture, empty/data arms, precomputed insert records, atomic visibility publish | `provider/table.rs:36381`, `:36481`, `:36682`, `:36923`, `:37001`; `:18294` and `:18348` |
 | Buffered catalog-live state, table flush, position commit before ack | `metastore/object_native.rs:595`, `:642`, `:712`; `provider/table.rs:37878` |
-| Bake fence, clean-prefix gate, partial-filter scan without query pushdown, per-side RAM prune | `provider/table.rs:30780`, `:28799`, `:29210`, `:29430`, `:31338`; `provider/deletion_index.rs:843` |
+| Bake fence, clean-prefix gate, partial-filter scan, per-side RAM prune | `provider/table.rs:30780`, `:28799`, `:29210`, `:29430`, `:31338`; `provider/deletion_index.rs:843` |
 | Bake tag raised to the pruned-delete floor, clamped to the index's delete max (#16706) | `provider/table.rs` `protected_merge_delete_fence`, `pruned_through`, `raise_pruned_delete_floor` |
 | Recovery merges vector and record inserts; inline watermark; protected reload | `provider/table.rs:39454`, `:39571`, `:39709`; `provider/delete/vector_io.rs:657`; `provider/table.rs:33190` |
 | Full rewrite capture, drain and fenced publication | `provider/table.rs:25608`, `:25912`, `:25950`, `:26325`, `:26401` |
-| Rewrite scan skips tombstone pushdown | `provider/table.rs:26546`, `:26561` |
 | Fenced catalog commit removes vectors/records by separate cutoffs and only folded snapshots | `provider/table.rs:6795`, `:6832`; `metastore/object_native.rs:1433`; `../cayenne-metastore-actions/src/state.rs:478`, `:615` |
 | RAM full-rewrite prune and folded-set removal | `provider/table.rs:30962`, `:31338`; `provider/deletion_index.rs:843` |
 
@@ -1550,8 +1559,8 @@ manifest min/max ranges and optimizer statistics. Acknowledgement and recovered
 rows are checked separately. The bake scope requires all protected inputs eligible;
 partial-prefix bakes retaining an above-fence suffix are outside this model.
 The requested protected S=1 genesis supersedes the original brief's current-file
-genesis. Bake scans and rewrite scans skip query-only tombstone pushdown; using the
-query visibility helper for either would misrepresent their materialized rows.
+genesis. Bake scans read the protected snapshots alone; using the query visibility
+helper for them would misrepresent their materialized rows.
 The engine's full rewrite drains memory before capture, and its fenced catalog
 commit does remove old durable vectors and insert records; bake retains them.
 Source acknowledgement also includes a committed source-position action in the

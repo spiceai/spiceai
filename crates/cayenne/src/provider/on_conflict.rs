@@ -22,6 +22,7 @@ limitations under the License.
 //! scan/update plumbing. The provider drives these from its insert/delete path.
 
 use super::delete::CayenneDeletionSink;
+use super::inlined_cache::InlineStoredDelta;
 use super::pk_index::{
     CachedPkIndex, CheckedOutShardedPkIndex, PendingPkExistence, PkCheckoutGuard, PkDigestSet,
     PkExistenceRef,
@@ -46,6 +47,7 @@ use parking_lot::Mutex as ParkingMutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -56,11 +58,25 @@ use super::table::{
     record_cayenne_write_phase,
 };
 
+/// Counts of a table's staged inline tombstones.
+#[derive(Default)]
+pub(crate) struct StagedInlineTombstones {
+    /// Those not yet published.
+    pub(crate) pending: AtomicU64,
+    /// Those of `pending` that no write will publish: each one's upsert ended
+    /// after its commit and before its publish. Opening the table again, or a
+    /// recovery in this process, publishes them.
+    pub(crate) abandoned: AtomicU64,
+}
+
 /// Prepared deletion metadata and process-local visibility state for a staged upsert.
 pub struct PreparedOnConflictDeletionPublish {
     pub(crate) durable_payload: Option<PreparedOnConflictDurablePayload>,
     pub(crate) cleanup_armed: bool,
     pub(crate) pending_inline_tombstone_owned: bool,
+    /// The counts that hold this value's inline tombstone as pending, from its
+    /// staging until the publish or a rollback, which lower them.
+    pub(crate) counted_in: Option<Arc<StagedInlineTombstones>>,
     pub(crate) table: CayenneTableProvider,
     pub(crate) publish_as_protected_snapshot: bool,
     pub(crate) target_snapshot_id: String,
@@ -142,6 +158,7 @@ impl PreparedOnConflictDeletionPublish {
                 pending_durable_flips: &payload.pending_durable_flips,
                 dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                 files: &[],
+                joins_current_snapshot: false,
                 full_text_runs: &[],
                 lookup_runs: &[],
             })
@@ -181,19 +198,20 @@ impl PreparedOnConflictDeletionPublish {
     /// deleting staged vectors would be unsafe, but counters and deferred flips
     /// owned by this process must still be restored before the value is dropped.
     pub fn retain_files_for_wal_recovery(&mut self) {
-        if let Some(payload) = self.durable_payload.as_mut() {
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut payload.pending_durable_flips,
-            );
-        } else {
-            let mut no_pending_flips = Vec::new();
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut no_pending_flips,
-            );
-        }
+        self.roll_back_bookkeeping();
         self.cleanup_armed = false;
+    }
+
+    fn roll_back_bookkeeping(&mut self) {
+        if std::mem::take(&mut self.pending_inline_tombstone_owned)
+            && let Some(counts) = self.counted_in.take()
+        {
+            self.table.release_pending_inline_tombstone(&counts);
+        }
+        if let Some(payload) = self.durable_payload.as_mut() {
+            self.table
+                .restore_aborted_tombstone_flips(&mut payload.pending_durable_flips);
+        }
     }
 
     /// Disarm abort cleanup when recovery proves that an ambiguously completed
@@ -221,20 +239,14 @@ impl PreparedOnConflictDeletionPublish {
 
 impl Drop for PreparedOnConflictDeletionPublish {
     fn drop(&mut self) {
+        if self.cleanup_armed {
+            self.roll_back_bookkeeping();
+        }
+        if let Some(counts) = self.counted_in.take() {
+            counts.abandoned.fetch_add(1, Ordering::Release);
+        }
         if !self.cleanup_armed {
             return;
-        }
-        if let Some(payload) = self.durable_payload.as_mut() {
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut payload.pending_durable_flips,
-            );
-        } else {
-            let mut no_pending_flips = Vec::new();
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut no_pending_flips,
-            );
         }
         let paths = self.cleanup_paths();
         if paths.is_empty() {
@@ -425,6 +437,23 @@ impl InlinedDataRewrite {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.updated_data.is_empty() && self.deleted_inlined_ids.is_empty()
+    }
+
+    /// How the rewrite moves the stored entries: the entries it deletes, and
+    /// the payload bytes of the entries it stores less those of every entry
+    /// it replaces. The bytes can grow: a replaced entry may be stored
+    /// compressed ([`crate::inline_payload`]), and the rows kept of it are
+    /// stored as a raw stream.
+    #[must_use]
+    pub(crate) fn stored_delta(&self) -> InlineStoredDelta {
+        let stored = |entries: &mut dyn Iterator<Item = usize>| {
+            entries.fold(0_i64, |sum, bytes| {
+                sum.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX))
+            })
+        };
+        let replaced = stored(&mut self.replaced.iter().map(|entry| entry.data_ipc.len()));
+        let kept = stored(&mut self.updated_data.iter().map(|entry| entry.data_ipc.len()));
+        InlineStoredDelta::rewritten(self.deleted_inlined_ids.len(), replaced, kept)
     }
 }
 

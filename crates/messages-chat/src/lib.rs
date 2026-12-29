@@ -60,12 +60,13 @@ impl Messages for ChatMessages {
     async fn create(&self, request: MessagesRequest) -> Result<Value, MessagesError> {
         let mut request = parse(request)?;
         request.stream = None;
+        let model = request.model.clone();
         let thinking = ThinkingDisplay::of(request.thinking.as_ref());
         let completion = self
             .chat
             .chat_request(request::chat_request(request)?)
             .await
-            .map_err(response::messages_error)?;
+            .map_err(|e| response::messages_error(&model, e))?;
         let message = response::message(completion, thinking)?;
         serde_json::to_value(message)
             .map_err(|e| MessagesError::api(format!("Failed to serialize the message: {e}")))
@@ -83,7 +84,7 @@ impl Messages for ChatMessages {
             .chat
             .chat_stream(request::chat_request(request)?)
             .await
-            .map_err(response::messages_error)?;
+            .map_err(|e| response::messages_error(&model, e))?;
         Ok(stream::message_stream(chunks, model, thinking))
     }
 

@@ -799,21 +799,15 @@ impl ObjectNativeCatalog {
         let prefix = self.datasets.clone().join(folder);
         let grace = self.config.dropped_grace;
         let name = name.to_string();
-        let folder = folder.to_string();
         let ddl = Arc::clone(&self.ddl);
-        let dropping = Arc::clone(&self.dropping);
-        dropping.lock().insert(folder.clone());
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
             let grace = grace.min(std::time::Duration::from_secs(1));
             while readers.iter().any(TableDeletionHolds::held) {
                 tokio::time::sleep(grace.max(std::time::Duration::from_millis(100))).await;
             }
-            // Under the DDL lock, so no create can take the folder while it goes.
+            // One deletion at a time, and none beside a create or a drop.
             let _ddl = ddl.lock().await;
-            if !dropping.lock().remove(&folder) {
-                return;
-            }
             match delete_dropped_folder(&store, &data_store, &prefix).await {
                 Ok((files, bytes)) => {
                     crate::provider::maintenance_metrics::track_reclaimed(
@@ -840,27 +834,44 @@ impl ObjectNativeCatalog {
             }
         });
     }
-    /// The manifest rows of each of `snapshot_ids` (a scan's current and
-    /// protected snapshots) and the table's full-text index runs, read from one
-    /// committed view of the table's log.
-    pub(crate) async fn local_text_snapshot(
+    /// The manifest rows of `snapshot_id` and, when `with_index_runs`, the
+    /// table's index runs, read from one committed view of the table's log, for
+    /// a scan that captures both with its files. Rows read as
+    /// [`crate::catalog::MetadataCatalog::get_snapshot_files`] reads them.
+    ///
+    /// With them, the commit of that view
+    /// ([`crate::metastore::state_reader::DatasetStateReader::commit`]) when
+    /// `snapshot_id` is live in it: the rows then name no file retired at that
+    /// commit or before. `None` for a snapshot the view replaced, whose kept
+    /// manifest can name retired files.
+    pub(crate) async fn snapshot_files_and_index_runs(
         &self,
         table_id: &str,
-        snapshot_ids: &[&str],
-    ) -> CatalogResult<super::LocalTextSnapshot> {
+        snapshot_id: &str,
+        with_index_runs: bool,
+    ) -> CatalogResult<(
+        Option<Vec<crate::metadata::SnapshotFile>>,
+        Option<Vec<crate::metadata::IndexRunRecord>>,
+        Option<u64>,
+    )> {
+        self.for_table(table_id)
+            .snapshot_listing(table_id, snapshot_id, with_index_runs)
+            .await
+    }
+
+    /// The commit of the state a read of `table_id` is served now
+    /// ([`crate::metastore::state_reader::DatasetStateReader::commit`]), when
+    /// every one of `snapshot_ids` is live in it; `None` when one is not.
+    pub(crate) async fn commit_if_live(
+        &self,
+        table_id: &str,
+        snapshot_ids: &[String],
+    ) -> CatalogResult<Option<u64>> {
         let reader = self.for_table(table_id).read().await?;
-        if !reader.state.tables.contains_key(table_id) {
-            return Err(crate::catalog::CatalogError::TableNotFound {
-                table_name: table_id.to_owned(),
-            });
-        }
-        Ok(super::LocalTextSnapshot {
-            files: snapshot_ids
-                .iter()
-                .flat_map(|snapshot_id| reader.get_snapshot_files(table_id, snapshot_id))
-                .collect(),
-            runs: reader.list_index_runs(table_id),
-        })
+        Ok(snapshot_ids
+            .iter()
+            .all(|snapshot_id| reader.is_live_snapshot(table_id, snapshot_id))
+            .then_some(reader.commit))
     }
 
     /// Whether a transaction across datasets is prepared, and not yet resolved,
@@ -873,6 +884,55 @@ impl ObjectNativeCatalog {
             .iter()
             .any(|(_, footprint)| footprint.iter().any(|table| table == table_id))
     }
+
+    /// Test-only: commit a `Prepare` of transaction `txn` on `table_id`'s log,
+    /// with no intent and nothing published, so the table is reserved until
+    /// [`Self::resolve_for_test`]. Returns the footprint.
+    #[cfg(test)]
+    pub(crate) async fn prepare_for_test(
+        &self,
+        table_id: &str,
+        txn: &str,
+        snapshot_sequence: i64,
+    ) -> CatalogResult<Vec<String>> {
+        let domain = self.for_table(table_id);
+        let _reservation = domain.inner.reserve().await;
+        domain
+            .prepare(
+                txn,
+                &[crate::catalog::CatalogPublication {
+                    table_id,
+                    snapshot_id: txn,
+                    snapshot_sequence,
+                    insert_sequence: None,
+                    delete_files: &[],
+                    insert_pk_bytes: &[],
+                    inline_tombstone: None,
+                    pending_durable_flips: &[],
+                    dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
+                    files: &[],
+                    joins_current_snapshot: false,
+                    full_text_runs: &[],
+                    lookup_runs: &[],
+                }],
+            )
+            .await
+    }
+
+    /// Test-only: commit the outcome of transaction `txn` on `table_id`'s log.
+    #[cfg(test)]
+    pub(crate) async fn resolve_for_test(
+        &self,
+        table_id: &str,
+        txn: &str,
+        footprint: Vec<String>,
+        commit: bool,
+    ) -> CatalogResult<()> {
+        let domain = self.for_table(table_id);
+        let _reservation = domain.inner.reserve().await;
+        domain.resolve(txn, footprint, commit).await
+    }
+
     /// Register a lookup-index run over the data files `files`, persisted at
     /// `run_key` (relative to the table's directory), unless one of them is
     /// gone or the file is retired. `in_flight` names the files this
@@ -914,6 +974,7 @@ impl ObjectNativeCatalog {
             run_name,
             files,
             run_key,
+            size: 0,
         };
         Ok(self
             .retire_index_runs(table_id, &[run], in_flight)
@@ -940,20 +1001,21 @@ impl ObjectNativeCatalog {
             .await
     }
 
-    /// Retire `keys` of `table_id`, objects the orphan sweep found that no
-    /// committed state names, in one commit; the retirement sweep deletes them
-    /// after the retention. Returns the keys retired, or `None` while the log
-    /// is stopped or a transaction reserves the table.
+    /// Retire `objects` of `table_id`, each a key with the size the store
+    /// listed: objects the orphan sweep found that no committed state names,
+    /// in one commit; the retirement sweep deletes them after the retention.
+    /// Returns the keys retired, or `None` while the log is stopped or a
+    /// transaction reserves the table.
     /// # Errors
     /// Returns an error when the commit is not accepted, as when another
     /// instance has taken writing the table over.
     pub async fn retire_orphans(
         &self,
         table_id: &str,
-        keys: &[String],
+        objects: &[(String, u64)],
     ) -> CatalogResult<Option<Vec<String>>> {
         self.for_table(table_id)
-            .retire_orphans(table_id, keys)
+            .retire_orphans(table_id, objects)
             .await
     }
     /// Whether the stored head of `table_id`'s log is still at the generation

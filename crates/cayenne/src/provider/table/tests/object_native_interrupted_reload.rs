@@ -657,18 +657,23 @@ async fn a_table_whose_replacement_failed_after_it_widened_the_schema_serves_on(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_whose_dataset_was_dropped_is_replaced_before_the_next_is_created() {
     let original = original().await;
+    let stored = original.catalog.get_table(TABLE).await.expect("the table");
     assert!(original.catalog.drop_table(TABLE).await.expect("drop"));
     let data_url = new_data_url(&original.catalog);
-    let folder = data_url
+    // The catalog creates each dataset in a new folder of its own (#18343).
+    let folders = format!("{}/{TABLE}-", original.catalog.datasets_prefix());
+    let dropped = stored
+        .path
         .strip_prefix("s3://bucket/")
-        .and_then(|path| path.strip_suffix("/data"))
-        .expect("a folder in the bucket")
+        .and_then(|url| url.strip_suffix("data"))
+        .expect("the folder of the dropped dataset")
         .to_string();
+    assert!(dropped.starts_with(&folders), "{dropped}");
     for op in [Op::Create, Op::Cas, Op::Put] {
-        let folder = folder.clone();
-        original
-            .requests
-            .fail_while(op, move |path| path.as_ref().starts_with(&folder));
+        let (folders, dropped) = (folders.clone(), dropped.clone());
+        original.requests.fail_while(op, move |path| {
+            path.as_ref().starts_with(&folders) && !path.as_ref().starts_with(&dropped)
+        });
     }
     assert!(!original.table.write_admission.is_replaced(), "before");
     let error = in_time(
