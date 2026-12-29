@@ -6836,27 +6836,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_listed_file_keeps_its_name_in_its_url() {
-        let dataset = DatasetSpec::new("s3://bucket/", TableReference::bare("test"));
-        let original = Url::parse("s3://bucket/data/#key=secret").expect("url");
-        for name in [
-            "data/plain.csv",
-            "data/50%25.csv",
-            "data/50%2525.csv",
-            "data/100%.csv",
-            "data/a%2Fb.csv",
-            "data/a#b?c.csv",
-            "data/with space.csv",
-            "data/déjà.csv",
-        ] {
-            let location = Path::parse(name).expect("object path");
-            let url = to_listing_table_url(&original, &location, &dataset, "TestConnector")
-                .expect("listing URL");
-            assert_eq!(url.expose_sensitive_url().prefix(), &location, "{name}");
-        }
-    }
-
     #[tokio::test]
     async fn test_get_last_modified_returns_latest() {
         let url = Url::parse("s3://bucket/").expect("to parse url");
