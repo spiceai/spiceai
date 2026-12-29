@@ -750,6 +750,8 @@ impl Location {
                 .await
                 .expect("create the table"),
         );
+        location.data_url = table.table_path_str().to_string();
+        location.data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
         // As the runtime does: a cached scan view pins the snapshots it read
         // until a later scan replaces it or it goes idle.
         table.init_scan_view_cache();
@@ -1354,8 +1356,10 @@ async fn thousand_retired_files() -> (Location, Process) {
         .as_any()
         .downcast_ref::<ObjectNativeCatalog>()
         .expect("object-native catalog");
+    // Each object holds the seven bytes `b"retired"`.
+    let objects: Vec<(String, u64)> = keys.iter().map(|key| (key.clone(), 7)).collect();
     let retired = catalog
-        .retire_orphans(process.table.table_id(), &keys)
+        .retire_orphans(process.table.table_id(), &objects)
         .await
         .expect("retire the files");
     assert_eq!(retired.as_ref(), Some(&keys));

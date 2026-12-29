@@ -99,6 +99,10 @@ pub struct MessagesError {
     pub message: String,
     /// The provider's ID for the request that failed, when a provider answered.
     pub request_id: Option<String>,
+    /// What the operator needs and the client must not see, such as the address of an endpoint
+    /// that did not answer. [`Self::to_envelope`] leaves it out, and `Display`, which
+    /// `runtime.task_history` records, has it.
+    pub cause: Option<String>,
 }
 
 impl MessagesError {
@@ -110,6 +114,7 @@ impl MessagesError {
             error_type,
             message: message.into(),
             request_id: None,
+            cause: None,
         }
     }
 
@@ -126,6 +131,12 @@ impl MessagesError {
     #[must_use]
     pub fn api(message: impl Into<String>) -> Self {
         Self::new(ErrorType::Api, message)
+    }
+
+    #[must_use]
+    pub fn with_cause(mut self, cause: impl fmt::Display) -> Self {
+        self.cause = Some(cause.to_string());
+        self
     }
 
     #[must_use]
@@ -198,7 +209,11 @@ impl MessagesError {
 
 impl fmt::Display for MessagesError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.error_type.as_str(), self.message)
+        write!(f, "{}: {}", self.error_type.as_str(), self.message)?;
+        if let Some(cause) = &self.cause {
+            write!(f, " Cause: {cause}")?;
+        }
+        Ok(())
     }
 }
 
@@ -243,11 +258,25 @@ mod tests {
                 error_type: ErrorType::Overloaded,
                 message: "Overloaded".to_string(),
                 request_id: Some("req_1".to_string()),
+                cause: None,
             }
         );
         assert_eq!(
             error.to_envelope(),
             json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}, "request_id": "req_1"})
+        );
+    }
+
+    #[test]
+    fn a_cause_is_recorded_and_never_sent() {
+        let error = MessagesError::api("No answer.").with_cause("http://10.0.0.7/v1");
+        assert_eq!(
+            error.to_string(),
+            "api_error: No answer. Cause: http://10.0.0.7/v1"
+        );
+        assert_eq!(
+            error.to_envelope(),
+            json!({"type": "error", "error": {"type": "api_error", "message": "No answer."}})
         );
     }
 
@@ -260,6 +289,7 @@ mod tests {
                 error_type: ErrorType::Api,
                 message: "<html>Bad Gateway</html>".to_string(),
                 request_id: None,
+                cause: None,
             }
         );
         assert_eq!(

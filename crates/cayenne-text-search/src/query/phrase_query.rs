@@ -32,16 +32,17 @@ use std::collections::BTreeMap;
 
 use snafu::OptionExt;
 
-use super::candidates::{PrefixCount, possible_phrase, possible_prefix_phrase};
+use super::candidates::{PhraseCounts, PrefixCount, possible_phrase, possible_prefix_phrase};
 use super::plan::{Phrase, Plan};
-use super::postings::FilePostings;
+use super::postings::{FilePostings, PositionsKey};
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
 pub(super) async fn phrase_count(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     phrase: &Phrase,
-    positions: &BTreeMap<u64, Vec<u64>>,
+    positions: &BTreeMap<PositionsKey, Vec<u64>>,
+    counts: PhraseCounts,
 ) -> Result<u64> {
     if !possible_phrase(file, row, phrase) {
         return Ok(0);
@@ -50,7 +51,7 @@ pub(super) async fn phrase_count(
     for &(term, offset) in &phrase.terms {
         let tokens = file
             .posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions.start))
+            .and_then(|posting| positions.get(&posting.positions))
             .context(InvalidSnapshotSnafu {
                 reason: "missing phrase positions",
             })?;
@@ -69,6 +70,9 @@ pub(super) async fn phrase_count(
                     .is_some_and(|position| tokens.binary_search(&position).is_ok())
             }) {
                 count += 1;
+                if counts == PhraseCounts::First {
+                    break;
+                }
             }
         }
     }
@@ -232,11 +236,12 @@ fn carrying_slop_count(
 // Count a prefix phrase the way Tantivy's `PhrasePrefixScorer` does: each
 // expanded suffix term adds the phrase starts that it directly follows.
 pub(super) fn prefix_phrase_count(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     plan: &Plan,
     id: usize,
-    positions: &BTreeMap<u64, Vec<u64>>,
+    positions: &BTreeMap<PositionsKey, Vec<u64>>,
+    counts: PhraseCounts,
 ) -> Result<PrefixCount> {
     if !possible_prefix_phrase(file, row, plan, id) {
         return Ok(PrefixCount::default());
@@ -244,7 +249,7 @@ pub(super) fn prefix_phrase_count(
     let prefix = &plan.prefix_phrases[id];
     let tokens = |term: usize| {
         file.posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions.start))
+            .and_then(|posting| positions.get(&posting.positions))
             .context(InvalidSnapshotSnafu {
                 reason: "missing phrase positions",
             })
@@ -273,6 +278,9 @@ pub(super) fn prefix_phrase_count(
         phrase: starts.len() as u64,
     };
     for &term in &plan.expansions[prefix.suffixes].terms {
+        if counts == PhraseCounts::First && count.matched > 0 {
+            break;
+        }
         if file.posting(row, term).is_none() {
             continue;
         }

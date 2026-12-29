@@ -68,12 +68,13 @@ steps:
     expect: { rows: [['600401', '3318000380200']] }
 
   # Past the retention, so every snapshot the passes replaced is due, then
-  # appends until the log checkpoints again.
+  # appends until the log checkpoints. It does so every 512 commits, and the
+  # script's inserts alone pass that, however many commits compaction makes.
   - sleep: 25s
   - spice-exec: INSERT INTO events VALUES (1000000000 + ${i}, 'late ${i}')
-    times: 80
+    times: 200
   - query: SELECT count(*) AS n, sum(id) AS s FROM events
-    expect: { rows: [['600481', '3398000383440']] }
+    expect: { rows: [['600601', '3518000400300']] }
 
   # The newest checkpoint holds the live files and those replaced within the
   # retention, not a copy of the settled files per snapshot ever minted.
@@ -87,4 +88,4 @@ steps:
   # The state the checkpoint holds serves the same rows after a restart.
   - restart: {}
   - query: SELECT count(*) AS n, sum(id) AS s FROM events
-    expect: { rows: [['600481', '3398000383440']] }
+    expect: { rows: [['600601', '3518000400300']] }

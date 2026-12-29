@@ -136,6 +136,22 @@ impl TimeRetentionFilterBuilder {
     /// three-valued logic, so the read path would permanently hide rows retention
     /// never reclaims — violating the documented contract that NULL-timestamp rows
     /// are retained (`crates/runtime/src/accelerated_table/retention.rs`).
+    ///
+    /// `read_schema` is the schema of the rows the filter is evaluated on, which can
+    /// hold a stored text column as another string type.
+    #[must_use]
+    pub fn keep_filter_for(&self, read_schema: &SchemaRef) -> Expr {
+        read_schema.field_with_name(&self.column_name).map_or_else(
+            |_| self.keep_filter(),
+            |field| {
+                let mut builder = self.clone();
+                builder.converter = builder.converter.with_text_read_as(field.data_type());
+                builder.keep_filter()
+            },
+        )
+    }
+
+    /// [`Self::keep_filter_for`] rows of the stored schema.
     #[must_use]
     pub fn keep_filter(&self) -> Expr {
         let cutoff_nanos = self.cutoff_nanos();

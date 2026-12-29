@@ -62,15 +62,12 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    pub(super) fn new<'a, 'snapshot>(
+    pub(super) fn new<'a>(
         plan: &Plan,
-        files: impl Iterator<Item = &'a FilePostings<'snapshot>>,
+        files: impl Iterator<Item = &'a FilePostings>,
         docs: u64,
         field_bytes: u64,
-    ) -> Result<Self>
-    where
-        'snapshot: 'a,
-    {
+    ) -> Result<Self> {
         let field = Field::from_field_id(0);
         let terms = plan
             .terms
@@ -79,10 +76,10 @@ impl Weights {
             .collect::<Vec<_>>();
         let mut frequencies = vec![0; terms.len()];
         for file in files {
-            for (frequency, postings) in frequencies.iter_mut().zip(&file.terms) {
+            for (frequency, live) in frequencies.iter_mut().zip(&file.live_counts) {
                 // Every posting is for one live row, with at most one posting
                 // per row and term. The total live count was checked first.
-                *frequency += postings.len() as u64;
+                *frequency += live;
             }
         }
         ensure!(
@@ -139,7 +136,7 @@ impl Weights {
     pub(super) fn score(
         &self,
         plan: &Plan,
-        file: &FilePostings<'_>,
+        file: &FilePostings,
         hit: &Candidate,
         length: Option<u64>,
     ) -> Result<f32> {
@@ -154,7 +151,7 @@ impl Weights {
         );
         let score = plan
             .expr
-            .score(&|leaf| match_leaf(plan, file, hit, leaf), &|leaf| {
+            .score(&|leaf| match_leaf(file, hit, leaf), &|leaf| {
                 let (weight, frequency) = match leaf {
                     // Tantivy's range, set, regex and match-all queries score 1.
                     Leaf::All | Leaf::Expansion(_) => return Ok(1.0),

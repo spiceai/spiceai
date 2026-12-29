@@ -552,8 +552,11 @@ impl CayenneCatalog {
             .await
     }
 
-    /// Atomically update the current snapshot pointer for multiple tables and
-    /// invalidate statistics derived from the previous snapshots.
+    /// Atomically point multiple tables at snapshots cloned from their current
+    /// ones, and invalidate statistics derived from the previous snapshots.
+    ///
+    /// A position delete names its data file by path, so those of the previous
+    /// snapshot's files are pointed at the clones, which keep the file names.
     ///
     /// # Errors
     ///
@@ -573,13 +576,13 @@ impl CayenneCatalog {
                     ),
                 });
             }
-            let count_values = txn
+            let current_values = txn
                 .query_row_values(QueryRowParams {
-                    sql: "SELECT COUNT(*) FROM cayenne_table WHERE table_id = ?1",
+                    sql: "SELECT COUNT(*), MAX(current_snapshot_id) FROM cayenne_table WHERE table_id = ?1",
                     params: vec![MetastoreValue::Text((*table_id).to_string())],
                 })
                 .await?;
-            let count = i64::from_value(metastore_value_at(&count_values, 0)?)?;
+            let count = i64::from_value(metastore_value_at(&current_values, 0)?)?;
             if count != 1 {
                 return Err(CatalogError::InvalidOperationNoSource {
                     message: format!(
@@ -587,6 +590,18 @@ impl CayenneCatalog {
                     ),
                 });
             }
+            let previous_snapshot_id = String::from_value(metastore_value_at(&current_values, 1)?)?;
+            txn.execute(ExecuteParams {
+                sql: "UPDATE cayenne_delete_file \
+                      SET source_data_file_path = replace(source_data_file_path, ?1, ?2) \
+                      WHERE table_id = ?3 AND instr(source_data_file_path, ?1) > 0",
+                params: vec![
+                    MetastoreValue::Text(format!("/{previous_snapshot_id}/")),
+                    MetastoreValue::Text(format!("/{snapshot_id}/")),
+                    MetastoreValue::Text((*table_id).to_string()),
+                ],
+            })
+            .await?;
             txn.execute(ExecuteParams {
                 sql: "UPDATE cayenne_table SET current_snapshot_id = ?1 WHERE table_id = ?2",
                 params: vec![
@@ -2017,6 +2032,39 @@ impl CayenneCatalog {
         .await
     }
 
+    /// The sequences recorded for `table`'s protected snapshots. A partition without a
+    /// primary key has no such snapshot in this catalog, as a transaction writes to no
+    /// partitioned table, so a sequence recorded for one stands for no rows.
+    async fn protected_snapshot_sequences(
+        &self,
+        table: &TableMetadata,
+    ) -> CatalogResult<HashMap<String, i64>> {
+        let sequences = self.get_all_snapshot_sequences(&table.table_id).await?;
+        if sequences.is_empty()
+            || !table.primary_key.is_empty()
+            || !self.is_partition(table).await?
+        {
+            return Ok(sequences);
+        }
+        Ok(HashMap::new())
+    }
+
+    /// Whether `table` holds one partition of a partitioned table: the partition's
+    /// record names the directory its table is created in.
+    async fn is_partition(&self, table: &TableMetadata) -> CatalogResult<bool> {
+        let partitions = self
+            .metastore
+            .query_row_helper(
+                QueryRowParams {
+                    sql: "SELECT COUNT(*) FROM cayenne_partition WHERE path = ?1",
+                    params: vec![MetastoreValue::Text(table.path.clone())],
+                },
+                |row| row.get_i64(0),
+            )
+            .await?;
+        Ok(partitions > 0)
+    }
+
     async fn verify_stored_data_files_with(
         &self,
         table: &TableMetadata,
@@ -2029,7 +2077,7 @@ impl CayenneCatalog {
             memory_mode,
             settings_change,
             verify_digests,
-            self.get_all_snapshot_sequences(&table.table_id),
+            self.protected_snapshot_sequences(table),
             |snapshot_id| async move {
                 self.get_snapshot_files(&table.table_id, &snapshot_id).await
             },
@@ -2882,6 +2930,21 @@ const INLINED_PAGE_SIZES: i64 = 4096;
 
 #[async_trait]
 impl MetadataCatalog for CayenneCatalog {
+    async fn commit_replace_files(
+        &self,
+        _table_id: &str,
+        _snapshot_id: &str,
+        _inputs: &[String],
+        _applied_deletes: &[String],
+        _outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "a compaction commits in place only in the object-native catalog; this \
+                      catalog commits a new snapshot instead"
+                .to_string(),
+        })
+    }
+
     async fn commit_pending(&self) -> CatalogResult<()> {
         // Every SQL transaction commits before its method returns.
         Ok(())
@@ -2889,6 +2952,15 @@ impl MetadataCatalog for CayenneCatalog {
 
     async fn commit_pending_for(&self, _table_id: &str) -> CatalogResult<()> {
         // Every SQL transaction commits before its method returns.
+        Ok(())
+    }
+
+    async fn commit_pending_for_joining(
+        &self,
+        _table_id: &str,
+        _join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        // As for `commit_pending_for`: nothing is left to commit.
         Ok(())
     }
 
@@ -5471,7 +5543,7 @@ impl MetadataCatalog for CayenneCatalog {
         let Some((damage, leaves_rows_unreadable)) = find_stored_data_file_damage(
             &table,
             verify_digests,
-            self.get_all_snapshot_sequences(&table.table_id),
+            self.protected_snapshot_sequences(&table),
             |snapshot_id| {
                 let table_id = table.table_id.clone();
                 async move { self.get_snapshot_files(&table_id, &snapshot_id).await }
@@ -14649,6 +14721,80 @@ mod tests {
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_file(format!("{db_path}-shm"));
         let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    }
+
+    /// Reopening a table keeps the stored settings that this build does not know,
+    /// whether or not a setting it does know changes.
+    #[tokio::test]
+    async fn reopening_keeps_settings_of_another_version() {
+        use crate::metadata::{VortexConfig, settings_of_another_version};
+
+        let (_table_root, base_path) = test_table_root();
+        let database = tempfile::tempdir().expect("a folder for the database");
+        let catalog = CayenneCatalog::new(format!(
+            "sqlite://{}",
+            database.path().join("catalog.db").display()
+        ))
+        .expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+        let options = |scan: &str| CreateTableOptions {
+            table_name: "trips".to_string(),
+            schema: id_schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: base_path.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                scan_concurrency: scan.parse().expect("a scan concurrency"),
+                cluster_by: vec!["id".to_string()],
+                ..VortexConfig::default()
+            },
+        };
+        catalog
+            .create_table(options("off"))
+            .await
+            .expect("create the table");
+        let stored = async || {
+            catalog
+                .metastore
+                .query_row_helper(
+                    QueryRowParams {
+                        sql: "SELECT vortex_config_json FROM cayenne_table WHERE table_name = 'trips'",
+                        params: vec![],
+                    },
+                    |row| row.get_string(0),
+                )
+                .await
+                .expect("read the stored settings")
+        };
+        let written = settings_of_another_version::write(&stored().await);
+        catalog
+            .metastore
+            .execute_helper(ExecuteParams {
+                sql: "UPDATE cayenne_table SET vortex_config_json = ?1 WHERE table_name = 'trips'",
+                params: vec![MetastoreValue::Text(written.clone())],
+            })
+            .await
+            .expect("write another version's settings");
+
+        for _ in 0..2 {
+            catalog
+                .create_table(options("off"))
+                .await
+                .expect("reopen the table");
+            assert_eq!(stored().await, written, "nothing changed");
+        }
+        catalog
+            .create_table(options("3"))
+            .await
+            .expect("reopen the table with a changed setting");
+        settings_of_another_version::assert_kept(&stored().await, "3");
+
+        catalog
+            .record_partition_expressions("trips", Some(&["id % 2".to_string()]))
+            .await
+            .expect("record the partition expressions");
+        settings_of_another_version::assert_kept(&stored().await, "3");
     }
 
     /// The open path against a real metastore: changed layout settings are persisted

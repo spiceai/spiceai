@@ -527,7 +527,7 @@ async fn open_with(
     table.install_slot_advancer(Arc::new(Ack::default()));
     Arc::new(table)
 }
-async fn initial(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneTableProvider> {
+async fn initial(disk: &mut Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneTableProvider> {
     let table = builder(disk, Arc::clone(&catalog))
         .create(CreateTableOptions {
             table_name: "replay".into(),
@@ -552,6 +552,14 @@ async fn initial(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneT
         })
         .await
         .expect("create table");
+    // The object-native catalog picks the folder a new dataset is created in.
+    disk.data = match disk.backend {
+        Backend::Object => url::Url::parse(table.table_path_str())
+            .expect("table url")
+            .to_file_path()
+            .expect("table directory"),
+        Backend::Sqlite => PathBuf::from(table.table_path_str()),
+    };
     // Seed the model's genesis through the real file writer, at exactly S=1.
     let sequence = table
         .reserve_sequences_local(1)
@@ -712,9 +720,9 @@ async fn replay_with(
     let mut model_actions = Vec::new();
     let mut sequences = BTreeMap::from([(0, 0), (1, 1)]);
     let mut model_high = 1;
-    let disk = Disk::new(backend);
+    let mut disk = Disk::new(backend);
     let mut catalog = Some(disk.catalog(true).await);
-    let mut table = Some(initial(&disk, Arc::clone(catalog.as_ref().expect("catalog"))).await);
+    let mut table = Some(initial(&mut disk, Arc::clone(catalog.as_ref().expect("catalog"))).await);
     let ack = Arc::new(Ack::default());
     table
         .as_ref()

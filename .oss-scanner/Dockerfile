@@ -26,7 +26,7 @@
 
 # Carries rustup and cargo. The toolchain itself is the one rust-toolchain.toml
 # pins, installed below, so a toolchain bump needs no change here.
-FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
+FROM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e
 
 ARG DEBIAN_FRONTEND=noninteractive
 
