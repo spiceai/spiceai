@@ -476,7 +476,9 @@ pub(crate) async fn replay_ingest_log(
     if let Some(home) = staged_ingest::ingest_log(df, &name, store.signal).await?
         && let Some(after) = home.follow_after
     {
-        return ingest_log::read_inactive(home, after).await;
+        ingest_log::read_inactive(home, after).await?;
+        staged_ingest::forget_cached_reads(df, &name).await;
+        return Ok(());
     }
     stager(df, table, store.signal)
         .ingest_log(df, store.signal)

@@ -2486,7 +2486,8 @@ impl Runtime {
             match loaded {
                 LoadedAgain::Done => {
                     let runtime = Arc::clone(&this);
-                    tokio::spawn(async move { runtime.move_passthroughs_of(&dataset.name).await });
+                    let installed = dataset.name.clone();
+                    tokio::spawn(async move { runtime.move_passthroughs_of(&installed).await });
                 }
                 LoadedAgain::Loading => {}
                 LoadedAgain::PutOff | LoadedAgain::Unloaded { .. } => {

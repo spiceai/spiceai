@@ -55039,6 +55039,10 @@ impl CayenneTableProvider {
                         .into_iter()
                         .find(|(name, _)| name == super::held_rows::INGEST_LOG_CHECKPOINT)
                         .map_or(0, |(_, position)| position);
+                    // Scans that already captured the suffix own their
+                    // batches. Later scans must cover this prefix, even if
+                    // this follower never becomes the next writer.
+                    held.rows().release_through(through);
                     super::held_rows::HeldCovered::committed(through)
                 } else {
                     held.covered(|file| warm_files.lists(file))
