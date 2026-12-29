@@ -585,7 +585,7 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(api.uploads, [])
         self.assertEqual(api.patches, [])
 
-    def test_never_replaces_an_asset_with_a_different_sha256(self):
+    def test_never_replaces_an_asset_with_another_sha256(self):
         other = "0" * 64
         api = FakeApi(releases=[{"id": 7, "tag_name": "v2.4.2", "draft": True, "prerelease": False, "assets": [self.asset("spiced_linux_x86_64.tar.gz", other)]}])
         with self.assertRaises(publish_release.PublishError) as ctx:
@@ -775,7 +775,7 @@ class VerifyTests(unittest.TestCase):
         self.assertIn(f"Tag {self.TAG} points at None, not at the built commit {SHA}", self.failure(self.api(tag_sha=None)))
         self.assertIn(f"Tag {self.TAG} points at {'d' * 40}, not at the built commit {SHA}", self.failure(self.api(tag_sha="d" * 40)))
 
-    def test_fails_on_missing_extra_different_or_incomplete_assets(self):
+    def test_fails_on_missing_extra_changed_or_incomplete_assets(self):
         release = self.release()
         release["assets"] = [
             {"id": 1, "name": "spiced.tar.gz", "state": "uploaded", "digest": "sha256:" + "9" * 64},
