@@ -16,7 +16,6 @@ limitations under the License.
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -163,25 +162,22 @@ async fn connect_and_login(
     with_connect_deadline(&addr, bound, attempt).await
 }
 
-/// A pooled session.
+/// A pooled session, which leaves the pool when a command on it was given up without its reply.
+/// The next command would wait for the same silent server, or read that reply as its own.
 struct PooledSession {
     client: AsyncFtpStream,
-    /// A `NOOP` was sent and not answered. The pool drops the check when its own wait ends, and
-    /// would then offer the session again with that reply still to come.
-    unanswered_check: bool,
+    awaits_reply: bool,
 }
 
-impl Deref for PooledSession {
-    type Target = AsyncFtpStream;
-
-    fn deref(&self) -> &Self::Target {
-        &self.client
-    }
-}
-
-impl DerefMut for PooledSession {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.client
+impl PooledSession {
+    async fn run<T>(
+        &mut self,
+        commands: impl AsyncFnOnce(&mut AsyncFtpStream) -> object_store::Result<T>,
+    ) -> object_store::Result<T> {
+        self.awaits_reply = true;
+        let result = commands(&mut self.client).await;
+        self.awaits_reply = result.as_ref().is_err_and(is_server_silent);
+        result
     }
 }
 
@@ -222,7 +218,7 @@ impl bb8::ManageConnection for FTPConnectionManager {
             let client = connect_and_login(&host, &port, &user, &password, timeout).await?;
             Ok(PooledSession {
                 client,
-                unanswered_check: false,
+                awaits_reply: false,
             })
         })
     }
@@ -232,16 +228,16 @@ impl bb8::ManageConnection for FTPConnectionManager {
         conn: &mut Self::Connection,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         Box::pin(async move {
-            conn.unanswered_check = true;
-            within_silence_limit(
-                POOL_CHECK_TIMEOUT,
-                || "checking an open session".to_string(),
-                conn.client.noop(),
-            )
-            .await?
-            .map_err(|e| generic_error(STORE_NAME, e))?;
-            conn.unanswered_check = false;
-            Ok(())
+            conn.run(async |client| {
+                within_silence_limit(
+                    POOL_CHECK_TIMEOUT,
+                    || "checking an open session".to_string(),
+                    client.noop(),
+                )
+                .await?
+                .map_err(|e| generic_error(STORE_NAME, e))
+            })
+            .await
         })
     }
 
@@ -252,8 +248,9 @@ impl bb8::ManageConnection for FTPConnectionManager {
         // an async lock that is uncontended here (the pool holds the only
         // reference); if it cannot be taken without waiting, discard the
         // connection rather than block.
-        conn.unanswered_check
+        conn.awaits_reply
             || conn
+                .client
                 .get_ref()
                 .now_or_never()
                 .is_none_or(|socket| socket.peer_addr().is_err())
@@ -521,11 +518,16 @@ impl FTPObjectStore {
         let prefix_str = prefix.map_or(String::new(), Path::to_string);
         let silence_limit = self.inner.config.silence_limit;
 
-        let entries = Self::list_directory(&mut conn, &prefix_str, silence_limit).await?;
-        for entry in entries.iter().filter(|entry| entry.is_dir) {
-            let dir_path = build_full_path(&prefix_str, &entry.name);
-            Self::directory_names(&mut conn, &dir_path, silence_limit).await?;
-        }
+        let entries = conn
+            .run(async |client| {
+                let entries = Self::list_directory(client, &prefix_str, silence_limit).await?;
+                for entry in entries.iter().filter(|entry| entry.is_dir) {
+                    let dir_path = build_full_path(&prefix_str, &entry.name);
+                    Self::directory_names(client, &dir_path, silence_limit).await?;
+                }
+                Ok(entries)
+            })
+            .await?;
         Ok(process_directory_entries_shallow(&prefix_str, entries))
     }
 }
@@ -707,7 +709,10 @@ impl ObjectStore for FTPObjectStore {
 
         let silence_limit = self.inner.config.silence_limit;
         let action = || format!("reading '{location_string}'");
-        let size = within_silence_limit(silence_limit, action, meta_client.size(&location_string))
+        let size = meta_client
+            .run(async |client| {
+                within_silence_limit(silence_limit, action, client.size(&location_string)).await
+            })
             .await?
             .map_err(|e| object_store::Error::NotFound {
                 path: location_string.clone(),
@@ -715,14 +720,16 @@ impl ObjectStore for FTPObjectStore {
             })?;
         let size = u64::try_from(size).unwrap_or(0);
 
-        let last_modified =
-            within_silence_limit(silence_limit, action, meta_client.mdtm(&location_string))
-                .await?
-                .map_err(|e| object_store::Error::NotFound {
-                    path: location_string.clone(),
-                    source: e.into(),
-                })?
-                .and_utc();
+        let last_modified = meta_client
+            .run(async |client| {
+                within_silence_limit(silence_limit, action, client.mdtm(&location_string)).await
+            })
+            .await?
+            .map_err(|e| object_store::Error::NotFound {
+                path: location_string.clone(),
+                source: e.into(),
+            })?
+            .and_utc();
 
         let object_meta = build_object_meta(location.clone(), size, last_modified);
 
@@ -1372,15 +1379,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_whose_check_is_given_up_leaves_the_pool() {
-        for (stall, kept) in [("NOOP", 0), ("", 1)] {
+    async fn a_session_without_its_reply_leaves_the_pool() {
+        for (stall, kept) in [("NOOP", 0), ("SIZE", 0), ("MDTM", 0), ("NLST", 0), ("", 1)] {
             let (store, server) = stalling_server(stall).await;
-            let checked_out =
-                tokio::time::timeout(Duration::from_secs(1), store.inner.get_connection()).await;
-            assert_eq!(checked_out.is_ok(), kept == 1, "{stall}");
-            drop(checked_out);
             let pool = store.inner.get_pool().await.expect("the pool");
-            assert_eq!(pool.state().connections, kept, "{stall}");
+            // Given up by the store at its limit of 1 s, and by the caller before that.
+            for given_up_after in [Duration::from_secs(20), Duration::from_millis(500)] {
+                let (folder, file) = (Path::from("d"), Path::from("d/a.csv"));
+                let used = tokio::time::timeout(given_up_after, async {
+                    if stall == "NOOP" {
+                        let check = Duration::from_millis(700);
+                        let session = tokio::time::timeout(check, store.inner.get_connection());
+                        return session.await.is_ok();
+                    }
+                    let read = store.get_opts(&file, GetOptions::default());
+                    let list = store.list_with_delimiter(Some(&folder));
+                    if stall == "NLST" {
+                        list.await.is_ok()
+                    } else {
+                        read.await.is_ok()
+                    }
+                });
+                assert_eq!(used.await.unwrap_or(false), kept == 1, "{stall}");
+                assert_eq!(pool.state().connections, kept, "{stall} {given_up_after:?}");
+            }
             server.abort();
         }
     }
