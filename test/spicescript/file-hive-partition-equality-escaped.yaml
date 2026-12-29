@@ -15,6 +15,14 @@ variants:
   cayenne:
     datasets:
       h: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      selected:
+        acceleration:
+          enabled: true
+          engine: cayenne
+          mode: file
+          refresh_mode: full
+          refresh_check_interval: 1h
+          refresh_sql: SELECT * FROM selected WHERE "Region" = 'mix+b'
 
 spicepod:
   version: v1
@@ -25,7 +33,10 @@ spicepod:
   datasets:
     - from: 'file:${instance.dir}/lake/'
       name: h
-      params: { file_format: parquet, hive_partitioning_enabled: true }
+      params: &params { file_format: parquet, hive_partitioning_enabled: true }
+    - from: 'file:${instance.dir}/lake/'
+      name: selected
+      params: *params
 
 defaults:
   expect: { oracle: src }
@@ -41,12 +52,13 @@ steps:
           (11, 'a@b', '2024'), (12, 'a$b', '2024'), (13, 'a[b]', '2024'), (14, 'a{b}', '2024'), (15, 'a^b', '2024'),
           (16, 'a|b', '2024'), (17, 'a<b>', '2024'), (18, 'a(b)', '2024'), (19, 'a!b', '2024'), (20, 'a~b', '2024'),
           (21, 'plain', 'x=y'), (22, 'mix+b', '2024'), (23, 'mix+b2', '2024'), (24, 'mix%2Bb', '2024'),
-          (25, 'north west', '2024-01'), (26, NULL, '2024')
+          (25, 'north west', '2024-01'), (26, NULL, '2024'), (29, 'plain', '2024-01')
         ) AS v("Id", "Region", yr);
         COPY staged TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr));
-        INSERT INTO staged VALUES (27, 'mix+b', '2024'), (28, 'north west', '2024-01');
+        INSERT INTO staged VALUES (27, 'mix+b', '2024'), (28, 'north west', '2024-01'), (30, 'plain', '2024-01');
         COPY (SELECT "Id", yr FROM staged WHERE "Id" = 27) TO '${instance.dir}/lake/Region=mix+b' (FORMAT parquet, PARTITION_BY (yr));
         COPY (SELECT "Id" FROM staged WHERE "Id" = 28) TO '${instance.dir}/lake/Region=north%20west/yr=2024%2D01' (FORMAT parquet, PER_THREAD_OUTPUT);
+        COPY (SELECT "Id" FROM staged WHERE "Id" = 30) TO '${instance.dir}/lake/Region=plain/yr=2024%2D01' (FORMAT parquet, PER_THREAD_OUTPUT);
         CREATE VIEW h AS SELECT * FROM read_parquet('${instance.dir}/lake/**/*.parquet', hive_partitioning = true, hive_types_autocast = false);
   - source-query:
       src: >-
@@ -94,6 +106,7 @@ steps:
   - query: SELECT count(*) AS n FROM h WHERE "Region" = 'absent+key'
   # A parent with multiple spellings must not force a single spelling below it.
   - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'north west' AND yr = '2024-01' ORDER BY "Id"
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'plain' AND yr = '2024-01' ORDER BY "Id"
   - query: SELECT "Id", "Region", yr FROM h WHERE "Region" IS NULL
   # The scan reads the partition's file instead of nothing.
   - explain: SELECT "Id" FROM h WHERE "Region" = 'x=y'
@@ -108,3 +121,24 @@ steps:
       - 'lake/Region=mix%2Bb/yr=2024/'
       - 'files_opened=2'
     omits: ['Region=mix%2Bb2', 'Region=mix%252Bb']
+
+  # The full copy filters after loading. Push the equality into the source
+  # read as well, at startup and on a refresh after another file arrives.
+  - explain: SELECT "Id" FROM selected
+    only: cayenne
+    contains: [CayenneAccelerationExec]
+    omits: ['file_type=parquet']
+  - query: SELECT "Id", "Region", yr FROM selected ORDER BY "Id"
+    only: cayenne
+    expect: { rows: [[22, 'mix+b', '2024'], [27, 'mix+b', '2024']] }
+  - source-exec:
+      src: |
+        COPY (SELECT 31 AS "Id", 'mix+b' AS "Region", '2025' AS yr)
+        TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr), APPEND);
+    only: cayenne
+  - refresh: selected
+    only: cayenne
+  - query: SELECT "Id", "Region", yr FROM selected ORDER BY "Id"
+    only: cayenne
+    eventually: 15s
+    expect: { rows: [[22, 'mix+b', '2024'], [27, 'mix+b', '2024'], [31, 'mix+b', '2025']] }

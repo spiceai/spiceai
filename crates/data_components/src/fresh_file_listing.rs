@@ -184,9 +184,7 @@ impl FreshFileListingLayer {
             return None;
         }
         let text = value.try_as_str().flatten()?;
-        let plain = text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        let plain = text.bytes().all(|b| b.is_ascii_alphanumeric());
         (!plain).then(|| filter.clone().is_true())
     }
 
