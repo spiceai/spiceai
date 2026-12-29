@@ -1228,6 +1228,47 @@ writers defer. It must be specified before parallel loaders exist.
 
 Model: `source-positions`, `source-ack-before-acceptance`, `source-position-before-data`, `source-position-after-data`, `source-no-redelivery-skip`.
 
+### Local ingest log
+
+For a local directory, the writer of an eligible append-only OpenTelemetry
+dataset takes an exclusive lock on its `ingest-wal/` directory. Before
+accepting writes it publishes the `ingest-log` head feature. A reader that
+does not support the feature must refuse the head. Keep the feature across
+a crash, an ambiguous commit, or a shutdown with outstanding records. Remove
+it only after sealing admission and establishing that every append completed
+and the dataset committed the entire log. This removes the need for an
+operator to coordinate a separate checkpoint store.
+
+The writer syncs a group of numbered records, holds the rows by position
+and invalidates cached reads before acknowledging. A scan captures held
+rows before taking its file view. Under the listing fence the view records
+both the published prefix and any committing ranges already in its file
+set. The scan adds only the uncovered rows. A view behind the position
+already released by the log cannot serve that snapshot.
+
+A staged batch carries the contiguous range `(after, position]`. The
+publisher validates `after` against the `ingest-wal` counter under
+`spice_sys_staged_checkpoints/<dataset>`, including preceding batches in
+the same commit. It advances the counter in the record that adds the rows,
+under the normal lease generation check. Reclaim only records covered by
+that committed position. On a lost reply or failed stage, read the durable
+position and reassemble the remaining records in sequence order. A delayed
+send and its retry cannot both advance the same prefix.
+
+On restart, replay records after the committed position. A busy log or a
+failed open must keep the writer from reporting ready. If a checksum
+failure leaves an acknowledged gap, preserve the affected segment, serve
+the readable records and refuse new writes pending repair. When the log
+fills, the last group can store its checksummed witness in the reserved
+end of the header block. Clear released segment contents before clearing
+the header so a torn cleanup retains the log identity.
+
+The two-record model covers replay, a delayed original declaration racing
+a retry, and downgrade eligibility. It abstracts a successful local sync as
+one step. It does not model media damage, lease transfer, or query planning.
+
+Model: `ingest-log-design-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`.
+
 ## Data files
 
 Decisions D1 to D4 set how data files are written and found, and decision

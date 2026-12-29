@@ -19,6 +19,7 @@ mod explorer;
 mod floors;
 mod group_commit;
 mod index_runs;
+mod ingest_log;
 mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
@@ -2392,6 +2393,46 @@ pub fn runs() -> Vec<Run> {
             bound: 3,
             seed: None,
             failure: "only a batch staged no later than a retired slice's last batch, give or take the stamp's lag, is expired",
+        },
+        Run {
+            name: "ingest-log-design-2-exhaust",
+            family: "ingest-log",
+            mode: "design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-stale-retry-2-exhaust",
+            family: "ingest-log",
+            mode: "stale-retry",
+            bound: 2,
+            seed: None,
+            failure: "checkpoint covers the exact log prefix",
+        },
+        Run {
+            name: "ingest-log-unordered-retry-2-exhaust",
+            family: "ingest-log",
+            mode: "unordered-retry",
+            bound: 2,
+            seed: None,
+            failure: "checkpoint covers the exact log prefix",
+        },
+        Run {
+            name: "ingest-log-early-ready-2-exhaust",
+            family: "ingest-log",
+            mode: "early-ready",
+            bound: 2,
+            seed: None,
+            failure: "ready reads include acknowledged records",
+        },
+        Run {
+            name: "ingest-log-early-downgrade-2-exhaust",
+            family: "ingest-log",
+            mode: "early-downgrade",
+            bound: 2,
+            seed: None,
+            failure: "downgrade requires a drained log",
         },
         Run {
             name: "staged-files-design-2-exhaust",
@@ -4797,6 +4838,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "schema"
                 | "source-positions"
                 | "source-positions-idle"
+                | "ingest-log-design-2-exhaust"
                 | "retention"
                 | "replicas"
                 | "replicated-copy"
@@ -5083,6 +5125,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             v.visit(rewrite_statistics::Protocol::new(r.mode, r.bound), r, None)
         }
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
+        "ingest-log" => v.visit(ingest_log::Protocol::new(r.mode, r.bound), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
         "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),
         "publisher-conflicts" => {
@@ -5428,7 +5471,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 19] = [
+    const TEXT_ONLY: [&str; 20] = [
         "action-compatibility",
         "checkpoint-packs",
         "commit-joining",
@@ -5436,6 +5479,7 @@ mod explorer_tests {
         "publisher",
         "publisher-conflicts",
         "publisher-retirement",
+        "ingest-log",
         "staged-files",
         "staged-stamps",
         "index-runs",

@@ -49,6 +49,12 @@ runs unchanged on a local directory.
   bucket. It is for development, testing and getting started: its state
   survives a process crash or kill, with no promise for an OS crash, a power
   loss or the loss of the disk.
+- **Local OpenTelemetry ingest.** A local writer can acknowledge append-only
+  telemetry once its local ingest log has synced and the rows are readable.
+  It commits those rows and their source position together. On restart it
+  replays the suffix beyond that position before reporting ready. The
+  [ingest log protocol](object-native-metastore-technical.md#local-ingest-log)
+  describes recovery and the feature check for older readers.
 - **The data moves too.** Today a file-mode dataset keeps its Vortex and
   deletion files on the instance's disk, or in S3 Express where configured.
   Here every file a commit references is in the destination before the
