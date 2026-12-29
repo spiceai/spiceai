@@ -1829,6 +1829,14 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
     let (provider, _, _) = create_in(name, Keys::Keyed).await;
     let root = write_and_warm(&provider).await;
     merge_and_observe(&provider, &root).await;
+    // The writes' maintenance records their statistics after a debounce, and
+    // the record it replaces retires its blob. That retirement is part of what
+    // the deferred forget must clear, so it lands before the record is read.
+    assert!(
+        write_driven_maintenance_settles(&provider).await,
+        "precondition: the writes' maintenance settles"
+    );
+    provider.adopt_durable_retirements().await;
     let table_id = provider.table_metadata.table_id.clone();
     let (catalog, id) = (&provider.catalog, &table_id);
     let retired = move || async move {
