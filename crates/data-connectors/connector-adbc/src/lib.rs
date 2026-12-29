@@ -19,6 +19,7 @@ use adbc_core::{Driver as _, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::ManagedDriver;
 use arrow::array::{Array, ArrayRef, LargeStringArray, StringArray};
 use async_trait::async_trait;
+use data_components::adbc_database::AdbcDatabase;
 use data_components::adbc_helpers::{
     await_adbc_initialization, build_db_options, connection_secrets, driver_entrypoint,
     normalize_driver_option_key, scrub_connection_secrets,
@@ -55,7 +56,7 @@ use table_factory::{AdbcTableFactoryWithPolicy, dialect_for_driver};
 /// The factory this connector holds: the managed-driver ADBC factory, with the
 /// federation policy attached by its type. Named because it appears in the drop
 /// plumbing as well as the connector itself.
-type ManagedAdbcTableFactory = AdbcTableFactoryWithPolicy<adbc_driver_manager::ManagedDatabase>;
+type ManagedAdbcTableFactory = AdbcTableFactoryWithPolicy<AdbcDatabase>;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -109,7 +110,7 @@ pub struct Adbc {
     /// for cleanup. ADBC drivers perform synchronous FFI calls during drop
     /// (e.g. closing network sessions) that must not run on the async runtime.
     factory: Option<ManagedAdbcTableFactory>,
-    pool: Weak<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: Weak<ADBCPool<AdbcDatabase>>,
     driver_name: String,
 }
 
@@ -396,6 +397,7 @@ impl AdbcFactory {
         // blocking execution. Use driver-level/connect-level timeouts where
         // the driver supports them for stricter cancellation.
         let entrypoint = driver_entrypoint(driver_name);
+        let source_driver_name = driver_name_owned.clone();
         let init_handle = tokio::task::spawn_blocking(move || -> Result<Arc<ADBCPool<_>>> {
             let mut driver = ManagedDriver::load_from_name(
                 &driver_location,
@@ -416,10 +418,11 @@ impl AdbcFactory {
                 .build()
             })?;
 
-            let mut pool_builder = AdbcConnectionPoolBuilder::new(db)
-                .with_max_size(pool_size)
-                .with_min_idle(pool_min_idle)
-                .with_join_push_down(JoinPushDown::AllowedFor(join_context));
+            let mut pool_builder =
+                AdbcConnectionPoolBuilder::new(AdbcDatabase::new(db, &source_driver_name))
+                    .with_max_size(pool_size)
+                    .with_min_idle(pool_min_idle)
+                    .with_join_push_down(JoinPushDown::AllowedFor(join_context));
 
             if let Some(conn_opts) = conn_options {
                 pool_builder = pool_builder.with_conn_options(conn_opts);
@@ -469,7 +472,7 @@ impl AdbcFactory {
 
 async fn enrich_with_bigquery_metadata_from_weak_pool(
     driver_name: &str,
-    pool: &Weak<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Weak<ADBCPool<AdbcDatabase>>,
     table_reference: &TableReference,
     provider: Arc<dyn TableProvider>,
 ) -> Arc<dyn TableProvider> {
@@ -486,7 +489,7 @@ async fn enrich_with_bigquery_metadata_from_weak_pool(
 
 pub(crate) async fn enrich_with_bigquery_metadata(
     driver_name: &str,
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     table_reference: &TableReference,
     provider: Arc<dyn TableProvider>,
 ) -> Arc<dyn TableProvider> {
@@ -514,7 +517,7 @@ pub(crate) async fn enrich_with_bigquery_metadata(
 }
 
 async fn bigquery_schema_metadata(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     table_reference: &TableReference,
 ) -> std::result::Result<
     (HashMap<String, String>, FieldMetadata),
@@ -596,7 +599,7 @@ async fn bigquery_schema_metadata(
 }
 
 async fn first_string_result(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     sql: String,
 ) -> std::result::Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
     let conn = Arc::clone(pool).connect().await?;
@@ -616,7 +619,7 @@ async fn first_string_result(
 }
 
 async fn string_column_results(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     sql: String,
     column_count: usize,
 ) -> std::result::Result<Vec<Vec<Option<String>>>, Box<dyn std::error::Error + Send + Sync>> {
