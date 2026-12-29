@@ -7749,7 +7749,8 @@ enum WriteShapeDecision {
     /// columns — the structural case.
     SerialSortColumns = 0,
     /// The write must produce one sequence of files for another reason (position
-    /// deletes, a curve-clustered promotion).
+    /// deletes, a curve-clustered promotion), or its policy allows one encoder
+    /// (`WritePolicy::max_shards`).
     SerialRequired = 1,
     /// The byte estimate produced fewer shards than the concurrency cap.
     SizeBounded = 2,
@@ -12412,7 +12413,7 @@ impl CayenneTableProvider {
             &HashSet::new(),
             Some((&self.get_current_snapshot_id(), &prepared.snapshot_id)),
         );
-        self.update_current_snapshot_id(&prepared.snapshot_id);
+        self.replace_current_snapshot_id(&prepared.snapshot_id, true);
         self.listing_table.store(prepared.listing_table);
         self.current_dir_generation.fetch_add(1, Ordering::Relaxed);
         self.current_sorted_snapshot.store(Arc::new(None));
@@ -20174,15 +20175,13 @@ impl CayenneTableProvider {
         // cancelled while they encode keeps them until they stop. No-op
         // (ungated) when no budget is installed (unit tests, embedders). See
         // `write_budget`.
-        let shard_count = self
-            .snapshot_shard_count(
-                target_partitions,
-                target_size_bytes,
-                estimated_bytes,
-                fan_out,
-            )
-            .min(max_shards.unwrap_or(usize::MAX))
-            .max(1);
+        let sized_shards = self.snapshot_shard_count(
+            target_partitions,
+            target_size_bytes,
+            estimated_bytes,
+            fan_out,
+        );
+        let shard_count = sized_shards.min(max_shards.unwrap_or(usize::MAX)).max(1);
         // `snapshot_write_concurrency` already clamps the fan-out to
         // `target_partitions`, so there is no second clamp here — one place owns
         // the rule. Permitting for that count is what keeps a
@@ -20331,6 +20330,18 @@ impl CayenneTableProvider {
                 });
                 config
             });
+        // Sizing the write, above and for its shard config, records the fan-out
+        // the table asks for. A policy that allows fewer encoders decides instead.
+        if shard_count < sized_shards {
+            self.record_write_shape(
+                shard_count,
+                if shard_count == 1 {
+                    WriteShapeDecision::SerialRequired
+                } else {
+                    WriteShapeDecision::ConcurrencyBounded
+                },
+            );
+        }
         // The permits the partitioned write's encoder budget did not take pay
         // for encoding, not for waiting on the object store: the sink releases
         // them once every encode shard has encoded its last file, before that
@@ -32177,7 +32188,7 @@ impl CayenneTableProvider {
                 }
                 Ok(false) => {
                     // Subset aborted (a concurrent delete of a file it picked, or a
-                    // replacement, say); the pass that follows picks again.
+                    // replacement, say); the next trigger picks again.
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::SubsetCurrent,
@@ -49322,6 +49333,7 @@ impl CayenneTableProvider {
     ///
     pub(crate) fn update_current_snapshot_id(&self, new_snapshot_id: &str) {
         self.replace_current_snapshot_id(new_snapshot_id, true);
+        self.reset_small_file_credits();
     }
 
     /// [`Self::update_current_snapshot_id`] for a compaction rewrite, which
@@ -49329,8 +49341,19 @@ impl CayenneTableProvider {
     /// as it is, so an append writing meanwhile commits into the new snapshot.
     fn update_current_snapshot_id_after_rewrite(&self, new_snapshot_id: &str) {
         self.replace_current_snapshot_id(new_snapshot_id, false);
+        self.reset_small_file_credits();
     }
 
+    /// Start the count of files a small-file pass is owed for afresh, for a new
+    /// current snapshot whose files are not those of the one before.
+    fn reset_small_file_credits(&self) {
+        self.new_files_since_last_compaction
+            .store(0, Ordering::Relaxed);
+        self.small_files_owing_no_pass.store(0, Ordering::Release);
+    }
+
+    /// Point this instance at `new_snapshot_id`. The small-file credits stay as
+    /// they are: an append's clone still holds the files they count.
     fn replace_current_snapshot_id(&self, new_snapshot_id: &str, new_lineage: bool) {
         self.spawn_lookup_index_reconcile();
         // [sound output_ordering] Any snapshot-id change invalidates the
@@ -49348,12 +49371,6 @@ impl CayenneTableProvider {
             }
         }
 
-        // Any snapshot rewrite (compaction, sort, etc.) means the "new files
-        // since last compaction" counter should be reset. The next accumulation
-        // phase starts from a clean slate.
-        self.new_files_since_last_compaction
-            .store(0, Ordering::Relaxed);
-        self.small_files_owing_no_pass.store(0, Ordering::Release);
         tracing::debug!(
             "Updated current snapshot ID for table {} to {}",
             self.table_metadata.table_name,
@@ -60725,6 +60742,7 @@ impl CayenneTableProvider {
     /// inline structural epoch, and then the staged file is discarded and the
     /// flush runs again under the re-acquired lock.
     async fn flush_inline_corpus(&self, locking: InlineFlushLocking) -> Result<InlineFlushOutcome> {
+        let began = Instant::now();
         let capture = match self.capture_inline_flush().await? {
             InlineFlushCaptured::Rows(capture) => capture,
             InlineFlushCaptured::NoRows(outcome) => return Ok(outcome),
@@ -60738,16 +60756,37 @@ impl CayenneTableProvider {
         // tombstone for one of its rows, or record its keys as inline in the
         // keyset the publish relabels.
         let release = owned_guard.is_some() && self.pk_deletion_strategy.is_position_based();
+        let log_times =
+            |outcome: &Result<InlineFlushOutcome>, encode: Duration, write_lock: Duration| {
+                if let Ok(outcome) = outcome {
+                    tracing::debug!(
+                        table = %self.table_metadata.table_name,
+                        rows = outcome.rows,
+                        entries = capture.entry_ids.len(),
+                        encode_ms = encode.as_millis(),
+                        write_lock_ms = write_lock.as_millis(),
+                        fence_ms = outcome.fence_held.as_millis(),
+                        encoded_under_lock = !release,
+                        "Checkpointed inlined rows"
+                    );
+                }
+            };
+        let encoding = Instant::now();
         if !release {
             let staged = self.encode_inline_flush(&capture).await?;
+            let encode = encoding.elapsed();
             let outcome = self.publish_inline_flush(staged, &capture).await;
+            let write_lock = began.elapsed();
             drop(owned_guard);
+            log_times(&outcome, encode, write_lock);
             return outcome;
         }
 
         drop(owned_guard);
         let staged = self.encode_inline_flush(&capture).await;
+        let encode = encoding.elapsed();
         let guard = self.write_lock_arc().lock_owned().await;
+        let locked = Instant::now();
         // The instance that writes now flushes these rows.
         if self.only_follows() {
             if let Ok(staged) = staged {
@@ -60768,7 +60807,9 @@ impl CayenneTableProvider {
         };
         if still_holds {
             let outcome = self.publish_inline_flush(staged, &capture).await;
+            let write_lock = locked.elapsed();
             drop(guard);
+            log_times(&outcome, encode, write_lock);
             return outcome;
         }
         tracing::debug!(
@@ -60862,9 +60903,9 @@ impl CayenneTableProvider {
             .await?;
         self.clear_flushed_inline_state(&capture);
         Ok(InlineFlushCaptured::NoRows(InlineFlushOutcome {
-            rows: 0,
             removed: true,
             partial: capture.partial,
+            ..InlineFlushOutcome::default()
         }))
     }
 
@@ -61368,21 +61409,23 @@ impl CayenneTableProvider {
         capture: &InlineFlushCapture,
     ) -> Result<InlineFlushOutcome> {
         let StagedInlineFlush { file, stats, rows } = staged;
-        match file {
+        let fence_held = match file {
             StagedInlineFlushFile::ProtectedSnapshot { snapshot_id } => {
                 self.publish_inline_flush_snapshot(&snapshot_id, capture)
-                    .await?;
+                    .await?
             }
             StagedInlineFlushFile::Staged {
                 staging_snapshot_id,
                 registration,
                 encoded_files,
             } => {
-                self.publish_inline_flush_staged(&staging_snapshot_id, &encoded_files, capture)
+                let fence_held = self
+                    .publish_inline_flush_staged(&staging_snapshot_id, &encoded_files, capture)
                     .await?;
                 drop(registration);
+                fence_held
             }
-        }
+        };
 
         self.queue_flushed_statistics(stats);
         // A flush can make a pass due that no later write would schedule: its
@@ -61393,6 +61436,7 @@ impl CayenneTableProvider {
             rows: u64::try_from(rows).unwrap_or(u64::MAX),
             removed: true,
             partial: capture.partial,
+            fence_held,
         })
     }
 
@@ -61443,11 +61487,12 @@ impl CayenneTableProvider {
     /// Publish a primary-key table's flush: one commit registers the new
     /// protected snapshot, names its files, and removes the captured entries
     /// and tombstones; the in-memory publish follows under the same fence.
+    /// Returns how long it held the fence.
     async fn publish_inline_flush_snapshot(
         &self,
         snapshot_id: &str,
         capture: &InlineFlushCapture,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         // After the flush these PKs live in the new file at `sequence_number`,
         // and a pending tombstone of one of them records that re-insert.
         let flushed_int64_pks = self.flushed_int64_pks(&capture.batches);
@@ -61472,6 +61517,7 @@ impl CayenneTableProvider {
             }
         };
         let _fence = self.listing_fence.write().await;
+        let fenced = Instant::now();
         let sequence_number = self.reserve_sequences_local(1).await?;
         let publication = InlineFlushPublication::begin(self);
         let committed = async {
@@ -61560,7 +61606,7 @@ impl CayenneTableProvider {
         // duplicate record. `write_lock` is held, so no other row is inline.
         self.flip_inlined_keyset_entries_to_file_unlocated();
         publication.published();
-        Ok(())
+        Ok(fenced.elapsed())
     }
 
     /// Publish a position-based table's flush into its current snapshot. The
@@ -61568,13 +61614,13 @@ impl CayenneTableProvider {
     /// a staged file is moved into the snapshot only after it, under a staging
     /// WAL naming those entries, so recovery finishes the move only when it
     /// committed. A file written at its final key is named in the same record
-    /// as the removal instead.
+    /// as the removal instead. Returns how long it held the listing fence.
     async fn publish_inline_flush_staged(
         &self,
         staging_snapshot_id: &str,
         encoded_files: &[(String, u64)],
         capture: &InlineFlushCapture,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         let table_id = self.table_metadata.table_id.clone();
         let final_key_directory = self
             .uncommitted_files
@@ -61627,6 +61673,7 @@ impl CayenneTableProvider {
         // rewrites the current snapshot already holds the visibility lock, and
         // the fence orders this publish with every other one.
         let fence = self.listing_fence.write().await;
+        let fenced = Instant::now();
         if self.get_current_snapshot_id() != target_snapshot_id
             || !self.inline_flush_file_commits_into(staging_snapshot_id, &target_snapshot_id)
         {
@@ -61820,8 +61867,9 @@ impl CayenneTableProvider {
                 "Failed to remove a published inline flush's staging directory; the next write's recovery removes it"
             );
         }
+        let fence_held = fenced.elapsed();
         drop(fence);
-        Ok(())
+        Ok(fence_held)
     }
 
     /// Discard a staged flush file that will not be published.
@@ -67546,8 +67594,8 @@ impl CayenneTableProvider {
         // 1. Appended to scan filters for file-level statistics pruning (Vortex should_prune)
         // 2. Wrapped as a physical FilterExec for row-level filtering
         let retention_keep_filter = if let Some(ref builder) = self.time_retention_filter_builder {
-            let filter = builder.keep_filter();
-            let filter = util::expr::simplify_expr(filter, &self.table_schema())?;
+            let filter = builder.keep_filter_for(&read_schema);
+            let filter = util::expr::simplify_expr(filter, &read_schema)?;
             Some(filter)
         } else {
             None
@@ -67706,6 +67754,13 @@ impl CayenneTableProvider {
         // own files.
         let protected_lookup_selection = lookup_selection.clone();
         let protected_pinned_lookup_index = pinned_lookup_index.clone();
+        // The time-retention filter goes above every branch, so a limit handed to one
+        // would count expired rows against it.
+        let scan_limit = if retention_keep_filter.is_some() {
+            None
+        } else {
+            limit
+        };
         // The file and protected-snapshot branches are wrapped in a key-deletion
         // filter built from this scan's captured deletions, which include CDC
         // deletes still held in the in-memory tier. A limit handed to those
@@ -67716,7 +67771,7 @@ impl CayenneTableProvider {
         // deletion state, which does not see the in-memory tier. Keep the limit
         // out of both branches whenever this scan applies a key-deletion filter;
         // the `GlobalLimitExec` below still applies it over live rows.
-        let branch_limit = if need_pk_deletion { None } else { limit };
+        let branch_limit = if need_pk_deletion { None } else { scan_limit };
         // One predicate cache view for the whole query: its main and protected
         // snapshot branches count as one use of each conjunct.
         let predicate_scan = super::predicate_cache::PredicateCacheScan::for_filters(
@@ -67801,7 +67856,7 @@ impl CayenneTableProvider {
                     state,
                     projection: effective_projection.as_ref(),
                     filters: scan_filters,
-                    limit,
+                    limit: scan_limit,
                     scan_config: scan_listing_config,
                     read_schema_override: Some(Arc::clone(&read_schema)),
                     file_statistics_schema: Arc::clone(&file_statistics_schema),
@@ -68768,6 +68823,8 @@ pub(crate) struct InlineFlushOutcome {
     /// Whether it left visible entries inline for another flush
     /// ([`InlineFlushCapture::partial`]).
     partial: bool,
+    /// How long the publish of its file held the listing fence, which scans wait for.
+    fence_held: Duration,
 }
 
 /// The inline corpus as an inline flush read it under `write_lock`.
@@ -118674,6 +118731,108 @@ mod tests {
                 .transaction_has_conflict(stage_seq, &began, &footprint, true, &write_set, current),
             "a transaction that planned against key 7's inline row must conflict once a \
              checkpoint has moved it into a file"
+        );
+    }
+
+    /// A transaction that supersedes an inline row and commits while a one-shard
+    /// checkpoint runs must leave one row for the key. The checkpoint writes the
+    /// inline rows it read to a file and then removes every inline tombstone. A
+    /// commit that published inside that window would lose its tombstone, and the
+    /// old row would stay live beside its replacement (#16903).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_transaction_commit_during_a_checkpoint_leaves_one_row_per_key() {
+        type CommitTask = tokio::task::JoinHandle<Result<crate::TransactionCommit>>;
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_sharded_cdc_upsert_table_with_cap(
+            "txn_commit_during_checkpoint",
+            ctx.runtime_env(),
+            1,
+            0,
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        apply_upsert_burst(&ctx, &provider, Arc::clone(&schema), &[(100, 1)]).await;
+        insert_batch_with_context(
+            &ctx,
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[7], &[1]),
+        )
+        .await;
+        let inline_rows: usize = provider
+            .read_inlined_batches()
+            .await
+            .expect("read the inline corpus")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(inline_rows, 1, "precondition: id 7 is in the inline corpus");
+
+        // Stage the upsert of id 7 before the checkpoint, so that only its commit
+        // can fall inside the checkpoint's window.
+        let txn = crate::CayenneTransaction::new();
+        let token = provider.transaction_write_token().await;
+        txn.register(
+            provider.table_id().to_owned(),
+            token.clone(),
+            provider.clone_for_write_operations(),
+        );
+        let staged = provider
+            .begin_staged_upsert_occ(
+                token,
+                single_batch_stream(id_value_batch(Arc::clone(&schema), &[7], &[2])),
+                1,
+            )
+            .await
+            .expect("stage the upsert of id 7");
+        txn.set_staged(provider.table_id(), staged);
+
+        // At `CkCapture` the checkpoint has read the inline corpus and its
+        // tombstones. Start the commit there and give it time to publish.
+        let txn = Arc::new(ParkingMutex::new(Some(txn)));
+        let commit_task: Arc<ParkingMutex<Option<CommitTask>>> = Arc::new(ParkingMutex::new(None));
+        {
+            let txn = Arc::clone(&txn);
+            let commit_task = Arc::clone(&commit_task);
+            *provider.test_mem_tier_step_hook.lock() = Some(Arc::new(move |step| {
+                let txn = (step == "CkCapture").then(|| txn.lock().take()).flatten();
+                let commit_task = Arc::clone(&commit_task);
+                Box::pin(async move {
+                    let Some(txn) = txn else { return };
+                    let task = tokio::spawn(async move { txn.commit().await });
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !task.is_finished() && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    *commit_task.lock() = Some(task);
+                })
+            }));
+        }
+        let checkpointed =
+            tokio::time::timeout(Duration::from_secs(60), provider.checkpoint_mem_tier())
+                .await
+                .expect("the checkpoint completes")
+                .expect("the checkpoint succeeds");
+        *provider.test_mem_tier_step_hook.lock() = None;
+        assert!(
+            checkpointed > 0,
+            "the checkpoint wrote the captured rows to a file"
+        );
+        let commit = commit_task
+            .lock()
+            .take()
+            .expect("the checkpoint reached `CkCapture` and started the commit");
+        let committed = match commit.await.expect("the commit task does not panic") {
+            Ok(_) => true,
+            Err(Error::WriteConflict { .. }) => false,
+            Err(other) => panic!("the commit succeeds or conflicts, got: {other}"),
+        };
+
+        let expected_id_7 = if committed { (7, 2) } else { (7, 1) };
+        assert_eq!(
+            scan_id_values(&provider).await,
+            vec![expected_id_7, (100, 1)],
+            "id 7 must have exactly one row: the upserted one if the commit succeeded, \
+             the old one if it conflicted"
         );
     }
 
