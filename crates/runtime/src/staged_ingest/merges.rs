@@ -221,8 +221,21 @@ impl Pause {
             .any(|until| now < until)
     }
 
-    fn after_fault(&mut self, now: Instant, lasts: Duration) {
-        let until = now + lasts.max(PAUSE_AFTER_FAULT);
+    /// After a merge taken at `taken`, which the writer waits for until
+    /// `claimed_until`.
+    fn after_merge(&mut self, asked: &Asked, taken: Instant, now: Instant, claimed_until: Instant) {
+        match asked {
+            Asked::Merged => self.after_commit(taken),
+            Asked::Failed(_) | Asked::Nothing | Asked::Unanswered(_) => {
+                self.after_fault(now, claimed_until);
+            }
+            Asked::Not | Asked::Overtaken | Asked::Unreachable(_) => {}
+        }
+    }
+
+    /// Until `until`, and at least for [`PAUSE_AFTER_FAULT`].
+    fn after_fault(&mut self, now: Instant, until: Instant) {
+        let until = until.max(now + PAUSE_AFTER_FAULT);
         self.fault = Some(Fault {
             at: now,
             until: self.fault.map_or(until, |fault| fault.until.max(until)),
@@ -375,7 +388,7 @@ impl Merger {
             };
             let taken = take(df, dataset, room).await;
             let now = Instant::now();
-            let fault = |lasts| self.pause(dataset, |pause| pause.after_fault(now, lasts));
+            let fault = |until| self.pause(dataset, |pause| pause.after_fault(now, until));
             let merge = match taken {
                 Ok(Some(merge)) => merge,
                 Ok(None) => {
@@ -384,7 +397,7 @@ impl Merger {
                 }
                 // The writer can have claimed files for an ask it answered too late.
                 Err(cause) => {
-                    fault(PAUSE_AFTER_FAULT);
+                    fault(now);
                     return (now, Asked::Unreachable(cause));
                 }
             };
@@ -393,24 +406,20 @@ impl Merger {
             let needs = match store.merge_needs(&merge) {
                 Ok(needs) => needs,
                 Err(error) => {
-                    fault(PAUSE_AFTER_FAULT);
+                    fault(now);
                     return (now, Asked::Failed(error.to_string()));
                 }
             };
             if !fits(room, needs, alone) {
-                fault(needs.claimed_for);
+                fault(now + needs.claimed_for);
                 return (now, Asked::Nothing);
             }
             (merge, needs, now, RunningMerge::start(&self.running, needs))
         };
         let asked = run_and_return(df, dataset, store, &merge).await;
         let now = Instant::now();
-        self.pause(dataset, |pause| match asked {
-            Asked::Merged => pause.after_commit(taken_at),
-            // The writer can wait for this merge for as long.
-            Asked::Failed(_) => pause.after_fault(now, needs.claimed_for),
-            Asked::Nothing | Asked::Unanswered(_) => pause.after_fault(now, PAUSE_AFTER_FAULT),
-            Asked::Not | Asked::Overtaken | Asked::Unreachable(_) => {}
+        self.pause(dataset, |pause| {
+            pause.after_merge(&asked, taken_at, now, taken_at + needs.claimed_for);
         });
         (taken_at, asked)
     }
@@ -581,15 +590,43 @@ mod tests {
         pause.after_commit(at(0));
         assert!(!pause.holds(at(4)), "more can be due after a commit");
 
-        pause.after_fault(at(10), Duration::from_mins(10));
-        pause.after_fault(at(20), Duration::ZERO);
+        pause.after_fault(at(10), at(610));
+        pause.after_fault(at(20), at(20));
         pause.after_commit(at(19));
         assert!(pause.holds(at(609)) && !pause.holds(at(610)));
         pause.after_commit(at(20));
         assert!(!pause.holds(at(21)));
 
-        pause.after_fault(at(700), Duration::ZERO);
+        pause.after_fault(at(700), at(700));
         assert!(pause.holds(at(729)) && !pause.holds(at(730)));
+    }
+
+    #[test]
+    fn a_merge_that_is_not_returned_pauses_until_its_claim_ends() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let cause = || "disk full".to_string();
+        let pause_after = |asked: &Asked, now| {
+            let mut pause = Pause::default();
+            pause.after_merge(asked, at(0), at(now), at(600));
+            pause.fault.map(|fault| fault.until)
+        };
+        for lost in [
+            Asked::Failed(cause()),
+            Asked::Unanswered(cause()),
+            Asked::Nothing,
+        ] {
+            assert_eq!(pause_after(&lost, 5), Some(at(600)), "{lost:?}");
+            assert_eq!(pause_after(&lost, 900), Some(at(930)), "{lost:?}");
+        }
+        for ended in [Asked::Merged, Asked::Overtaken] {
+            assert_eq!(pause_after(&ended, 5), None, "{ended:?}");
+        }
+
+        let merger = Merger::default();
+        merger.pause("orders", |pause| pause.after_fault(at(0), at(600)));
+        let holds = |dataset| merger.pause(dataset, |pause| pause.holds(at(1)));
+        assert!(holds("orders") && !holds("lines"));
     }
 
     #[test]
