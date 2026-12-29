@@ -338,10 +338,9 @@ impl ExtensionPlanner for IndexTableScanExtensionPlanner {
         let input = Arc::clone(&physical_inputs[0]);
         let mut indexes = index_table_scan_node.indexes.clone();
         if let Some(deferred) = session_state.config().get_extension::<DeferredIndexes>() {
+            // Keep the scan's schema check before any selection or cast,
+            // even when all index writes move downstream.
             indexes.retain(|index| !deferred.0.iter().any(|pending| Arc::ptr_eq(index, pending)));
-            if indexes.is_empty() {
-                return Ok(Some(input));
-            }
         }
         Ok(Some(Arc::new(IndexerExec::new(input, indexes))))
     }

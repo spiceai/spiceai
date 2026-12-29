@@ -1,5 +1,5 @@
 name: newest-by-time-file
-duration: 5s
+duration: 12s
 description: >
   A keyed append can commit data before the file-backed text index commits.
   Reopen a nonempty index at the previous version to model this split, then
@@ -109,6 +109,8 @@ steps:
             columns:
               - name: body
                 full_text_search: { enabled: true, row_id: [id, region], index_store: file, index_directory: '${sources.src.path}/second' }
+  - assert-log: { count: { 'Loaded [0-9]+ rows .* for dataset legacy in': 2 } }
+    eventually: 30s
   - query: SELECT arrow_typeof(id), ts, body FROM legacy
     expect: { rows: [['Timestamp(µs)', '1900000100', 'apple']] }
   - query: SELECT ts, body FROM text_search(legacy, 'apple')
@@ -185,6 +187,11 @@ steps:
   # A one-off projection cannot recreate the terms it omits. It must leave
   # the stored rows and both of their searchable bodies in place.
   - refresh: { dataset: docs, refresh-sql: "SELECT id, ts FROM docs" }
+  - *data
+  - *apple
+  - *peach
+  # All row-ID fields are present, but the text is still absent.
+  - refresh: { dataset: docs, refresh-sql: "SELECT id, ts, region FROM docs" }
   - *data
   - *apple
   - *peach
