@@ -1737,6 +1737,11 @@ jobs:
           dockerhub-oidc-connection-id: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
           hf-token: ${{ secrets.SPICE_SECRET_HF_TOKEN }}
 
+      # The Oracle scripts are `long`, so the shards above never run them.
+      - name: Install the Oracle client
+        if: ${{ matrix.changed && steps.changed.outputs.passing != '' }}
+        uses: $/.github/actions/setup-oracle-odpi
+
       - name: Check harness rejects incorrect answers
         if: ${{ matrix.changed }}
         run: |
