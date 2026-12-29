@@ -259,6 +259,10 @@ impl QueryBuilder {
             query_execution_duration_secs: None,
             rows_produced: 0,
             results_cache_hit: None,
+            writes: None,
+            sql: Some(Arc::clone(match &self.method {
+                SqlOrPlan::Sql(sql) | SqlOrPlan::Plan(_, sql) => sql,
+            })),
             is_accelerated: None,
             error_message: None,
             error_code: None,
