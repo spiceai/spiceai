@@ -38,6 +38,7 @@ use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::file_sink_config::FileSinkConfig;
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::source::DataSourceExec;
+use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_expr::dml::InsertOp;
 use datafusion_physical_expr::LexRequirement;
@@ -70,10 +71,11 @@ use vortex::file::Footer;
 use vortex::file::MAX_POSTSCRIPT_SIZE;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
+use vortex::file::VortexFile;
 use vortex::file::WriteStrategyBuilder;
-use vortex::io::object_store::ObjectStoreReadAt;
-use vortex::io::session::RuntimeSessionExt;
+use vortex::io::InstrumentedReadAt;
 use vortex::layout::LayoutStrategy;
+use vortex::metrics::{DefaultMetricsRegistry, Label, MetricsRegistry};
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::session::VortexSession;
@@ -83,6 +85,7 @@ use super::access_plan::VortexRuntimeAccessPlanProvider;
 use super::cache::CachedVortexMetadata;
 use super::cache::cache_footer;
 use super::encode_lease::EncodeLease;
+use super::reader::{DefaultVortexReaderFactory, VortexReaderFactory as _, object_store_reader};
 use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
@@ -343,6 +346,7 @@ pub struct WriteShardConfig {
 /// Vortex implementation of a `DataFusion` [`FileFormat`].
 #[derive(Clone)]
 pub struct VortexFormat {
+    expected_etags: bool,
     session: VortexSession,
     opts: VortexTableOptions,
     access_plan_provider: Option<Arc<dyn VortexAccessPlanProvider>>,
@@ -562,6 +566,7 @@ impl VortexFormat {
         Self {
             session,
             opts,
+            expected_etags: false,
             access_plan_provider: None,
             runtime_access_plan_provider: None,
             write_observer: None,
@@ -607,11 +612,12 @@ impl VortexFormat {
         {
             return Ok(cached.footer().clone());
         }
-        let reader = Arc::new(ObjectStoreReadAt::new(
+        let reader = object_store_reader(
             Arc::clone(store),
-            object.location.clone(),
-            self.session.handle(),
-        ));
+            object,
+            &self.session,
+            self.expected_etags,
+        );
         let file = self
             .session
             .open_options()
@@ -739,6 +745,14 @@ impl VortexFormat {
         }
     }
 
+    /// Cache and require writer `ETag`s for manifests that record them.
+    /// A listing reports the current `ETag` and supplies no such expectation.
+    #[must_use]
+    pub fn with_expected_etags(mut self, enabled: bool) -> Self {
+        self.expected_etags = enabled;
+        self
+    }
+
     /// Creates a format that attaches access plans and adjusts footer-derived
     /// statistics using the provided provider.
     #[must_use]
@@ -769,6 +783,38 @@ impl VortexFormat {
     #[must_use]
     pub fn session(&self) -> &VortexSession {
         &self.session
+    }
+
+    /// Opens `object`, one of this format's files in `store`, as a scan opens it: at its
+    /// recorded size (no `HEAD`), from the footer `runtime_env` caches for it, and through
+    /// this format's segment cache. `object_store_url` must be the URL that scans of `store`
+    /// use, so that the two share cached footers and segments.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened.
+    pub async fn open_file(
+        &self,
+        runtime_env: &RuntimeEnv,
+        store: &Arc<dyn ObjectStore>,
+        object_store_url: &ObjectStoreUrl,
+        object: &ObjectMeta,
+    ) -> DFResult<VortexFile> {
+        let reader = DefaultVortexReaderFactory::new(Arc::clone(store), self.expected_etags)
+            .create_reader(object, &self.session)?;
+        let metrics: Arc<dyn MetricsRegistry> = Arc::new(DefaultMetricsRegistry::default());
+        let reader =
+            InstrumentedReadAt::new_with_labels(reader, metrics.as_ref(), Vec::<Label>::new());
+        super::opener::open_vortex_file(
+            &self.session,
+            reader,
+            &PartitionedFile::from(object.clone()),
+            &metrics,
+            Vec::new(),
+            self.segment_cache.as_ref(),
+            &Arc::from(object_store_url.as_str()),
+            Some(&runtime_env.cache_manager.get_file_metadata_cache()),
+        )
+        .await
     }
 
     /// `statistics` of the file `object`, adjusted by this format's access plan
@@ -858,11 +904,7 @@ impl VortexFormat {
                 if let Some(attested) = cached {
                     return Ok(attested);
                 }
-                let reader = Arc::new(ObjectStoreReadAt::new(
-                    store,
-                    object.location.clone(),
-                    session.handle(),
-                ));
+                let reader = object_store_reader(store, &object, &session, self.expected_etags);
                 let vxf = session
                     .open_options()
                     .with_initial_read_size(footer_initial_read_size)
@@ -1165,6 +1207,7 @@ impl FileFormat for VortexFormat {
                 let store = Arc::clone(store);
                 let session = self.session.clone();
                 let opts = self.opts.clone();
+                let expected_etags = self.expected_etags;
                 let cache = Arc::clone(&file_metadata_cache);
 
                 SpawnedTask::spawn(async move {
@@ -1183,11 +1226,7 @@ impl FileFormat for VortexFormat {
                     }
 
                     // Not cached or invalid - open the file
-                    let reader = Arc::new(ObjectStoreReadAt::new(
-                        store,
-                        object.location.clone(),
-                        session.handle(),
-                    ));
+                    let reader = object_store_reader(store, &object, &session, expected_etags);
 
                     let vxf = session
                         .open_options()
@@ -1243,6 +1282,7 @@ impl FileFormat for VortexFormat {
         let opts = self.opts.clone();
         let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
 
+        let expected_etags = self.expected_etags;
         let statistics = SpawnedTask::spawn(async move {
             // The cached footer, if any; otherwise open the file and cache it.
             let cached = file_metadata_cache
@@ -1260,11 +1300,7 @@ impl FileFormat for VortexFormat {
             if let Some(statistics) = cached {
                 return statistics;
             }
-            let reader = Arc::new(ObjectStoreReadAt::new(
-                store,
-                object.location.clone(),
-                session.handle(),
-            ));
+            let reader = object_store_reader(store, &object, &session, expected_etags);
             let vxf = session
                 .open_options()
                 .with_initial_read_size(opts.footer_initial_read_size_bytes)
@@ -1367,6 +1403,7 @@ impl FileFormat for VortexFormat {
             conf,
             schema,
             FileWriterConfig {
+                expected_etags: self.expected_etags,
                 session: self.session.clone(),
                 strategy: self.write_strategy.clone(),
                 upload: self.file_upload,
@@ -1387,6 +1424,7 @@ impl FileFormat for VortexFormat {
             .with_projection_pushdown(self.opts.projection_pushdown)
             .with_scan_concurrency(self.opts.scan_concurrency);
 
+        source.expected_etags = self.expected_etags;
         if let Some(segment_cache) = self.segment_cache.clone() {
             source = source.with_segment_cache(segment_cache);
         }

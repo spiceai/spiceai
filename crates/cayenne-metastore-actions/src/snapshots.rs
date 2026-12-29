@@ -20,12 +20,13 @@ limitations under the License.
 //! A query captures a live snapshot and may resolve its manifest (each file's
 //! entry and the commit-sequence range the snapshot tags it with) for up to the
 //! retention T. So the state keeps a snapshot a record replaces until the sweep
-//! forgets it (`ForgetSnapshots`). A compaction carries most files into its new
+//! forgets it (`ForgetSnapshots`), or forgets a retired file it names
+//! (`ForgetRetired`), with the snapshots resolving through it. A compaction carries most files into its new
 //! snapshot and stamps one merged range on all of them, so a replaced snapshot
 //! differs from its successor mostly in one range: the state keeps it as a
 //! [`SnapshotDelta`] instead of a full manifest.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -84,6 +85,7 @@ fn same_file(a: &FileEntry, b: &FileEntry) -> bool {
         min_seq: _,
         max_seq: _,
         digest,
+        e_tag,
         stats,
         partition,
         // Never stored with an entry.
@@ -93,6 +95,7 @@ fn same_file(a: &FileEntry, b: &FileEntry) -> bool {
         && *rows == b.rows
         && *size == b.size
         && *digest == b.digest
+        && *e_tag == b.e_tag
         && *stats == b.stats
         && *partition == b.partition
 }
@@ -425,25 +428,33 @@ impl TableState {
     /// The kept replaced snapshots outside `selected` whose chain of
     /// successors passes through a snapshot in it.
     pub(crate) fn resolving_through(&self, selected: &BTreeSet<&str>) -> Vec<Arc<str>> {
-        self.replaced
-            .iter()
-            .filter(|(id, _)| !selected.contains(id.as_ref()))
-            .filter(|(_, delta)| {
-                let mut at = Some(delta.successor.as_ref());
-                // A chain visits each replaced snapshot at most once.
-                for _ in 0..=self.replaced.len() {
-                    let Some(snapshot) = at else {
-                        return false;
-                    };
-                    if selected.contains(snapshot) {
-                        return true;
-                    }
-                    at = self.replaced.get(snapshot).map(|d| d.successor.as_ref());
-                }
-                false
-            })
-            .map(|(id, _)| Arc::clone(id))
+        self.resolving_into(selected.iter().copied())
+            .into_iter()
+            .filter(|id| !selected.contains(id.as_ref()))
             .collect()
+    }
+
+    /// The kept replaced snapshots whose chain of successors reaches one of
+    /// `to`, found by walking back from `to` through an index of each
+    /// snapshot's predecessors, so each is visited once.
+    fn resolving_into<'a>(&'a self, to: impl IntoIterator<Item = &'a str>) -> BTreeSet<Arc<str>> {
+        let mut predecessors: HashMap<&str, Vec<&Arc<str>>> = HashMap::new();
+        for (id, delta) in &self.replaced {
+            predecessors
+                .entry(delta.successor.as_ref())
+                .or_default()
+                .push(id);
+        }
+        let mut reached = BTreeSet::new();
+        let mut queue: Vec<&str> = to.into_iter().collect();
+        while let Some(snapshot) = queue.pop() {
+            for &id in predecessors.get(snapshot).into_iter().flatten() {
+                if reached.insert(Arc::clone(id)) {
+                    queue.push(id.as_ref());
+                }
+            }
+        }
+        reached
     }
 
     /// Drops `snapshot`'s rows.
@@ -578,41 +589,48 @@ impl TableState {
             .filter(|s| self.replaced.contains_key(*s))
             .map(Arc::from)
             .collect();
-        loop {
-            let more: Vec<Arc<str>> = self
-                .replaced
-                .iter()
-                .filter(|(id, delta)| !gone.contains(*id) && gone.contains(&delta.successor))
-                .map(|(id, _)| Arc::clone(id))
-                .collect();
-            if more.is_empty() {
-                break;
-            }
-            gone.extend(more);
-        }
+        let through = self.resolving_into(gone.iter().map(AsRef::as_ref));
+        gone.extend(through);
         for id in gone {
             self.replaced.remove(&id);
             self.drop_rows(&id);
         }
     }
 
-    /// Takes forgotten retired files out of every delta: a retired file is
-    /// live nowhere, so no delta resolves to it through a successor.
-    pub(crate) fn forget_in_deltas(&mut self, forgotten: &BTreeSet<&str>) {
-        let touched: Vec<Arc<str>> = self
-            .replaced
+    /// Forgets every kept snapshot whose delta names a forgotten retired file,
+    /// with the snapshots that resolve through it: without that file it no
+    /// longer resolves to the manifest it had, and a retired file is live
+    /// nowhere, so no other delta resolves to it.
+    pub(crate) fn forget_naming(&mut self, forgotten: &BTreeSet<&str>) {
+        let naming: Vec<Arc<str>> = self.naming(forgotten).collect();
+        self.forget_snapshots(naming.iter().map(AsRef::as_ref));
+    }
+
+    /// The kept snapshots whose deltas name one of `forgotten`, probing
+    /// the smaller of each delta's files and `forgotten`.
+    fn naming<'a>(&'a self, forgotten: &'a BTreeSet<&str>) -> impl Iterator<Item = Arc<str>> + 'a {
+        self.replaced
             .iter()
-            .filter(|(_, delta)| forgotten.iter().any(|path| delta.own.contains_key(*path)))
-            .map(|(id, _)| Arc::clone(id))
-            .collect();
-        for id in touched {
-            if let Some(delta) = self.replaced.get_mut(&id) {
-                let own = &mut Arc::make_mut(delta).own;
-                for path in forgotten {
-                    own.remove(*path);
+            .filter(|(_, delta)| {
+                if delta.own.len() < forgotten.len() {
+                    delta
+                        .own
+                        .keys()
+                        .any(|path| forgotten.contains(path.as_ref()))
+                } else {
+                    forgotten.iter().any(|path| delta.own.contains_key(*path))
                 }
-            }
-        }
+            })
+            .map(|(id, _)| Arc::clone(id))
+    }
+
+    /// The kept snapshots [`Self::forget_naming`] would forget for
+    /// `forgotten`: those naming a file, and those resolving through them.
+    pub(crate) fn forgotten_with(&self, forgotten: &BTreeSet<&str>) -> BTreeSet<Arc<str>> {
+        let naming: BTreeSet<Arc<str>> = self.naming(forgotten).collect();
+        let selected: BTreeSet<&str> = naming.iter().map(AsRef::as_ref).collect();
+        let through = self.resolving_through(&selected);
+        naming.into_iter().chain(through).collect()
     }
 }
 
@@ -725,6 +743,8 @@ mod tests {
 
     thread_local! {
         static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Replaces in place refused because a protected snapshot names an input.
+        static REPLACES_REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Joined runs compared whose first record carried files.
         static JOINED_CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Rollbacks refused because the snapshot names a retired file.
@@ -1034,6 +1054,69 @@ mod tests {
                     commit(&mut state, actions);
                     oracle.live.get_mut(&current).expect("live").remove(&path);
                 }
+                // Compact in place: two or more of the current snapshot's files
+                // leave it and one merged file joins it; every other entry stays.
+                // Only files no protected snapshot names can be inputs: a replace
+                // of one is refused and changes nothing.
+                5 if files.len() >= 2 && rng.below(2) == 0 => {
+                    let protected: BTreeSet<&String> = oracle
+                        .groups
+                        .iter()
+                        .filter(|group| **group != current)
+                        .filter_map(|group| oracle.live.get(group))
+                        .flat_map(Files::keys)
+                        .collect();
+                    let free: Vec<String> = files
+                        .keys()
+                        .filter(|path| !protected.contains(path))
+                        .cloned()
+                        .collect();
+                    if free.len() < 2 {
+                        let unchanged = state.clone();
+                        let inputs: Vec<String> = files.keys().take(2).cloned().collect();
+                        let refused = state.apply(&Record {
+                            actions: vec![Action::new(Kind::ReplaceFiles(p::ReplaceFiles {
+                                table_id: TABLE.into(),
+                                snapshot_id: current.clone(),
+                                inputs,
+                                outputs: vec![entry(&format!("f{next_file}"), seq)],
+                                applied_deletes: Vec::new(),
+                            }))],
+                            committed_unix_ms: 0,
+                        });
+                        assert!(
+                            matches!(&refused, Err(crate::state::ApplyError::Lost { guard, .. })
+                                if guard.starts_with("protected snapshot ")),
+                            "a replace of a protected snapshot's file loses: {refused:?}"
+                        );
+                        assert_eq!(state, unchanged, "a refused replace changes nothing");
+                        REPLACES_REFUSED.with(|c| c.set(c.get() + 1));
+                        continue;
+                    }
+                    let take = 2 + rng.below(free.len() - 1);
+                    let inputs: Vec<String> = free.into_iter().take(take).collect();
+                    let min = inputs.iter().map(|p| files[p].min_seq).min().expect("some");
+                    let max = inputs.iter().map(|p| files[p].max_seq).max().expect("some");
+                    let path = format!("f{next_file}");
+                    next_file += 1;
+                    let mut merged = entry(&path, min);
+                    merged.max_seq = max;
+                    commit(
+                        &mut state,
+                        vec![Action::new(Kind::ReplaceFiles(p::ReplaceFiles {
+                            table_id: TABLE.into(),
+                            snapshot_id: current.clone(),
+                            inputs: inputs.clone(),
+                            outputs: vec![merged.clone()],
+                            applied_deletes: Vec::new(),
+                        }))],
+                    );
+                    let live = oracle.live.get_mut(&current).expect("live");
+                    for input in &inputs {
+                        live.remove(input);
+                    }
+                    live.insert(path, merged);
+                }
                 // Compact: merge two files, carry the rest with one stamped range,
                 // or restat: a new snapshot with one entry changed.
                 5 | 6 if files.len() >= 2 => {
@@ -1134,7 +1217,7 @@ mod tests {
                     let names_retired = oracle.replaced[&snapshot]
                         .0
                         .keys()
-                        .any(|path| retired.contains(path));
+                        .any(|path| retired.contains_key(path));
                     match outcome {
                         Ok(()) => {
                             assert!(
@@ -1212,7 +1295,7 @@ mod tests {
                             committed_unix_ms: 0,
                         },
                     );
-                    let names_retired = files.keys().any(|path| retired.contains(path));
+                    let names_retired = files.keys().any(|path| retired.contains_key(path));
                     match outcome {
                         Ok(()) if variant == 2 => {
                             assert!(
@@ -1310,7 +1393,7 @@ mod tests {
                     let names_retired = oracle.replaced[&snapshot]
                         .0
                         .keys()
-                        .any(|path| state.tables[TABLE].retired.contains(path));
+                        .any(|path| state.tables[TABLE].retired.contains_key(path));
                     let outcome = apply(
                         &mut state,
                         &Record {
@@ -1351,7 +1434,7 @@ mod tests {
                 _ => {
                     let forget: Vec<String> = state.tables[TABLE]
                         .retired
-                        .iter()
+                        .keys()
                         .filter(|_| rng.below(2) == 0)
                         .cloned()
                         .collect();
@@ -1361,7 +1444,7 @@ mod tests {
                         .filter(|_| rng.below(3) == 0)
                         .cloned()
                         .collect();
-                    loop {
+                    let cascade = |gone: &mut BTreeSet<String>| loop {
                         let more: Vec<String> = oracle
                             .replaced
                             .iter()
@@ -1372,8 +1455,20 @@ mod tests {
                             break;
                         }
                         gone.extend(more);
-                    }
+                    };
+                    cascade(&mut gone);
                     let listed: Vec<String> = gone.iter().cloned().collect();
+                    // The record lists only the due snapshots; `apply` also
+                    // forgets each kept snapshot whose manifest names a
+                    // forgotten file, with those resolving through it.
+                    gone.extend(
+                        oracle
+                            .replaced
+                            .iter()
+                            .filter(|(_, (files, _))| forget.iter().any(|f| files.contains_key(f)))
+                            .map(|(s, _)| s.clone()),
+                    );
+                    cascade(&mut gone);
                     commit(
                         &mut state,
                         vec![
@@ -1386,9 +1481,6 @@ mod tests {
                     );
                     oracle.replaced.retain(|s, _| !gone.contains(s));
                     oracle.generations.retain(|s, _| !gone.contains(s));
-                    for (files, _) in oracle.replaced.values_mut() {
-                        files.retain(|path, _| !forget.contains(path));
-                    }
                 }
             }
             check(&state, &oracle, seed, step);
@@ -1427,8 +1519,13 @@ mod tests {
         assert!(reused > 0, "no state reused a page");
         let refusals = REFUSED_ROLLBACKS.with(std::cell::Cell::get);
         assert!(refusals > 0, "no rollback was refused for a retired file");
+        let replaces_refused = REPLACES_REFUSED.with(std::cell::Cell::get);
+        assert!(
+            replaces_refused > 0,
+            "no replace in place met a protected snapshot's file"
+        );
         eprintln!(
-            "{seeds} seeds, {revived} replaced snapshots made live again, {refusals} rollbacks refused, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
+            "{seeds} seeds, {revived} replaced snapshots made live again, {refusals} rollbacks refused, {replaces_refused} replaces refused for a protected file, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
         );
     }
 
@@ -1745,6 +1842,7 @@ mod tests {
     #[test]
     fn a_replaced_snapshot_keeps_its_own_files_without_statistics() {
         let with_stats = |path: &str, seq: i64| FileEntry {
+            e_tag: Some(format!("etag-{path}")),
             stats: Some(p::RecordedStats {
                 blob: prost::bytes::Bytes::from(format!("stats-{path}")),
                 schema: 7,
@@ -1800,6 +1898,16 @@ mod tests {
             s2.values().all(|e| e.stats.is_some()),
             "the live snapshot keeps every file's statistics"
         );
+        assert_eq!(s1["b"].e_tag.as_deref(), Some("etag-b"));
+        assert_eq!(s2["b"].e_tag, s1["b"].e_tag);
+        assert!(!super::same_file(
+            &s2["b"],
+            &FileEntry {
+                e_tag: None,
+                ..with_stats("b", 2)
+            }
+        ));
+        assert_replays(&state);
         // Everything else about a is kept.
         assert_eq!(
             *s1["a"],
@@ -1874,7 +1982,7 @@ mod tests {
         let all: Vec<String> = table.replaced.keys().map(ToString::to_string).collect();
         commit(&mut state, vec![by_snapshot(Kind::ForgetSnapshots, &all)]);
         assert!(state.tables[TABLE].replaced.is_empty());
-        let retired: Vec<String> = state.tables[TABLE].retired.iter().cloned().collect();
+        let retired: Vec<String> = state.tables[TABLE].retired.keys().cloned().collect();
         commit(
             &mut state,
             vec![Action::new(Kind::ForgetRetired(p::FileKeys {
@@ -2091,6 +2199,254 @@ mod tests {
         assert!(table.replaced.is_empty(), "s0 resolved through s1");
         assert_eq!(table.snapshot_manifest("s0"), None);
         assert_eq!(table.snapshot_manifest("s1"), None);
+    }
+
+    /// A retired file forgotten before the replaced snapshots naming it takes
+    /// them, and those resolving through them, with it: a kept snapshot
+    /// always resolves to the manifest it had.
+    #[test]
+    fn forgetting_a_retired_file_forgets_the_snapshots_naming_it() {
+        let mut state = DatasetState::default();
+        snapshots_s0_s1_s2(&mut state, vec![entry("b", 2), entry("c", 3)]);
+        let retired: Vec<&str> = state.tables[TABLE]
+            .retired
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            retired,
+            ["a", "b"],
+            "precondition: s0 and s1 retired a and b"
+        );
+
+        let mut only_a = state.clone();
+        commit(
+            &mut only_a,
+            vec![Action::new(Kind::ForgetRetired(p::FileKeys {
+                table_id: TABLE.into(),
+                keys: vec!["a".into()],
+            }))],
+        );
+        let table = &only_a.tables[TABLE];
+        assert_eq!(table.snapshot_manifest("s0"), None, "s0 named a");
+        let s1: Vec<String> = table
+            .snapshot_manifest("s1")
+            .expect("s1 names no forgotten file")
+            .into_keys()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(s1, ["b", "c"]);
+        assert_replays(&only_a);
+
+        commit(
+            &mut state,
+            vec![Action::new(Kind::ForgetRetired(p::FileKeys {
+                table_id: TABLE.into(),
+                keys: vec!["b".into()],
+            }))],
+        );
+        let table = &state.tables[TABLE];
+        assert_eq!(table.snapshot_manifest("s1"), None, "s1 named b");
+        assert_eq!(
+            table.snapshot_manifest("s0"),
+            None,
+            "s0 resolved through s1"
+        );
+        assert!(table.replaced.is_empty());
+        assert_replays(&state);
+    }
+
+    /// A record that changes a replaced snapshot, or makes it live, and also
+    /// forgets a retired file that snapshot names is refused, in either order:
+    /// the forget would drop the snapshot the record changes, or keep it
+    /// without the file. A record whose other actions touch no snapshot the
+    /// forget drops applies.
+    #[test]
+    fn a_record_that_changes_a_snapshot_does_not_forget_a_file_it_names() {
+        let mut state = DatasetState::default();
+        snapshots_s0_s1_s2(&mut state, vec![entry("b", 2), entry("c", 3)]);
+        let forget = |key: &str| {
+            Action::new(Kind::ForgetRetired(p::FileKeys {
+                table_id: TABLE.into(),
+                keys: vec![key.into()],
+            }))
+        };
+        let protect = |snapshot: &str| {
+            Action::new(Kind::SetGroup(p::SetGroup {
+                table_id: TABLE.into(),
+                snapshot_id: snapshot.into(),
+                seq: 1,
+            }))
+        };
+        let refused = |actions: Vec<Action>, snapshot: &str| {
+            let mut tried = state.clone();
+            let result = tried.apply(&Record {
+                actions,
+                committed_unix_ms: 0,
+            });
+            let expected =
+                format!("snapshot {snapshot}, which the record changes, names no file it forgets");
+            assert!(
+                matches!(&result, Err(crate::ApplyError::Guard { action: "ForgetRetired", guard, .. })
+                    if *guard == expected),
+                "{result:?}"
+            );
+        };
+        // s1 names b; s0 resolves through s1.
+        refused(vec![protect("s1"), forget("b")], "s1");
+        refused(vec![forget("b"), protect("s1")], "s1");
+        refused(vec![protect("s0"), forget("b")], "s0");
+        refused(
+            vec![add("s1", vec![entry("b", 2)], true), forget("b")],
+            "s1",
+        );
+        refused(
+            vec![forget("b"), add("s0", vec![entry("e", 5)], false)],
+            "s0",
+        );
+        // A delta the record sets names b, or resolves through one the forget
+        // drops.
+        let delta = |snapshot: &str, successor: &str, own: Vec<FileEntry>| {
+            Action::new(Kind::SetSnapshotDelta(p::SnapshotDelta {
+                table_id: TABLE.into(),
+                snapshot_id: snapshot.into(),
+                successor: successor.into(),
+                own,
+                generation: 9,
+                ..p::SnapshotDelta::default()
+            }))
+        };
+        refused(
+            vec![delta("x", "s2", vec![entry("b", 2)]), forget("b")],
+            "x",
+        );
+        refused(
+            vec![forget("b"), delta("x", "s2", vec![entry("b", 2)])],
+            "x",
+        );
+        refused(vec![delta("x", "s1", Vec::new()), forget("b")], "x");
+        // A file the record itself retires counts as retired for the guard.
+        let retire = Action::new(Kind::RetireFiles(p::RetiredFiles {
+            table_id: TABLE.into(),
+            files: vec![p::RetiredFile {
+                key: "z".into(),
+                size: 9,
+            }],
+        }));
+        refused(
+            vec![retire, forget("z"), delta("x", "s2", vec![entry("z", 9)])],
+            "x",
+        );
+
+        // Forgetting a drops s0 alone, so changing the current snapshot and
+        // forgetting it in one record applies.
+        let mut applied = state.clone();
+        applied
+            .apply(&Record {
+                actions: vec![add("s2", vec![entry("e", 5)], false), forget("a")],
+                committed_unix_ms: 0,
+            })
+            .expect("s2 names no forgotten file");
+        let table = &applied.tables[TABLE];
+        assert_eq!(table.snapshot_manifest("s0"), None);
+        let names_of = |snapshot: &str| -> Vec<String> {
+            applied.tables[TABLE]
+                .snapshot_manifest(snapshot)
+                .expect("resolves")
+                .into_keys()
+                .map(|p| p.to_string())
+                .collect()
+        };
+        assert_eq!(names_of("s1"), ["b", "c"]);
+        assert_eq!(names_of("s2"), ["c", "d", "e"]);
+        assert_replays(&applied);
+    }
+
+    /// A chain of replaced snapshots, each kept as a delta from the next and
+    /// naming the one file the next dropped, as a table replaced many times
+    /// keeps them: forgetting file `j` forgets `c0` to `cj` (`cj` names it, and
+    /// every older one resolves through `cj`) and keeps every newer one with
+    /// the files it was built with.
+    #[test]
+    fn forgetting_a_file_of_a_chain_forgets_exactly_the_snapshots_resolving_through_it() {
+        const CHAIN: usize = 40;
+        const LIVE: usize = 3;
+        let file = |k: usize| format!("f{k:03}");
+        let built = |k: usize| -> Vec<String> { (k..k + LIVE).map(file).collect() };
+        let entries = |k: usize| -> Vec<FileEntry> {
+            (k..k + LIVE)
+                .map(|i| entry(&file(i), i64::try_from(i).expect("fits") + 1))
+                .collect()
+        };
+        let mut chain = DatasetState::default();
+        commit(
+            &mut chain,
+            vec![Action::new(Kind::CreateTable(CreateTable {
+                table_id: TABLE.into(),
+                name: TABLE.into(),
+                path: "data".into(),
+                current_snapshot_id: "c0".into(),
+                ..CreateTable::default()
+            }))],
+        );
+        commit(&mut chain, vec![add("c0", entries(0), false)]);
+        for k in 1..=CHAIN {
+            let id = format!("c{k}");
+            commit(
+                &mut chain,
+                vec![add(&id, entries(k), false), set_current(&id)],
+            );
+        }
+        let table = &chain.tables[TABLE];
+        let replaced: BTreeSet<String> = table.replaced.keys().map(ToString::to_string).collect();
+        let expected: BTreeSet<String> = (0..CHAIN).map(|k| format!("c{k}")).collect();
+        assert_eq!(
+            replaced, expected,
+            "precondition: c0 to c39 are kept replaced"
+        );
+        let retired: BTreeSet<&str> = table.retired.keys().map(String::as_str).collect();
+        let expected: Vec<String> = (0..CHAIN).map(file).collect();
+        assert_eq!(
+            retired,
+            expected.iter().map(String::as_str).collect(),
+            "precondition: each replacement retired the file it dropped"
+        );
+
+        for j in [0, 1, CHAIN / 2, CHAIN - 2, CHAIN - 1] {
+            let mut state = chain.clone();
+            commit(
+                &mut state,
+                vec![Action::new(Kind::ForgetRetired(p::FileKeys {
+                    table_id: TABLE.into(),
+                    keys: vec![file(j)],
+                }))],
+            );
+            let table = &state.tables[TABLE];
+            let kept: BTreeSet<String> = table.replaced.keys().map(ToString::to_string).collect();
+            let expected: BTreeSet<String> = (j + 1..CHAIN).map(|k| format!("c{k}")).collect();
+            assert_eq!(
+                kept,
+                expected,
+                "forgetting {} keeps exactly the newer snapshots",
+                file(j)
+            );
+            for k in 0..=j {
+                assert_eq!(
+                    table.snapshot_manifest(&format!("c{k}")),
+                    None,
+                    "forgetting {} forgets c{k}",
+                    file(j)
+                );
+            }
+            for k in j + 1..=CHAIN {
+                let paths: Vec<String> = names(&state, &format!("c{k}"))
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect();
+                assert_eq!(paths, built(k), "c{k} keeps the files it was built with");
+            }
+            assert_replays(&state);
+        }
     }
 
     /// A state rebuilt from its checkpoint equals it.

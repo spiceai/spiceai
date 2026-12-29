@@ -208,9 +208,81 @@ impl datafusion_execution::RecordBatchStream for ReadDeadlineStream {
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotScanRefs {
     pub(crate) snapshots: HashMap<String, usize>,
-    /// Each live guard's snapshot ids, by the order the guards were taken in.
-    pins: std::collections::BTreeMap<u64, Vec<String>>,
+    /// Each live guard, by the order the guards were taken in.
+    pins: std::collections::BTreeMap<u64, ScanPin>,
     next_pin: u64,
+}
+
+/// A scan capture's pin, taken when the capture starts, before it chooses the
+/// listings it reads, and unstamped until [`Self::pin`] records what it
+/// listed: a capture in progress may yet list from an in-memory source below
+/// any commit, so it holds every release of a retired file
+/// ([`SnapshotScanRefs::oldest_listed_at`]). Dropped without [`Self::pin`]
+/// (the capture failed), it removes its pin.
+pub(crate) struct ScanCapture {
+    refs: Arc<Mutex<SnapshotScanRefs>>,
+    pin: Option<u64>,
+}
+
+impl ScanCapture {
+    pub(crate) fn begin(refs: &Arc<Mutex<SnapshotScanRefs>>) -> Self {
+        let pin = {
+            let mut map = refs.lock();
+            let pin = map.next_pin;
+            map.next_pin += 1;
+            map.pins.insert(
+                pin,
+                ScanPin {
+                    snapshot_ids: Vec::new(),
+                    listed_at: None,
+                },
+            );
+            pin
+        };
+        Self {
+            refs: Arc::clone(refs),
+            pin: Some(pin),
+        }
+    }
+
+    /// The capture's guard, holding the pin it took when it started, now
+    /// naming `snapshot_ids` and stamped `listed_at`: the lowest catalog
+    /// commit its files were listed at, `None` when some were listed from no
+    /// catalog state. The guard also holds `inline_rows` for as long as it
+    /// pins the files.
+    pub(crate) fn pin(
+        mut self,
+        snapshot_ids: Vec<String>,
+        inline_rows: Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>,
+        listed_at: Option<u64>,
+    ) -> Arc<SnapshotScanRef> {
+        let pin = self.pin.take();
+        SnapshotScanRef::pinned(
+            Arc::clone(&self.refs),
+            snapshot_ids,
+            Some(InlineRows(inline_rows)),
+            listed_at,
+            pin,
+        )
+    }
+}
+
+impl Drop for ScanCapture {
+    fn drop(&mut self) {
+        if let Some(pin) = self.pin {
+            self.refs.lock().pins.remove(&pin);
+        }
+    }
+}
+
+/// What a live [`SnapshotScanRef`] read its files from.
+#[derive(Debug)]
+struct ScanPin {
+    snapshot_ids: Vec<String>,
+    /// The lowest catalog commit its files were listed at, `None` when some
+    /// were listed from no catalog state
+    /// ([`crate::metastore::state_reader::DatasetStateReader::commit`]).
+    listed_at: Option<u64>,
 }
 
 impl SnapshotScanRefs {
@@ -222,40 +294,60 @@ impl SnapshotScanRefs {
 
     /// Each live guard's place and snapshot ids, oldest first.
     pub(crate) fn pins(&self) -> impl Iterator<Item = (u64, &[String])> {
-        self.pins.iter().map(|(pin, ids)| (*pin, ids.as_slice()))
+        self.pins
+            .iter()
+            .map(|(pin, held)| (*pin, held.snapshot_ids.as_slice()))
+    }
+
+    /// The lowest catalog commit a live guard's files were listed at, `0`
+    /// while a guard of files listed from no catalog state, or a capture still
+    /// in progress ([`ScanCapture`]), is live, and `None` while no guard is. A file retired by the state at commit `c` is
+    /// in no listing read at `c` or later, so only a guard below `c` can read
+    /// it.
+    pub(crate) fn oldest_listed_at(&self) -> Option<u64> {
+        self.pins
+            .values()
+            .map(|held| held.listed_at.unwrap_or(0))
+            .min()
     }
 }
 
 impl SnapshotScanRef {
     /// Increment the in-flight-scan ref-count for each snapshot id and return
     /// a guard that releases the references on drop.
+    /// A guard of files listed from no catalog state, which holds every
+    /// release of a retired file while it lives
+    /// ([`SnapshotScanRefs::oldest_listed_at`]).
     pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
-        Self::pinned(refs, snapshot_ids, None)
+        Self::pinned(refs, snapshot_ids, None, None, None)
     }
 
-    /// As [`Self::new`], for a scan that also reads `inline_rows`: the guard
-    /// holds them for as long as it pins the files.
-    pub(crate) fn for_scan(
-        refs: Arc<Mutex<SnapshotScanRefs>>,
-        snapshot_ids: Vec<String>,
-        inline_rows: Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>,
-    ) -> Arc<Self> {
-        Self::pinned(refs, snapshot_ids, Some(InlineRows(inline_rows)))
-    }
-
+    /// The guard of a pin taken now, or of `taken`, the pin a
+    /// [`ScanCapture`] took when it started.
     fn pinned(
         refs: Arc<Mutex<SnapshotScanRefs>>,
         snapshot_ids: Vec<String>,
         inline_rows: Option<InlineRows>,
+        listed_at: Option<u64>,
+        taken: Option<u64>,
     ) -> Arc<Self> {
         let pin = {
             let mut map = refs.lock();
             for id in &snapshot_ids {
                 *map.snapshots.entry(id.clone()).or_insert(0) += 1;
             }
-            let pin = map.next_pin;
-            map.next_pin += 1;
-            map.pins.insert(pin, snapshot_ids.clone());
+            let pin = taken.unwrap_or_else(|| {
+                let pin = map.next_pin;
+                map.next_pin += 1;
+                pin
+            });
+            map.pins.insert(
+                pin,
+                ScanPin {
+                    snapshot_ids: snapshot_ids.clone(),
+                    listed_at,
+                },
+            );
             pin
         };
         Arc::new(Self {
@@ -350,6 +442,8 @@ pub struct CayenneAccelerationExec {
     /// aggregate above it may answer whole files from the cache (see
     /// [`super::file_aggregate_cache`]). `None` everywhere else.
     file_aggregate_cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
+    /// Whether the table's files are read over a network.
+    remote_store: bool,
 }
 
 impl CayenneAccelerationExec {
@@ -368,6 +462,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -387,6 +482,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -410,6 +506,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -436,6 +533,7 @@ impl CayenneAccelerationExec {
             table_name: None,
             lookup_index: None,
             file_aggregate_cache: None,
+            remote_store: false,
         }
     }
 
@@ -496,6 +594,17 @@ impl CayenneAccelerationExec {
         &self,
     ) -> Option<&Arc<super::file_aggregate_cache::FileAggregateCache>> {
         self.file_aggregate_cache.as_ref()
+    }
+
+    /// Says whether the table's files are read over a network.
+    #[must_use]
+    pub(crate) fn with_remote_store(mut self, remote_store: bool) -> Self {
+        self.remote_store = remote_store;
+        self
+    }
+
+    pub(crate) fn reads_remote_store(&self) -> bool {
+        self.remote_store
     }
 
     /// Returns the maintained aggregate registry and scan epoch captured for
@@ -573,6 +682,7 @@ impl CayenneAccelerationExec {
             table_name: self.table_name.clone(),
             lookup_index: self.lookup_index.clone(),
             file_aggregate_cache: self.file_aggregate_cache.clone(),
+            remote_store: self.remote_store,
         }
     }
 
@@ -588,7 +698,7 @@ impl CayenneAccelerationExec {
     ///
     /// See [`partition_decode_share`] for how a total that does not divide evenly
     /// is split, and [`output_decode_share`] for when a share may be zero.
-    fn decode_fan_out(&self, partition: usize) -> Option<usize> {
+    pub(super) fn decode_fan_out(&self, partition: usize) -> Option<usize> {
         let total = (*self
             .decode_concurrency
             .get_or_init(|| plan_decode_concurrency(&self.inner)))?;
@@ -1995,7 +2105,7 @@ fn scan_memory_refusal(
 /// (from the second batch on), a scan can decode one batch per partition against
 /// this charge rather than its true size. At 1 MiB x 20 partitions that is ~20
 /// MiB of slack, against the tens of GiB this bounds in steady state.
-const INITIAL_BATCH_ESTIMATE_BYTES: usize = 1024 * 1024;
+pub(super) const INITIAL_BATCH_ESTIMATE_BYTES: usize = 1024 * 1024;
 
 impl<S> MemoryAccountedScanStream<S> {
     fn new(

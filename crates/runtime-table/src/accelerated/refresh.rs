@@ -2222,10 +2222,13 @@ impl Drop for InitialSnapshot {
     }
 }
 
-pub(crate) fn get_timestamp(time: SystemTime) -> u128 {
-    time.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
+/// `time` as nanoseconds since 1970, negative for a time before it.
+pub(crate) fn get_timestamp(time: SystemTime) -> i128 {
+    let nanos = |duration: Duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX);
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(since_epoch) => nanos(since_epoch),
+        Err(before_epoch) => -nanos(before_epoch.duration()),
+    }
 }
 
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {

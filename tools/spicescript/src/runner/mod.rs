@@ -80,6 +80,7 @@ mod cluster;
 mod container_host;
 mod generators;
 mod load;
+mod locks;
 mod plan;
 mod query;
 mod steps;
@@ -2212,6 +2213,8 @@ async fn note_broken(instance: &mut Instance, step: &Step, outcome: &mut Result<
             | Action::Kill { .. }
             | Action::Restart { .. }
             | Action::WaitReady { .. }
+            | Action::PauseSpiced(_)
+            | Action::ResumeSpiced
             | Action::WipeInstanceDir { .. }
     );
     if outcome.is_ok() && matches!(step.action, Action::Start { .. } | Action::Restart { .. }) {

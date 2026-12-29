@@ -24,6 +24,7 @@ use data_components::{
     cdc::{ChangesStream, CommitError},
     kafka::{KafkaConfig, KafkaConsumer, KafkaMetrics, KafkaOffset, KafkaOffsetCommitHook},
 };
+use data_connector_api::declared_types::with_declared_types;
 use data_connector_api::federated::FederatedTableProvider;
 use data_connector_api::{
     ConnectorComponent, DataConnector, DataConnectorError, DataConnectorFactory,
@@ -780,7 +781,7 @@ async fn bootstrap_new_kafka_consumer(
     let dataset_name = dataset.name.to_string();
     // Sample from partitions assigned directly, joining no consumer group: the
     // dataset's group is joined only by the instance that reads the change
-    // stream, and sampling needs no permission on any group.
+    // stream, and sampling needs no permission beyond that group.
     let sampler = Arc::new(
         KafkaConsumer::create_for_sampling(&dataset_name, kafka_config)
             .boxed()
@@ -831,21 +832,23 @@ async fn bootstrap_new_kafka_consumer(
     let value_iter = sample_values.into_iter().map(|v| Ok(v.value().clone()));
 
     // Infer Arrow schema from the JSON value in the message
-    let schema = datafusion::arrow::json::reader::infer_json_schema_from_iterator(value_iter)
-        .map_err(|e| DataConnectorError::UnableToGetReadProvider {
-            dataconnector: "kafka".to_string(),
-            source: format!("Failed to infer schema from Kafka message: {e}").into(),
-            connector_component: ConnectorComponent::from(dataset),
-        })
-        .map(|schema| {
-            // If flatten_json is set, unnest the schema
-            if let Some(separator) = &json_options.flatten_json {
-                unnest_struct_schema(&schema, separator)
-            } else {
-                schema
-            }
-        })?
-        .into();
+    let schema: SchemaRef =
+        datafusion::arrow::json::reader::infer_json_schema_from_iterator(value_iter)
+            .map_err(|e| DataConnectorError::UnableToGetReadProvider {
+                dataconnector: "kafka".to_string(),
+                source: format!("Failed to infer schema from Kafka message: {e}").into(),
+                connector_component: ConnectorComponent::from(dataset),
+            })
+            .map(|schema| {
+                // If flatten_json is set, unnest the schema
+                if let Some(separator) = &json_options.flatten_json {
+                    unnest_struct_schema(&schema, separator)
+                } else {
+                    schema
+                }
+            })?
+            .into();
+    let schema = with_declared_types(schema, dataset.schema.as_deref());
 
     drop(sampler);
 

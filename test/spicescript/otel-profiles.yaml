@@ -1,0 +1,487 @@
+name: otel-profiles
+duration: 7s
+tags: [macos-smoke]
+description: >
+  A `from: otlp:profiles` dataset stores OpenTelemetry profiles (OTLP Profiles
+  development version 1) posted to `/v1development/profiles` in Cayenne, one
+  row per sample observation: a total as one row, a value per timestamp as a
+  row each, and a timestamp without a value as a row of value 1, so
+  `sum(value)` is the sample's total. A row holds its stack as a JSON array of
+  frames, leaf first, with an inlined function as its own frame and an unnamed
+  frame keeping its address, the leaf's function, and a 32-digit id of the
+  stack that equal stacks share. Attributes, and resource attributes sent as
+  string-table references, are JSON objects; the linked span's ids are stored,
+  and a query finds the stacks sampled during a slow span stored by a
+  `from: otlp:traces` dataset. A profile that names a stack its export does not
+  hold is rejected whole and counted in the response's partial success, while
+  the export's other profiles are stored. The same export sent as protobuf
+  stores the same rows. A second profiles dataset with `columns:` keeps only
+  the columns it lists. An export that declares another development version,
+  or a version that is not one, is refused with 400 before it is decoded, and
+  the first refusal is logged, since senders do not retry it. The rows are
+  served after a restart, before any new export, whether the acceleration
+  names `mode: file` or, as the second dataset's, names no mode. A profiles
+  dataset with its acceleration disabled fails to load with a message naming
+  the fix, and so does one whose `time_column` is no column of the store. A
+  dataset named
+  `"Mixed"` stores an export, and `mixed`, another table without write
+  access, stores none of it; a dataset named `"Staged"` is written on the
+  path its own acceleration takes, whatever a table `staged` takes. The
+  expected stack ids are the XXH3 128-bit hashes libxxhash 0.8.4 gives for the
+  stacks' text, and the protobuf body is the export as the official Python
+  OTLP bindings (opentelemetry-proto 1.46.2) serialize it. Every step holds
+  on both write paths: with `runtime.params.cayenne_vnext: enabled` an
+  export is staged in a batch the dataset commits, and without it
+  (`disabled`, the default) it is written directly.
+
+matrix:
+  vnext: [enabled, disabled]
+
+variants:
+  spiced: { env: { SPICED_LOG: 'info,runtime::otlp_staging=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otel-profiles
+  runtime:
+    params: { cayenne_vnext: '${matrix.vnext}' }
+  datasets:
+    - &profiles
+      from: otlp:profiles
+      name: profiles
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - &hot_functions
+      from: otlp:profiles
+      name: hot_functions
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      columns: [{ name: function }, { name: timestamp }, { name: value }]
+      # No mode: the acceleration is the only copy of the samples, so it is stored in a
+      # file. Stored in memory, its rows would be gone after the restart below.
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: append }
+    - &traces
+      from: otlp:traces
+      name: traces
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+steps:
+  - start: {}
+  # The schema is fixed, so both datasets answer before their first export, in
+  # the columns they keep.
+  - query: SELECT count(*) FROM profiles
+    expect: { rows: [['0']] }
+  - query: >-
+      SELECT column_name FROM information_schema.columns
+      WHERE table_name = 'hot_functions' ORDER BY ordinal_position
+    expect: { rows: [[function], [timestamp], [value]] }
+  - query: >-
+      SELECT column_name FROM information_schema.columns
+      WHERE table_name = 'profiles' ORDER BY ordinal_position
+    expect:
+      rows:
+        - [timestamp]
+        - [value]
+        - [sample_type]
+        - [sample_unit]
+        - [function]
+        - [stack]
+        - [stack_id]
+        - [attributes]
+        - [trace_id]
+        - [span_id]
+        - [profile_id]
+        - [profile_timestamp]
+        - [profile_duration_ns]
+        - [period_type]
+        - [period_unit]
+        - [period]
+        - [profile_attributes]
+        - [dropped_attributes_count]
+        - [original_payload_format]
+        - [service_name]
+        - [resource_attributes]
+        - [resource_schema_url]
+        - [scope_name]
+        - [scope_version]
+        - [scope_attributes]
+        - [scope_schema_url]
+  # No sample is written yet, and each dataset's count says so: the series is
+  # published as 0 from the dataset's load, not from its first export.
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles }, below: 1, timeout: 30s }
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: hot_functions }, below: 1, timeout: 30s }
+  - mark-metrics: before-exports
+  # Each dataset's first load is over, and it counted no schema change: the text columns
+  # are string views, and a load reads them as the large strings a query's output gives a
+  # view as.
+  - assert-log:
+      contains:
+        - 'Loaded 0 rows for dataset profiles in'
+        - 'Loaded 0 rows for dataset hot_functions in'
+    eventually: 30s
+  - wait-metric: { name: schema_evolution_detected, labels: { dataset: profiles }, absent: true, timeout: 10s }
+  - wait-metric: { name: schema_evolution_detected, labels: { dataset: hot_functions }, absent: true, timeout: 10s }
+
+  # One export, as a sender writes OTLP/JSON: 64-bit integers as strings, ids in
+  # hexadecimal, and no field that holds its default. Three profiles: CPU time
+  # (a total, and two timed values), a count of samples (two timestamps without
+  # a value), and one whose sample names stack 9 of a table of 3.
+  - http:
+      path: /v1development/profiles
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceProfiles":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}},{"keyStrindex":15,"value":{"stringValueStrindex":16}}]},
+        "scopeProfiles":[{"scope":{"name":"profiler","version":"1.0"},"profiles":[
+        {"sampleType":{"typeStrindex":1,"unitStrindex":2},"timeUnixNano":"1700000000000000000","durationNano":"10000000000","periodType":{"typeStrindex":1,"unitStrindex":2},"period":"10000000","profileId":"0102030405060708090a0b0c0d0e0f10",
+        "samples":[{"stackIndex":1,"attributeIndices":[2],"linkIndex":1,"values":["30000000"]},{"stackIndex":1,"values":["10000000","20000000"],"timestampsUnixNano":["1700000003000000000","1700000004000000000"]}]},
+        {"sampleType":{"typeStrindex":19,"unitStrindex":20},"timeUnixNano":"1700000000000000000","samples":[{"stackIndex":2,"timestampsUnixNano":["1700000001000000000","1700000002000000000"]}]},
+        {"sampleType":{"typeStrindex":1,"unitStrindex":2},"timeUnixNano":"1700000005000000000","samples":[{"stackIndex":9,"values":["1"]}]}
+        ]}]}],
+        "dictionary":{
+        "stringTable":["","cpu","nanoseconds","main","runtime.mallocgc","malloc.go","/usr/bin/checkout","profile.frame.type","go","thread.name","worker-1","process.executable.build_id.gnu","9f3c","service.name","checkout","host.name","web-1","main.go","_main","samples","count"],
+        "attributeTable":[{},{"keyStrindex":7,"value":{"stringValue":"go"}},{"keyStrindex":9,"value":{"stringValueStrindex":10}},{"keyStrindex":11,"value":{"stringValue":"9f3c"}}],
+        "functionTable":[{},{"nameStrindex":4,"filenameStrindex":5},{"nameStrindex":3,"systemNameStrindex":18,"filenameStrindex":17,"startLine":"40"}],
+        "mappingTable":[{},{"filenameStrindex":6,"attributeIndices":[3]},{"memoryStart":"4194304","memoryLimit":"5242880","fileOffset":"4096","filenameStrindex":6}],
+        "locationTable":[{},{"mappingIndex":1,"address":"4301552","lines":[{"functionIndex":1,"line":"1029"}],"attributeIndices":[1]},{"mappingIndex":2,"address":"4198400","lines":[{"functionIndex":1,"line":"7","column":"3"},{"functionIndex":2,"line":"42"}]},{"address":"3735928559"}],
+        "stackTable":[{},{"locationIndices":[1,2]},{"locationIndices":[3,0]}],
+        "linkTable":[{},{"traceId":"5B8EFFF798038103D269B633813FC60C","spanId":"eee19b7ec3c1b174"}]}}
+    expect:
+      status: 200
+      json:
+        - { pointer: /partialSuccess/rejectedProfiles, equals: '1' }
+        - { pointer: /partialSuccess/errorMessage, equals: '1 profile was rejected and not stored. The first rejected profile: `stack_table` entry 9 is referenced, and the export holds 3.' }
+
+  # A row per observation, in the two stored profiles' five observations: a row
+  # without a time of its own has its profile's, and none is of the rejected
+  # profile.
+  - query: >-
+      SELECT CAST(timestamp AS BIGINT) AS ts, value, sample_type, sample_unit, function,
+      attributes, trace_id, span_id, stack_id FROM profiles ORDER BY timestamp
+    expect:
+      rows: &rows
+        - ['1700000000000000000', '30000000', cpu, nanoseconds, runtime.mallocgc, '{"thread.name":"worker-1"}', 5b8efff798038103d269b633813fc60c, eee19b7ec3c1b174, 3b9457dfe3f797b8ccf3966b07c411cd]
+        - ['1700000001000000000', '1', samples, count, null, '{}', null, null, b5582f1e08f6abed22b737551da6089e]
+        - ['1700000002000000000', '1', samples, count, null, '{}', null, null, b5582f1e08f6abed22b737551da6089e]
+        - ['1700000003000000000', '10000000', cpu, nanoseconds, runtime.mallocgc, '{}', null, null, 3b9457dfe3f797b8ccf3966b07c411cd]
+        - ['1700000004000000000', '20000000', cpu, nanoseconds, runtime.mallocgc, '{}', null, null, 3b9457dfe3f797b8ccf3966b07c411cd]
+    eventually: 30s
+  # The stacks, leaf first: the frame of a location with one line, then
+  # `runtime.mallocgc` inlined into `main`; and a frame with only an address
+  # above an empty frame.
+  - query: SELECT DISTINCT stack_id, stack FROM profiles ORDER BY stack_id
+    expect:
+      rows: &stacks
+        - [3b9457dfe3f797b8ccf3966b07c411cd, '[{"function":"runtime.mallocgc","file":"malloc.go","line":1029,"address":"0x41a2f0","attributes":{"profile.frame.type":"go"},"mapping":{"file":"/usr/bin/checkout","attributes":{"process.executable.build_id.gnu":"9f3c"}}},{"function":"runtime.mallocgc","file":"malloc.go","line":7,"column":3,"inlined":true,"address":"0x401000","mapping":{"file":"/usr/bin/checkout","memory_start":"0x400000","memory_limit":"0x500000","file_offset":"0x1000"}},{"function":"main","system_name":"_main","file":"main.go","line":42,"start_line":40,"address":"0x401000","mapping":{"file":"/usr/bin/checkout","memory_start":"0x400000","memory_limit":"0x500000","file_offset":"0x1000"}}]']
+        - [b5582f1e08f6abed22b737551da6089e, '[{"address":"0xdeadbeef"},{}]']
+  # The columns of a row's profile, resource and scope.
+  - query: >-
+      SELECT DISTINCT sample_type, profile_id, CAST(profile_timestamp AS BIGINT) AS started,
+      profile_duration_ns, period_type, period_unit, period, profile_attributes,
+      dropped_attributes_count, original_payload_format, service_name,
+      resource_attributes, resource_schema_url, scope_name, scope_version,
+      scope_attributes, scope_schema_url FROM profiles ORDER BY sample_type
+    expect:
+      rows: &profile_rows
+        - [cpu, 0102030405060708090a0b0c0d0e0f10, '1700000000000000000', '10000000000', cpu, nanoseconds, '10000000', '{}', '0', null, checkout, '{"host.name":"web-1","service.name":"checkout"}', null, profiler, '1.0', '{}', null]
+        - [samples, null, '1700000000000000000', '0', null, null, null, '{}', '0', null, checkout, '{"host.name":"web-1","service.name":"checkout"}', null, profiler, '1.0', '{}', null]
+  # Top functions by CPU, which reads no JSON: the three observations of
+  # stack 1 add up to its 60 ms.
+  - query: >-
+      SELECT function, sum(value) AS cpu_ns FROM profiles
+      WHERE sample_type = 'cpu' AND sample_unit = 'nanoseconds'
+      GROUP BY 1 ORDER BY 2 DESC
+    expect: { rows: &top [[runtime.mallocgc, '60000000']] }
+  # A stack's frames are read with the JSON functions.
+  - query: >-
+      SELECT stack->0->>'function' AS leaf, stack->2->>'function' AS root,
+      json_length(stack) AS depth FROM profiles
+      WHERE stack_id = '3b9457dfe3f797b8ccf3966b07c411cd' LIMIT 1
+    expect: { rows: [[runtime.mallocgc, main, '3']] }
+  # The dataset with `columns:` keeps the columns it lists, of every row.
+  - query: SELECT function, CAST(timestamp AS BIGINT) AS ts, value FROM hot_functions ORDER BY timestamp
+    expect:
+      rows: &hot
+        - [runtime.mallocgc, '1700000000000000000', '30000000']
+        - [null, '1700000001000000000', '1']
+        - [null, '1700000002000000000', '1']
+        - [runtime.mallocgc, '1700000003000000000', '10000000']
+        - [runtime.mallocgc, '1700000004000000000', '20000000']
+    eventually: 30s
+  # Which write path stored them, in each dataset.
+  - assert-log: { contains: "Staging OpenTelemetry profile exports of dataset 'profiles' as slice 'otlp-" }
+    when: { vnext: enabled }
+  - assert-log: { contains: "Staging OpenTelemetry profile exports of dataset 'hot_functions' as slice 'otlp-" }
+    when: { vnext: enabled }
+  - assert-log: { lacks: 'Staging OpenTelemetry profile exports of dataset' }
+    when: { vnext: disabled }
+  # The five rows are counted once in each dataset, and the rejected profile's
+  # row in neither.
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles }, increased-by: 5, since: before-exports, timeout: 30s }
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: hot_functions }, increased-by: 5, since: before-exports, timeout: 30s }
+
+  # The stacks sampled during a slow span: the span is stored by the traces
+  # dataset, and a profile sample links to it by its ids.
+  - http:
+      path: /v1/traces
+      method: POST
+      headers: { content-type: application/json }
+      body: >-
+        {"resourceSpans":[{"scopeSpans":[{"spans":[
+        {"traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174","name":"GET /checkout","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000002000000000"},
+        {"traceId":"5b8efff798038103d269b633813fc60c","spanId":"00f067aa0ba902b7","name":"GET /health","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000001000000"}
+        ]}]}]}
+    expect: { status: 200 }
+  - query: >-
+      SELECT p.stack_id, sum(p.value) AS cpu_ns FROM profiles p
+      WHERE EXISTS (SELECT 1 FROM traces t
+        WHERE t.trace_id = p.trace_id AND t.span_id = p.span_id
+          AND t.span_name = 'GET /checkout' AND t.duration_ns > 1000000000)
+      GROUP BY 1
+    expect: { rows: &slow [[3b9457dfe3f797b8ccf3966b07c411cd, '30000000']] }
+    eventually: 30s
+
+  # The same export as protobuf, declaring the development version it is in.
+  # Every row it stores equals a row of the JSON export, in every column.
+  - http:
+      path: /v1development/profiles
+      method: POST
+      headers: { content-type: application/x-protobuf, otlp-profiles-development-version: '1' }
+      body-hex: >-
+        0adc010a240a1a0a0c736572766963652e6e616d65120a0a08636865636b6f75740a0612024010180f12b3010a0f0a08
+        70726f66696c65721203312e3012610a0408011002120d0801120102180122048087a70e121e0801220880ade20480da
+        c4092a10005efae8fe9c971700289524ff9c97171900002a36fe9c97172080c8afa0252a04080110023080ade2043a10
+        0102030405060708090a0b0c0d0e0f1012250a0408131014121408022a1000cac471fe9c971700945fadfe9c97171900
+        002a36fe9c971712160a0408011002120508092201011900f22f60ff9c97171298030a000a0520062a01030a0f088080
+        8002108080c002188020200612001211080110f0c586021a050801108508220101121508021080a080021a0608011007
+        18031a040802102a120610effdb6f50d1a001a04080418051a0808031012181120282200221c0a105b8efff798038103
+        d269b633813fc60c1208eee19b7ec3c1b1742a002a036370752a0b6e616e6f7365636f6e64732a046d61696e2a107275
+        6e74696d652e6d616c6c6f6367632a096d616c6c6f632e676f2a112f7573722f62696e2f636865636b6f75742a127072
+        6f66696c652e6672616d652e747970652a02676f2a0b7468726561642e6e616d652a08776f726b65722d312a1f70726f
+        636573732e65786563757461626c652e6275696c645f69642e676e752a04396633632a0c736572766963652e6e616d65
+        2a08636865636b6f75742a09686f73742e6e616d652a057765622d312a076d61696e2e676f2a055f6d61696e2a077361
+        6d706c65732a05636f756e7432003208080712040a02676f320608091202400a320a080b12060a04396633633a003a04
+        0a0201023a040a020300
+    # The answer is protobuf, checked byte for byte. Field 1, the partial success, of 131
+    # bytes (`0a 83 01`); in it `rejected_profiles: 1` (`08 01`), then field 2 of 127 bytes
+    # (`12 7f`), the message: "1 profile was rejected and not stored. The first rejected
+    # profile: `stack_table` entry 9 is referenced, and the export holds 3."
+    expect:
+      status: 200
+      headers: { content-type: application/x-protobuf }
+      body-hex: >-
+        0a8301 0801 127f
+        312070726f66696c65207761732072656a656374656420616e64206e6f742073746f7265642e20546865206669727374
+        2072656a65637465642070726f66696c653a2060737461636b5f7461626c656020656e74727920392069732072656665
+        72656e6365642c20616e6420746865206578706f727420686f6c647320332e
+  - query: SELECT count(*) FROM profiles
+    expect: { rows: [['10']] }
+    eventually: 30s
+  - query: SELECT count(*) FROM (SELECT DISTINCT * FROM profiles)
+    expect: { rows: [['5']] }
+  # Each of the five rows is stored twice, once from each export.
+  - query: >-
+      SELECT CAST(timestamp AS BIGINT) AS ts, value, count(*) AS copies FROM profiles
+      GROUP BY 1, 2 ORDER BY 1
+    expect:
+      rows: &copies
+        - ['1700000000000000000', '30000000', '2']
+        - ['1700000001000000000', '1', '2']
+        - ['1700000002000000000', '1', '2']
+        - ['1700000003000000000', '10000000', '2']
+        - ['1700000004000000000', '20000000', '2']
+  - query: SELECT count(*), count(DISTINCT stack_id), count(DISTINCT stack) FROM profiles
+    expect: { rows: [['10', '2', '2']] }
+  # The second export's five rows are counted in each dataset too.
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles }, increased-by: 10, since: before-exports, timeout: 30s }
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: hot_functions }, increased-by: 10, since: before-exports, timeout: 30s }
+
+  # OTLP: an export declares the development version of its format, one that
+  # declares none is version 1, and a server rejects any other, or a header
+  # that is not one version, before it deserializes the export. Nothing is
+  # stored, and the first refusal of a version is logged.
+  - http:
+      path: /v1development/profiles
+      method: POST
+      headers: { content-type: application/json, otlp-profiles-development-version: '2' }
+      body: '{"resourceProfiles":[{"scopeProfiles":[{"profiles":[{"samples":[{"values":["1"]}]}]}]}]}'
+    expect:
+      status: 400
+      json:
+        - { pointer: /code, equals: 3 }
+        - { pointer: /message, equals: 'This export declares OTLP Profiles development version 2, and this version of Spice reads version 1, so the export was not stored. Upgrade Spice, or send version 1. See: https://spiceai.org/docs/components/data-connectors/otlp' }
+  # The first refusal of the version is logged, and the second one below is not.
+  - assert-log:
+      count:
+        'OpenTelemetry profiles exports that declare development version 2 are refused, and their profiles are lost: this version of Spice reads version 1\. Upgrade Spice\. See: https://spiceai\.org/docs/components/data-connectors/otlp': 1
+  - http:
+      path: /v1development/profiles
+      method: POST
+      headers: { content-type: application/json, otlp-profiles-development-version: '2' }
+      body: not an export at all
+    expect:
+      status: 400
+      json:
+        - { pointer: /message, equals: 'This export declares OTLP Profiles development version 2, and this version of Spice reads version 1, so the export was not stored. Upgrade Spice, or send version 1. See: https://spiceai.org/docs/components/data-connectors/otlp' }
+  - http:
+      path: /v1development/profiles
+      method: POST
+      headers: { content-type: application/json, otlp-profiles-development-version: 'v1' }
+      body: '{"resourceProfiles":[{"scopeProfiles":[{"profiles":[{"samples":[{"values":["1"]}]}]}]}]}'
+    expect:
+      status: 400
+      json:
+        - { pointer: /message, equals: "This export's `OTLP-Profiles-Development-Version` header is 'v1', which is not a development version, so the export was not stored. Send `OTLP-Profiles-Development-Version: 1`, or leave the header out. See: https://spiceai.org/docs/components/data-connectors/otlp" }
+  - assert-log:
+      count:
+        'OpenTelemetry profiles exports that declare development version 2 are refused, and their profiles are lost: this version of Spice reads version 1\. Upgrade Spice\. See: https://spiceai\.org/docs/components/data-connectors/otlp': 1
+        'OpenTelemetry profiles exports whose `OTLP-Profiles-Development-Version` header is not one development version are refused, and their profiles are lost\. Send `OTLP-Profiles-Development-Version: 1`, or leave the header out\. See: https://spiceai\.org/docs/components/data-connectors/otlp': 1
+  # A body that is not an export is refused, and so is one whose dictionary
+  # keeps a real entry at index 0, where OTLP requires the zero entry.
+  - http:
+      path: /v1development/profiles
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceProfiles":[{"scopeProfiles":[{"profiles":[{"samples":[{"values":["1"]}]}]}]}],"dictionary":{"stringTable":["cpu"]}}'
+    expect:
+      status: 400
+      json:
+        - { pointer: /message, equals: 'The OpenTelemetry profiles export was not stored: its `string_table` does not start with the zero entry that OTLP requires at index 0, so no index in the export can be read. Send an OTLP Profiles development version 1 export. See: https://spiceai.org/docs/components/data-connectors/otlp' }
+  - http:
+      path: /v1development/profiles
+      method: POST
+      headers: { content-type: text/plain }
+      body: a profile
+    expect: { status: 415 }
+  - query: SELECT count(*) FROM profiles
+    expect: { rows: [['10']] }
+  # None of the refused exports is counted: each dataset still counts ten samples.
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles }, increased-by: 10, since: before-exports, timeout: 30s }
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: hot_functions }, increased-by: 10, since: before-exports, timeout: 30s }
+
+  # The stored rows are served after a restart, with no new export.
+  - restart: {}
+  - query: SELECT count(*) FROM profiles
+    expect: { rows: [['10']] }
+  - query: >-
+      SELECT DISTINCT CAST(timestamp AS BIGINT) AS ts, value, sample_type, sample_unit, function,
+      attributes, trace_id, span_id, stack_id FROM profiles ORDER BY ts
+    expect: { rows: *rows }
+  - query: SELECT DISTINCT stack_id, stack FROM profiles ORDER BY stack_id
+    expect: { rows: *stacks }
+  - query: >-
+      SELECT CAST(timestamp AS BIGINT) AS ts, value, count(*) AS copies FROM profiles
+      GROUP BY 1, 2 ORDER BY 1
+    expect: { rows: *copies }
+  - query: >-
+      SELECT function, sum(value) AS cpu_ns FROM profiles
+      WHERE sample_type = 'cpu' AND sample_unit = 'nanoseconds'
+      GROUP BY 1 ORDER BY 2 DESC
+    expect: { rows: [[runtime.mallocgc, '120000000']] }
+  - query: SELECT count(*) FROM hot_functions
+    expect: { rows: [['10']] }
+  - query: SELECT DISTINCT function, CAST(timestamp AS BIGINT) AS ts, value FROM hot_functions ORDER BY ts
+    expect: { rows: *hot }
+  - query: >-
+      SELECT CAST(timestamp AS BIGINT) AS ts, value, count(*) AS copies FROM hot_functions
+      GROUP BY 1, 2 ORDER BY 1
+    expect: { rows: *copies }
+
+  # Only Cayenne stores profiles: a profiles dataset with acceleration disabled
+  # fails to load, naming the fix, while the others serve.
+  - restart:
+      ready: false
+      patch:
+        spicepod:
+          datasets:
+            - *profiles
+            - *hot_functions
+            - *traces
+            - { from: 'otlp:profiles', name: profiles_off, access: read_write, acceleration: { enabled: false } }
+            - { from: 'otlp:profiles', name: profiles_no_time, access: read_write, time_column: start_time, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+            - { from: 'otlp:profile', name: profiles_typo, access: read_write, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+  - assert-status:
+      dataset: profiles_off
+      status: Error
+      message-contains: 'OpenTelemetry profiles are stored by Cayenne. Set `acceleration.enabled: true` and `acceleration.engine: cayenne`. See: https://spiceai.org/docs/components/data-connectors/otlp'
+    eventually: 30s
+  - assert-status:
+      dataset: profiles_typo
+      status: Error
+      message-contains: '`from: otlp:profile` names no OpenTelemetry signal. Use `from: otlp:logs`, `otlp:metrics`, `otlp:traces` or `otlp:profiles`. See: https://spiceai.org/docs/components/data-connectors/otlp'
+    eventually: 30s
+  # So does one whose `time_column` is not a column of the store, which the
+  # acceleration refuses as it does for every dataset.
+  - assert-status:
+      dataset: profiles_no_time
+      status: Error
+      message-contains: "time_column 'start_time' was not found in dataset profiles_no_time"
+    eventually: 30s
+  # A dataset that did not load takes no export and has no count of samples;
+  # the ones that loaded count from 0 again in the new process.
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles_off }, absent: true, timeout: 10s }
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles_no_time }, absent: true, timeout: 10s }
+  - wait-metric: { name: otlp_profile_samples_written, labels: { dataset: profiles }, below: 1, timeout: 30s }
+  - query: SELECT count(*) FROM profiles
+    expect: { rows: [['10']] }
+    eventually: 30s
+
+  # A dataset is stored under its own name on both write paths, however the
+  # name is written. `"Mixed"` takes writes, and `mixed`, another table, has no
+  # write access: an export is stored in `"Mixed"` and none of it in `mixed`.
+  # `"Staged"` commits staged batches and `staged`, in memory, does not: an
+  # export for `"Staged"` is staged, as its own acceleration has it.
+  - restart:
+      patch:
+        spicepod:
+          datasets:
+            - { from: 'otlp:profiles', name: '"Mixed"', access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+            - { from: 'otlp:profiles', name: mixed, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+            - { from: 'otlp:profiles', name: '"Staged"', access: read_write, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append } }
+            - { from: 'otlp:profiles', name: staged, time_column: timestamp, time_format: timestamptz, acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: append } }
+  - assert-status: { dataset: '"Mixed"', status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: mixed, status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: '"Staged"', status: Ready }
+    eventually: 30s
+  - assert-status: { dataset: staged, status: Ready }
+    eventually: 30s
+  - http:
+      path: /v1development/profiles
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceProfiles":[{"scopeProfiles":[{"profiles":[{"timeUnixNano":"1700000020000000000","samples":[{"values":["1","2","3"]}]}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT value FROM "Mixed" ORDER BY value
+    expect: { rows: [['1'], ['2'], ['3']] }
+    eventually: 30s
+  - query: SELECT value FROM "Staged" ORDER BY value
+    expect: { rows: [['1'], ['2'], ['3']] }
+    eventually: 30s
+  - query: SELECT count(*) FROM mixed
+    expect: { rows: [['0']] }
+  - query: SELECT count(*) FROM staged
+    expect: { rows: [['0']] }
+  # Which write path stored them, in each dataset.
+  - assert-log: { contains: "Staging OpenTelemetry profile exports of dataset 'Mixed' as slice 'otlp-" }
+    when: { vnext: enabled }
+  - assert-log: { contains: "Staging OpenTelemetry profile exports of dataset 'Staged' as slice 'otlp-" }
+    when: { vnext: enabled }
+  - assert-log: { lacks: 'Staging OpenTelemetry profile exports of dataset' }
+    when: { vnext: disabled }
+  # The last datasets' loads are over too, and no load of the script told a dataset that its
+  # stored schema is behind what it is given.
+  - assert-log:
+      contains:
+        - 'Loaded 0 rows for dataset Mixed in'
+        - 'Loaded 0 rows for dataset Staged in'
+    eventually: 30s
+  - assert-log: { lacks: 'is behind the incoming data' }

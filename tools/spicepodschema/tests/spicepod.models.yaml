@@ -70,6 +70,33 @@ models:
       google_service_account_path: /etc/spice/gcp-service-account.json
 
   # ---------------------------------------------------------------------------
+  # Routes: models that send each request to one of their targets
+  # route: strategy (fallback, weighted, round_robin), timeout, targets
+  # ---------------------------------------------------------------------------
+  - name: chat
+    route:
+      timeout: 20s
+      targets:
+        - model: openai_gpt4
+        - model: anthropic_claude
+
+  - name: rollout
+    route:
+      strategy: weighted
+      targets:
+        - model: openai_gpt4
+          weight: 9
+        - model: anthropic_claude
+          weight: 1
+
+  - name: turns
+    route:
+      strategy: round_robin
+      targets:
+        - model: openai_gpt4
+        - model: anthropic_claude
+
+  # ---------------------------------------------------------------------------
   # Huggingface model (if enabled)
   # Runtime params: model_type
   # ---------------------------------------------------------------------------

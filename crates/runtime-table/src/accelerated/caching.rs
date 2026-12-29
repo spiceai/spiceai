@@ -1037,15 +1037,8 @@ pub fn request_identity_filters(
 ) -> Vec<Expr> {
     // Any predicate on a request column makes the read a lookup — even one the
     // connector turns into no request value, such as `request_body <> 'z'`,
-    // which still sends a GET. Request headers count, though they are not part
-    // of the key an entry is evicted and refreshed by.
-    let names_request = filters.iter().flat_map(Expr::column_refs).any(|column| {
-        REQUEST_KEY_COLUMNS
-            .into_iter()
-            .chain(["request_headers"])
-            .any(|name| column.name == name)
-    });
-    if names_request
+    // which still sends a GET.
+    if filters.iter().any(names_request_column)
         && cache_schema.column_with_name(REQUEST_BODY_COLUMN).is_some()
         && HttpTableProvider::request_filter_values(filters, REQUEST_BODY_COLUMN).is_empty()
     {
@@ -1053,6 +1046,29 @@ pub fn request_identity_filters(
     } else {
         Vec::new()
     }
+}
+
+/// Whether `expr` names a request column, itself or as the outer column of a
+/// correlated subquery. Request headers count, though they are not part of the
+/// key an entry is evicted and refreshed by.
+pub(super) fn names_request_column(expr: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+
+    expr.exists(|e| {
+        let subquery = match e {
+            Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => {
+                return Ok(REQUEST_KEY_COLUMNS.contains(&column.name.as_str())
+                    || column.name == "request_headers");
+            }
+            Expr::Exists(exists) => &exists.subquery,
+            Expr::InSubquery(in_subquery) => &in_subquery.subquery,
+            Expr::ScalarSubquery(subquery) => subquery,
+            Expr::SetComparison(comparison) => &comparison.subquery,
+            _ => return Ok(false),
+        };
+        Ok(subquery.outer_ref_columns.iter().any(names_request_column))
+    })
+    .unwrap_or(true)
 }
 
 /// The filters that re-request a stored entry from the source. The row stores

@@ -67,6 +67,14 @@ paths:
       # `concurrency` accepts only `group` and `cancel-in-progress`. Three
       # workflows set `queue: max` and document behaviour it cannot provide.
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/publish_release.yml:
+    ignore:
+      # `queue: max`, as under `integration_github.yml` above.
+      - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/spiced_docker.yml:
+    ignore:
+      # `queue: max`, as under `integration_github.yml` above.
+      - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/testoperator_dispatch.yml:
     ignore:
       - 'constant expression "false" in condition'

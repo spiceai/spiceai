@@ -164,6 +164,7 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
                 runtime.model_rate_controllers(),
                 runtime.status(),
             )
+            .with_zero_data_retention(runtime.zero_data_retention().is_enabled())
             .into_async_udf()
             .into_scalar_udf(),
         );
@@ -1783,6 +1784,40 @@ body: \"{body}\"
                 (status, value)
             })
             .await
+    }
+
+    /// The SQL results cache keeps a result only when every function in the plan is `Immutable`.
+    /// So no function that calls a model may be `Immutable`, or a prompt and its completion could
+    /// be kept in the cache, which `runtime.zero_data_retention: enabled` does not allow.
+    #[tokio::test]
+    async fn no_function_that_calls_a_model_is_immutable() {
+        let runtime = crate::Runtime::builder().build().await;
+        register_udfs(&runtime).await;
+        let state = runtime.df.ctx.state();
+        let model_functions: Vec<_> = state
+            .scalar_functions()
+            .values()
+            .filter(|function| runtime_udfs_api::calls_local_models(function))
+            .collect();
+        let names: Vec<&str> = model_functions.iter().map(|f| f.name()).collect();
+        #[cfg_attr(not(feature = "models"), expect(unused_mut))]
+        let mut expected = vec!["ai_classify", "rerank"];
+        #[cfg(feature = "models")]
+        expected.extend([AI_UDF_NAME, EMBED_UDF_NAME]);
+        for expected in expected {
+            assert!(
+                names.contains(&expected),
+                "{expected} not registered: {names:?}"
+            );
+        }
+        for function in model_functions {
+            assert_ne!(
+                function.signature().volatility,
+                datafusion::logical_expr::Volatility::Immutable,
+                "{} calls a model, so its results must not be cached",
+                function.name()
+            );
+        }
     }
 
     /// A cached result is keyed by its query, not by the definitions of the
