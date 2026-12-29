@@ -1,0 +1,67 @@
+name: native-text-search-results-cache-refresh
+duration: 2s
+description: >
+  A refresh evicts the SQL results read through `text_search`, as it evicts
+  the search results cache. With Cayenne's native full-text index (the
+  object-native metastore, one full-text column) it does not: after a refresh
+  has finished, a cached `text_search` query still answers the rows from
+  before the refresh, until `sql_results.item_ttl` ends. The query over a
+  Tantivy index is evicted (`search-function-results-cache.yaml`).
+
+sources:
+  src: { kind: files }
+  state: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: native-text-search-results-cache-refresh
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching:
+      sql_results: { enabled: true, item_ttl: 10m }
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: DocId }
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+
+steps:
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          1,apple pie
+          2,banana bread
+          3,pear tart
+  - start: {}
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['3']] }
+    eventually: 60s
+
+  # Cache a search through SQL that matches nothing yet.
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'zuluzulu') ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'zuluzulu') ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+
+  # Refresh with a row that matches, and wait for the refresh to finish.
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          1,apple pie
+          2,banana bread
+          3,pear tart
+          9,zuluzulu strudel
+  - refresh: docs
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM docs WHERE \"DocId\" = 9" }
+    expect: { status: 200, body-contains: '"n":1' }
+
+  # The cached query finds the row the source file holds.
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'zuluzulu') ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"DocId":9' }
