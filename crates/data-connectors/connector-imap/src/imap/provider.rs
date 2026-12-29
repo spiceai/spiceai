@@ -177,7 +177,8 @@ fn first_word(value: &str) -> String {
 /// back to the `text/html` part, then to the top-level decoded body for
 /// non-multipart messages, and finally to the raw decoded bytes if `mailparse`
 /// cannot parse the message at all — so content is never silently dropped.
-/// Attachment part bytes are never returned.
+/// Attachment part bytes are never returned. A message that is itself one file,
+/// with no parts, is returned whatever its disposition: it has no other text.
 fn extract_text_body(raw: &[u8]) -> String {
     if let Ok(parsed) = parse_mail(raw) {
         if let Some(text) =
@@ -618,6 +619,14 @@ mod tests {
                 "{disposition}"
             );
         }
+    }
+
+    #[test]
+    fn extract_text_body_keeps_a_message_that_is_one_file() {
+        let raw = b"Content-Type: text/plain\r\n\
+                    Content-Disposition: attachment; filename=\"a.txt\"\r\n\r\n\
+                    the only text\r\n";
+        assert_eq!(extract_text_body(raw).trim(), "the only text");
     }
 
     #[test]
