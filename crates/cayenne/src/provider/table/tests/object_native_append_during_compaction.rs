@@ -4495,12 +4495,43 @@ async fn a_layout_yields_only_to_a_column_filtered_on_often() {
 
     insert_batch(&reopened, descending_rows(400, 100)).await;
     insert_batch(&reopened, descending_rows(500, 100)).await;
+    let bounds = reopened.cluster_column_bounds(&[0, 1]);
     assert!(small_file_pass(&reopened, |_| Box::pin(async {})).await);
     assert_eq!(due().await, None, "the table has the layout");
+    // A Hilbert curve leaves each quadrant of its square once, for good.
+    let key = |value: i64| {
+        super::super::super::clustering::bound_key(
+            &ScalarValue::Int64(Some(value)),
+            &DataType::Int64,
+        )
+        .expect("a key")
+    };
+    let centre: Vec<u128> = bounds
+        .into_iter()
+        .map(|bounds| bounds.map(|(lo, hi)| u128::midpoint(lo, hi)))
+        .collect::<Option<_>>()
+        .expect("bounds");
+    let quadrants = |rows: &[(i64, i64)]| {
+        let mut visits: Vec<_> = rows
+            .iter()
+            .map(|row| (key(row.0) > centre[0], key(row.1) > centre[1]))
+            .collect();
+        visits.dedup();
+        visits
+    };
+    let revisits = |rows: &[(i64, i64)]| {
+        let visits = quadrants(rows);
+        let distinct: std::collections::HashSet<_> = visits.iter().collect();
+        visits.len() - distinct.len()
+    };
+    let mut unordered = by_v(&rows);
+    unordered.extend((400..600).map(|id| (id, -id)));
+    assert!(revisits(&unordered) > 0, "premise");
     let stored = stored_rows(&reopened).await;
+    assert_eq!(revisits(&stored), 0, "stored along the curve");
     assert!(
         !stored.is_sorted_by_key(|(id, _)| *id) && !stored.is_sorted_by_key(|(_, v)| *v),
-        "stored along the curve, not by either column"
+        "stored by neither column"
     );
     let mut expected = rows;
     expected.extend((400..600).map(|id| (id, -id)));

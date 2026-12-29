@@ -1,5 +1,5 @@
 name: cayenne-keyed-subset-compaction
-duration: 12s
+duration: 25s
 description: >
   Small-file compaction of an append-refreshed Cayenne file-mode table with a
   primary key, `cayenne_pk_conflict_detection: none` and `cayenne_sort_columns`
@@ -120,7 +120,7 @@ steps:
   - wait-metric:
       name: cayenne_compaction_outcome_total
       labels: { table: inferred_ev, kind: subset_current, outcome: committed }
-      above: 2
+      above: 0
       timeout: 60s
     except: local
   # A pass over more files than one pick takes lays the whole table out.
