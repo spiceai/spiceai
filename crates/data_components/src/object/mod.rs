@@ -90,8 +90,8 @@ fn parse_prefix_and_selection(
     let path = get_prefix(url)?;
     let prefix = path.to_string_lossy().to_string();
 
-    if path.extension().is_some() {
-        // The URL names a file, not a collection.
+    // A folder's name can hold a dot too: `reports.v1/`.
+    if !url.path().ends_with('/') && path.extension().is_some() {
         let filename = path.file_name().unwrap_or_default().to_string_lossy();
         let folder = prefix
             .strip_suffix(filename.as_ref())
@@ -144,6 +144,10 @@ mod tests {
         assert_eq!(
             select("file:///tmp/", Some(".txt")),
             expected("tmp", r"name ^.*\.txt$")
+        );
+        assert_eq!(
+            select("s3://bucket/reports.v1/", Some(".txt")),
+            expected("reports.v1", r"name ^.*\.txt$")
         );
         assert_eq!(
             select("s3://bucket/notes/report(1).txt", Some(".txt")),
