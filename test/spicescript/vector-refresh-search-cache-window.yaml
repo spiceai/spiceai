@@ -53,11 +53,13 @@ steps:
     expect: { rows: [['200001']] }
     eventually: 120s
 
-  # Cache the nearest document to `zuluzulu`, which is not the marker yet.
+  # Cache the nearest document to `zuluzulu`. It is one of the generated rows
+  # (ids 1 to 200000), not the marker, so serving this answer after the refresh
+  # fails the checks below.
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 1}' }
-    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }] }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, below: 9000001 }] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 1}' }
-    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }] }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, below: 9000001 }] }
 
   # Start a refresh that makes the marker the exact match and don't wait for it:
   # wait only until that row is readable, then ask the cached search at once.
