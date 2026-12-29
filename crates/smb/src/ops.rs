@@ -342,8 +342,8 @@ impl ShareSession {
     ) -> io::Result<(Vec<ObjectInfo>, Vec<String>)> {
         let smb_path: Arc<str> = to_smb_path(dir_path).into();
         let entries = self
-            .read_with_retry(|client, tree_id, _| {
-                read_directory(client, tree_id, Arc::clone(&smb_path))
+            .read_with_retry(|client, tree_id, caller| {
+                read_directory(client, tree_id, Arc::clone(&smb_path), caller)
             })
             .await?;
 
@@ -835,6 +835,7 @@ async fn read_directory(
     client: Arc<SmbClient>,
     tree_id: u32,
     smb_path: Arc<str>,
+    caller: Caller,
 ) -> io::Result<Vec<DirectoryEntry>> {
     let dir = client
         .create(
@@ -846,7 +847,9 @@ async fn read_directory(
             CreateOptions::DirectoryFile as u32,
         )
         .await?;
-    let entries = client.query_directory(tree_id, &dir.file_id, "*").await;
+    let entries = client
+        .query_directory_while(tree_id, &dir.file_id, "*", || !caller.is_gone())
+        .await;
     let _ = client.close(tree_id, &dir.file_id).await;
     entries
 }

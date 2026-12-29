@@ -1014,10 +1014,29 @@ impl SmbClient {
         file_id: &[u8; 16],
         pattern: &str,
     ) -> io::Result<Vec<DirectoryEntry>> {
+        self.query_directory_while(tree_id, file_id, pattern, || true)
+            .await
+    }
+
+    /// [`Self::query_directory`], asking for each page only while `wanted` holds. A
+    /// listing that stops early is an error, never a shorter listing.
+    pub(crate) async fn query_directory_while(
+        &self,
+        tree_id: u32,
+        file_id: &[u8; 16],
+        pattern: &str,
+        wanted: impl Fn() -> bool,
+    ) -> io::Result<Vec<DirectoryEntry>> {
         let mut all_entries = Vec::new();
         let mut first = true;
 
         loop {
+            if !wanted() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "nobody waits for this directory listing",
+                ));
+            }
             let msg_id = self.next_message_id();
             let mut hdr = Header::new(Command::QueryDirectory, msg_id);
             hdr.session_id = self.session_id;
@@ -2207,46 +2226,58 @@ mod tests {
         );
     }
 
-    /// The commands the client sends for one read that is abandoned while its first
-    /// chunk is on the way, and for the next request on the same connection.
-    #[tokio::test]
-    async fn an_abandoned_read_closes_its_file_and_keeps_the_connection() {
+    /// Log in to a server that holds back its answer to the first `held` request until
+    /// the caller has given it up, then read a small file on the same connection.
+    /// Returns the commands the server got and the ids of the files it was asked to close.
+    async fn abandon_and_read_on<F>(
+        held: Command,
+        abandon: impl FnOnce(Arc<crate::ShareSession>) -> F,
+    ) -> (Vec<u16>, Vec<u8>)
+    where
+        F: Future<Output = ()>,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("mock server addr").port();
-        let (reading, read_received) = tokio::sync::oneshot::channel();
-        let (abandoned, read_abandoned) = tokio::sync::oneshot::channel();
+        let (holding, request_held) = tokio::sync::oneshot::channel();
+        let (abandoned, request_abandoned) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("mock server: accept");
             let key = mock_login(&mut stream, false).await;
             answer_tree_connect(&mut stream, &key, TEST_TREE_ID).await;
-            let mut gates = Some((reading, read_abandoned));
+            let mut gates = Some((holding, request_abandoned));
             let mut commands = Vec::new();
             let mut opened = 0u8;
             let mut closed = Vec::new();
-            while commands.len() < 6 {
+            while closed.len() < 2 {
                 let req = read_frame(&mut stream).await;
                 let hdr = Header::decode(&req).expect("mock server: request header");
                 commands.push(hdr.command);
-                if hdr.command == Command::Read as u16
-                    && let Some((reading, read_abandoned)) = gates.take()
+                if hdr.command == held as u16
+                    && let Some((holding, request_abandoned)) = gates.take()
                 {
-                    reading.send(()).expect("the test waits for this");
-                    read_abandoned.await.expect("the test sends this");
+                    holding.send(()).expect("the test waits for this");
+                    request_abandoned.await.expect("the test sends this");
                 }
                 let mut body = vec![0u8; 88];
+                let mut status = 0;
                 if hdr.command == Command::Create as u16 {
                     opened += 1;
                     body[64..80].fill(opened);
                 } else if hdr.command == Command::Close as u16 {
                     // The file id follows eight bytes of fixed fields.
                     closed.push(req[SMB2_HEADER_SIZE + 8]);
-                }
-                if hdr.command == Command::Read as u16 {
+                } else if hdr.command == Command::Read as u16 {
                     // One chunk of four bytes, right after the 16 bytes of fixed fields.
                     body[2..4].copy_from_slice(&80u16.to_le_bytes());
                     body[4..8].copy_from_slice(&4u32.to_le_bytes());
+                } else if hdr.command == Command::QueryDirectory as u16 {
+                    // Two pages without entries, then the end of the folder.
+                    body[2..4].copy_from_slice(&72u16.to_le_bytes());
+                    if commands.iter().filter(|c| **c == hdr.command).count() > 2 {
+                        status = 0x8000_0006; // STATUS_NO_MORE_FILES
+                    }
                 }
-                let mut resp = build_response(&hdr, 0, TEST_SESSION_ID, &body);
+                let mut resp = build_response(&hdr, status, TEST_SESSION_ID, &body);
                 sign_message(&mut resp, &key);
                 write_frame(&mut stream, &resp).await;
             }
@@ -2263,32 +2294,59 @@ mod tests {
             read_timeout: Some(Duration::from_secs(5)),
         };
         let pool = crate::SmbPool::connect(config, 1).await.expect("log in");
-        let share = crate::ShareSession::connect(pool, "data")
-            .await
-            .expect("tree connect");
+        let share = Arc::new(
+            crate::ShareSession::connect(pool, "data")
+                .await
+                .expect("tree connect"),
+        );
         {
-            let read = share.get_object_range("large.csv", 0, 1024);
-            tokio::pin!(read);
+            let request = abandon(Arc::clone(&share));
+            tokio::pin!(request);
             tokio::select! {
-                _ = &mut read => panic!("the server has not answered yet"),
-                result = read_received => result.expect("the server got the read"),
+                () = &mut request => panic!("the server has not answered yet"),
+                result = request_held => result.expect("the server got the request"),
             }
         }
         abandoned.send(()).expect("the server waits for this");
         let next = share.get_object_range("small.csv", 0, 4).await;
         assert_eq!(next.expect("the connection still works").len(), 4);
 
-        let [create, read, close] =
-            [Command::Create, Command::Read, Command::Close].map(|c| c as u16);
-        let (mut commands, mut closed) = tokio::time::timeout(Duration::from_secs(5), server)
+        let (commands, mut closed) = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("both files are closed")
             .expect("mock server task");
-        // The abandoned read's CLOSE can go out before, between or after the next two.
-        commands[2..].sort_unstable();
-        assert_eq!(commands, [create, read, create, close, close, read]);
         closed.sort_unstable();
+        (commands, closed)
+    }
+
+    /// How often each of `commands` was sent. The abandoned request's CLOSE can go out
+    /// before, between or after the requests of the next read, so their order is open.
+    fn times<const N: usize>(sent: &[u16], commands: [Command; N]) -> [usize; N] {
+        commands.map(|c| sent.iter().filter(|sent| **sent == c as u16).count())
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_read_closes_its_file_and_keeps_the_connection() {
+        let (sent, closed) = abandon_and_read_on(Command::Read, async |share| {
+            let _ = share.get_object_range("large.csv", 0, 1024).await;
+        })
+        .await;
+        // One chunk of the abandoned read and the whole next one, which is one chunk.
+        assert_eq!(times(&sent, [Command::Create, Command::Read]), [2, 2]);
         assert_eq!(closed, [1, 2], "each file is closed once");
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_listing_asks_for_no_more_pages_and_closes_its_folder() {
+        let (sent, closed) = abandon_and_read_on(Command::QueryDirectory, async |share| {
+            let _ = share.list_directory("many").await;
+        })
+        .await;
+        assert_eq!(
+            times(&sent, [Command::Create, Command::QueryDirectory]),
+            [2, 1]
+        );
+        assert_eq!(closed, [1, 2], "the folder and the file are closed once");
     }
 
     #[test]
