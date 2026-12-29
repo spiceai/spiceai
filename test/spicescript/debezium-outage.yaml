@@ -1,0 +1,162 @@
+name: debezium-outage
+duration: 120s
+tags: [long]
+description: >
+  Two datasets follow Debezium topics on one Kafka broker (`from: debezium:`),
+  one of them a table of 1,000 columns, and answer as PostgreSQL does, each
+  value under its own column. While the broker is down they stay ready and
+  answer with the rows they hold. Once it is back they apply the changes
+  PostgreSQL made meanwhile, each once, without a restart of spiced. A spiced
+  that starts while the broker is down is not ready, and becomes ready with
+  the current rows once the broker is back.
+
+sources:
+  src: { kind: postgres }
+  # Two listeners: Debezium, in a container, reaches the broker as
+  # host.docker.internal; spiced, on the host, as 127.0.0.1.
+  kafka:
+    kind: docker
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [9092, 19092]
+    command: [redpanda, start, --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092',
+      --advertise-kafka-addr, 'internal://host.docker.internal:${port.9092},external://127.0.0.1:${port.19092}']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+  dbz:
+    kind: docker
+    image: quay.io/debezium/server:3.1
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: debezium-outage
+  datasets:
+    - from: debezium:${sources.src.namespace}.public.t
+      name: t
+      params: &params
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: plaintext
+      acceleration: &changes { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: debezium:${sources.src.namespace}.public.wide
+      name: wide
+      params: *params
+      acceleration: *changes
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  # `wide` has `id` and c001 to c999, whose types repeat bigint, text, float8,
+  # boolean. In row r, column n is r * 1000 + n (for a boolean, whether that is
+  # a multiple of 3), and NULL where r + n is a multiple of 7.
+  - source-exec:
+      src: |
+        CREATE TABLE t (id bigint PRIMARY KEY, v text, n bigint);
+        ALTER TABLE t REPLICA IDENTITY FULL;
+        INSERT INTO t SELECT g, 'v' || g, g * 10 FROM generate_series(1, 500) g;
+        DO $$ BEGIN EXECUTE (
+          SELECT 'CREATE TABLE wide (id bigint PRIMARY KEY, ' || string_agg(
+            format('c%s %s', lpad(n::text, 3, '0'), (ARRAY['bigint', 'text', 'float8', 'boolean'])[n % 4 + 1]), ', ' ORDER BY n) || ')'
+          FROM generate_series(1, 999) n); END $$;
+        ALTER TABLE wide REPLICA IDENTITY FULL;
+        CREATE FUNCTION add_wide(first int, last int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN EXECUTE (
+          SELECT 'INSERT INTO wide SELECT r, ' || string_agg(
+            format('CASE WHEN (r + %s) %% 7 <> 0 THEN %s END', n,
+              format((ARRAY['r * 1000 + %s', '''x'' || (r * 1000 + %s)', '(r * 1000 + %s) / 8.0', '(r * 1000 + %s) %% 3 = 0'])[n % 4 + 1], n)), ', ' ORDER BY n)
+            || format(' FROM generate_series(%s, %s) r', first, last)
+          FROM generate_series(1, 999) n); END $$;
+        SELECT add_wide(1, 5);
+  # Starts Debezium (again), resuming from its offsets file when it has one.
+  - source-exec:
+      dbz: &debezium >-
+        mkdir -p /tmp/${sources.src.namespace};
+        cd /debezium;
+        DEBEZIUM_SINK_TYPE=kafka
+        DEBEZIUM_SINK_KAFKA_PRODUCER_BOOTSTRAP_SERVERS=${sources.dbz.host_from_container}:${sources.kafka.port.9092}
+        DEBEZIUM_SINK_KAFKA_PRODUCER_KEY_SERIALIZER=org.apache.kafka.common.serialization.StringSerializer
+        DEBEZIUM_SINK_KAFKA_PRODUCER_VALUE_SERIALIZER=org.apache.kafka.common.serialization.StringSerializer
+        DEBEZIUM_SOURCE_CONNECTOR_CLASS=io.debezium.connector.postgresql.PostgresConnector
+        DEBEZIUM_SOURCE_OFFSET_STORAGE_FILE_FILENAME=/tmp/${sources.src.namespace}/offsets.dat
+        DEBEZIUM_SOURCE_OFFSET_FLUSH_INTERVAL_MS=0
+        DEBEZIUM_SOURCE_DATABASE_HOSTNAME=${sources.dbz.host_from_container}
+        DEBEZIUM_SOURCE_DATABASE_PORT=${sources.src.params.pg_port}
+        DEBEZIUM_SOURCE_DATABASE_USER=${sources.src.params.pg_user}
+        DEBEZIUM_SOURCE_DATABASE_PASSWORD=${sources.src.params.pg_pass}
+        DEBEZIUM_SOURCE_DATABASE_DBNAME=${sources.src.params.pg_db}
+        DEBEZIUM_SOURCE_TOPIC_PREFIX=${sources.src.namespace}
+        DEBEZIUM_SOURCE_TABLE_INCLUDE_LIST=public.t,public.wide
+        DEBEZIUM_SOURCE_PLUGIN_NAME=pgoutput
+        DEBEZIUM_SOURCE_SLOT_NAME=dbz_${sources.src.namespace}
+        DEBEZIUM_SOURCE_PUBLICATION_NAME=dbz_${sources.src.namespace}
+        DEBEZIUM_FORMAT_VALUE=json
+        DEBEZIUM_FORMAT_KEY=json
+        QUARKUS_HTTP_PORT=${instance.port}
+        QUARKUS_LOG_FILE_ENABLE=false
+        nohup /debezium/run.sh > /proc/1/fd/1 2>&1 < /dev/null &
+        echo $! > /tmp/${sources.src.namespace}/pid
+  - source-query: { kafka: "rpk topic list | awk '{ print $1 }' | grep -cxE '${sources.src.namespace}[.]public[.](t|wide)'" }
+    expect: { rows: [['2']] }
+    eventually: 60s
+  - start: {}
+  - query: SELECT * FROM t
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM information_schema.columns WHERE table_name = 'wide'
+    expect: { rows: [['1000']] }
+  - query: SELECT * FROM wide
+    eventually: 60s
+  - query: SELECT id, c001, c002, c003, c004, c997, c998, c999 FROM wide WHERE id = 2
+    expect: { rows: [['2', x2001, '250.25', 'false', '2004', x2997, '374.75', null]] }
+
+  # The broker stops, and PostgreSQL keeps changing.
+  - stop-source: kafka
+  - source-exec:
+      src: &change |
+        INSERT INTO t SELECT max(id) + g, 'later', g FROM t, generate_series(1, 100) g GROUP BY g;
+        UPDATE t SET v = v || '+', n = n + 1 WHERE id % 7 = 0;
+        DELETE FROM t WHERE id IN (SELECT min(id) FROM t);
+        UPDATE wide SET c001 = c001 || '+', c999 = NOT c999, c500 = NULL WHERE id % 2 = 0;
+        DELETE FROM wide WHERE id IN (SELECT min(id) FROM wide);
+        SELECT add_wide(max(id)::int + 1, max(id)::int + 2) FROM wide;
+  - assert-log: { contains: ["All Kafka brokers are down for dataset 't'", "All Kafka brokers are down for dataset 'wide'"] }
+    eventually: 60s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+  - assert-status: { dataset: t, status: Ready }
+  - assert-status: { dataset: wide, status: Ready }
+  - query: SELECT count(*) AS n, sum(n) AS total, min(id) AS first FROM t
+    expect: { rows: [['500', '1252500', '1']] }
+  - query: SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM wide
+    expect: { rows: [['5', '1', '5']] }
+
+  # Debezium gives up when the broker is away for long; a supervisor restarts it.
+  - start-source: kafka
+  - source-exec: { dbz: "kill $(cat /tmp/${sources.src.namespace}/pid) 2>/dev/null; sleep 3; true" }
+  - source-exec: { dbz: *debezium }
+  - query: SELECT * FROM t
+    eventually: 120s
+  - query: SELECT * FROM wide
+    eventually: 120s
+
+  # The same, with spiced starting while the broker is down.
+  - stop: {}
+  - stop-source: kafka
+  - source-exec: { src: *change }
+  - start: { ready: false }
+  - sleep: 10s
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+  - start-source: kafka
+  - source-exec: { dbz: "kill $(cat /tmp/${sources.src.namespace}/pid) 2>/dev/null; sleep 3; true" }
+  - source-exec: { dbz: *debezium }
+  - wait-ready: { timeout: 180s }
+  - query: SELECT * FROM t
+    eventually: 120s
+  - query: SELECT * FROM wide
+    eventually: 120s
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM t
+    expect: { rows: [['0']] }
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM wide
+    expect: { rows: [['0']] }
