@@ -2890,7 +2890,8 @@ pub(crate) mod tests {
     /// other way round.
     #[tokio::test]
     async fn returned_merges_and_batches_take_no_place_of_each_other() {
-        let df = Arc::new(DataFusion::builder(RuntimeStatus::new()).build());
+        let df =
+            Arc::new(instance(&["--allow-insecure-connections"], "nobody", "http://unused").await);
         let publisher = Publisher::new(df);
         let all = u32::try_from(PUBLISHER_MAX_WAITING_COMMITS).expect("a small bound");
         let merge = || PublishRequest {
