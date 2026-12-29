@@ -372,11 +372,11 @@ fn fizz(ids: impl Iterator<Item = i64>) -> Vec<i64> {
     ids.filter(|id| id % 3 == 0).collect()
 }
 
-/// A compaction that commits a new snapshot replaces three files, each with
-/// its own run. The runs stay registered while the replaced files are retired
-/// and not yet forgotten; the pass that forgets the files unregisters and
-/// retires the runs; their objects are deleted only once their own retention
-/// has passed. Searches stay exact throughout.
+/// A compaction committed in place replaces three files, each with its own
+/// run, and retires the files in the current snapshot. The next sweep finds no
+/// readable file under the replaced runs, so it unregisters and retires them;
+/// their objects are deleted only once their own retention has passed.
+/// Searches stay exact throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replaced_runs_leave_after_their_files_and_their_objects_after_the_retention() {
     let f = Fixture::new(1, true).await;
@@ -401,14 +401,9 @@ async fn replaced_runs_leave_after_their_files_and_their_objects_after_the_reten
     );
     assert_eq!(f.matching_ids("fizz").await, fizz(1..=60));
 
-    // The replaced files are retired, and the replaced snapshot still names
-    // them: their runs stay.
+    // The replaced files are retired in place, so no snapshot names them: the
+    // next sweep unregisters and retires their runs.
     f.sweep(false).await;
-    assert_eq!(f.registered_runs().await, committed);
-    assert_eq!(f.run_objects().await, committed);
-
-    // The pass that deletes and forgets them retires their runs.
-    f.sweep(true).await;
     assert_eq!(f.registered_runs().await, output);
     let retired = f.retired().await;
     assert!(
@@ -496,7 +491,7 @@ async fn an_unregistered_run_is_kept_while_a_file_it_covers_is_readable_and_then
         .expect("a registered run");
     let refused = f
         .native()
-        .retire_orphans(&f.table_id(), std::slice::from_ref(&registered))
+        .retire_orphans(&f.table_id(), &[(registered.clone(), 0)])
         .await
         .expect_err("a registered run's key is not retired");
     assert!(

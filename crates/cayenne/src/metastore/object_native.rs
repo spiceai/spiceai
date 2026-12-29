@@ -35,6 +35,8 @@ mod registry;
 mod slot;
 mod transactions;
 mod unit;
+#[cfg(test)]
+pub(crate) use registry::replayed_dataset_at;
 pub use registry::{
     CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
     new_dataset_folder,
@@ -54,6 +56,9 @@ pub struct IndexRunFile<'a> {
     pub files: &'a [String],
     /// The run file's key, relative to the table's directory.
     pub run_key: &'a str,
+    /// The run file's size in bytes, for its retirement record when the run
+    /// is not registered; 0 when the caller does not know it.
+    pub size: u64,
 }
 
 /// A full-text run object that no run is registered for, found by the orphan
@@ -66,6 +71,8 @@ pub struct FullTextRunObject<'a> {
     pub run_name: &'a str,
     /// The data files the run covers, read from its header.
     pub covers: &'a cayenne_metastore_actions::state::RunCoverage,
+    /// The run object's size in bytes, as the store listed it.
+    pub size: u64,
 }
 
 /// One head log: a serial writer and its last acknowledged state. The catalog
@@ -106,12 +113,6 @@ struct Domain {
 struct OpenSummary {
     replayed: usize,
     lease: u64,
-}
-
-pub(crate) struct LocalTextSnapshot {
-    /// Each file's physical row count, by the path its manifest row names.
-    pub(crate) row_counts: std::collections::HashMap<String, i64>,
-    pub(crate) runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
 /// How this instance holds a log's head.
@@ -297,6 +298,9 @@ struct Inner {
     pending: Vec<Pending>,
     /// The changes the commit in flight carries, while the head writer is lent to it.
     in_flight: Option<group_commit::InFlight>,
+    /// The buffered changes whose scope lets them join a commit another flush
+    /// begins, by id, and until when ([`group_commit::Flush::Joining`]).
+    joining: std::collections::BTreeMap<u64, tokio::time::Instant>,
     /// The committed state, while [`Self::reader`] holds changes that have not
     /// committed yet; `None` when it holds none. Reads that readers share are
     /// served from it, so no reader sees a change before its commit.

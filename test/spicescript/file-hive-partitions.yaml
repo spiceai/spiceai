@@ -1,0 +1,205 @@
+name: file-hive-partitions
+duration: 6s
+tags: [macos-smoke]
+description: >
+  A Hive-partitioned Parquet tree written by DuckDB (`COPY … PARTITION_BY`)
+  on two columns, one with a mixed-case name, answers through a `file:`
+  dataset with `hive_partitioning_enabled` as DuckDB answers reading the same
+  tree: read in place, and accelerated into Cayenne in file and memory mode,
+  over Flight, Flight SQL and HTTP JSON. The partition values include the ones
+  a writer escapes in a directory name (a space, a slash, an equals sign, a
+  percent sign, a plus sign, a quote, text that is itself an escape, and
+  non-ASCII text), a value with leading zeros, and NULL in either column.
+  Filters, groupings and aggregates on the partition columns alone, on file
+  columns alone and on both return DuckDB's rows; read in place, a filter on a
+  partition column reads only that partition's files. The newest file of the
+  tree, which Spice reads the schema from, is under an escaped directory name.
+  A second dataset reads a directory of files whose own names each hold an
+  escape.
+
+sources:
+  src: { kind: duckdb }
+
+variants:
+  federated: {}
+  cayenne:
+    datasets: &file
+      h: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      p: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native:
+    datasets: *file
+    spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
+  cayenne-memory:
+    datasets:
+      h: { acceleration: { enabled: true, engine: cayenne, mode: memory } }
+      p: { acceleration: { enabled: true, engine: cayenne, mode: memory } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: file-hive-partitions
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: 'file:${instance.dir}/lake/'
+      name: h
+      params: { file_format: parquet, hive_partitioning_enabled: true }
+    - from: 'file:${instance.dir}/plain/'
+      name: p
+      params: { file_format: parquet }
+
+defaults:
+  # A cluster buckets the acceleration on this column (--cluster).
+  cluster-partition-by: { '*': Id }
+
+steps:
+  # DuckDB writes one directory per ("Region", yr) pair, escaping the values
+  # in the directory names, and reads the tree back through the view `h`,
+  # which is the oracle. Spice reads a partition column as a string, so DuckDB
+  # is told not to guess a narrower type from the values. Row 14 is written
+  # last, so the newest file is under `Region=north%20west`.
+  - source-exec:
+      src: |
+        CREATE TABLE staged AS SELECT * FROM (VALUES
+          (1, 'east', '2024', 10, 'a'), (2, 'east', '2025', 20, 'b'), (3, 'east', '2024', NULL, 'c'),
+          (4, 'north west', '2024', 40, 'd'), (5, 'a/b', '2024', 50, 'e'), (6, 'x=y', '2025', 60, 'f'),
+          (7, '50%', '2024', 70, 'g'), (8, 'é日本', '007', 80, 'h'), (9, NULL, '2024', 90, 'i'),
+          (10, 'east', NULL, 100, 'j'), (11, 'a+b', '2024', 110, NULL), (12, 'it''s', '2024', 120, 'l'),
+          (13, 'a%20b', '2024', 130, 'm'), (14, 'north west', '2025', 140, 'n')
+        ) AS v("Id", "Region", yr, v, s);
+        COPY (SELECT * FROM staged WHERE "Id" < 14) TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr));
+        COPY (SELECT * FROM staged WHERE "Id" = 14) TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr), APPEND);
+        CREATE VIEW h AS SELECT * FROM read_parquet('${instance.dir}/lake/**/*.parquet', hive_partitioning = true, hive_types_autocast = false);
+  # Files whose names are not partitions. Every name holds an escape, so the
+  # newest does whichever file that is.
+  - source-exec:
+      src: |
+        COPY (SELECT 1 AS "Id", 'x' AS s) TO '${instance.dir}/plain' (FORMAT parquet, PER_THREAD_OUTPUT, FILENAME_PATTERN 'a%20b_{i}');
+        COPY (SELECT 2 AS "Id", 'y' AS s) TO '${instance.dir}/plain/north west 50%25.parquet' (FORMAT parquet);
+        COPY (SELECT 3 AS "Id", NULL::VARCHAR AS s) TO '${instance.dir}/plain/sales 50%25 a+b%2Fc.parquet' (FORMAT parquet);
+        CREATE VIEW p AS SELECT * FROM read_parquet('${instance.dir}/plain/*.parquet');
+  # The fixture is what the queries below assume: thirteen directories, three
+  # plain files, and what DuckDB reads back is what it was given.
+  - source-query:
+      src: SELECT count(DISTINCT filename) FROM read_parquet('${instance.dir}/lake/**/*.parquet', filename = true)
+    expect: { rows: [[13]] }
+  - source-query:
+      src: >-
+        SELECT (SELECT count(*) FROM (SELECT "Id", "Region", yr, v, s FROM h EXCEPT ALL SELECT "Id", "Region", yr, v, s FROM staged))
+        + (SELECT count(*) FROM (SELECT "Id", "Region", yr, v, s FROM staged EXCEPT ALL SELECT "Id", "Region", yr, v, s FROM h))
+    expect: { rows: [[0]] }
+  - source-query:
+      src: SELECT count(DISTINCT filename), count(*) FILTER (WHERE filename NOT LIKE '%\%2%' ESCAPE '\') FROM read_parquet('${instance.dir}/plain/*.parquet', filename = true)
+    expect: { rows: [[3, 0]] }
+  - source-query:
+      src: SELECT count(*), count("Region"), count(yr) FROM h
+    expect: { rows: [[14, 13, 13]] }
+  - start: {}
+
+  - query: >-
+      SELECT column_name, data_type, is_nullable FROM information_schema.columns
+      WHERE table_name = 'h' AND column_name <> 's' ORDER BY column_name
+    only: federated
+    expect:
+      rows:
+        - [Id, Int32, 'YES']
+        - [Region, Utf8, 'YES']
+        - [v, Int32, 'YES']
+        - [yr, Utf8, 'YES']
+
+  - query: SELECT "Id", "Region", yr, v, s FROM h ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT * FROM h
+    expect: { oracle: src }
+  # Partition columns alone, file columns alone, and both.
+  - query: SELECT DISTINCT "Region", yr FROM h
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT "Region" FROM h
+    expect: { oracle: src }
+  - query: SELECT "Id", v FROM h
+    expect: { oracle: src }
+  - query: SELECT yr, "Id" FROM h
+    expect: { oracle: src }
+  - query: SELECT "Region", yr, count(*) AS n, sum(v) AS total FROM h GROUP BY "Region", yr
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: >-
+      SELECT count(*) AS n, count("Region") AS regions, count(DISTINCT "Region") AS distinct_regions, count(yr) AS years,
+      min("Region") AS lo, max("Region") AS hi, min(yr) AS first_year, max(yr) AS last_year FROM h
+    expect: { oracle: src }
+  # Each escaped value, by equality. Read in place, an equality on a value that
+  # holds `=`, `+` or `'` returns no rows
+  # (#18503, known-failing/files-and-lakes/file-hive-partition-equality-escaped.yaml).
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'east'
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'north west'
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a/b'
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = '50%'
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'é日本'
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a%20b'
+    expect: { oracle: src }
+  # The directory names, which are not the values.
+  - query: >-
+      SELECT "Id" FROM h WHERE "Region" IN ('north%20west', 'a%2Fb', 'x%3Dy', '50%25', 'a%2Bb', 'it%27s', 'a%2520b', 'a b',
+      '__HIVE_DEFAULT_PARTITION__') OR yr = '__HIVE_DEFAULT_PARTITION__'
+    expect-empty: true
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" IS NULL OR yr IS NULL
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" IS NOT NULL AND yr IS NOT NULL
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" <> 'east'
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" IN ('east', 'x=y', 'absent') AND yr = '2025'
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" LIKE 'a%' OR "Region" LIKE '%\%' ESCAPE '\'
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" > 'east' AND yr < '2025'
+    expect: { oracle: src }
+  # A value with leading zeros is the text in the directory name, not a number.
+  - query: SELECT "Id", yr, length(yr) AS n FROM h WHERE yr = '007'
+    expect: { oracle: src }
+  - query: SELECT "Id" FROM h WHERE yr = '7'
+    expect-empty: true
+    expect: { oracle: src }
+  - query: SELECT "Id", CAST(yr AS INT) + 1 AS next_year FROM h WHERE yr IS NOT NULL
+    expect: { oracle: src }
+  # A partition column and a file column in one filter, and in a join.
+  - query: SELECT "Id", "Region", v, s FROM h WHERE ("Region" = 'east' AND v > 10) OR (yr = '2025' AND s < 'g') OR v IS NULL
+    expect: { oracle: src }
+  - query: >-
+      SELECT a."Id" AS a_id, b."Id" AS b_id, a."Region" AS region FROM h a JOIN h b
+      ON a."Region" = b."Region" AND a.yr <> b.yr
+    expect: { oracle: src }
+  - query: SELECT "Id", "Region", yr FROM h ORDER BY "Region" DESC NULLS LAST, yr NULLS FIRST, "Id" LIMIT 6
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+
+  - query: SELECT "Id", s FROM p ORDER BY "Id"
+    protocols: [flight, flightsql, http]
+    expect: { oracle: src }
+  - query: SELECT count(*) AS n, count(s) AS strings, sum("Id") AS total FROM p
+    expect: { oracle: src }
+
+  # Read in place, the scan opens the two files of the one partition directory
+  # the filter names. Accelerated, the rows come from Cayenne.
+  - explain: SELECT "Id", v FROM h WHERE "Region" = 'north west'
+    analyze: true
+    only: federated
+    contains:
+      - 'lake/Region=north%20west/yr=2024/'
+      - 'lake/Region=north%20west/yr=2025/'
+      - 'projection=[Id, v], file_type=parquet'
+      - 'files_opened=2'
+    omits: ['Region=east']
+  - explain: SELECT "Id", v FROM h WHERE "Region" = 'north west'
+    except: federated
+    contains: [CayenneAccelerationExec]
+    omits: ['file_type=parquet']

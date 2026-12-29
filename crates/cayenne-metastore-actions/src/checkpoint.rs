@@ -97,9 +97,16 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
     // After every entry that makes a file live, data files and blobs alike: a
     // retired key is live nowhere.
     if !s.retired.is_empty() {
-        actions.push(Action::new(Kind::RetireFiles(p::FileKeys {
+        actions.push(Action::new(Kind::RetireFiles(p::RetiredFiles {
             table_id: t(),
-            keys: s.retired.iter().cloned().collect(),
+            files: s
+                .retired
+                .iter()
+                .map(|(key, size)| p::RetiredFile {
+                    key: key.clone(),
+                    size: *size,
+                })
+                .collect(),
         })));
     }
     if !s.unsketched.is_empty() {
@@ -275,6 +282,7 @@ mod tests {
             p::DvEntry {
                 id: "dv".into(),
                 path: "delete".into(),
+                format: p::DELETION_OBJECT_FORMAT.into(),
                 seq: 9,
                 ..Default::default()
             },
@@ -286,6 +294,7 @@ mod tests {
             p::DvEntry {
                 id: "dv-inline".into(),
                 path: "inline:dv-inline".into(),
+                format: p::INLINE_DELETION_FORMAT.into(),
                 seq: 9,
                 count: 1,
                 inline: Some(p::InlineDeletes {
@@ -349,11 +358,11 @@ mod tests {
                 published: true,
             },
         );
-        s.retired.insert("merged/file".into());
+        s.retired.insert("merged/file".into(), 1_234);
         // Retired keys are paged one per item, so these keep the one-item
         // target above twenty pages.
-        s.retired.insert("merged/other".into());
-        s.retired.insert("merged/third".into());
+        s.retired.insert("merged/other".into(), 0);
+        s.retired.insert("merged/third".into(), 70_000_000_000);
         // Unsketched keys are paged one per item too.
         s.unsketched.insert("file".into());
         s.unsketched.insert("second".into());
@@ -453,7 +462,8 @@ mod tests {
             ObjRef FileEntry PartitionValues PartitionField SetPartitionSpec RecordedStats
             DictionaryColumns DictionaryColumn DvEntry InlineDeletes ColdEntry PkSeq CreateTable
             TableRef SetSchema SetConfig SetCurrentSnapshot AdvanceSeq AddFiles RemoveBySnapshot
-            FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups
+            FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups RetiredFiles
+            RetiredFile ReplaceFiles
             AddDeleteFiles RemoveDeleteFiles SetTableStats AddColdFiles SetPkIndex IndexRun
             InlinedData UpdateInlinedData RemoveInlined InlinedDelete SetInlinedDeletesPublished
             AddKeys ClearInsertRecords AddPartition AdvanceSourcePosition Unconverted Prepare
@@ -494,6 +504,33 @@ mod tests {
         state.apply(&decode(&later)).expect("applies");
         assert_eq!(state, written);
         assert_eq!(state_as_root_pages(&state, 1), pages);
+    }
+
+    /// Table `id` of `state` refuses `action` with `error`, alone and inside a
+    /// [`p::Prepare`], and nothing of the record that holds it applies.
+    fn assert_refused(state: &DatasetState, action: Action, error: &crate::ApplyError) {
+        let advance = Action::new(Kind::AdvanceSeq(p::AdvanceSeq {
+            table_id: "id".into(),
+            to: 20,
+        }));
+        let record = Record {
+            committed_unix_ms: 0,
+            actions: vec![advance, action],
+        };
+        let mut after = state.clone();
+        assert_eq!(after.apply(&record).as_ref(), Err(error));
+        assert_eq!(&after, state, "applied nothing: {error}");
+
+        let prepare = Record {
+            committed_unix_ms: 0,
+            actions: vec![Action::new(Kind::Prepare(p::Prepare {
+                txn: "txn".into(),
+                footprint: vec!["id".into()],
+                actions: prost::Message::encode_to_vec(&record),
+            }))],
+        };
+        assert_eq!(after.apply(&prepare).as_ref(), Err(error), "in a Prepare");
+        assert_eq!(&after, state, "prepared nothing: {error}");
     }
 
     /// A removal whose `Select` value this build does not know is refused, alone
@@ -539,35 +576,47 @@ mod tests {
                 ..Default::default()
             }),
         ] {
-            let advance = Action::new(Kind::AdvanceSeq(p::AdvanceSeq {
-                table_id: table_id(),
-                to: 20,
-            }));
             let removal = Action::new(removal);
-            let name = removal.name();
-            let record = Record {
-                committed_unix_ms: 0,
-                actions: vec![advance, removal],
-            };
-            let refused = Err(crate::ApplyError::UnknownSelect {
-                action: name,
+            let error = crate::ApplyError::UnknownSelect {
+                action: removal.name(),
                 table_id: table_id(),
                 select,
-            });
-            let mut after = state.clone();
-            assert_eq!(after.apply(&record), refused);
-            assert_eq!(after, state, "{name} applied nothing");
-
-            let prepare = Record {
-                committed_unix_ms: 0,
-                actions: vec![Action::new(Kind::Prepare(p::Prepare {
-                    txn: "txn".into(),
-                    footprint: vec![table_id()],
-                    actions: prost::Message::encode_to_vec(&record),
-                }))],
             };
-            assert_eq!(after.apply(&prepare), refused, "in a Prepare");
-            assert_eq!(after, state, "{name} prepared nothing");
+            assert_refused(&state, removal, &error);
+        }
+    }
+
+    /// A deletion vector in a format this build does not know is refused, alone
+    /// and inside a [`p::Prepare`], and nothing of its record applies.
+    #[test]
+    fn an_unknown_deletion_vector_format_is_refused() {
+        let mut state = DatasetState::default();
+        state.tables.insert("id".into(), full_table());
+        for (inline, format) in [
+            (false, "arrow_ipc_v2"),
+            (false, p::INLINE_DELETION_FORMAT),
+            (false, ""),
+            (true, "inline_v2"),
+            (true, p::DELETION_OBJECT_FORMAT),
+        ] {
+            let vector = p::DvEntry {
+                id: "new".into(),
+                path: "new".into(),
+                format: format.into(),
+                inline: inline.then(|| p::InlineDeletes {
+                    encoding: p::InlineDeletesEncoding::SortedKeys as i32,
+                    payload: vec![1, 7],
+                }),
+                ..Default::default()
+            };
+            let add = crate::state::add_delete_files_action("id", vec![vector], inline);
+            let error = crate::ApplyError::UnknownDeletionFormat {
+                action: add.name(),
+                table_id: "id".into(),
+                path: "new".into(),
+                format: format.into(),
+            };
+            assert_refused(&state, add, &error);
         }
     }
 

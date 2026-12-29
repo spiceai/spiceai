@@ -1,0 +1,82 @@
+name: cayenne-write-back-checkpoint-race
+duration: 40s
+description: >
+  Write-back transactions on a Cayenne CDC dataset, committed while the first
+  in-memory tier checkpoint runs, leave one row per primary key. The checkpoint
+  writes the inline rows it read to a file and then removes every inline
+  tombstone; a transaction that superseded an inline row and committed inside
+  that window lost its tombstone, so the old row stayed live beside its
+  replacement, also after a restart, and write-back delivery to PostgreSQL
+  failed on that key from then on (#16903). The window is short, so the script
+  runs it several times, each with a fresh dataset.
+
+# Independent attempts at the race: each is a run of its own, with its own
+# source tables and a fresh inline corpus.
+matrix:
+  attempt: [1, 2, 3]
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  # The default metastore and the object-native one both had the race.
+  write-back: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-write-back-checkpoint-race
+  datasets:
+    - from: postgres:public.acct
+      name: acct
+      params: { $merge: '${sources.src.params}', pg_replication_slot: 'cr_acct_${sources.src.namespace}' }
+      access: read_write
+      replication: { enabled: true }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, write_mode: write_back, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE acct (id int PRIMARY KEY, bal bigint NOT NULL);
+        INSERT INTO acct SELECT i, 1000 FROM generate_series(1, 200) i;
+  - start: {}
+  - query: SELECT count(*) AS n, sum(bal) AS total FROM acct
+    expect: { rows: [['200', '200000']] }
+    eventually: 60s
+
+  # Spice updates keys 1-100 in transactions, which supersede their inline
+  # rows from the initial load; the source updates keys 101-200, and the
+  # changes it streams fill the in-memory tier that the checkpoints write out.
+  - background:
+      id: spice-writes
+      query: >-
+        BEGIN; UPDATE acct SET bal = bal + 1 WHERE id = 1 + (${round} % 100); COMMIT;
+      every: 20ms
+  - background:
+      id: source-writes
+      source-exec:
+        src: UPDATE acct SET bal = bal + 1 WHERE id = 101 + (${round} % 100);
+      every: 20ms
+  - sleep: 10s
+  # A transaction that conflicts with a CDC apply is refused with a retryable
+  # conflict; the answers below show which committed.
+  - stop-background: { id: spice-writes, allow: ['^409 Conflict: transaction write conflict'] }
+  - stop-background: { id: source-writes }
+
+  # No key has more than one row.
+  - query: SELECT id, count(*) AS n FROM acct GROUP BY id HAVING count(*) > 1 ORDER BY id
+    expect-empty: true
+  # Every write reached PostgreSQL, and every source write reached Spice.
+  - query: SELECT * FROM acct
+    eventually: 60s
+  - query: SELECT sum(bal) - 200000 AS added FROM acct
+  - restart: {}
+  - query: SELECT id, count(*) AS n FROM acct GROUP BY id HAVING count(*) > 1 ORDER BY id
+    expect-empty: true
+  - query: SELECT * FROM acct
+    eventually: 60s
