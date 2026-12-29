@@ -86,7 +86,7 @@ use runtime_datafusion::refresh_sql;
 use runtime_datafusion::schema_provider::ensure_schema_exists;
 use runtime_datafusion::session_config::get_df_default_config;
 use runtime_datafusion_index::analyzer::{
-    IndexTableScanExtensionPlanner, IndexTableScanOptimizerRule, index_stream,
+    DeferredIndexes, IndexTableScanExtensionPlanner, IndexTableScanOptimizerRule, index_stream,
 };
 use runtime_metrics::acceleration as metrics;
 use runtime_metrics::telemetry::track_bytes_processed;
@@ -185,32 +185,6 @@ struct RefreshStat {
     pub memory_size: usize,
 }
 
-/// The scan rule computes the indexes on the top layer. Leave it the
-/// indexes that supply columns, keeping the original provider intact for
-/// searches and concurrent reads.
-fn without_external_indexes(source: Arc<dyn TableProvider>) -> Arc<dyn TableProvider> {
-    let Some(table) = source.downcast_ref::<SpiceTable>() else {
-        return source;
-    };
-    if !table
-        .indexes()
-        .iter()
-        .any(|index| index.requires_external_sync())
-    {
-        return source;
-    }
-    let scan_indexes = table
-        .indexes()
-        .iter()
-        .filter(|index| !index.requires_external_sync())
-        .cloned()
-        .collect();
-    SpiceTable::over(
-        Arc::new(spice_table::IndexLayer::with_indexes(scan_indexes)),
-        Arc::clone(table.below()),
-    )
-}
-
 /// Collects the indexes attached anywhere in a dataset's stack.
 ///
 /// Kept as a plain fn (not async) so the identity set used for de-duplication
@@ -221,6 +195,9 @@ pub(crate) fn collect_indexes_from_provider(
 ) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
     let mut seen = std::collections::HashSet::new();
     spice_table::nodes(root.as_ref(), LayerWalk::Read)
+        // A localpod dataset can read its parent's rows. Only the parent
+        // may open a write window or change its own index.
+        .take_while(|table| table.layer_as::<super::AcceleratedTable>().is_none())
         .flat_map(SpiceTable::indexes)
         .filter(|index| seen.insert(Arc::as_ptr(index).cast::<()>()))
         .map(Arc::clone)
@@ -2103,11 +2080,11 @@ impl RefreshTask {
         // A table stored in child tables enforces its key in each partition.
         // Read the stored key even before the first partition exists, without
         // advertising a global uniqueness constraint to the query planner.
-        let key_columns = if let Some(partitioned) = spice_table::find_concrete::<
-            PartitionTableProvider,
-        >(
-            self.accelerator.as_ref(), LayerWalk::Write
-        ) {
+        let partitioned = spice_table::find_concrete::<PartitionTableProvider>(
+            self.accelerator.as_ref(),
+            LayerWalk::Write,
+        );
+        let key_columns = if let Some(partitioned) = partitioned {
             partitioned.creator().primary_key().to_vec()
         } else {
             data_accelerator_api::get_primary_keys_from_constraints(
@@ -2178,6 +2155,13 @@ impl RefreshTask {
             );
             return Ok(update.with_row_versions(Some(row_versions)));
         }
+        // An append can find the table empty while planning and race a
+        // concurrent write. When the accelerator is not checking emptiness
+        // itself, seed even an unbounded first read under the write lock.
+        let stored_from = match (stored_from, &update.update_type) {
+            (StoredRowsFrom::None, UpdateType::Append) => StoredRowsFrom::All,
+            _ => stored_from,
+        };
         let mut selector = latest_by_time::LatestByTime::try_new(
             &dataset,
             &update.data.schema(),
@@ -2793,21 +2777,20 @@ impl RefreshTask {
             refresh.versions_by_time.zip(self.version_ordering(refresh))
         else {
             return self
-                .read_update(filters, refresh, update_type, source)
+                .read_update(filters, refresh, update_type, source, None)
                 .await;
         };
 
         // A pinned read can be a bare provider. Use the dataset's indexes,
         // which receive the sink's lifecycle hooks even on a pinned read.
         let mut indexes = indexes_from_federated(&self.federated);
-        indexes.retain(|index| index.requires_external_sync());
-        let source = if indexes.is_empty() {
-            source
-        } else {
-            without_external_indexes(source)
-        };
+        indexes.retain(|index| {
+            search::index::as_search_index(index).is_some()
+                && search::index::derived_columns_from_vector_index(index).is_none()
+        });
+        let deferred = (!indexes.is_empty()).then(|| Arc::new(DeferredIndexes(indexes)));
         let update = self
-            .read_update(filters, refresh, update_type, source)
+            .read_update(filters, refresh, update_type, source, deferred.clone())
             .await?;
         // Resolving conflicts inside the accelerator would send the losing
         // versions to the external index on full and first loads.
@@ -2817,11 +2800,11 @@ impl RefreshTask {
                 update,
                 stored_from,
                 ordering,
-                indexes.is_empty() && versions.versions_resolved_after_write,
+                deferred.is_none() && versions.versions_resolved_after_write,
             )
             .await?;
-        if !indexes.is_empty() {
-            selected.data = index_stream(selected.data.schema(), selected.data, indexes);
+        if let Some(deferred) = deferred {
+            selected.data = index_stream(selected.data.schema(), selected.data, deferred.0.clone());
         }
         Ok(selected)
     }
@@ -2834,6 +2817,7 @@ impl RefreshTask {
         refresh: &Refresh,
         update_type: UpdateType,
         federated_provider: Arc<dyn TableProvider>,
+        deferred: Option<Arc<DeferredIndexes>>,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset_name = self.dataset_name.clone();
 
@@ -2914,7 +2898,7 @@ impl RefreshTask {
                         io_runtime,
                     )
                     .await;
-                    mark_refresh_update_type(&ctx, &update_type_for_runtime);
+                    configure_refresh_scan(&ctx, &update_type_for_runtime, deferred);
 
                     let data = get_data(
                         &mut ctx,
@@ -2951,7 +2935,7 @@ impl RefreshTask {
             self.io_runtime.clone(),
         )
         .await;
-        mark_refresh_update_type(&ctx, &update_type);
+        configure_refresh_scan(&ctx, &update_type, deferred);
 
         let get_data_result = get_data(
             &mut ctx,
@@ -3916,11 +3900,19 @@ impl RefreshTask {
 /// files yet is an empty append rather than an error. A full refresh keeps the default
 /// marking, under which an empty listing fails the scan instead of replacing the
 /// accelerated data with nothing.
-fn mark_refresh_update_type(ctx: &SessionContext, update_type: &UpdateType) {
+fn configure_refresh_scan(
+    ctx: &SessionContext,
+    update_type: &UpdateType,
+    deferred: Option<Arc<DeferredIndexes>>,
+) {
+    let state = ctx.state_ref();
+    let mut state = state.write();
+    let config = state.config_mut();
     if *update_type == UpdateType::Append {
-        data_components::file_schema_drift::mark_appending_acceleration_refresh(
-            ctx.state_ref().write().config_mut(),
-        );
+        data_components::file_schema_drift::mark_appending_acceleration_refresh(config);
+    }
+    if let Some(indexes) = deferred {
+        config.set_extension(indexes);
     }
 }
 
@@ -5951,7 +5943,7 @@ mod tests {
                 Handle::current(),
             )
             .await;
-            mark_refresh_update_type(&ctx, &update_type);
+            configure_refresh_scan(&ctx, &update_type, None);
             let state = ctx.state();
             assert!(is_acceleration_refresh(&state), "{update_type:?}");
             assert_eq!(

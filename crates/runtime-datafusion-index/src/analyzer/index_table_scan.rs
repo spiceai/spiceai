@@ -288,6 +288,11 @@ impl UserDefinedLogicalNodeCore for IndexTableScanNode {
     }
 }
 
+/// On a versioned refresh the sink indexes the selected rows. A scan can
+/// still compute derived columns, but must leave those external stores alone.
+#[derive(Debug)]
+pub struct DeferredIndexes(pub Vec<Arc<dyn Index + Send + Sync>>);
+
 #[derive(Debug, Default)]
 pub struct IndexTableScanExtensionPlanner {}
 
@@ -306,7 +311,7 @@ impl ExtensionPlanner for IndexTableScanExtensionPlanner {
         node: &dyn UserDefinedLogicalNode,
         logical_inputs: &[&LogicalPlan],
         physical_inputs: &[Arc<dyn ExecutionPlan>],
-        _session_state: &dyn Session,
+        session_state: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(index_table_scan_node) = node.as_any().downcast_ref::<IndexTableScanNode>() else {
@@ -327,12 +332,15 @@ impl ExtensionPlanner for IndexTableScanExtensionPlanner {
             )));
         }
 
-        let physical_input = &physical_inputs[0];
-        let exec_plan = Arc::new(IndexerExec::new(
-            Arc::clone(physical_input),
-            index_table_scan_node.indexes.clone(),
-        ));
-        Ok(Some(exec_plan))
+        let input = Arc::clone(&physical_inputs[0]);
+        let mut indexes = index_table_scan_node.indexes.clone();
+        if let Some(deferred) = session_state.config().get_extension::<DeferredIndexes>() {
+            indexes.retain(|index| !deferred.0.iter().any(|pending| Arc::ptr_eq(index, pending)));
+            if indexes.is_empty() {
+                return Ok(Some(input));
+            }
+        }
+        Ok(Some(Arc::new(IndexerExec::new(input, indexes))))
     }
 }
 

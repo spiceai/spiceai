@@ -71,6 +71,12 @@ spicepod:
       time_column: occurred_at
       acceleration: { <<: *append, refresh_mode: full }
       columns: *search
+    - from: localpod:e_search_full
+      name: e_projection
+      time_column: occurred_at
+      acceleration:
+        <<: *append
+        refresh_sql: SELECT id, occurred_at FROM e_projection
     - from: postgres:public.ret_src
       name: e_ret
       params: ${sources.src.params}
@@ -177,7 +183,11 @@ steps:
   - refresh: e_search_full
   - query: SELECT id, occurred_at, v FROM e_search_full
     oracle-sql: *latest
-  - query: SELECT id, v FROM text_search(e_search_full, 'stored')
+  - &full_new
+    query: SELECT id, v FROM text_search(e_search_full, 'new')
+    expect: { rows: [['10', 'new-key']] }
+  - &full_stored
+    query: SELECT id, v FROM text_search(e_search_full, 'stored')
     expect: { rows: [['1', 'stored-jan10']] }
   - query: SELECT id, v FROM text_search(e_search_full, 'late')
     expect: { rows: [] }
@@ -192,6 +202,28 @@ steps:
   - query: SELECT id, v FROM text_search(e_search, 'newer')
     expect: { rows: [['1', 'newer-jan12']] }
   - query: SELECT id, v FROM text_search(e_search, 'stored')
+    expect: { rows: [] }
+    expect-empty: true
+
+  # Refreshing one index must leave the other on its own snapshot.
+  - *full_new
+  - *full_stored
+  # A projected child reads the parent but owns no search index.
+  - refresh: e_projection
+  - query: SELECT id FROM e_projection
+    expect: { rows: [['1'], ['9'], ['10']] }
+  - *full_new
+  - *full_stored
+
+  # The same value in another column is a correction at equal time.
+  - source-exec: { src: "UPDATE app_src SET notes = v, v = NULL WHERE id = 1 AND occurred_at = '2026-01-12'" }
+  - refresh: e_app
+  - refresh: e_search
+  - query: SELECT id, v, notes FROM e_app
+    oracle-sql: &corrected SELECT DISTINCT ON (id) id, v, notes FROM app_src ORDER BY id, occurred_at DESC NULLS LAST
+  - query: SELECT id, v, notes FROM e_search
+    oracle-sql: *corrected
+  - query: SELECT id, v FROM text_search(e_search, 'newer')
     expect: { rows: [] }
     expect-empty: true
 

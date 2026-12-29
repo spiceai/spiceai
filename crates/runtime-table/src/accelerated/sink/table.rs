@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{pin::Pin, sync::Arc};
 
 use arrow_schema::{DataType, SchemaRef};
@@ -218,6 +219,10 @@ pub(crate) struct TableSink {
     /// Used for external indexes (e.g. Elasticsearch) that must be maintained on
     /// the accelerator write path but must never be visible to the query optimizer.
     pub(super) sink_indexes: Vec<Arc<dyn Index + Send + Sync>>,
+    /// A failed index commit can leave rows visible in the table that the
+    /// next append correctly excludes as replays. Saves are serialized by
+    /// the accelerator write lock.
+    index_repair_pending: AtomicBool,
     /// The acceleration engine's own type rewrites, used to tell an engine-imposed
     /// type from a stale acceleration schema. Empty for engines that store the
     /// incoming types verbatim.
@@ -232,6 +237,7 @@ impl TableSink {
         Self {
             table_provider,
             sink_indexes: vec![],
+            index_repair_pending: AtomicBool::new(false),
             engine_type_rewrites: &[],
             dataset_name,
         }
@@ -266,6 +272,26 @@ impl TableSink {
             "TableSink::insert_into starting (overwrite: {:?})",
             overwrite
         );
+
+        if overwrite == InsertOp::Append && self.index_repair_pending.load(Ordering::Acquire) {
+            let mut current = state.clone();
+            current
+                .config_mut()
+                .set_extension(Arc::new(util::session_state::CurrentScanView));
+            for index in self
+                .sink_indexes
+                .iter()
+                .filter(|index| index.requires_external_sync())
+            {
+                crate::accelerated::write::index_sync::replay_index_from_accelerator(
+                    &self.table_provider,
+                    index,
+                    &current,
+                )
+                .await
+                .map_err(retry_from_df_error)?;
+            }
+        }
 
         let target_schema = self.table_provider.schema();
         warn_on_narrowing_schema_cast(
@@ -391,6 +417,8 @@ impl TableSink {
                 .chain(self.sink_indexes.iter()),
         )
         .await;
+        self.index_repair_pending
+            .store(finalized.is_err(), Ordering::Release);
 
         super::prepare_tables_for_reads(&providers_after_write).await;
 

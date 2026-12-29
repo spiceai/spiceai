@@ -35,6 +35,7 @@ use std::collections::VecDeque;
 use datafusion::common::HashMap;
 use datafusion::common::hash_map::Entry;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, UInt64Array};
@@ -44,7 +45,7 @@ use arrow::datatypes::{
 };
 use arrow::error::ArrowError;
 use arrow::row::{RowConverter, SortField};
-use datafusion::common::hash_utils::{RandomState, create_hashes};
+use datafusion::common::hash_utils::{RandomState, combine_hashes, create_hashes};
 use datafusion::datasource::file_format::options::ArrowReadOptions;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
@@ -729,7 +730,21 @@ impl VersionReader {
             })
             .collect::<Result<Vec<ArrayRef>, DataFusionError>>()?;
         let mut hashes = vec![0_u64; batch.num_rows()];
-        create_hashes(&columns, &RandomState::default(), &mut hashes)?;
+        let state = RandomState::default();
+        create_hashes(&columns, &state, &mut hashes)?;
+        // DataFusion skips NULLs when combining columns. Include their
+        // positions so moving a value from one nullable field to another
+        // at the same time is a correction, not a replay.
+        for (position, column) in columns.iter().enumerate() {
+            if let Some(nulls) = column.logical_nulls().filter(|n| n.null_count() > 0) {
+                let marker = state.hash_one(position);
+                for (hash, valid) in hashes.iter_mut().zip(nulls.iter()) {
+                    if !valid {
+                        *hash = combine_hashes(marker, *hash);
+                    }
+                }
+            }
+        }
         // The lowest two bits are the selector's own marks (see `Kept`), so they are
         // left out of every content hash.
         for hash in &mut hashes {
