@@ -43,7 +43,7 @@ steps:
           printf '%s\t{"schema":{"type":"struct","optional":false,"fields":[%s,"field":"before"},%s,"field":"after"},{"type":"string","optional":false,"field":"op"}]},"payload":{"before":null,"after":{"id":%s,"v":"%s"},"op":"c"}}\n' "$(key id $1)" "$row" "$row" $1 $2 |
             rpk topic produce $T -f '%k\t%v\n' >/dev/null
         }
-        tombstone() { rpk topic produce $T -k "$(key $1 $2)" --tombstone </dev/null >/dev/null; }
+        tombstone() { echo | rpk topic produce $T -k "$(key $1 $2)" --tombstone >/dev/null; }
         EOF
         . /tmp/ev.sh
         rpk topic create $T -p 1
@@ -65,6 +65,9 @@ steps:
         put 2 two
         tombstone other 3
         put 5 five
+  # Every tombstone is on the topic: four rows, then five messages.
+  - source-query: { kafka: "rpk topic consume t_${sources.kafka.namespace} -o :end -f '%o\n' | wc -l | tr -d ' '" }
+    expect: { rows: [['9']] }
   - start: { ready-timeout: 120s }
   - query: SELECT id, v FROM t ORDER BY id
     expect: { rows: [['2', two], ['3', one], ['4', one], ['5', five]] }
@@ -76,6 +79,8 @@ steps:
         set -e
         . /tmp/ev.sh
         tombstone id 4
+  - source-query: { kafka: "rpk topic consume t_${sources.kafka.namespace} -o :end -f '%o\n' | wc -l | tr -d ' '" }
+    expect: { rows: [['10']] }
   - query: SELECT id, v FROM t ORDER BY id
     expect: { rows: [['2', two], ['3', one], ['5', five]] }
     eventually: 60s
