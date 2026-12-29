@@ -10294,17 +10294,26 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             runtime.status.mark_shutdown();
         }
 
-        /// A reload that failed while the state could not be read is tried again
-        /// as soon as this instance writes the dataset again, or is asked to
-        /// reopen it, rather than once the wait of [`WRITER_ROLE_RELOAD_RETRY`]
-        /// is over.
-        #[tokio::test]
-        async fn a_failed_reopen_is_tried_again_once_the_state_can_be_read() {
-            for writes_again in [true, false] {
+        /// A failed reload of `orders`, which waits to be tried again.
+        struct FailedReload {
+            runtime: Arc<crate::Runtime>,
+            reopening: Arc<Reopening>,
+            writes: tokio::sync::watch::Sender<bool>,
+            reopens: tokio::sync::watch::Sender<u64>,
+            _writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
+            _changes: tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
+            /// Not before the reload that failed ended.
+            failed: tokio::time::Instant,
+        }
+
+        impl FailedReload {
+            /// The state of `orders` stays unreadable. This instance `writes` it or
+            /// does not.
+            async fn new(writes: bool) -> Self {
                 let (runtime, reopening) = serving_orders().await;
                 let accelerator = count_initializations(&runtime).await;
-                let (writes, writes_rx) = tokio::sync::watch::channel(!writes_again);
-                let (_writer, writer) = tokio::sync::watch::channel(None);
+                let (writes, writes_rx) = tokio::sync::watch::channel(writes);
+                let (writer_tx, writer) = tokio::sync::watch::channel(None);
                 let (reopens, reopens_rx) = tokio::sync::watch::channel(0);
                 *accelerator.role.lock() = Some(data_accelerator_api::WriterRole {
                     read_replica_of: None,
@@ -10317,36 +10326,115 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     Arc::downgrade(&runtime),
                     requests,
                 ));
-
                 reopening.unreadable.store(true, Ordering::SeqCst);
-                let setups = reopening.setups.load(Ordering::SeqCst);
-                let tried_since = |setups| {
-                    let reopening = Arc::clone(&reopening);
-                    test_framework::utils::wait_until_true(
-                        WRITER_ROLE_RELOAD_RETRY / 2,
-                        move || {
-                            let tried = reopening.setups.load(Ordering::SeqCst) > setups;
-                            async move { tried }
-                        },
-                    )
+                let mut this = Self {
+                    runtime,
+                    reopening,
+                    writes,
+                    reopens,
+                    _writer: writer_tx,
+                    _changes: changes.clone(),
+                    failed: tokio::time::Instant::now(),
                 };
+                let tries = this.tries();
                 changes
                     .send(WriterRoleChange::Dataset(orders()))
                     .expect("the reload loop runs");
-                assert!(tried_since(setups).await, "premise: the reload must run");
+                assert!(this.tried_since(tries).await, "premise: the reload runs");
+                this.settled().await;
+                this.failed = tokio::time::Instant::now();
+                this
+            }
 
-                let setups = reopening.setups.load(Ordering::SeqCst);
+            fn tries(&self) -> usize {
+                self.reopening.setups.load(Ordering::SeqCst)
+            }
+
+            /// Whether another try comes in less than the wait for one.
+            async fn tried_since(&self, tries: usize) -> bool {
+                test_framework::utils::wait_until_true(WRITER_ROLE_RELOAD_RETRY / 2, || async {
+                    self.tries() > tries
+                })
+                .await
+            }
+
+            /// The tries so far, once half a second passes without another.
+            async fn settled(&self) -> usize {
+                let mut tries = self.tries();
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if self.tries() == tries {
+                        return tries;
+                    }
+                    tries = self.tries();
+                }
+                panic!("the reload is tried again and again: {tries} tries");
+            }
+        }
+
+        /// A reload that failed while the state could not be read is tried again
+        /// as soon as this instance writes the dataset again, or is asked to
+        /// reopen it, rather than once the wait of [`WRITER_ROLE_RELOAD_RETRY`]
+        /// is over.
+        #[tokio::test]
+        async fn a_failed_reopen_is_tried_again_once_the_state_can_be_read() {
+            for writes_again in [true, false] {
+                let reload = FailedReload::new(!writes_again).await;
+                let tries = reload.tries();
                 if writes_again {
-                    writes.send_replace(true);
+                    reload.writes.send_replace(true);
                 } else {
-                    reopens.send_replace(1);
+                    reload.reopens.send_replace(1);
                 }
                 assert!(
-                    tried_since(setups).await,
+                    reload.tried_since(tries).await,
                     "writes_again={writes_again}: the reload must be tried again at once"
                 );
-                runtime.status.mark_shutdown();
+                reload.runtime.status.mark_shutdown();
             }
+        }
+
+        /// While this instance writes the dataset all along, nothing says that its
+        /// state can be read, so a failed reload waits [`WRITER_ROLE_RELOAD_RETRY`]
+        /// for its next try.
+        #[tokio::test]
+        async fn a_failed_reopen_without_a_signal_waits_for_the_next_retry() {
+            let reload = FailedReload::new(true).await;
+            let tries = reload.settled().await;
+            let mut waited = reload.failed.elapsed();
+            while reload.tries() == tries {
+                assert!(
+                    waited < WRITER_ROLE_RELOAD_RETRY * 2,
+                    "the reload must be tried again by itself"
+                );
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::time::resume();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                waited = reload.failed.elapsed();
+            }
+            // `failed` is a little later than the wait began.
+            assert!(
+                waited > WRITER_ROLE_RELOAD_RETRY - Duration::from_secs(3),
+                "tried again after {waited:?}"
+            );
+            reload.runtime.status.mark_shutdown();
+        }
+
+        /// A dataset whose writer lease comes and goes is tried once each time this
+        /// instance writes it again, and not when it stops writing it.
+        #[tokio::test]
+        async fn a_failed_reopen_is_tried_once_each_time_this_instance_writes_again() {
+            let reload = FailedReload::new(true).await;
+            for _ in 0..3 {
+                let tries = reload.settled().await;
+                reload.writes.send_replace(false);
+                assert_eq!(reload.settled().await, tries, "it stopped writing");
+                reload.writes.send_replace(true);
+                assert!(reload.tried_since(tries).await, "it writes again");
+                assert_eq!(reload.settled().await, tries + 1, "one try");
+            }
+            reload.runtime.status.mark_shutdown();
         }
 
         /// Counts the initializations of accelerations from here on.
