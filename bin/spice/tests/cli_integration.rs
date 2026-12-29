@@ -1137,6 +1137,65 @@ mod add {
 
     const POD_MANIFEST: &[u8] = b"version: v1\nkind: Spicepod\nname: pod\n";
 
+    #[tokio::test]
+    async fn registry_credentials_match_the_install_command() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let registry = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/spicepods/fixture/pod"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                archive(&[("spicepod.yaml", POD_MANIFEST)]),
+                "application/zip",
+            ))
+            .expect(2)
+            .mount(&registry)
+            .await;
+        let base_url = registry.uri();
+
+        tokio::task::spawn_blocking(move || {
+            for command in ["add", "connect"] {
+                let project = TempDir::new().expect("create the project");
+                spice_cmd()
+                    .current_dir(project.path())
+                    .env("SPICERACK_BASE_URL", &base_url)
+                    .args([command, "fixture/pod", "--api-key", "fixture-key"])
+                    .timeout(std::time::Duration::from_secs(30))
+                    .assert()
+                    .success();
+                assert!(
+                    project
+                        .path()
+                        .join("spicepods/fixture/pod/spicepod.yaml")
+                        .is_file()
+                );
+            }
+        })
+        .await
+        .expect("run the package installation commands");
+
+        let requests = registry
+            .received_requests()
+            .await
+            .expect("record registry requests");
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].headers.contains_key("x-api-key"));
+        assert!(!requests[0].headers.contains_key("spice-target-source"));
+        for (name, value) in [
+            ("x-api-key", "fixture-key"),
+            ("spice-target-source", "spice.ai"),
+        ] {
+            assert_eq!(
+                requests[1]
+                    .headers
+                    .get(name)
+                    .and_then(|header| header.to_str().ok()),
+                Some(value)
+            );
+        }
+    }
+
     /// Run `spice add evil/pod` in `project` against the registry at `base_url`.
     fn add_from_registry(project: &std::path::Path, base_url: &str) -> std::process::Output {
         spice_cmd()
