@@ -107,9 +107,9 @@ steps:
         - [people, vip, Boolean]
   - query: SELECT id, pk, name, age, score, vip, status FROM people
   - query: SELECT id, pk, name, age, score, vip, status FROM people_loaded
-  - query: SELECT id, size['kg'] AS kg, size['box']['cm'] AS cm, tags[1] AS first, array_length(tags) AS tags FROM people WHERE id < '6' ORDER BY id
-    expect: &nested { rows: [['1', 2.4, 55, x, 2], ['2', null, null, null, null], ['3', 1.0, null, null, null], ['4', null, null, null, null], ['5', null, null, z, 2]] }
-  - query: SELECT id, size['kg'] AS kg, size['box']['cm'] AS cm, tags[1] AS first, array_length(tags) AS tags FROM people_loaded WHERE id < '6' ORDER BY id
+  - query: SELECT id, size['kg'] AS kg, size['box']['cm'] AS cm, tags[1] AS first, cardinality(tags) AS tags FROM people WHERE id < '6' ORDER BY id
+    expect: &nested { rows: [['1', 2.4, 55, x, 2], ['2', null, null, null, null], ['3', 1.0, null, null, null], ['4', null, null, null, 0], ['5', null, null, z, 2]] }
+  - query: SELECT id, size['kg'] AS kg, size['box']['cm'] AS cm, tags[1] AS first, cardinality(tags) AS tags FROM people_loaded WHERE id < '6' ORDER BY id
     expect: *nested
 
   # Every condition below reaches Cosmos DB, which this plan shows for one.
