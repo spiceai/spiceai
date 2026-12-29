@@ -1,0 +1,95 @@
+name: file-lookup-refused
+duration: 5s
+description: >
+  A query for one file, by its _location, fails when the object store refuses to
+  look the file up, and a refresh that reads that file keeps the accelerated rows.
+  Neither answers as if the file held no rows. A file that does not exist has none.
+  A mock server stands in for the object store.
+
+sources:
+  s3: { kind: mock-http }
+
+defaults:
+  query-timeout: 30s
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: file-lookup-refused
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: s3://lake/d/
+      name: files
+      params: &s3
+        file_format: csv
+        s3_endpoint: '${sources.s3.url}'
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: test
+        s3_secret: test
+        allow_http: 'true'
+      metadata: { _location: enabled }
+    - from: s3://lake/d/
+      name: loaded
+      params: *s3
+      metadata: { _location: enabled }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        refresh_mode: full
+        refresh_sql: SELECT * FROM loaded WHERE _location = 's3://lake/d/a.csv'
+
+steps:
+  - source-exec:
+      s3:
+        - |
+          path: /lake
+          method: GET
+          headers: { content-type: application/xml }
+          body: '<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>lake</Name><Prefix>d/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>d/a.csv</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"a"</ETag><Size>7</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>'
+        - |
+          path: /lake/d/a.csv
+          method: GET
+          headers: { content-type: text/csv, etag: '"a"', last-modified: 'Thu, 01 Jan 2026 00:00:00 GMT' }
+          body: "id\n1\n2\n"
+        - |
+          path: /lake/d/a.csv
+          method: GET
+          headers-match: { range: bytes=0-6 }
+          status: 206
+          headers: { content-type: text/csv, content-range: bytes 0-6/7, etag: '"a"', last-modified: 'Thu, 01 Jan 2026 00:00:00 GMT' }
+          body: "id\n1\n2\n"
+        - |
+          path: /lake/d/a.csv
+          method: HEAD
+          headers: { content-type: text/csv, etag: '"a"', last-modified: 'Thu, 01 Jan 2026 00:00:00 GMT' }
+          body: "id\n1\n2\n"
+  - start: {}
+  - query: &one_file SELECT count(*) AS n, sum(id) AS s FROM files WHERE _location = 's3://lake/d/a.csv'
+    expect: &rows { rows: [['2', '3']] }
+  - query: &loaded SELECT count(*) AS n, sum(id) AS s FROM loaded
+    expect: *rows
+
+  - source-exec:
+      s3:
+        - |
+          path: /lake/d/a.csv
+          method: HEAD
+          status: 403
+  - query: *one_file
+    expect-error: d/a.csv
+  - refresh: loaded
+    expect-error: true
+  - query: *loaded
+    expect: *rows
+
+  - source-exec:
+      s3:
+        - |
+          path: /lake/d/a.csv
+          method: HEAD
+          status: 404
+  - query: *one_file
+    expect: { rows: [['0', null]] }
