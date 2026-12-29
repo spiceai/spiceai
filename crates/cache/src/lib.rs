@@ -220,6 +220,17 @@ pub fn search_function_dependency(table: &TableReference) -> TableReference {
     )
 }
 
+/// `table` with the default catalog and schema filled in: the one spelling a table
+/// has, however a query wrote it.
+#[must_use]
+pub fn resolved_table(table: &TableReference) -> TableReference {
+    TableReference::full(
+        table.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
+        table.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+        table.table(),
+    )
+}
+
 /// Whether `table` is a [`search_function_dependency`] rather than a table.
 #[must_use]
 pub fn is_search_function_dependency(table: &TableReference) -> bool {
