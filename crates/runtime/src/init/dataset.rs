@@ -9564,14 +9564,15 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 dataset.access = access.clone();
                 app = app.with_dataset(dataset);
             }
-            serving_app(app.build()).await
+            serving_app("reopening", app.build()).await
         }
 
-        /// A runtime that has loaded `app`, `orders` among its datasets.
-        async fn serving_app(app: App) -> (Arc<crate::Runtime>, Arc<Reopening>) {
+        /// A runtime that has loaded `app`, `orders` among its datasets, all of them
+        /// read through `connector`.
+        async fn serving_app(connector: &str, app: App) -> (Arc<crate::Runtime>, Arc<Reopening>) {
             let reopening = Arc::new(Reopening::default());
             register_connector_factory(
-                "reopening",
+                connector,
                 Arc::new(ReopeningConnectorFactory {
                     reopening: Arc::clone(&reopening),
                 }),
@@ -10337,8 +10338,14 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             /// does not.
             async fn new(writes: bool) -> Self {
                 let location = tempfile::tempdir().expect("state location");
-                let (runtime, reopening) =
-                    serving_app(app_with_shared_orders("reopening:any", location.path())).await;
+                // The registry is shared by every test of the process.
+                static CONNECTORS: AtomicUsize = AtomicUsize::new(0);
+                let connector = format!(
+                    "failed_reload_{}",
+                    CONNECTORS.fetch_add(1, Ordering::Relaxed)
+                );
+                let app = app_with_shared_orders(&format!("{connector}:any"), location.path());
+                let (runtime, reopening) = serving_app(&connector, app).await;
                 let accelerator = count_initializations(&runtime).await;
                 let (writes, writes_rx) = tokio::sync::watch::channel(writes);
                 let (writer_tx, writer) = tokio::sync::watch::channel(None);
