@@ -29,8 +29,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Int64Array, StringArray, UInt64Array};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{AsArray as _, Int64Array, StringArray, UInt64Array};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
 use arrow::record_batch::RecordBatch;
 use cayenne::CayenneTableProvider;
 use cayenne::lookup_index::IndexPersistence;
@@ -38,6 +38,7 @@ use cayenne::metadata::{DeletionMode, VortexConfig};
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::functions::math::expr_fn::abs;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{col, lit};
 use datafusion::physical_plan::collect;
@@ -105,13 +106,15 @@ async fn write(table: &Arc<CayenneTableProvider>, batches: Vec<RecordBatch>, op:
     collect(plan, ctx.task_ctx()).await.expect("write");
 }
 
-async fn delete(table: &Arc<CayenneTableProvider>, filter: Expr) {
+/// Deletes the rows of `filter`, and returns how many the delete says it deleted.
+async fn delete(table: &Arc<CayenneTableProvider>, filter: Expr) -> u64 {
     let ctx = SessionContext::new();
     let plan = table
         .delete_from(&ctx.state(), vec![filter])
         .await
         .expect("plan the delete");
-    collect(plan, ctx.task_ctx()).await.expect("delete");
+    let deleted = collect(plan, ctx.task_ctx()).await.expect("delete");
+    deleted[0].column(0).as_primitive::<UInt64Type>().value(0)
 }
 
 async fn numbers(table: &Arc<CayenneTableProvider>, filter: &str) -> Vec<i64> {
@@ -275,6 +278,46 @@ async fn an_id_that_many_rows_share_has_filters() {
             assert!(table.force_full_compaction().await.expect("compact"));
             common::reclaim_delayed_deletes(&fixture, &table).await;
         }
+    }
+}
+
+/// A delete that leaves out zones between the rows it looks for deletes those rows and no
+/// others, also after an earlier delete in the same file, and when `DataFusion` evaluates
+/// a part of its filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_of_ids_in_distant_zones_deletes_their_rows_alone() {
+    let fixture = common::TestFixture::new(common::BackendType::Sqlite)
+        .await
+        .expect("fixture");
+    let spec = TableSpec::new(TABLE, schema(), &[]);
+    let table = open_table(&fixture, Arc::new(RuntimeEnv::default()), spec).await;
+    write(&table, vec![rows(0..WRITE_ROWS, 0)], InsertOp::Append).await;
+    assert!(files_with_filters(&fixture, &table).await > 0);
+    let mut model: BTreeMap<i64, i64> = (0..WRITE_ROWS).map(|key| (key, key)).collect();
+    let ids = |keys: &[i64]| {
+        let ids = keys.iter().map(|&key| lit(trace_id(key))).collect();
+        col("trace_id").in_list(ids, false)
+    };
+    let steps = [
+        ("one id", ids(&[8_195]), vec![8_195]),
+        (
+            "a deleted id and another",
+            ids(&[8_195, 32_771]),
+            vec![32_771],
+        ),
+        (
+            "ids and a function",
+            ids(&[16_400, 40_001, 57_002]).and(abs(col("n")).gt_eq(lit(40_001_i64))),
+            vec![40_001, 57_002],
+        ),
+        ("an absent id", ids(&[WRITE_ROWS + 1]), vec![]),
+    ];
+    for (step, filter, keys) in steps {
+        assert_eq!(delete(&table, filter).await, keys.len() as u64, "{step}");
+        for key in keys {
+            model.remove(&key);
+        }
+        holds(&table, &model, step).await;
     }
 }
 
