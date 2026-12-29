@@ -9554,14 +9554,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             datasets: &[(&str, &str)],
             access: &spicepod::component::access::AccessMode,
         ) -> (Arc<crate::Runtime>, Arc<Reopening>) {
-            let reopening = Arc::new(Reopening::default());
-            register_connector_factory(
-                "reopening",
-                Arc::new(ReopeningConnectorFactory {
-                    reopening: Arc::clone(&reopening),
-                }),
-            )
-            .await;
             let mut app = app::AppBuilder::new("writer_change_reload");
             for (from, name) in datasets {
                 let mut dataset = spicepod_dataset(from, name);
@@ -9572,16 +9564,49 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 dataset.access = access.clone();
                 app = app.with_dataset(dataset);
             }
-            let runtime = Arc::new(
-                crate::Runtime::builder()
-                    .with_app(app.build())
-                    .build()
-                    .await,
-            );
+            serving_app(app.build()).await
+        }
+
+        /// A runtime that has loaded `app`, `orders` among its datasets.
+        async fn serving_app(app: App) -> (Arc<crate::Runtime>, Arc<Reopening>) {
+            let reopening = Arc::new(Reopening::default());
+            register_connector_factory(
+                "reopening",
+                Arc::new(ReopeningConnectorFactory {
+                    reopening: Arc::clone(&reopening),
+                }),
+            )
+            .await;
+            let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
             Arc::clone(&runtime).set_components_initializing().await;
             Arc::clone(&runtime).load_datasets().await;
             expect_orders(&runtime).await;
             (runtime, reopening)
+        }
+
+        /// `orders`, read from `from` and accelerated in a state location that
+        /// instances can share, in `directory`.
+        fn app_with_shared_orders(from: &str, directory: &std::path::Path) -> App {
+            let mut dataset = spicepod_dataset(from, "orders");
+            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                engine: Some("cayenne".into()),
+                mode: Some(spicepod::acceleration::Mode::File),
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            let mut app = app::AppBuilder::new("writer_change_reload")
+                .with_dataset(dataset)
+                .build();
+            app.runtime
+                .params
+                .insert("cayenne_vnext".into(), "enabled".into());
+            app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+                location: url::Url::from_directory_path(directory)
+                    .expect("state URL")
+                    .to_string(),
+                params: None,
+            });
+            app
         }
 
         async fn ids(runtime: &crate::Runtime) -> std::result::Result<Vec<i64>, String> {
@@ -10302,6 +10327,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             reopens: tokio::sync::watch::Sender<u64>,
             _writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
             _changes: tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
+            _location: tempfile::TempDir,
             /// Before the reload that failed began.
             asked: tokio::time::Instant,
         }
@@ -10310,7 +10336,9 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             /// The state of `orders` stays unreadable. This instance `writes` it or
             /// does not.
             async fn new(writes: bool) -> Self {
-                let (runtime, reopening) = serving_orders().await;
+                let location = tempfile::tempdir().expect("state location");
+                let (runtime, reopening) =
+                    serving_app(app_with_shared_orders("reopening:any", location.path())).await;
                 let accelerator = count_initializations(&runtime).await;
                 let (writes, writes_rx) = tokio::sync::watch::channel(writes);
                 let (writer_tx, writer) = tokio::sync::watch::channel(None);
@@ -10334,6 +10362,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     reopens,
                     _writer: writer_tx,
                     _changes: changes.clone(),
+                    _location: location,
                     asked: tokio::time::Instant::now(),
                 };
                 let tries = this.tries();
@@ -11124,25 +11153,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             )
             .await;
             let directory = tempfile::tempdir().expect("state location");
-            let mut dataset = spicepod_dataset(&format!("{connector}:any"), "orders");
-            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
-                enabled: true,
-                engine: Some("cayenne".into()),
-                mode: Some(spicepod::acceleration::Mode::File),
-                ..spicepod::acceleration::Acceleration::default()
-            });
-            let mut app = app::AppBuilder::new("writer_change_reload")
-                .with_dataset(dataset)
-                .build();
-            app.runtime
-                .params
-                .insert("cayenne_vnext".into(), "enabled".into());
-            app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
-                location: url::Url::from_directory_path(directory.path())
-                    .expect("state URL")
-                    .to_string(),
-                params: None,
-            });
+            let app = app_with_shared_orders(&format!("{connector}:any"), directory.path());
             let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
             runtime
                 .accelerator_engine_registry
