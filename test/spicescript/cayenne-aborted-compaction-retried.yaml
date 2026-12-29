@@ -5,9 +5,9 @@ description: >
   aborts the pass that picked them, with no further write.
 sources:
   src: { kind: postgres }
-  # Every store response 300 ms late, so a pass is still writing its output
-  # when the delete after the write that triggered it lands.
-  slow-lake: { kind: rustfs, latency: 300ms }
+  # Every store response 100 ms late, so each delete holds the table's write lock
+  # for longer than the gap to the next.
+  slow-lake: { kind: rustfs, latency: 100ms }
 variants:
   object-native-s3-slow:
     spicepod:
@@ -46,37 +46,36 @@ defaults:
 steps:
   - source-exec: { src: "CREATE TABLE events_src (id bigint, v bigint)" }
   - start: {}
-  # Eight small files: the eighth triggers a pass over all of them, and the
-  # delete right after it lands on every one.
+  # Seven small files, one short of the trigger.
   - spice-exec: "INSERT INTO events SELECT CAST((${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
-    times: 8
-  # The pass starts about 0.3-1 s after the eighth write here; the delete lands
-  # during it.
-  - sleep: 900ms
-  - spice-exec: DELETE FROM events WHERE id % 11 = 0
+    times: 7
+  # Each delete takes one row of each of the seven. They overlap, so one always
+  # holds the table's write lock when a pass reaches its commit, and aborts it.
+  - background: { id: deletes, concurrency: 4, query: "DELETE FROM events WHERE v = ${round}" }
+  - query: SELECT count(*) < 14000 AS deleting FROM events
+    expect: { rows: [['true']] }
+    eventually: 30s
+  # The eighth file triggers a pass over all of them. No delete takes its rows.
+  - spice-exec: INSERT INTO events SELECT CAST(14000 + value AS BIGINT) AS id, CAST(2000 + value AS BIGINT) AS v FROM generate_series(1, 2000)
   - wait-metric:
       name: cayenne_compaction_outcome_total
       labels: { table: events, kind: subset_current, outcome: aborted_concurrent_change }
       above: 0
-      timeout: 60s
+      timeout: 30s
+  - stop-background: deletes
   # The aborted pass is retried with no further write.
   - wait-metric:
       name: cayenne_compaction_outcome_total
       labels: { table: events, kind: subset_current, outcome: committed }
       above: 0
-      timeout: 60s
+      timeout: 30s
+  # The deletes took the rows of v = 1 to some n from the seven files, and no others.
+  - query: SELECT count(*) = 7 * count(DISTINCT v) AS whole, min(v) + count(DISTINCT v) = 2001 AS prefix, min(v) BETWEEN 2 AND 1000 AS deleted FROM events WHERE v <= 2000
+    expect: { rows: [['true', 'true', 'true']] }
+  - spice-exec: DELETE FROM events WHERE v <= 1000
   - source-exec:
-      src: "INSERT INTO events_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(1, 16000) g WHERE g % 11 <> 0"
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv FROM events
-    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv FROM events_src
-  # A later write triggers the pass.
-  - spice-exec: "INSERT INTO events SELECT CAST(16000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
-  - wait-metric:
-      name: cayenne_compaction_outcome_total
-      labels: { table: events, kind: subset_current, outcome: committed }
-      above: 0
-      timeout: 60s
-  - source-exec:
-      src: "INSERT INTO events_src SELECT 16000 + g, g FROM generate_series(1, 2000) g"
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv FROM events
-    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv FROM events_src
+      src:
+        - INSERT INTO events_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(1, 14000) g WHERE (g - 1) % 2000 + 1 > 1000
+        - INSERT INTO events_src SELECT 14000 + g, 2000 + g FROM generate_series(1, 2000) g
+  - query: SELECT id, v FROM events ORDER BY id
+    oracle-sql: SELECT id, v FROM events_src ORDER BY id
