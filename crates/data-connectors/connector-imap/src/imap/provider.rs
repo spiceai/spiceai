@@ -25,7 +25,7 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
 };
-use mailparse::{DispositionType, ParsedMail, dateparse, parse_mail};
+use mailparse::{MailHeaderMap, ParsedMail, dateparse, parse_mail};
 use snafu::prelude::*;
 
 use data_components::arrow::write::MemTable;
@@ -130,18 +130,34 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 /// Whether the sender marked a part as an attachment
 /// ([RFC 2183 §2.2](https://www.rfc-editor.org/rfc/rfc2183#section-2.2)).
 ///
-/// `mailparse` keeps a comment as part of the disposition, which makes
-/// `attachment (a comment)` an unknown one, so the comment is dropped here. Text
-/// with any other unknown disposition is kept: it could be the message's own.
+/// Text with an unknown disposition is kept: it could be the message's own.
 fn is_attachment(part: &ParsedMail) -> bool {
-    match part.get_content_disposition().disposition {
-        DispositionType::Attachment => true,
-        DispositionType::Extension(value) => value
-            .split('(')
-            .next()
-            .is_some_and(|word| word.trim().eq_ignore_ascii_case("attachment")),
-        DispositionType::Inline | DispositionType::FormData => false,
+    part.get_headers()
+        .get_first_value("Content-Disposition")
+        .is_some_and(|value| first_word(&value).trim().eq_ignore_ascii_case("attachment"))
+}
+
+/// A structured header's value up to its parameters, without comments, which can
+/// stand anywhere, nest, and hold escaped characters
+/// ([RFC 5322 §3.2.2](https://www.rfc-editor.org/rfc/rfc5322#section-3.2.2)).
+/// `mailparse` keeps them in the value.
+fn first_word(value: &str) -> String {
+    let mut word = String::new();
+    let mut depth = 0_usize;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if depth > 0 => {
+                chars.next();
+            }
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ';' if depth == 0 => break,
+            _ if depth == 0 => word.push(c),
+            _ => {}
+        }
     }
+    word
 }
 
 /// Extract the human-readable text body from a raw RFC822 message.
@@ -583,7 +599,12 @@ mod tests {
     #[test]
     fn extract_text_body_skips_every_spelling_of_attachment() {
         let html = ("Content-Type: text/html", "<p>the body</p>");
-        for disposition in ["ATTACHMENT", "attachment (a comment); filename=\"a.txt\""] {
+        for disposition in [
+            "ATTACHMENT",
+            "attachment (a comment); filename=\"a.txt\"",
+            "(a comment) attachment",
+            "(a; (nested\\) one)) attachment; filename=\"a.txt\"",
+        ] {
             let headers = format!("Content-Type: text/plain\r\nContent-Disposition: {disposition}");
             let attached = (headers.as_str(), "attached file");
             assert_eq!(
@@ -598,7 +619,8 @@ mod tests {
     fn extract_text_body_keeps_text_not_marked_as_an_attachment() {
         for disposition in [
             "inline; filename=\"a.txt\"",
-            "inline (a comment)",
+            "inline (attachment)",
+            "(attachment) inline",
             "x-other",
         ] {
             let headers = format!("Content-Type: text/plain\r\nContent-Disposition: {disposition}");
