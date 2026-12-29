@@ -433,6 +433,7 @@ fn decode_debezium_chunk(
     deletes: &mut LastDeletes,
 ) -> Result<ChangeEnvelope, cdc::StreamError> {
     let mut decoded = Vec::with_capacity(messages.len());
+    let mut holds_tombstones = false;
     for message in messages {
         let previous = deletes.remove(&message.partition());
         let batch = match (message.value(), message.key()) {
@@ -460,16 +461,13 @@ fn decode_debezium_chunk(
                 if previous.is_none_or(|delete| delete.key != key.payload)
                     && key_identifies_rows(key, ctx.primary_keys) =>
             {
+                holds_tombstones = true;
                 decode_tombstone(ctx.schemas, ctx.primary_keys, key, ctx.projection)
             }
             (None, _) => continue,
         };
         match batch {
-            Ok(batch) => decoded.push(
-                batch
-                    .with_nullable_data(&ctx.schemas.changes)
-                    .map_err(|e| cdc::StreamError::Arrow(e.to_string()))?,
-            ),
+            Ok(batch) => decoded.push(batch),
             Err(cause) => report_skipped_change_event(
                 ctx.dataset_name,
                 message.topic(),
@@ -481,12 +479,25 @@ fn decode_debezium_chunk(
         }
     }
 
-    let change_batch = concat_decoded_change_batches(
+    let nullable = |batch: ChangeBatch| {
+        batch
+            .with_nullable_data(&ctx.schemas.changes)
+            .map_err(|e| cdc::StreamError::Arrow(e.to_string()))
+    };
+    // A tombstone's batch is nullable already, and only batches of one schema can be
+    // concatenated.
+    if holds_tombstones {
+        decoded = decoded
+            .into_iter()
+            .map(nullable)
+            .collect::<Result<_, _>>()?;
+    }
+    let change_batch = nullable(concat_decoded_change_batches(
         &ctx.schemas.nullable_table,
         ctx.primary_keys,
         ctx.projection,
         decoded,
-    )?;
+    )?)?;
     let awaits_its_tombstone = |partition: i32, offset: i64| {
         deletes
             .get(&partition)
