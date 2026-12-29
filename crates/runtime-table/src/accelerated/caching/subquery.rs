@@ -43,7 +43,8 @@ use datafusion::{
     },
     optimizer::{
         AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerContext, OptimizerRule,
-        push_down_filter::PushDownFilter,
+        analyzer::type_coercion::TypeCoercion, push_down_filter::PushDownFilter,
+        simplify_expressions::SimplifyExpressions,
     },
     physical_expr::EquivalenceProperties,
     physical_plan::{
@@ -56,7 +57,7 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use datafusion_optimizer_rules::physical_plan::http_subquery_pushdown::try_materialize_string_values;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use super::super::{AcceleratedTable, RefreshMode};
 
@@ -103,10 +104,24 @@ impl AnalyzerRule for RequestSubqueries {
         "partitioned_caching_request_subqueries"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        let config = OptimizerContext::new();
+    fn analyze(&self, plan: LogicalPlan, options: &ConfigOptions) -> Result<LogicalPlan> {
+        let config = OptimizerContext::new_with_config_options(Arc::new(options.clone()));
         Ok(plan
-            .transform_down_with_subqueries(|p| self.rewrite(p, &config))?
+            .transform_down_with_subqueries(|p| {
+                // Partition routing precedes normal type coercion. Coerce the
+                // comparison while both operands are visible (e.g. IN (SELECT
+                // NULL)), then eliminate constant branches before binding.
+                if let LogicalPlan::Filter(f) = &p
+                    && util::expr::cannot_be_evaluated_at_scan(&f.predicate)
+                    && super::names_request_column(&f.predicate)
+                    && request_below(&f.input, true)
+                {
+                    let typed = TypeCoercion::new().analyze(p, options)?;
+                    let simplified = SimplifyExpressions::new().rewrite(typed, &config)?;
+                    return self.rewrite(simplified.data, &config);
+                }
+                self.rewrite(p, &config)
+            })?
             .data)
     }
 }
@@ -151,17 +166,6 @@ impl OptimizerRule for RequestSubqueries {
         if !request_below(&filter.input, subquery) {
             return Ok(Transformed::no(plan));
         }
-        if let LogicalPlan::Filter(inner) = filter.input.as_ref() {
-            let predicate = inner.predicate.clone().and(filter.predicate.clone());
-            return self.rewrite(
-                LogicalPlan::Filter(Filter::try_new(predicate, Arc::clone(&inner.input))?),
-                config,
-            );
-        }
-        if caching_scan(&filter.input).is_none() {
-            return PushDownFilter::new().rewrite(plan, config);
-        }
-
         // Keep ordinary response filters with the lookup. A conditional
         // request can simplify to TRUE, leaving just those filters. Response
         // subqueries still go through DataFusion's normal decorrelation.
@@ -174,6 +178,32 @@ impl OptimizerRule for RequestSubqueries {
         let Some(predicate) = conjunction(request) else {
             return Ok(Transformed::no(plan));
         };
+        // Outer references in a response subquery name the original
+        // projection. Hold that conjunct above the projection, even when a
+        // separate request constraint can be pushed through it.
+        if let Some(rest) = conjunction(residual) {
+            let request =
+                LogicalPlan::Filter(Filter::try_new(predicate, Arc::clone(&filter.input))?);
+            let rewritten = self.rewrite(request, config)?;
+            if !rewritten.transformed {
+                return Ok(Transformed::no(plan));
+            }
+            return Ok(Transformed::yes(LogicalPlan::Filter(Filter::try_new(
+                rest,
+                Arc::new(rewritten.data),
+            )?)));
+        }
+        if let LogicalPlan::Filter(inner) = filter.input.as_ref() {
+            let predicate = inner.predicate.clone().and(filter.predicate.clone());
+            return self.rewrite(
+                LogicalPlan::Filter(Filter::try_new(predicate, Arc::clone(&inner.input))?),
+                config,
+            );
+        }
+        if caching_scan(&filter.input).is_none() {
+            return PushDownFilter::new().rewrite(plan, config);
+        }
+
         if !util::expr::cannot_be_evaluated_at_scan(&predicate) {
             return Ok(Transformed::no(plan));
         }
@@ -189,12 +219,7 @@ impl OptimizerRule for RequestSubqueries {
                 inputs,
             }),
         });
-        let plan = if let Some(rest) = conjunction(residual) {
-            LogicalPlan::Filter(Filter::try_new(rest, Arc::new(node))?)
-        } else {
-            node
-        };
-        Ok(Transformed::yes(plan))
+        Ok(Transformed::yes(node))
     }
 }
 
@@ -487,7 +512,13 @@ impl ExecutionPlan for RequestExec {
                 let mut state = Arc::unwrap_or_clone(request.state);
                 *state.config_mut() = context.session_config().clone();
                 let physical = state.create_physical_plan(&plan).await?;
-                execute_stream(physical, context)
+                let stream = execute_stream(physical, context)?;
+                // The scan retains parameter values until the response
+                // stream finishes or the caller cancels it.
+                Ok::<_, DataFusionError>(stream.map(move |batch| {
+                    let _keep_alive = &memory;
+                    batch
+                }))
             })
             .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(

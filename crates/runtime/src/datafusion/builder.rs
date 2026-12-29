@@ -1292,8 +1292,13 @@ fn with_spice_logical_optimizers(
         .take()
         .map_or_else(|| Optimizer::new().rules, |optimizer| optimizer.rules);
 
-    // Capture HTTP parameters before decorrelation turns them into joins.
-    optimizer_rules.insert(0, Arc::new(RequestSubqueries));
+    // Prune constant branches before binding HTTP parameters, but bind
+    // before decorrelation turns the remaining subqueries into joins.
+    let before_decorrelation = optimizer_rules
+        .iter()
+        .position(|rule| rule.name() == "decorrelate_predicate_subquery")
+        .unwrap_or(0);
+    optimizer_rules.insert(before_decorrelation, Arc::new(RequestSubqueries));
     insert_regexp_match_null_check_rewrite(&mut optimizer_rules);
     if let Some(engine) = accelerator_engine {
         engine.install_logical_rules(
