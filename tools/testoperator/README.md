@@ -261,7 +261,6 @@ A load test replicates a throughput test, but instead of running for a set numbe
 - `--duration <SECONDS>`: The duration of the load test to run in seconds (default: 60).
 - `--run-until-stopped`: Continue the load phase until manually interrupted (Ctrl+C). Warm-up and baseline still use `--duration` to size their runs.
 - `--mark-query-failed-if-exceeds <DURATION>`: Mark queries as failed if they exceed this duration threshold (e.g., "500ms", "2s"). Useful for identifying slow queries that should be treated as failures in metrics.
-
 - `--no-error`: Report failed queries and slower 99th percentiles without failing the run.
 
 A load test exits with an error when a query fails in the baseline or the load phase, when three or more queries have a 99th percentile more than 10% above their baseline, or when one is more than 20% above it.

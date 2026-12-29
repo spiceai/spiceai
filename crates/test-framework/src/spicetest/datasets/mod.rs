@@ -752,7 +752,7 @@ mod tests {
         );
 
         let passing = completed(1, 1, BTreeMap::from([("q1".into(), QueryStatus::Passed)]));
-        assert!(passing.failed_queries().is_empty());
+        assert_eq!(passing.failed_queries(), Vec::<String>::new());
     }
 
     #[test]

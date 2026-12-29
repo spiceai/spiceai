@@ -393,6 +393,13 @@ pub(crate) async fn run(args: &LoadTestArgs) -> anyhow::Result<()> {
         };
 
         let Some(duration) = test_durations.get(&query.name) else {
+            // Only `--no-error` gets here with a failed query, which is reported above.
+            if metrics.metrics.iter().any(|metric| {
+                metric.query_name == query.name
+                    && matches!(metric.query_status, QueryStatus::Failed(_))
+            }) {
+                continue;
+            }
             return Err(anyhow::anyhow!(
                 "Query {} not found in test durations",
                 query.name
