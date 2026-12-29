@@ -1,6 +1,8 @@
 """Tests for publish_release.py, against an in-memory GitHub releases API."""
 
+import contextlib
 import hashlib
+import io
 import os
 import sys
 import tempfile
@@ -549,6 +551,285 @@ class ReadSumsTests(unittest.TestCase):
         for text in (f"{'1' * 64}  ../spiced.tar.gz\n", "not a checksum line\n", ""):
             with self.assertRaises(publish_release.PublishError):
                 self.read(text)
+
+
+class UploadTests(unittest.TestCase):
+    """`upload` does everything `publish` does, except publish."""
+
+    setUp = PublishTests.setUp
+    tearDown = PublishTests.tearDown
+    asset = PublishTests.asset
+
+    def test_leaves_the_release_a_draft_and_creates_no_tag(self):
+        api = FakeApi(releases=[{"id": 7, "tag_name": "v2.4.2", "draft": True, "prerelease": False}])
+        release = publish_release.upload_release(api, REPO, "v2.4.2", SHA, self.files, "notes", False)
+
+        self.assertTrue(release["draft"])
+        self.assertEqual(sorted(api.uploads), sorted(self.files))
+        self.assertEqual(api.patches, [])
+        self.assertNotIn("git/ref/tags/v2.4.2", api.objects)
+
+    def test_creates_a_draft_when_there_is_none(self):
+        api = FakeApi()
+        publish_release.upload_release(api, REPO, "v2.4.2", SHA, self.files, "# T\n\nNotes", False)
+
+        self.assertTrue(api.releases[0]["draft"])
+        self.assertEqual(api.releases[0]["target_commitish"], SHA)
+        self.assertEqual(api.patches, [])
+
+    def test_a_rerun_after_the_upload_uploads_nothing(self):
+        assets = [self.asset(name, asset_id=i) for i, name in enumerate(self.files)]
+        api = FakeApi(releases=[{"id": 7, "tag_name": "v2.4.2", "draft": True, "prerelease": False, "assets": assets}])
+        publish_release.upload_release(api, REPO, "v2.4.2", SHA, self.files, "notes", False)
+
+        self.assertEqual(api.uploads, [])
+        self.assertEqual(api.patches, [])
+
+    def test_never_replaces_an_asset_with_a_different_sha256(self):
+        other = "0" * 64
+        api = FakeApi(releases=[{"id": 7, "tag_name": "v2.4.2", "draft": True, "prerelease": False, "assets": [self.asset("spiced_linux_x86_64.tar.gz", other)]}])
+        with self.assertRaises(publish_release.PublishError) as ctx:
+            publish_release.upload_release(api, REPO, "v2.4.2", SHA, self.files, "notes", False)
+
+        self.assertIn(f"already has spiced_linux_x86_64.tar.gz with sha256 {other}", str(ctx.exception))
+        self.assertEqual(api.uploads, [])
+
+    def test_a_published_release_is_accepted_only_at_the_built_commit(self):
+        assets = [self.asset(name, asset_id=i) for i, name in enumerate(self.files)]
+        api = FakeApi(releases=[{"id": 7, "tag_name": "v2.4.2", "draft": False, "prerelease": False, "assets": assets}])
+        api.objects["git/ref/tags/v2.4.2"] = {"object": {"type": "commit", "sha": "d" * 40}}
+        with self.assertRaises(publish_release.PublishError) as ctx:
+            publish_release.upload_release(api, REPO, "v2.4.2", SHA, self.files, "notes", False)
+
+        self.assertIn("already published, but not at the built commit", str(ctx.exception))
+
+
+class ReleaseEditTests(unittest.TestCase):
+    def test_command_of_a_release_candidate(self):
+        edit = publish_release.ReleaseEdit(REPO, "v2.5.0-rc.2", SHA, True, False)
+        self.assertEqual(
+            edit.command(),
+            f"gh release edit v2.5.0-rc.2 -R {REPO} --draft=false --prerelease=true --latest=false --target {SHA}",
+        )
+
+    def test_command_of_the_latest_stable_release(self):
+        edit = publish_release.ReleaseEdit(REPO, "v2.5.0", SHA, False, True)
+        self.assertEqual(
+            edit.command(),
+            f"gh release edit v2.5.0 -R {REPO} --draft=false --prerelease=false --latest=true --target {SHA}",
+        )
+
+    def test_is_frozen(self):
+        edit = publish_release.ReleaseEdit(REPO, "v2.5.0", SHA, False, True)
+        with self.assertRaises(AttributeError):
+            edit.latest = False
+
+
+class UploadCommandTests(unittest.TestCase):
+    """`main ... upload`, as the upload job runs it."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.sums = os.path.join(self.dir.name, "SHA256SUMS")
+        name = "spiced_linux_x86_64.tar.gz"
+        with open(os.path.join(self.dir.name, name), "wb") as f:
+            f.write(name.encode())
+        with open(self.sums, "w") as f:
+            f.write(f"{sha(name.encode())}  {name}\n")
+        self.summary = os.path.join(self.dir.name, "summary.md")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def upload(self, api, tag, prerelease):
+        env = {"GITHUB_TOKEN": "t", "GITHUB_STEP_SUMMARY": self.summary}
+        out = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, env), \
+                unittest.mock.patch.object(publish_release, "Api", lambda token: api), \
+                contextlib.redirect_stdout(out):
+            code = publish_release.main([
+                "--repo", REPO, "--tag", tag, "upload", "--dir", self.dir.name, "--sums", self.sums,
+                "--prerelease", prerelease, "--sha", SHA,
+            ])
+        summary = ""
+        if os.path.exists(self.summary):
+            with open(self.summary) as f:
+                summary = f.read()
+        return code, out.getvalue(), summary
+
+    def test_prints_the_command_of_a_release_candidate_and_leaves_a_draft(self):
+        api = FakeApi(releases=[{"id": 7, "tag_name": "v2.5.0-rc.2", "draft": True, "prerelease": False}])
+        code, out, summary = self.upload(api, "v2.5.0-rc.2", "true")
+
+        command = f"gh release edit v2.5.0-rc.2 -R {REPO} --draft=false --prerelease=true --latest=false --target {SHA}"
+        self.assertEqual(code, 0, out)
+        self.assertIn(command, out)
+        self.assertIn(f"```bash\n{command}\n```", summary)
+        self.assertIn(f"::notice title=Publish v2.5.0-rc.2::Run `{command}`", out)
+        self.assertTrue(api.releases[0]["draft"])
+        self.assertNotIn("git/ref/tags/v2.5.0-rc.2", api.objects)
+        # Only the empty title and notes are filled in.
+        self.assertEqual([set(p) for p in api.patches], [{"body", "name"}])
+
+    def test_the_highest_stable_release_gets_latest_true(self):
+        api = FakeApi(releases=[
+            {"id": 1, "tag_name": "v2.4.1", "draft": False, "prerelease": False},
+            {"id": 7, "tag_name": "v2.5.0", "draft": True, "prerelease": False, "name": "T", "body": "B"},
+        ])
+        code, out, summary = self.upload(api, "v2.5.0", "false")
+
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"gh release edit v2.5.0 -R {REPO} --draft=false --prerelease=false --latest=true --target {SHA}", summary)
+        self.assertEqual(api.patches, [])
+
+    def test_a_patch_of_an_older_line_gets_latest_false(self):
+        api = FakeApi(releases=[{"id": 1, "tag_name": "v2.5.0", "draft": False, "prerelease": False}])
+        code, out, summary = self.upload(api, "v2.4.3", "false")
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("--prerelease=false --latest=false", summary)
+
+    def test_an_already_published_release_prints_no_command(self):
+        with open(self.sums, "rb") as f:
+            sums_digest = sha(f.read())
+        assets = [
+            {"id": 1, "name": "spiced_linux_x86_64.tar.gz", "state": "uploaded", "digest": f"sha256:{sha(b'spiced_linux_x86_64.tar.gz')}"},
+            {"id": 2, "name": "SHA256SUMS", "state": "uploaded", "digest": f"sha256:{sums_digest}"},
+        ]
+        api = FakeApi(releases=[{"id": 7, "tag_name": "v2.5.0", "draft": False, "prerelease": False, "assets": assets}])
+        api.objects["git/ref/tags/v2.5.0"] = {"object": {"type": "commit", "sha": SHA}}
+        code, out, summary = self.upload(api, "v2.5.0", "false")
+
+        self.assertEqual(code, 0, out)
+        self.assertIn("already published with every asset of this build", out)
+        self.assertNotIn("gh release edit", out)
+        self.assertEqual((summary, api.uploads, api.patches), ("", [], []))
+
+
+class VerifyTests(unittest.TestCase):
+    TAG = "v2.4.2"
+
+    def setUp(self):
+        self.expected = {"spiced.tar.gz": "1" * 64, "SHA256SUMS": "2" * 64}
+
+    def release(self, **fields):
+        assets = [
+            {"id": i, "name": n, "state": "uploaded", "digest": f"sha256:{d}"}
+            for i, (n, d) in enumerate(self.expected.items())
+        ]
+        release = {"id": 7, "tag_name": self.TAG, "draft": False, "prerelease": False, "assets": assets}
+        release.update(fields)
+        return release
+
+    def api(self, release=None, tag_sha=SHA, latest_tag=TAG, others=()):
+        api = FakeApi(releases=[release or self.release(), *others])
+        if tag_sha:
+            api.objects[f"git/ref/tags/{self.TAG}"] = {"object": {"type": "commit", "sha": tag_sha}}
+        if latest_tag:
+            api.objects["releases/latest"] = {"tag_name": latest_tag}
+        return api
+
+    def verify(self, api, prerelease=False):
+        return publish_release.verify_release(api, REPO, self.TAG, SHA, self.expected, prerelease)
+
+    def failure(self, api, prerelease=False):
+        with self.assertRaises(publish_release.PublishError) as ctx:
+            self.verify(api, prerelease)
+        return str(ctx.exception)
+
+    def test_accepts_the_published_release_of_the_build(self):
+        api = self.api()
+        self.assertTrue(self.verify(api))
+        self.assertEqual((api.patches, api.uploads, api.deleted), ([], [], []))
+
+    def test_accepts_a_release_candidate_that_is_not_the_latest(self):
+        api = self.api(self.release(prerelease=True), latest_tag="v2.4.1")
+        self.assertFalse(self.verify(api, prerelease=True))
+
+    def test_a_draft_fails_with_the_command_to_run(self):
+        message = self.failure(self.api(self.release(draft=True)))
+        self.assertIn("is not published: it is a draft, or it does not exist", message)
+        self.assertIn(f"Run `gh release edit {self.TAG} -R {REPO} --draft=false --prerelease=false --latest=true --target {SHA}`", message)
+
+    def test_a_missing_release_fails_with_the_command_to_run(self):
+        message = self.failure(FakeApi())
+        self.assertIn("is not published: it is a draft, or it does not exist", message)
+        self.assertIn(f"gh release edit {self.TAG} -R {REPO} --draft=false", message)
+
+    def test_fails_on_the_wrong_pre_release_flag(self):
+        message = self.failure(self.api(self.release(prerelease=False), latest_tag="v2.4.1"), prerelease=True)
+        self.assertIn("has pre-release false, but it must be true", message)
+        self.assertIn(f"gh release edit {self.TAG} -R {REPO} --prerelease=true", message)
+        message = self.failure(self.api(self.release(prerelease=True)), prerelease=False)
+        self.assertIn("has pre-release true, but it must be false", message)
+
+    def test_fails_when_the_highest_stable_release_is_not_the_latest(self):
+        message = self.failure(self.api(latest_tag="v2.4.1", others=[{"id": 1, "tag_name": "v2.4.1", "draft": False, "prerelease": False}]))
+        self.assertIn(f"must be the latest release, but the latest release is v2.4.1. Run `gh release edit {self.TAG} -R {REPO} --latest=true`", message)
+
+    def test_fails_when_an_older_release_is_the_latest(self):
+        api = self.api(others=[{"id": 1, "tag_name": "v2.5.0", "draft": False, "prerelease": False}])
+        self.assertIn(f"Release {self.TAG} is the latest release, but it must not be", self.failure(api))
+
+    def test_fails_when_the_tag_is_missing_or_elsewhere(self):
+        self.assertIn(f"Tag {self.TAG} points at None, not at the built commit {SHA}", self.failure(self.api(tag_sha=None)))
+        self.assertIn(f"Tag {self.TAG} points at {'d' * 40}, not at the built commit {SHA}", self.failure(self.api(tag_sha="d" * 40)))
+
+    def test_fails_on_missing_extra_different_or_incomplete_assets(self):
+        release = self.release()
+        release["assets"] = [
+            {"id": 1, "name": "spiced.tar.gz", "state": "uploaded", "digest": "sha256:" + "9" * 64},
+            {"id": 2, "name": "extra.txt", "state": "uploaded", "digest": "sha256:" + "3" * 64},
+        ]
+        message = self.failure(self.api(release))
+        self.assertIn(f"Release {self.TAG} has no asset SHA256SUMS.", message)
+        self.assertIn(f"Release {self.TAG} has asset extra.txt, which is not in this build.", message)
+        self.assertIn(f"Asset spiced.tar.gz has sha256 {'9' * 64}, but this build's is {'1' * 64}.", message)
+
+        release = self.release()
+        release["assets"][0]["state"] = "starter"
+        self.assertIn("Asset spiced.tar.gz has sha256 None", self.failure(self.api(release)))
+
+    def test_reports_every_problem_at_once(self):
+        message = self.failure(self.api(self.release(prerelease=True), tag_sha=None, latest_tag="v2.4.1"))
+        self.assertTrue(message.startswith(f"Release {self.TAG} is not as this run expects:\n- "), message)
+        self.assertIn("has pre-release true", message)
+        self.assertIn("must be the latest release", message)
+        self.assertIn("points at None", message)
+
+    def run_main(self, api, sums):
+        with tempfile.TemporaryDirectory() as d:
+            output = os.path.join(d, "output")
+            env = {"GITHUB_TOKEN": "t", "GITHUB_OUTPUT": output}
+            out = io.StringIO()
+            with unittest.mock.patch.dict(os.environ, env), \
+                    unittest.mock.patch.object(publish_release, "Api", lambda token: api), \
+                    contextlib.redirect_stdout(out):
+                code = publish_release.main(
+                    ["--repo", REPO, "--tag", self.TAG, "verify", "--sums", sums, "--prerelease", "false", "--sha", SHA]
+                )
+            written = ""
+            if os.path.exists(output):
+                with open(output) as f:
+                    written = f.read()
+        return code, out.getvalue(), written
+
+    def test_main_verifies_against_the_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            sums = os.path.join(d, "SHA256SUMS")
+            with open(sums, "w") as f:
+                f.write(f"{'1' * 64}  spiced.tar.gz\n")
+            with open(sums, "rb") as f:
+                self.expected = {"spiced.tar.gz": "1" * 64, "SHA256SUMS": sha(f.read())}
+            api = self.api()
+            code, out, written = self.run_main(api, sums)
+            self.assertEqual((code, written), (0, "make_latest=true\n"), out)
+            self.assertEqual(api.patches, [])
+
+            api = self.api(self.release(draft=True))
+            code, out, written = self.run_main(api, sums)
+            self.assertEqual((code, written), (1, ""))
+            self.assertIn(f"::error::Release {self.TAG} is not as this run expects", out)
 
 
 if __name__ == "__main__":
