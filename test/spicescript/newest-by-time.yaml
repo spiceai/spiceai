@@ -165,7 +165,7 @@ steps:
   - &stored
     query: SELECT id, v FROM text_search(e_search, 'stored')
     expect: { rows: [['1', 'stored-jan10']] }
-  - source-exec: { src: "INSERT INTO app_src VALUES (1, '2026-01-08', 'late-jan8'), (10, '2026-01-09', 'new-key')" }
+  - source-exec: { src: "INSERT INTO app_src VALUES (1, '2026-01-08', 'late-jan8', NULL), (10, '2026-01-09', 'new-key', 'kiwi')" }
   - refresh: e_app
   - query: SELECT id, v FROM e_app
     expect: { rows: [['1', 'stored-jan10'], ['9', 'other-key'], ['10', 'new-key']] }
@@ -224,6 +224,23 @@ steps:
   - query: SELECT id, v, notes FROM e_search
     oracle-sql: *corrected
   - query: SELECT id, v FROM text_search(e_search, 'newer')
+    expect: { rows: [] }
+    expect-empty: true
+
+  - query: SELECT id, v FROM text_search(e_search, 'new')
+    expect: { rows: [['10', 'new-key']] }
+
+  # Swapping two non-NULL values also changes which term is searchable.
+  - source-exec: { src: "UPDATE app_src SET v = notes, notes = v WHERE id = 10" }
+  - refresh: e_app
+  - refresh: e_search
+  - query: SELECT id, v, notes FROM e_app
+    oracle-sql: *corrected
+  - query: SELECT id, v, notes FROM e_search
+    oracle-sql: *corrected
+  - query: SELECT id, v FROM text_search(e_search, 'kiwi')
+    expect: { rows: [['10', 'kiwi']] }
+  - query: SELECT id, v FROM text_search(e_search, 'new')
     expect: { rows: [] }
     expect-empty: true
 

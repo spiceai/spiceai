@@ -1,0 +1,128 @@
+name: newest-by-time-file
+duration: 5s
+description: >
+  A keyed append can commit data before the file-backed text index commits.
+  Reopen a nonempty index at the previous version to model this split, then
+  retry the overlap. Restore missing terms without indexing an older row
+  or appending a second copy. In a partitioned copy, resolve the key within
+  each physical partition.
+
+sources:
+  src: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: newest-by-time-file
+  runtime:
+    caching: { sql_results: { enabled: false }, search_results: { enabled: false } }
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      params: { file_format: csv }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_append_overlap: 1h
+        primary_key: id
+      columns: &first_index
+        - name: body
+          full_text_search: { enabled: true, row_id: [id], index_store: file, index_directory: '${sources.src.path}/first' }
+
+    - from: file:${sources.src.path}/docs.csv
+      name: parts
+      params: { file_format: csv }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_append_overlap: 1h
+        primary_key: id
+        partition_by: [lower(region)]
+
+steps:
+  - source-exec:
+      src: |
+        first/seed: init
+        second/seed: init
+        docs.csv: |
+          id,ts,body,region
+          1,1900000000,apple,EU
+  - start: {}
+  - &apple
+    query: SELECT id, body FROM text_search(docs, 'apple')
+    expect: { rows: [['1', 'apple']] }
+  - restart:
+      patch:
+        datasets:
+          docs:
+            columns:
+              - name: body
+                full_text_search: { enabled: true, row_id: [id], index_store: file, index_directory: '${sources.src.path}/second' }
+  - source-exec:
+      src: |
+        docs.csv: |
+          id,ts,body,region
+          2,1900000100,peach,us
+  - refresh: docs
+  - &data
+    query: SELECT id, ts, body FROM docs ORDER BY id
+    expect: { rows: [['1', '1900000000', 'apple'], ['2', '1900000100', 'peach']] }
+  - &peach
+    query: SELECT id, body FROM text_search(docs, 'peach')
+    expect: { rows: [['2', 'peach']] }
+
+  # A startup scan sees only apple. The persisted table still contains both rows.
+  - source-exec:
+      src: |
+        docs.csv: |
+          id,ts,body,region
+          1,1900000000,apple,EU
+  # The older index can still answer for apple but has never seen peach.
+  - restart:
+      patch:
+        datasets:
+          docs:
+            columns: *first_index
+  - *data
+  - *apple
+  - query: SELECT id, body FROM text_search(docs, 'peach')
+    expect: { rows: [] }
+    expect-empty: true
+  - source-exec:
+      src: |
+        docs.csv: |
+          id,ts,body,region
+          2,1900000100,peach,us
+          1,1899999999,plum,eu
+  - refresh: docs
+  - *data
+  - *apple
+  - *peach
+  - query: SELECT id, body FROM text_search(docs, 'plum')
+    expect: { rows: [] }
+    expect-empty: true
+
+  # The partition expression sends eu and EU to the same table. A separate
+  # region may already have its own version of this id (#14802).
+  - source-exec:
+      src: |
+        docs.csv: |
+          id,ts,body,region
+          1,1899999999,plum,eu
+          1,1899999998,pear,us
+          2,1900000100,peach,us
+  - refresh: parts
+  - query: SELECT id, ts, body, region FROM parts ORDER BY id, region
+    expect:
+      rows:
+        - ['1', '1900000000', 'apple', 'EU']
+        - ['1', '1899999998', 'pear', 'us']
+        - ['2', '1900000100', 'peach', 'us']

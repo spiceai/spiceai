@@ -45,7 +45,7 @@ use arrow::datatypes::{
 };
 use arrow::error::ArrowError;
 use arrow::row::{RowConverter, SortField};
-use datafusion::common::hash_utils::{RandomState, combine_hashes, create_hashes};
+use datafusion::common::hash_utils::{RandomState, with_hashes};
 use datafusion::datasource::file_format::options::ArrowReadOptions;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
@@ -62,12 +62,15 @@ fn spill_path(file: &Spill) -> Result<&std::path::Path, DataFusionError> {
 }
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SessionConfig, SessionContext, ident};
 use futures::TryStreamExt;
 use runtime_acceleration::dataupdate::StreamingDataUpdate;
 use runtime_component::dataset::TimeFormat;
+use runtime_datafusion_index::analyzer::DeferredIndexes;
 use runtime_metrics::acceleration as metrics;
+use runtime_table_partition::{expression::PartitionedBy, insert::create_physical_expr};
 use twox_hash::XxHash3_128;
 
 const DOCS: &str = "https://spiceai.org/docs/features/data-acceleration/constraints";
@@ -258,6 +261,7 @@ pub(crate) struct LatestByTime {
     key_types: Vec<DataType>,
     /// Reads each row's time and content hash.
     reader: Arc<VersionReader>,
+    partitions: Vec<Arc<dyn PhysicalExpr>>,
     encoding: KeyEncoding,
     latest: HashMap<u128, Kept>,
     /// The row each key last kept in the batch being selected; reused across batches.
@@ -272,6 +276,10 @@ pub(crate) struct LatestByTime {
     /// Once the map has spilled it no longer knows every key, so every later row is
     /// written here and decided after the last one, against every run.
     deferred: Option<DeferredRows>,
+    /// A previous append can have committed a row but failed to commit its
+    /// search terms. Replaying that exact row repairs the index even after
+    /// a restart, without appending it to the table again.
+    replay_indexes: Option<Arc<DeferredIndexes>>,
     labels: super::DatasetMetricLabels,
     /// The rows this refresh did not keep, recorded once its write succeeds.
     superseded: Arc<util::session_state::SupersededRows>,
@@ -319,6 +327,7 @@ impl LatestByTime {
                 time_format,
                 hashed: Arc::clone(schema),
             }),
+            partitions: Vec::new(),
             encoding,
             latest: HashMap::new(),
             last_kept: HashMap::new(),
@@ -327,7 +336,42 @@ impl LatestByTime {
             runtime_env: None,
             runs: Vec::new(),
             deferred: None,
+            replay_indexes: None,
         })
+    }
+
+    #[must_use]
+    pub(crate) fn with_replay_indexes(mut self, indexes: Option<Arc<DeferredIndexes>>) -> Self {
+        self.replay_indexes = indexes;
+        self
+    }
+
+    /// Each child table resolves versions independently. Include the evaluated
+    /// partition values, since distinct inputs can map to the same bucket.
+    /// Expressions of just the primary key cannot distinguish two copies.
+    pub(crate) fn with_partitions(
+        mut self,
+        partitions: &[PartitionedBy],
+    ) -> Result<Self, DataFusionError> {
+        let schema = &self.reader.hashed;
+        self.partitions = partitions
+            .iter()
+            .filter(|p| {
+                p.expression
+                    .column_refs()
+                    .iter()
+                    .any(|c| !self.key_columns.contains(&c.name))
+            })
+            .map(|p| create_physical_expr(&p.expression, Arc::clone(schema)))
+            .collect::<Result<_, _>>()?;
+        if !self.partitions.is_empty() {
+            let mut fields: Vec<_> = self.key_types.iter().cloned().map(SortField::new).collect();
+            for expr in &self.partitions {
+                fields.push(SortField::new(expr.data_type(schema)?));
+            }
+            self.encoding = KeyEncoding::Digest(RowConverter::new(fields)?);
+        }
+        Ok(self)
     }
 
     /// Charge the map to `runtime_env`'s memory pool, spilling to its disk manager when
@@ -453,7 +497,10 @@ impl LatestByTime {
             return Ok(batch.clone());
         }
         if self.deferred.is_none() && self.runs.is_empty() && self.reserve(batch.num_rows()) {
-            let (selected, superseded) = self.select_counted(batch)?;
+            let (selected, superseded, replay) = self.select_counted(batch)?;
+            if let (Some(indexes), Some(replay)) = (&self.replay_indexes, replay) {
+                indexes.replay(replay).await?;
+            }
             self.record(&superseded);
             return Ok(selected);
         }
@@ -529,6 +576,8 @@ impl LatestByTime {
             sorted,
             run: merged.map(RunCursor::new),
             group: None,
+            replay_indexes: self.replay_indexes.take(),
+            replay: Vec::new(),
             superseded: Superseded::default(),
             _file: file,
         };
@@ -539,19 +588,20 @@ impl LatestByTime {
     }
 
     /// [`Self::select`], returning the rows it did not pass on by reason instead of
-    /// recording them.
+    /// recording them, plus re-reads for the external index only.
     fn select_counted(
         &mut self,
         batch: &RecordBatch,
-    ) -> Result<(RecordBatch, Superseded), DataFusionError> {
+    ) -> Result<(RecordBatch, Superseded, Option<RecordBatch>), DataFusionError> {
         let num_rows = batch.num_rows();
         if num_rows == 0 {
-            return Ok((batch.clone(), Superseded::default()));
+            return Ok((batch.clone(), Superseded::default(), None));
         }
         let times = self.reader.times(batch)?;
         let keys = self.keys(batch)?;
         let hashes = self.reader.content_hashes(batch)?;
         let mut keep = vec![false; num_rows];
+        let mut replay = None;
         let mut superseded = Superseded::default();
         for (row, keep_row) in keep.iter_mut().enumerate() {
             let version = Kept::new(time_at(&times, row), hashes[row]).as_received();
@@ -567,6 +617,12 @@ impl LatestByTime {
                         *kept = version;
                         *keep_row = true;
                     } else {
+                        if self.replay_indexes.is_some()
+                            && !kept.received()
+                            && version.same_row(*kept)
+                        {
+                            replay.get_or_insert_with(|| vec![false; num_rows])[row] = true;
+                        }
                         superseded.count(version, *kept);
                         superseded.not_written += 1;
                     }
@@ -592,6 +648,9 @@ impl LatestByTime {
         Ok((
             filter_record_batch(batch, &BooleanArray::from(keep))?,
             superseded,
+            replay
+                .map(|mask| filter_record_batch(batch, &BooleanArray::from(mask)))
+                .transpose()?,
         ))
     }
 
@@ -622,7 +681,16 @@ impl LatestByTime {
 
     /// Each row's 128-bit key identity.
     fn keys(&self, batch: &RecordBatch) -> Result<Vec<u128>, DataFusionError> {
-        let columns = self.key_arrays(batch)?;
+        let mut columns = self.key_arrays(batch)?;
+        for expr in &self.partitions {
+            let values = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+            let expected = expr.data_type(&self.reader.hashed)?;
+            columns.push(if values.data_type() == &expected {
+                values
+            } else {
+                cast_with_options(&values, &expected, &CastOptions::default())?
+            });
+        }
         match &self.encoding {
             KeyEncoding::Inline(widths) => {
                 let mut keys = vec![0_u128; batch.num_rows()];
@@ -710,40 +778,34 @@ impl VersionReader {
     /// Each row's content hash: every incoming column, cast to its incoming type, so a
     /// stored copy of a row hashes like the row it came from.
     fn content_hashes(&self, batch: &RecordBatch) -> Result<Vec<u64>, DataFusionError> {
-        let columns = self
-            .hashed
-            .fields()
-            .iter()
-            .map(|field| {
-                let column = batch.column_by_name(field.name()).ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "column '{}' missing from a batch of dataset '{}'",
-                        field.name(),
-                        self.dataset
-                    ))
-                })?;
-                Ok(if column.data_type() == field.data_type() {
-                    Arc::clone(column)
-                } else {
-                    cast_with_options(column, field.data_type(), &CastOptions::default())?
-                })
-            })
-            .collect::<Result<Vec<ArrayRef>, DataFusionError>>()?;
-        let mut hashes = vec![0_u64; batch.num_rows()];
+        // Hash each field in schema order. DataFusion's multi-column
+        // hash can skip NULLs and combine strings independently of their
+        // position. Swapping two fields at the same time is a correction.
         let state = RandomState::default();
-        create_hashes(&columns, &state, &mut hashes)?;
-        // DataFusion skips NULLs when combining columns. Include their
-        // positions so moving a value from one nullable field to another
-        // at the same time is a correction, not a replay.
-        for (position, column) in columns.iter().enumerate() {
-            if let Some(nulls) = column.logical_nulls().filter(|n| n.null_count() > 0) {
-                let marker = state.hash_one(position);
-                for (hash, valid) in hashes.iter_mut().zip(nulls.iter()) {
-                    if !valid {
-                        *hash = combine_hashes(marker, *hash);
-                    }
+        let mut hashes = vec![0_u64; batch.num_rows()];
+        for field in self.hashed.fields() {
+            let column = batch.column_by_name(field.name()).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "column '{}' missing from a batch of dataset '{}'",
+                    field.name(),
+                    self.dataset
+                ))
+            })?;
+            let cast;
+            let column = if column.data_type() == field.data_type() {
+                column
+            } else {
+                cast = cast_with_options(column, field.data_type(), &CastOptions::default())?;
+                &cast
+            };
+            let nulls = column.logical_nulls();
+            with_hashes([column], &state, |values| {
+                for (row, (hash, &value)) in hashes.iter_mut().zip(values).enumerate() {
+                    let valid = nulls.as_ref().is_none_or(|n| n.is_valid(row));
+                    *hash = state.hash_one((*hash, valid.then_some(value)));
                 }
-            }
+                Ok(())
+            })?;
         }
         // The lowest two bits are the selector's own marks (see `Kept`), so they are
         // left out of every content hash.
@@ -1124,6 +1186,9 @@ struct DeferredResolver {
     sorted: SendableRecordBatchStream,
     run: Option<RunCursor>,
     group: Option<Group>,
+    replay_indexes: Option<Arc<DeferredIndexes>>,
+    /// Re-reads for at most one sorted batch, including the group spanning its boundary.
+    replay: Vec<RecordBatch>,
     superseded: Superseded,
     /// Keeps the deferred-rows spill file alive while it is read.
     _file: Spill,
@@ -1155,6 +1220,12 @@ impl DeferredResolver {
         if write {
             Ok(Some(group.best))
         } else {
+            if self.replay_indexes.is_some()
+                && !winner.received()
+                && group.best_version.same_row(winner)
+            {
+                self.replay.push(group.best);
+            }
             self.superseded.count(group.best_version, winner);
             self.superseded.not_written += 1;
             Ok(None)
@@ -1228,7 +1299,16 @@ impl DeferredResolver {
             let Some((mut resolver, labels, rows)) = state else {
                 return Ok(None);
             };
-            if let Some(batch) = resolver.next_batch().await? {
+            let next = resolver.next_batch().await?;
+            // Closing the last group can produce only a replay, with no batch to write.
+            if let Some(indexes) = &resolver.replay_indexes
+                && !resolver.replay.is_empty()
+            {
+                let replay = concat_batches(&resolver.sorted.schema(), &resolver.replay)?;
+                resolver.replay.clear();
+                indexes.replay(strip_helpers(&replay)?).await?;
+            }
+            if let Some(batch) = next {
                 Ok(Some((batch, Some((resolver, labels, rows)))))
             } else {
                 record_selection(&labels, &rows, &resolver.superseded);
@@ -1761,7 +1841,7 @@ mod tests {
         s.seed(&batch(&[(1, Some(10), "stored")]))
             .await
             .expect("seeds");
-        let (out, superseded) = s
+        let (out, superseded, _) = s
             .select_counted(&batch(&[
                 (1, Some(10), "stored"),
                 (1, Some(8), "late"),
@@ -1792,7 +1872,7 @@ mod tests {
         let mut last = seed.map_or_default(|b| values(b)[0].clone());
         let mut total = Superseded::default();
         for b in batches {
-            let (out, superseded) = s.select_counted(b).expect("selects");
+            let (out, superseded, _) = s.select_counted(b).expect("selects");
             if let Some(v) = values(&out).last() {
                 last.clone_from(v);
             }
@@ -1829,7 +1909,7 @@ mod tests {
 
     #[test]
     fn earlier_copies_of_a_key_within_a_batch_count_as_older() {
-        let (out, superseded) = selector()
+        let (out, superseded, _) = selector()
             .select_counted(&batch(&[
                 (1, Some(1), "a1"),
                 (1, Some(3), "a3"),

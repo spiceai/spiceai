@@ -2112,7 +2112,7 @@ impl RefreshTask {
         update: StreamingDataUpdate,
         stored_from: StoredRowsFrom,
         (key_columns, time_column): (Vec<String>, String),
-        resolve_after_write: bool,
+        deferred: Option<Arc<DeferredIndexes>>,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset = self.dataset_name.to_string();
         let not_applied = |error: &DataFusionError| {
@@ -2129,7 +2129,10 @@ impl RefreshTask {
         // one, and it confirms that again as it writes, refusing the append otherwise.
         // An append with no high-water mark reads the whole source, so into an empty
         // acceleration it is such a load.
-        if resolve_after_write
+        if deferred.is_none()
+            && refresh
+                .versions_by_time
+                .is_some_and(|v| v.versions_resolved_after_write)
             && stored_from == StoredRowsFrom::None
             && match update.update_type {
                 UpdateType::Overwrite => true,
@@ -2169,7 +2172,16 @@ impl RefreshTask {
             time_column.clone(),
             refresh.time_format,
         )
-        .map_err(|e| not_applied(&e))?;
+        .map_err(|e| not_applied(&e))?
+        .with_replay_indexes(deferred);
+        if let Some(table) = spice_table::find_concrete::<PartitionTableProvider>(
+            self.accelerator.as_ref(),
+            LayerWalk::Write,
+        ) {
+            selector = selector
+                .with_partitions(table.partition_by())
+                .map_err(|e| not_applied(&e))?;
+        }
         if let Some(runtime_env) = &self.query_runtime_env {
             selector = selector.with_runtime_env(Arc::clone(runtime_env));
         }
@@ -2773,8 +2785,9 @@ impl RefreshTask {
         source: Arc<dyn TableProvider>,
         stored_from: StoredRowsFrom,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
-        let Some((versions, ordering)) =
-            refresh.versions_by_time.zip(self.version_ordering(refresh))
+        let Some(ordering) = refresh
+            .versions_by_time
+            .and_then(|_| self.version_ordering(refresh))
         else {
             return self
                 .read_update(filters, refresh, update_type, source, None)
@@ -2795,13 +2808,7 @@ impl RefreshTask {
         // Resolving conflicts inside the accelerator would send the losing
         // versions to the external index on full and first loads.
         let mut selected = self
-            .select_latest_by_time(
-                refresh,
-                update,
-                stored_from,
-                ordering,
-                deferred.is_none() && versions.versions_resolved_after_write,
-            )
+            .select_latest_by_time(refresh, update, stored_from, ordering, deferred.clone())
             .await?;
         if let Some(deferred) = deferred {
             selected.data = index_stream(selected.data.schema(), selected.data, deferred.0.clone());

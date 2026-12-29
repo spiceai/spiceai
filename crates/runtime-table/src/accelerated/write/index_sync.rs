@@ -941,7 +941,7 @@ async fn replay_all_indexes(
     Ok(())
 }
 
-pub(crate) async fn replay_index_from_accelerator(
+async fn replay_index_from_accelerator(
     accelerator: &Arc<dyn TableProvider>,
     index: &Arc<dyn Index + Send + Sync>,
     session_state: &SessionState,

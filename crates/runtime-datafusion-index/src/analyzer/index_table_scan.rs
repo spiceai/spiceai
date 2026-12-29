@@ -25,7 +25,10 @@ use std::{
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::datatypes::{Schema, SchemaRef},
+    arrow::{
+        datatypes::{Schema, SchemaRef},
+        record_batch::RecordBatch,
+    },
     catalog::Session,
     common::{
         DFSchemaRef, Statistics,
@@ -628,7 +631,7 @@ pub fn index_stream(
             let indexes = indexes.clone();
             let advertised_schema = Arc::clone(&advertised_schema);
             async move {
-                let mut b = batch;
+                let b = batch;
 
                 // Verify the incoming batch fields match the advertised schema.
                 // Ignore field and schema-level metadata.
@@ -649,57 +652,74 @@ pub fn index_stream(
                     )));
                 }
 
-                // Each index consumes the record batch and produces a new record batch with
-                // the same schema. The indexes are executed in order, with the output of the
-                // first index becoming the input of the second, etc.
-                for idx in &indexes {
-                    let schema_before = b.schema();
-                    let mut out = idx.compute_index(vec![b]).await?;
-
-                    match out.len() {
-                        1 => {
-                            b = out
-                                .pop()
-                                .unwrap_or_else(|| unreachable!("length is checked"));
-                            if let Err(e) = arrow_tools::schema::verify_schema(
-                                schema_before.fields(),
-                                b.schema().fields(),
-                            ) {
-                                let exp = schema_signature(schema_before.as_ref());
-                                let got = schema_signature(b.schema().as_ref());
-                                return Err(DataFusionError::Execution(format!(
-                                    "Index {} changed schema ({e}). \
-                                    Expected fields ({}): {} \
-                                    Got fields ({}): {}",
-                                    idx.name(),
-                                    schema_before.fields().len(),
-                                    exp,
-                                    b.schema().fields().len(),
-                                    got,
-                                )));
-                            }
-                        }
-                        0 => {
-                            return Err(DataFusionError::Execution(format!(
-                                "Index {} produced no record batch",
-                                idx.name()
-                            )));
-                        }
-                        _ => {
-                            return Err(DataFusionError::Execution(format!(
-                                "Index {} produced {} record batches; expected 1",
-                                idx.name(),
-                                out.len()
-                            )));
-                        }
-                    }
-                }
-
-                Ok(b)
+                index_batch(&indexes, b).await
             }
         })
         .boxed();
     Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+}
+
+impl DeferredIndexes {
+    /// Reapply stored rows to external indexes without writing them again.
+    ///
+    /// # Errors
+    ///
+    /// Returns any index computation or schema error to the refresh.
+    pub async fn replay(&self, batch: RecordBatch) -> Result<()> {
+        index_batch(&self.0, batch).await.map(|_| ())
+    }
+}
+
+async fn index_batch(
+    indexes: &[Arc<dyn Index + Send + Sync>],
+    mut b: RecordBatch,
+) -> Result<RecordBatch> {
+    // Each index consumes the record batch and produces a new record batch with
+    // the same schema. The indexes are executed in order, with the output of the
+    // first index becoming the input of the second, etc.
+    for idx in indexes {
+        let schema_before = b.schema();
+        let mut out = idx.compute_index(vec![b]).await?;
+
+        match out.len() {
+            1 => {
+                b = out
+                    .pop()
+                    .unwrap_or_else(|| unreachable!("length is checked"));
+                if let Err(e) =
+                    arrow_tools::schema::verify_schema(schema_before.fields(), b.schema().fields())
+                {
+                    let exp = schema_signature(schema_before.as_ref());
+                    let got = schema_signature(b.schema().as_ref());
+                    return Err(DataFusionError::Execution(format!(
+                        "Index {} changed schema ({e}). \
+                        Expected fields ({}): {} \
+                        Got fields ({}): {}",
+                        idx.name(),
+                        schema_before.fields().len(),
+                        exp,
+                        b.schema().fields().len(),
+                        got,
+                    )));
+                }
+            }
+            0 => {
+                return Err(DataFusionError::Execution(format!(
+                    "Index {} produced no record batch",
+                    idx.name()
+                )));
+            }
+            _ => {
+                return Err(DataFusionError::Execution(format!(
+                    "Index {} produced {} record batches; expected 1",
+                    idx.name(),
+                    out.len()
+                )));
+            }
+        }
+    }
+
+    Ok(b)
 }
 
 /// Returns a human-readable summary of schema fields for use in error messages.
