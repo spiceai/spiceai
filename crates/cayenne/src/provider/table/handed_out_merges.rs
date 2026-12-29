@@ -620,9 +620,12 @@ impl CayenneTableProvider {
         merged: &MergedSnapshot,
     ) -> Result<MergeCommitOutcome> {
         let outcome = self.commit_returned_merge(merged).await;
-        // The writer merges the inputs of a merge that failed, and no write or
+        // The writer merges the inputs of a merge that did not commit, and no write or
         // timer may come that has it do so.
-        if matches!(outcome, Ok(MergeCommitOutcome::Refused { .. }) | Err(_)) {
+        if matches!(
+            outcome,
+            Ok(MergeCommitOutcome::Refused { .. } | MergeCommitOutcome::Overtaken) | Err(_)
+        ) {
             self.schedule_post_write_compaction();
         }
         outcome

@@ -651,6 +651,11 @@ async fn a_refused_return_has_the_writer_merge_its_inputs() {
         .flush_pending_maintenance()
         .await
         .expect("drain the writes' maintenance");
+    for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+        assigned.expires_at = Instant::now();
+    }
+    table.expire_handed_out_merges();
+    assert_eq!(table.protected_merge_claims.lock().view().len(), 0);
     merged.rows_deleted -= 1;
     refused(&pair.commit(&merged).await);
     pair.assert_leaves(&merge).await;

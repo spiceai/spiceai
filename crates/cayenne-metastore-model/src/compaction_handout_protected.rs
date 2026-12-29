@@ -13,7 +13,7 @@
 //! - A write is a delete, which records a tombstone, or an upsert, which records
 //!   one and adds a run with its row, whose watermark is its own sequence. The
 //!   publisher buffers it. One commit carries everything buffered, or leaves one
-//!   delete in the publisher's memory for a later commit.
+//!   delete or upsert in the publisher's memory for a later commit.
 //! - The publisher hands out two runs and a cutoff: the newest committed delete,
 //!   but below every delete still in its memory. While one is there, only runs
 //!   whose watermark is at or below the cutoff are handed out. With none, a run
