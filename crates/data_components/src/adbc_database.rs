@@ -310,23 +310,54 @@ impl AdbcStatement {
             return Ok(None);
         }
         let duckdb_types = if types.any(|t| holds_wide_integer(t) && !is_wide_integer(t)) {
-            self.duckdb_types()?
+            self.described_columns("column_type")?
         } else {
             Vec::new()
         };
         Checked::new(&self.sql, schema, &duckdb_types).map(Some)
     }
 
-    fn duckdb_types(&mut self) -> Result<Vec<String>> {
+    /// The `column_name` or `column_type` of each column the query returns.
+    fn described_columns(&mut self, attribute: &str) -> Result<Vec<String>> {
         let mut statement = self.connection.new_statement()?;
-        statement.set_sql_query(format!("SELECT column_type FROM (DESCRIBE {}\n)", self.sql))?;
-        let mut types = Vec::new();
+        statement.set_sql_query(format!("SELECT {attribute} FROM (DESCRIBE {}\n)", self.sql))?;
+        let mut columns = Vec::new();
         for batch in statement.execute()? {
             let batch = batch?;
             let column = batch.column(0).as_string_opt::<i32>().ok_or_else(changed)?;
-            types.extend(column.iter().flatten().map(ToString::to_string));
+            columns.extend(column.iter().flatten().map(ToString::to_string));
         }
-        Ok(types)
+        Ok(columns)
+    }
+
+    /// The schema of the query, which is not run.
+    fn describe(&mut self) -> Result<Schema> {
+        match self.inner.execute_schema() {
+            // The driver of `DuckDB` 1.5.2, the oldest supported, has no such call.
+            Err(error) if error.status == Status::NotImplemented => self.describe_by_query(),
+            described => described,
+        }
+    }
+
+    /// What [`Self::describe`] returns, from a query for none of the rows.
+    fn describe_by_query(&mut self) -> Result<Schema> {
+        let mut statement = self.connection.new_statement()?;
+        statement.set_sql_query(format!("SELECT * FROM ({}\n) LIMIT 0", self.sql))?;
+        let schema = statement.execute()?.schema();
+        // `DuckDB` renames a repeated column of a subquery.
+        let names = self.described_columns("column_name")?;
+        if names.len() != schema.fields().len() {
+            return Err(changed());
+        }
+        Ok(Schema::new_with_metadata(
+            schema
+                .fields()
+                .iter()
+                .zip(names)
+                .map(|(field, name)| field.as_ref().clone().with_name(name))
+                .collect::<Vec<_>>(),
+            schema.metadata().clone(),
+        ))
     }
 }
 
@@ -483,7 +514,7 @@ impl Statement for AdbcStatement {
         let checked = match described {
             Some((_, checked)) => checked,
             // A statement that has no schema is left for `execute` to refuse.
-            None => match self.inner.execute_schema() {
+            None => match self.describe() {
                 Ok(schema) => self.checked(&schema)?,
                 Err(_) => None,
             },
@@ -513,11 +544,12 @@ impl Statement for AdbcStatement {
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
-        let schema = self.inner.execute_schema()?;
-        if self.is_duckdb {
-            let checked = self.checked(&schema)?;
-            *self.described.lock() = Some((self.sql.clone(), checked));
+        if !self.is_duckdb {
+            return self.inner.execute_schema();
         }
+        let schema = self.describe()?;
+        let checked = self.checked(&schema)?;
+        *self.described.lock() = Some((self.sql.clone(), checked));
         Ok(schema)
     }
 
@@ -767,6 +799,37 @@ mod tests {
         }
     }
 
+    /// `DuckDB` 1.5.2 is described by a query; later releases by their driver.
+    #[test]
+    fn a_query_is_described_as_it_is_returned() {
+        let mut connection = duckdb();
+        for sql in [
+            "SELECT 1 AS id, 2::HUGEINT AS id -- a comment",
+            "SELECT sum(i) AS \"S s\", [1::UHUGEINT] AS l, {'h': 1::HUGEINT} AS s FROM range(3) r(i)",
+            "WITH c AS (SELECT 1.5::DECIMAL(10, 2) AS d) SELECT d, 'a' AS t FROM c ORDER BY d LIMIT 1",
+            "VALUES (1::HUGEINT, TIMESTAMPTZ '2026-01-01 00:00:00+00')",
+        ] {
+            let returned = statement(&mut connection, sql)
+                .inner
+                .execute()
+                .expect("run the query")
+                .schema();
+            let mut statement = statement(&mut connection, sql);
+            let by_query = statement.describe_by_query().expect("describe by query");
+            assert_eq!(by_query, *returned, "{sql}");
+            assert_eq!(statement.describe().expect("describe"), *returned, "{sql}");
+        }
+        assert!(
+            statement(&mut connection, "CREATE TABLE made (i INTEGER)")
+                .describe_by_query()
+                .is_err()
+        );
+        assert_eq!(
+            read(&mut connection, "SELECT count(*) AS n FROM duckdb_tables()"),
+            Ok("n Int64 | 0".into())
+        );
+    }
+
     #[test]
     fn describing_a_query_does_not_run_it() {
         let mut connection = duckdb();
@@ -777,6 +840,9 @@ mod tests {
         statement(&mut connection, next)
             .execute_schema()
             .expect("describe the query");
+        statement(&mut connection, next)
+            .describe_by_query()
+            .expect("describe with a query");
         for value in 1..=2 {
             assert_eq!(
                 read(&mut connection, next),
