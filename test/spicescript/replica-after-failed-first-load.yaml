@@ -58,6 +58,10 @@ steps:
     only: writer
   - start: { ready: false }
     only: writer
+  - assert-log: { contains: Dataset held registered }
+    eventually: 4s
+    only: writer
+    when: { open-query: 'yes' }
   - http: { path: /v1/sql, method: POST, body: SELECT count(*) AS n FROM held, background: held }
     expect: { status: 200, json: [{ pointer: /0/n, equals: 800 }] }
     only: writer

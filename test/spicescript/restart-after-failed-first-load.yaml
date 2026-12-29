@@ -36,6 +36,9 @@ steps:
         CREATE VIEW items AS SELECT CASE WHEN pg_sleep(0.01) IS NULL THEN 0 WHEN i = 400 THEN nextval('failures')::int / (400 - i) ELSE i END AS id FROM generate_series(1, 1000) i;
         CREATE VIEW held AS SELECT CASE WHEN pg_sleep(0.009) IS NULL THEN 0 ELSE i END AS id FROM generate_series(1, 800) i;
   - start: { ready: false }
+  - assert-log: { contains: Dataset held registered }
+    eventually: 4s
+    when: { open-query: 'yes' }
   - http: { path: /v1/sql, method: POST, body: SELECT count(*) AS n FROM held, background: held }
     expect: { status: 200, json: [{ pointer: /0/n, equals: 800 }] }
     when: { open-query: 'yes' }
