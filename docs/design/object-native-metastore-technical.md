@@ -1821,8 +1821,8 @@ same commit on every instance. No action, object kind, or sweep is added.
   new version's segment runs together with its lookup runs, file list, schema,
   and statistics. It then publishes the scan view and the searcher together.
   Until the switch completes, a bounded replica serves the previous version to
-  both SQL and search, even past S, and reports the gap
-  (`search_index.state: loading`). A lookup run that cannot load is skipped,
+  both SQL and search, even past S, and `dataset_acceleration_replica_lag_ms`
+  reports the gap ([Readers](#readers)). A lookup run that cannot load is skipped,
   because SQL then reads its files in full. A search run cannot be skipped the
   same way: search would miss rows that SQL returns. So the replica indexes the
   run's files at the new version, as for any uncovered file, and switches once
