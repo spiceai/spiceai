@@ -42,6 +42,7 @@ use datafusion::datasource::TableProvider;
 use datafusion_table_providers::sql::db_connection_pool::Error as DbConnectionPoolError;
 use factory::ClickhouseTableFactory;
 use ns_lookup::verify_ns_lookup_and_tcp_connect;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use pool::ClickhouseConnectionPool;
 use runtime_component::dataset::DatasetSpec;
 use runtime_parameters::{ParamLookup, ParameterSpec, Parameters};
@@ -429,12 +430,21 @@ fn config_from_parts(
         .database(db)
         .connection_timeout(DEFAULT_CONNECTION_TIMEOUT);
 
-    Ok(ClickhouseConfig::new(
-        options,
-        db.into(),
-        format!("tcp://{user}@{host}:{port}/{db}"),
-    ))
+    // Datasets with the same context are queried through one connection, so the context has to
+    // tell user `a%41` from the user `aA` that a connection string writes as `a%41`.
+    let compute_context = format!(
+        "tcp://{}@{host}:{port}/{}",
+        utf8_percent_encode(user, OUTSIDE_NAMES),
+        utf8_percent_encode(db, OUTSIDE_NAMES)
+    );
+    Ok(ClickhouseConfig::new(options, db.into(), compute_context))
 }
+
+const OUTSIDE_NAMES: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 /// Extracts the database name from a Clickhouse URL.
 ///
@@ -508,6 +518,37 @@ mod tests {
     fn test_get_database_from_url_with_invalid_path() {
         let result = get_database_from_url("tcp://user:pass@host:9000/db/invalid");
         assert!(result.is_none(), "Expected None for invalid path");
+    }
+
+    #[test]
+    fn the_compute_context_tells_users_and_databases_apart() {
+        let parts = |user: &str, db: &str| {
+            config_from_parts(user, "secret", "localhost", 9000, db)
+                .expect("a configuration from parts")
+                .compute_context
+        };
+        let url = |url: &str| {
+            config_from_connection_string(url)
+                .expect("a configuration from a connection string")
+                .compute_context
+        };
+
+        // The same user and database, given either way, share a connection.
+        assert_eq!(
+            parts("reader", "my-db_1.x"),
+            url("tcp://reader:secret@localhost:9000/my-db_1.x")
+        );
+        assert_eq!(
+            parts("a%41", "d#1"),
+            url("tcp://a%2541:secret@localhost:9000/d%231")
+        );
+        // In a connection string, `%41` is the letter `A`.
+        assert_ne!(
+            parts("a%41", "db"),
+            url("tcp://a%41:secret@localhost:9000/db")
+        );
+        assert_ne!(parts("a@localhost:9000/x", "db"), parts("a", "x"));
+        assert!(!parts("reader", "db").contains("secret"));
     }
 
     /// The longest server name, time zone or other protocol string `clickhouse-rs` accepts.
