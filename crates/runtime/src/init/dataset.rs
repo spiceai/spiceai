@@ -10337,9 +10337,9 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             /// The state of `orders` stays unreadable. This instance `writes` it or
             /// does not.
             async fn new(writes: bool) -> Self {
-                let location = tempfile::tempdir().expect("state location");
                 // The registry is shared by every test of the process.
                 static CONNECTORS: AtomicUsize = AtomicUsize::new(0);
+                let location = tempfile::tempdir().expect("state location");
                 let connector = format!(
                     "failed_reload_{}",
                     CONNECTORS.fetch_add(1, Ordering::Relaxed)
