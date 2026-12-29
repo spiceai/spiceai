@@ -4511,7 +4511,16 @@ async fn writes_and_maintenance_of_a_placed_dataset_list_nothing() {
             .expect("stored table")
             .current_snapshot_id
     };
+    let retired_count = || async {
+        catalog
+            .retired_files(&events_id)
+            .await
+            .expect("read the retirement record")
+            .unwrap_or_default()
+            .len()
+    };
     let before_compaction = current().await;
+    let retired_before_compaction = retired_count().await;
     for first in (3001..=6000).step_by(1000) {
         run(
             &ctx,
@@ -4535,7 +4544,10 @@ async fn writes_and_maintenance_of_a_placed_dataset_list_nothing() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     settle(&tables).await;
-    let compacted = current().await != before_compaction;
+    // A compaction rewrites the snapshot under a new id, or, committed in
+    // place, keeps the id and retires the files it merged; appends retire none.
+    let compacted =
+        current().await != before_compaction || retired_count().await > retired_before_compaction;
     phases.push(lists_of(&setup, &watched, "compaction"));
 
     // A position delete writes a deletion vector. Its scan reads the files the
@@ -5673,7 +5685,8 @@ async fn a_subset_compaction_copies_nothing() {
             compacted,
             path,
             copies,
-            before != after,
+            // Committed in place: the snapshot keeps its id.
+            before == after,
             // The picked files are retired, and the rest are carried under their keys.
             !retired.is_empty(),
             source_files.difference(&retired).count() > 0,
@@ -5698,7 +5711,7 @@ async fn a_subset_compaction_copies_nothing() {
             (16_000, expected_sum(1, 16_000)),
             (16_000, expected_sum(1, 16_000)),
         ),
-        "compacted by the subset path, copies, a new snapshot, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
+        "compacted by the subset path, copies, the snapshot kept, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
     );
     // Work that runs in the background can still retire a file. Let it finish and
     // sweep once more: the retention below elapses only for files a sweep has seen.

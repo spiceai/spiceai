@@ -1855,6 +1855,15 @@ impl LiveActuators {
     pub fn compaction_trigger_files(&self) -> usize {
         self.compaction_trigger_files.load(Ordering::Relaxed)
     }
+    /// Sets what the compaction picker qualifies a tier by: its file count, and the
+    /// target file size its byte threshold is a share of.
+    #[cfg(test)]
+    pub(crate) fn set_compaction_picker(&self, trigger_files: usize, target_bytes: i64) {
+        self.compaction_trigger_files
+            .store(trigger_files, Ordering::Relaxed);
+        self.target_vortex_file_size_bytes
+            .store(target_bytes, Ordering::Relaxed);
+    }
     pub fn bake_deletion_index_trigger(&self) -> usize {
         self.bake_deletion_index_trigger.load(Ordering::Relaxed)
     }
