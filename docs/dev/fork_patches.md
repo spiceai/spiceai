@@ -127,7 +127,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `e346482a8afec23659874ad51d110332e51facda` | `spiceai-0.11.0-df-55` |
 | [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
-| [mistral.rs](#mistralrs-and-text-embeddings-inference) | `6beceecdbb0e787eaf92f423040fb9ca9ea029ae` | `spiceai` |
+| [mistral.rs](#mistralrs-and-text-embeddings-inference) | `2c11da204aefe38d8ca9f5936f445b14ef8bc502` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
 | [orc-rust](#orc-rust) | `d9632e7ae973456c81c660c04e5f55cc86489bcb` | `spiceai-0.9` |
 | [reqwest-eventsource](#dependency-only-forks) | `eb11e695128ce264bf05e4220ce2311c25992c73` | `spiceai` |
@@ -1212,8 +1212,9 @@ DeepSeek-V4 DSML tool-call parser, spiceai/mistral.rs#55, squash-merged as
 `e40436e4`, the candle pin at `zip` 9.1, and spiceai/mistral.rs#58, squash-merged as
 `d7ddf3bb`, Mistral's `[THINK]` reasoning, spiceai/mistral.rs#59, squash-merged as `aaf0209e`, Gemma and
 Gemma 2 tying `lm_head` to the embeddings, spiceai/mistral.rs#61, squash-merged as `de945648`, the MXFP4
-expert gather's shared input row, and spiceai/mistral.rs#62, merged as `6beceecd`, sysinfo 0.38.4,
-so `git diff v0.9.4 6beceecd` is the whole fork delta. #47 built it in 32 commits. The first replays the Spice patches from the
+expert gather's shared input row, spiceai/mistral.rs#62, merged as `6beceecd`, sysinfo 0.38.4, and
+spiceai/mistral.rs#63, squash-merged as `2c11da20`, the CPU's memory counted once,
+so `git diff v0.9.4 2c11da20` is the whole fork delta. #47 built it in 32 commits. The first replays the Spice patches from the
 `v0.9.0` line: `glm-dsa`
 GGUF loading, the i-quant MoE fallback, ring tensor parallelism past two ranks,
 multi-node NCCL on the GGUF path, and the `spiceai/candle` pin. The rest add the GGUF
@@ -1254,6 +1255,7 @@ rather than by taking them. A re-cut cannot lose what the fork does not carry.
 | `mistral.rs`: Gemma and Gemma 2 configs without `tie_word_embeddings` tie `lm_head` to the token embeddings, as Hugging Face's `GemmaConfig` and `Gemma2Config` default it (spiceai/mistral.rs#59) | `google/gemma-2-2b-it` and `google/gemma-2b-it`, whose `config.json` omits the key and which ship no `lm_head.weight`, fail to load with ``Missing required tensor(s) for replicated_linear at prefix `lm_head` `` | load failure | guarded in the fork, not here: `a_config_without_tie_word_embeddings_ties_lm_head_to_the_embeddings` in `models/gemma.rs` and `models/gemma2.rs`; here, `models::hf::huggingface_test_gemma_chat_completion` in the nightly `integration tests (models)` |
 | `mistral.rs`: the MXFP4 expert gather takes one input row per token as `[tokens, 1, k]` with `[tokens, topk]` indices, as gpt-oss passes it, and the CPU fallback refuses an input that does not match its indices (spiceai/mistral.rs#61) | `openai/gpt-oss-20b` fails its first request on Metal with `Input/indices mismatch: input dims=[68, 1, 2880], indices dims=[68, 4]`; on the CPU fallback it returns one expert's output per token where `topk` are chosen | crash (Metal) / silent (wrong data, CPU) | **GAP** — guarded in the fork, not here: `mxfp4::tests::gather_with_a_single_input_row_per_token_matches_a_dense_matmul_per_expert`, its `metal_` twin and `gather_refuses_an_input_whose_experts_do_not_match_the_indices` (`mistralrs-quant/src/mxfp4/mod.rs`); see [Open gaps](#open-gaps) |
 | `mistral.rs`: sysinfo 0.38.4, whose available memory on macOS does not subtract compressed pages as 0.36.1 does (spiceai/mistral.rs#62) | On a Mac with much compressed memory no model loads on the CPU: `cannot fit … within 0 MB of usable capacity` | load failure | **GAP** — `local_model_files` in `crates/llms` fails only on such a machine |
+| `mistral.rs`: a model that loads on the CPU is checked against the CPU's memory once, not also as the fallback device (spiceai/mistral.rs#63) | A model that needs up to twice the available memory loads on the CPU instead of being refused | silent (memory exhaustion) | guarded in the fork, not here: `a_model_on_the_cpu_counts_its_memory_once` (`mistralrs-core/src/pipeline/loaders/auto_device_map.rs`) |
 | `text-embeddings-inference`: Spice integration + candle re-pointing | Local embedding models fail to load | build | compile-guarded |
 | `text-embeddings-inference`: pooling/model-loading fixes | Embeddings differ from the reference implementation | silent (wrong vectors) | **GAP** |
 
