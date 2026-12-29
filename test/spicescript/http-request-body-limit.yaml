@@ -29,6 +29,10 @@ spicepod:
       time_column: timestamp
       time_format: timestamptz
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: otlp:metrics
+      name: otel_metrics
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)' }
 
 steps:
   - start: {}
@@ -72,4 +76,7 @@ steps:
   # The exports that were accepted are stored.
   - query: SELECT count(*) AS n FROM otel_logs
     expect: { rows: [['79000']] }
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM otel_metrics
+    expect: { rows: [['45000']] }
     eventually: 30s
