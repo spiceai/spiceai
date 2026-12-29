@@ -485,7 +485,7 @@ impl Runtime {
                 localpod_by_parent.entry(parent).or_default().push((
                     Arc::clone(ds),
                     bootstrap_status,
-                    false,
+                    LocalpodRegistration::New,
                 ));
                 continue;
             }
@@ -530,7 +530,7 @@ impl Runtime {
                 chain_done.insert(parent.clone(), parent_done.clone());
             }
             let mut chains = Vec::new();
-            for (ds, bootstrap_status, retains_registration) in children {
+            for (ds, bootstrap_status, registration) in children {
                 let background = parent_background
                     || localpod_chain_pending(&ds, &bootstrap_status, &localpod_by_parent);
                 let name = ds.name.clone();
@@ -539,7 +539,7 @@ impl Runtime {
                     bootstrap_status,
                     &mut localpod_by_parent,
                     ReplacesRegistration::No,
-                    retains_registration,
+                    registration,
                     (!background).then_some(&mut chain_done),
                 );
                 if background {
@@ -2881,6 +2881,18 @@ impl Runtime {
                     .map(LoadAgain::Over)
             }
             Err(e) => {
+                // A failed correction leaves its previous definition serving.
+                // A successful correction can bind to the same provider through
+                // another localpod alias, so provider identity cannot decide this.
+                if cause == ReloadCause::Configuration
+                    && let Some(app) = self.dataset_loads.standing(&ds.name)
+                {
+                    self.dataset_loads.stands(
+                        &ds.name,
+                        &app,
+                        self.dataset_loads.is_refused(&ds.name),
+                    );
+                }
                 // `load_dataset_connector` set the error status for this failure.
                 // Only the hot-reload context it cannot know is added here (#12365).
                 tracing::error!("Unable to update dataset {}: {e}", ds.name);
@@ -3715,13 +3727,11 @@ impl Runtime {
         app: &Arc<App>,
         name: &TableReference,
     ) -> Option<Arc<Dataset>> {
-        let definition = app
-            .datasets
+        app.datasets
             .iter()
-            .find(|ds| Dataset::parse_table_reference(&ds.name).is_ok_and(|n| n == *name))?;
-        self.dataset_from_spicepod(app, definition)
-            .ok()
-            .map(Arc::new)
+            .rev()
+            .filter(|ds| Dataset::parse_table_reference(&ds.name).is_ok_and(|n| n == *name))
+            .find_map(|ds| self.dataset_from_spicepod(app, ds).ok().map(Arc::new))
     }
 
     /// Unloads the datasets of `app` that embed with one of `models`.
@@ -3956,20 +3966,37 @@ impl Runtime {
             // even an edit that passes initialization may leave the old
             // table serving if the new connector cannot be built.
             if retained.contains(&ds.name) || !init_results.contains_key(&ds.name) {
-                if let Some(parent) = localpod_parent(ds)
+                let waiting = if let Some(parent) = localpod_parent(ds)
                     && !uses_embedding_model(ds, &changed_embeddings)
-                    && !added_futures.contains_key(&parent)
-                    && !is_queued_localpod(&localpod_by_parent, &parent)
                     && let Some(previous) = previous_tables.get(&parent)
                     && self.df.table_instance_is_current(previous).await
                 {
-                    continue;
-                }
+                    if !added_futures.contains_key(&parent)
+                        && !is_queued_localpod(&localpod_by_parent, &parent)
+                    {
+                        continue;
+                    }
+                    Some((parent, previous.clone()))
+                } else {
+                    None
+                };
                 if !init_results.contains_key(&ds.name) {
                     if self.dataset_loads.supersede(&ds.name).await {
                         still_loading.insert(ds.name.clone());
                     }
                     self.cancel_snapshot_bootstrap(&ds.name).await;
+                }
+                if let Some((parent, previous)) = waiting {
+                    // A retrying parent still serves the old registration.
+                    // Keep its child serving too, and defer initialization
+                    // (which can recreate its files) until the swap.
+                    reloaded.insert(name);
+                    localpod_by_parent.entry(parent).or_default().push((
+                        Arc::clone(ds),
+                        self.df.awaiting_accelerator_reinitialization(&ds.name),
+                        LocalpodRegistration::AwaitParent(previous),
+                    ));
+                    continue;
                 }
                 init_results.extend(
                     self.initialize_datasets_accelerators(std::slice::from_ref(ds))
@@ -4060,7 +4087,7 @@ impl Runtime {
                     localpod_by_parent.entry(parent).or_default().push((
                         Arc::clone(ds),
                         bootstrap_status,
-                        false,
+                        LocalpodRegistration::New,
                     ));
                     continue;
                 }
@@ -4104,16 +4131,6 @@ impl Runtime {
                 }
 
                 if !bootstrap_status.is_pending() {
-                    // A failed correction can leave the same provider in
-                    // place. Its accepted parent must still stand.
-                    let correcting = if !retained.contains(&ds.name)
-                        && self.dataset_loads.standing(&ds.name).is_some()
-                        && self.df.table_exists(&ds.name)
-                    {
-                        Some(self.df.capture_table_instance(&ds.name).await)
-                    } else {
-                        None
-                    };
                     if let Some(bootstrap_status) = Arc::clone(&self)
                         .update_dataset_with_bootstrap(Arc::clone(ds), bootstrap_status)
                         .await
@@ -4129,14 +4146,6 @@ impl Runtime {
                                     .load_dataset(ds_clone, bootstrap_status, load_semaphore, load)
                                     .await;
                             }),
-                        );
-                    } else if let Some(previous) = correcting
-                        && self.df.table_instance_is_current(&previous).await
-                    {
-                        self.dataset_loads.stands(
-                            &ds.name,
-                            current_app,
-                            self.dataset_loads.is_refused(&ds.name),
                         );
                     }
                     continue;
@@ -4194,7 +4203,11 @@ impl Runtime {
                 localpod_by_parent.entry(parent).or_default().push((
                     Arc::clone(ds),
                     bootstrap_status,
-                    retains_registration,
+                    if retains_registration {
+                        LocalpodRegistration::Retain
+                    } else {
+                        LocalpodRegistration::New
+                    },
                 ));
                 continue;
             }
@@ -4239,13 +4252,13 @@ impl Runtime {
             let parent_future = added_futures.remove(&parent);
             let chains: Vec<_> = children
                 .into_iter()
-                .map(|(ds, bootstrap_status, retains_registration)| {
+                .map(|(ds, bootstrap_status, registration)| {
                     Arc::clone(&self).localpod_load_chain(
                         ds,
                         bootstrap_status,
                         &mut localpod_by_parent,
                         ReplacesRegistration::Yes,
-                        retains_registration,
+                        registration,
                         None,
                     )
                 })
@@ -4323,7 +4336,7 @@ impl Runtime {
         bootstrap_status: AcceleratorBootstrap,
         localpod_by_parent: &mut LocalpodLoadsByParent,
         replaces_registration: ReplacesRegistration,
-        retains_registration: bool,
+        registration: LocalpodRegistration,
         mut loaded: Option<&mut HashMap<ResolvedTableReference, CancellationToken>>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let resolved = resolve_table_reference(ds.name.clone());
@@ -4331,13 +4344,13 @@ impl Runtime {
             .remove(&resolved)
             .unwrap_or_default()
             .into_iter()
-            .map(|(child, child_status, child_retains_registration)| {
+            .map(|(child, child_status, child_registration)| {
                 Arc::clone(&self).localpod_load_chain(
                     child,
                     child_status,
                     localpod_by_parent,
                     replaces_registration,
-                    child_retains_registration,
+                    child_registration,
                     loaded.as_deref_mut(),
                 )
             })
@@ -4346,16 +4359,23 @@ impl Runtime {
         let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
         // Registered now rather than once the parent has loaded, so a Spicepod
         // change can supersede the load while it waits.
-        let load = if retains_registration {
+        let load = if matches!(registration, LocalpodRegistration::New) {
+            self.dataset_loads.begin(&ds.name, stored_signal(&ds))
+        } else {
             self.dataset_loads
                 .begin_replacing(&ds.name, stored_signal(&ds))
-        } else {
-            self.dataset_loads.begin(&ds.name, stored_signal(&ds))
         };
         Box::pin(async move {
             let name = ds.name.clone();
             {
                 let _done = done.map(CancellationToken::drop_guard);
+                if let LocalpodRegistration::AwaitParent(previous) = registration
+                    && (load.is_superseded()
+                        || !self.df.table_exists(&TableReference::parse_str(ds.path()))
+                        || self.df.table_instance_is_current(&previous).await)
+                {
+                    return;
+                }
                 Arc::clone(&self)
                     .load_dataset(ds, bootstrap_status, load_semaphore, load)
                     .await;
@@ -5275,10 +5295,19 @@ fn is_drasi_forwarding(drasi: &spicepod::drasi::Drasi) -> bool {
 /// A dataset's pending load, as startup queues it before spawning.
 type PendingDatasetLoad = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Loads queued behind each `localpod` parent: the dataset, its bootstrap,
-/// and whether its previous registration is retained while it initializes.
-type LocalpodLoadsByParent =
-    HashMap<ResolvedTableReference, Vec<(Arc<Dataset>, AcceleratorBootstrap, bool)>>;
+/// The registration to keep while a queued `localpod` dataset initializes.
+enum LocalpodRegistration {
+    New,
+    Retain,
+    /// The child still reads this table. A parent load can end without
+    /// replacing it, for example when a later edit cancels the load.
+    AwaitParent(TableInstance),
+}
+
+type LocalpodLoadsByParent = HashMap<
+    ResolvedTableReference,
+    Vec<(Arc<Dataset>, AcceleratorBootstrap, LocalpodRegistration)>,
+>;
 
 /// Whether a `localpod` load chain runs over registrations a spicepod apply is replacing, whose
 /// cached results must be invalidated once each dataset reloads, or at startup, where nothing was
