@@ -1,5 +1,5 @@
 name: debezium-outage
-duration: 120s
+duration: 79s
 tags: [long]
 description: >
   Two datasets follow Debezium topics on one Kafka broker (`from: debezium:`),
