@@ -606,7 +606,8 @@ jobs:
           SPICED_COMMIT: ${{ steps.setup-spiced.outputs.SPICED_COMMIT }}
           WORKFLOW_COMMIT: ${{ matrix.branch }}
 
-      # Hippodrome log search bench. Only trunk carries these dispatch configs.
+      # Hippodrome log search bench. Only trunk carries these dispatch configs. The 1b config is
+      # `schedule: manual`, so a scheduled dispatch skips it.
       - name: Validate spicepods - Hippodrome
         if: ${{ matrix.branch == 'trunk' }}
         run: |
@@ -619,7 +620,13 @@ jobs:
       - name: Dispatch Testoperator - Scheduled Bench - Hippodrome
         if: ${{ matrix.branch == 'trunk' }}
         run: |
-          testoperator dispatch ./tools/testoperator/dispatch/scenario/sf1/search/hippodrome.yaml --workflow bench ${SCHEDULE:+--schedule "$SCHEDULE"}
+          failed=0
+          for file in ./tools/testoperator/dispatch/scenario/sf1/search/hippodrome*.yaml; do
+            if ! testoperator dispatch "$file" --workflow bench ${SCHEDULE:+--schedule "$SCHEDULE"}; then
+              failed=1
+            fi
+          done
+          exit "$failed"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SPICED_COMMIT: ${{ steps.setup-spiced.outputs.SPICED_COMMIT }}

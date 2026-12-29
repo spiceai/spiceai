@@ -1,0 +1,24 @@
+# Hippodrome log search bench at 100m rows: the 57 queries of `search/hippodrome.yaml` on the
+# first 100,000,000 rows of `s3://benchmarks/searchbench/otel_logs_100m/`. Runs daily with
+# `hippodrome.yaml`. A dev runner can lose contact while it builds the 100m Tantivy index, so
+# every arm runs on an xlarge runner.
+tests:
+  bench:
+    - spicepod_path: search/hippodrome/otel_logs_100m-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/hippodrome.yaml
+      runner_type: spiceai-dev-xlarge-runners
+      ready_wait: 7200
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_100m-full_text_search-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/hippodrome.yaml
+      runner_type: spiceai-dev-xlarge-runners
+      ready_wait: 7200
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_100m-full_text_search-cayenne[file]-object-native.yaml
+      query_set: scenario
+      scenario_query_file: search/hippodrome.yaml
+      runner_type: spiceai-dev-xlarge-runners
+      ready_wait: 7200
+      validate_results: false
