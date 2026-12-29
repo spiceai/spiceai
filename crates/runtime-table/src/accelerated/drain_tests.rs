@@ -911,7 +911,7 @@ async fn writer_table(
     answers: usize,
     writes: tokio::sync::watch::Receiver<bool>,
 ) -> (AcceleratedTable, Arc<SlowInitialLoad>) {
-    let (mut builder, initial_load) = writer_table_builder(answers, writes);
+    let (builder, initial_load) = writer_table_builder(answers, writes);
     (builder.build().await.expect("table"), initial_load)
 }
 
@@ -1103,10 +1103,12 @@ async fn served(table: &AcceleratedTable) -> Vec<i64> {
     use arrow::array::{AsArray, RecordBatch};
     let ctx = SessionContext::new();
     let accelerator = table.get_accelerator();
-    let scan =
-        spice_table::TableLayer::scan_plan(table, &accelerator, &ctx.state(), None, &[], None)
-            .await
-            .expect("the table answers queries");
+    let state = ctx.state();
+    let args = datafusion::catalog::ScanArgs::default();
+    let scan = spice_table::TableLayer::scan_with_args(table, &accelerator, &state, args)
+        .await
+        .expect("the table answers queries")
+        .into_inner();
     datafusion::physical_plan::collect(scan, ctx.task_ctx())
         .await
         .expect("the scan runs")
