@@ -194,7 +194,8 @@ struct Merger {
     /// Held while one loop asks, so that no two count on the same room.
     asking: tokio::sync::Mutex<()>,
     running: Mutex<Running>,
-    pauses: Mutex<HashMap<String, Pause>>,
+    /// By dataset and writer: a new writer waits for no merge of the old one.
+    pauses: Mutex<HashMap<(String, String), Pause>>,
     reported: Mutex<HashMap<TableReference, Reported>>,
 }
 
@@ -344,7 +345,8 @@ impl Merger {
                         continue;
                     }
                 };
-                let (taken_at, asked) = self.merge_once(df, &dataset, store.as_ref()).await;
+                let (taken_at, asked) =
+                    self.merge_once(df, &dataset, &writer, store.as_ref()).await;
                 more |= asked == Asked::Merged;
                 let cause = self
                     .reported
@@ -372,11 +374,12 @@ impl Merger {
         &self,
         df: &DataFusion,
         dataset: &str,
+        writer: &str,
         store: &dyn AcceleratedStore,
     ) -> (Instant, Asked) {
         let (merge, needs, taken_at, _running) = {
             let _asking = self.asking.lock().await;
-            if self.pause(dataset, |pause| pause.holds(Instant::now())) {
+            if self.pause(dataset, writer, |pause| pause.holds(Instant::now())) {
                 return (Instant::now(), Asked::Not);
             }
             let (room, alone) = {
@@ -388,11 +391,13 @@ impl Merger {
             };
             let taken = take(df, dataset, room).await;
             let now = Instant::now();
-            let fault = |until| self.pause(dataset, |pause| pause.after_fault(now, until));
+            let fault = |until| self.pause(dataset, writer, |pause| pause.after_fault(now, until));
             let merge = match taken {
                 Ok(Some(merge)) => merge,
                 Ok(None) => {
-                    self.pause(dataset, |pause| pause.idle_until = Some(now + ASK_EVERY));
+                    self.pause(dataset, writer, |pause| {
+                        pause.idle_until = Some(now + ASK_EVERY)
+                    });
                     return (now, Asked::Nothing);
                 }
                 // The writer can have claimed files for an ask it answered too late.
@@ -418,14 +423,15 @@ impl Merger {
         };
         let asked = run_and_return(df, dataset, store, &merge).await;
         let now = Instant::now();
-        self.pause(dataset, |pause| {
+        self.pause(dataset, writer, |pause| {
             pause.after_merge(&asked, taken_at, now, taken_at + needs.claimed_for);
         });
         (taken_at, asked)
     }
 
-    fn pause<T>(&self, dataset: &str, change: impl FnOnce(&mut Pause) -> T) -> T {
-        change(self.pauses.lock().entry(dataset.to_string()).or_default())
+    fn pause<T>(&self, dataset: &str, writer: &str, change: impl FnOnce(&mut Pause) -> T) -> T {
+        let of = (dataset.to_string(), writer.to_string());
+        change(self.pauses.lock().entry(of).or_default())
     }
 }
 
@@ -624,9 +630,10 @@ mod tests {
         }
 
         let merger = Merger::default();
-        merger.pause("orders", |pause| pause.after_fault(at(0), at(600)));
-        let holds = |dataset| merger.pause(dataset, |pause| pause.holds(at(1)));
-        assert!(holds("orders") && !holds("lines"));
+        merger.pause("orders", "a", |pause| pause.after_fault(at(0), at(600)));
+        let holds = |dataset, writer| merger.pause(dataset, writer, |pause| pause.holds(at(1)));
+        assert!(holds("orders", "a"));
+        assert!(!holds("lines", "a") && !holds("orders", "b"));
     }
 
     #[test]
