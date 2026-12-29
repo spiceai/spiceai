@@ -1255,7 +1255,7 @@ rather than by taking them. A re-cut cannot lose what the fork does not carry.
 | `mistral.rs`: Gemma and Gemma 2 configs without `tie_word_embeddings` tie `lm_head` to the token embeddings, as Hugging Face's `GemmaConfig` and `Gemma2Config` default it (spiceai/mistral.rs#59) | `google/gemma-2-2b-it` and `google/gemma-2b-it`, whose `config.json` omits the key and which ship no `lm_head.weight`, fail to load with ``Missing required tensor(s) for replicated_linear at prefix `lm_head` `` | load failure | guarded in the fork, not here: `a_config_without_tie_word_embeddings_ties_lm_head_to_the_embeddings` in `models/gemma.rs` and `models/gemma2.rs`; here, `models::hf::huggingface_test_gemma_chat_completion` in the nightly `integration tests (models)` |
 | `mistral.rs`: the MXFP4 expert gather takes one input row per token as `[tokens, 1, k]` with `[tokens, topk]` indices, as gpt-oss passes it, and the CPU fallback refuses an input that does not match its indices (spiceai/mistral.rs#61) | `openai/gpt-oss-20b` fails its first request on Metal with `Input/indices mismatch: input dims=[68, 1, 2880], indices dims=[68, 4]`; on the CPU fallback it returns one expert's output per token where `topk` are chosen | crash (Metal) / silent (wrong data, CPU) | **GAP** — guarded in the fork, not here: `mxfp4::tests::gather_with_a_single_input_row_per_token_matches_a_dense_matmul_per_expert`, its `metal_` twin and `gather_refuses_an_input_whose_experts_do_not_match_the_indices` (`mistralrs-quant/src/mxfp4/mod.rs`); see [Open gaps](#open-gaps) |
 | `mistral.rs`: sysinfo 0.38.4, whose available memory on macOS does not subtract compressed pages as 0.36.1 does (spiceai/mistral.rs#62) | On a Mac with much compressed memory no model loads on the CPU: `cannot fit … within 0 MB of usable capacity` | load failure | **GAP** — `local_model_files` in `crates/llms` fails only on such a machine |
-| `mistral.rs`: a model that loads on the CPU is checked against the CPU's memory once, not also as the fallback device (spiceai/mistral.rs#63) | A model that needs up to twice the available memory loads on the CPU instead of being refused | silent (memory exhaustion) | **GAP** — guarded in the fork, not here: `a_model_on_the_cpu_counts_its_memory_once` (`mistralrs-core/src/pipeline/loaders/auto_device_map.rs`); see [Open gaps](#open-gaps) |
+| `mistral.rs`: a model that loads on the CPU is checked against the CPU's memory once, not also as the fallback device (spiceai/mistral.rs#63) | A model that needs up to twice the available memory loads on the CPU instead of being refused | silent (memory exhaustion) | `a_model_of_one_and_a_half_times_the_memory_does_not_fit` (`crates/llms/tests/local_model_files.rs`) |
 | `text-embeddings-inference`: Spice integration + candle re-pointing | Local embedding models fail to load | build | compile-guarded |
 | `text-embeddings-inference`: pooling/model-loading fixes | Embeddings differ from the reference implementation | silent (wrong vectors) | **GAP** |
 
@@ -1420,7 +1420,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**152 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**151 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1544,10 +1544,7 @@ They are not equal in consequence; this is the order to close them in.
    here would need a peer that stops answering with its socket open, which needs root to
    simulate.
    The same holds for `mistral.rs`'s sysinfo 0.38.4 (spiceai/mistral.rs#62): without it a model that runs on the CPU
-   of a Mac with much compressed memory fails to load, which a guard here would need such a Mac for. And for its
-   check of a model against the CPU's memory once (spiceai/mistral.rs#63): without it a model that needs up to twice
-   the available memory loads on the CPU until the memory runs out, which a guard here would need to set the
-   available memory for that the loader reads.
+   of a Mac with much compressed memory fails to load, which a guard here would need such a Mac for.
 11. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
    chunk decode in full before the stream is rejected. A guard needs a memory
    measurement around one ORC open; the rejection itself is guarded.
