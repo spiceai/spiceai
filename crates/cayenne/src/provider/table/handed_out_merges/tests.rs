@@ -299,8 +299,12 @@ impl Pair {
             .manifest_rebuild_pending
             .store(false, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(30), async {
-            while table.post_write_compaction_state.load(Ordering::SeqCst)
-                != super::super::COALESCED_TASK_IDLE
+            // The rebuild first: it can still schedule a pass.
+            while table
+                .manifest_rebuild_retry_scheduled
+                .load(Ordering::SeqCst)
+                || table.post_write_compaction_state.load(Ordering::SeqCst)
+                    != super::super::COALESCED_TASK_IDLE
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -685,6 +689,13 @@ async fn a_return_that_does_not_commit_has_the_writer_merge_its_inputs() {
         }
         table.expire_handed_out_merges();
         assert_eq!(table.protected_merge_claims.lock().view().len(), 0);
+        assert!(
+            merge
+                .inputs
+                .iter()
+                .all(|input| pair.live().contains(&input.snapshot_id)),
+            "no pass of the writes' merged them"
+        );
         if overtaken {
             merged.cutoff = oldest;
             assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
