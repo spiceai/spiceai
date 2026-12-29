@@ -88,7 +88,7 @@ jobs:
       sha: ${{ steps.build.outputs.sha }}
       build_run: ${{ steps.build.outputs.run }}
       github_tests: ${{ steps.github_tests.outputs.run }}
-      last_green: ${{ steps.range.outputs.last_green }}
+      wal_since: ${{ steps.wal.outputs.since }}
     steps:
       # Before anything of a run is downloaded or checked out; see the action for the rules.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -216,8 +216,27 @@ jobs:
             exit 1
           fi
 
+      # Not the last green run of this whole workflow: an unrelated failure would then repeat
+      # the WAL suite's spiceio leg, which leaves records on the NAS that nothing may remove.
+      - name: Find the last commit whose WAL suite passed on macOS
+        id: wal
+        if: inputs.branch == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          since=""
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/trunk_tests.yml/runs?event=schedule&branch=trunk&status=completed&per_page=14" \
+            -q '.workflow_runs[] | "\(.id) \(.head_sha)"')
+          while read -r id sha; do
+            [ -n "$id" ] || continue
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --paginate \
+              -q '.jobs[] | select(.name == "Object Store WAL / WAL E2E (macOS)" and .conclusion == "success") | .id')
+            if [ -n "$passed" ]; then since="$sha"; break; fi
+          done <<<"$runs"
+          echo "since=$since" >> "$GITHUB_OUTPUT"
+
       - name: Record the commit range
-        id: range
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ steps.build.outputs.sha }}
@@ -232,7 +251,6 @@ jobs:
           # scheduled run's commit is the last one known good.
           green=$(gh run list -R "$GITHUB_REPOSITORY" -w trunk_tests.yml -b trunk -e schedule \
             --status success -L 1 --json headSha -q '.[0].headSha // ""')
-          echo "last_green=$green" >> "$GITHUB_OUTPUT"
           {
             echo "### Testing ${SHA}"
             echo
@@ -404,7 +422,7 @@ jobs:
     uses: ./.github/workflows/object_store_wal.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
-      since: ${{ needs.resolve.outputs.last_green }}
+      since: ${{ needs.resolve.outputs.wal_since }}
     permissions:
       contents: read
     secrets: inherit

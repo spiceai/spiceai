@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       since:
-        description: 'The last commit known good. The spiceio store runs only if the WAL changed since; empty always runs it'
+        description: 'The last commit this suite passed at. The spiceio store runs only if the WAL changed since; empty always runs it'
         required: false
         type: string
         default: ''
@@ -51,7 +51,7 @@ jobs:
       # under a strict prefix, and nothing may remove one, so every run of its leg
       # leaves about a thousand behind. A scheduled run therefore tests it only when
       # the WAL, its harness, or this workflow, which pins spiceio, changed since the
-      # last green run.
+      # suite last passed.
       - name: Check for changes the spiceio leg covers
         id: spiceio
         if: inputs.since != ''
@@ -89,7 +89,7 @@ jobs:
             ];
             const withoutSpiceio = () => legs.map((leg) => ({ ...leg, stores: leg.stores.filter((store) => store !== 'spiceio') }));
             if (process.env.SPICEIO_RELEVANT !== 'true') {
-              core.notice('The WAL crate, its harness and this workflow have not changed since the last green run, so spiceio is not tested. Dispatch the workflow to test it anyway.');
+              core.notice('The WAL crate, its harness and this workflow have not changed since this suite last passed, so spiceio is not tested. Dispatch the workflow to test it anyway.');
               return withoutSpiceio();
             }
             if (process.env.HAS_SPICEIO_SECRET !== 'true') {

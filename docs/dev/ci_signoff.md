@@ -1156,7 +1156,7 @@ twice a day on trunk, not on pull requests or in the queue:
 
 Most also run on pushes to trunk. The jobs of `integration.yml` that no required
 check covers (AWS SDK, credential bridge, data components, partition table) run on
-every push to trunk and in the nightly dispatch. To check a branch before queueing
+every push to trunk and in a dispatch twice a day (`integration_nightly.yml`). To check a branch before queueing
 it, dispatch the workflow on that branch. Path-filtered script and configuration
 checks that never ran in the queue, such as `workflow_yaml_check.yml`, still run on
 pull requests.

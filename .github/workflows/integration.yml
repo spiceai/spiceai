@@ -83,7 +83,7 @@ jobs:
       # tests run even when no relevant files changed.
       relevant_changes: ${{ steps.check.outputs.relevant_changes == 'true' || github.event_name == 'workflow_dispatch' }}
       # Whether `source-versions` runs: on every manual run (integration_nightly.yml
-      # dispatches one each night), and on a push to trunk or a release branch
+      # dispatches one twice a day), and on a push to trunk or a release branch
       # that touches what can behave differently on another release line of a
       # federated source database. Not in the merge queue, where it would hold a
       # runner per release line for a check that gates nothing; the push run
@@ -919,7 +919,8 @@ jobs:
     secrets: inherit
 
   # Not a required check, and neither are the three jobs after it, so none of them runs in
-  # the merge queue: they run on the push after a merge and in the nightly dispatch.
+  # the merge queue: they run on the push after a merge and in integration_nightly.yml's
+  # dispatch twice a day. The merge queue still compiles their binaries.
   test-aws-sdk:
     # Assumes a CI AWS role, so it runs from integration_aws.yml; see that file.
     needs: [build, check_changes]
