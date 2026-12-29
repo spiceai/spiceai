@@ -1,5 +1,5 @@
 name: refresh-search-cache-slow-source
-duration: 43s
+duration: 42s
 description: >
   A refresh keeps its dataset out of the search results cache only while it
   publishes, not while it reads its source. The source takes half a second for
@@ -7,8 +7,8 @@ description: >
   cannot end. While a full refresh and an append refresh read, SQL still counts
   the rows from before the refresh, and a search cached before the refresh is
   still a HIT. Once the source runs again and SQL shows the refreshed row, that
-  search is not a HIT, and it finds the row. The append is checked in file mode
-  and in memory mode.
+  search is not a HIT, and in file mode its first read finds the row. The append
+  is checked in file mode and in memory mode.
 
 sources:
   src: { kind: postgres }
@@ -106,7 +106,7 @@ steps:
     expect: { status: 200, body-contains: '"n":1' }
     eventually: 60s
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["replaced"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
-    expect: { status: 200, headers: { search-results-cache-status: MISS } }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["replaced"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
     eventually: 60s
@@ -126,7 +126,7 @@ steps:
     expect: { status: 200, body-contains: '"n":1' }
     eventually: 60s
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["appended"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
-    expect: { status: 200, headers: { search-results-cache-status: MISS } }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["appended"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
     eventually: 60s
@@ -142,6 +142,8 @@ steps:
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["appended_mem"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 0 }] }
     consistently: 3s
+  # A memory-mode append shows its index entries after its rows, so the first
+  # read checks the cache only and the row is waited for.
   - unpause-source: src
   - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM appended_mem WHERE \"DocId\" = 16" }
     expect: { status: 200, body-contains: '"n":1' }

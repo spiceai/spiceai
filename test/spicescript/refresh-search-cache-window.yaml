@@ -3,10 +3,11 @@ duration: 10s
 description: >
   A refresh never lets the search results cache answer with a result read
   before it. Once the refreshed rows are readable, a `/v1/search` cached before
-  the refresh is not a HIT: it is answered from the index while the refresh
-  finishes, then cached again from the refreshed rows. The same holds for SQL
-  read through `text_search`, which the SQL results cache holds. A refresh that
-  has finished (its `last_refresh` moved) answers the refreshed rows at once.
+  the refresh is not a HIT: the first read after SQL shows a refreshed row is
+  answered from the index and finds that row, then it is cached again from the
+  refreshed rows. The same holds for SQL read through `text_search`, which the
+  SQL results cache holds. A refresh that has finished (its `last_refresh`
+  moved) answers the refreshed rows at once.
 
 sources:
   lake: { kind: files }
@@ -81,9 +82,9 @@ steps:
     expect: { status: 200, body-contains: '"n":1' }
     eventually: 60s
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
-    expect: { status: 200, headers: { search-results-cache-status: MISS } }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM text_search(docs, 'zuluzulu') ORDER BY id" }
-    expect: { status: 200, headers: { results-cache-status: MISS } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":9000001}]' }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
     eventually: 60s

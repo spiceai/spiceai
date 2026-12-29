@@ -3,7 +3,8 @@ duration: 9s
 description: >
   Applying a change from the source never lets the search results cache answer
   with a result read before the change. Once a changed row is readable through
-  SQL, a `/v1/search` cached before the change is not a HIT.
+  SQL, a `/v1/search` cached before the change is not a HIT, and it finds the
+  row.
 
 sources:
   src: { kind: postgres }
@@ -53,7 +54,7 @@ steps:
     expect: { status: 200, body-contains: '"n":1' }
     eventually: 120s
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
-    expect: { status: 200, headers: { search-results-cache-status: MISS } }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
     eventually: 60s
