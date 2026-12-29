@@ -2570,7 +2570,8 @@ impl Runtime {
                             dataset: ds.name.clone(),
                             source: Box::new(source),
                         };
-                        tracing::warn!("{}", dataset_reopen_warning(&ds.name, &err));
+                        let queries = self.queries_until_reopen(&ds.name).await;
+                        tracing::warn!("{}", dataset_reopen_warning(&ds.name, queries, &err));
                         return LoadedAgain::PutOff;
                     }
                 };
@@ -3423,9 +3424,12 @@ impl Runtime {
         .is_some_and(|accelerated| accelerated.refresher().initial_load_completed())
     }
 
-    /// What queries of `dataset` get from its registered table, which could not
-    /// be replaced yet.
+    /// What queries of `dataset` get from its registered table, if it has one,
+    /// while it cannot be replaced yet.
     async fn queries_until_reopen(&self, dataset: &TableReference) -> QueriesUntilReopen {
+        if !self.df.table_exists(dataset) {
+            return QueriesUntilReopen::Refused;
+        }
         let Ok(table) = self
             .df
             .get_accelerated_table_provider(&dataset.to_string())
@@ -5485,8 +5489,8 @@ enum QueriesUntilReopen {
     /// The rows its table last loaded, or an error while that table cannot
     /// confirm them at the state location.
     MayBeStale,
-    /// An error: a write could not learn whether it committed, so the table
-    /// refuses work until it is replaced.
+    /// An error: no table is registered, or a write could not learn whether it
+    /// committed, so the table refuses work until it is replaced.
     Refused,
 }
 
@@ -11825,6 +11829,15 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             );
 
             runtime.status.mark_shutdown();
+        }
+
+        #[tokio::test]
+        async fn queries_of_a_dataset_with_no_table_fail_until_it_reopens() {
+            let runtime = Runtime::builder().build().await;
+            assert_eq!(
+                runtime.queries_until_reopen(&orders()).await,
+                QueriesUntilReopen::Refused
+            );
         }
 
         #[test]
