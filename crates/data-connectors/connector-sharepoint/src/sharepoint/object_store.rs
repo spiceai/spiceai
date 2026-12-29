@@ -381,7 +381,7 @@ impl ObjectStore for SharepointObjectStore {
             e_tag: meta.e_tag.clone(),
             version: meta.version.clone(),
         };
-        options.check_preconditions(&object_meta)?;
+        check_preconditions(&options, &object_meta)?;
 
         let no_content = if options.head {
             Some(0..0)
@@ -550,6 +550,21 @@ impl ObjectStore for SharepointObjectStore {
             implementer: "SharePointObjectStore".to_string(),
         })
     }
+}
+
+/// [`GetOptions::check_preconditions`], for eTags that hold a comma.
+///
+/// That method splits a condition at every comma, and each SharePoint eTag holds one
+/// (`"{GUID},2"`), so it never finds the object's own tag. A condition that is exactly
+/// that tag is replaced with `*`, which matches any object.
+fn check_preconditions(options: &GetOptions, meta: &ObjectMeta) -> ObjectStoreResult<()> {
+    let mut options = options.clone();
+    for condition in [&mut options.if_match, &mut options.if_none_match] {
+        if condition.is_some() && *condition == meta.e_tag {
+            *condition = Some("*".to_string());
+        }
+    }
+    options.check_preconditions(meta)
 }
 
 /// Concatenate a [`PutPayload`] into a single owned buffer, refusing
@@ -1391,6 +1406,36 @@ fn graph_err(e: &graph_rs_sdk::GraphFailure) -> object_store::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn meta_tagged(e_tag: &str) -> ObjectMeta {
+        ObjectMeta {
+            location: Path::from("a.csv"),
+            last_modified: DateTime::UNIX_EPOCH,
+            size: 1,
+            e_tag: Some(e_tag.to_string()),
+            version: None,
+        }
+    }
+
+    #[test]
+    fn preconditions_compare_a_whole_etag_that_holds_a_comma() {
+        let listed = r#""{A218B307-2295-4A5D-8D78-F15C499CF513},1""#;
+        let replaced = r#""{A218B307-2295-4A5D-8D78-F15C499CF513},2""#;
+        let if_match = GetOptions::new().with_if_match(Some(listed));
+        let if_none_match = GetOptions::new().with_if_none_match(Some(listed));
+
+        check_preconditions(&if_match, &meta_tagged(listed)).expect("the same version matches");
+        assert!(matches!(
+            check_preconditions(&if_match, &meta_tagged(replaced)),
+            Err(object_store::Error::Precondition { .. })
+        ));
+        assert!(matches!(
+            check_preconditions(&if_none_match, &meta_tagged(listed)),
+            Err(object_store::Error::NotModified { .. })
+        ));
+        check_preconditions(&if_none_match, &meta_tagged(replaced))
+            .expect("another version is a modified one");
+    }
 
     #[test]
     fn graph_path_root_is_empty() {

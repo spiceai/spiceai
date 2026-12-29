@@ -1,0 +1,144 @@
+name: sharepoint-files
+duration: 10s
+description: >
+  A `sharepoint://` CSV dataset returns the files' rows, queried directly and
+  accelerated, and a refresh loads a file added later. SharePoint's eTags hold a
+  comma, as this server's do. Two drives read with different tokens each return
+  their own rows. A file replaced between two reads of one scan fails the query.
+  The server stands in for Microsoft Graph behind an HTTPS proxy; `spiced` trusts
+  its certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
+  script on Linux.
+
+sources:
+  graph:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [8080]
+    # A test certificate for graph.microsoft.com, issued by test/tls/graph_root_cert.pem.
+    env:
+      GRAPH_CERT: |
+        -----BEGIN CERTIFICATE-----
+        MIIBnzCCAUWgAwIBAgIUb85LbjaG1NaoJcQHrtat5+dM3rswCgYIKoZIzj0EAwIw
+        KDEmMCQGA1UEAwwdc3BpY2UgdGVzdCBNaWNyb3NvZnQgR3JhcGggQ0EwIBcNMjYx
+        MjI5MTczMDI4WhgPMjEyNjEyMDQxNzMwMjhaMB4xHDAaBgNVBAMME2dyYXBoLm1p
+        Y3Jvc29mdC5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS/QYEPoy2SzSAr
+        m5Q+GSLXS8nA50XgA7KGzXqyPDST+5WfifWf7UiFV1L5ed3j/hsoecgJfMj9UAN2
+        EpStMZA2o1UwUzAeBgNVHREEFzAVghNncmFwaC5taWNyb3NvZnQuY29tMBMGA1Ud
+        JQQMMAoGCCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMAoG
+        CCqGSM49BAMCA0gAMEUCIGB2qq8JwoBf1HBsv2zh/JSZskkr6tuEggqssncShjyk
+        AiEAovyYHe4KzlVb1JELorYV/M9mVVqMDr/Tf6iyn9Q722k=
+        -----END CERTIFICATE-----
+      GRAPH_KEY: |
+        -----BEGIN PRIVATE KEY-----
+        MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgupVM+4S1JFey6xV8
+        lsfRKW+sR3LafW+quN/MXpAagbqhRANCAAS/QYEPoy2SzSArm5Q+GSLXS8nA50Xg
+        A7KGzXqyPDST+5WfifWf7UiFV1L5ed3j/hsoecgJfMj9UAN2EpStMZA2
+        -----END PRIVATE KEY-----
+    command:
+      - python
+      - -c
+      - |
+        import hashlib, http.server, json, os, re, ssl, time, urllib.parse
+        ROOT = '/srv/graph'
+        TOKENS = {'me': 'token-me', 'drives/b!d1': 'token-d1'}
+        for path, text in {'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
+                           'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
+            os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
+            with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
+        with open('/tmp/graph.pem', 'w') as f: f.write(os.environ['GRAPH_CERT'] + os.environ['GRAPH_KEY'])
+        TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        TLS.load_cert_chain('/tmp/graph.pem')
+        def item(path):
+            out = {'id': path, 'name': os.path.basename(path), 'lastModifiedDateTime': '2026-01-02T03:04:05Z'}
+            if os.path.isdir(path):
+                return out | {'size': 0, 'eTag': '"{F},1"', 'folder': {'childCount': len(os.listdir(path))}}
+            with open(path, 'rb') as f: body = f.read()
+            # While /tmp/replacing exists, every read finds another version of the file.
+            version = time.time_ns() if os.path.exists('/tmp/replacing') else 1
+            guid = hashlib.sha256(body).hexdigest()[:32].upper()
+            return out | {'size': len(body), 'eTag': f'"{{{guid}}},{version}"', 'cTag': f'"c:{{{guid}}},{version}"', 'file': {}}
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args): pass
+            def answer(self, status, body, **headers):
+                if not isinstance(body, bytes): body = json.dumps(body).encode()
+                self.send_response(status)
+                for name, value in headers.items(): self.send_header(name.replace('_', '-'), value)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_CONNECT(self):
+                if self.path != 'graph.microsoft.com:443': return self.send_error(403)
+                self.send_response(200)
+                self.end_headers()
+                self.connection = TLS.wrap_socket(self.connection, server_side=True)
+                self.rfile, self.wfile = self.connection.makefile('rb'), self.connection.makefile('wb', 0)
+                self.close_connection = False
+            def do_GET(self):
+                path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+                m = re.fullmatch(r'/v1.0/(me/drive|drives/[^/]+)/root(?::/(.*?):?)?(/content|/children)?', path)
+                if not m: return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
+                drive = m[1].removesuffix('/drive')
+                if self.headers['Authorization'] != f'Bearer {TOKENS.get(drive)}':
+                    return self.answer(401, {'error': {'code': 'InvalidAuthenticationToken', 'message': 'wrong token'}})
+                target = f'{ROOT}/{drive}/{(m[2] or "").strip("/")}'.rstrip('/')
+                if not os.path.exists(target): return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
+                if m[3] == '/children':
+                    return self.answer(200, {'value': [item(f'{target}/{name}') for name in sorted(os.listdir(target))]})
+                if m[3] is None: return self.answer(200, item(target))
+                with open(target, 'rb') as f: body = f.read()
+                r = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers['Range'] or '')
+                if not r: return self.answer(200, body)
+                start, end = int(r[1]), min(int(r[2] or len(body)), len(body) - 1)
+                self.answer(206, body[start:end + 1], Content_Range=f'bytes {start}-{end}/{len(body)}')
+        http.server.ThreadingHTTPServer(('0.0.0.0', 8080), Handler).serve_forever()
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"
+
+variants:
+  graph:
+    env:
+      HTTPS_PROXY: http://127.0.0.1:${sources.graph.port.8080}
+      https_proxy: http://127.0.0.1:${sources.graph.port.8080}
+      SSL_CERT_FILE: ${script.dir}/../tls/graph_root_cert.pem
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sharepoint-files
+  datasets:
+    - from: sharepoint://me/reports/
+      name: direct
+      params: &me { sharepoint_bearer_token: token-me, file_format: csv }
+    - from: sharepoint://me/reports/
+      name: loaded
+      params: *me
+      acceleration: { enabled: true }
+    - from: sharepoint://drives/b!d1/reports/
+      name: other_drive
+      params: { sharepoint_bearer_token: token-d1, file_format: csv }
+      acceleration: { enabled: true }
+
+steps:
+  - start: {}
+  - query: SELECT id, "Name" FROM direct ORDER BY id
+    expect: { rows: [[1, ann], [2, bob], [3, cat]] }
+  - query: SELECT id, "Name" FROM loaded ORDER BY id
+    expect: { rows: [[1, ann], [2, bob], [3, cat]] }
+  - query: SELECT id, "Name" FROM other_drive
+    expect: { rows: [[7, dan]] }
+  - source-exec:
+      graph: printf 'id,Name\n4,eve\n' > /srv/graph/me/reports/c.csv
+  - refresh: loaded
+  - query: SELECT id, "Name" FROM loaded ORDER BY id
+    expect: { rows: [[1, ann], [2, bob], [3, cat], [4, eve]] }
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM direct
+    expect: { rows: [[4]] }
+  - source-exec:
+      graph: touch /tmp/replacing
+  - query: SELECT id, "Name" FROM direct ORDER BY id
+    expect-error: 'changed during scan'
+  - source-exec:
+      graph: rm /tmp/replacing
+  - query: SELECT id, "Name" FROM direct ORDER BY id
+    expect: { rows: [[1, ann], [2, bob], [3, cat], [4, eve]] }

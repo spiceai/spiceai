@@ -57,7 +57,9 @@ use data_connector_api::{
     ConnectorComponent, ConnectorParams, DataConnector, DataConnectorError, DataConnectorFactory,
     DataConnectorResult, NewDataConnectorResult,
 };
+use datafusion::catalog::{ScanArgs, ScanResult, Session};
 use datafusion::datasource::TableProvider;
+use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use document_parse::DocumentParser;
@@ -66,6 +68,7 @@ use runtime_component::dataset::DatasetSpec;
 use runtime_parameters::{ParameterSpec, Parameters};
 use secrecy::SecretString;
 use snafu::{ResultExt, Snafu};
+use spice_table::{LayerWalk, SpiceTable, TableLayer};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::{self, Display};
@@ -266,6 +269,61 @@ impl Sharepoint {
             app: self.app.clone(),
             datafusion_session_context: self.datafusion_session_context.clone(),
         })
+    }
+
+    /// The table of a `sharepoint://` dataset.
+    async fn listing_provider(
+        &self,
+        context: &dyn ConnectorContext,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Arc<dyn TableProvider>> {
+        let connector = self.listing_connector(dataset)?;
+        let layer = StoreRegistrationLayer {
+            url: registry_key_for(&connector.store_url),
+            store: connector.build_object_store(),
+        };
+        let table = connector.read_provider(context, dataset).await?;
+        Ok(SpiceTable::over(Arc::new(layer), table))
+    }
+}
+
+/// Registers the dataset's store with the session that scans it. An acceleration refresh
+/// scans in a session of its own, whose registry cannot build a `sharepoint://` store.
+#[derive(Debug)]
+struct StoreRegistrationLayer {
+    url: Url,
+    store: Arc<SharepointObjectStore>,
+}
+
+#[async_trait]
+impl TableLayer for StoreRegistrationLayer {
+    fn route<'a>(
+        &'a self,
+        walk: LayerWalk,
+        below: &'a Arc<dyn TableProvider>,
+    ) -> Option<&'a Arc<dyn TableProvider>> {
+        match walk {
+            LayerWalk::Read
+            | LayerWalk::CdcDetection
+            | LayerWalk::Source
+            | LayerWalk::Write
+            | LayerWalk::RetentionDelete
+            | LayerWalk::Index
+            | LayerWalk::Passthrough => Some(below),
+        }
+    }
+
+    async fn scan_with_args<'a>(
+        &self,
+        below: &Arc<dyn TableProvider>,
+        state: &dyn Session,
+        args: ScanArgs<'a>,
+    ) -> DataFusionResult<ScanResult> {
+        state.runtime_env().register_object_store(
+            &self.url,
+            Arc::clone(&self.store) as Arc<dyn object_store::ObjectStore>,
+        );
+        below.scan_with_args(state, args).await
     }
 }
 
@@ -757,10 +815,7 @@ impl DataConnector for Sharepoint {
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         if Self::uses_object_store(dataset) {
-            return self
-                .listing_connector(dataset)?
-                .read_provider(context, dataset)
-                .await;
+            return self.listing_provider(context, dataset).await;
         }
         // Legacy path — metadata-listing table provider.
         let client = SharepointClient::new(Arc::clone(&self.client), &dataset.from)
@@ -786,11 +841,7 @@ impl DataConnector for Sharepoint {
         if !Self::uses_object_store(dataset) {
             return None;
         }
-        let connector = match self.listing_connector(dataset) {
-            Ok(c) => c,
-            Err(e) => return Some(Err(e)),
-        };
-        Some(connector.read_provider(context, dataset).await)
+        Some(self.listing_provider(context, dataset).await)
     }
 
     async fn metadata_provider(
