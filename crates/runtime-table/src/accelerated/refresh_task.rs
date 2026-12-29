@@ -2173,7 +2173,9 @@ impl RefreshTask {
             refresh.time_format,
         )
         .map_err(|e| not_applied(&e))?
-        .with_replay_indexes(deferred);
+        .with_replay_indexes(
+            deferred.and_then(|indexes| indexes.for_replay(&update.data.schema())),
+        );
         if let Some(table) = spice_table::find_concrete::<PartitionTableProvider>(
             self.accelerator.as_ref(),
             LayerWalk::Write,

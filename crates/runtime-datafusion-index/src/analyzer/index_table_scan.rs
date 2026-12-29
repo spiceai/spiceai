@@ -660,6 +660,25 @@ pub fn index_stream(
 }
 
 impl DeferredIndexes {
+    /// Only a complete document can restore a missing index entry. A
+    /// projected re-read may match the stored key and time while omitting
+    /// the very columns whose terms we would replace.
+    #[must_use]
+    pub fn for_replay(&self, schema: &Schema) -> Option<Arc<Self>> {
+        let indexes: Vec<_> = self
+            .0
+            .iter()
+            .filter(|index| {
+                index
+                    .required_columns()
+                    .iter()
+                    .all(|name| schema.index_of(name).is_ok())
+            })
+            .cloned()
+            .collect();
+        (!indexes.is_empty()).then(|| Arc::new(Self(indexes)))
+    }
+
     /// Reapply stored rows to external indexes without writing them again.
     ///
     /// # Errors

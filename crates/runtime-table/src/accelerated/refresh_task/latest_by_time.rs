@@ -798,6 +798,16 @@ impl VersionReader {
                 cast = cast_with_options(column, field.data_type(), &CastOptions::default())?;
                 &cast
             };
+            // Nested values need the same positional semantics all the way
+            // down. Arrow's row encoding includes child order and validity.
+            if field.data_type().is_nested() {
+                let converter = RowConverter::new(vec![SortField::new(field.data_type().clone())])?;
+                let rows = converter.convert_columns(std::slice::from_ref(column))?;
+                for (hash, row) in hashes.iter_mut().zip(rows.iter()) {
+                    *hash = state.hash_one((*hash, row.as_ref()));
+                }
+                continue;
+            }
             let nulls = column.logical_nulls();
             with_hashes([column], &state, |values| {
                 for (row, (hash, &value)) in hashes.iter_mut().zip(values).enumerate() {
