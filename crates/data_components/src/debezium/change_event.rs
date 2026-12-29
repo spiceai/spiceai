@@ -127,16 +127,17 @@ fn serialize_shared_schema<S: Serializer>(
 }
 
 impl ChangeEvent {
-    /// The delete a tombstone for `key` stands for. Its `before` image holds only
-    /// the key's fields, which its schema describes as the key's schema does.
+    /// The delete a tombstone for `key` stands for. Its `before` image holds only the
+    /// key's fields. The schema describes them under `after`, where a column's source
+    /// type is read from for either image (see `column_source_types`).
     #[must_use]
     pub fn delete_of_key(key: &ChangeEventKey) -> Self {
-        let image = |name: &str| Field {
+        let row = Field {
             field_type: "struct".to_string(),
             fields: Some(key.schema.fields.clone()),
             optional: true,
             name: None,
-            field: Some(name.to_string()),
+            field: Some("after".to_string()),
             version: None,
             parameters: None,
             items: None,
@@ -145,7 +146,7 @@ impl ChangeEvent {
         Self {
             schema: Some(Arc::new(Schema {
                 schema_type: "struct".to_string(),
-                fields: vec![image("before"), image("after")],
+                fields: vec![row],
                 optional: false,
                 name: key.schema.name.clone(),
             })),

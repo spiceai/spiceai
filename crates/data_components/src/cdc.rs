@@ -1425,13 +1425,7 @@ pub fn build_heartbeat_envelope(
     // primary key in the spicepod), but every other change batch uses the
     // nullable schema; without this, concat fails ("arrays of different data
     // types") when the heartbeat is coalesced with real data.
-    let nullable_schema = Schema::new(
-        schema
-            .fields()
-            .iter()
-            .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
-            .collect::<Vec<_>>(),
-    );
+    let nullable_schema = nullable_table_schema(schema);
 
     // Build zero-row versions of each dataset column.
     let empty_data_columns: Vec<ArrayRef> = nullable_schema
