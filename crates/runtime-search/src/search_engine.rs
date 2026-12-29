@@ -539,15 +539,9 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
             match (cache_control, cached) {
                 (CacheControl::NoCache | CacheControl::Revalidate(_), _) => {
                     tracing::trace!("Search cache bypass");
-                    let read_started_at = Instant::now();
-                    let results = self.search(req).await?;
                     (
-                        wrap_cache_to_result(
-                            raw_cache_key,
-                            results,
-                            Arc::clone(&cache_provider),
-                            read_started_at,
-                        ),
+                        self.search_to_store(req, raw_cache_key, Arc::clone(&cache_provider))
+                            .await?,
                         CacheStatus::CacheBypass,
                     )
                 }
@@ -559,15 +553,9 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                     None,
                 ) => {
                     tracing::trace!("Search cache miss");
-                    let read_started_at = Instant::now();
-                    let results = self.search(req).await?;
                     (
-                        wrap_cache_to_result(
-                            raw_cache_key,
-                            results,
-                            Arc::clone(&cache_provider),
-                            read_started_at,
-                        ),
+                        self.search_to_store(req, raw_cache_key, Arc::clone(&cache_provider))
+                            .await?,
                         CacheStatus::CacheMiss,
                     )
                 }
@@ -604,6 +592,40 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
     }
 
     pub async fn search(&self, req: &SearchRequest) -> Result<VectorSearchResult> {
+        self.search_ready_datasets(req)
+            .await
+            .map(|(results, _)| results)
+    }
+
+    /// Runs the search and returns its results for storing under `key`, unless the
+    /// search left a dataset out. Such results name only the datasets that
+    /// answered, so nothing would end a stored copy when the dataset left out
+    /// becomes ready; they are returned as they are and the next request searches
+    /// again.
+    async fn search_to_store(
+        &self,
+        req: &SearchRequest,
+        key: RawCacheKey,
+        cache_provider: Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>,
+    ) -> Result<VectorSearchResult> {
+        let read_started_at = Instant::now();
+        let (results, every_dataset_answered) = self.search_ready_datasets(req).await?;
+        Ok(if every_dataset_answered {
+            wrap_cache_to_result(key, results, cache_provider, read_started_at)
+        } else {
+            results
+        })
+    }
+
+    /// The search's results, and whether every dataset it covers answered. A search
+    /// of every searchable dataset leaves out one that is still loading its initial
+    /// data.
+    async fn search_ready_datasets(
+        &self,
+        req: &SearchRequest,
+    ) -> Result<(VectorSearchResult, bool)> {
+        let left_out = std::sync::atomic::AtomicBool::new(false);
+        let left_out = &left_out;
         let SearchRequest {
             text: query,
             datasets: data_source_opt,
@@ -665,6 +687,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                             return Err(Error::DataFusionError { source: not_ready });
                         }
                         tracing::debug!("Excluding dataset {tbl} from search: {not_ready}");
+                        left_out.store(true, std::sync::atomic::Ordering::Relaxed);
                         return Ok((tbl.clone(), None));
                     }
 
@@ -733,7 +756,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                     .boxed()
                     .context(FormattingSnafu)?;
                 tracing::info!(target: "task_history", parent: &span, captured_output = %captured_output_json);
-                Ok(result)
+                Ok((result, !left_out.load(std::sync::atomic::Ordering::Relaxed)))
             }
             Err(e) => {
                 tracing::error!(target: "task_history", parent: &span, "{e}");
