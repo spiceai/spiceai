@@ -66,6 +66,46 @@ pub enum UdtfSource {
     },
 }
 
+/// Names the table a `text_search` or `vector_search` call searches, on a provider the
+/// call returns that does not name it itself (see [`naming_searched_table`]). It changes
+/// nothing a scan or a write of the provider does.
+#[derive(Debug)]
+struct SearchedTable(TableReference);
+
+impl spice_table::TableLayer for SearchedTable {}
+
+/// `provider`, which a `text_search` or `vector_search` call over `table` returns, as a
+/// provider [`searched_table`] reads `table` from.
+///
+/// A [`SearchQueryProvider`] built for a table function names its table and is returned
+/// as it is. Any other provider, such as an accelerator's native index query or a search
+/// another runtime runs, is returned under a layer that names `table`. The results cache
+/// records the table a cached query searches from this name, so every provider a search
+/// table function returns passes through here.
+#[must_use]
+pub fn naming_searched_table(
+    provider: Arc<dyn TableProvider>,
+    table: &TableReference,
+) -> Arc<dyn TableProvider> {
+    if searched_table(provider.as_ref()).is_some() {
+        return provider;
+    }
+    spice_table::SpiceTable::over(Arc::new(SearchedTable(table.clone())), provider)
+}
+
+/// The table the `text_search` or `vector_search` call that returned `provider` searches,
+/// or `None` for a provider [`naming_searched_table`] did not return.
+#[must_use]
+pub fn searched_table(provider: &dyn TableProvider) -> Option<TableReference> {
+    if let Some(provider) = provider.downcast_ref::<SearchQueryProvider>() {
+        return provider.searched_table();
+    }
+    provider
+        .downcast_ref::<spice_table::SpiceTable>()?
+        .layer_as::<SearchedTable>()
+        .map(|searched| searched.0.clone())
+}
+
 /// Performs a search on a given [`SearchIndex`] and combine with the underlying [`TableProvider`]
 /// if required by filters or additional columns in the projection.
 #[derive(Clone)]

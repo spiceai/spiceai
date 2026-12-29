@@ -18,9 +18,10 @@ limitations under the License.
 //! results cache records so a refresh evicts the result as it evicts the search
 //! cache's results (see [`cache::with_search_function_dependencies`]).
 //!
-//! `rrf` and `rerank` are planned as `Temporary` scans, which are never cached. A
-//! `LATERAL` search call reads its table through a bound function the plan does not
-//! expose, so its table is not recorded.
+//! A call is planned as a scan of the provider it returns, which names the table it
+//! searches. After `LATERAL` it is planned as a [`TableFunctionApply`], which keeps the
+//! call as written. `rrf` and `rerank` are planned as `Temporary` scans, which are never
+//! cached.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -28,15 +29,31 @@ use std::sync::Arc;
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
 use datafusion::logical_expr::LogicalPlan;
-use search::provider::SearchQueryProvider;
+use datafusion::logical_expr::table_function::TableFunctionApply;
+use runtime_search::udtf::{is_search_function, searched_table_argument};
 
 /// The table a `text_search` or `vector_search` provider searches, or `None` for
 /// any other provider.
 fn searched_table(provider: &dyn TableProvider) -> Option<TableReference> {
-    if let Some(provider) = provider.downcast_ref::<SearchQueryProvider>() {
-        return provider.searched_table();
+    search::provider::searched_table(provider)
+        .or_else(|| crate::embeddings::udtf::searched_table(provider))
+}
+
+/// The table the `LATERAL` call `apply` searches, when it calls `text_search` or
+/// `vector_search`.
+fn lateral_searched_table(apply: &TableFunctionApply) -> Option<TableReference> {
+    is_search_function(&apply.function_name)
+        .then(|| searched_table_argument(&apply.call_arguments))
+        .flatten()
+}
+
+/// The table the plan node `node` reads through a search table function.
+fn node_searched_table(node: &LogicalPlan) -> Option<TableReference> {
+    if let LogicalPlan::TableScan(scan) = node {
+        let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+        return searched_table(provider.as_ref());
     }
-    crate::embeddings::udtf::searched_table(provider)
+    TableFunctionApply::from_plan(node).and_then(lateral_searched_table)
 }
 
 /// The table set a results-cache entry for `plan` records: `input_tables` and the
@@ -45,7 +62,7 @@ pub(super) fn with_searched_tables(
     plan: &LogicalPlan,
     input_tables: &Arc<HashSet<TableReference>>,
 ) -> Arc<HashSet<TableReference>> {
-    cache::with_search_function_dependencies(plan, input_tables, searched_table)
+    cache::with_search_function_dependencies(plan, input_tables, node_searched_table)
 }
 
 pub(super) use cache::without_search_function_dependencies;

@@ -458,7 +458,16 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
 
     fn call(&self, args: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let args = Self::parse_args(args)?;
+        // Every provider a call returns leaves through here, so each names the table
+        // the call searches, whichever index answers it.
+        let provider = self.search(&args)?;
+        Ok(search::provider::naming_searched_table(provider, &args.tbl))
+    }
+}
 
+impl<E: TableProviderExplorer + Clone + 'static> TextSearchTableFunc<E> {
+    /// The provider that answers one `text_search` call, from the index the table has.
+    fn search(&self, args: &TextSearchTableFuncArgs) -> DataFusionResult<Arc<dyn TableProvider>> {
         let df = self.df.upgrade().ok_or_else(|| {
             DataFusionError::Plan("An unexpected error occurred when calling text_search(). Report an issue on GitHub: https://github.com/spiceai/spiceai/issues.\nDetails: DataFusion instance has been dropped.".to_string())
         })?;
@@ -584,7 +593,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                 .find_index::<ElasticsearchTextIndex>(&table_provider)
             && !es_indexes.is_empty()
         {
-            return Self::call_with_es_indexes(&es_indexes, &args, Arc::clone(&table_provider));
+            return Self::call_with_es_indexes(&es_indexes, args, Arc::clone(&table_provider));
         }
 
         let Some((fts_indexes, _)) = fts_indexes else {

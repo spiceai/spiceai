@@ -69,15 +69,5 @@
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for tenant_people: Acceleration not ready; loading initial data for tenant_people",
       "group": "caching-http"
     }
-  ],
-  "native-text-search-results-cache-refresh": [
-    {
-      "run": "native-text-search-results-cache-refresh",
-      "who": "default",
-      "key": "http: {\"body\":\"SELECT \\\"DocId\\\" FROM text_search(docs, 'zuluzulu') ORDER BY \\\"DocId\\\"\",\"method\":\"POST\",\"path\":\"/v1/sql\"} #3",
-      "kind": "status",
-      "signature": "header results-cache-status: expected 'MISS', got [\"HIT\"]; body lacks '\"DocId\":9': []",
-      "group": "caching-http"
-    }
   ]
 }

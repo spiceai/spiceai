@@ -9,7 +9,8 @@ description: >
   refresh is still a HIT. `rrf` is never cached. The same holds for
   `vector_search` over `vdocs`, the same file with embeddings only (so
   `/v1/search` over `docs` stays a text search): after its refresh, the cached
-  query returns doc 5's refreshed body as a MISS.
+  query returns doc 5's refreshed body as a MISS. A call after `LATERAL`, which
+  runs once for each input row, is cached and evicted as the others are.
 
 sources:
   lake: { kind: files }
@@ -78,6 +79,14 @@ steps:
     expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"body":"echo report number 5"}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT body FROM vector_search(vdocs, 'zulu') WHERE id = 5" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"echo report number 5"}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.body FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL vector_search(vdocs, q.term) AS t WHERE t.id = 5" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"body":"echo report number 5"}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.body FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL vector_search(vdocs, q.term) AS t WHERE t.id = 5" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"echo report number 5"}]' }
 
   - source-exec:
       lake: |
@@ -117,3 +126,7 @@ steps:
     expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"body":"zulu unique token after refresh"}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT body FROM vector_search(vdocs, 'zulu') WHERE id = 5" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"zulu unique token after refresh"}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":5}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.body FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL vector_search(vdocs, q.term) AS t WHERE t.id = 5" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"body":"zulu unique token after refresh"}]' }

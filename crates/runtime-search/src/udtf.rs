@@ -60,6 +60,24 @@ pub fn table_ref_from_column_expr(c: &Column) -> TableReference {
     }
 }
 
+/// The table a `text_search` or `vector_search` call with `args` searches: its first
+/// argument, which both functions take as a table reference. `None` when the call names
+/// no table there, which neither function plans.
+#[must_use]
+pub fn searched_table_argument(args: &[Expr]) -> Option<TableReference> {
+    match args.first()? {
+        Expr::Column(table) => Some(table_ref_from_column_expr(table)),
+        _ => None,
+    }
+}
+
+/// Whether `name` is `text_search` or `vector_search`, the table functions that search
+/// the table of their first argument.
+#[must_use]
+pub fn is_search_function(name: &str) -> bool {
+    name == TEXT_SEARCH_UDTF_NAME || name == VECTOR_SEARCH_UDTF_NAME
+}
+
 /// Convert a [`TableReference`] into the [`Column`] encoding used by UDTFs
 /// that accept a table name as an expression argument.
 #[must_use]

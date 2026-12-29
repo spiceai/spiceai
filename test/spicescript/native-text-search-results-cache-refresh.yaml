@@ -1,12 +1,12 @@
 name: native-text-search-results-cache-refresh
 duration: 2s
 description: >
-  A refresh evicts the SQL results read through `text_search`, as it evicts
-  the search results cache. With Cayenne's native full-text index (the
-  object-native metastore, one full-text column) it does not: after a refresh
-  has finished, a cached `text_search` query still answers the rows from
-  before the refresh, until `sql_results.item_ttl` ends. The query over a
-  Tantivy index is evicted (`search-function-results-cache.yaml`).
+  A refresh evicts the SQL results read through `text_search` over Cayenne's
+  native full-text index (the object-native metastore, one full-text column),
+  as it evicts them over a Tantivy index
+  (`search-function-results-cache.yaml`): after a refresh adds a row with the
+  word, the cached `text_search` query, one that calls it in a subquery and
+  one that calls it after `LATERAL` each return a MISS with the row.
 
 sources:
   src: { kind: files }
@@ -48,6 +48,14 @@ steps:
     expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'zuluzulu') ORDER BY \"DocId\"" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE \"DocId\" IN (SELECT \"DocId\" FROM text_search(docs, 'zuluzulu'))" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":0' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE \"DocId\" IN (SELECT \"DocId\" FROM text_search(docs, 'zuluzulu'))" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":0' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.\"DocId\" FROM (VALUES ('zuluzulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.\"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.\"DocId\" FROM (VALUES ('zuluzulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.\"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
 
   # Refresh with a row that matches, and wait for the refresh to finish.
   - source-exec:
@@ -62,6 +70,12 @@ steps:
   - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM docs WHERE \"DocId\" = 9" }
     expect: { status: 200, body-contains: '"n":1' }
 
-  # The cached query finds the row the source file holds.
+  # Each cached query finds the row the source file holds.
   - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'zuluzulu') ORDER BY \"DocId\"" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"DocId":9' }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"DocId":9}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(docs, 'zuluzulu') ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":9}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE \"DocId\" IN (SELECT \"DocId\" FROM text_search(docs, 'zuluzulu'))" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT t.\"DocId\" FROM (VALUES ('zuluzulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.\"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"DocId":9}]' }

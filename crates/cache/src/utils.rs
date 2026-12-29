@@ -479,19 +479,21 @@ pub fn get_logical_plan_input_tables(plan: &LogicalPlan) -> HashSet<TableReferen
 /// results-cache entry for `plan` records.
 ///
 /// A `text_search(docs, 'fox')` or `vector_search(docs, 'fox')` call is planned as
-/// a scan of the function's provider named after the call, so
+/// a scan of the function's provider named after the call, and after `LATERAL` as
+/// a node that applies the function to each input row, so
 /// [`get_logical_plan_input_tables`] does not name `docs`. `searched_table` returns
-/// the table a scanned provider searches, or `None` for any other provider: the
-/// search providers are defined in crates this one cannot depend on. Recording
-/// `docs` lets a write to it evict the entry as it evicts a scan of `docs`, and the
-/// dependency lets a refresh of it evict the entry as it evicts the search cache's
-/// results. Subqueries are walked as [`get_logical_plan_input_tables`] walks them.
+/// the table a plan node reads through a search table function, or `None` for any
+/// other node: the search functions and their providers are defined in crates this
+/// one cannot depend on. Recording `docs` lets a write to it evict the entry as it
+/// evicts a scan of `docs`, and the dependency lets a refresh of it evict the entry
+/// as it evicts the search cache's results. Subqueries are walked as
+/// [`get_logical_plan_input_tables`] walks them.
 #[must_use]
 #[expect(clippy::implicit_hasher)]
 pub fn with_search_function_dependencies(
     plan: &LogicalPlan,
     input_tables: &Arc<HashSet<TableReference>>,
-    searched_table: impl Fn(&dyn datafusion::catalog::TableProvider) -> Option<TableReference>,
+    searched_table: impl Fn(&LogicalPlan) -> Option<TableReference>,
 ) -> Arc<HashSet<TableReference>> {
     let mut searched = Vec::new();
     collect_searched_tables(plan, &searched_table, &mut searched);
@@ -511,19 +513,18 @@ pub fn with_search_function_dependencies(
 /// analyzed.
 fn collect_searched_tables(
     plan: &LogicalPlan,
-    searched_table: &impl Fn(&dyn datafusion::catalog::TableProvider) -> Option<TableReference>,
+    searched_table: &impl Fn(&LogicalPlan) -> Option<TableReference>,
     searched: &mut Vec<TableReference>,
 ) {
     // The closure is infallible, so the returned Result cannot be an error.
     let _ = plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::TableScan(scan) = node
+        if let Some(table) = searched_table(node) {
+            searched.push(table);
+        } else if let LogicalPlan::TableScan(scan) = node
             && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
+            && let Some(view) = provider.get_logical_plan()
         {
-            if let Some(table) = searched_table(provider.as_ref()) {
-                searched.push(table);
-            } else if let Some(view) = provider.get_logical_plan() {
-                collect_searched_tables(&view, searched_table, searched);
-            }
+            collect_searched_tables(&view, searched_table, searched);
         }
         Ok(TreeNodeRecursion::Continue)
     });
@@ -1019,10 +1020,12 @@ pub(crate) mod tests {
             .expect("Should parse SQL to logical plan")
     }
 
-    fn search_provider_table(
-        provider: &dyn datafusion::catalog::TableProvider,
-    ) -> Option<TableReference> {
-        provider
+    fn search_provider_table(node: &LogicalPlan) -> Option<TableReference> {
+        let LogicalPlan::TableScan(scan) = node else {
+            return None;
+        };
+        datafusion::datasource::source_as_provider(&scan.source)
+            .ok()?
             .downcast_ref::<SearchProvider>()
             .map(|provider| provider.table.clone())
     }
