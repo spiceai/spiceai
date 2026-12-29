@@ -118,7 +118,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `9637abb68a4b492f2a8a3d78301b5e97cddc3943` | `async-await` |
-| [datafusion](#datafusion) | `b843fa8c49406aadeae3376a6131936cc0ec04c1` | `spiceai-55` |
+| [datafusion](#datafusion) | `bf686ddb3795297816c0f531429a979b7c302ed5` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
@@ -373,10 +373,11 @@ serialized plan; #373 backports apache/datafusion#27118, which keeps the columns
 pushes into a scan; #374 backports apache/datafusion#27222 and, adapted, apache/datafusion#27066, which
 keep the conditions of inner joins and their NULL semantics; #376 keeps the declared order of the groups when
 an aggregate over a bounded input spills; #380 backports apache/datafusion#27597 and apache/datafusion#27620, which keep
-the sort keys behind a column that is not unique; and #382 puts the arguments of a call of a table
-function into its plan and the hash of the plan. Of these only #361 changes a manifest: it adds
+the sort keys behind a column that is not unique; #382 puts the arguments of a call of a table
+function into its plan and the hash of the plan; and #387 finds the directory of a Hive partition value under
+any percent-encoding of its name. Of these only #361 changes a manifest: it adds
 `datafusion-expr-common` to `datafusion-datasource-parquet`. The pin is the merge commit of the last of them
-(`b843fa8c49406aadeae3376a6131936cc0ec04c1`).
+(`bf686ddb3795297816c0f531429a979b7c302ed5`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -620,6 +621,7 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | A `GROUP BY` that spills merges its groups in the order that the plan declares, and an aggregate that can spill declares no order by an expression over its keys, so the plan sorts, also if nothing spills; over an unbounded input it still declares that order, and a spill can break it (`spill_ordering` and `compute_properties` in `physical-plan/src/aggregates/mod.rs`, `sort_pushdown.rs` in `physical-optimizer`; spiceai/datafusion#376) | `ORDER BY ... LIMIT` over a `GROUP BY` of sorted input returns rows of later groups when the `GROUP BY` spills (#18046, #18069) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::groups_that_spill_keep_the_order_that_the_plan_declares`; in the fork, `ordered_aggregate_spill.slt` |
 | A projection keeps the unique columns of its input at their new positions, and a `UNIQUE` constraint with a nullable column does not make rows unique for an order (`equivalence/properties/mod.rs` in `physical-expr`, `functional_dependencies.rs` in `common`; backport of apache/datafusion#27597 and apache/datafusion#27620, spiceai/datafusion#380) | An outer `ORDER BY` over a subquery with `GROUP BY` and `LIMIT` is ignored, and with an outer `LIMIT` the wrong rows come back (#18231) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::sort_keys_behind_a_column_that_is_not_unique_are_kept`; in the fork, `order.slt` |
 | The plan has the arguments of a call of a table function: the scan of a call that uses no column of another table is named after its arguments, with a hash of them where their text can stand for others, and `TableFunctionApply` compares and hashes all arguments (`call_arguments`). Two calls that differ only in the type of a literal inside a subquery can still share a cache entry (`table_function_scan_name` in `sql/src/relation/mod.rs`, `sql/src/relation/join.rs`, `expr/src/table_function.rs`; spiceai/datafusion#382) | The SQL results cache, whose key is a hash of the plan, answers `LATERAL generate_series(1, 3)` with the rows of `(1, 2)`, and the same for nested arguments and for a constant argument of a call that uses a column of another table (#18329) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::calls_of_a_table_function_with_other_arguments_have_other_plans`; `test/spicescript/results-cache-table-functions.yaml`; in the fork, `user_defined_table_functions.rs` and `table_functions.slt` |
+| An equality on a Hive partition column whose value is not only letters, digits, `-`, `_` and `.` lists the directories beside the partition and reads those whose decoded value, as the column's type, equals it; the list-files cache matches a directory by its whole name (`partition_prefixes` and `only_directory_name` in `catalog-listing/src/helpers.rs`, `CachedFileList::filter_by_prefix` in `execution/src/cache/cache_manager.rs`; spiceai/datafusion#387) | `WHERE region = 'x=y'` over a tree that DuckDB, PyArrow, Hive or Spark wrote returns no rows, as they name the directory `region=x%3Dy` (#18503) | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_partition_value_is_found_under_every_spelling_of_its_directory`; `test/spicescript/file-hive-partition-equality-escaped.yaml`; in the fork, `pruned_partition_list.rs` and `object_store_access.rs` |
 
 ## arrow-rs
 

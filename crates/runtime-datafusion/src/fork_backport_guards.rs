@@ -3251,3 +3251,44 @@ async fn calls_of_a_table_function_with_other_arguments_have_other_plans() {
         assert_ne!(plan(call).await, plan(other).await, "{call} and {other}");
     }
 }
+
+/// spiceai/datafusion#387. Writers do not agree on the directory name of a partition
+/// value such as `x=y`. Without the change, an equality lists only the directory
+/// `region=x=y`, so the rows under `region=x%3Dy` are missing.
+#[tokio::test]
+async fn a_partition_value_is_found_under_every_spelling_of_its_directory() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    for (id, region) in ["plain", "x%3Dy", "x=y", "a%2Bb", "a~b"].iter().enumerate() {
+        let partition = dir.path().join(format!("region={region}"));
+        std::fs::create_dir(&partition).expect("directory is created");
+        std::fs::write(partition.join("t.csv"), format!("id\n{id}\n")).expect("file is written");
+    }
+    // Each query lists the table anew
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "SET datafusion.runtime.list_files_cache_limit = '0K'",
+            &format!(
+                "CREATE EXTERNAL TABLE t(id INT, region VARCHAR) STORED AS CSV \
+                 PARTITIONED BY (region) LOCATION '{}/' OPTIONS ('format.has_header' 'true')",
+                dir.path().display()
+            ),
+        ],
+    )
+    .await;
+    for (region, expected) in [
+        ("plain", &["0"][..]),
+        ("x=y", &["1", "2"]),
+        ("a+b", &["3"]),
+        ("a~b", &["4"]),
+        ("x%3Dy", &[]),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE region = '{region}'");
+        assert_eq!(
+            sorted_answer(&ctx, &sql).await,
+            Ok(owned(expected)),
+            "{sql}"
+        );
+    }
+}
