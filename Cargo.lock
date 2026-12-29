@@ -6400,6 +6400,7 @@ dependencies = [
  "runtime-status",
  "serde_json",
  "snafu",
+ "spice-table",
  "tempfile",
  "token_provider",
  "tokio",

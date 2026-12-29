@@ -61,6 +61,7 @@ vortex-datafusion.workspace = true
 # with `duplicate #[distributed_slice]`. Tests build a `DatasetSpec` rather than a
 # `runtime::component::dataset::Dataset` for exactly this reason.
 [dev-dependencies]
+spice-table = { path = "../spice-table" }
 bytes.workspace = true
 chrono.workspace = true
 orc-rust.workspace = true
