@@ -434,7 +434,7 @@ fn decode_debezium_chunk(
 ) -> Result<ChangeEnvelope, cdc::StreamError> {
     let mut decoded = Vec::with_capacity(messages.len());
     for message in messages {
-        let deleted = deletes.remove(&message.partition());
+        let previous = deletes.remove(&message.partition());
         let batch = match (message.value(), message.key()) {
             (Some(change), key) => {
                 let batch = decode_one_change(
@@ -457,7 +457,7 @@ fn decode_debezium_chunk(
                 batch
             }
             (None, Some(key))
-                if deleted.is_none_or(|delete| delete.key != key.payload)
+                if previous.is_none_or(|delete| delete.key != key.payload)
                     && key_identifies_rows(key, ctx.primary_keys) =>
             {
                 decode_tombstone(ctx.schemas, ctx.primary_keys, key, ctx.projection)
