@@ -2442,6 +2442,12 @@ struct RawScanInput {
     /// Whether no change batch was partly visible while this was captured (see
     /// [`BatchVisibility`]). One that was not is never served to later scans.
     whole_batches: bool,
+    /// Whether this was captured by a read that sees changes not committed yet
+    /// ([`CayenneTableProvider::shares_snapshot_listing`]). Such a view is never
+    /// served to a scan that does not, nor published: the changes it holds may
+    /// be taken back, and a compaction committed in place keeps the snapshot id
+    /// its key names.
+    buffered: bool,
     /// Per-shard immutable mem-tier snapshots (`ArcSwap::load_full` per shard).
     /// Empty in file mode. At N==1 this is the single shard, matching the prior
     /// single `.tier().load_full()` capture.
@@ -2540,6 +2546,7 @@ impl RawScanInput {
             listing_epoch: self.warm_files.listing_epoch,
             structural_version,
             structural_epoch: self.structural_epoch,
+            buffered: self.buffered,
             maintained_aggregate_epoch: self.maintained_aggregate_epoch,
             mem_tier_versions: self.mem_tier_shards.iter().map(|s| s.version).collect(),
             deletion_index_ptr: self.deletion_snapshot.index_ptr(),
@@ -2708,6 +2715,7 @@ struct ScanViewKey {
     listing_epoch: u64,
     structural_version: u64,
     structural_epoch: u64,
+    buffered: bool,
     maintained_aggregate_epoch: Option<u64>,
     mem_tier_versions: Vec<u64>,
     deletion_index_ptr: Option<usize>,
@@ -3513,7 +3521,8 @@ impl ScanViewCache {
     /// Publish `view` as `latest_complete` if it is at least as new as the
     /// currently published slot (`order` is the scan-input version at capture).
     /// At the same version, retain the most recent validated capture time.
-    /// A view that holds part of a change batch is never published.
+    /// A view that holds part of a change batch is never published, nor one a
+    /// buffered read captured ([`RawScanInput::buffered`]).
     /// Returns whether `view` was published; a view it replaces is released
     /// with [`release_completed_scan_view`].
     fn publish_completed(
@@ -3523,7 +3532,7 @@ impl ScanViewCache {
         captured_at: Instant,
         view: Arc<ScanView>,
     ) -> bool {
-        if !view.raw.whole_batches {
+        if !view.raw.whole_batches || view.raw.buffered {
             return false;
         }
         let completed = Arc::new(CompletedScanView {
@@ -22888,7 +22897,7 @@ impl CayenneTableProvider {
     /// of its buffered record would outlive the take-back and name files the
     /// pass deleted, and a committed listing would miss the files the
     /// buffered state reads.
-    fn shares_snapshot_listing(&self) -> bool {
+    fn shares_snapshot_listing() -> bool {
         !crate::catalog::reads_buffered()
     }
 
@@ -55053,6 +55062,7 @@ impl CayenneTableProvider {
         Ok(RawScanInput {
             scan_input_version,
             whole_batches,
+            buffered: !Self::shares_snapshot_listing(),
             mem_tier_shards,
             maintained_aggregate_epoch,
             deletion_snapshot,
@@ -55086,7 +55096,7 @@ impl CayenneTableProvider {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
         let positions = self.pk_deletion_strategy.position_cache().load_full();
-        let listing = if self.shares_snapshot_listing()
+        let listing = if Self::shares_snapshot_listing()
             && let Some(cached) = self.unexpired_snapshot_listing()
             && cached.snapshot_id == snapshot_id
             && cached.dir_generation == dir_generation
@@ -65380,7 +65390,7 @@ impl CayenneTableProvider {
             || self.pk_deletion_strategy.position_cache().load_full(),
             |captured| Arc::clone(&captured.positions),
         );
-        let shares_listing = self.shares_snapshot_listing();
+        let shares_listing = Self::shares_snapshot_listing();
         if collect_stats
             && shares_listing
             && let Some(cached) = self.unexpired_snapshot_listing()

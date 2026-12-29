@@ -5281,6 +5281,127 @@ async fn a_held_update_applies_once_after_a_joining_pass_is_taken_back() {
     );
 }
 
+/// A query that runs after a joining pass's record is taken back, while a held
+/// UPDATE whose legs read that record waits to commit, reads the table as it
+/// was before the UPDATE, without the files the pass deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_beside_a_held_update_after_a_joining_pass_is_taken_back_reads_the_seed() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    use object_store_sim::Op;
+    use object_store_sim::fault::FaultStore;
+
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let placed = Placed::seeded_on(
+        "query_after_pass_taken_back",
+        Shape {
+            picks_two: true,
+            spills_records: true,
+            ..Shape::default()
+        },
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let provider = &placed.provider;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the seed's maintenance");
+    *provider.test_in_place_commit_joins_for.lock() = Some(Duration::from_millis(500));
+
+    let (pass_done_tx, pass_done_rx) = tokio::sync::watch::channel(false);
+    let seen_beside = Arc::new(ParkingMutex::new(None));
+    let hold = {
+        let faults = Arc::clone(&faults);
+        let reader = provider.clone_for_write();
+        let seen_beside = Arc::clone(&seen_beside);
+        let mut pass_done = pass_done_rx.clone();
+        Box::pin(async move {
+            for op in [Op::Create, Op::Put] {
+                faults.fail_while(op, |path: &ObjectStorePath| {
+                    path.as_ref().contains("/records/")
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(60), pass_done.wait_for(|done| *done))
+                .await
+                .expect("the pass ends")
+                .expect("the pass reports its end");
+            faults.clear_rules();
+            // Its own task, so the query runs outside the UPDATE's held change.
+            let seen = tokio::spawn(async move { sorted_rows(&reader).await })
+                .await
+                .map_err(|error| error.to_string());
+            *seen_beside.lock() = Some(seen);
+        }) as futures::future::BoxFuture<'static, ()>
+    };
+    BEFORE_HELD_COMMIT
+        .lock()
+        .insert(placed.name.to_string(), vec![hold]);
+
+    let writer = provider.clone_for_write();
+    let update = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !native(&writer).test_joining(writer.table_id()).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pass leaves its record to join");
+        increment_every_row(&writer).await
+    });
+    let racer = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            drop(racer.admit_write().expect("a write beside the pass"));
+        })
+    }));
+    let default_target = small_files_are_due(provider).await;
+    let pass = provider.compact_current_snapshot_small_files().await;
+    provider
+        .context
+        .set_compaction_picker(1_000, default_target);
+    pass_done_tx
+        .send(true)
+        .expect("the UPDATE waits on the pass");
+    let update = update.await.expect("the UPDATE task");
+    BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    assert!(
+        pass.is_err(),
+        "precondition: the pass's commit did not land"
+    );
+
+    let seeded = SEEDED_WRITES * ROWS_PER_WRITE;
+    let expected: Vec<(i64, i64)> = rows_in(0..seeded)
+        .into_iter()
+        .map(|(id, v)| (id, v + 1))
+        .collect();
+    assert_eq!(
+        seen_beside.lock().take(),
+        Some(Ok(rows_in(0..seeded))),
+        "the query beside the UPDATE reads the seed"
+    );
+    assert_eq!(
+        update,
+        Ok(vec![u64::try_from(seeded).expect("fits")]),
+        "the UPDATE matched every row"
+    );
+    assert!(
+        provider.ensure_publication_outcome_known().is_ok(),
+        "the table serves without a reload"
+    );
+    assert_eq!(
+        sorted_rows(provider).await,
+        expected,
+        "the UPDATE applied once"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        expected,
+        "and so it is in the store"
+    );
+}
+
 /// A keyed table's pass whose own commit is known not to have landed, with no
 /// write beside it, is taken back: the table reads its seed, now and after a
 /// reopen.
