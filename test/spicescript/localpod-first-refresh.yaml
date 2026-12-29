@@ -1,5 +1,5 @@
 name: localpod-first-refresh
-duration: 58s
+duration: 57s
 description: >
   A full refresh just as the first localpod copy becomes readable reaches
   the copy even while its checkpoint is being written (#18555). A rejected
@@ -96,6 +96,9 @@ steps:
   - assert-log:
       count:
         'Starting runtime v': 2
-        'Loading data for dataset parent$': 2
-        'Loading data for dataset child$': 1
+        'Loaded 1,000 rows .* for dataset parent in': 1
+        'Loaded 1,001 rows .* for dataset parent in': 1
+        'Loaded 1,000 rows .* for dataset child in': 1
+        'Loaded 1,001 rows .* for dataset child in': 1
     only: persist
+    consistently: 2s
