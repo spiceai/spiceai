@@ -87,6 +87,10 @@ impl ObjectStoreContext {
 pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     match url.scheme() {
         "ftp" | "sftp" => Ok(PathBuf::from(url.path())),
+        // `object_store::parse_url` does not know this scheme.
+        "sharepoint" => Ok(PathBuf::from(
+            object_store::path::Path::from_url_path(url.path())?.to_string(),
+        )),
         _ => {
             let (_, obj_prefix) = object_store::parse_url(url)?;
             let obj_prefix_path = PathBuf::from(&obj_prefix.to_string()); // Convert to std::path::PathBuf
@@ -153,6 +157,16 @@ mod tests {
         let (prefix, regex) = parse_prefix_and_regex(&url, Some("txt".to_string()))?;
         assert_eq!(prefix, "/path/to/file");
         assert_eq!(regex, Some(r"^.*\txt$".to_string()));
+
+        let url = Url::parse("sharepoint://drives/b!d1/Shared%20Documents/")?;
+        let (prefix, regex) = parse_prefix_and_regex(&url, Some(".txt".to_string()))?;
+        assert_eq!(prefix, "b!d1/Shared Documents");
+        assert_eq!(regex, Some(r"^.*\.txt$".to_string()));
+
+        let url = Url::parse("sharepoint://me/notes/n.txt")?;
+        let (prefix, regex) = parse_prefix_and_regex(&url, None)?;
+        assert_eq!(prefix, "notes/");
+        assert_eq!(regex, Some("n.txt".to_string()));
         Ok(())
     }
 

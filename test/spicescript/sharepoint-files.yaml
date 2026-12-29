@@ -134,6 +134,7 @@ spicepod:
   datasets:
     - from: sharepoint://me/reports/
       name: direct
+      has_metadata_table: true
       params: { sharepoint_bearer_token: token-me, file_format: csv }
     - from: sharepoint://me/reports/
       name: loaded
@@ -152,6 +153,9 @@ steps:
     only: files
   - query: SELECT id, "Name" FROM direct ORDER BY id
     expect: { rows: [[1, ann], [2, bob], [3, cat]] }
+    only: files
+  - query: SELECT count(*) AS n, sum(size) AS bytes FROM metadata.direct
+    expect: { rows: [[2, 34]] }
     only: files
   - query: SELECT id, "Name" FROM loaded ORDER BY id
     expect: { rows: [[1, ann], [2, bob], [3, cat]] }
