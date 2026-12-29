@@ -2783,6 +2783,15 @@ impl LookupIndexState {
             .collect()
     }
 
+    /// Retires `files`, by name, which a commit has just removed from the
+    /// table without changing its snapshot (a compaction committed in place).
+    /// A reconcile retires only files it has seen live, so the runs of files
+    /// no reconcile has seen yet would otherwise stay until the grace runs
+    /// out, which on a table no one scans is never.
+    pub(crate) fn retire_files(&self, files: &[&str]) {
+        self.uncover_write(files);
+    }
+
     // Release coverage so the ordinary read-back path can rebuild this write.
     pub(crate) fn uncover_write(&self, files: &[&str]) {
         let _publishing = self.publish_lock.lock();
@@ -4079,6 +4088,8 @@ impl PersistedRuns {
                     run_name: name,
                     files,
                     run_key,
+                    // Unregistered when it was kept, so its size is not known.
+                    size: 0,
                 },
             )
             .collect();
@@ -4517,7 +4528,13 @@ impl PersistedRuns {
             }
         };
         if let Some(native) = self.native_catalog() {
-            let mut unregistered: Vec<((String, String), Vec<String>, String)> = Vec::new();
+            struct Unregistered {
+                id: (String, String),
+                files: Vec<String>,
+                run_key: String,
+                size: u64,
+            }
+            let mut unregistered: Vec<Unregistered> = Vec::new();
             for meta in listed {
                 if kept.contains(&meta.location) {
                     continue;
@@ -4532,24 +4549,24 @@ impl PersistedRuns {
                     tracing::debug!(table = %self.table_name, run_file = %meta.location, "Leaving an unregistered file under the persisted secondary index that cannot be read as a run");
                     continue;
                 };
-                unregistered.push((
-                    (key.to_string(), name.to_string()),
+                unregistered.push(Unregistered {
+                    id: (key.to_string(), name.to_string()),
                     files,
-                    Self::retired_key(key, name),
-                ));
+                    run_key: Self::retired_key(key, name),
+                    size: meta.size,
+                });
             }
             if unregistered.is_empty() || !self.writes.allows() {
                 return;
             }
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
                 .iter()
-                .map(|((key, name), files, run_key)| {
-                    crate::metastore::object_native::IndexRunFile {
-                        index_key: key,
-                        run_name: name,
-                        files,
-                        run_key,
-                    }
+                .map(|run| crate::metastore::object_native::IndexRunFile {
+                    index_key: &run.id.0,
+                    run_name: &run.id.1,
+                    files: &run.files,
+                    run_key: &run.run_key,
+                    size: run.size,
                 })
                 .collect();
             match native
@@ -4560,10 +4577,10 @@ impl PersistedRuns {
                     drop(runs);
                     let mut covering = self.covering.lock();
                     let mut kept_ids = self.kept.lock();
-                    for ((id, files, _), retired) in unregistered.into_iter().zip(retired) {
+                    for (run, retired) in unregistered.into_iter().zip(retired) {
                         if !retired {
-                            covering.insert(id.clone(), files.into());
-                            kept_ids.insert(id);
+                            covering.insert(run.id.clone(), run.files.into());
+                            kept_ids.insert(run.id);
                         }
                     }
                 }

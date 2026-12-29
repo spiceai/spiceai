@@ -44,6 +44,7 @@ use arrow::record_batch::RecordBatch;
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::FileWriter;
 use arrow_schema::SchemaRef;
+use cayenne_metastore_actions::proto::{DELETION_OBJECT_FORMAT, INLINE_DELETION_FORMAT};
 use chrono::Utc;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -76,10 +77,6 @@ pub struct MissingKeyDeletionVector {
 pub(crate) const DELETION_DIR_NAME: &str = "deletions";
 /// File extension used for deletion-vector files.
 const DELETION_FILE_EXTENSION: &str = "arrow";
-/// File format recorded in the catalog for deletion vectors.
-const DELETION_FILE_FORMAT: &str = "arrow_ipc";
-/// The format recorded for a deletion vector carried in the commit record.
-const INLINE_DELETION_FORMAT: &str = "inline";
 /// The prefix of an inline deletion vector's path, which names it but locates
 /// nothing: it is never read, written or deleted.
 pub(crate) const INLINE_DELETION_PATH_PREFIX: &str = "inline:";
@@ -1740,7 +1737,7 @@ fn build_delete_file(
         source_data_file_path,
         path: file_path.to_string_lossy().to_string(),
         path_is_relative: false,
-        format: DELETION_FILE_FORMAT.to_string(),
+        format: DELETION_OBJECT_FORMAT.to_string(),
         delete_count: delete_count_i64,
         file_size_bytes: file_size_i64,
         deletion_type,
@@ -1858,7 +1855,7 @@ mod tests {
             result.delete_file.delete_count,
             i64::try_from(row_ids.len()).expect("convert delete count")
         );
-        assert_eq!(result.delete_file.format, DELETION_FILE_FORMAT);
+        assert_eq!(result.delete_file.format, DELETION_OBJECT_FORMAT);
 
         let file = std::fs::File::open(&result.delete_file.path).expect("open deletion file");
         let reader = FileReader::try_new(file, None).expect("create reader");
