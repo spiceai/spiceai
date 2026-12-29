@@ -21,6 +21,7 @@ use crate::error::Result;
 use crate::manifest;
 use crate::registry;
 use clap::Args;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Arguments for the add command.
@@ -71,19 +72,7 @@ pub async fn execute_add_or_connect(
 
     println!("Getting Spicepod {pod_path} ...");
 
-    // Build headers
-    let mut headers = ctx.get_headers();
-
-    if connect {
-        let api_key = ctx.api_key().ok_or_else(|| {
-            crate::error::Error::InvalidArgument {
-                message: "Missing or invalid Spice.ai Cloud API key. Run `spice login` to authenticate and continue.".to_string(),
-            }
-        })?;
-
-        headers.insert("Spice-Target-Source".to_string(), "spice.ai".to_string());
-        headers.insert("X-API-Key".to_string(), api_key.to_string());
-    }
+    let headers = registry_headers(ctx, connect)?;
 
     // Fetch the Spicepod
     let download_path = registry::get_pod(
@@ -128,6 +117,30 @@ pub async fn execute_add_or_connect(
     }
 
     Ok(())
+}
+
+/// The headers a Spicepod registry request carries.
+///
+/// The registry is a different service from the runtime, so the runtime's
+/// request headers (`RuntimeContext::get_headers`) are never reused here: the
+/// API key they carry may be a runtime or Spice.ai Cloud data-plane key picked
+/// up from `--api-key`, `SPICE_API_KEY`, `.env` or `SPICE_SPICEAI_API_KEY`.
+/// `spice add` sends no credential. Only `spice connect`, which asks the
+/// registry to fetch a Spice.ai Cloud Spicepod on the user's behalf, sends the
+/// key, and fails when there is none. The HTTP client sets the user agent.
+fn registry_headers(ctx: &RuntimeContext, connect: bool) -> Result<HashMap<String, String>> {
+    let mut headers = HashMap::new();
+    if connect {
+        let api_key = ctx.api_key().ok_or_else(|| {
+            crate::error::Error::InvalidArgument {
+                message: "Missing or invalid Spice.ai Cloud API key. Run `spice login` to authenticate and continue.".to_string(),
+            }
+        })?;
+
+        headers.insert("Spice-Target-Source".to_string(), "spice.ai".to_string());
+        headers.insert("X-API-Key".to_string(), api_key.to_string());
+    }
+    Ok(headers)
 }
 
 /// Whether `spicepod.yaml` already lists `dependency` with `trust: full`.
@@ -233,6 +246,34 @@ fn dependency_reference(pods_dir: &Path, download_path: &Path) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::Deadline;
+    use std::time::Duration;
+
+    #[test]
+    fn registry_headers_respect_the_command_and_its_credential() {
+        let deadline = Deadline::Total(Duration::from_secs(5));
+        let context =
+            RuntimeContext::with_deadlines_for_test("http://127.0.0.1:8090", deadline, deadline);
+
+        assert!(matches!(
+            registry_headers(&context, true),
+            Err(crate::error::Error::InvalidArgument { .. })
+        ));
+
+        let context = context.with_api_key_for_test("fixture-key");
+        assert!(
+            registry_headers(&context, false)
+                .expect("add can fetch a public package")
+                .is_empty()
+        );
+        assert_eq!(
+            registry_headers(&context, true).expect("connect has a key for the registry"),
+            HashMap::from([
+                ("Spice-Target-Source".to_string(), "spice.ai".to_string()),
+                ("X-API-Key".to_string(), "fixture-key".to_string()),
+            ])
+        );
+    }
 
     /// A registry that answers badly is not a bad argument - see #12116.
     #[test]
