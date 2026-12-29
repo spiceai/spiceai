@@ -236,13 +236,7 @@ fn resolve_static(kind: Option<DriveKind>, location: &Path) -> ObjectStoreResult
                 });
             };
             let id = first.as_ref().to_string();
-            let rest: Path = parts
-                .map(|p| p.as_ref().to_string())
-                .collect::<Vec<_>>()
-                .iter()
-                .map(String::as_str)
-                .collect();
-            Ok((kind.with_id(id), rest))
+            Ok((kind.with_id(id), parts.collect()))
         }
     }
 }
@@ -496,14 +490,17 @@ impl ObjectStore for SharepointObjectStore {
                     match page {
                         Ok(batch) => {
                             for item in batch {
-                                let child = child_location(&current, &item.name);
+                                let child = match child_location(&current, &item.name) {
+                                    Ok(child) => child,
+                                    Err(e) => { yield Err(e); return; }
+                                };
                                 if !child.prefix_matches(&full_prefix) {
                                     continue;
                                 }
                                 if item.is_folder {
                                     queue.push_back(child);
-                                } else if let Some(meta) = item.into_object_meta(&current) {
-                                    yield Ok(meta);
+                                } else {
+                                    yield item.into_object_meta(&current);
                                 }
                             }
                         }
@@ -525,11 +522,9 @@ impl ObjectStore for SharepointObjectStore {
             let batch = res?;
             for item in batch {
                 if item.is_folder {
-                    if let Some(p) = item.as_prefix(&prefix) {
-                        common_prefixes.push(p);
-                    }
-                } else if let Some(meta) = item.into_object_meta(&prefix) {
-                    objects.push(meta);
+                    common_prefixes.push(child_location(&prefix, &item.name)?);
+                } else {
+                    objects.push(item.into_object_meta(&prefix)?);
                 }
             }
         }
@@ -744,38 +739,26 @@ struct DriveItemMeta {
 }
 
 impl DriveItemMeta {
-    fn into_object_meta(self, parent: &Path) -> Option<ObjectMeta> {
-        if self.is_folder {
-            return None;
-        }
-        Some(ObjectMeta {
-            location: child_location(parent, &self.name),
+    fn into_object_meta(self, parent: &Path) -> ObjectStoreResult<ObjectMeta> {
+        Ok(ObjectMeta {
+            location: child_location(parent, &self.name)?,
             last_modified: self.last_modified,
             size: self.size,
             e_tag: self.e_tag,
             version: self.version,
         })
     }
-
-    fn as_prefix(&self, parent: &Path) -> Option<Path> {
-        if self.is_folder {
-            Some(child_location(parent, &self.name))
-        } else {
-            None
-        }
-    }
 }
 
 /// Build a drive-relative location by appending `name` to `parent`.
 /// Returned paths are relative to the store's drive root — the drive target
 /// (me / drives / sites / ...) is held on the store instance, not the path.
-fn child_location(parent: &Path, name: &str) -> Path {
-    let mut segments: Vec<String> = Vec::new();
-    for seg in parent.parts() {
-        segments.push(seg.as_ref().to_string());
-    }
-    segments.push(name.to_string());
-    segments.iter().map(String::as_str).collect::<Path>()
+///
+/// The location holds `name` as Graph gives it, as a location parsed from a
+/// `sharepoint://` URL does. [`Path::join`] would percent-encode some characters,
+/// and a request for the encoded name finds no file.
+fn child_location(parent: &Path, name: &str) -> ObjectStoreResult<Path> {
+    Ok(Path::parse(format!("{parent}/{name}"))?)
 }
 
 /// Parsed subset of a DriveItem JSON response.
@@ -1463,13 +1446,14 @@ mod tests {
 
     #[test]
     fn child_location_empty_parent() {
-        let p = child_location(&Path::from(""), "a.csv");
+        let p = child_location(&Path::from(""), "a.csv").expect("the name should be valid");
         assert_eq!(p.as_ref(), "a.csv");
     }
 
     #[test]
     fn child_location_nested() {
-        let p = child_location(&Path::from("Documents/2026"), "report.parquet");
+        let p = child_location(&Path::from("Documents/2026"), "report.parquet")
+            .expect("the name should be valid");
         assert_eq!(p.as_ref(), "Documents/2026/report.parquet");
     }
 

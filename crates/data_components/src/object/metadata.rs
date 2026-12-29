@@ -43,7 +43,7 @@ use datafusion::{
 
 use futures::Stream;
 use futures::StreamExt;
-use object_store::{ObjectMeta, ObjectStore, path::Path};
+use object_store::{ObjectMeta, ObjectStore};
 
 use super::ObjectStoreContext;
 use url::Url;
@@ -338,7 +338,7 @@ fn to_sendable_stream(
     limit: Option<usize>,
 ) -> impl Stream<Item = DataFusionResult<RecordBatch>> + 'static {
     stream! {
-        let mut object_stream = ctx.store.list(ctx.prefix.clone().map(Path::from).as_ref());
+        let mut object_stream = ctx.store.list(ctx.list_prefix().as_ref());
         let mut count = 0;
 
         while let Some(item) = object_stream.next().await {

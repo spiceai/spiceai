@@ -60,6 +60,11 @@ impl ObjectStoreContext {
         })
     }
 
+    /// The prefix to list.
+    fn list_prefix(&self) -> Option<Path> {
+        self.prefix.as_deref().map(object_path)
+    }
+
     fn in_scan(&self, meta: &ObjectMeta) -> bool {
         match &self.selection {
             Selection::All => true,
@@ -87,6 +92,12 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
     }
 }
 
+/// The object path that `path`, as [`get_prefix`] gives it, names. It is encoded already
+/// where its store encodes names, and `Path::from` would encode it again.
+fn object_path(path: &str) -> Path {
+    Path::parse(path).unwrap_or_else(|_| Path::from(path))
+}
+
 fn parse_prefix_and_selection(
     url: &Url,
     extension: Option<String>,
@@ -101,8 +112,7 @@ fn parse_prefix_and_selection(
             .strip_suffix(filename.as_ref())
             .unwrap_or_default()
             .to_string();
-        let object = Path::parse(&prefix).unwrap_or_else(|_| Path::from(prefix.as_str()));
-        return Ok((folder, Selection::Object(object)));
+        return Ok((folder, Selection::Object(object_path(&prefix))));
     }
     let Some(extension) = extension else {
         return Ok((prefix, Selection::All));
