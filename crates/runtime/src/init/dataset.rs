@@ -2453,6 +2453,7 @@ impl Runtime {
             if !dataset.is_accelerated() {
                 continue;
             }
+            let role = this.writer_role(dataset.as_ref()).await;
             // A dataset the reload could not reopen is loaded again as an added
             // one is, retrying, rather than wait for another change of writer
             // that may never come.
@@ -2490,7 +2491,8 @@ impl Runtime {
                     replacements,
                     recreate,
                 };
-                kept.insert(name.clone(), Kept::after(delay, served, Some(unloaded)));
+                let again = Kept::after(delay, served, Some(unloaded));
+                kept.insert(name.clone(), Kept { role, ..again });
             }
             // Requests for this dataset that arrived during its reload were
             // made by the table it replaced (a table still serving the wrong
@@ -2686,6 +2688,24 @@ impl Runtime {
                 LoadAgain::Over(bootstrap) => bootstrap,
                 LoadAgain::Anew { .. } => BootstrapStatus::None.into(),
             })
+    }
+
+    /// Who writes the acceleration of `source`, when instances share it. Changes
+    /// from now on are new to the returned role.
+    async fn writer_role(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Option<data_accelerator_api::WriterRole> {
+        let mut role = self
+            .df
+            .accelerator_engine_registry()
+            .get_accelerator_engine(source.acceleration()?.engine)
+            .await?
+            .writer_role(source)
+            .await?;
+        role.writes.mark_unchanged();
+        role.reopens.mark_unchanged();
+        Some(role)
     }
 
     /// The engine if `source` waits to drop its acceleration for `mode: file_create`
@@ -5279,6 +5299,9 @@ struct Kept {
     served: Option<TableInstance>,
     /// How to load it if none was.
     unloaded: Option<Unloaded>,
+    /// Who writes its acceleration, as of before the reload that failed: a
+    /// change that makes it worth another try ends the wait.
+    role: Option<data_accelerator_api::WriterRole>,
 }
 
 impl Kept {
@@ -5287,6 +5310,26 @@ impl Kept {
             at: tokio::time::Instant::now() + delay,
             served,
             unloaded,
+            role: None,
+        }
+    }
+
+    /// Resolves once this instance writes the acceleration again, or the engine
+    /// asks for it to be reopened. Its state can be read then.
+    async fn can_reopen(&self) {
+        let Some(mut role) = self.role.clone() else {
+            return std::future::pending().await;
+        };
+        loop {
+            let changed = tokio::select! {
+                changed = role.writes.changed() => changed.map(|()| *role.writes.borrow_and_update()),
+                changed = role.reopens.changed() => changed.map(|()| true),
+            };
+            match changed {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(_) => return std::future::pending().await,
+            }
         }
     }
 }
@@ -5294,19 +5337,26 @@ impl Kept {
 /// How soon a reload put off for a Spicepod change being applied is tried again.
 const SPICEPOD_CHANGE_RETRY: Duration = Duration::from_secs(1);
 
-/// The table in `kept` whose time comes first, taken out of it once that time
-/// has come. Waits forever when `kept` is empty. Dropped before then, it leaves
-/// `kept` as it was.
+/// The first table in `kept` whose time comes or that can be reopened before
+/// that ([`Kept::can_reopen`]), taken out of it. Waits forever when `kept` is
+/// empty. Dropped before then, it leaves `kept` as it was.
 async fn next_kept_table(kept: &mut KeptTables) -> (TableReference, Kept) {
     let next = kept
         .iter()
-        .min_by_key(|(_, kept)| kept.at)
-        .map(|(name, kept)| (name.clone(), kept.at));
-    if let Some((name, at)) = next {
-        tokio::time::sleep_until(at).await;
-        if let Some(kept) = kept.remove(&name) {
-            return (name, kept);
-        }
+        .map(|(name, kept)| async move {
+            tokio::select! {
+                () = tokio::time::sleep_until(kept.at) => {}
+                () = kept.can_reopen() => {}
+            }
+            name.clone()
+        })
+        .collect::<futures::stream::FuturesUnordered<_>>()
+        .next()
+        .await;
+    if let Some(name) = next
+        && let Some(kept) = kept.remove(&name)
+    {
+        return (name, kept);
     }
     std::future::pending().await
 }
@@ -10242,6 +10292,61 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             );
             assert!(runtime.dataset_loads.standing(&orders()).is_none());
             runtime.status.mark_shutdown();
+        }
+
+        /// A reload that failed while the state could not be read is tried again
+        /// as soon as this instance writes the dataset again, or is asked to
+        /// reopen it, rather than once the wait of [`WRITER_ROLE_RELOAD_RETRY`]
+        /// is over.
+        #[tokio::test]
+        async fn a_failed_reopen_is_tried_again_once_the_state_can_be_read() {
+            for writes_again in [true, false] {
+                let (runtime, reopening) = serving_orders().await;
+                let accelerator = count_initializations(&runtime).await;
+                let (writes, writes_rx) = tokio::sync::watch::channel(!writes_again);
+                let (_writer, writer) = tokio::sync::watch::channel(None);
+                let (reopens, reopens_rx) = tokio::sync::watch::channel(0);
+                *accelerator.role.lock() = Some(data_accelerator_api::WriterRole {
+                    read_replica_of: None,
+                    writes: writes_rx,
+                    writer,
+                    reopens: reopens_rx,
+                });
+                let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+                tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                    Arc::downgrade(&runtime),
+                    requests,
+                ));
+
+                reopening.unreadable.store(true, Ordering::SeqCst);
+                let setups = reopening.setups.load(Ordering::SeqCst);
+                let tried_since = |setups| {
+                    let reopening = Arc::clone(&reopening);
+                    test_framework::utils::wait_until_true(
+                        WRITER_ROLE_RELOAD_RETRY / 2,
+                        move || {
+                            let tried = reopening.setups.load(Ordering::SeqCst) > setups;
+                            async move { tried }
+                        },
+                    )
+                };
+                changes
+                    .send(WriterRoleChange::Dataset(orders()))
+                    .expect("the reload loop runs");
+                assert!(tried_since(setups).await, "premise: the reload must run");
+
+                let setups = reopening.setups.load(Ordering::SeqCst);
+                if writes_again {
+                    writes.send_replace(true);
+                } else {
+                    reopens.send_replace(1);
+                }
+                assert!(
+                    tried_since(setups).await,
+                    "writes_again={writes_again}: the reload must be tried again at once"
+                );
+                runtime.status.mark_shutdown();
+            }
         }
 
         /// Counts the initializations of accelerations from here on.
