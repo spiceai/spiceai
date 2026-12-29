@@ -870,14 +870,21 @@ impl DataConnector for Sharepoint {
         // first path segment on every operation, rather than binding one
         // drive per store instance. `sharepoint://me` is the one special
         // case where the drive is fixed.
-        let (store_url, kind, config) = parse_object_store_components(&self.params, dataset)?;
-        let fingerprint = store_fingerprint(&self.params, kind, &config);
-        let store = Arc::new(SharepointObjectStore::new(
-            Arc::clone(&self.client),
-            kind,
-            config,
-        ));
-        register_sharepoint_store(runtime_env, &store_url, store, fingerprint, dataset)?;
+        let connector = self.listing_connector(dataset)?;
+        if matches!(
+            connector.get_file_format_and_extension(dataset).await,
+            Ok((None, _))
+        ) {
+            // A text table reads through the store it holds.
+            return Ok(());
+        }
+        register_sharepoint_store(
+            runtime_env,
+            &connector.store_url,
+            connector.build_object_store(),
+            store_fingerprint(&self.params, connector.kind, &connector.config),
+            dataset,
+        )?;
         // Skip the default ListingTableConnector::register_object_stores: it routes through
         // SpiceObjectStoreRegistry::inner, which is a separate registry from runtime_env's
         // own store map, so it can never find stores registered via runtime_env.register_object_store().
