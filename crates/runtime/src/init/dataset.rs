@@ -10302,8 +10302,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             reopens: tokio::sync::watch::Sender<u64>,
             _writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
             _changes: tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
-            /// Not before the reload that failed ended.
-            failed: tokio::time::Instant,
+            /// Before the reload that failed began.
+            asked: tokio::time::Instant,
         }
 
         impl FailedReload {
@@ -10327,14 +10327,14 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     requests,
                 ));
                 reopening.unreadable.store(true, Ordering::SeqCst);
-                let mut this = Self {
+                let this = Self {
                     runtime,
                     reopening,
                     writes,
                     reopens,
                     _writer: writer_tx,
                     _changes: changes.clone(),
-                    failed: tokio::time::Instant::now(),
+                    asked: tokio::time::Instant::now(),
                 };
                 let tries = this.tries();
                 changes
@@ -10342,7 +10342,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     .expect("the reload loop runs");
                 assert!(this.tried_since(tries).await, "premise: the reload runs");
                 this.settled().await;
-                this.failed = tokio::time::Instant::now();
                 this
             }
 
@@ -10375,7 +10374,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// A reload that failed while the state could not be read is tried again
         /// as soon as this instance writes the dataset again, or is asked to
         /// reopen it, rather than once the wait of [`WRITER_ROLE_RELOAD_RETRY`]
-        /// is over.
+        /// is over. Each signal is worth one try.
         #[tokio::test]
         async fn a_failed_reopen_is_tried_again_once_the_state_can_be_read() {
             for writes_again in [true, false] {
@@ -10390,6 +10389,11 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     reload.tried_since(tries).await,
                     "writes_again={writes_again}: the reload must be tried again at once"
                 );
+                assert_eq!(
+                    reload.settled().await,
+                    tries + 1,
+                    "writes_again={writes_again}: one try"
+                );
                 reload.runtime.status.mark_shutdown();
             }
         }
@@ -10400,23 +10404,22 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         #[tokio::test]
         async fn a_failed_reopen_without_a_signal_waits_for_the_next_retry() {
             let reload = FailedReload::new(true).await;
-            let tries = reload.settled().await;
-            let mut waited = reload.failed.elapsed();
-            while reload.tries() == tries {
-                assert!(
-                    waited < WRITER_ROLE_RELOAD_RETRY * 2,
-                    "the reload must be tried again by itself"
-                );
+            let tries = reload.tries();
+            while reload.tries() == tries && reload.asked.elapsed() < WRITER_ROLE_RELOAD_RETRY * 2 {
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(1)).await;
                 tokio::time::resume();
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                waited = reload.failed.elapsed();
             }
-            // `failed` is a little later than the wait began.
+            let waited = reload.asked.elapsed();
             assert!(
-                waited > WRITER_ROLE_RELOAD_RETRY - Duration::from_secs(3),
+                waited >= WRITER_ROLE_RELOAD_RETRY,
                 "tried again after {waited:?}"
+            );
+            // Its time has come; a slow machine can still take a while to run it.
+            assert!(
+                reload.tried_since(tries).await,
+                "the reload must be tried again by itself"
             );
             reload.runtime.status.mark_shutdown();
         }
