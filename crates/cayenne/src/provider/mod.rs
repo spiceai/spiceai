@@ -191,17 +191,18 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
+pub use staged_files::merged_snapshot::{HandedOutMerge, MergedSnapshot};
 pub use staged_files::{
     StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
-    check_test_settings as check_staged_test_settings,
+    StagedTextRun, StagedTextRunFile, check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
     BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
     FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
-    LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
-    SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
+    LookupIndexSnapshotHold, MergeCommitOutcome, PartlyVisibleBatch, PreparedAppendSnapshotPublish,
+    ScanViewReuse, SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -393,6 +394,13 @@ pub enum Error {
         rows: u64,
         reason: String,
     },
+
+    /// A merge that one instance runs for the dataset's writer failed, or what
+    /// they sent each other of it cannot be read.
+    #[snafu(display(
+        "Failed to merge files of dataset '{table}' on an instance that does not write it: {reason}"
+    ))]
+    HandedOutMerge { table: String, reason: String },
 
     /// Bytes that are not a staged batch this build can read.
     #[snafu(display(
