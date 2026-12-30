@@ -120,6 +120,10 @@ impl CatalogConnector for SnowflakeCatalog {
         self
     }
 
+    fn writes_unsupported(&self, _catalog: &Catalog) -> Option<String> {
+        None
+    }
+
     fn parameters(&self) -> Option<&Parameters> {
         Some(&self.params.parameters)
     }
@@ -162,6 +166,7 @@ impl CatalogConnector for SnowflakeCatalog {
 
         let catalog_provider = if catalog.access.allows_write() {
             Arc::new(SnowflakeCatalogProvider::new_read_write(
+                catalog.name.clone(),
                 api,
                 database,
                 table_factory,
@@ -169,6 +174,7 @@ impl CatalogConnector for SnowflakeCatalog {
             ))
         } else {
             Arc::new(SnowflakeCatalogProvider::new(
+                catalog.name.clone(),
                 api,
                 database,
                 table_factory,

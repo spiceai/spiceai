@@ -1331,6 +1331,48 @@ mod tests {
         assert_eq!(values, [2, 2_000, 9_007_199_254_740_993]);
     }
 
+    /// Guards the part of the same patch that leaves time and duration columns as upstream
+    /// arrow-rs reads them: a fraction is truncated, not refused.
+    #[test]
+    fn a_fractional_number_is_truncated_for_a_time_column() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::{
+            DataType, Date32Type, DurationSecondType, Field, Time32SecondType, TimeUnit,
+        };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("time", DataType::Time32(TimeUnit::Second), true),
+            Field::new("date", DataType::Date32, true),
+            Field::new("elapsed", DataType::Duration(TimeUnit::Second), true),
+        ]));
+        let batches = json::ReaderBuilder::new(schema)
+            .build(br#"{"time": 38.30, "date": 2.9, "elapsed": -7.5}"#.as_slice())
+            .expect("build arrow json reader")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("a fraction in a time column is read");
+        let [batch] = batches.as_slice() else {
+            panic!("one row reads as one batch, got {batches:?}");
+        };
+        assert!(
+            batch
+                .columns()
+                .iter()
+                .all(|column| column.null_count() == 0)
+        );
+        assert_eq!(
+            batch.column(0).as_primitive::<Time32SecondType>().values(),
+            &[38]
+        );
+        assert_eq!(batch.column(1).as_primitive::<Date32Type>().values(), &[2]);
+        assert_eq!(
+            batch
+                .column(2)
+                .as_primitive::<DurationSecondType>()
+                .values(),
+            &[-7]
+        );
+    }
+
     #[test]
     fn infer_json_schema_fails_when_an_unregistered_key_changes_type() {
         let buf = concat!(

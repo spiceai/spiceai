@@ -164,6 +164,10 @@ impl CatalogConnector for MssqlCatalog {
         self
     }
 
+    fn writes_unsupported(&self, catalog: &Catalog) -> Option<String> {
+        Some(super::connector_only_reads(catalog))
+    }
+
     fn parameters(&self) -> Option<&Parameters> {
         Some(&self.params.parameters)
     }
@@ -193,7 +197,11 @@ impl CatalogConnector for MssqlCatalog {
 
         let pool = Arc::new(pool);
 
-        let catalog_provider = Arc::new(MssqlCatalogProvider::new(pool, table_selector(catalog)));
+        let catalog_provider = Arc::new(MssqlCatalogProvider::new(
+            catalog.name.clone(),
+            pool,
+            table_selector(catalog),
+        ));
 
         catalog_provider
             .refresh()

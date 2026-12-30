@@ -58,7 +58,7 @@ pub struct SqlServerExecPlan {
 
 impl SqlServerExecPlan {
     pub fn new(
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         table_reference: &TableReference,
         pool: Arc<SqlServerConnectionPool>,

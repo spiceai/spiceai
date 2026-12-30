@@ -525,6 +525,38 @@ mod tests {
         );
     }
 
+    /// `'x' = ANY(labels)` and `array_has(labels, 'x')` ask GitHub for the same label.
+    #[test]
+    fn search_mode_pushes_down_a_label() {
+        use datafusion::functions_nested::expr_fn::{array_eq_any, array_has};
+
+        for filter in [
+            array_has(col("labels"), lit("bug")),
+            array_eq_any(col("labels"), lit("bug")),
+        ] {
+            let (pushdown, terms) = search_terms_after_pushdown(std::slice::from_ref(&filter));
+
+            assert_eq!(pushdown, [TableProviderFilterPushDown::Inexact], "{filter}");
+            assert_eq!(
+                terms,
+                ["repo:spiceai/spiceai", "type:issue", "label:bug"],
+                "{filter}"
+            );
+        }
+
+        // `title = ANY(['a', NULL])`: the literal is the array, which GitHub cannot search for.
+        let titles = lit(ScalarValue::List(ScalarValue::new_list_nullable(
+            &[
+                ScalarValue::Utf8(Some("a".to_string())),
+                ScalarValue::Utf8(None),
+            ],
+            &DataType::Utf8,
+        )));
+        let (pushdown, terms) = search_terms_after_pushdown(&[array_eq_any(titles, col("title"))]);
+        assert_eq!(pushdown, [TableProviderFilterPushDown::Unsupported]);
+        assert_eq!(terms, ["repo:spiceai/spiceai", "type:issue"]);
+    }
+
     #[test]
     fn search_mode_does_not_push_down_a_value_with_extra_search_terms() {
         for filter in [

@@ -210,6 +210,14 @@ pub(crate) mod embeddings {
                 test_id: "single_text_float_512",
             },
             EmbeddingTestCase {
+                input: EmbeddingInput::String(TEST_TEXT.to_string()),
+                model_name: "titan-v2",
+                encoding_format: Some("base64"),
+                user: None,
+                dimensions: Some(512),
+                test_id: "single_text_base64_512",
+            },
+            EmbeddingTestCase {
                 input: EmbeddingInput::StringArray(
                     TEST_TEXTS.iter().map(|s| (*s).to_string()).collect(),
                 ),

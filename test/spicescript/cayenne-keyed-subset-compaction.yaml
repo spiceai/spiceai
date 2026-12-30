@@ -1,0 +1,95 @@
+name: cayenne-keyed-subset-compaction
+duration: 12s
+description: >
+  Small-file compaction of an append-refreshed Cayenne file-mode table with a
+  primary key, `cayenne_pk_conflict_detection: none` and `cayenne_sort_columns`
+  merges the files it picks, two at a time, while refreshes append more, and never
+  rewrites the whole table. In an object-native S3 location the passes commit in
+  place, and none is discarded because an append finished while it ran. Every
+  query matches PostgreSQL holding the same rows, before and after a restart.
+
+sources:
+  src: { kind: postgres }
+  # The state locations of the object-native variants.
+  lake: { kind: rustfs }
+  slow-lake: { kind: rustfs, latency: 20ms }
+
+variants:
+  local: {}
+  object-native-s3: object-native-s3
+  # Each store response 20 ms late, so passes overlap refreshes for longer.
+  object-native-s3-latency: object-native-s3-latency
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-keyed-subset-compaction
+  datasets:
+    - from: postgres:public.keyed_src
+      name: keyed_ev
+      params: ${sources.src.params}
+      time_column: at
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: id
+        params:
+          cayenne_pk_conflict_detection: none
+          # Without it the table sorts by an inferred key, which only a full rewrite keeps.
+          cayenne_sort_columns: id
+          cayenne_compaction_trigger_files: '2'
+          cayenne_compaction_max_files_per_pick: '2'
+          cayenne_target_file_size_mb: '1'
+
+defaults:
+  expect: { oracle: src }
+
+# Each refresh appends 2,000 rows, over the 1,024-row inline limit, so each is a file.
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE keyed_src (id bigint PRIMARY KEY, v bigint, at timestamptz);
+        INSERT INTO keyed_src SELECT g, g % 1000, timestamptz '2024-01-01' FROM generate_series(1, 2000) g;
+  - start: {}
+  - mark-metrics: start
+  - refresh: keyed_ev
+    times: 24
+    drive:
+      src: >
+        INSERT INTO keyed_src
+        SELECT ${i} * 2000 + g, g % 1000, timestamptz '2024-01-01' + ${i} * interval '1 minute'
+        FROM generate_series(1, 2000) g
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: keyed_ev, kind: subset_current, outcome: committed }
+      above: 2
+      timeout: 60s
+  - assert-log:
+      count: { 'small-file rewrite table="?keyed_ev"? .*commit="?in_place': '>=2' }
+      lacks: ['small-file rewrite table="?keyed_ev"? .*commit="?new_snapshot']
+    except: local
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: keyed_ev, kind: subset_current, outcome: aborted_concurrent_change }
+      increased-at-most: 0
+      since: start
+    except: local
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: keyed_ev, kind: full, outcome: committed }
+      increased-at-most: 0
+      since: start
+  - query: SELECT id, v FROM keyed_ev
+    oracle-sql: SELECT id, v FROM keyed_src
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM keyed_ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM keyed_src
+  - restart: {}
+  - query: SELECT id, v FROM keyed_ev
+    oracle-sql: SELECT id, v FROM keyed_src
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM keyed_ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM keyed_src

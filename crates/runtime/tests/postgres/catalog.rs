@@ -88,7 +88,8 @@ async fn seed_partitioned_schema(port: usize) -> Result<(), anyhow::Error> {
                  PRIMARY KEY (id) \
              ) PARTITION BY RANGE (id); \
              CREATE TABLE events_lo PARTITION OF events FOR VALUES FROM (0) TO (100); \
-             CREATE TABLE events_hi PARTITION OF events FOR VALUES FROM (100) TO (1000);",
+             CREATE TABLE events_hi PARTITION OF events FOR VALUES FROM (100) TO (1000); \
+             CREATE TABLE empty_events (id INT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);",
         )
         .await?;
 
@@ -316,7 +317,7 @@ async fn test_partitioned_table_registers_parent_only() -> Result<(), anyhow::Er
 
             let rt = start_runtime(pg_catalog(port)).await?;
 
-            // Only the partitioned parent and the plain table are registered
+            // Only the partitioned parents and the plain table are registered
             // under the catalog — the two leaf partitions (`events_lo`,
             // `events_hi`) must be absent, otherwise a "count across all tables"
             // would double-count the parent's rows.
@@ -331,12 +332,13 @@ async fn test_partitioned_table_registers_parent_only() -> Result<(), anyhow::Er
             .await?;
             assert_batches_eq!(
                 &[
-                    "+------------+",
-                    "| table_name |",
-                    "+------------+",
-                    "| events     |",
-                    "| widgets    |",
-                    "+------------+",
+                    "+--------------+",
+                    "| table_name   |",
+                    "+--------------+",
+                    "| empty_events |",
+                    "| events       |",
+                    "| widgets      |",
+                    "+--------------+",
                 ],
                 &tables
             );
@@ -359,6 +361,15 @@ async fn test_partitioned_table_registers_parent_only() -> Result<(), anyhow::Er
                     "+---+", //
                 ],
                 &count
+            );
+
+            // The schema comes from the catalog, not from a row, of which this table has none.
+            assert_eq!(
+                catalog_columns(&rt, "empty_events").await?,
+                vec![
+                    ("amount".to_string(), "Decimal128(10, 2)".to_string()),
+                    ("id".to_string(), "Int32".to_string()),
+                ]
             );
 
             Ok(())
@@ -1529,6 +1540,97 @@ async fn test_catalog_evaluates_a_spice_only_udf_locally() -> Result<(), anyhow:
             assert!(
                 pushed.contains("upper"),
                 "upper() must still federate to PostgreSQL; pushed SQL was: {pushed}"
+            );
+
+            Ok(())
+        })
+        .await
+}
+
+/// A query asked before a catalog refresh, repeated with the same text after it,
+/// answers from the refreshed tables rather than from its cached plan.
+///
+/// Waits for the runtime's own refresh, because that loop is what discards the plans.
+#[tokio::test]
+async fn test_repeated_query_follows_a_catalog_refresh() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = usize::from(container.host_port(5432)?);
+            let pool = common::get_postgres_connection_pool(port, None).await?;
+            let conn = pool
+                .connect_direct()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            conn.conn
+                .simple_query(
+                    "CREATE TABLE changed (id INT PRIMARY KEY, v TEXT); \
+                     INSERT INTO changed VALUES (1, 'a'); \
+                     CREATE TABLE gone (id INT PRIMARY KEY); \
+                     INSERT INTO gone VALUES (5);",
+                )
+                .await?;
+
+            let rt = start_runtime(pg_catalog(port)).await?;
+            let changed = format!("SELECT * FROM {CATALOG_NAME}.public.changed");
+            let gone = format!("SELECT * FROM {CATALOG_NAME}.public.gone");
+            assert_batches_eq!(
+                &[
+                    "+----+---+",
+                    "| id | v |",
+                    "+----+---+",
+                    "| 1  | a |",
+                    "+----+---+",
+                ],
+                &run_query(&rt, &changed).await?
+            );
+            assert_batches_eq!(
+                &["+----+", "| id |", "+----+", "| 5  |", "+----+"],
+                &run_query(&rt, &gone).await?
+            );
+
+            conn.conn
+                .simple_query(
+                    "ALTER TABLE changed ADD COLUMN added INT DEFAULT 7; DROP TABLE gone;",
+                )
+                .await?;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+            while catalog_columns(&rt, "changed").await?.len() != 3
+                || !catalog_columns(&rt, "gone").await?.is_empty()
+            {
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "the catalog did not pick up the source's changes"
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+
+            // The refresh discards cached plans just after it installs the new tables.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            let repeated_changed = run_query(&rt, &changed).await;
+            let repeated_gone = run_query(&rt, &gone).await;
+            let gone_error = match repeated_gone {
+                Ok(rows) => format!("no error, {} batches", rows.len()),
+                Err(e) => format!("{e:#}"),
+            };
+            eprintln!("repeated `changed`: {repeated_changed:?}\nrepeated `gone`: {gone_error}");
+            assert_batches_eq!(
+                &[
+                    "+----+---+-------+",
+                    "| id | v | added |",
+                    "+----+---+-------+",
+                    "| 1  | a | 7     |",
+                    "+----+---+-------+",
+                ],
+                &repeated_changed?
+            );
+            assert!(
+                gone_error.contains("not found"),
+                "a dropped table must be unknown to the planner, got: {gone_error}"
             );
 
             Ok(())

@@ -14,8 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 #![allow(clippy::missing_errors_doc)]
-use async_openai::{Client, error::OpenAIError};
-use reqwest::header::HeaderValue;
+use async_openai::{
+    Client,
+    error::{ApiError, OpenAIError, WrappedError},
+};
+use reqwest::{StatusCode, header::HeaderValue};
 use types::{MessageCreateParams, validate_model_variant};
 
 mod chat;
@@ -63,6 +66,18 @@ static ANTHROPIC_API_BASE: &str = "https://api.anthropic.com/v1";
 pub static DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-6";
 static ANTHROPIC_API_VERSION: &str = "2023-06-01";
 
+/// Reads Anthropic's error envelope from a server error, such as the 529 it answers with while it
+/// is overloaded. `async-openai` reads the envelope of a refusal only, and takes the whole body of
+/// a server error as the message. A body in another shape is left to it.
+fn read_server_error(status: StatusCode, body: &[u8]) -> Option<ApiError> {
+    if !status.is_server_error() {
+        return None;
+    }
+    serde_json::from_slice::<WrappedError>(body)
+        .ok()
+        .map(|wrapped| wrapped.error)
+}
+
 impl Anthropic {
     pub fn new(
         auth: GenericAuthMechanism,
@@ -84,7 +99,7 @@ impl Anthropic {
             );
 
         Ok(Self {
-            client: crate::provider::client_without_retry(cfg)?,
+            client: crate::error_body::client(cfg, read_server_error),
             model: variant,
             model_from_default,
             endpoint_from_default,
@@ -106,7 +121,7 @@ impl Anthropic {
             .config()
             .clone()
             .with_header_value("anthropic-workspace-id", value);
-        self.client = crate::provider::client_without_retry(cfg)?;
+        self.client = crate::error_body::client(cfg, read_server_error);
         Ok(self)
     }
 }
