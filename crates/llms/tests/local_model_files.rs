@@ -350,6 +350,35 @@ async fn a_safetensors_model_refuses_what_it_cannot_serve_as_an_invalid_request(
         .expect("the model answers the next request");
 }
 
+/// No request can succeed, so the model is at fault and not the client: a route counts it
+/// against the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_safetensors_model_without_a_chat_template_is_not_an_invalid_request() {
+    let dir = ModelDir::new();
+    write_safetensors(&dir.path("model.safetensors"));
+    std::fs::write(
+        dir.path("tokenizer_config.json"),
+        r#"{"eos_token": "</s>"}"#,
+    )
+    .expect("writes a config without a template");
+    let model = dir
+        .load("model.safetensors")
+        .await
+        .expect("the model loads");
+
+    let error = model.chat_request(hello(8)).await.err();
+
+    let Some(OpenAIError::ApiError(error)) = error else {
+        panic!("expected an API error, got {error:?}");
+    };
+    assert!(
+        error.message.contains("does not have a chat template"),
+        "{}",
+        error.message
+    );
+    assert_eq!(ApiErrorKind::of(&error), None);
+}
+
 fn hello(limit: u32) -> CreateChatCompletionRequest {
     asking("Hello", limit)
 }

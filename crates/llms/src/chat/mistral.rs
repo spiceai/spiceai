@@ -1164,9 +1164,16 @@ impl Chat for MistralLlama {
 /// How mistral.rs starts its refusal of a prompt longer than the model's context.
 const PROMPT_TOO_LONG: &str = "Prompt sequence length is greater than ";
 
-/// The error of a request mistral.rs refuses. Its advice for a prompt that is too long names a
-/// setting Spice does not have.
+/// How mistral.rs starts its refusal of every request to a model that cannot chat.
+const CANNOT_CHAT: [&str; 2] = [
+    "Received messages for a model which does not have a chat template",
+    "Received a request incompatible for this model's category",
+];
+
+/// The error of a request mistral.rs refuses: an invalid request, unless the model refuses every
+/// request. Its advice for a prompt that is too long names a setting Spice does not have.
 fn refused(message: &str) -> OpenAIError {
+    let request_at_fault = !CANNOT_CHAT.iter().any(|start| message.starts_with(start));
     let limit = message
         .strip_prefix(PROMPT_TOO_LONG)
         .and_then(|rest| rest.split(',').next());
@@ -1179,7 +1186,7 @@ fn refused(message: &str) -> OpenAIError {
                 )
             },
         ),
-        r#type: Some(ApiErrorKind::InvalidRequest.error_type().to_string()),
+        r#type: request_at_fault.then(|| ApiErrorKind::InvalidRequest.error_type().to_string()),
         param: None,
         code: None,
     })
