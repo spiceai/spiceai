@@ -27,7 +27,7 @@ use async_openai::error::ApiError;
 use reqwest::StatusCode;
 use serde::Deserialize;
 
-use crate::error_body::error_type;
+use crate::error_body::{error_type, read_refusal};
 
 /// The error body that xAI returns for a refused request.
 #[derive(Debug, Deserialize)]
@@ -50,11 +50,13 @@ impl XaiErrorBody {
     }
 }
 
-/// Reads an xAI error body. A body in another shape is left for `async-openai` to read.
+/// Reads an xAI error body, or a refusal in any other shape, such as a proxy's plain text, which
+/// keeps its status too.
 pub(super) fn read_error(status: StatusCode, body: &[u8]) -> Option<ApiError> {
     serde_json::from_slice::<XaiErrorBody>(body)
         .ok()
         .map(|xai| xai.into_api_error(status))
+        .or_else(|| read_refusal(status, body))
 }
 
 #[cfg(test)]

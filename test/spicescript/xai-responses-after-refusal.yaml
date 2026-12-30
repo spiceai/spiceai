@@ -7,8 +7,9 @@ description: >
   accepted, so xAI bills no more of them. Of two models, one whose checks xAI
   goes on refusing stays unavailable on `/v1/responses` alone, is not listed as
   supporting it, and is not registered or checked after it leaves the Spicepod.
-  A check answered with a success Spice cannot read, which xAI bills, is not
-  repeated. In a cluster only the scheduler, which serves `/v1/responses`,
+  A refusal in plain text, as a proxy sends, is checked again too. A check
+  answered with a success Spice cannot read, which xAI bills, is not repeated,
+  whether it is the first check or a later one. In a cluster only the scheduler, which serves `/v1/responses`,
   repeats a check.
   The server stands in for `api.x.ai` behind an HTTPS proxy; `spiced` trusts its
   certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
@@ -49,15 +50,16 @@ sources:
         TLS.load_cert_chain('/tmp/xai.pem')
         # The API key names an instance's folder. The Responses API refuses a model until the
         # folder holds accept-<model>, and lists each check of a model in the file `checks`.
-        MODELS = ('grok-first', 'grok-second', 'grok-unreadable')
+        MODELS = ('grok-first', 'grok-second', 'grok-unreadable', 'grok-garbled')
         USAGE = {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
             def log_message(self, *args): pass
             def answer(self, status, body):
-                body = json.dumps(body).encode()
+                text = isinstance(body, str)
+                body = (body if text else json.dumps(body)).encode()
                 self.send_response(status)
-                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Type', 'text/plain' if text else 'application/json')
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -83,8 +85,10 @@ sources:
                 refused = name != 'grok-unreadable' and not os.path.exists(f'{folder}/accept-{name}')
                 if req['input'] == 'ping':
                     with open(f'{folder}/checks', 'a') as f: f.write(f"{name} {'refused' if refused else 'accepted'}\n")
+                # A proxy in front of xAI refuses in plain text.
+                if refused and name == 'grok-first': return self.answer(429, 'Too many requests')
                 if refused: return self.answer(429, {'code': 'resource-exhausted', 'error': 'Too many requests for team PROBE'})
-                if name == 'grok-unreadable': return self.answer(200, {'id': 1})
+                if name in ('grok-unreadable', 'grok-garbled'): return self.answer(200, {'id': 1})
                 self.answer(200, {'id': 'r', 'object': 'response', 'created_at': 1, 'status': 'completed', 'model': name, 'output': [
                     {'type': 'message', 'id': 'm', 'status': 'completed', 'role': 'assistant',
                      'content': [{'type': 'output_text', 'text': f'response of {name}', 'annotations': []}]}],
@@ -114,6 +118,7 @@ spicepod:
     - { from: 'xai:grok-first', name: first, params: { xai_api_key: '${sources.xai.namespace}' } }
     - { from: 'xai:grok-second', name: second, params: { xai_api_key: '${sources.xai.namespace}' } }
     - { from: 'xai:grok-unreadable', name: unreadable, params: { xai_api_key: '${sources.xai.namespace}' } }
+    - { from: 'xai:grok-garbled', name: garbled, params: { xai_api_key: '${sources.xai.namespace}' } }
 
 steps:
   # Refused on the Responses API alone, the models are ready and serve chat.
@@ -132,10 +137,11 @@ steps:
     expect: { status: 503, body-contains: "model 'first' is unavailable via /v1/responses" }
   - assert-log:
       contains:
-        - "Failed to load the Responses API endpoint for model 'first', so the model is not available on `/v1/responses`\\. Cause: .*Too many requests for team PROBE"
+        - "Failed to load the Responses API endpoint for model 'first', so the model is not available on `/v1/responses`\\. Cause: .*Too many requests"
+        - "Failed to load the Responses API endpoint for model 'second', so the model is not available on `/v1/responses`\\. Cause: .*Too many requests for team PROBE"
 
   # xAI accepts the first model's next check: it answers, without a restart.
-  - source-exec: { xai: 'touch /tmp/${sources.xai.namespace}/accept-grok-first' }
+  - source-exec: { xai: 'touch /tmp/${sources.xai.namespace}/accept-grok-first /tmp/${sources.xai.namespace}/accept-grok-garbled' }
   - http: *respond
     expect: { status: 200, json: [{ pointer: /output/0/content/0/text, equals: response of grok-first }] }
     eventually: 60s
@@ -182,10 +188,22 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "second", "input": "Hello?"}'
     expect: { status: 404 }
-  # Each node checked it once, when it loaded the model.
+  # The scheduler repeated the garbled model's check until its first unreadable answer.
+  - source-query: { xai: 'grep -c "garbled accepted" /tmp/${sources.xai.namespace}/checks' }
+    expect: { rows: [['1']] }
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "garbled", "input": "Hello?"}'
+    expect: { status: 503, body-contains: "model 'garbled' is unavailable via /v1/responses" }
+  # Each node checked this model once, when it loaded it.
   - source-query: { xai: 'grep -c unreadable /tmp/${sources.xai.namespace}/checks' }
     expect: { rows: [['1']] }
-    only: single
+    cluster: false
   - source-query: { xai: 'grep -c unreadable /tmp/${sources.xai.namespace}/checks' }
     expect: { rows: [['2']] }
-    only: cluster
+    cluster: true
+  # The checks back off: without the waits between them, there would be thousands.
+  - source-query: { xai: "[ $(grep -c '^grok-second refused$' /tmp/${sources.xai.namespace}/checks) -le 20 ] && echo spaced" }
+    expect: { rows: [[spaced]] }
