@@ -10470,6 +10470,21 @@ mod tests {
         );
     }
 
+    /// Scans a local Parquet file through `DataFusion`, the reader path a file or
+    /// object-store dataset takes.
+    async fn scan_parquet_file(
+        path: &std::path::Path,
+    ) -> datafusion::error::Result<Vec<RecordBatch>> {
+        datafusion::execution::context::SessionContext::new()
+            .read_parquet(
+                path.to_str().expect("a UTF-8 path"),
+                datafusion::prelude::ParquetReadOptions::default(),
+            )
+            .await?
+            .collect()
+            .await
+    }
+
     /// A Parquet dictionary page whose header declares more values than its body can
     /// hold is a scan error, raised before the reader sizes the dictionary to that
     /// count, and an honest dictionary page still reads.
@@ -10482,25 +10497,12 @@ mod tests {
     /// `DataFusion` Parquet scan, the reader path a file or object-store dataset takes.
     #[tokio::test]
     async fn a_dictionary_page_declaring_more_values_than_its_body_holds_is_an_error() {
-        use datafusion::execution::context::SessionContext;
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::parquet::basic::Compression;
         use datafusion::parquet::file::properties::WriterProperties;
         use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
-        use datafusion::prelude::ParquetReadOptions;
 
         const VALUES: [i64; 5] = [10, 20, 10, 30, 20];
-
-        async fn scan(path: &std::path::Path) -> datafusion::error::Result<Vec<RecordBatch>> {
-            SessionContext::new()
-                .read_parquet(
-                    path.to_str().expect("a UTF-8 path"),
-                    ParquetReadOptions::default(),
-                )
-                .await?
-                .collect()
-                .await
-        }
 
         let schema = Arc::new(arrow::datatypes::Schema::new(vec![
             arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
@@ -10548,7 +10550,7 @@ mod tests {
         std::fs::write(&honest_path, &file).expect("writes the honest file");
         std::fs::write(&over_capacity_path, &over_capacity).expect("writes the patched file");
 
-        let batches = scan(&honest_path).await.expect("scans the honest file");
+        let batches = scan_parquet_file(&honest_path).await.expect("scans the honest file");
         let read: Vec<i64> = batches
             .iter()
             .flat_map(|batch| {
@@ -10566,12 +10568,109 @@ mod tests {
             "the honest dictionary page has to read back unchanged"
         );
 
-        let Err(error) = scan(&over_capacity_path).await else {
+        let Err(error) = scan_parquet_file(&over_capacity_path).await else {
             panic!("a dictionary page declaring 4 values in 24 bytes was decoded");
         };
         assert!(
             error.to_string().contains(
                 "Dictionary page declares 4 values but its 24 bytes can hold at most 3 INT64 values"
+            ),
+            "the scan failed, but not on the dictionary bound: {error}"
+        );
+    }
+
+    /// A Parquet file with a zero-width fixed binary column scans back its rows, and a
+    /// dictionary page that declares a second value for that column is a scan error.
+    ///
+    /// The Arrow writer dictionary-encodes such a column as one value, the empty byte
+    /// string, in a page of 0 bytes. The dictionary bound of the `spiceai/arrow-rs`
+    /// fork divides a page's bytes by the value width, so it has a rule of its own for
+    /// a width of 0: at most one value. Without that rule every scan of such a file
+    /// fails on the bound.
+    #[tokio::test]
+    async fn a_zero_width_fixed_binary_dictionary_reads_back_and_holds_one_value() {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::basic::Compression;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+            arrow::datatypes::Field::new(
+                "tag",
+                arrow::datatypes::DataType::FixedSizeBinary(0),
+                true,
+            ),
+        ]));
+        let tags = arrow::array::FixedSizeBinaryArray::try_new_with_len(
+            0,
+            arrow::buffer::Buffer::from(Vec::<u8>::new()),
+            Some(arrow::buffer::NullBuffer::from(vec![true, false, true])),
+            3,
+        )
+        .expect("builds a zero-width column");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])),
+                Arc::new(tags),
+            ],
+        )
+        .expect("builds a batch");
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(properties))
+            .expect("parquet writer");
+        writer.write(&batch).expect("writes the batch");
+        writer.close().expect("closes the file");
+
+        let reader =
+            SerializedFileReader::new(bytes::Bytes::from(file.clone())).expect("reads the footer");
+        let dictionary_offset = reader
+            .metadata()
+            .row_group(0)
+            .column(1)
+            .dictionary_page_offset()
+            .expect("the zero-width column is dictionary-encoded");
+        let dictionary_offset = usize::try_from(dictionary_offset).expect("a file offset");
+
+        // `num_values` in the compact Thrift dictionary page header, as in the test
+        // above: 0x02 is the zigzag varint for 1, and 0x04 declares 2.
+        let num_values_at = file[dictionary_offset..]
+            .windows(3)
+            .position(|bytes| bytes[0] & 0x0F == 0x0C && bytes[1..] == [0x15, 0x02])
+            .map(|at| dictionary_offset + at + 2)
+            .expect("the dictionary page header declares 1 value");
+        let mut two_values = file.clone();
+        two_values[num_values_at] = 0x04;
+
+        let dir = tempfile::tempdir().expect("creates a temporary directory");
+        let honest_path = dir.path().join("honest.parquet");
+        let two_values_path = dir.path().join("two_values.parquet");
+        std::fs::write(&honest_path, &file).expect("writes the honest file");
+        std::fs::write(&two_values_path, &two_values).expect("writes the patched file");
+
+        let batches = scan_parquet_file(&honest_path)
+            .await
+            .expect("scans the zero-width column");
+        let read = arrow::compute::concat_batches(&schema, &batches)
+            .expect("the scan returns the written schema");
+        assert_eq!(
+            read.columns(),
+            batch.columns(),
+            "the ids and the NULL in the zero-width column have to read back unchanged"
+        );
+
+        let Err(error) = scan_parquet_file(&two_values_path).await else {
+            panic!("a zero-width dictionary page declaring 2 values was decoded");
+        };
+        assert!(
+            error.to_string().contains(
+                "Dictionary page declares 2 values but its 0 bytes can hold at most 1 \
+                 FIXED_LEN_BYTE_ARRAY values"
             ),
             "the scan failed, but not on the dictionary bound: {error}"
         );
