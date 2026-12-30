@@ -21,7 +21,7 @@ pub mod metadata;
 pub mod text;
 
 use futures::{StreamExt, future, stream::BoxStream};
-use object_store::{ObjectMeta, ObjectStore, path::Path};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path};
 use regex::Regex;
 use snafu::ResultExt;
 use url::Url;
@@ -38,6 +38,9 @@ pub(crate) struct ObjectStoreContext {
     /// Whether an object listed under the prefix itself is a folder marker, the S3 key `notes/`,
     /// which is listed as `notes`. Reading it would read another object of that name.
     skip_prefix: bool,
+
+    /// Whether the store lists folder markers without the slash that tells them from files.
+    lists_markers: bool,
 }
 
 /// Which of the objects below the prefix a scan reads. [`ObjectStore::list`] does not filter
@@ -64,6 +67,7 @@ impl ObjectStoreContext {
             selection,
             // A local path without a slash at its end can be a file.
             skip_prefix: url.path().ends_with('/') || url.scheme() != "file",
+            lists_markers: !matches!(url.scheme(), "file" | "ftp" | "sftp"),
         })
     }
 
@@ -77,18 +81,34 @@ impl ObjectStoreContext {
     }
 
     /// The objects of `listed` that a scan reads. S3 lists the folder marker `a.txt/` as `a.txt`,
-    /// after an object of that name, so a location that comes again is left out.
+    /// so an empty object is looked up, and a location is read once.
     fn select(
         &self,
         listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let ctx = self.clone();
+        let store = Arc::clone(&self.store);
+        let lists_markers = self.lists_markers;
         let mut seen = HashSet::new();
         listed
             .filter(move |meta| {
                 future::ready(meta.as_ref().map_or(true, |meta| {
                     ctx.in_scan(meta) && seen.insert(meta.location.clone())
                 }))
+            })
+            .filter_map(move |meta| {
+                let store = Arc::clone(&store);
+                async move {
+                    match meta {
+                        Ok(meta) if lists_markers && meta.size == 0 => {
+                            match store.head(&meta.location).await {
+                                Err(object_store::Error::NotFound { .. }) => None,
+                                found => Some(found),
+                            }
+                        }
+                        meta => Some(meta),
+                    }
+                }
             })
             .boxed()
     }
@@ -119,9 +139,16 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
         "ftp" | "sftp" => {
             // `Path` refuses the empty segment of `sftp://host//folder`.
             let path: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
-            Ok(PathBuf::from(
-                Path::from_url_path(path.join("/"))?.to_string(),
-            ))
+            let path = Path::from_url_path(path.join("/"))?;
+            // The FTP and SFTP stores percent-encode the names they list, and then ask the
+            // server for the encoded name, which can be another file's.
+            if Path::from(path.as_ref()) != path {
+                return Err(format!(
+                    "Spice cannot read '/{path}' over FTP or SFTP, because the name holds a character it percent-encodes. Use a folder or file name of letters, digits, spaces, '-', '_' and '.'"
+                )
+                .into());
+            }
+            Ok(PathBuf::from(path.to_string()))
         }
         _ => {
             let (_, obj_prefix) = object_store::parse_url(url)?;
@@ -151,18 +178,13 @@ fn parse_prefix_and_selection(
             .strip_suffix(filename.as_ref())
             .unwrap_or_default()
             .to_string();
-        // The FTP and SFTP stores percent-encode the names they list.
-        let file = match url.scheme() {
-            "ftp" | "sftp" => Path::from(prefix.as_str()),
-            _ => object_path(&prefix),
-        };
-        return Ok((folder, Selection::Object(file)));
+        return Ok((folder, Selection::Object(object_path(&prefix))));
     }
     let Some(extension) = extension else {
         return Ok((prefix, Selection::All));
     };
 
-    let regex = format!(r"^.*\{extension}$");
+    let regex = format!(r"^.*{}$", regex::escape(&extension));
     if regex.len() > MAX_REGEX_LENGTH {
         return Err(format!(
             "Regex pattern too long ({} chars). Maximum allowed: {MAX_REGEX_LENGTH}",
@@ -211,9 +233,17 @@ mod tests {
             expected("path/to/", "object path/to/file.txt")
         );
         assert_eq!(
-            select("sftp://host/a%20b/50%25.txt", None),
-            expected("a b/", "object a b/50%25.txt")
+            select("sftp://host/a%20b/m.txt", None),
+            expected("a b/", "object a b/m.txt")
         );
+        assert_eq!(
+            select("file:///tmp/", Some(".csv.gz")),
+            expected("tmp", r"name ^.*\.csv\.gz$")
+        );
+        for url in ["sftp://host/a%23b/", "ftp://host/50%25.txt"] {
+            let error = get_prefix(&Url::parse(url).expect("valid url")).expect_err(url);
+            assert!(error.to_string().contains("over FTP or SFTP"), "{error}");
+        }
         assert_eq!(select("sftp://host//a//b/", None), expected("a/b", "all"));
         assert_eq!(
             select(
@@ -228,7 +258,6 @@ mod tests {
     async fn lists_below_the_folder_the_url_names() {
         use super::*;
         use futures::TryStreamExt;
-        use object_store::ObjectStoreExt;
 
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         for location in [
@@ -280,8 +309,21 @@ mod tests {
             ),
             ("s3://bucket/d/n.txt", &["d/n.txt", "d/n.txt/"], "d/n.txt"),
             ("s3://bucket/d/", &["d/", "d/n.txt", "d/n.txt/"], "d/n.txt"),
+            // In the other order, and beside a marker without a file.
+            (
+                "s3://bucket/d.v1/",
+                &["d.v1/m.txt/", "d.v1/n.txt/", "d.v1/n.txt"],
+                "d.v1/n.txt",
+            ),
         ] {
             let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            for key in keys.iter().filter(|key| !key.ends_with('/')) {
+                let bytes = vec![b'x'; 7].into();
+                store
+                    .put(&meta(key).location, bytes)
+                    .await
+                    .expect("written");
+            }
             let listed: Vec<_> = keys.iter().map(|key| Ok(meta(key))).collect();
             let url = Url::parse(url).expect("valid url");
             let ctx =
@@ -291,7 +333,11 @@ mod tests {
                 .try_collect()
                 .await
                 .expect("lists");
-            assert_eq!(found, [meta(expected)], "{url}");
+            let found: Vec<_> = found
+                .iter()
+                .map(|meta| (meta.location.as_ref(), meta.size))
+                .collect();
+            assert_eq!(found, [(expected, 7)], "{url}");
         }
     }
 

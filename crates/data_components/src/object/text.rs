@@ -117,7 +117,7 @@ impl ObjectStoreTextTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Vec<ObjectMeta>> {
-        let mut object_stream = self.ctx.list().chunks(128);
+        let mut object_stream = self.ctx.list().ready_chunks(128);
 
         let mut all_metas = Vec::new();
 
