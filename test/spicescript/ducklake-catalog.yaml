@@ -164,6 +164,9 @@ steps:
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `CLONE` is not supported in a DuckLake catalog"
   - query: CREATE SCHEMA rw.copied WITH (location = 's3://elsewhere/')
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `WITH (...)` is not supported in a DuckLake catalog"
+  # One name, not schema `copied` of catalog `rw`.
+  - query: CREATE SCHEMA "rw.copied"
+    expect-error: a dot inside a quoted name is not supported in a DuckLake catalog
   - query: CREATE TEMPORARY SCHEMA rw.copied
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `TEMPORARY` is not supported in a DuckLake catalog"
   - query: CREATE VOLATILE SCHEMA rw.copied

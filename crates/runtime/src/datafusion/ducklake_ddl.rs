@@ -39,13 +39,15 @@ use datafusion::sql::sqlparser::ast::{
     ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, ExactNumberInfo, ObjectType,
     SchemaName, Statement as SqlStatement, TimezoneInfo,
 };
-use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use datafusion_ddl::{
     CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
     ddl_output_schema, parse_qualified_schema_name,
 };
+
+use runtime_datafusion::url_table::DynamicUrlCatalogProvider;
 
 use super::SPICE_DEFAULT_CATALOG;
 use super::composed_catalog::ComposedCatalogProvider;
@@ -61,9 +63,20 @@ fn ducklake_provider(provider: &dyn CatalogProvider) -> Option<&DuckLakeCatalogP
     if let Some(refreshing) = provider.downcast_ref::<RefreshingCatalogProvider>() {
         return ducklake_provider(refreshing.inner_catalog());
     }
+    if let Some(with_urls) = provider.downcast_ref::<DynamicUrlCatalogProvider>() {
+        return ducklake_provider(with_urls.inner().as_ref());
+    }
     provider
         .downcast_ref::<ComposedCatalogProvider>()
         .and_then(|composed| ducklake_provider(composed.external().as_ref()))
+}
+
+/// Whether Spice keeps tables of its own in schemas of `provider`.
+fn has_internal_schemas(provider: &dyn CatalogProvider) -> bool {
+    match provider.downcast_ref::<DynamicUrlCatalogProvider>() {
+        Some(with_urls) => has_internal_schemas(with_urls.inner().as_ref()),
+        None => provider.downcast_ref::<ComposedCatalogProvider>().is_some(),
+    }
 }
 
 /// Whether `plan` is, or holds, a `CREATE` or `DROP` statement on a `DuckLake` catalog.
@@ -98,7 +111,11 @@ pub(super) fn changes_ducklake(plan: &LogicalPlan, catalog_list: &dyn CatalogPro
 /// The first clause of a `CREATE SCHEMA` or `DROP` that a `DuckLake` catalog does not run.
 /// `DataFusion` leaves these out of the plan, so a `CLONE` would create an empty schema, and a
 /// `DROP TABLE ... CASCADE` would leave the views that read the table.
-pub(super) fn unsupported_statement_clause(statement: &SqlStatement, sql: &str) -> Option<String> {
+pub(super) fn unsupported_statement_clause(
+    statement: &SqlStatement,
+    sql: &str,
+    dialect: &str,
+) -> Option<String> {
     let clauses = match statement {
         SqlStatement::CreateSchema {
             schema_name,
@@ -109,8 +126,17 @@ pub(super) fn unsupported_statement_clause(statement: &SqlStatement, sql: &str) 
             default_collate_spec,
             clone,
         } => {
-            if let Some(prefix) = schema_prefix(sql) {
+            if let Some(prefix) = schema_prefix(sql, dialect) {
                 return Some(format!("`{prefix}`"));
+            }
+            // The plan holds the name as one text, in which `"rw.made"` is schema `made` of `rw`.
+            if let SchemaName::Simple(name) = schema_name
+                && name.0.iter().any(|part| {
+                    part.as_ident()
+                        .is_none_or(|ident| ident.value.contains('.'))
+                })
+            {
+                return Some("a dot inside a quoted name".to_string());
             }
             vec![
                 (*or_replace, "`OR REPLACE`"),
@@ -150,8 +176,12 @@ pub(super) fn unsupported_statement_clause(statement: &SqlStatement, sql: &str) 
 
 /// The words between `CREATE` and `SCHEMA` other than `OR REPLACE`, such as `TEMPORARY`. The
 /// parser accepts them and leaves them out of the statement.
-fn schema_prefix(sql: &str) -> Option<String> {
-    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize().ok()?;
+fn schema_prefix(sql: &str, dialect: &str) -> Option<String> {
+    let Some(tokens) = dialect_from_str(dialect)
+        .and_then(|dialect| Tokenizer::new(dialect.as_ref(), sql).tokenize().ok())
+    else {
+        return Some("CREATE SCHEMA".to_string());
+    };
     let words: Vec<&str> = tokens
         .iter()
         .filter_map(|token| match token {
@@ -211,6 +241,18 @@ pub(super) fn refuse_unsupported(
         ))),
         None => Ok(()),
     }
+}
+
+/// # Errors
+/// Returns an error if the prepared statement `plan` changes a `DuckLake` catalog.
+pub(super) fn refuse_prepared(
+    plan: &LogicalPlan,
+    catalog_list: &dyn CatalogProviderList,
+) -> DFResult<()> {
+    if changes_ducklake(plan, catalog_list) {
+        return Err(DataFusionError::Plan(PREPARED.to_string()));
+    }
+    Ok(())
 }
 
 pub(super) const PREPARED: &str =
@@ -391,7 +433,7 @@ impl DuckLakeDdlHandler {
         let catalog = catalog_list
             .catalog(statement.catalog_name())
             .ok_or_else(|| statement.refused("the catalog is no longer loaded"))?;
-        if catalog.downcast_ref::<ComposedCatalogProvider>().is_some()
+        if has_internal_schemas(catalog.as_ref())
             && ComposedCatalogProvider::is_internal_schema(statement.schema_name())
         {
             return Err(statement.refused("Spice keeps its own tables in this schema"));

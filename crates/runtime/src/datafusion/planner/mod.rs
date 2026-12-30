@@ -339,7 +339,11 @@ pub async fn create_logical_plan_from_statement(
             SQLStatement::CreateTable(table) => (Some(table.clone()), None),
             other => (
                 None,
-                super::ducklake_ddl::unsupported_statement_clause(other, sql),
+                super::ducklake_ddl::unsupported_statement_clause(
+                    other,
+                    sql,
+                    session.config().options().sql_parser.dialect.as_ref(),
+                ),
             ),
         },
         _ => (None, None),
