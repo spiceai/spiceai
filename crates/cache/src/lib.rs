@@ -991,7 +991,7 @@ impl TableChangeClock {
     fn readable_from(&self, key: u64, at: std::time::Instant) -> std::time::Instant {
         // A lag too long to add to an instant counts as the longest that can be:
         // falling back to `at` would count it as no lag at all.
-        const LONGEST: std::time::Duration = std::time::Duration::from_hours(876000);
+        const LONGEST: std::time::Duration = std::time::Duration::from_hours(876_000);
         let of_table = self.read_lags.read().get(&key).cloned();
         let lag = of_table.into_iter().flatten().filter_map(|lag| lag()).max();
         lag.and_then(|lag| at.checked_add(lag).or_else(|| at.checked_add(LONGEST)))
@@ -2392,9 +2392,9 @@ mod tests {
                 }
                 assert!(clock.tracked_tables() <= MAX_TRACKED_TABLES);
             };
-        let tables = MAX_TRACKED_TABLES + MAX_TRACKED_TABLES / 2;
+        let tables = (MAX_TRACKED_TABLES + MAX_TRACKED_TABLES / 2) as u64;
         for step in 0..MAX_TRACKED_TABLES * 3 {
-            let name = format!("t{}", next() as usize % tables);
+            let name = format!("t{}", next() % tables);
             let stamp = match next() % 8 {
                 0 => base + Duration::from_secs(3_600),
                 1 => std::time::Instant::now(),
