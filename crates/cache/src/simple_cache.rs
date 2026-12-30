@@ -325,6 +325,10 @@ impl<
     /// Nothing to delay: [`Self::tables_changed_since`] already answers `true`
     /// for every table at every instant.
     fn add_table_read_lag(&self, _table_ref: &TableReference, _lag: crate::ReadLag) {}
+
+    /// Nothing to record, for the reason [`Self::add_table_read_lag`] has nothing
+    /// to delay.
+    fn record_change_of_every_table(&self, _at: std::time::Instant) {}
 }
 
 #[cfg(test)]

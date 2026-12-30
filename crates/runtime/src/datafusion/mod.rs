@@ -2569,6 +2569,9 @@ impl DataFusion {
             crate::opentelemetry_profiles::publish_no_samples_written(&dataset_table_ref);
         }
 
+        // The catalog shows the dataset now: a search of every dataset cached
+        // before this did not discover it.
+        self.caching.record_table_set_change();
         Ok(is_ready)
     }
 
@@ -3464,6 +3467,9 @@ impl DataFusion {
             .register_table(name.clone(), provider)
             .map_err(find_datafusion_root)
             .context(UnableToRegisterTableToDataFusionSnafu)?;
+        // What a search of every dataset finds under this name changed with the
+        // provider.
+        self.caching.record_table_set_change();
         Ok(())
     }
 
@@ -4441,13 +4447,16 @@ impl DataFusion {
     }
 
     async fn deregister_drained_table(&self, dataset_name: &TableReference) -> Result<()> {
-        if self.ctx.table_exist(dataset_name.clone()).unwrap_or(false)
-            && let Err(e) = self.ctx.deregister_table(dataset_name.clone())
-        {
-            return UnableToDeleteTableSnafu {
-                reason: e.to_string(),
+        if self.ctx.table_exist(dataset_name.clone()).unwrap_or(false) {
+            if let Err(e) = self.ctx.deregister_table(dataset_name.clone()) {
+                return UnableToDeleteTableSnafu {
+                    reason: e.to_string(),
+                }
+                .fail();
             }
-            .fail();
+            // The table left the catalog: a search of every dataset cached before
+            // this may hold its rows under another table's entry, or none of its.
+            self.caching.record_table_set_change();
         }
 
         let resolved = resolve_table_reference(dataset_name.clone());
