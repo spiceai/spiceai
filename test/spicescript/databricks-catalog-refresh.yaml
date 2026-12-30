@@ -7,16 +7,17 @@ description: >
   removes dropped ones, rebuilds a table created again with another column, and
   registers a table whose schema the warehouse could not read before. While
   Databricks refuses the listing, the catalog keeps its tables, still answers,
-  and says why in the log; a listing request that gets no answer only delays the
-  refresh. A second catalog on the same workspace, token and warehouse, whose
+  and says why in the log; a listing request that gets no answer is sent again
+  within the same refresh. A second catalog on the same workspace, token and warehouse, whose
   schema and table have the same names, keeps its own rows throughout. The
   warehouse speaks only HTTPS, so `spiced` trusts the test CA through
   `SSL_CERT_FILE`, which it reads on Linux.
 
 sources:
-  # A Databricks workspace: Unity Catalog and one SQL warehouse. `main` changes when
-  # /tmp/changed exists, listing requests are refused while /tmp/refuse does, and the next one
-  # for `main.sales` is never answered when /tmp/stall does.
+  # A Databricks workspace: Unity Catalog and one SQL warehouse. Each instance has a token of its
+  # own, NS, and state of its own: `main` changes when /tmp/NS.changed exists, listing requests are
+  # refused while /tmp/NS.refuse does, and the next one for `main.sales` is never answered when
+  # /tmp/NS.stall does.
   # https://docs.databricks.com/api/workspace/tables/list
   # https://docs.databricks.com/api/workspace/statementexecution/executestatement
   workspace:
@@ -94,24 +95,25 @@ sources:
 
         ID_NAME = {"id": "BIGINT", "name": "STRING"}
         WITH_TOTAL = {**ID_NAME, "total": "BIGINT"}
-        # Each row is a result chunk of its own. A name has eight characters, for ROW below.
+        # A table's ID, columns and rows; the warehouse cannot read one without rows. Each row is a result
+        # chunk of its own. A name has eight characters, for ROW below.
         BEFORE = {
-            "main.sales.orders": (ID_NAME, [(1, "order--1"), (2, "order--2"), (3, "order--3")]),
-            "main.sales.dropped": (ID_NAME, [(10, "dropped-")]),
-            "main.sales.unreadable": (None, []),
-            "main.sales.hidden": (ID_NAME, [(11, "hidden--")]),
-            "main.old.last": (ID_NAME, [(12, "last----")]),
-            "main.other.unlisted": (ID_NAME, [(13, "unlisted")]),
-            "eu.sales.orders": (ID_NAME, [(100, "eu-order")]),
+            "main.sales.orders": ("orders-1", ID_NAME, [(1, "order--1"), (2, "order--2"), (3, "order--3")]),
+            "main.sales.dropped": ("dropped", ID_NAME, [(10, "dropped-")]),
+            "main.sales.unreadable": ("unreadable", ID_NAME, None),
+            "main.sales.hidden": ("hidden", ID_NAME, [(11, "hidden--")]),
+            "main.old.last": ("last", ID_NAME, [(12, "last----")]),
+            "main.other.unlisted": ("unlisted", ID_NAME, [(13, "unlisted")]),
+            "eu.sales.orders": ("eu-orders", ID_NAME, [(100, "eu-order")]),
         }
         AFTER = {
-            "main.sales.orders": (WITH_TOTAL, [(1, "order--1", 950), (4, "order--4", 9007199254740993)]),
-            "main.sales.created": (ID_NAME, [(20, "created-")]),
-            "main.sales.unreadable": (ID_NAME, [(21, "readable")]),
-            "main.sales.hidden": (ID_NAME, [(11, "hidden--")]),
-            "main.new.first": (ID_NAME, [(30, "first---")]),
-            "main.other.unlisted": (ID_NAME, [(13, "unlisted")]),
-            "eu.sales.orders": (ID_NAME, [(100, "eu-order")]),
+            "main.sales.orders": ("orders-2", WITH_TOTAL, [(1, "order--1", 950), (4, "order--4", 9007199254740993)]),
+            "main.sales.created": ("created", ID_NAME, [(20, "created-")]),
+            "main.sales.unreadable": ("unreadable", ID_NAME, [(21, "readable")]),
+            "main.sales.hidden": BEFORE["main.sales.hidden"],
+            "main.new.first": ("first", ID_NAME, [(30, "first---")]),
+            "main.other.unlisted": BEFORE["main.other.unlisted"],
+            "eu.sales.orders": BEFORE["eu.sales.orders"],
         }
 
         # Arrow IPC streams that pyarrow 27 wrote, each of one row whose values are placeholders of the
@@ -126,11 +128,11 @@ sources:
             stream = stream.replace(b"NAMENAME", row[1].encode())
             return stream.replace(struct.pack("<q", 0x2233445566778899), struct.pack("<q", row[-1])) if len(row) == 3 else stream
 
-        def tables():
-            return AFTER if os.path.exists("/tmp/changed") else BEFORE
+        def tables(ns):
+            return AFTER if os.path.exists(f"/tmp/{ns}.changed") else BEFORE
 
-        def log(name, line):
-            with open(f"/tmp/{name}.log", "a") as file:
+        def log(ns, line):
+            with open(f"/tmp/{ns}.log", "a") as file:
                 file.write(line + "\n")
 
         class Handler(BaseHTTPRequestHandler):
@@ -146,9 +148,9 @@ sources:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def link(self, table, columns, index):
-                rows = tables()[table][1]
-                path = f"{table}/{','.join(columns)}"
+            def link(self, ns, table, columns, index):
+                rows = tables(ns)[table][2]
+                path = f"{ns}/{table}/{','.join(columns)}"
                 link = {"chunk_index": index, "row_offset": index, "row_count": 1,
                         "external_link": f"https://{self.headers['Host']}/chunk/{path}/{index}"}
                 if index + 1 < len(rows):
@@ -161,48 +163,54 @@ sources:
                 path, query = unquote(url.path), {name: values[0] for name, values in parse_qs(url.query).items()}
                 # A chunk's link is signed, so it comes without the token.
                 if path.startswith("/chunk/"):
-                    table, columns, index = path.removeprefix("/chunk/").split("/")
-                    return self.answer(200, chunk(tuple(columns.split(",")), tables()[table][1][int(index)]))
-                if self.headers["Authorization"] != "Bearer test":
+                    ns, table, columns, index = path.removeprefix("/chunk/").split("/")
+                    return self.answer(200, chunk(tuple(columns.split(",")), tables(ns)[table][2][int(index)]))
+                ns = self.headers["Authorization"].removeprefix("Bearer ")
+                if not re.fullmatch(r"\w+", ns):
                     return self.answer(401, {"error_code": "UNAUTHENTICATED", "message": "Invalid token"})
                 if path.startswith("/api/2.0/sql/statements/next/"):
-                    table, columns, index = path.removeprefix("/api/2.0/sql/statements/next/").split("/")
-                    return self.answer(200, self.link(table, columns.split(","), int(index)))
+                    _, table, columns, index = path.removeprefix("/api/2.0/sql/statements/next/").split("/")
+                    return self.answer(200, self.link(ns, table, columns.split(","), int(index)))
                 api = path.removeprefix("/api/2.1/unity-catalog/")
                 if api.startswith("effective-permissions/table/"):
                     return self.answer(200, {"privilege_assignments": [{"principal": "spice", "privileges": [{"privilege": "SELECT"}]}]})
                 if api not in ("schemas", "tables"):
                     return self.answer(404, {"error_code": "ENDPOINT_NOT_FOUND", "message": path})
-                if os.path.exists("/tmp/refuse"):
-                    log("refused", api)
+                if os.path.exists(f"/tmp/{ns}.refuse"):
                     return self.answer(403, {"error_code": "PERMISSION_DENIED", "message": "User does not have USE CATALOG"})
                 catalog = query["catalog_name"]
+                changed = catalog == "main" and os.path.exists(f"/tmp/{ns}.changed")
                 if api == "schemas":
-                    names = sorted({table.split(".")[1] for table in tables() if table.startswith(catalog + ".")})
+                    if changed:
+                        log(ns, "schemas listed")
+                    names = sorted({table.split(".")[1] for table in tables(ns) if table.startswith(catalog + ".")})
                     return self.answer(200, {"schemas": [{"name": name, "catalog_name": catalog} for name in names]})
                 schema = f"{catalog}.{query['schema_name']}"
-                if schema == "main.sales" and os.path.exists("/tmp/stall"):
-                    os.remove("/tmp/stall")
-                    log("stalled", schema)
+                if schema == "main.sales" and os.path.exists(f"/tmp/{ns}.stall"):
+                    os.remove(f"/tmp/{ns}.stall")
+                    log(ns, "sales unanswered")
                     time.sleep(120)
                     self.close_connection = True
                     return
+                if changed and schema == "main.sales":
+                    log(ns, "sales listed")
                 listed = []
-                for table, (columns, _) in tables().items():
+                for table, (id, columns, _) in tables(ns).items():
                     if table.rpartition(".")[0] == schema:
                         listed.append({
                             "name": table.split(".")[2], "catalog_name": catalog, "schema_name": query["schema_name"],
-                            "table_type": "MANAGED", "data_source_format": "DELTA", "table_id": f"{table}-{len(columns or [])}",
-                            "columns": [{"name": name, "type_text": type.lower(), "type_name": type, "position": i, "nullable": True}
-                                        for i, (name, type) in enumerate((columns or ID_NAME).items())],
+                            "table_type": "MANAGED", "data_source_format": "DELTA", "table_id": id,
+                            "columns": [{"name": name, "type_text": type.lower(), "type_name": {"BIGINT": "LONG"}.get(type, type), "position": i, "nullable": True}
+                                        for i, (name, type) in enumerate(columns.items())],
                         })
                 self.answer(200, {"tables": listed})
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if self.headers["Authorization"] != "Bearer test" or request["warehouse_id"] != "warehouse":
-                    return self.answer(403, {"error_code": "PERMISSION_DENIED", "message": "Not your warehouse"})
-                sql = request["statement"]
+                ns, sql = self.headers["Authorization"].removeprefix("Bearer "), request["statement"]
+                if self.path != "/api/2.0/sql/statements/" or request["warehouse_id"] != "warehouse":
+                    return self.answer(404, {"error_code": "NOT_FOUND", "message": f"{self.path}: {request['warehouse_id']}"})
+                delivery = (request["disposition"], request["format"])
 
                 def failed(message):
                     self.answer(200, {"statement_id": "s", "status": {"state": "FAILED", "error": {"error_code": "BAD_REQUEST", "message": message}}})
@@ -210,23 +218,33 @@ sources:
                 def succeeded(result):
                     self.answer(200, {"statement_id": "s", "status": {"state": "SUCCEEDED"}, "result": result})
 
-                if "information_schema.columns" in sql:
-                    table = ".".join(re.search(rf"c\.table_{part} = '([^']*)'", sql)[1] for part in ("catalog", "schema", "name"))
+                name = r"`?(\w+)`?\.`?(\w+)`?\.`?(\w+)`?"
+                select = re.fullmatch(rf"SELECT ([\w`., ]+) FROM {name}", sql)
+                describe = re.fullmatch(rf"DESCRIBE (?:TABLE|DETAIL) {name}", sql)
+                if select:
+                    table, wanted = ".".join(select.groups()[1:]), ("EXTERNAL_LINKS", "ARROW_STREAM")
+                elif describe:
+                    table, wanted = ".".join(describe.groups()), ("INLINE", "JSON_ARRAY")
+                elif " FROM information_schema.columns c " in sql:
+                    table = ".".join(re.search(rf"c\.table_{part} = '(\w+)'", sql)[1] for part in ("catalog", "schema", "name"))
+                    wanted = ("INLINE", "JSON_ARRAY")
                 else:
-                    table = ".".join(re.search(r"(?:FROM|TABLE|DETAIL) `?(\w+)`?\.`?(\w+)`?\.`?(\w+)`?", sql).groups())
-                columns = tables().get(table, (None,))[0]
-                if columns is None:
+                    return failed(f"This stand-in cannot run: {sql}")
+                if delivery != wanted:
+                    return failed(f"This stand-in cannot send {delivery} for: {sql}")
+                _, columns, rows = tables(ns).get(table, (None, None, None))
+                if rows is None:
                     return failed(f"[TABLE_OR_VIEW_NOT_FOUND] The table or view {table} cannot be found")
-                if "information_schema.columns" in sql:
-                    return succeeded({"data_array": [[name, type, "YES", None, None] for name, type in columns.items()]})
+                if select:
+                    selected = tuple(column.strip().split(".")[-1].strip("`") for column in select[1].split(","))
+                    if selected not in ROW or not set(selected) <= set(columns):
+                        return failed(f"This stand-in cannot run: {sql}")
+                    return succeeded(self.link(ns, table, selected, 0))
                 if sql.startswith("DESCRIBE DETAIL"):
                     return succeeded({"data_array": [["delta", "id", table, None, "", "", "", "[]"]]})
-                # Spice selects either every column or, in the table's order, some of them.
-                selected = tuple(name for name in columns if re.search(rf"\b{name}\b", sql.split(" FROM ")[0]))
-                if not sql.startswith("SELECT ") or selected not in ROW or " WHERE " in sql:
-                    return failed(f"This stand-in cannot run: {sql}")
-                log("queries", table)
-                succeeded(self.link(table, selected, 0))
+                if describe:
+                    return succeeded({"data_array": [[name, type, None] for name, type in columns.items()]})
+                succeeded({"data_array": [[name, type, "YES", None, None] for name, type in columns.items()]})
 
         open("/tmp/cert.pem", "w").write(os.environ["CERTIFICATE"])
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -254,7 +272,7 @@ spicepod:
       params: &workspace
         mode: sql_warehouse
         databricks_endpoint: localhost:${sources.workspace.port.8443}
-        databricks_token: test
+        databricks_token: ${sources.workspace.namespace}
         databricks_sql_warehouse_id: warehouse
     - from: databricks:eu
       name: eu
@@ -271,6 +289,10 @@ steps:
         - [uc, sales, dropped]
         - [uc, old, last]
         - [eu, sales, orders]
+  - query: &schemas >
+      SELECT schema_name FROM information_schema.schemata
+      WHERE catalog_name = 'uc' AND schema_name <> 'information_schema'
+    expect: { rows: [[old], [other], [sales]] }
   - query: &orders SELECT id, name FROM uc.sales.orders
     expect: { rows: &orders-before [['1', order--1], ['2', order--2], ['3', order--3]] }
   - query: &eu SELECT id, name FROM eu.sales.orders
@@ -279,7 +301,7 @@ steps:
     expect-error: "table 'uc.sales.unreadable' not found"
 
   # Databricks refuses the listing: nothing is removed, and both catalogs still answer.
-  - source-exec: { workspace: touch /tmp/refuse }
+  - source-exec: { workspace: "touch /tmp/${sources.workspace.namespace}.refuse" }
   - assert-log: { contains: ["Failed to refresh catalog 'uc'.*403", "Failed to refresh catalog 'eu'.*403"] }
     eventually: 120s
   - query: *tables
@@ -289,8 +311,8 @@ steps:
   - query: *eu
     expect: { rows: *eu-rows }
 
-  # `main` changes. The first listing of `main.sales` after that is never answered.
-  - source-exec: { workspace: touch /tmp/changed /tmp/stall && rm /tmp/refuse }
+  # `main` changes. The first request for the tables of `main.sales` is never answered.
+  - source-exec: { workspace: "touch /tmp/${sources.workspace.namespace}.changed /tmp/${sources.workspace.namespace}.stall && rm /tmp/${sources.workspace.namespace}.refuse" }
   - query: *tables
     expect:
       rows:
@@ -300,8 +322,11 @@ steps:
         - [uc, new, first]
         - [eu, sales, orders]
     eventually: 180s
-  - source-query: { workspace: cat /tmp/stalled.log }
-    expect: { rows: [[main.sales]] }
+  - query: *schemas
+    expect: { rows: [[new], [other], [sales]] }
+  # The unanswered request was repeated before the next refresh listed the schemas again.
+  - source-query: { workspace: "head -n 3 /tmp/${sources.workspace.namespace}.log" }
+    expect: { rows: [[schemas listed], [sales unanswered], [sales listed]] }
   - query: SELECT id, name, total FROM uc.sales.orders
     expect: { rows: [['1', order--1, '950'], ['4', order--4, '9007199254740993']] }
   - query: SELECT id, name FROM uc.sales.created
