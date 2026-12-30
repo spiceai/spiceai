@@ -1,0 +1,32 @@
+name: mysql-avg-probe
+duration: 60s
+description: Discovery only. The average of integers keeps its digits when MySQL computes it.
+sources:
+  src: { kind: mysql }
+variants:
+  federated: {}
+  cayenne: cayenne-file
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-avg-probe
+  datasets:
+    - { from: 'mysql:a', name: a, params: '${sources.src.params}' }
+defaults:
+  compare-variants: true
+  expect: {}
+steps:
+  - source-exec:
+      src: |
+        SET SESSION cte_max_recursion_depth = 100000;
+        CREATE TABLE a (id INT PRIMARY KEY, one INT, d DECIMAL(12, 3), s VARCHAR(20), dt DATE);
+        INSERT INTO a WITH RECURSIVE q (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM q WHERE n < 50000) SELECT n, n = 1, n / 1000, concat('0', n), DATE '2023-12-31' FROM q;
+  - start: {}
+  - query: SELECT avg(one) FROM a
+  - query: SELECT avg(CAST(one AS DOUBLE)) FROM a
+  - query: SELECT id % 3 AS g, avg(one) * 50000 FROM a GROUP BY id % 3
+  - query: SELECT avg(one) OVER () FROM a WHERE id < 50001 LIMIT 1
+  - query: SELECT avg(d) FROM a WHERE id < 4
+  - query: SELECT count(*) FROM a WHERE s = id
+  - query: SELECT id, dt + 1 FROM a WHERE id < 3
+  - query: SELECT id FROM a WHERE nullif(9223372036854775806 + 0 * id, concat('922337203685477580', id)) IS NULL
