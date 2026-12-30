@@ -140,6 +140,8 @@ impl Table {
 
     async fn rebuild_exact_index(&self) {
         let provider = &self.provider;
+        // The first load warms the index in the background, under this lock.
+        let _write_guard = provider.write_lock().lock().await;
         provider.clear_cached_pk_keyset();
         let pk_indices = provider
             .primary_key_indices()
