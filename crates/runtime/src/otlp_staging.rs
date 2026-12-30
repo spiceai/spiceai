@@ -433,7 +433,7 @@ pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
 /// SQL, so the text is one that reads back as `table`: the name as it is displayed when
 /// that does, and with what SQL would fold or split in quotes otherwise. `"Mixed"` stays
 /// the table it is, and is never read as `mixed`, another table.
-fn staged_name(table: &TableReference) -> String {
+pub(crate) fn staged_name(table: &TableReference) -> String {
     let shown = table.to_string();
     if TableReference::parse_str(&shown) == *table {
         shown
