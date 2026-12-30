@@ -131,8 +131,10 @@ use datafusion::physical_plan::limit::LocalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::tree_node::PlanContext;
+use datafusion::physical_plan::union::InterleaveExec;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, StatisticsArgs,
+    ChildrenPropertiesMode, Distribution, ExecutionPlan, ReplaceChildrenOptions, StatisticsArgs,
     StatisticsContext,
 };
 use datafusion_common::JoinSide;
@@ -141,7 +143,7 @@ use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{Column, UnKnownColumn};
 use datafusion_physical_plan::repartition::RepartitionExec;
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 use runtime_datafusion::extension::bytes_processed::BytesProcessedExec;
@@ -665,21 +667,50 @@ impl PhysicalOptimizerRule for CayenneAntiJoinSortMergeRewriter {
         // the plan, so count them once up front (the original plan's join count
         // is the concurrency pressure we are budgeting against).
         let hash_join_count = count_hash_joins(&plan);
-        plan.transform_down(|node| {
-            let Some(hash_join) = node.downcast_ref::<HashJoinExec>() else {
-                return Ok(Transformed::no(node));
-            };
-
-            let Some(sort_merge_join) =
-                try_rewrite_oversized_join(hash_join, config, hash_join_count)?
-            else {
-                return Ok(Transformed::no(node));
-            };
-
-            Ok(Transformed::yes(sort_merge_join))
-        })
-        .data()
+        // Each node's data says whether a plan above it relies on its partitioning.
+        PlanContext::<bool>::new_default(plan)
+            .transform_down(|mut node| {
+                let rewritten = match node.plan.downcast_ref::<HashJoinExec>() {
+                    Some(hash_join) => {
+                        try_rewrite_oversized_join(hash_join, config, hash_join_count, node.data)?
+                    }
+                    None => None,
+                };
+                let transformed = rewritten.is_some();
+                if let Some(plan) = rewritten {
+                    let partitioning_used = node.data;
+                    node = PlanContext::new_default(plan);
+                    node.data = partitioning_used;
+                }
+                let used = child_partitioning_used(node.plan.as_ref(), node.data);
+                for (child, used) in node.children.iter_mut().zip(used) {
+                    child.data = used;
+                }
+                Ok(Transformed::new_transformed(node, transformed))
+            })
+            .data()
+            .map(|root| root.plan)
     }
+}
+
+/// For each child of `plan`, whether `plan` or a node above it relies on how that
+/// child partitions its rows. `used` is the answer for `plan` itself.
+fn child_partitioning_used(plan: &dyn ExecutionPlan, used: bool) -> Vec<bool> {
+    let replaces_partitioning = plan.is::<RepartitionExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<SortPreservingMergeExec>();
+    // `InterleaveExec` needs equally partitioned inputs but declares no distribution.
+    let inherited = plan.is::<InterleaveExec>() || (used && !replaces_partitioning);
+    plan.input_distribution_requirements()
+        .per_child_distributions()
+        .map(|distribution| {
+            inherited
+                || !matches!(
+                    distribution,
+                    Distribution::UnspecifiedDistribution | Distribution::SinglePartition
+                )
+        })
+        .collect()
 }
 
 impl PhysicalOptimizerRule for CayenneDynamicFilterSharing {
@@ -1119,6 +1150,7 @@ fn try_rewrite_oversized_join(
     hash_join: &HashJoinExec,
     config: &ConfigOptions,
     hash_join_count: usize,
+    partitioning_used: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>, DataFusionError> {
     // `SortMergeJoinExec` supports these join types with spillable, explicitly
     // sorted inputs. Inner and outer joins are included here (unlike the legacy
@@ -1207,7 +1239,7 @@ fn try_rewrite_oversized_join(
             // buffer (a coalesced sort-merge of this shape changed LIMIT 100
             // at SF-1).
             if join_reads_materialized_cte(hash_join) {
-                return rewrite_partitioned_hash_join_to_collect_left(hash_join);
+                return rewrite_partitioned_hash_join_to_collect_left(hash_join, partitioning_used);
             }
             // `__test_reference` Q78: same `ss LEFT JOIN ws LEFT JOIN cs` over
             // file scans, no CTE. CollectLeft of that aggregate build is one
@@ -1635,8 +1667,13 @@ fn plan_contains_cte_scan(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// `CteScanExec` is one partition. A `Partitioned` hash join of two of them
 /// hash-repartitions that single buffer onto N build sides. Collect the
 /// build side to one partition instead.
+///
+/// `CollectLeft` emits the build rows of a left, semi or anti join from whichever
+/// probe partition ends last, so its output is no longer partitioned on the join
+/// keys. When `partitioning_used`, the output is repartitioned as it was before.
 fn rewrite_partitioned_hash_join_to_collect_left(
     hash_join: &HashJoinExec,
+    partitioning_used: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>, DataFusionError> {
     if *hash_join.partition_mode() != PartitionMode::Partitioned {
         return Ok(None);
@@ -1664,7 +1701,24 @@ fn rewrite_partitioned_hash_join_to_collect_left(
     .builder()
     .with_fetch(hash_join.fetch())
     .build()?;
-    Ok(Some(Arc::new(join)))
+    let join: Arc<dyn ExecutionPlan> = Arc::new(join);
+    let partitioning = hash_join.properties().output_partitioning();
+    match partitioning {
+        // A key the join projects away is an `UnKnownColumn`, which satisfies no
+        // requirement and cannot be hashed.
+        Partitioning::Hash(keys, n)
+            if partitioning_used
+                && *n > 1
+                && join.output_partitioning() != partitioning
+                && !keys.iter().any(|key| key.is::<UnKnownColumn>()) =>
+        {
+            Ok(Some(Arc::new(RepartitionExec::try_new(
+                join,
+                partitioning.clone(),
+            )?)))
+        }
+        _ => Ok(Some(join)),
+    }
 }
 
 /// Unknown-size self-join of one CTE (TPC-DS `year_total` Q4/Q11/Q74):
@@ -2643,6 +2697,7 @@ mod tests {
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
     use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -2651,7 +2706,7 @@ mod tests {
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
-    use datafusion::physical_plan::union::UnionExec;
+    use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
     use datafusion_common::stats::Precision;
     use datafusion_common::{ColumnStatistics, ScalarValue};
@@ -5812,6 +5867,99 @@ mod tests {
             Some(7),
             "the rewritten join must keep the LIMIT folded into its fetch"
         );
+    }
+
+    /// The rewrite runs after the distribution requirements are enforced, so every
+    /// plan above the join must still find its input partitioned as it needs, and
+    /// a join whose partitioning nothing uses must not pay for a repartition.
+    #[test]
+    fn the_collect_left_rewrite_keeps_the_partitioning_a_parent_needs() {
+        let left_schema = channel_schema("ss_item_sk", "ss_qty");
+        let right_schema = channel_schema("ws_item_sk", "ws_qty");
+        let item_schema = channel_schema("i_item_sk", "i_qty");
+        let config =
+            config_with_cayenne_optimizer(None, Some(0.125), Some(107 * 1024 * 1024 * 1024));
+
+        for join_type in [JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti] {
+            // The projection moves the join key to another column index.
+            let cte_join = || -> Arc<dyn ExecutionPlan> {
+                Arc::new(
+                    hash_join_with_join_type(
+                        hash_repartition(
+                            crate::cte_materialization::test_cte_scan_exec(
+                                "ss",
+                                Arc::clone(&left_schema),
+                            ),
+                            "ss_item_sk",
+                            4,
+                        ),
+                        hash_repartition(
+                            crate::cte_materialization::test_cte_scan_exec(
+                                "ws",
+                                Arc::clone(&right_schema),
+                            ),
+                            "ws_item_sk",
+                            4,
+                        ),
+                        "ss_item_sk",
+                        "ws_item_sk",
+                        join_type,
+                        NullEquality::NullEqualsNothing,
+                    )
+                    .with_projection(Some(vec![1, 0]))
+                    .expect("the join projection should be valid"),
+                )
+            };
+            let join_with_item = |left: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+                Arc::new(hash_join_with_join_type(
+                    left,
+                    hash_repartition(
+                        cayenne_file_exec(&item_schema, "item.vortex", None),
+                        "i_item_sk",
+                        4,
+                    ),
+                    "ss_item_sk",
+                    "i_item_sk",
+                    JoinType::Inner,
+                    NullEquality::NullEqualsNothing,
+                ))
+            };
+            let interleaved: Arc<dyn ExecutionPlan> = Arc::new(
+                InterleaveExec::try_new(vec![cte_join(), cte_join()])
+                    .expect("equally partitioned joins should interleave"),
+            );
+
+            for (parent, added_repartitions) in [
+                (join_with_item(cte_join()), 1),
+                (interleaved, 2),
+                (
+                    join_with_item(hash_repartition(cte_join(), "ss_item_sk", 4)),
+                    0,
+                ),
+            ] {
+                check_plan_tree_sanity(&parent, &config.optimizer)
+                    .expect("precondition: the plan should be valid before the rewrite");
+                let display =
+                    |plan: &dyn ExecutionPlan| displayable(plan).indent(false).to_string();
+                let before = display(parent.as_ref());
+
+                let optimized = optimize_anti_join_sort_merge_with_config(parent, &config);
+
+                let after = display(optimized.as_ref());
+                assert!(
+                    after.contains(&format!("mode=CollectLeft, join_type={join_type}")),
+                    "precondition: the {join_type} join must be rewritten to CollectLeft: {after}"
+                );
+                if let Err(error) = check_plan_tree_sanity(&optimized, &config.optimizer) {
+                    panic!("the {join_type} rewrite must keep the plan valid: {error}\n{after}");
+                }
+                assert_eq!(
+                    after.matches("RepartitionExec").count(),
+                    before.matches("RepartitionExec").count() + added_repartitions,
+                    "only a join whose partitioning is used must be repartitioned: {after}"
+                );
+            }
+        }
     }
 
     /// The sort-merge rewrite has no `fetch` to carry the folded `LIMIT` in, so
