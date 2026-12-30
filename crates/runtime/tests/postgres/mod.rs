@@ -24,8 +24,11 @@ use datafusion::{common::TableReference, execution::context::SessionContext};
 use datafusion_table_providers::{
     UnsupportedTypeAction,
     postgres::{DynPostgresConnectionPool, PostgresTableFactory},
-    sql::sql_provider_datafusion::SqlTable,
+    sql::{
+        db_connection_pool::postgrespool::PostgresConnectionPool, sql_provider_datafusion::SqlTable,
+    },
 };
+use secrecy::SecretString;
 
 use crate::{init_tracing, utils::test_request_context};
 
@@ -286,6 +289,94 @@ async fn test_postgres_columns_take_the_declared_nullability() -> Result<(), any
                 (table, scan, nullability(&foreign.schema())),
                 (declared.clone(), declared, vec![("id".to_string(), true)]),
                 "the table, its scan and the foreign table"
+            );
+
+            container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+/// `format_type` quotes the name of a type that is not in lower case.
+#[tokio::test]
+async fn test_postgres_reads_a_column_of_a_type_named_name() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            common::connect(port)
+                .await?
+                .batch_execute(
+                    r#"CREATE DOMAIN "Name" AS TEXT;
+                       CREATE TABLE people (id INT, called "Name");
+                       INSERT INTO people VALUES (1, 'Ada')"#,
+                )
+                .await?;
+            let pool =
+                Arc::new(common::get_postgres_connection_pool(usize::from(port), None).await?);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture: the read names no function"
+            )]
+            let provider = PostgresTableFactory::new(pool)
+                .table_provider(TableReference::bare("people"))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let rows = SessionContext::new()
+                .read_table(provider)?
+                .collect()
+                .await?;
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+--------+",
+                    "| id | called |",
+                    "+----+--------+",
+                    "| 1  | Ada    |",
+                    "+----+--------+"
+                ],
+                &rows
+            );
+
+            container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn test_postgres_schema_error_holds_the_message_of_the_server() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            common::connect(port)
+                .await?
+                .batch_execute(&format!(
+                    "CREATE TABLE items (id INT); \
+                     REVOKE SELECT ON pg_catalog.pg_enum FROM PUBLIC; \
+                     CREATE ROLE reader LOGIN PASSWORD '{}'; GRANT SELECT ON items TO reader",
+                    common::PG_PASSWORD
+                ))
+                .await?;
+
+            let mut params = common::get_pg_params(usize::from(port));
+            params.insert("pg_user".to_string(), SecretString::from("reader"));
+            let pool = PostgresConnectionPool::new(params).await?;
+            #[expect(clippy::disallowed_methods, reason = "test fixture: no table is read")]
+            let error = PostgresTableFactory::new(Arc::new(pool))
+                .table_provider(TableReference::bare("items"))
+                .await
+                .err()
+                .map(|error| error.to_string());
+            assert!(
+                error
+                    .as_ref()
+                    .is_some_and(|error| error.contains("permission denied for table pg_enum")),
+                "{error:?}"
             );
 
             container.cleanup().await;

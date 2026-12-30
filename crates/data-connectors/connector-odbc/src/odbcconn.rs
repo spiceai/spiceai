@@ -16,14 +16,14 @@ limitations under the License.
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use arrow_odbc::OdbcReader;
 use arrow_odbc::OdbcReaderBuilder;
-use arrow_odbc::arrow_schema_from;
 use async_stream::stream;
 use async_trait::async_trait;
 use datafusion::common::TableReference;
@@ -51,6 +51,8 @@ use tokio::runtime::Handle;
 use odbc_api::Connection;
 use tokio::sync::mpsc::Sender;
 use util::shutdown_signal;
+
+use crate::schema::{is_sqlite, result_set_schema};
 
 type Result<T, E = GenericError> = std::result::Result<T, E>;
 
@@ -96,8 +98,37 @@ pub enum Error {
 /// A check of SQL text that a connection runs before it sends the text.
 pub type SqlCheck = fn(&str) -> datafusion::common::Result<()>;
 
-pub struct ODBCConnection<'a> {
-    pub conn: Arc<Mutex<Connection<'a>>>,
+/// A connection that disconnects on a blocking thread, because `SQLDisconnect`
+/// waits for the database.
+pub struct BlockingDisconnect<'a: 'static>(ManuallyDrop<Connection<'a>>);
+
+impl<'a> BlockingDisconnect<'a> {
+    #[must_use]
+    pub fn new(connection: Connection<'a>) -> Self {
+        Self(ManuallyDrop::new(connection))
+    }
+}
+
+impl<'a> Deref for BlockingDisconnect<'a> {
+    type Target = Connection<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for BlockingDisconnect<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the value is taken only here, and never used again.
+        let connection = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Ok(runtime) = Handle::try_current() {
+            drop(runtime.spawn_blocking(move || drop(connection)));
+        }
+    }
+}
+
+pub struct ODBCConnection<'a: 'static> {
+    pub conn: Arc<Mutex<BlockingDisconnect<'a>>>,
     pub params: Arc<HashMap<String, SecretString>>,
     pub sql_check: Option<SqlCheck>,
 }
@@ -174,19 +205,18 @@ where
             .map_err(|e| dbconnection::Error::UnableToGetSchema {
                 source: Box::new(e),
             })?;
-        let cxn = self.conn.lock().await;
+        let conn = Arc::clone(&self.conn);
+        let schema = tokio::task::spawn_blocking(move || {
+            let cxn = Handle::current().block_on(conn.lock());
+            let mut prepared = cxn.prepare(&sql)?;
+            result_set_schema(&mut prepared, is_sqlite(&cxn)?)
+        })
+        .await
+        .boxed()
+        .flatten()
+        .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
 
-        let mut prepared = cxn
-            .prepare(&sql)
-            .boxed()
-            .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
-
-        let odbc_schema = arrow_schema_from(&mut prepared, None, false)
-            .boxed()
-            .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
-        let schema = Arc::new(odbc_schema_to_arrow(&odbc_schema));
-
-        Ok(schema)
+        Ok(Arc::new(schema))
     }
 
     async fn query_arrow(
@@ -229,8 +259,7 @@ where
             let cxn = handle.block_on(async { conn.lock().await });
 
             let mut prepared = cxn.prepare(&sql)?;
-            let odbc_schema = Arc::new(arrow_schema_from(&mut prepared, None, false)?);
-            let schema = Arc::new(odbc_schema_to_arrow(&odbc_schema));
+            let schema = Arc::new(result_set_schema(&mut prepared, is_sqlite(&cxn)?)?);
             blocking_channel_send(&schema_tx, Arc::clone(&schema))?;
 
             let mut statement = prepared.into_handle();
@@ -295,7 +324,7 @@ where
                 Ok::<_, GenericError>(CursorImpl::new(statement.as_stmt_ref()))
             }?;
 
-            let reader = build_odbc_reader(cursor, &odbc_schema, &secrets)?;
+            let reader = build_odbc_reader(cursor, &schema, &secrets)?;
             for batch in reader {
                 if cloned_token.is_cancelled() {
                     return Err(Error::ChannelError {
@@ -396,7 +425,7 @@ where
 
 fn build_odbc_reader<C: Cursor>(
     cursor: C,
-    schema: &Arc<arrow_odbc::arrow::datatypes::Schema>,
+    schema: &SchemaRef,
     params: &HashMap<String, SecretString>,
 ) -> Result<OdbcReader<C>, Error> {
     let mut builder = OdbcReaderBuilder::new();
@@ -431,13 +460,6 @@ fn build_odbc_reader<C: Cursor>(
     });
 
     builder.build(cursor).context(ArrowODBCSnafu)
-}
-
-// arrow-odbc is built against the workspace Arrow (its `arrow` dep resolves to the
-// patched workspace Arrow), so its schema type is already the workspace `Schema` —
-// no conversion (previously an Arrow-57 -> 58 IPC round-trip) is needed.
-fn odbc_schema_to_arrow(schema: &arrow_odbc::arrow::datatypes::Schema) -> Schema {
-    schema.clone()
 }
 
 // arrow-odbc record batches are already workspace Arrow batches (Arrow clones are

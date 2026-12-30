@@ -16,6 +16,7 @@ limitations under the License.
 
 //! Keep expressions whose semantics differ from SQL local to Spice.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -625,8 +626,8 @@ fn plan_names_a_backslash(plan: &LogicalPlan) -> bool {
 ///   `Map` or `Tuple` column (see [`has_a_list_map_or_tuple`]);
 /// - an `UNNEST`;
 /// - a sort by a column [`orders_by_stored_value`], also the sort of a
-///   `DISTINCT ON`, and a `UNION` whose output column lost that type because
-///   its inputs differ;
+///   `DISTINCT ON`, and a `UNION` with such a column whose inputs have
+///   different source types, as its output column names only one of them;
 /// - a sort or limit directly over a `UNION` (see [`is_a_union`]), which
 ///   `ClickHouse` applies to the last `SELECT` of the `UNION` only.
 fn plan_has_a_node_clickhouse_refuses(plan: &LogicalPlan) -> bool {
@@ -658,23 +659,22 @@ fn plan_has_a_node_clickhouse_refuses(plan: &LogicalPlan) -> bool {
                 .iter()
                 .flatten()
                 .any(|key| reads_a_stored_value(&key.expr, distinct_on.input.schema())),
-            LogicalPlan::Union(union) => {
-                union
-                    .schema
-                    .fields()
+            LogicalPlan::Union(union) => (0..union.schema.fields().len()).any(|index| {
+                let source_types: HashSet<Option<&String>> = union
+                    .inputs
                     .iter()
-                    .enumerate()
-                    .any(|(index, field)| {
-                        !orders_by_stored_value(field)
-                            && union.inputs.iter().any(|input| {
-                                input
-                                    .schema()
-                                    .fields()
-                                    .get(index)
-                                    .is_some_and(|field| orders_by_stored_value(field))
-                            })
+                    .filter_map(|input| input.schema().fields().get(index))
+                    .map(|field| field.metadata().get(SOURCE_TYPE_METADATA_KEY))
+                    .collect();
+                source_types.len() > 1
+                    && union.inputs.iter().any(|input| {
+                        input
+                            .schema()
+                            .fields()
+                            .get(index)
+                            .is_some_and(|field| orders_by_stored_value(field))
                     })
-            }
+            }),
             _ => false,
         };
         Ok(if found {
@@ -1215,13 +1215,10 @@ mod tests {
 
     /// A column with this `ClickHouse` source type.
     fn sourced(name: &str, data_type: DataType, source_type: &str) -> Field {
-        Field::new(name, data_type, true).with_metadata(
-            [(
-                SOURCE_TYPE_METADATA_KEY.to_string(),
-                source_type.to_string(),
-            )]
-            .into(),
-        )
+        Field::new(name, data_type, true).with_metadata([(
+            SOURCE_TYPE_METADATA_KEY.to_string(),
+            source_type.to_string(),
+        )])
     }
 
     /// `left <op> ANY (SELECT <column> FROM t)` over the columns of

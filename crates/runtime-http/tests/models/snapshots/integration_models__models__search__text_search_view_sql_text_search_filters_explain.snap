@@ -18,11 +18,10 @@ description: "SELECT id, answer, trunc(_score, 3) as _score FROM text_search(qs,
 |               |               RepartitionExec: partitioning=RoundRobinBatch(3), input_partitions=1                                                                                     |
 |               |                 FullTextSearchTableExec q=secondary, limit=1000                                                                                                        |
 |               |           RepartitionExec: partitioning=RoundRobinBatch(3), input_partitions=1                                                                                         |
-|               |             ProjectionExec: expr=[answer@0 as answer, id@1 as id]                                                                                                      |
-|               |               SchemaCastScanExec                                                                                                                                       |
-|               |                 CayenneAccelerationExec: snapshots_scanned=0, files_scanned=0                                                                                          |
-|               |                   FilterExec: subject@2 != math                                                                                                                        |
-|               |                     BytesProcessedExec                                                                                                                                 |
-|               |                       DataSourceExec: partitions=1, partition_sizes=[2]                                                                                                |
+|               |             SchemaCastScanExec                                                                                                                                         |
+|               |               CayenneAccelerationExec: snapshots_scanned=0, files_scanned=0                                                                                            |
+|               |                 FilterExec: subject@2 != math, projection=[answer@0, id@1]                                                                                             |
+|               |                   BytesProcessedExec                                                                                                                                   |
+|               |                     DataSourceExec: partitions=1, partition_sizes=[2]                                                                                                  |
 |               |                                                                                                                                                                        |
 +---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

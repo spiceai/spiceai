@@ -299,12 +299,10 @@ async fn a_model_not_found_keeps_its_explanation() {
     assert_eq!(api_error_type(&error), Some("not_found_error"));
 }
 
-/// Anthropic's pre-stream overload answer is a 529, and the SSE client hands a server-error body
-/// over unparsed — so it arrives with no `type` and its whole JSON body as the message, and lands
-/// in the unclassified arm even though the body names `overloaded_error`. That is the shape the
-/// message tests still have to serve, and the caller must at least be told what came back.
+/// Anthropic's pre-stream overload answer is a 529. It is explained as the `overloaded_error` it
+/// sends mid-stream is.
 #[tokio::test]
-async fn an_overload_arrives_untyped_and_keeps_its_body_as_the_cause() {
+async fn an_overload_before_the_stream_is_reported_as_one_mid_stream_is() {
     let error = stream_error(
         "529 ",
         r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
@@ -313,10 +311,37 @@ async fn an_overload_arrives_untyped_and_keeps_its_body_as_the_cause() {
 
     assert_eq!(
         api_error_message(&error),
-        r#"Anthropic streaming error: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
-        "the body must survive as the cause"
+        "Anthropic is overloaded and shed the request (Overloaded). Retry with backoff — the model is temporarily unavailable rather than misconfigured."
+    );
+    assert_eq!(api_error_type(&error), Some("AnthropicOverloadedError"));
+}
+
+/// A server error without Anthropic's envelope, such as a gateway's, is the message itself.
+#[tokio::test]
+async fn a_server_error_without_an_envelope_keeps_its_body_as_the_cause() {
+    let error = stream_error("502 Bad Gateway", "upstream is down").await;
+
+    assert_eq!(
+        api_error_message(&error),
+        "Anthropic streaming error: upstream is down"
     );
     assert_eq!(api_error_type(&error), Some("AnthropicStreamError"));
+}
+
+/// The same 529 to a request that is not streamed: Anthropic's message and type, not its JSON.
+#[tokio::test]
+async fn an_overload_of_a_request_is_reported_with_anthropics_message() {
+    let base = serve_one_error(
+        "529 ",
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+    );
+    let error = adapter_against(&base)
+        .chat_request(request_with(None))
+        .await
+        .expect_err("a 529 is an error");
+
+    assert_eq!(api_error_message(&error), "Overloaded");
+    assert_eq!(api_error_type(&error), Some("overloaded_error"));
 }
 
 /// Anthropic sheds load partway through a generation by sending an `error` event over an HTTP 200
