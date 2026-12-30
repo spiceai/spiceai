@@ -396,10 +396,9 @@ async fn prepare_transaction(
     // where the gate would not govern them. The begin token is captured here,
     // before any statement (gate read) runs.
     for table_ref in &write_refs {
-        let table_name = table_ref.table();
-        let Some(provider) = resolve_cayenne_staged(df, table_name).await else {
+        let Some(provider) = resolve_cayenne_staged(df, table_ref).await else {
             return Err(TransactionError::Rejected(format!(
-                "transaction target '{table_name}' must be a non-partitioned Cayenne dataset with 'acceleration.write_mode: acceleration', or 'write_mode: write_back' with 'refresh_mode: changes'; other modes route writes to the federated source"
+                "transaction target '{table_ref}' must be a non-partitioned Cayenne dataset with 'acceleration.write_mode: acceleration', or 'write_mode: write_back' with 'refresh_mode: changes'; other modes route writes to the federated source"
             )));
         };
         let table_id = txn
@@ -414,7 +413,7 @@ async fn prepare_transaction(
     // accelerator-only mode) is not registered; if the body reads it, its scan
     // marks the transaction for a fail-closed abort.
     for table_ref in &read_refs {
-        if let Some(provider) = resolve_cayenne_staged(df, table_ref.table()).await {
+        if let Some(provider) = resolve_cayenne_staged(df, table_ref).await {
             txn.register_read(provider)
                 .await
                 .map_err(TransactionError::Plan)?;
@@ -430,9 +429,9 @@ async fn prepare_transaction(
 /// transaction participant).
 async fn resolve_cayenne_staged(
     df: &Arc<DataFusion>,
-    table_name: &str,
+    table: &TableReference,
 ) -> Option<Arc<dyn AcceleratedStore>> {
-    let provider = df.get_accelerated_table_provider(table_name).await.ok()?;
+    let provider = df.get_accelerated_table_provider_of(table).await.ok()?;
     let accel = spice_table::find_layer::<AcceleratedTable>(
         provider.as_ref(),
         spice_table::LayerWalk::Read,
@@ -455,29 +454,63 @@ async fn resolve_cayenne_staged(
 /// `Some(Err(op))` for a write form v1 cannot stage atomically (its sink is not
 /// transaction-aware), which must abort the transaction rather than publish.
 fn classify_transaction_write(plan: &LogicalPlan) -> Option<Result<TableReference, &'static str>> {
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::logical_expr::WriteOp;
     match plan {
-        LogicalPlan::Dml(dml) => Some(match &dml.op {
-            WriteOp::Insert(_) | WriteOp::Update => Ok(dml.table_name.clone()),
-            WriteOp::Delete => Err("DELETE"),
-            // `WriteOp` is non-exhaustive (DataFusion 55 added MERGE INTO): any
-            // other write cannot be staged atomically, so it aborts the transaction.
-            _ => Err("this operation"),
-        }),
+        LogicalPlan::Dml(dml) => {
+            return Some(match &dml.op {
+                WriteOp::Insert(_) | WriteOp::Update => Ok(dml.table_name.clone()),
+                WriteOp::Delete => Err("DELETE"),
+                // `WriteOp` is non-exhaustive (DataFusion 55 added MERGE INTO): any
+                // other write cannot be staged atomically, so it aborts the transaction.
+                _ => Err("this operation"),
+            });
+        }
         LogicalPlan::Extension(ext) => {
-            let dml = ext
+            if let Some(dml) = ext
                 .node
                 .as_any()
-                .downcast_ref::<datafusion_dml::DmlExtensionNode>()?;
-            Some(match &dml.op {
-                datafusion_dml::DmlNodeOp::Insert(p) => Ok(p.table_name.clone()),
-                datafusion_dml::DmlNodeOp::Update(p) => Ok(p.table_name.clone()),
-                datafusion_dml::DmlNodeOp::Delete(_) => Err("DELETE"),
-                datafusion_dml::DmlNodeOp::Merge(_) => Err("MERGE"),
-            })
+                .downcast_ref::<datafusion_dml::DmlExtensionNode>()
+            {
+                return Some(match &dml.op {
+                    datafusion_dml::DmlNodeOp::Insert(p) => Ok(p.table_name.clone()),
+                    datafusion_dml::DmlNodeOp::Update(p) => Ok(p.table_name.clone()),
+                    datafusion_dml::DmlNodeOp::Delete(_) => Err("DELETE"),
+                    datafusion_dml::DmlNodeOp::Merge(_) => Err("MERGE"),
+                });
+            }
         }
-        _ => None,
+        // Runs the plan its session prepared, which is not known here.
+        LogicalPlan::Statement(datafusion::logical_expr::Statement::Execute(_)) => {
+            return Some(Err("EXECUTE of a prepared statement"));
+        }
+        // Plans its statement and runs nothing.
+        LogicalPlan::Explain(_) => return None,
+        _ => {}
     }
+    // Anything else that changes data runs when its statement does, where
+    // nothing stages it. A plan that cannot be walked is taken to change data.
+    let changes_data = plan
+        .exists(|node| {
+            Ok(match node {
+                LogicalPlan::Dml(_) | LogicalPlan::Ddl(_) | LogicalPlan::Copy(_) => true,
+                LogicalPlan::Extension(ext) => {
+                    ::cache::WRITE_CAPABLE_EXTENSION_NAMES.contains(&ext.node.name())
+                }
+                _ => false,
+            })
+        })
+        .unwrap_or(true);
+    changes_data.then_some(Err(match plan {
+        LogicalPlan::Analyze(_) => "EXPLAIN ANALYZE of a write",
+        // Binding parameters to a PREPARE runs the statement it holds.
+        LogicalPlan::Statement(datafusion::logical_expr::Statement::Prepare(_)) => {
+            "PREPARE of a statement that changes data"
+        }
+        LogicalPlan::Ddl(_) => "CREATE and DROP statements",
+        LogicalPlan::Copy(_) => "COPY",
+        _ => "a write inside another statement",
+    }))
 }
 
 /// Roll back a transaction before commit: discard every staged write (removing
@@ -490,7 +523,88 @@ async fn abort_transaction(handle: Option<&TransactionHandle>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{may_open_transaction, parse_transaction_statements, transaction_statements};
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::TableReference;
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::SessionContext;
+
+    use super::{
+        classify_transaction_write, may_open_transaction, parse_transaction_statements,
+        transaction_statements,
+    };
+
+    /// A write that runs below the root of its statement is refused, because only
+    /// a write at the root is staged.
+    #[tokio::test]
+    async fn a_write_that_runs_inside_another_statement_is_refused() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        let table =
+            MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("memtable should build");
+        ctx.register_table("t", Arc::new(table))
+            .expect("table should register");
+        let classify = async |sql: &str| {
+            let plan = ctx
+                .state()
+                .create_logical_plan(sql)
+                .await
+                .expect("statement should plan");
+            classify_transaction_write(&plan)
+        };
+
+        assert_eq!(
+            classify("INSERT INTO t VALUES (1)").await,
+            Some(Ok(TableReference::bare("t")))
+        );
+        assert_eq!(
+            classify("DELETE FROM t WHERE id = 1").await,
+            Some(Err("DELETE"))
+        );
+        assert_eq!(
+            classify("EXPLAIN ANALYZE INSERT INTO t VALUES (1)").await,
+            Some(Err("EXPLAIN ANALYZE of a write"))
+        );
+        assert_eq!(
+            classify("EXECUTE p(1)").await,
+            Some(Err("EXECUTE of a prepared statement"))
+        );
+        for ddl in [
+            "CREATE TABLE u AS SELECT * FROM t",
+            "CREATE TABLE u (id BIGINT)",
+            "DROP TABLE t",
+        ] {
+            assert_eq!(
+                classify(ddl).await,
+                Some(Err("CREATE and DROP statements")),
+                "{ddl}"
+            );
+        }
+        for prepare in [
+            "PREPARE p AS INSERT INTO t VALUES ($1)",
+            "PREPARE p AS DROP TABLE t",
+        ] {
+            assert_eq!(
+                classify(prepare).await,
+                Some(Err("PREPARE of a statement that changes data")),
+                "{prepare}"
+            );
+        }
+        for runs_nothing_or_reads in [
+            "EXPLAIN INSERT INTO t VALUES (1)",
+            "EXPLAIN DROP TABLE t",
+            "EXPLAIN ANALYZE SELECT * FROM t",
+            "PREPARE q AS SELECT * FROM t WHERE id = $1",
+            "SELECT * FROM t",
+        ] {
+            assert_eq!(
+                classify(runs_nothing_or_reads).await,
+                None,
+                "{runs_nothing_or_reads}"
+            );
+        }
+    }
 
     /// Judging the leading word may only ever spare a parse, never change the
     /// answer: each body gets the same result through the check as through the
