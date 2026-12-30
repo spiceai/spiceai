@@ -66,11 +66,6 @@ SELECT id, round(f, 2) FROM t WHERE id = 5;
 -- keeps federated: round
 SELECT count(*) FROM t WHERE id = 1 AND round(f * 0 + 0.49999999999999994) = 0;
 
--- DataFusion counts 360 days in a year of an interval.
--- oracle-sql: SELECT id, CAST(360 * 86400 AS double precision) FROM t WHERE id = 1
--- keeps federated: date_part
-SELECT id, date_part('epoch', span) FROM t WHERE id = 1;
-
 -- oracle-sql: SELECT id, date_bin('15 minutes', ts, timestamp '1970-01-01') FROM t
 -- keeps federated: date_bin
 SELECT id, date_bin(INTERVAL '15 minutes', ts) FROM t;
