@@ -1,0 +1,92 @@
+name: cluster-caching-request-subquery
+duration: 10s
+description: >
+  A scheduler that routes a caching dataset to its executor sends the bound
+  request query along with the path for cached and zero-TTL reads (#18478).
+
+sources:
+  api: { kind: mock-http }
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-caching-request-subquery
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: ${sources.api.url}/v1
+      name: cached
+      params: &api { file_format: json, response_cache_max_size_bytes: '0', allowed_request_paths: '/*', request_query_filters: enabled, request_body_filters: enabled, max_retries: '0' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 1h } }
+    - from: ${sources.api.url}/v1
+      name: zero_ttl
+      params: *api
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 0s } }
+    - from: postgres:public.wanted
+      name: wanted
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne }
+
+defaults:
+  cluster: { executors: 2 }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE wanted (q text NOT NULL);
+        INSERT INTO wanted VALUES ('q=2');
+  - source-exec:
+      api:
+        - "{ path: /v1/multi, headers: { content-type: application/json }, body: '[{\"rank\": 99}]' }"
+        - "{ path: /v1/multi, query: q=1, headers: { content-type: application/json }, body: '[{\"rank\": 1}]' }"
+        - "{ path: /v1/multi, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 2}]' }"
+        - "{ path: /v1/clock, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 4}]' }"
+        - "{ path: /v1/alias, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 5}]' }"
+        - "{ path: /v1/overflow, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 6}]' }"
+  - start: {}
+  - query: SELECT q FROM wanted
+    expect: { rows: [['q=2']] }
+    eventually: 30s
+
+  - query: SELECT content FROM cached WHERE request_path = '/multi' AND request_query = 'q=1'
+    expect: { rows: [['{"rank":1}']] }
+  - query: SELECT content FROM cached WHERE request_path = '/multi' AND request_query IN (SELECT q FROM wanted)
+    expect: { rows: [['{"rank":2}']] }
+  - source-query: { api: log /v1/multi }
+    expect: { rows: [[GET, '/v1/multi?q=1', ''], [GET, '/v1/multi?q=2', '']] }
+  - query: SELECT content FROM cached ORDER BY content
+    expect: { rows: [['{"rank":1}'], ['{"rank":2}']] }
+    eventually: 30s
+  - query: SELECT content FROM cached WHERE request_path = '/multi' AND request_query IN (SELECT q FROM wanted)
+    expect: { rows: [['{"rank":2}']] }
+  - source-query: { api: log /v1/multi }
+    expect: { rows: [[GET, '/v1/multi?q=1', ''], [GET, '/v1/multi?q=2', '']] }
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/multi' AND request_query IN (SELECT q FROM wanted)
+    expect: { rows: [['{"rank":2}']] }
+  - source-query: { api: log /v1/multi }
+    expect: { rows: [[GET, '/v1/multi?q=1', ''], [GET, '/v1/multi?q=2', ''], [GET, '/v1/multi?q=2', '']] }
+
+  # Type coercion must still apply before a scheduler splits the plan.
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/multi' AND request_query IN (SELECT NULL)
+    expect-empty: true
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/multi' AND request_query = 'q=1' AND (TRUE OR request_query = (SELECT q FROM wanted UNION ALL SELECT 'q=1'))
+    expect: { rows: [['{"rank":1}']] }
+  - source-query: { api: log /v1/multi }
+    expect: { rows: [[GET, '/v1/multi?q=1', ''], [GET, '/v1/multi?q=2', ''], [GET, '/v1/multi?q=2', ''], [GET, '/v1/multi?q=1', '']] }
+  # Analyze the request together with the rest of the statement. Respect
+  # checked integer arithmetic and use a single statement timestamp.
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/overflow' AND request_query IN (SELECT q FROM wanted) AND CAST(9223372036854775807 AS BIGINT) + 1 < 0
+    expect-error: overflow
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/clock' AND request_query IN (SELECT q FROM wanted) AND now() = (SELECT now())
+    expect: { rows: [['{"rank":4}']] }
+  - query: SELECT content FROM (SELECT request_path, request_query AS k, content FROM zero_ttl) s WHERE request_path='/alias' AND k IN (SELECT q FROM wanted)
+    expect: { rows: [['{"rank":5}']] }
+  - source-query: { api: log /v1/clock }
+    expect: { rows: [[GET, '/v1/clock?q=2', '']] }
+  - source-query: { api: log /v1/alias }
+    expect: { rows: [[GET, '/v1/alias?q=2', '']] }
+  - source-query: { api: log /v1/overflow }
+    expect: { rows: [[GET, '/v1/overflow?q=2', '']] }
+  - source-query: { api: log /v1/multi }
+    expect: { rows: [[GET, '/v1/multi?q=1', ''], [GET, '/v1/multi?q=2', ''], [GET, '/v1/multi?q=2', ''], [GET, '/v1/multi?q=1', '']] }

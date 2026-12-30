@@ -52,10 +52,9 @@ pub fn start(
     })
 }
 
-/// Drop the main runtime, whose workers flush their events as they stop, then
-/// write out the last trace segment.
-pub fn finish(recorder: Recorder, runtime: Runtime) {
-    drop(runtime);
+/// Write out the last trace segment. The main runtime's workers flush their events
+/// as they stop, so call this once that runtime has stopped.
+pub fn finish(recorder: Recorder) {
     recorder.graceful_shutdown(DRAIN_TIMEOUT);
 }
 

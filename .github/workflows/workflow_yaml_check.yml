@@ -23,6 +23,8 @@ on:
       - '.github/scripts/docker_pull.sh'
       - '.github/scripts/test_docker_pull.py'
       - '.github/scripts/mc_cp.sh'
+      - '.github/scripts/spiceio_get.sh'
+      - '.github/scripts/test_spiceio_get.py'
       - '.github/scripts/test_mc_cp.py'
       - '.github/scripts/cached_fetch.sh'
       - '.github/scripts/test_cached_fetch.py'
@@ -96,6 +98,8 @@ on:
       - '.github/scripts/docker_pull.sh'
       - '.github/scripts/test_docker_pull.py'
       - '.github/scripts/mc_cp.sh'
+      - '.github/scripts/spiceio_get.sh'
+      - '.github/scripts/test_spiceio_get.py'
       - '.github/scripts/test_mc_cp.py'
       - '.github/scripts/cached_fetch.sh'
       - '.github/scripts/test_cached_fetch.py'
@@ -190,6 +194,15 @@ jobs:
 
       - name: Install dependencies
         run: pip install pyyaml
+
+      - name: Install the pinned S3 client for the local SpiceIO test
+        id: s3-client
+        uses: $/.github/actions/install-aws-cli
+
+      - name: Exercise S3 downloads against a local HTTP server
+        env:
+          AWS_CLI: ${{ steps.s3-client.outputs.executable }}
+        run: python .github/scripts/test_spiceio_get.py -v
 
       - name: Run tests
         run: |
