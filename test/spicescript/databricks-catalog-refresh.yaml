@@ -1,0 +1,316 @@
+name: databricks-catalog-refresh
+duration: 170s
+description: >
+  A `databricks:` catalog in `sql_warehouse` mode follows its Unity Catalog. It
+  registers the tables that `include` and `exclude` select and reads their rows,
+  in one result chunk or several. A refresh adds a created table and schema,
+  removes dropped ones, rebuilds a table created again with another column, and
+  registers a table whose schema the warehouse could not read before. While
+  Databricks refuses the listing, the catalog keeps its tables, still answers,
+  and says why in the log; a listing request that gets no answer only delays the
+  refresh. A second catalog on the same workspace, token and warehouse, whose
+  schema and table have the same names, keeps its own rows throughout. The
+  warehouse speaks only HTTPS, so `spiced` trusts the test CA through
+  `SSL_CERT_FILE`, which it reads on Linux.
+
+sources:
+  # A Databricks workspace: Unity Catalog and one SQL warehouse. `main` changes when
+  # /tmp/changed exists, listing requests are refused while /tmp/refuse does, and the next one
+  # for `main.sales` is never answered when /tmp/stall does.
+  # https://docs.databricks.com/api/workspace/tables/list
+  # https://docs.databricks.com/api/workspace/statementexecution/executestatement
+  workspace:
+    kind: docker
+    image: docker.io/library/python:3.14-slim
+    ports: [8443]
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 8443), 1)"
+    env:
+      # The certificate for `localhost` in test/tls, and its key, which grants nothing.
+      CERTIFICATE: |
+        -----BEGIN CERTIFICATE-----
+        MIIE9zCCAt+gAwIBAgIEWHzFATANBgkqhkiG9w0BAQsFADCBjTEZMBcGA1UEAwwQ
+        U3BpY2UgQUkgVGVzdCBDQTERMA8GA1UECgwIU3BpY2UgQUkxFDASBgNVBAsMC0Vu
+        Z2luZWVyaW5nMQswCQYDVQQIDAJXQTELMAkGA1UEBhMCVVMxEDAOBgNVBAcMB1Nl
+        YXR0bGUxGzAZBgkqhkiG9w0BCQEWDGhleUBzcGljZS5haTAeFw0yNDA3MjYwNTQ0
+        MzhaFw0zNDA3MjQwNTQ0MzhaMFkxGjAYBgNVBAMMEXNwaWNlZC1sb2NhbC10ZXN0
+        MREwDwYDVQQKDAhTcGljZSBBSTELMAkGA1UEBhMCVVMxGzAZBgkqhkiG9w0BCQEW
+        DGhleUBzcGljZS5haTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAL4p
+        rxlcxWG9Nemo6lGYE9lkrst7TrL/Iw7H4fx9bviW1yV2IsGDC/Ul4eS1zJaS5HLT
+        B27dyU4U0XfEjKd7E6Gi4f4kQqeetPQ9ELnConmqY0OXddfxYTx/OjxcxtZ5tmfJ
+        B0PhT2s+qhlCU69x4fe9phF48Ehn7JL5CSSwps5SCpCKUGyY7qkN6mVPe8//E9yY
+        DtqTKszW+Qvhd6xJvp140sDEyms6TMNIkzR2dztxoKmWKgfb13SKNTTR4rEtnQt7
+        awoAMDjgolKILrxMo5jPiO0Ioc6XLO3HDWI8+0Y4sEN/kMo47WLBcqXc23S5UBy6
+        L87aK8x0rWwCGTHkKg8CAwEAAaOBkTCBjjAOBgNVHQ8BAf8EBAMCBaAwIAYDVR0l
+        AQH/BBYwFAYIKwYBBQUHAwIGCCsGAQUFBwMBMB0GA1UdDgQWBBQ5VG+rEiGctol2
+        te8wnlDfzmHrnTAfBgNVHSMEGDAWgBQal+yiblf6dwMflLlpxOnUte56ATAaBgNV
+        HREEEzARgglsb2NhbGhvc3SHBH8AAAEwDQYJKoZIhvcNAQELBQADggIBAD2325BG
+        k7TVFGoacPXTodb7B0bxOF1aq4lmFtBPRvfcfhvj/qm9cEyECfGCsWlSBEYNJNSB
+        K77sz3t0lwyRu9cq+sXIVMr5Z2FwNTNIsKvmeaUxXQMDW7uTx29P8QKaqjs1fO+n
+        RXT1u2V49mSewGjIMX4rFAkb87XQK1+d0SUA4+Bz097ThqIrMD9v5fwlozyUtflU
+        Pm4lukZg8pVJ0oCUYGjoxqbMeT8a/g0NBLUvy7IYKPuEHn0uznoRQa4nhk6YhRcK
+        WKE0ZYDhE1D8Ju65CYrVtX0uoCwugB/6YRYtg8dvk0y7zH41Rmy5jFmZ3/xiJ0VS
+        vQltvbZXmashEpYjGTn5kWBEc64tQZA8iquQgk9Ul/vnOEmIiW54uzW5JrA7TNgP
+        r20NyujpcOUX8/Tbkj841SzWTWvSb2a61fv64xIpqqFmfQQOIACS6zYn9kKI7+vg
+        znEA+nU4QhsP7P9hbdmJvNYEZdlo+31WBVLUS41e4iksAIs4lvTv5YLs/BJDgQkm
+        k7W/aTtV5PE0sHnbLhLpyT9Ckmm4HUYa2q/bjTdH9HLLqy+tCOBK5MGnjVOcDTRY
+        GYOjdkRdkeYuFC/cm0F+zw9IrdWfBJg5aNA/k9XwLemWrJm6L3wOLuVv9zEBdrSu
+        /nZW+w98BQsRPd3pNcPi2Yq83Or4HkJJVmww
+        -----END CERTIFICATE-----
+        -----BEGIN PRIVATE KEY-----
+        MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC+Ka8ZXMVhvTXp
+        qOpRmBPZZK7Le06y/yMOx+H8fW74ltcldiLBgwv1JeHktcyWkuRy0wdu3clOFNF3
+        xIynexOhouH+JEKnnrT0PRC5wqJ5qmNDl3XX8WE8fzo8XMbWebZnyQdD4U9rPqoZ
+        QlOvceH3vaYRePBIZ+yS+QkksKbOUgqQilBsmO6pDeplT3vP/xPcmA7akyrM1vkL
+        4XesSb6deNLAxMprOkzDSJM0dnc7caCplioH29d0ijU00eKxLZ0Le2sKADA44KJS
+        iC68TKOYz4jtCKHOlyztxw1iPPtGOLBDf5DKOO1iwXKl3Nt0uVAcui/O2ivMdK1s
+        Ahkx5CoPAgMBAAECggEBAIw+V7l/tr4fefxKLA1i9/iTDWpaFS9jhKpo9ZxtsYK6
+        VA93sag/inkQqCkxfqHp0XtxcQDtpoHkTptipEz8Mv05ECyK93GBVXju9D/bcFIE
+        PFLkB+/rP8gLGJrd3XLdro2aL7Z7G0Q/odkhFnDEr18zSZ+HLsZnhozaB0k80rhD
+        eTNYP/HlWDvaZ0N5/y/cCJAxsbIDFL9M6cPKNFNc1zv6h1bKBOfXC6NW4suMj1LW
+        SumvPgXLnqPEetkxSQm+mnXzm0Yk7D96OvQSz2+kmpRG2d4UQaJORxzivxLDTvuB
+        DTjvsk4glv2jTODFvhEydnJyNp5W+BKzq/WGRHZ8K7ECgYEA6c8nV3IuhS4aMYAB
+        K4fkH5+YAZ1Ljl/+9zlcMC3B70tByU/daV4O7bCPe0yUHstNiWFB2sGkO98Mqmjx
+        AAbelqNBFsU10saE85kY5rn0tre0h+KN6PTqLXF7hZYNM4ph5f9dx5oqswAoaikO
+        bcPFlj0UoHSo7/U3+8UJwLOlCCkCgYEA0DYOtoFW5LcHIjVbb147t21MZbcTcjsD
+        6QJoQNwkOxd/jltzZAdkHy2ooCXLSkMkqLSuSib8MZC9HSXuKwQ5uJeOzEe2kdE3
+        reg1yhdJNHVCZjoyGMYZnOeRTXljawHi34Fp922InEPP/jz9YjKsXJnnLdbVdSQY
+        5AxYeTjaR3cCgYBBjfJi40HF14pCjLhHQz+j2jRdZ4PStHmhSXTekUXJ2Rjl372d
+        mGCpJhLkqDDzfV8NALbdJePtYXmEog3ISyTHqZhLURnpMf3+6tL/he3l+RXl75CI
+        W3r5KNNQPiUPaWJPgU0C9Oe57nZmZYKFJhnVKOUKpArl1KRQtAsq+3NvGQKBgQDD
+        jqJPBDgK5WVL2fWhKk7IP14MAuG+3nMTvPESSjG1VqK1oGtGvjJpnkbM8/J2M44Q
+        7nLsrqUcIKee4utJd9SG7cJvV8PAPVMgggNTZn+ZR7EvtuUqo5WW62Br9eFMth7S
+        cgiHHle6/W4zijEqtBFzgBHD2g3u0hKWzomigaVyjQKBgEi+2JK+KF6zP9QB60Bn
+        tcZZ0X49vUwPsAJ5SpFqfIdWzyQuySPTQyaseh4p6nqJHSEv9OUra1xM6g9CkzKB
+        ElhI0g8Gxgx1uP6rgeeMYJLWlG1O+IBOwTrGwVsNg04XAfOivoDt2PlKKbOJ5xpZ
+        gD/xcDwG8Hc1aZwkR128s0JG
+        -----END PRIVATE KEY-----
+    command:
+      - python
+      - -c
+      - |
+        import base64, json, os, re, ssl, struct, time, zlib
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        ID_NAME = {"id": "BIGINT", "name": "STRING"}
+        WITH_TOTAL = {**ID_NAME, "total": "BIGINT"}
+        # Each row is a result chunk of its own. A name has eight characters, for ROW below.
+        BEFORE = {
+            "main.sales.orders": (ID_NAME, [(1, "order--1"), (2, "order--2"), (3, "order--3")]),
+            "main.sales.dropped": (ID_NAME, [(10, "dropped-")]),
+            "main.sales.unreadable": (None, []),
+            "main.sales.hidden": (ID_NAME, [(11, "hidden--")]),
+            "main.old.last": (ID_NAME, [(12, "last----")]),
+            "main.other.unlisted": (ID_NAME, [(13, "unlisted")]),
+            "eu.sales.orders": (ID_NAME, [(100, "eu-order")]),
+        }
+        AFTER = {
+            "main.sales.orders": (WITH_TOTAL, [(1, "order--1", 950), (4, "order--4", 9007199254740993)]),
+            "main.sales.created": (ID_NAME, [(20, "created-")]),
+            "main.sales.unreadable": (ID_NAME, [(21, "readable")]),
+            "main.sales.hidden": (ID_NAME, [(11, "hidden--")]),
+            "main.new.first": (ID_NAME, [(30, "first---")]),
+            "main.other.unlisted": (ID_NAME, [(13, "unlisted")]),
+            "eu.sales.orders": (ID_NAME, [(100, "eu-order")]),
+        }
+
+        # Arrow IPC streams that pyarrow 27 wrote, each of one row whose values are placeholders of the
+        # same size: `id` 0x1122334455667788, `name` NAMENAME and `total` 0x2233445566778899.
+        ROW = {columns: zlib.decompress(base64.b64decode(stream)) for columns, stream in {
+            ("id", "name"): "eNp1UEsKwjAQfa1JW0oWEYp04coreAGFutSdBxBUENStV/AoHsUDeJ/4Jk4RQvtgfuHNvJmEEMILgIeghkMBi4oZkRnWYFXRG/VATus0/7CfRCv9c32DxvvhdvrlJtYeDWcUKONUr5pZnvbK/MtRdB2tjLpCXNFRLrwZG+U6zHRjF6diYtAytOhRM3dxe7npqrdm+MNiHFUSx979AC9PdDBQPx/nfbdcTPve3Xq7EQvxX4EvOhob9g==",
+            ("id", "name", "total"): "eNr7/////wcMDAwCDCDAxcDDwMbAysABZAEBIwuQzwDkcQBJFijJwMAMxBVAbAHlLwGaAVTMBDJDAioGAqxAXJJfkpgDpGeA1TAwOgCJKxD1rCD1MkjqQXReYm4qhM0C5gswiADtZWNgB7tEAOpOiF3IepmAODMF5FYeIGYHuxVmHwgArfz/A0iLQPk8DGJQn/KATWZgZgG7XYEBBriAfB6wr0Fh0QMNI0YGBGBnwA040Ghc4gJofAk09RJYzGFGcwcDEfyO8rRQF2MlQZhZfo6+riA8EyrxHxI/DACD+Snq",
+        }.items()}
+
+        def chunk(columns, row):
+            stream = ROW[columns].replace(struct.pack("<q", 0x1122334455667788), struct.pack("<q", row[0]))
+            stream = stream.replace(b"NAMENAME", row[1].encode())
+            return stream.replace(struct.pack("<q", 0x2233445566778899), struct.pack("<q", row[-1])) if len(row) == 3 else stream
+
+        def tables():
+            return AFTER if os.path.exists("/tmp/changed") else BEFORE
+
+        def log(name, line):
+            with open(f"/tmp/{name}.log", "a") as file:
+                file.write(line + "\n")
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body):
+                body = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def link(self, table, columns, index):
+                rows = tables()[table][1]
+                path = f"{table}/{','.join(columns)}"
+                link = {"chunk_index": index, "row_offset": index, "row_count": 1,
+                        "external_link": f"https://{self.headers['Host']}/chunk/{path}/{index}"}
+                if index + 1 < len(rows):
+                    link["next_chunk_index"] = index + 1
+                    link["next_chunk_internal_link"] = f"/api/2.0/sql/statements/next/{path}/{index + 1}"
+                return {"external_links": [link]}
+
+            def do_GET(self):
+                url = urlparse(self.path)
+                path, query = unquote(url.path), {name: values[0] for name, values in parse_qs(url.query).items()}
+                # A chunk's link is signed, so it comes without the token.
+                if path.startswith("/chunk/"):
+                    table, columns, index = path.removeprefix("/chunk/").split("/")
+                    return self.answer(200, chunk(tuple(columns.split(",")), tables()[table][1][int(index)]))
+                if self.headers["Authorization"] != "Bearer test":
+                    return self.answer(401, {"error_code": "UNAUTHENTICATED", "message": "Invalid token"})
+                if path.startswith("/api/2.0/sql/statements/next/"):
+                    table, columns, index = path.removeprefix("/api/2.0/sql/statements/next/").split("/")
+                    return self.answer(200, self.link(table, columns.split(","), int(index)))
+                api = path.removeprefix("/api/2.1/unity-catalog/")
+                if api.startswith("effective-permissions/table/"):
+                    return self.answer(200, {"privilege_assignments": [{"principal": "spice", "privileges": [{"privilege": "SELECT"}]}]})
+                if api not in ("schemas", "tables"):
+                    return self.answer(404, {"error_code": "ENDPOINT_NOT_FOUND", "message": path})
+                if os.path.exists("/tmp/refuse"):
+                    log("refused", api)
+                    return self.answer(403, {"error_code": "PERMISSION_DENIED", "message": "User does not have USE CATALOG"})
+                catalog = query["catalog_name"]
+                if api == "schemas":
+                    names = sorted({table.split(".")[1] for table in tables() if table.startswith(catalog + ".")})
+                    return self.answer(200, {"schemas": [{"name": name, "catalog_name": catalog} for name in names]})
+                schema = f"{catalog}.{query['schema_name']}"
+                if schema == "main.sales" and os.path.exists("/tmp/stall"):
+                    os.remove("/tmp/stall")
+                    log("stalled", schema)
+                    time.sleep(120)
+                    self.close_connection = True
+                    return
+                listed = []
+                for table, (columns, _) in tables().items():
+                    if table.rpartition(".")[0] == schema:
+                        listed.append({
+                            "name": table.split(".")[2], "catalog_name": catalog, "schema_name": query["schema_name"],
+                            "table_type": "MANAGED", "data_source_format": "DELTA", "table_id": f"{table}-{len(columns or [])}",
+                            "columns": [{"name": name, "type_text": type.lower(), "type_name": type, "position": i, "nullable": True}
+                                        for i, (name, type) in enumerate((columns or ID_NAME).items())],
+                        })
+                self.answer(200, {"tables": listed})
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.headers["Authorization"] != "Bearer test" or request["warehouse_id"] != "warehouse":
+                    return self.answer(403, {"error_code": "PERMISSION_DENIED", "message": "Not your warehouse"})
+                sql = request["statement"]
+
+                def failed(message):
+                    self.answer(200, {"statement_id": "s", "status": {"state": "FAILED", "error": {"error_code": "BAD_REQUEST", "message": message}}})
+
+                def succeeded(result):
+                    self.answer(200, {"statement_id": "s", "status": {"state": "SUCCEEDED"}, "result": result})
+
+                if "information_schema.columns" in sql:
+                    table = ".".join(re.search(rf"c\.table_{part} = '([^']*)'", sql)[1] for part in ("catalog", "schema", "name"))
+                else:
+                    table = ".".join(re.search(r"(?:FROM|TABLE|DETAIL) `?(\w+)`?\.`?(\w+)`?\.`?(\w+)`?", sql).groups())
+                columns = tables().get(table, (None,))[0]
+                if columns is None:
+                    return failed(f"[TABLE_OR_VIEW_NOT_FOUND] The table or view {table} cannot be found")
+                if "information_schema.columns" in sql:
+                    return succeeded({"data_array": [[name, type, "YES", None, None] for name, type in columns.items()]})
+                if sql.startswith("DESCRIBE DETAIL"):
+                    return succeeded({"data_array": [["delta", "id", table, None, "", "", "", "[]"]]})
+                # Spice selects either every column or, in the table's order, some of them.
+                selected = tuple(name for name in columns if re.search(rf"\b{name}\b", sql.split(" FROM ")[0]))
+                if not sql.startswith("SELECT ") or selected not in ROW or " WHERE " in sql:
+                    return failed(f"This stand-in cannot run: {sql}")
+                log("queries", table)
+                succeeded(self.link(table, selected, 0))
+
+        open("/tmp/cert.pem", "w").write(os.environ["CERTIFICATE"])
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain("/tmp/cert.pem")
+        server = ThreadingHTTPServer(("0.0.0.0", 8443), Handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.serve_forever()
+
+variants:
+  test-ca:
+    env:
+      SSL_CERT_FILE: '${script.dir}/../tls/spiced_root_cert.pem'
+      # The stand-in's result chunks are on loopback, which Spice otherwise refuses to read.
+      SPICE_URL_TABLE_ALLOW_PRIVATE_HOSTS: 'true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: databricks-catalog-refresh
+  catalogs:
+    - from: databricks:main
+      name: uc
+      include: ['sales.*', 'old.*', 'new.*']
+      exclude: ['*.hidden']
+      params: &workspace
+        mode: sql_warehouse
+        databricks_endpoint: localhost:${sources.workspace.port.8443}
+        databricks_token: test
+        databricks_sql_warehouse_id: warehouse
+    - from: databricks:eu
+      name: eu
+      params: *workspace
+
+steps:
+  - start: {}
+  - query: &tables >
+      SELECT table_catalog, table_schema, table_name FROM information_schema.tables
+      WHERE table_catalog IN ('uc', 'eu') AND table_schema <> 'information_schema'
+    expect:
+      rows: &before
+        - [uc, sales, orders]
+        - [uc, sales, dropped]
+        - [uc, old, last]
+        - [eu, sales, orders]
+  - query: &orders SELECT id, name FROM uc.sales.orders
+    expect: { rows: &orders-before [['1', order--1], ['2', order--2], ['3', order--3]] }
+  - query: &eu SELECT id, name FROM eu.sales.orders
+    expect: { rows: &eu-rows [['100', eu-order]] }
+  - query: SELECT id FROM uc.sales.unreadable
+    expect-error: "table 'uc.sales.unreadable' not found"
+
+  # Databricks refuses the listing: nothing is removed, and both catalogs still answer.
+  - source-exec: { workspace: touch /tmp/refuse }
+  - assert-log: { contains: ["Failed to refresh catalog 'uc'.*403", "Failed to refresh catalog 'eu'.*403"] }
+    eventually: 120s
+  - query: *tables
+    expect: { rows: *before }
+  - query: *orders
+    expect: { rows: *orders-before }
+  - query: *eu
+    expect: { rows: *eu-rows }
+
+  # `main` changes. The first listing of `main.sales` after that is never answered.
+  - source-exec: { workspace: touch /tmp/changed /tmp/stall && rm /tmp/refuse }
+  - query: *tables
+    expect:
+      rows:
+        - [uc, sales, orders]
+        - [uc, sales, created]
+        - [uc, sales, unreadable]
+        - [uc, new, first]
+        - [eu, sales, orders]
+    eventually: 180s
+  - source-query: { workspace: cat /tmp/stalled.log }
+    expect: { rows: [[main.sales]] }
+  - query: SELECT id, name, total FROM uc.sales.orders
+    expect: { rows: [['1', order--1, '950'], ['4', order--4, '9007199254740993']] }
+  - query: SELECT id, name FROM uc.sales.created
+    expect: { rows: [['20', created-]] }
+  - query: SELECT id, name FROM uc.sales.unreadable
+    expect: { rows: [['21', readable]] }
+  - query: SELECT id, name FROM uc.new.first
+    expect: { rows: [['30', first---]] }
+  - query: SELECT id, name FROM uc.sales.dropped
+    expect-error: "table 'uc.sales.dropped' not found"
+  - query: *eu
+    expect: { rows: *eu-rows }
