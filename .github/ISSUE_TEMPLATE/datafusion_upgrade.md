@@ -144,9 +144,9 @@ move under it.
    or personal branch — those are working refs and may be deleted or rewritten. Then request the
    final approval: every push to the Spice PR dismisses its approval and removes it from the merge
    queue.
-6. **Merge the Spice PR.** Before it enters the merge queue, look through open and queued PRs for
-   code written against the old API (for example a new `TableProvider::scan` impl): it compiles on
-   its own branch and fails once the upgrade is on trunk. 🎉
+6. **Merge the Spice PR.** 🎉 Before it enters the merge queue, look through open and queued PRs
+   for code written against the old API (for example a new `TableProvider::scan` impl): it compiles
+   on its own branch and fails once the upgrade is on trunk.
 
 Two failure modes this ordering exists to prevent:
 
@@ -299,7 +299,7 @@ These forks may not require changes for every DataFusion upgrade but should be v
 - [ ] Verify no duplicate major versions linger in `Cargo.lock`: `cargo tree -d -i datafusion` and `cargo tree -d -i arrow`. A transitive consumer can pin the previous major and silently pull a second DataFusion/Arrow tree (e.g. `geodatafusion` held DataFusion on the old major during the v53 cycle). Bump/pin or drop the offending crate until a single major remains.
 - [ ] Run all tests using `make build-cli nextest` to verify that all functionality is working as expected and snapshots have not changed.
 - [ ] Create a pull request with the changes, pinned at the `-patches` heads.
-- [ ] Ensure all CI checks pass. A full sign-off attests one commit; after it has passed, a merge of trunk whose only conflict is `Cargo.lock`, or a docs-only change, can be signed off with `scripts/signoff --no-verify --note "<where the full checks passed>"`, and a code change needs the full run again.
+- [ ] Ensure all CI checks pass.
 - [ ] Build the branch version and test with test operator, updating snapshots if needed.
 - [ ] Finalize the Spice PR — green, no further fork changes expected (*Merge Order* step 3).
 - [ ] Merge the fork PRs in dependency order and create each `spiceai-X` (*Merge Order* step 4).
@@ -351,7 +351,7 @@ The full list is in upstream's [56.0.0 upgrade guide](https://datafusion.apache.
 
 2. **`ExecutionOptions::time_zone` is a validated `ConfigTimeZone`**, and the session time zone now applies to operations that mix timestamps with and without a zone.
 
-3. **A DataFusion 56 method returns a `parking_lot` 0.13 lock**, so a crate that receives it needs `parking_lot` 0.13 while the rest of the graph stays on 0.12.
+3. **A DataFusion 56 method returns a `parking_lot` 0.13 lock**, so a crate that receives it needs `parking_lot` 0.13.
 
 ### DataFusion v53 Breaking Changes
 
