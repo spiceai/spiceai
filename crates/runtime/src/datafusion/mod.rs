@@ -5885,6 +5885,12 @@ impl DataFusion {
         }
 
         accelerated_table_builder.initial_load_complete(initial_load_complete);
+        accelerated_table_builder.schema_from_write(
+            source
+                .as_any()
+                .downcast_ref::<SinkConnector>()
+                .is_some_and(|sink| !sink.has_known_schema()),
+        );
         if let Some(initial_status) = initial_status {
             accelerated_table_builder.initial_status(initial_status);
         }

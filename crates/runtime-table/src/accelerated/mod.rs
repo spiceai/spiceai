@@ -885,6 +885,7 @@ pub struct Builder {
     checkpointer: Option<Arc<dyn DatasetCheckpointer>>,
     synchronize_with: Option<SynchronizedTable>,
     initial_load_complete: bool,
+    schema_from_write: bool,
     /// See [`Builder::initial_status`].
     initial_status: Option<status::ComponentStatus>,
     snapshot_creation_config: Option<SnapshotCreationConfig>,
@@ -971,6 +972,7 @@ impl Builder {
             write_back: false,
             write_back_deliverer: None,
             initial_load_complete: false,
+            schema_from_write: false,
             initial_status: None,
             refresh_semaphore: None,
             snapshot_creation_config: None,
@@ -1341,6 +1343,12 @@ impl Builder {
         self
     }
 
+    /// Set for a `sink` that a write registers: only the write knows the schema its rows have.
+    pub fn schema_from_write(&mut self, schema_from_write: bool) -> &mut Self {
+        self.schema_from_write = schema_from_write;
+        self
+    }
+
     /// The status the dataset reports once its existing acceleration can serve it. It is
     /// applied when the refresher starts, after the dataset's search indexes are rebuilt from
     /// that acceleration, so the dataset is never reported ready while the rebuild runs.
@@ -1703,6 +1711,7 @@ impl Builder {
         refresher.checkpointer(self.checkpointer);
         refresher.refresh_on_startup(self.refresh_on_startup);
         refresher.set_initial_load_completed(self.initial_load_complete);
+        refresher.schema_from_write(self.schema_from_write);
         refresher.disable_federation(self.disable_federation);
         refresher.with_metrics(self.metrics);
         if let Some(synchronize_with) = &self.synchronize_with {

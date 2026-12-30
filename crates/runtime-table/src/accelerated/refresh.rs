@@ -972,6 +972,7 @@ pub struct Refresher {
     initial_snapshot: Option<InitialSnapshot>,
 
     initial_load_completed: Arc<AtomicBool>,
+    schema_from_write: bool,
     disable_federation: bool,
     semaphore: Option<Arc<Semaphore>>,
     /// Records each completed refresh so callers can wait for one. `None` when
@@ -1064,6 +1065,7 @@ impl Refresher {
             refresh_on_startup: RefreshOnStartup::default(),
             synchronize_with: None,
             initial_load_completed: Arc::new(AtomicBool::new(false)),
+            schema_from_write: false,
             disable_federation: false,
             semaphore: None,
             refresh_completion: None,
@@ -1225,6 +1227,12 @@ impl Refresher {
     pub fn set_initial_load_completed(&self, initial_load_completed: bool) {
         self.initial_load_completed
             .store(initial_load_completed, Ordering::Relaxed);
+    }
+
+    /// Set for a `sink` that a write registers: only the write knows the schema its rows have.
+    pub fn schema_from_write(&mut self, schema_from_write: bool) -> &mut Self {
+        self.schema_from_write = schema_from_write;
+        self
     }
 
     #[must_use]
@@ -1615,22 +1623,24 @@ impl Refresher {
         let checkpoint_schema =
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
+        // No refresh checkpoints this acceleration, or the write that registers it is
+        // answered before one does. Its schema is recorded here, so a start finds it and
+        // serves the stored rows (a `sink` registers from it) instead of waiting for the
+        // next write.
+        if (self.schema_from_write
+            || matches!(acceleration_refresh_mode, AccelerationRefreshMode::Disabled))
+            && let Some(checkpointer) = &checkpointer
+            && !self.bootstrap_status.is_bootstrapped()
+            && let Err(error) = checkpointer.record_schema(&checkpoint_schema).await
+        {
+            tracing::warn!(
+                "{}",
+                unrecorded_schema_warning(&dataset_name, &error.to_string())
+            );
+        }
+
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
-            (AccelerationRefreshMode::Disabled, _) => {
-                // No refresh will checkpoint this acceleration, so its schema is recorded
-                // here: a start finds it and serves the stored rows (a `sink` registers
-                // from it) instead of waiting for the next write.
-                if let Some(checkpointer) = &checkpointer
-                    && !self.bootstrap_status.is_bootstrapped()
-                    && let Err(error) = checkpointer.record_schema(&checkpoint_schema).await
-                {
-                    tracing::warn!(
-                        "{}",
-                        unrecorded_schema_warning(&dataset_name, &error.to_string())
-                    );
-                }
-                return Ok(None);
-            }
+            (AccelerationRefreshMode::Disabled, _) => return Ok(None),
             (
                 AccelerationRefreshMode::Append(receiver)
                 | AccelerationRefreshMode::Full(receiver)
@@ -2709,6 +2719,7 @@ mod tests {
         last_checkpoint_time: Option<SystemTime>,
         stored_refresh_sql: Option<String>,
         checkpoints: std::sync::atomic::AtomicUsize,
+        recorded_schemas: std::sync::atomic::AtomicUsize,
     }
 
     impl MockCheckpointer {
@@ -2721,6 +2732,7 @@ mod tests {
                 last_checkpoint_time,
                 stored_refresh_sql: None,
                 checkpoints: 0.into(),
+                recorded_schemas: 0.into(),
             })
         }
 
@@ -2734,6 +2746,7 @@ mod tests {
                 last_checkpoint_time,
                 stored_refresh_sql,
                 checkpoints: 0.into(),
+                recorded_schemas: 0.into(),
             })
         }
     }
@@ -2771,6 +2784,7 @@ mod tests {
             &self,
             _schema: &SchemaRef,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.recorded_schemas.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -3392,6 +3406,7 @@ mod tests {
             last_checkpoint_time: None,
             stored_refresh_sql: None,
             checkpoints: 0.into(),
+            recorded_schemas: 0.into(),
         });
         let status = status::RuntimeStatus::new();
         let dataset = TableReference::bare("first_load");
@@ -3504,6 +3519,50 @@ mod tests {
                     stored_rows: 1,
                 },
                 "shutdown: {shutdown}"
+            );
+        }
+    }
+
+    /// The write that registers a `sink` is answered once its rows are stored, which can be
+    /// before a refresh checkpoints the acceleration.
+    #[tokio::test]
+    async fn a_schema_from_a_write_is_recorded_before_a_refresh() {
+        for from_write in [true, false] {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+            let table = || {
+                Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("builds"))
+                    as Arc<dyn TableProvider>
+            };
+            let checkpointer = Arc::new(MockCheckpointer {
+                exists_value: false,
+                last_checkpoint_time: None,
+                stored_refresh_sql: None,
+                checkpoints: 0.into(),
+                recorded_schemas: 0.into(),
+            });
+            let mut refresher = Refresher::new(
+                status::RuntimeStatus::new(),
+                TableReference::bare("written"),
+                Arc::new(FederatedTable::new_unchecked(table())),
+                None,
+                Arc::new(RwLock::new(Refresh::new(RefreshMode::Append))),
+                table(),
+                None,
+                None,
+                Handle::current(),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+            );
+            refresher.checkpointer(Some(Arc::clone(&checkpointer) as _));
+            refresher.schema_from_write(from_write);
+            let (_trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+            let _refresh = refresher
+                .start(AccelerationRefreshMode::Append(receiver))
+                .await
+                .expect("the refresher starts");
+            assert_eq!(
+                checkpointer.recorded_schemas.load(Ordering::SeqCst),
+                usize::from(from_write),
+                "from a write: {from_write}"
             );
         }
     }
