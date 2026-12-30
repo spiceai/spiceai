@@ -588,6 +588,26 @@ class CheckCiRoleJobsTest(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("step `Download` downloads from the CI object store", problems[0])
 
+    def test_full_roles_verify_the_spiceio_destination_without_a_nonexistent_output_gate(self):
+        steps = CHOOSE + ASSUME.format(role=CHOSEN) + (
+            "      - uses: $/.github/actions/download-spiceio\n"
+            "        id: download\n"
+            "        with:\n          destination: ./x.tar.zst\n"
+        )
+        verify = (
+            "      - uses: $/.github/actions/verify-attestation\n"
+            "        if: steps.ci-role.outputs.full == 'true'\n"
+            "        with:\n          file: ./x.tar.zst\n"
+        )
+        self.assertEqual(self.problems(steps + verify), [])
+        for invalid in (
+            verify.replace("./x.tar.zst", "./other.tar.zst"),
+            verify.replace("'true'", "'true' && steps.download.outputs.path != ''"),
+            verify + "        continue-on-error: true\n",
+        ):
+            with self.subTest(verify=invalid):
+                self.assertEqual(len(self.problems(steps + invalid)), 1)
+
     def test_spiced_and_verify_steps_follow_the_role_steps_output(self):
         steps = CHOOSE + ASSUME.format(role=CHOSEN)
         spiced = f"      - name: Setup spiced\n        uses: {check_workflow_yaml.SETUP_SPICED}\n"
@@ -1010,6 +1030,7 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
 
     def test_the_spiceio_action_requires_the_same_verification_as_a_store_copy(self):
         for uses in ("$/.github/actions/download-spiceio", "./.github/actions/download-spiceio",
+                     "./.github/actions/download-spiceio/",
                      "spiceai/spiceai/.github/actions/download-spiceio@trunk"):
             with self.subTest(uses=uses):
                 action = (
@@ -1023,6 +1044,9 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 self.assertIn(action, text)
                 self.assertEqual(len(self.problems(text=text)), 1)
                 self.assertEqual(self.problems(text=text, verify=self.verify()), [])
+                gate = "github.ref == 'refs/heads/trunk' && steps.download.outputs.path != ''"
+                self.assertEqual(len(self.problems(text=text, download_if="        id: download\n",
+                                                   verify=self.verify(gate))), 1)
                 wrong = text.replace("destination: ./x.tar.zst", "destination: ./other.tar.zst")
                 self.assertEqual(len(self.problems(text=wrong, verify=self.verify())), 1)
 

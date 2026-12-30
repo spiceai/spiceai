@@ -71,6 +71,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -360,11 +361,23 @@ def check_ci_role_jobs(document: dict) -> list[str]:
             label = step.get("name") or f"step {position}"
             if _names_a_store_key(step):
                 downloaded_if = _conjuncts(step.get("if", "")) or []
-                if _step_after_downloads(steps, position).get("uses") != VERIFY_ACTION:
+                verify = _step_after_downloads(steps, position)
+                if verify.get("uses") != VERIFY_ACTION:
                     problems.append(
                         f"job `{name}` step `{label}` downloads from the CI object store, and the next step "
                         f"does not verify it with `{VERIFY_ACTION}`, so a full-role job would run a file "
                         "the store took from off trunk"
+                    )
+                elif _is_spiceio_download(step) and (
+                    not _verifies_spiceio_destination(step, verify)
+                    or verify.get("continue-on-error") not in (None, False)
+                    or _verification_can_be_skipped(
+                        verify, ("steps.ci-role.outputs.full == 'true'", REF_IS_TRUNK), downloaded_if, set()
+                    )
+                ):
+                    problems.append(
+                        f"job `{name}` step `{label}` must verify the SpiceIO destination and stop on failure "
+                        "whenever the job has the full roles"
                     )
             if step.get("uses") == SETUP_SPICED and str((step.get("with") or {}).get("verify", "")).strip() != (
                 "${{ steps.ci-role.outputs.full }}"
@@ -418,10 +431,23 @@ def _script(step: dict) -> str:
     return LINE_CONTINUATION.sub("", str(step.get("run", "")))
 
 
+def _is_spiceio_download(step: dict) -> bool:
+    return posixpath.normpath(_local_action(step.get("uses"))) == SPICEIO_DOWNLOAD
+
+
+def _verifies_spiceio_destination(step: dict, verify: dict) -> bool:
+    inputs = step.get("with")
+    verification = verify.get("with")
+    return bool(
+        isinstance(inputs, dict) and isinstance(verification, dict)
+        and inputs.get("destination") and inputs["destination"] == verification.get("file")
+    )
+
+
 def _names_a_store_key(step: dict) -> bool:
     """Whether a step's script names one of the store's keys, read with continued lines joined or
     as written: a backslash at the end of a comment, or in another shell, continues nothing."""
-    if _local_action(step.get("uses")) == SPICEIO_DOWNLOAD:
+    if _is_spiceio_download(step):
         return True
     return bool(STORE_DOWNLOAD.search(_script(step)) or STORE_DOWNLOAD.search(str(step.get("run", ""))))
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
@@ -611,7 +637,8 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                 )
                 continue
             verifies = f"job `{name}` step `{verify.get('name') or 'after ' + label}` verifies a store download"
-            produced_by = {str(step["id"])} if step.get("id") else set()
+            # download-spiceio declares no outputs that could guard verification.
+            produced_by = {str(step["id"])} if step.get("id") and not _is_spiceio_download(step) else set()
             if _verification_can_be_skipped(verify, (REF_IS_TRUNK,), _conjuncts(step.get("if", "")) or [], produced_by):
                 problems.append(
                     f"{verifies} only `if: {verify.get('if')}`; gate it on `{REF_IS_TRUNK}` first, then only on "
@@ -619,9 +646,8 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     "earlier step can change"
                 )
             file = str((verify.get("with") or {}).get("file") or "").strip()
-            if _local_action(step.get("uses")) == SPICEIO_DOWNLOAD:
-                inputs = step.get("with")
-                matches = isinstance(inputs, dict) and inputs.get("destination") == file
+            if _is_spiceio_download(step):
+                matches = _verifies_spiceio_destination(step, verify)
             else:
                 matches = re.search(rf"""(?:^|(?<=[\s"'=;|&<>(])){re.escape(file)}(?=[\s"';|&<>)]|$)""", _script(step))
             if not file or not matches:
