@@ -475,6 +475,11 @@ steps:
       status: Error
       message-contains: 'Unable to resolve secret reference(s): parameter `otlp_token`'
     eventually: 30s
+  # The dataset list includes a store before its writable provider is ready.
+  - assert-status: { dataset: logs_store, status: Ready }
+    eventually: 30s
+  - query: SELECT count(*) FROM logs_store
+    expect: { rows: [['0']] }
   - http:
       path: /v1/logs
       method: POST
