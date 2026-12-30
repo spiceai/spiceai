@@ -175,7 +175,8 @@ The Vortex `vortex-datafusion` crate is vendored into this repo as `crates/vorte
 so patches to it are not fork state; rows marked *vendored* record where such behaviour is guarded. Only patches to the other
 crates can be lost by a re-cut: `vortex-array`, `vortex-io`, `vortex-file`,
 `vortex-layout`, `vortex-utils`, `vortex-functions`, `vortex-temporal`, `vortex-scan`,
-`vortex-compressor`, `vortex-btrblocks`, and the `vortex-fsst` encoding.
+`vortex-compressor`, `vortex-btrblocks`, `vortex-arrow`, and the `vortex-fsst` and
+`vortex-decimal-byte-parts` encodings.
 
 The move to upstream `0.93.0` (merged into the `spiceai-55` line) re-audited every
 row below against the merge, which is where a patch can be overwritten. Upstream
