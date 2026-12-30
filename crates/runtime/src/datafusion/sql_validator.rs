@@ -167,9 +167,7 @@ pub fn validate_sql_query_operations(
                         df.ctx.state_ref().read().catalog_list().as_ref(),
                     ) =>
                 {
-                    plan_err!(
-                        "CREATE and DROP in a DuckLake catalog cannot be prepared. Run the statement itself."
-                    )
+                    plan_err!("{}", super::ducklake_ddl::PREPARED)
                 }
                 Statement::Prepare(_) | Statement::Execute(_) | Statement::Deallocate(_) => {
                     Ok(TreeNodeRecursion::Continue)

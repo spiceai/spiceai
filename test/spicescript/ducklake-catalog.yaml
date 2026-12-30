@@ -164,6 +164,10 @@ steps:
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `CLONE` is not supported in a DuckLake catalog"
   - query: CREATE SCHEMA rw.copied WITH (location = 's3://elsewhere/')
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `WITH (...)` is not supported in a DuckLake catalog"
+  - query: CREATE TEMPORARY SCHEMA rw.copied
+    expect-error: "Failed to create schema 'rw.copied' (ducklake): `TEMPORARY` is not supported in a DuckLake catalog"
+  - query: CREATE VOLATILE SCHEMA rw.copied
+    expect-error: "Failed to create schema 'rw.copied' (ducklake): `VOLATILE` is not supported in a DuckLake catalog"
   - source-query:
       lake: SELECT count(*) FROM information_schema.schemata WHERE catalog_name = 'lake' AND schema_name = 'copied'
     expect: { rows: [['0']] }
@@ -205,6 +209,12 @@ steps:
     expect-error: "column 'at' has type Timestamp(ns), which Spice cannot create in a DuckLake table"
   - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(9) WITH TIME ZONE)
     expect-error: which Spice cannot create in a DuckLake table
+  - query: CREATE TABLE rw.analytics.bad (at TIMESTAMP(3) WITH TIME ZONE)
+    expect-error: "on column 'at' is not supported in a DuckLake catalog"
+  - query: CREATE TABLE rw.analytics.bad (j JSON)
+    expect-error: "`JSON` on column 'j' is not supported in a DuckLake catalog"
+  - query: CREATE TABLE rw.analytics.bad (j JSON[])
+    expect-error: "on column 'j' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad ("a""b" INT)
     expect-error: the name `a"b` holds a double quote
   - query: CREATE TABLE rw.analytics."a""b" (id INT)
@@ -227,6 +237,12 @@ steps:
     expect-error: is of type View
   - query: DROP SCHEMA rw.analytics
     expect-error: schema 'analytics' is not empty
+  - query: DROP TABLE rw.analytics.events CASCADE
+    expect-error: "Failed to drop table 'rw.analytics.events' (ducklake): `CASCADE` is not supported in a DuckLake catalog"
+  - query: DROP TABLE rw.analytics.events PURGE
+    expect-error: "Failed to drop table 'rw.analytics.events' (ducklake): `PURGE` is not supported in a DuckLake catalog"
+  - query: DROP SCHEMA rw.analytics PURGE
+    expect-error: "`PURGE` is not supported in a DuckLake catalog"
   - query: DROP SCHEMA rw.analytics CASCADE
     expect-error: CASCADE is not supported in a DuckLake catalog
   - source-query:
@@ -257,6 +273,15 @@ steps:
     expect-error: transactions do not support CREATE or DROP in a DuckLake catalog
   - query: PREPARE gone AS DROP TABLE rw.other.orders
     expect-error: CREATE and DROP in a DuckLake catalog cannot be prepared
+  # Binding parameters, even none, turns a PREPARE into the statement it holds.
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { Content-Type: application/json }
+      body: '{"sql": "PREPARE gone AS DROP TABLE rw.other.orders", "parameters": []}'
+    expect: { status: 400, body-contains: CREATE and DROP in a DuckLake catalog cannot be prepared }
+  - query: EXPLAIN ANALYZE DROP TABLE rw.other.orders
+    expect-error: CREATE and DROP in a DuckLake catalog cannot be explained
   - query: SELECT "x y", v FROM rw.other.orders
     expect: { rows: [[seven, '7']] }
 

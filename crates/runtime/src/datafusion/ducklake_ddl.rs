@@ -36,9 +36,12 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::sql::sqlparser::ast::{
-    ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, ExactNumberInfo, SchemaName,
-    Statement as SqlStatement, TimezoneInfo,
+    ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, ExactNumberInfo, ObjectType,
+    SchemaName, Statement as SqlStatement, TimezoneInfo,
 };
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use datafusion_ddl::{
     CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
     ddl_output_schema, parse_qualified_schema_name,
@@ -63,79 +66,155 @@ fn ducklake_provider(provider: &dyn CatalogProvider) -> Option<&DuckLakeCatalogP
         .and_then(|composed| ducklake_provider(composed.external().as_ref()))
 }
 
-/// Whether `plan` is a `CREATE` or `DROP` statement on a `DuckLake` catalog.
+/// Whether `plan` is, or holds, a `CREATE` or `DROP` statement on a `DuckLake` catalog.
 pub(super) fn changes_ducklake(plan: &LogicalPlan, catalog_list: &dyn CatalogProviderList) -> bool {
-    let LogicalPlan::Ddl(ddl) = plan else {
-        return false;
+    let changes = |plan: &LogicalPlan| {
+        let LogicalPlan::Ddl(ddl) = plan else {
+            return false;
+        };
+        let catalog = match ddl {
+            DdlStatement::CreateMemoryTable(create) => create.name.catalog().map(str::to_string),
+            DdlStatement::DropTable(drop) => drop.name.catalog().map(str::to_string),
+            DdlStatement::CreateCatalogSchema(create) => {
+                Some(parse_qualified_schema_name(&create.schema_name, SPICE_DEFAULT_CATALOG).0)
+            }
+            DdlStatement::DropCatalogSchema(drop) => match &drop.name {
+                SchemaReference::Full { catalog, .. } => Some(catalog.to_string()),
+                SchemaReference::Bare { .. } => None,
+            },
+            _ => return false,
+        };
+        catalog_list
+            .catalog(catalog.as_deref().unwrap_or(SPICE_DEFAULT_CATALOG))
+            .is_some_and(|catalog| ducklake_provider(catalog.as_ref()).is_some())
     };
-    let catalog = match ddl {
-        DdlStatement::CreateMemoryTable(create) => create.name.catalog().map(str::to_string),
-        DdlStatement::DropTable(drop) => drop.name.catalog().map(str::to_string),
-        DdlStatement::CreateCatalogSchema(create) => {
-            Some(parse_qualified_schema_name(&create.schema_name, SPICE_DEFAULT_CATALOG).0)
-        }
-        DdlStatement::DropCatalogSchema(drop) => match &drop.name {
-            SchemaReference::Full { catalog, .. } => Some(catalog.to_string()),
-            SchemaReference::Bare { .. } => None,
-        },
-        _ => return false,
-    };
-    catalog_list
-        .catalog(catalog.as_deref().unwrap_or(SPICE_DEFAULT_CATALOG))
-        .is_some_and(|catalog| ducklake_provider(catalog.as_ref()).is_some())
+    changes(plan)
+        || plan
+            .inputs()
+            .into_iter()
+            .any(|input| changes_ducklake(input, catalog_list))
 }
 
-/// The first clause of a `CREATE SCHEMA` that a `DuckLake` catalog does not run. `DataFusion`
-/// keeps only the name and `IF NOT EXISTS` in the plan, so a `CLONE` would create an empty schema
-/// and an `OR REPLACE` would replace nothing.
-pub(super) fn unsupported_schema_clause(statement: &SqlStatement) -> Option<&'static str> {
-    let SqlStatement::CreateSchema {
-        schema_name,
-        or_replace,
-        if_not_exists: _,
-        with,
-        options,
-        default_collate_spec,
-        clone,
-    } = statement
-    else {
-        return None;
+/// The first clause of a `CREATE SCHEMA` or `DROP` that a `DuckLake` catalog does not run.
+/// `DataFusion` leaves these out of the plan, so a `CLONE` would create an empty schema, and a
+/// `DROP TABLE ... CASCADE` would leave the views that read the table.
+pub(super) fn unsupported_statement_clause(statement: &SqlStatement, sql: &str) -> Option<String> {
+    let clauses = match statement {
+        SqlStatement::CreateSchema {
+            schema_name,
+            or_replace,
+            if_not_exists: _,
+            with,
+            options,
+            default_collate_spec,
+            clone,
+        } => {
+            if let Some(prefix) = schema_prefix(sql) {
+                return Some(format!("`{prefix}`"));
+            }
+            vec![
+                (*or_replace, "`OR REPLACE`"),
+                (clone.is_some(), "`CLONE`"),
+                (with.is_some(), "`WITH (...)`"),
+                (options.is_some(), "`OPTIONS (...)`"),
+                (default_collate_spec.is_some(), "`DEFAULT COLLATE`"),
+                (
+                    !matches!(schema_name, SchemaName::Simple(_)),
+                    "`AUTHORIZATION`",
+                ),
+            ]
+        }
+        SqlStatement::Drop {
+            object_type,
+            if_exists: _,
+            names: _,
+            cascade,
+            // What `DuckDB` does without the word.
+            restrict: _,
+            purge,
+            temporary,
+            table,
+        } => vec![
+            // The handler refuses the `CASCADE` of a schema, and says what to do instead.
+            (*cascade && *object_type == ObjectType::Table, "`CASCADE`"),
+            (*purge, "`PURGE`"),
+            (*temporary, "`TEMPORARY`"),
+            (table.is_some(), "`ON`"),
+        ],
+        _ => return None,
     };
-    [
-        (*or_replace, "`OR REPLACE`"),
-        (clone.is_some(), "`CLONE`"),
-        (with.is_some(), "`WITH (...)`"),
-        (options.is_some(), "`OPTIONS (...)`"),
-        (default_collate_spec.is_some(), "`DEFAULT COLLATE`"),
-        (
-            !matches!(schema_name, SchemaName::Simple(_)),
-            "`AUTHORIZATION`",
-        ),
-    ]
-    .into_iter()
-    .find_map(|(present, clause)| present.then_some(clause))
+    clauses
+        .into_iter()
+        .find_map(|(present, clause)| present.then(|| clause.to_string()))
+}
+
+/// The words between `CREATE` and `SCHEMA` other than `OR REPLACE`, such as `TEMPORARY`. The
+/// parser accepts them and leaves them out of the statement.
+fn schema_prefix(sql: &str) -> Option<String> {
+    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize().ok()?;
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word),
+            _ => None,
+        })
+        .take_while(|word| word.keyword != Keyword::SCHEMA)
+        .filter(|word| {
+            !matches!(
+                word.keyword,
+                Keyword::CREATE | Keyword::OR | Keyword::REPLACE
+            )
+        })
+        .map(|word| word.value.as_str())
+        .collect();
+    (!words.is_empty()).then(|| words.join(" ").to_uppercase())
 }
 
 /// # Errors
-/// Returns an error naming `clause` if `plan` creates a schema in a `DuckLake` catalog.
-pub(super) fn refuse_schema_clause(
+/// Returns an error if `plan` changes a `DuckLake` catalog and has `clause`, or is only part of
+/// another statement: a `PREPARE` runs when parameters are bound to it, and an `EXPLAIN ANALYZE`
+/// runs what it explains.
+pub(super) fn refuse_unsupported(
     plan: &LogicalPlan,
-    clause: &str,
+    clause: Option<&str>,
     catalog_list: &dyn CatalogProviderList,
 ) -> DFResult<()> {
-    match plan {
-        LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(create))
-            if changes_ducklake(plan, catalog_list) =>
-        {
-            Err(DataFusionError::Plan(message(
-                "create",
-                &format!("schema '{}'", create.schema_name),
-                &not_supported(clause),
-            )))
+    if !changes_ducklake(plan, catalog_list) {
+        return Ok(());
+    }
+    let (action, target) = match plan {
+        LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(create)) => {
+            ("create", format!("schema '{}'", create.schema_name))
         }
-        _ => Ok(()),
+        LogicalPlan::Ddl(DdlStatement::DropCatalogSchema(drop)) => {
+            ("drop", format!("schema '{}'", drop.name))
+        }
+        LogicalPlan::Ddl(DdlStatement::DropTable(drop)) => {
+            ("drop", format!("table '{}'", drop.name))
+        }
+        LogicalPlan::Ddl(_) => return Ok(()),
+        LogicalPlan::Statement(_) => {
+            return Err(DataFusionError::Plan(PREPARED.to_string()));
+        }
+        _ => {
+            return Err(DataFusionError::Plan(
+                "CREATE and DROP in a DuckLake catalog cannot be explained. Run the statement itself."
+                    .to_string(),
+            ));
+        }
+    };
+    match clause {
+        Some(clause) => Err(DataFusionError::Plan(message(
+            action,
+            &target,
+            &not_supported(clause),
+        ))),
+        None => Ok(()),
     }
 }
+
+pub(super) const PREPARED: &str =
+    "CREATE and DROP in a DuckLake catalog cannot be prepared. Run the statement itself.";
 
 /// Schema metadata set by [`with_declared_columns`]. The handler creates no table without it,
 /// so a `CREATE TABLE` that reaches it another way, as `PREPARE` does, loses no clause.
@@ -169,7 +248,7 @@ pub(super) fn with_declared_columns(
             .find(|o| !matches!(o.option, ColumnOption::Null | ColumnOption::NotNull))
             .map(|option| format!("`{option}` on column '{}'", column.name.value))
             .or_else(|| {
-                (!precision_fits(&column.data_type))
+                (!type_fits(&column.data_type))
                     .then(|| format!("`{}` on column '{}'", column.data_type, column.name.value))
             })
     });
@@ -216,9 +295,10 @@ pub(super) fn with_declared_columns(
     Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create)))
 }
 
-/// Whether `DuckDB` has the precision and scale of a number's declaration. The plan does not
-/// tell: `DECIMAL(258, 1)` is `DECIMAL(2, 1)` in it, and a `FLOAT` has no precision.
-fn precision_fits(declared: &SqlType) -> bool {
+/// Whether a column can be created as it is declared. The plan does not tell: in it,
+/// `DECIMAL(258, 1)` is `DECIMAL(2, 1)`, a `FLOAT` has no precision, `JSON` is text, and
+/// `TIMESTAMP(3) WITH TIME ZONE` would become a `TIMESTAMPTZ`, which keeps microseconds.
+fn type_fits(declared: &SqlType) -> bool {
     match declared {
         SqlType::Numeric(info) | SqlType::Decimal(info) | SqlType::Dec(info) => match info {
             ExactNumberInfo::None => true,
@@ -238,7 +318,11 @@ fn precision_fits(declared: &SqlType) -> bool {
             ArrayElemTypeDef::AngleBracket(item)
             | ArrayElemTypeDef::SquareBracket(item, _)
             | ArrayElemTypeDef::Parenthesis(item),
-        ) => precision_fits(item),
+        ) => type_fits(item),
+        SqlType::JSON | SqlType::JSONB => false,
+        SqlType::Timestamp(Some(precision), TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+            *precision >= 6
+        }
         _ => true,
     }
 }

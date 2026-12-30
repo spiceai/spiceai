@@ -22,10 +22,12 @@ limitations under the License.
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use super::{DuckLakePool, execute_sql, query_strings};
+use super::{DuckLakePool, execute_sql, query_connection_strings, query_strings};
 use crate::adbc_database::AdbcDatabase;
 use crate::catalog_filter::TableSelector;
 use crate::skipped_table::SkippedTable;
+use adbc_core::options::OptionConnection;
+use adbc_core::{Connection as _, Optionable as _};
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
@@ -453,23 +455,26 @@ impl DuckLakeCatalogProvider {
     ) -> Result<bool> {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
         // A table the patterns leave out is not in the catalog, so it is not dropped.
-        let mut exists = self.selector.selects_table(schema_name, table_name)
-            && self
-                .table_exists(schema_name, table_name, Case::Exact)
-                .await?;
-        if exists {
+        let mut exists = false;
+        if self.selector.selects_table(schema_name, table_name) {
             let dropped = self
-                .execute(format!(
-                    "DROP TABLE {}",
-                    self.quoted_table(schema_name, table_name)
-                ))
+                .drop_exact(
+                    self.tables_sql(schema_name),
+                    table_name,
+                    format!("DROP TABLE {}", self.quoted_table(schema_name, table_name)),
+                )
                 .await;
-            if let Err(error) = dropped {
-                exists = self
-                    .table_exists(schema_name, table_name, Case::Exact)
-                    .await?;
-                if exists || !if_exists {
-                    return Err(error);
+            match dropped {
+                Ok(dropped) => exists = dropped,
+                // Another writer can drop the table first.
+                Err(error) => {
+                    if !if_exists
+                        || self
+                            .table_exists(schema_name, table_name, Case::Exact)
+                            .await?
+                    {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -545,13 +550,7 @@ impl DuckLakeCatalogProvider {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
         let mut exists = self.schema_exists(schema_name, Case::Exact).await?;
         if exists {
-            let tables = self
-                .query(format!(
-                    "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {}",
-                    literal(&self.catalog_name),
-                    literal(schema_name)
-                ))
-                .await?;
+            let tables = self.query(self.tables_sql(schema_name)).await?;
             ensure!(
                 tables.is_empty(),
                 SchemaHasTablesSnafu {
@@ -560,12 +559,19 @@ impl DuckLakeCatalogProvider {
                 }
             );
             let dropped = self
-                .execute(format!("DROP SCHEMA {}", self.quoted_schema(schema_name)))
+                .drop_exact(
+                    self.schemas_sql(),
+                    schema_name,
+                    format!("DROP SCHEMA {}", self.quoted_schema(schema_name)),
+                )
                 .await;
-            if let Err(error) = dropped {
-                exists = self.schema_exists(schema_name, Case::Exact).await?;
-                if exists || !if_exists {
-                    return Err(error);
+            match dropped {
+                Ok(dropped) => exists = dropped,
+                Err(error) => {
+                    exists = self.schema_exists(schema_name, Case::Exact).await?;
+                    if exists || !if_exists {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -581,26 +587,30 @@ impl DuckLakeCatalogProvider {
     }
 
     async fn table_exists(&self, schema_name: &str, table_name: &str, case: Case) -> Result<bool> {
-        let tables = self
-            .query(format!(
-                "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {}",
-                literal(&self.catalog_name),
-                literal(schema_name)
-            ))
-            .await?;
+        let tables = self.query(self.tables_sql(schema_name)).await?;
         Ok(tables.iter().any(|table| case.matches(table, table_name)))
     }
 
     async fn schema_exists(&self, schema_name: &str, case: Case) -> Result<bool> {
-        let schemas = self
-            .query(format!(
-                "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = {}",
-                literal(&self.catalog_name)
-            ))
-            .await?;
+        let schemas = self.query(self.schemas_sql()).await?;
         Ok(schemas
             .iter()
             .any(|schema| case.matches(schema, schema_name)))
+    }
+
+    fn tables_sql(&self, schema_name: &str) -> String {
+        format!(
+            "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {}",
+            literal(&self.catalog_name),
+            literal(schema_name)
+        )
+    }
+
+    fn schemas_sql(&self) -> String {
+        format!(
+            "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = {}",
+            literal(&self.catalog_name)
+        )
     }
 
     fn quoted_schema(&self, schema_name: &str) -> String {
@@ -619,6 +629,30 @@ impl DuckLakeCatalogProvider {
                 source: Box::new(e),
             })?
             .context(QueryFailedSnafu)
+    }
+
+    /// Runs `drop_sql` if `names_sql` returns exactly `name`, and returns whether it did.
+    /// `DuckDB` ignores the case of a name, so without one transaction around both, it would
+    /// drop what another writer created in between under a name in another case.
+    async fn drop_exact(&self, names_sql: String, name: &str, drop_sql: String) -> Result<bool> {
+        let pool = Arc::clone(&self.pool);
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = pool.connect()?;
+            let connection = &mut connection;
+            connection.set_option(OptionConnection::AutoCommit, "false".into())?;
+            let exists = query_connection_strings(connection, &names_sql)?.contains(&name);
+            if exists {
+                execute_sql(connection, &drop_sql)?;
+                connection.commit()?;
+            }
+            Ok(exists)
+        })
+        .await
+        .map_err(|e| Error::ConnectionFailed {
+            source: Box::new(e),
+        })?
+        .context(QueryFailedSnafu)
     }
 
     async fn execute(&self, sql: String) -> Result<()> {
