@@ -163,6 +163,7 @@ line and never ported is indistinguishable, later, from a patch that was never w
 
 ## Pre-upgrade Tasks
 
+- [ ] Audit the fork patch guards before touching any fork. In [`docs/dev/fork_patches.md`](https://github.com/spiceai/spiceai/blob/trunk/docs/dev/fork_patches.md), every Spice patch on each current fork line (`git log --oneline <upstream-base>..origin/spiceai-<X-1>`) has a row, and every row names a test in this repository that fails when the patch is lost, or says why it has none. Add the missing rows and tests first and run them on trunk, so a patch the merge drops fails a test instead of shipping.
 - [ ] Read the DataFusion [changelog](https://github.com/apache/datafusion/tree/main/dev/changelog) of the new version (open the target version's `branch-X` to see its changelog) to identify breaking changes and new features.
 - [ ] Read the DataFusion [blog](https://datafusion.apache.org/blog/) for the latest release.
 - [ ] Read the DataFusion [upgrade guides](https://datafusion.apache.org/library-user-guide/upgrading.html).
