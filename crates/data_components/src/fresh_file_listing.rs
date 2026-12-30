@@ -797,7 +797,7 @@ mod tests {
     }
 
     /// With a provider name, use the file connector's scoped, fresh listing.
-    /// Without one, exercise the layer with DataFusion's shared cache entry.
+    /// Without one, exercise the layer with `DataFusion`'s shared cache entry.
     fn day_partitioned(url: &str, guarded: bool, provider: Option<&str>) -> Arc<dyn TableProvider> {
         let mut url = ListingTableUrl::parse(url).expect("listing url");
         if let Some(name) = provider {
