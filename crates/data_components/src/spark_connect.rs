@@ -157,12 +157,7 @@ impl SparkSessionFactory {
         let connection = self.render_connection(token.as_deref());
         let rate_controller_permit =
             acquire_rate_controller_permit(self.rate_controller.as_ref()).await?;
-        let session = SparkSessionBuilder::remote(&connection)?
-            // Spark then fails, as Spice does, where it would otherwise wrap a number that
-            // overflows or answer NULL. It is the default from Spark 4.0.
-            .config("spark.sql.ansi.enabled", "true")
-            .build()
-            .await?;
+        let session = SparkSessionBuilder::remote(&connection)?.build().await?;
         drop(rate_controller_permit);
         Ok(Arc::new(session))
     }
@@ -191,6 +186,8 @@ struct SparkConnectInner {
     reconnect_lock: Mutex<()>,
     factory: SparkSessionFactory,
     join_push_down_context: String,
+    /// The time zone of the first session. Schemas and the pushdown policy follow from it.
+    time_zone: String,
     rate_controller: Option<Arc<RateController>>,
 }
 
@@ -218,16 +215,19 @@ impl SparkConnect {
         connection: &str,
         rate_controller: Option<Arc<RateController>>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let (factory, join_push_down_context) =
+        let (factory, mut join_push_down_context) =
             SparkSessionFactory::from_connection(connection, rate_controller.clone())?;
         let session = factory.build().await?;
         let rate_controller_permit =
             acquire_rate_controller_permit(rate_controller.as_ref()).await?;
-        let time_zone = session
-            .conf()
-            .get("spark.sql.session.timeZone", Some("unknown"))
-            .await?;
+        let time_zone = session.conf().get(SESSION_TIME_ZONE, None).await?;
         drop(rate_controller_permit);
+        let function_support = Arc::new(pushdown::function_support(&time_zone));
+        if !pushdown::is_utc(&time_zone) {
+            // One statement runs in one time zone.
+            join_push_down_context.push_str(";time_zone=");
+            join_push_down_context.push_str(&time_zone);
+        }
 
         Ok(Self {
             inner: Arc::new(SparkConnectInner {
@@ -235,9 +235,10 @@ impl SparkConnect {
                 reconnect_lock: Mutex::new(()),
                 factory,
                 join_push_down_context,
+                time_zone,
                 rate_controller,
             }),
-            function_support: Arc::new(pushdown::function_support(&time_zone)),
+            function_support,
         })
     }
 
@@ -353,11 +354,26 @@ impl SparkConnect {
             acquire_rate_controller_permit(self.inner.rate_controller.as_ref())
                 .await
                 .map_err(SparkError::from_external_error)?;
-        let result = op(session).await;
+        let result = match self.apply_settings(&session).await {
+            Ok(()) => op(session).await,
+            Err(err) => Err(err),
+        };
         drop(rate_controller_permit);
         result
     }
+
+    /// Applied before every operation: a server that expired, evicted or lost the session
+    /// makes a new one for the same `session_id`, with its defaults and without an error.
+    async fn apply_settings(&self, session: &SparkSession) -> Result<(), SparkError> {
+        let mut conf = session.conf();
+        // Spark then fails, as Spice does, where it would otherwise wrap a number that
+        // overflows or answer NULL. It is the default from Spark 4.0.
+        conf.set("spark.sql.ansi.enabled", "true").await?;
+        conf.set(SESSION_TIME_ZONE, &self.inner.time_zone).await
+    }
 }
+
+const SESSION_TIME_ZONE: &str = "spark.sql.session.timeZone";
 
 /// Spark `[INVALID_HANDLE.SESSION_*]` error sub-classes raised when the
 /// server-side session backing this handle no longer exists.

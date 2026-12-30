@@ -47,7 +47,7 @@ sources:
       - -c
       - |
         mkdir -p /tmp/w && cd /tmp/w
-        conf="--conf spark.sql.catalogImplementation=hive --conf spark.sql.session.timeZone=UTC --conf spark.sql.shuffle.partitions=2 --conf spark.ui.enabled=false"
+        conf="--conf spark.sql.catalogImplementation=hive --conf spark.sql.shuffle.partitions=2 --conf spark.ui.enabled=false"
         if [ ! -f loaded ]; then
           printf '%s\n' "$INIT" > init.sql
           { echo "CREATE TABLE wide USING parquet AS SELECT 1 AS c0"; for i in $(seq 999); do echo ", $i AS c$i"; done; echo ";"; } >> init.sql

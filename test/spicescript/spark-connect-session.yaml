@@ -3,7 +3,7 @@ duration: 45s
 description: >
   A Spark server whose sessions are in Los Angeles, with ANSI mode off. A query
   answers over the Spark table as over its accelerated copy, so neither setting
-  changes which rows come back.
+  changes which rows come back, also after the server restarts in another zone.
 
 sources:
   spark:
@@ -19,7 +19,7 @@ sources:
           (1, 5, 2000000000, 'a', DATE'2024-01-07', CAST(1.5 AS FLOAT), TIMESTAMP'2024-03-01 12:34:56.123456Z',
            TIMESTAMP_NTZ'2024-03-01 12:34:56.123456', 99999999.95, 60),
           (2, 7, 1, 'b', DATE'1969-12-31', CAST(2.5 AS FLOAT), TIMESTAMP'2024-03-01 20:00:00Z',
-           TIMESTAMP_NTZ'2024-03-01 20:00:00', 1.00, 1),
+           TIMESTAMP_NTZ'2024-03-01 20:00:00', 1.00, 1.0000000001),
           (3, -7, 1, 'c', DATE'1970-01-01', CAST(3.5 AS FLOAT), TIMESTAMP'2024-03-02 05:00:00Z',
            TIMESTAMP_NTZ'2024-03-02 05:00:00', 2.00, 2);
     command:
@@ -27,7 +27,8 @@ sources:
       - -c
       - |
         mkdir -p /tmp/w && cd /tmp/w
-        conf="--conf spark.sql.catalogImplementation=hive --conf spark.sql.session.timeZone=America/Los_Angeles --conf spark.sql.ansi.enabled=false --conf spark.sql.shuffle.partitions=2 --conf spark.ui.enabled=false"
+        zone=America/Los_Angeles; [ ! -f loaded ] || zone=UTC
+        conf="--conf spark.sql.catalogImplementation=hive --conf spark.sql.session.timeZone=$zone --conf spark.sql.ansi.enabled=false --conf spark.sql.shuffle.partitions=2 --conf spark.ui.enabled=false"
         if [ ! -f loaded ]; then
           printf '%s\n' "$INIT" > init.sql
           /opt/spark/bin/spark-sql $conf -f init.sql && touch loaded || exit 1
@@ -52,7 +53,7 @@ steps:
     expect: &all
       rows:
         - ['1', '5', a, '99999999.95', '60.0000000000']
-        - ['2', '7', b, '1.00', '1.0000000000']
+        - ['2', '7', b, '1.00', '1.0000000001']
         - ['3', '-7', c, '2.00', '2.0000000000']
   - query: SELECT id, k, s, a, amount FROM t ORDER BY id
     expect: *all
@@ -65,6 +66,8 @@ steps:
   - explain: SELECT id FROM t WHERE k * 1000000000 > 0
     contains: ['VirtualExecutionPlan name=SparkConnect', '* 1000000000L']
     omits: [FilterExec]
+  - query: SELECT big * CASE WHEN id = 1 THEN 2 ELSE 1 END AS n FROM t WHERE id = 1
+    expect: { rows: [['4000000000']] }
   # The sum of two INTs does not fit in one. Without ANSI mode Spark answers -294967296.
   - query: SELECT big + big AS twice FROM copy WHERE id = 1
     expect-error: verflow
@@ -82,6 +85,17 @@ steps:
     expect-empty: true
   - query: SELECT id FROM t WHERE CAST(f32 / CAST(10 AS REAL) AS DOUBLE) = 0.15
     expect-empty: true
+
+  # Spark gives a BIGINT 20 digits, and then has 9 left after the point.
+  - query: SELECT id FROM copy WHERE amount * CAST(2 AS BIGINT) > 2 AND id = 2
+    expect: &tenth { rows: [['2']] }
+  - query: SELECT id FROM t WHERE amount * CAST(2 AS BIGINT) > 2 AND id = 2
+    expect: *tenth
+  # A nanosecond later than the value.
+  - query: SELECT id FROM copy WHERE tsn < '2024-03-01 12:34:56.123456001'
+    expect: &earlier { rows: [['1']] }
+  - query: SELECT id FROM t WHERE tsn < '2024-03-01 12:34:56.123456001'
+    expect: *earlier
 
   # Spice reads a text with an offset in UTC, here 1969-12-31.
   - query: SELECT id FROM copy WHERE dt = '1970-01-01T00:30:00+01:00'
@@ -133,3 +147,14 @@ steps:
     expect: { rows: [['1']] }
   - explain: SELECT id FROM t WHERE t.k / 2 = 2 AND initcap(t.s) = 'A'
     contains: ['DIV 2', initcap]
+
+  # The server comes back without the session, and with UTC as its time zone.
+  - stop-source: spark
+  - start-source: spark
+  - query: SELECT id FROM t WHERE date_part('hour', ts) = 12
+    eventually: 60s
+    expect: *noon
+  - query: SELECT big + big AS twice FROM t WHERE id = 1
+    expect-error: verflow
+  - query: SELECT date_trunc('hour', tsn) AS h, date_trunc('month', dt) AS m, TIMESTAMP '2024-03-01 12:00:00' AS l FROM t WHERE id = 1
+    expect: *typed

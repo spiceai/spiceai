@@ -54,7 +54,7 @@ pub(crate) struct SparkDialect {
 }
 
 /// An integer literal is a `BIGINT` in Spice. Spark reads `2` as an `INT`, and then
-/// computes `k * 2` in 32 bits.
+/// computes `k * 2`, or `k * CASE WHEN b THEN 2 END`, in 32 bits.
 fn arithmetic(left: ast::Expr, op: BinaryOperator, right: ast::Expr) -> ast::Expr {
     ast::Expr::Nested(Box::new(ast::Expr::BinaryOp {
         left: Box::new(bigint_literal(left)),
@@ -85,8 +85,49 @@ fn bigint_literal(expr: ast::Expr) -> ast::Expr {
             op: ast::UnaryOperator::Minus,
             expr: Box::new(bigint_literal(*expr)),
         },
+        ast::Expr::Nested(expr) => ast::Expr::Nested(Box::new(bigint_literal(*expr))),
+        ast::Expr::Case {
+            case_token,
+            end_token,
+            operand,
+            conditions,
+            else_result,
+        } => ast::Expr::Case {
+            case_token,
+            end_token,
+            operand,
+            conditions: conditions
+                .into_iter()
+                .map(|when| ast::CaseWhen {
+                    condition: when.condition,
+                    result: bigint_literal(when.result),
+                })
+                .collect(),
+            else_result: else_result.map(|value| Box::new(bigint_literal(*value))),
+        },
+        ast::Expr::Function(mut call) if answers_with_an_argument(&call.name) => {
+            if let ast::FunctionArguments::List(list) = &mut call.args {
+                list.args = std::mem::take(&mut list.args)
+                    .into_iter()
+                    .map(|arg| match arg {
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)) => {
+                            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(bigint_literal(
+                                value,
+                            )))
+                        }
+                        other => other,
+                    })
+                    .collect();
+            }
+            ast::Expr::Function(call)
+        }
         other => other,
     }
+}
+
+fn answers_with_an_argument(function: &ast::ObjectName) -> bool {
+    let name = function.to_string();
+    ["abs", "coalesce", "greatest", "least", "nullif"].contains(&name.as_str())
 }
 
 /// Every `Dialect` method is forwarded explicitly, and the lint keeps it that way.
