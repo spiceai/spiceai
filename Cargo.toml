@@ -545,7 +545,10 @@ vstd = "=0.0.0-2026-12-13-1030"
 wasmtime = { version = "48.0.9", default-features = false, features = ["cranelift", "runtime", "std"] }
 wat = "1.248.0"
 
-flatbuffers = "25.2.10"
+# Each is the version its user's generated types are compiled against: Arrow's IPC
+# types for `arrow_tools`, Vortex's footer types for `cayenne`.
+flatbuffers = "26.12.11"
+flatbuffers-vortex = { package = "flatbuffers", version = "25.2.10" }
 
 # Vortex tagged releases publish version 0.1.0 in their Cargo.toml, not the actual release version,
 # so we specify git deps here directly. The [patch.crates-io] entries below exist to override

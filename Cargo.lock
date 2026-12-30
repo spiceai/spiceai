@@ -891,7 +891,7 @@ dependencies = [
  "base64 0.22.1",
  "criterion 0.7.0",
  "datafusion-common",
- "flatbuffers 25.12.19",
+ "flatbuffers 26.12.11",
  "insta",
  "serde_json",
  "snafu",

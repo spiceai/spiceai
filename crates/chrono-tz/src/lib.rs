@@ -98,9 +98,8 @@ pub use timezones::Tz;
 /// The `UTC` zone.
 pub const UTC: Tz = Tz::UTC;
 
-// The `Europe::London`-style constant for every zone, and `IANA_TZDB_VERSION`, which
-// upstream's tests name zones and the release by.
-#[cfg(test)]
+// `IANA_TZDB_VERSION`, and the `Europe::London`-style constant for every zone, which
+// upstream's tests name zones by.
 mod directory {
     #![expect(
         dead_code,
@@ -112,6 +111,8 @@ mod directory {
 }
 #[cfg(test)]
 use directory::*;
+/// The release of the IANA tz database in `tz/`, such as `2026f`.
+pub use directory::IANA_TZDB_VERSION;
 
 #[cfg(test)]
 mod numberphile;
