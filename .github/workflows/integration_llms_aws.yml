@@ -142,7 +142,7 @@ jobs:
         # inputs must not come from it. A read-only run may use it. Trunk's own share is planned.
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && steps.ci-role.outputs.full != 'true'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -248,6 +248,24 @@ jobs:
           if [ "$selected" -eq 0 ]; then
             echo "::error::The LLM integration filter '$filter' selected no tests, so this suite would report success without exercising any model. Point it at the current test module path under crates/llms/tests/."
             exit 1
+          fi
+
+          # xAI answers HTTP 402 to a valid chat request of an account without credit, so its tests
+          # cannot run then: skip them and say so. Any other answer, or none, leaves them in the run,
+          # and so does a run of xAI alone, which would test nothing. The key goes in through stdin,
+          # because a process list shows arguments.
+          if runs xai && [ "$MODEL_ALLOWLIST" != xai ]; then
+            status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 60 \
+              --header @- --json '{"model":"grok-4.3","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' \
+              https://api.x.ai/v1/chat/completions <<< "Authorization: Bearer ${SPICE_XAI_API_KEY}" || true)
+            echo "xAI answers a chat request with HTTP ${status}."
+            if [ "$status" = 402 ]; then
+              skipped=$(printf '%s\n' "$listed" | grep -c '_xai_.*: test$' || true)
+              message="${skipped} xAI tests skipped: the xAI account of CI has no credit (HTTP 402). They run again once it has. See https://github.com/spiceai/spiceai/issues/17662"
+              echo "::warning title=xAI tests skipped::${message}"
+              echo "⚠️ ${message}" >> "$GITHUB_STEP_SUMMARY"
+              MODEL_ALLOWLIST=$(printf '%s' "$MODEL_ALLOWLIST" | tr ',' '\n' | grep -vx xai | paste -sd, -)
+            fi
           fi
 
           # The binary is itself the libtest harness, so its options are passed directly. A `--`

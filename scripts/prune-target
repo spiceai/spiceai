@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# scripts/prune-target: free disk space in worktrees' target/ directories, and
+# keep the builds in them warm.
+#
+#   scripts/prune-target                      # this worktree
+#   scripts/prune-target ../wt-a ../wt-b      # those worktrees (or target dirs)
+#   scripts/prune-target --all --dry-run      # every worktree; delete nothing
+#   scripts/prune-target --max-size 60 ../wt  # and bring each target/ to 60 GiB
+#
+# Cargo writes a unit whose dependencies or features changed under a new hash,
+# beside the old one, and never deletes the old one. This removes those. A root
+# is a unit nothing else was built from: a binary, a test, the last crate of a
+# check. For each root (package, target, features, profile, flags) the copy used
+# last is kept, with every unit it was built from, along cargo's own dependency
+# edges. So the last build of each configuration stays fresh, whichever commands
+# made them. Incremental caches beyond one per remaining unit of a crate go too.
+#
+# --max-size then drops the roots used longest ago, until each target/ fits or
+# one root is left. Those builds start over (from the rustc cache, if any).
+#
+# "Used" is the latest write or read of a unit's fingerprint files. A filesystem
+# may record only the first read after a write (APFS), so what was seen is kept
+# in <profile>/.prune-target.json and the access times are reset for next time.
+#
+# A target/ that cargo is building in is skipped. Anything in it that is not a
+# cargo profile is left alone, but counts towards --max-size. Needs Python 3.11.
+
+from __future__ import annotations
+
+import argparse
+import collections
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import target_upkeep as upkeep  # noqa: E402
+
+GIB = 1 << 30
+LAST_USED = ".prune-target.json"
+# kache's preserve_incremental moves the caches to the second.
+INCREMENTAL = ("incremental", "incremental.kache-preserved")
+LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+# What tells one configuration of a cargo target from another. Dependencies are
+# left out: a copy that differs only in those is an older build of the same thing.
+CONFIG = ("rustc", "features", "declared_features", "target", "profile", "path", "rustflags", "config", "compile_kind")
+CACHE = re.compile(r"(.+)-[0-9a-z]{10,13}")  # rustc's <crate>-<hash, base 36>
+CRATE = re.compile(r"(?:test-)?(?:lib|bin|integration-test|example|bench|build-script)-(.+)\.json")
+
+
+def profile_dirs(target):
+    """The cargo profiles in target/ and one level down, as target/<triple>/debug is."""
+    found = list(upkeep.profiles(target))
+    for e in sorted(os.listdir(target)):
+        path = os.path.join(target, e)
+        if path not in found and os.path.isdir(path) and not os.path.islink(path):
+            found += upkeep.profiles(path)
+    return found
+
+
+def symlinked(pdir):
+    """Whether a directory whose entries would be deleted leads outside target/."""
+    return os.path.islink(pdir) or any(
+        os.path.islink(os.path.join(pdir, d)) for d in (".fingerprint", "build", "deps", *INCREMENTAL))
+
+
+def lock(pdir, dry_run, held):
+    """Take cargo's locks on a profile directory; False if a build holds one."""
+    for name in LOCKS:
+        path = os.path.join(pdir, name)
+        try:
+            # Created if missing, as cargo does, or a build could start unseen.
+            flags = os.O_RDONLY if dry_run else os.O_RDWR | os.O_CREAT
+            f = held.enter_context(open(os.open(path, flags | os.O_NOFOLLOW, 0o644)))
+        except FileNotFoundError:
+            continue
+        try:
+            fcntl.flock(f, (fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+class UnknownFormat(Exception):
+    """Cargo's records do not read as expected, so what to keep cannot be told."""
+
+
+def links(paths):
+    """(device, inode) -> [links found, links in all, allocated bytes], for the files at or under PATHS."""
+    seen = {}
+    for p in paths:
+        files = [os.path.join(r, f) for r, _, fs in os.walk(p) for f in fs] if os.path.isdir(p) else [p]
+        for f in files:
+            s = os.lstat(f)
+            seen.setdefault((s.st_dev, s.st_ino), [0, s.st_nlink, s.st_blocks * 512])[0] += 1
+    return seen
+
+
+class Target:
+    """The units of every profile in a target directory, keyed by (profile, hash)."""
+
+    def __init__(self, target, pdirs):
+        self.pdirs = pdirs
+        # Only what cargo has a record or a unit directory for: a hash-like name alone is not enough.
+        self.units = {(p, h): u for p in pdirs for h, u in upkeep.units(p).items()
+                      if (u["fingerprint"] or u["dir"]) and not os.path.islink(u["fingerprint"] or "")}
+        self.config, self.crates, self.deps = {}, {}, {}
+        self.last_used = collections.defaultdict(float)
+        self.times = []
+        for p in pdirs:
+            with contextlib.suppress(OSError, ValueError, AttributeError), open(os.path.join(p, LAST_USED)) as f:
+                self.last_used.update({(p, h): t for h, t in json.load(f).items()})
+        for k, u in self.units.items():
+            for f in os.listdir(u["fingerprint"]) if u["fingerprint"] else ():
+                path = os.path.join(u["fingerprint"], f)
+                s = os.lstat(path)
+                self.times.append((path, s))
+                self.last_used[k] = max(self.last_used[k], s.st_mtime, s.st_atime)
+        try:
+            self._read_fingerprints()
+        finally:
+            # Reading them is not a use.
+            for path, s in self.times:
+                os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns), follow_symlinks=False)
+        self.links = {k: links([u["dir"]] if u["dir"] else [p for p in (u["fingerprint"], *u["outputs"]) if p])
+                      for k, u in self.units.items()}
+        self.incremental = self._incremental_dirs()
+        # drop() also removes a deleted output's links at the profile root.
+        self.root_links = links(e.path for p in pdirs for e in os.scandir(p) if e.is_file(follow_symlinks=False))
+        self.bytes = sum(b for _, _, b in links([target]).values())
+
+    def _read_fingerprints(self):
+        value, wanted = collections.defaultdict(set), {}
+        for k, u in self.units.items():
+            fp = u["fingerprint"]
+            if not fp:
+                continue
+            config, deps, complete = [k[0], u["name"]], [], False
+            for f in sorted(os.listdir(fp)):
+                path = os.path.join(fp, f)
+                if f.endswith(".json"):
+                    with open(path) as j:
+                        try:
+                            data = json.load(j)
+                        except ValueError:
+                            continue  # cut short: cargo rebuilds the unit
+                    try:
+                        config += [f] + [json.dumps(data[c]) for c in CONFIG]
+                        deps += [int(d[3]).to_bytes(8, "little").hex() for d in data["deps"]]
+                    except (LookupError, TypeError, ValueError, OverflowError) as e:
+                        raise UnknownFormat(f"{path} is not in a format this script knows ({e!r})") from e
+                    if m := CRATE.fullmatch(f):
+                        self.crates[k] = (k[0], m.group(1).replace("-", "_"))
+                elif not f.startswith(("dep-", "output-")) and "." not in f:
+                    with open(path) as v:
+                        text = v.read().strip()
+                    if re.fullmatch(r"[0-9a-f]{16}", text):
+                        value[text].add(k)
+                        complete = True
+            if complete and len(config) > 2:
+                self.config[k], wanted[k] = tuple(config), deps
+        if self.units and not self.config:
+            raise UnknownFormat("no complete unit found in cargo's records")
+        # A dependency rebuilt in place since has a new value, so no edge leads to
+        # it: it is a root itself until its users are rebuilt.
+        self.deps = {k: set().union(*(value[v] for v in deps if v in value)) & self.config.keys()
+                     for k, deps in wanted.items()}
+
+    def _incremental_dirs(self):
+        """(profile, crate) -> [(path, its links)], newest first."""
+        found = collections.defaultdict(list)
+        for p in self.pdirs:
+            for sub in INCREMENTAL:
+                root = os.path.join(p, sub)
+                for e in os.listdir(root) if os.path.isdir(root) else ():
+                    path = os.path.join(root, e)
+                    m = CACHE.fullmatch(e)
+                    if m and os.path.isdir(path) and not os.path.islink(path):
+                        found[p, m.group(1)].append((os.stat(path).st_mtime, path))
+        return {c: [(path, links([path])) for _, path in sorted(ds, reverse=True)] for c, ds in found.items()}
+
+    def roots(self):
+        """The last-used copy of each root, oldest first."""
+        named = {d for k, deps in self.deps.items() for d in deps if d != k}
+        newest = {}
+        for k, c in self.config.items():
+            if k not in named and (c not in newest or self.last_used[k] > self.last_used[newest[c]]):
+                newest[c] = k
+        return sorted(newest.values(), key=lambda k: self.last_used[k])
+
+    def closure(self, roots):
+        keep, stack = set(roots), list(roots)
+        while stack:
+            for d in self.deps[stack.pop()]:
+                if d not in keep:
+                    keep.add(d)
+                    stack.append(d)
+        return keep
+
+    def stale_incremental(self, keep):
+        """The incremental directories beyond one per unit left of their crate, with KEEP as the units left."""
+        kept = collections.Counter(self.crates[k] for k in keep if k in self.crates)
+        return [d for c, dirs in self.incremental.items() for d in dirs[kept[c]:]]
+
+    def freed(self, keep):
+        """Bytes that deleting all but KEEP gives back: files whose every link goes."""
+        gone = collections.Counter()
+        size = {}
+        for ls in [ls for k, ls in self.links.items() if k not in keep] + [ls for _, ls in self.stale_incremental(keep)]:
+            for i, (n, total, b) in ls.items():
+                gone[i] += n
+                size[i] = total, b
+        return sum(b for i, (total, b) in size.items() if gone[i] + self.root_links.get(i, [0])[0] >= total)
+
+    def delete(self, keep):
+        for p in self.pdirs:
+            # Replaced, not written through: the name could be a link.
+            with tempfile.NamedTemporaryFile("w", dir=p, prefix=LAST_USED, delete=False) as f:
+                json.dump({h: self.last_used[q, h] for q, h in keep if q == p}, f)
+            os.replace(f.name, os.path.join(p, LAST_USED))
+        for path, _ in self.stale_incremental(keep):
+            shutil.rmtree(path)
+        for p in self.pdirs:
+            upkeep.drop(p, {h: u for (q, h), u in self.units.items() if q == p and (q, h) not in keep})
+        for path, s in self.times:
+            with contextlib.suppress(FileNotFoundError):
+                os.utime(path, ns=(10**9, s.st_mtime_ns), follow_symlinks=False)
+
+
+def prune(target, max_bytes, dry_run):
+    with contextlib.ExitStack() as held:
+        pdirs = []
+        for pdir in profile_dirs(target):
+            name = os.path.relpath(pdir, target)
+            if symlinked(pdir):
+                print(f"  {name}: skipped, it is or holds a symlinked directory")
+            elif lock(pdir, dry_run, held):
+                pdirs.append(pdir)
+            else:
+                # The whole target/: a build in one profile can use units of another.
+                print(f"  skipped: a cargo build (or another prune) is using {name}")
+                return 0
+        t = Target(target, pdirs)
+        roots = t.roots()
+        keep = t.closure(roots)
+        freed, dropped = t.freed(keep), 0
+        while max_bytes is not None and t.bytes - freed > max_bytes and len(roots) > 1:
+            roots.pop(0)
+            dropped += 1
+            keep = t.closure(roots)
+            freed = t.freed(keep)
+        after = t.bytes - freed
+        if not dry_run:
+            t.delete(keep)
+        print(f"  {t.bytes / GIB:.1f} -> {after / GIB:.1f} GiB, keeping {len(keep)} of {len(t.units)} units")
+        if dropped:
+            print(f"  --max-size: dropped the {dropped} builds (roots) used longest ago; they will rebuild")
+        if max_bytes is not None and after > max_bytes:
+            print(f"  still over --max-size: {after / GIB:.1f} GiB")
+        return freed
+
+
+def target_dir(path):
+    """The target directory PATH is or holds, or None."""
+    target = os.path.join(path, "target")
+    if os.path.isdir(target):
+        return os.path.realpath(target)
+    if os.path.isdir(path) and not os.path.exists(os.path.join(path, "Cargo.toml")) and any(profile_dirs(path)):
+        return os.path.realpath(path)
+    return None
+
+
+def git(*args):
+    run = subprocess.run(["git", *args], capture_output=True, text=True)
+    if run.returncode:
+        sys.exit(f"prune-target: not in a Git worktree; name one ({run.stderr.strip()})")
+    return run.stdout
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="scripts/prune-target",
+        description="Free disk space in worktrees' target/ directories, keeping the last build of each configuration warm.")
+    parser.add_argument("paths", nargs="*", metavar="WORKTREE", help="worktrees or target directories (default: this worktree)")
+    parser.add_argument("--all", action="store_true", help="every worktree of this repository")
+    parser.add_argument("--max-size", type=float, metavar="GIB", help="also drop the builds used longest ago until each target/ fits")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="print what would be freed; delete nothing")
+    args = parser.parse_args()
+    if args.all and args.paths:
+        parser.error("give worktrees or --all, not both")
+    if args.max_size is not None and args.max_size < 0:
+        parser.error("--max-size cannot be negative")
+
+    paths = args.paths
+    if args.all:
+        paths = [l.removeprefix("worktree ") for l in git("worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+    elif not paths:
+        paths = [git("rev-parse", "--show-toplevel").strip()]
+
+    freed, failed, seen = 0, False, set()
+    for path in paths:
+        target = target_dir(path)
+        if target is None:
+            if not args.all:
+                print(f"{path}: no target/ directory")
+                failed |= not os.path.isdir(path)
+            continue
+        if target in seen:
+            continue
+        seen.add(target)
+        print(target)
+        try:
+            freed += prune(target, None if args.max_size is None else args.max_size * GIB, args.dry_run)
+        except (OSError, UnknownFormat) as e:
+            print(f"  failed: {e}", file=sys.stderr)
+            failed = True
+    print(f"{'Would free' if args.dry_run else 'Freed'} about {freed / GIB:.1f} GiB")
+    if seen:
+        print(f"Disk: {shutil.disk_usage(next(iter(seen))).free / GIB:.1f} GiB free")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

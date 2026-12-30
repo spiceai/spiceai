@@ -9311,6 +9311,7 @@ async fn measure_append_with(
         Ok(Ok(measured)) => measured,
         Ok(Err(_)) | Err(_) => append_coalescer::MeasuredAppend {
             keys: append_coalescer::RowKeys::Alone,
+            partition: None,
             bytes: usize::MAX,
         },
     }
@@ -12577,7 +12578,7 @@ mod tests {
             async fn scan(
                 &self,
                 state: &dyn datafusion::catalog::Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[Expr],
                 limit: Option<usize>,
             ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>

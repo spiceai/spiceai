@@ -141,7 +141,7 @@ pub const MAX_GROUPING_SETS: usize = 4096;
 ///
 /// Handles the `sqlparser` statement, the `EXPLAIN` wrapper, and a query
 /// nested in `COPY (query) TO`. `COPY <table> TO`, `CREATE EXTERNAL TABLE`,
-/// and `RESET` carry no user expression tree that reaches the recursive planner.
+/// `CREATE EXTERNAL CATALOG`, and `RESET` carry no user expression tree that reaches the recursive planner.
 ///
 /// # Errors
 ///
@@ -158,7 +158,9 @@ pub fn ensure_statement_within_depth_limits(statement: &DFStatement) -> DFResult
             }
             CopyToSource::Relation(_) => Ok(()),
         },
-        DFStatement::CreateExternalTable(_) | DFStatement::Reset(_) => Ok(()),
+        DFStatement::CreateExternalTable(_)
+        | DFStatement::CreateExternalCatalog(_)
+        | DFStatement::Reset(_) => Ok(()),
     }
 }
 
@@ -769,6 +771,7 @@ fn push_child_exprs<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         | Expr::Extract { expr: inner, .. }
         | Expr::Ceil { expr: inner, .. }
         | Expr::Floor { expr: inner, .. }
+        | Expr::IsJson { expr: inner, .. }
         | Expr::IsNormalized { expr: inner, .. }
         | Expr::Prefixed { value: inner, .. }
         | Expr::Named { expr: inner, .. }
@@ -986,7 +989,9 @@ fn push_function_arguments<'a>(args: &'a FunctionArguments, out: &mut Vec<&'a Ex
                     out.push(&item.expr);
                 }
             }
-            FunctionArgumentClause::Limit(limit) => out.push(limit),
+            FunctionArgumentClause::Where(expr) | FunctionArgumentClause::Limit(expr) => {
+                out.push(expr);
+            }
             FunctionArgumentClause::Having(bound) => out.push(&bound.1),
             FunctionArgumentClause::OnOverflow(ListAggOnOverflow::Truncate {
                 filler: Some(filler),
@@ -1083,6 +1088,33 @@ mod tests {
             err.to_string().contains("nested more than"),
             "unexpected error: {err}"
         );
+    }
+
+    /// `IS JSON` is a postfix operator, so a long chain parses without nested descent, like
+    /// `AT TIME ZONE`.
+    #[test]
+    fn long_is_json_chain_is_rejected() {
+        let chain = " IS JSON".repeat(MAX_SQL_EXPR_DEPTH + 50);
+        let err =
+            depth_check(&format!("SELECT 'x'{chain}")).expect_err("deep IS JSON chain is rejected");
+        assert!(
+            err.to_string().contains("nested"),
+            "unexpected error: {err}"
+        );
+        depth_check("SELECT '1' IS JSON").expect("one IS JSON is under the cap");
+    }
+
+    /// The `WHERE` inside an aggregate's argument list holds an expression of any depth.
+    #[test]
+    fn deep_aggregate_argument_filter_is_rejected() {
+        let filter = vec!["a = 1"; MAX_SQL_EXPR_DEPTH + 50].join(" OR ");
+        let err = depth_check(&format!("SELECT COUNT(a WHERE {filter}) FROM t"))
+            .expect_err("deep filter inside an aggregate is rejected");
+        assert!(
+            err.to_string().contains("nested"),
+            "unexpected error: {err}"
+        );
+        depth_check("SELECT COUNT(a WHERE a = 1) FROM t").expect("a short filter is accepted");
     }
 
     /// A short `AT TIME ZONE` chain is a normal expression.

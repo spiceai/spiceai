@@ -376,7 +376,7 @@ RowConverterDeletionSnapshot  { tombstones: Arc<KeyDeletionIndex> }    KeyDeleti
 | `inlined_generation` / `inlined_structural_epoch` | `Arc<AtomicU64>` | cache validity (generation) and the strict-subset epoch that licenses the append-only delta path |
 | `inlined_row_count` / `durable_inlined_row_count` | `Arc<AtomicI64>` | live vs. durable corpus size — drives checkpoint and zero-corpus fast paths |
 | `published_inlined_seq` | `Arc<AtomicI64>` | in-memory visibility watermark (entries invisible until the watermark advances under `scan_state_lock`) |
-| `pending_tombstone_deltas`, `inlined_locally_published`, `pending_durable_tombstone_flips`, `pending_inline_tombstones` | `ParkingMutex<…>` / `AtomicU64` | the in-memory tombstone publish/defer machinery behind the per-tombstone `published` flag |
+| `pending_tombstone_deltas`, `inlined_locally_published`, `pending_durable_tombstone_flips`, `staged_inline_tombstones` | `ParkingMutex<…>` / `ArcSwap<StagedInlineTombstones>` | the in-memory tombstone publish/defer machinery behind the per-tombstone `published` flag |
 
 **`InlinedCache`** = `{ generation: u64, structural_epoch: u64, materialized_through_sequence: i64, tombstone_delta_seq: u64, batches: Arc<Vec<RecordBatch>>, view: Arc<Vec<InlinedViewEntry>> }`.
 

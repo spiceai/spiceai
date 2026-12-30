@@ -35,8 +35,10 @@ limitations under the License.
 //!
 //! A key of dictionaries and integer-like primitives packs into one integer
 //! (spiceai/datafusion#325); the fifth test pins that path
-//! and its group numbering, NULLs and partial emission. The next guards the
-//! fork's fix to the column-wise group values' partial emission.
+//! and its group numbering, NULLs and partial emission. The sixth pins, for both
+//! of these group values, that batches over one dictionary share the table from
+//! its values to their groups. The next guards the fork's fix to the column-wise group values'
+//! partial emission.
 //!
 //! The fork keeps a column's statistics through a cast that packs it into a
 //! dictionary (spiceai/datafusion#325); the last test
@@ -60,7 +62,7 @@ use datafusion::physical_plan::aggregates::group_values::multi_group_by::{
 use datafusion::physical_plan::aggregates::group_values::{
     GroupValues, new_group_values, packs_group_keys,
 };
-use datafusion::physical_plan::aggregates::order::GroupOrdering;
+use datafusion::physical_plan::aggregates::order::GroupClustering;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -271,7 +273,7 @@ fn a_single_dictionary_group_key_holds_memory_for_its_values_not_its_rows() -> T
     let batch = view_dictionary(&keys, &values)?;
     let schema = view_dictionary_schema();
 
-    let mut single = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+    let mut single = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
     let mut groups = Vec::new();
     single.intern(std::slice::from_ref(&batch), &mut groups)?;
     assert_eq!(single.len(), values.len());
@@ -303,7 +305,7 @@ fn a_single_dictionary_group_key_holds_memory_for_its_values_not_its_rows() -> T
 #[test]
 fn a_single_dictionary_group_key_numbers_groups_by_their_first_rows() -> TestResult {
     let schema = view_dictionary_schema();
-    let mut group_values = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+    let mut group_values = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
     let mut groups = Vec::new();
 
     // Rows: "b", "c", NULL key, "b", "a", NULL value, "c".
@@ -393,14 +395,14 @@ fn dictionary_and_integer_group_keys_pack_into_one_integer() -> TestResult {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(
-            packs_group_keys(&schema, &GroupOrdering::None),
+            packs_group_keys(&schema, &GroupClustering::None),
             packs,
             "{fields:?}"
         );
     }
 
     let schema = view_dictionary_and_status_schema();
-    let mut group_values = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+    let mut group_values = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
     let mut groups = Vec::new();
     // Rows: (b, 200), (a, 200), (NULL key, 404), (b again under another key,
     // 200), (NULL value, 404), (a, NULL).
@@ -460,6 +462,56 @@ fn dictionary_and_integer_group_keys_pack_into_one_integer() -> TestResult {
     Ok(())
 }
 
+/// Batches that share one dictionary share one table from its values to their groups,
+/// which is not built again for each batch.
+///
+/// The memory shows it. A first batch of one row makes a small table of the values it
+/// used, and a long batch over the same dictionary keeps that table, where one over a
+/// copy of the dictionary makes a table with an entry for every value.
+#[test]
+fn batches_that_share_a_dictionary_share_the_groups_of_its_values() -> TestResult {
+    const VALUES: usize = 4096;
+    const ROWS: usize = 8192;
+    let names: Vec<String> = (0..VALUES).map(|value| format!("value {value}")).collect();
+    let names: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+    let dictionary: ArrayRef = Arc::new(StringViewArray::from(names.clone()));
+    let copy: ArrayRef = Arc::new(StringViewArray::from(names));
+    let rows = |rows: usize, values: &ArrayRef, columns: usize| -> TestResult<Vec<ArrayRef>> {
+        let keys = UInt32Array::from(vec![7; rows]);
+        let d = DictionaryArray::<UInt32Type>::try_new(keys, Arc::clone(values))?;
+        let mut batch: Vec<ArrayRef> = vec![Arc::new(d)];
+        if columns == 2 {
+            batch.push(Arc::new(Int64Array::from(vec![200; rows])));
+        }
+        Ok(batch)
+    };
+
+    for schema in [
+        view_dictionary_schema(),
+        view_dictionary_and_status_schema(),
+    ] {
+        let columns = schema.fields().len();
+        let size_after = |second: &ArrayRef| -> TestResult<usize> {
+            let mut group_values = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
+            let mut groups = Vec::new();
+            group_values.intern(&rows(1, &dictionary, columns)?, &mut groups)?;
+            assert_eq!(groups, vec![0]);
+            group_values.intern(&rows(ROWS, second, columns)?, &mut groups)?;
+            assert_eq!(groups, vec![0; ROWS]);
+            assert_eq!(group_values.len(), 1);
+            Ok(group_values.size())
+        };
+        let shared = size_after(&dictionary)?;
+        let copied = size_after(&copy)?;
+        assert!(
+            shared + VALUES <= copied,
+            "{schema:?}: {shared} bytes after two batches over one dictionary, {copied} after \
+             batches over two equal ones"
+        );
+    }
+    Ok(())
+}
+
 /// After the column-wise group values emit their first groups, every group they
 /// keep stays findable, also groups whose keys share a hash: hashing skips
 /// NULLs, so keys of nullable columns with the same non-NULL values in the same
@@ -483,7 +535,7 @@ fn kept_groups_stay_findable_after_emitting_the_first_groups() -> TestResult {
     };
     let value = |code: usize| (code > 0).then(|| i64::try_from(code).expect("fits"));
     for round in 0..20 {
-        let mut group_values = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+        let mut group_values = new_group_values(Arc::clone(&schema), &GroupClustering::None)?;
         // Each kept group's key, by group index.
         let mut kept: Vec<[Option<i64>; 3]> = Vec::new();
         for step in 0..6 {
