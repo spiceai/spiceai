@@ -86,10 +86,10 @@ steps:
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM text_search(docs, 'zuluzulu') ORDER BY id" }
     expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":9000001}]' }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
-    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
     eventually: 60s
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM text_search(docs, 'zuluzulu') ORDER BY id" }
-    expect: { status: 200, body-contains: '"id":9000001' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"id":9000001' }
     eventually: 60s
 
   # A refresh that has finished answers the refreshed rows at once.

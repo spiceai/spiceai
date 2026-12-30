@@ -111,7 +111,7 @@ steps:
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["replaced"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["replaced"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
-    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
     eventually: 60s
 
   # An append refresh is one write: it shows its rows once its input has ended,
@@ -134,7 +134,7 @@ steps:
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["appended"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["appended"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
-    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
     eventually: 60s
   - query: SELECT count(*) AS n FROM appended
     expect: { rows: [['16']] }
@@ -160,7 +160,7 @@ steps:
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["appended_mem"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: MISS } }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["appended_mem"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
-    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 16 }] }
     eventually: 60s
   - query: SELECT count(*) AS n FROM appended_mem
     expect: { rows: [['16']] }

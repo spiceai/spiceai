@@ -79,5 +79,5 @@ steps:
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json, cache-control: no-cache }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 2}' }
     expect: { status: 200, json: [{ pointer: /results/0/primary_key/id, equals: 9000001 }] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 1}' }
-    expect: { status: 200, json: [{ pointer: /results/0/primary_key/id, equals: 9000001 }] }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results/0/primary_key/id, equals: 9000001 }] }
     eventually: 60s
