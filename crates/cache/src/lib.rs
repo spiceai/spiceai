@@ -986,11 +986,26 @@ impl TableChangeClock {
     /// before for the same table, less those whose table is gone: a dataset whose
     /// table is being replaced has two tables for a time, and the one that is
     /// dropped, whichever it is, must not take the other's lag with it.
+    ///
+    /// Every registration whose table is gone is dropped here, under whatever name
+    /// it was added, and a name left with none is dropped with it: the registry
+    /// holds an entry for each table alive, not for each name ever registered.
+    /// Tables are asked under this registry's own lock, never under `state`'s.
     pub(crate) fn add_read_lag(&self, table_ref: &TableReference, lag: ReadLag) {
         let mut read_lags = self.read_lags.write();
-        let of_table = read_lags.entry(Self::resolved_key(table_ref)).or_default();
-        of_table.retain(|known| known().is_some());
-        of_table.push(lag);
+        read_lags.retain(|_, of_table| {
+            of_table.retain(|known| known().is_some());
+            !of_table.is_empty()
+        });
+        read_lags
+            .entry(Self::resolved_key(table_ref))
+            .or_default()
+            .push(lag);
+    }
+
+    #[cfg(test)]
+    fn read_lag_registrations(&self) -> usize {
+        self.read_lags.read().values().map(Vec::len).sum()
     }
 
     /// The instant from which every read of the table sees a change published at
@@ -2247,6 +2262,49 @@ mod tests {
         clock.record_change(&docs, later);
         assert!(clock.changed_since(&read_docs, later));
         assert!(!clock.changed_since(&read_docs, later + Duration::from_millis(1)));
+    }
+
+    /// The read-lag registry holds a registration for each table alive, whatever its
+    /// lag, and none for a table that is gone, whether or not its name is ever
+    /// registered again. A table that stays keeps its lag.
+    #[test]
+    fn read_lag_registrations_of_tables_that_are_gone_are_reclaimed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let lives = |live: &Arc<AtomicBool>, lag: Duration| -> ReadLag {
+            let live = Arc::clone(live);
+            Arc::new(move || live.load(Ordering::Relaxed).then_some(lag))
+        };
+        let stays = Arc::new(AtomicBool::new(true));
+        let kept = TableReference::bare("kept_lagged");
+        clock.add_read_lag(&kept, lives(&stays, Duration::from_secs(5)));
+        clock.add_read_lag(
+            &TableReference::bare("kept_plain"),
+            lives(&stays, Duration::ZERO),
+        );
+        for i in 0..8_200 {
+            let transient = Arc::new(AtomicBool::new(true));
+            let lag = Duration::from_secs(if i % 2 == 0 { 5 } else { 0 });
+            clock.add_read_lag(
+                &TableReference::bare(format!("transient_{i}")),
+                lives(&transient, lag),
+            );
+            transient.store(false, Ordering::Relaxed);
+        }
+        clock.add_read_lag(&TableReference::bare("last"), lives(&stays, Duration::ZERO));
+        assert_eq!(
+            clock.read_lag_registrations(),
+            3,
+            "8,200 tables registered and dropped under names never used again must leave nothing"
+        );
+
+        let read_kept: HashSet<TableReference> = [kept.clone()].into();
+        let published = std::time::Instant::now();
+        clock.record_change(&kept, published);
+        assert!(clock.changed_since(&read_kept, published + Duration::from_secs(5)));
+        assert!(!clock.changed_since(&read_kept, published + Duration::from_millis(5_001)));
     }
 
     /// A dataset whose table is being replaced has two tables under one name. Each
