@@ -320,9 +320,98 @@ After each fork's version-branch PR merges, double-check that no Spice patch was
 
 ## Forked Dependency Test Coverage
 
-[`docs/dev/fork_patches.md`](https://github.com/spiceai/spiceai/blob/trunk/docs/dev/fork_patches.md) lists each fork patch, what breaks if it is lost, and the test that guards it. `scripts/check_fork_patches.py` fails the build when a pin moves without it.
+This section documents which tests in the Spice test suite verify the functionality of each forked dependency. **If a fork's patches are missing or incompatible after an upgrade, these tests should fail.**
 
-When upgrading, ensure those tests pass. A new fork patch adds its row and a test that fails without the patch.
+When upgrading, ensure all these tests pass. If adding a new patch to a fork, add corresponding test coverage.
+
+The per-patch list is [`docs/dev/fork_patches.md`](https://github.com/spiceai/spiceai/blob/trunk/docs/dev/fork_patches.md): each row names a patch, what breaks if it is lost, and the test that guards it. A new fork patch adds its row there with a test that fails without the patch. The tables below map each fork to the suites that exercise it as a whole.
+
+### DataFusion (`spiceai/datafusion`)
+
+| Patch/Feature                                   | Test Location                         | What It Verifies                                                                                                 |
+| ----------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| UDTF args in TableScan name (cache correctness) | `crates/runtime/tests/results_cache/` | Different UDTF calls (e.g., `read_parquet('/a')` vs `read_parquet('/b')`) don't incorrectly share cached results |
+| Core query execution                            | All integration tests                 | DataFusion query planning and execution                                                                          |
+| UDF/UDAF support                                | `crates/runtime/tests/` (various)     | User-defined functions work correctly                                                                            |
+
+### Ballista (`spiceai/datafusion-ballista`)
+
+| Patch/Feature              | Test Location               | What It Verifies                            |
+| -------------------------- | --------------------------- | ------------------------------------------- |
+| mTLS cluster communication | `crates/runtime-http/tests/tls/` | Secure scheduler-executor connections       |
+| UDF synchronization        | Cluster mode tests          | UDFs available across distributed executors |
+| Catalog synchronization    | Cluster mode tests          | Tables visible across cluster               |
+
+### DataFusion Federation (`spiceai/datafusion-federation`)
+
+| Patch/Feature            | Test Location                                          | What It Verifies                      |
+| ------------------------ | ------------------------------------------------------ | ------------------------------------- |
+| Federated query pushdown | `crates/runtime/tests/pushdown_roundtrip/`              | Queries pushed to source databases    |
+| Multi-source federation  | Various connector tests                                | Joining across different data sources |
+
+### DataFusion Table Providers (`datafusion-contrib/datafusion-table-providers`)
+
+| Patch/Feature        | Test Location                    | What It Verifies                |
+| -------------------- | -------------------------------- | ------------------------------- |
+| PostgreSQL connector | `crates/runtime/tests/postgres/` | PostgreSQL table provider works |
+| MySQL connector      | `crates/runtime/tests/mysql/`    | MySQL table provider works      |
+| DuckDB connector     | `test/spicescript/duckdb-connector.yaml` | DuckDB table provider works     |
+
+### Vortex (`spiceai/vortex`)
+
+| Patch/Feature                 | Test Location                   | What It Verifies                                |
+| ----------------------------- | ------------------------------- | ----------------------------------------------- |
+| Vortex-DataFusion integration | `crates/runtime/tests/cayenne/` | Cayenne accelerator with Vortex columnar format |
+| Vortex array operations       | `crates/cayenne/` benchmarks    | Compressed array read/write                     |
+
+### Iceberg-Rust (`spiceai/iceberg-rust`)
+
+| Patch/Feature                  | Test Location                       | What It Verifies                   |
+| ------------------------------ | ----------------------------------- | ---------------------------------- |
+| Iceberg-DataFusion integration | `crates/runtime/tests/iceberg/`     | Iceberg table scans via DataFusion |
+| Glue catalog support           | `test/spicescript/live/glue.yaml`   | AWS Glue Iceberg catalog           |
+| REST catalog support           | `crates/runtime-http/tests/iceberg_api/` | Iceberg REST catalog               |
+
+### Arrow-RS (`spiceai/arrow-rs`)
+
+| Patch/Feature         | Test Location                  | What It Verifies            |
+| --------------------- | ------------------------------ | --------------------------- |
+| Arrow IPC / Flight    | `crates/runtime-http/tests/flight/` | Arrow Flight protocol       |
+| Parquet read/write    | All accelerator tests          | Parquet file operations     |
+| Core array operations | All tests                      | Fundamental data operations |
+
+### Delta Kernel (`spiceai/delta-kernel-rs`)
+
+| Patch/Feature    | Test Location                             | What It Verifies               |
+| ---------------- | ----------------------------------------- | ------------------------------ |
+| Delta Lake reads | `crates/runtime/tests/delta_lake/`        | Reading Delta tables           |
+| Databricks Delta | `test/spicescript/live/databricks-{delta-lake,catalog}.yaml` | Databricks-hosted Delta tables |
+
+### Snowflake-RS (`spiceai/snowflake-rs`)
+
+| Patch/Feature       | Test Location                     | What It Verifies         |
+| ------------------- | --------------------------------- | ------------------------ |
+| Snowflake connector | `crates/runtime/tests/snowflake/` | Snowflake table provider |
+
+### Spark Connect (`spiceai/spark-connect-rs`)
+
+| Patch/Feature    | Test Location                             | What It Verifies                       |
+| ---------------- | ----------------------------------------- | -------------------------------------- |
+| Spark connector  | `crates/runtime/tests/spark/`             | Spark table provider via Spark Connect |
+| Databricks Spark | `test/spicescript/live/databricks-spark-connect.yaml` | Databricks-hosted Spark |
+
+### Rusqlite (`spiceai/rusqlite`)
+
+| Patch/Feature      | Test Location                   | What It Verifies              |
+| ------------------ | ------------------------------- | ----------------------------- |
+| Cayenne metastore  | `crates/runtime/tests/cayenne/` | SQLite metadata storage       |
+
+### Candle (`spiceai/candle`)
+
+| Patch/Feature        | Test Location                           | What It Verifies             |
+| -------------------- | --------------------------------------- | ---------------------------- |
+| ML model inference   | `crates/runtime-http/tests/models/`          | Local ML model execution     |
+| Embedding generation | `crates/runtime-http/tests/models/search.rs` | Vector embeddings for search |
 
 ## Common API Changes Reference
 
