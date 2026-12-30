@@ -1330,8 +1330,12 @@ impl PreparedStagedAppend {
 
     /// Acquire this partition's listing fence for write, returning an owned
     /// guard the coordinator holds across the cross-partition barrier.
-    pub async fn lock_listing_fence_write_owned(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        self.table.lock_listing_fence_write_owned().await
+    #[track_caller]
+    pub fn lock_listing_fence_write_owned(
+        &self,
+    ) -> impl std::future::Future<Output = crate::lock_trace::TrackedOwnedWriteGuard> + Send + 'static
+    {
+        self.table.lock_listing_fence_write_owned()
     }
 
     /// Apply the staged write inside the caller's metastore transaction.

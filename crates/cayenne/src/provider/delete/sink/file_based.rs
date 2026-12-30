@@ -141,7 +141,7 @@ pub struct FileBasedDeletionSink {
     /// a scan can capture file paths during plan-build, release its read
     /// fence, and then fail with `NotFound` when its plan executes against
     /// a file retention just removed.
-    listing_fence: Arc<tokio::sync::RwLock<()>>,
+    listing_fence: Arc<crate::lock_trace::TracedRwLock>,
 }
 
 impl FileBasedDeletionSink {
@@ -171,7 +171,7 @@ impl FileBasedDeletionSink {
         table_path: String,
         runtime_env: Arc<RuntimeEnv>,
         write_lock: Arc<TokioMutex<()>>,
-        listing_fence: Arc<tokio::sync::RwLock<()>>,
+        listing_fence: Arc<crate::lock_trace::TracedRwLock>,
     ) -> Self {
         Self {
             listing_table,

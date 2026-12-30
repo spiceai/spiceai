@@ -335,7 +335,7 @@ impl DataSink for CayennePartitionedAppendSink {
         // (f) Drop fence guards.
         prepared.sort_by(|a, b| a.table_id().cmp(b.table_id()));
 
-        let mut fence_guards: Vec<tokio::sync::OwnedRwLockWriteGuard<()>> =
+        let mut fence_guards: Vec<cayenne::lock_trace::TrackedOwnedWriteGuard> =
             Vec::with_capacity(prepared.len());
         for p in &prepared {
             fence_guards.push(p.lock_listing_fence_write_owned().await);
@@ -485,7 +485,7 @@ impl DataSink for CayennePartitionedAppendSink {
             .map(PreparedStagedAppend::take_prepared_on_conflict)
             .collect::<Vec<_>>();
 
-        let mut fence_guards: Vec<tokio::sync::OwnedRwLockWriteGuard<()>> =
+        let mut fence_guards: Vec<cayenne::lock_trace::TrackedOwnedWriteGuard> =
             Vec::with_capacity(prepared.len());
         for receipt in &prepared {
             fence_guards.push(receipt.lock_listing_fence_write_owned().await);
