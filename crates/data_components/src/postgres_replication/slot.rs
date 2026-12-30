@@ -941,12 +941,13 @@ pub async fn read_source_head(
     params: &ReplicationParams,
     timeout: Duration,
 ) -> Result<Option<(u64, Instant)>> {
-    let Ok(connected) = tokio::time::timeout(timeout, connect_setup(params)).await else {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let Ok(connected) = tokio::time::timeout_at(deadline, connect_setup(params)).await else {
         return Ok(None);
     };
     let (client, conn_task) = connected?;
     let read_at = Instant::now();
-    if let Ok(lsn) = tokio::time::timeout(timeout, current_wal_lsn(&client)).await {
+    if let Ok(lsn) = tokio::time::timeout_at(deadline, current_wal_lsn(&client)).await {
         return Ok(Some((lsn?, read_at)));
     }
     // Dropping the client does not close a connection with a query that is

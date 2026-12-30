@@ -3573,16 +3573,16 @@ struct BoundaryMetrics {
 /// A WAL position of the source, and the time just before it was read.
 type SourceHead = (u64, std::time::Instant);
 
-/// Longest wait for the source to accept a connection, and then to say its WAL
-/// position, before the read is given up and tried again at a later keepalive.
+/// Longest wait for a new connection to the source to say its WAL position. The
+/// stream pauses meanwhile; the read is tried again at a later keepalive.
 const SOURCE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How far one replication connection is known to be behind the source.
 ///
 /// A keepalive says how far the server has read its WAL for this connection, not
-/// how much is left: the server also answers a status update in the middle of a
-/// backlog, first of all right after the connection starts. What bounds the lag
-/// is a WAL position read from the source: once the stream passes it, everything
+/// how much is left: the server also sends one in the middle of a backlog, first
+/// of all right after the connection starts. What bounds the lag is a WAL
+/// position read from the source: once the stream passes it, everything durably
 /// committed before that read has been delivered.
 #[derive(Default)]
 struct CatchUp {
@@ -3595,13 +3595,18 @@ struct CatchUp {
 }
 
 impl CatchUp {
-    /// Take note that the server has read its WAL up to `wal_end` and sent
-    /// everything before it.
-    fn passed(&mut self, wal_end: u64) {
-        if let Some((_, read_at)) = self.head.take_if(|(lsn, _)| wal_end >= *lsn) {
-            let lag = read_at.elapsed();
-            self.lag = Some(self.lag.map_or(lag, |least| least.min(lag)));
+    /// Take note that everything below `wal_end` has been sent, on this
+    /// connection or before it. Whether that proves a smaller lag than known.
+    fn passed(&mut self, wal_end: u64) -> bool {
+        let Some((_, read_at)) = self.head.take_if(|(lsn, _)| wal_end >= *lsn) else {
+            return false;
+        };
+        let lag = read_at.elapsed();
+        let smaller = self.lag.is_none_or(|least| lag < least);
+        if smaller {
+            self.lag = Some(lag);
         }
+        smaller
     }
 
     /// Whether the connection has been less than `ready_lag` behind the source.
@@ -3630,8 +3635,8 @@ impl CatchUp {
         self.tried_at = Some(std::time::Instant::now());
         if let Some(error) = error {
             tracing::warn!(
-                slot = %params.slot_name,
-                "Could not read the current WAL position of the PostgreSQL source, so datasets on this replication slot that are still loading may become ready later. Retrying: {error}"
+                "Could not read the current WAL position of the PostgreSQL source of replication slot '{}', so datasets on it that are still loading may become ready later. Retrying: {error}",
+                params.slot_name
             );
         }
     }
@@ -4158,7 +4163,11 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     should_flush = true;
                     if !txn_open {
                         source.ack.credit_idle(wal_end.0);
-                        catch_up.passed(wal_end.0);
+                        // A smaller lag can make more members ready, so it is
+                        // passed on at once.
+                        if catch_up.passed(wal_end.0) {
+                            last_heartbeat_at = None;
+                        }
                         // `server_time_micros` is Postgres-epoch microseconds; 0
                         // marks a synthetic keepalive.
                         let heartbeat_due = server_time_micros > 0
@@ -4984,15 +4993,15 @@ mod tests {
         let (lag, every) = (Duration::from_secs(20), Duration::from_mins(1));
 
         let mut catch_up = CatchUp::default();
-        catch_up.passed(100);
+        assert!(!catch_up.passed(100));
         assert!(!catch_up.within(lag), "no position of the source is known");
         assert!(catch_up.needs_head(lag, every));
 
         catch_up.head = Some((500, Instant::now()));
-        catch_up.passed(499);
+        assert!(!catch_up.passed(499));
         assert!(!catch_up.within(lag), "behind the source");
         assert!(!catch_up.needs_head(lag, every), "on its way to a position");
-        catch_up.passed(500);
+        assert!(catch_up.passed(500));
         assert!(catch_up.within(lag));
         assert!(!catch_up.needs_head(lag, every));
 
@@ -5003,15 +5012,21 @@ mod tests {
             head: Some((500, read_at.expect("a clock older than 40 s"))),
             ..CatchUp::default()
         };
-        catch_up.passed(700);
+        assert!(catch_up.passed(700));
         assert!(!catch_up.within(lag));
         assert!(catch_up.within(Duration::from_mins(1)));
         assert!(catch_up.needs_head(lag, every));
         catch_up.tried_at = Some(Instant::now());
         assert!(!catch_up.needs_head(lag, every), "not again so soon");
         catch_up.head = Some((900, Instant::now()));
-        catch_up.passed(900);
+        assert!(catch_up.passed(900), "a smaller lag than before");
         assert!(catch_up.within(lag));
+        catch_up.head = catch_up.lag.and_then(|least| {
+            let read_at = Instant::now().checked_sub(least + lag);
+            read_at.map(|read_at| (950, read_at))
+        });
+        assert!(!catch_up.passed(950), "no smaller lag");
+        assert!(catch_up.within(lag), "what was proven stays so");
     }
 
     /// A dataset that leaves its slot on purpose says so, naming the dataset,
