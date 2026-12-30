@@ -29,6 +29,7 @@ use datafusion::common::{DFSchema, project_schema};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::TableProviderFilterPushDown;
+use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -156,7 +157,12 @@ impl SparkSessionFactory {
         let connection = self.render_connection(token.as_deref());
         let rate_controller_permit =
             acquire_rate_controller_permit(self.rate_controller.as_ref()).await?;
-        let session = SparkSessionBuilder::remote(&connection)?.build().await?;
+        let session = SparkSessionBuilder::remote(&connection)?
+            // Spark then fails, as Spice does, where it would otherwise wrap a number that
+            // overflows or answer NULL. It is the default from Spark 4.0.
+            .config("spark.sql.ansi.enabled", "true")
+            .build()
+            .await?;
         drop(rate_controller_permit);
         Ok(Arc::new(session))
     }
@@ -215,6 +221,13 @@ impl SparkConnect {
         let (factory, join_push_down_context) =
             SparkSessionFactory::from_connection(connection, rate_controller.clone())?;
         let session = factory.build().await?;
+        let rate_controller_permit =
+            acquire_rate_controller_permit(rate_controller.as_ref()).await?;
+        let time_zone = session
+            .conf()
+            .get("spark.sql.session.timeZone", Some("unknown"))
+            .await?;
+        drop(rate_controller_permit);
 
         Ok(Self {
             inner: Arc::new(SparkConnectInner {
@@ -224,7 +237,7 @@ impl SparkConnect {
                 join_push_down_context,
                 rate_controller,
             }),
-            function_support: Arc::new(pushdown::function_support()),
+            function_support: Arc::new(pushdown::function_support(&time_zone)),
         })
     }
 
@@ -485,15 +498,18 @@ impl TableProvider for SparkConnectTableProvider {
             // federate the plan only moves a denied predicate into the
             // `TableScan`, and `scan` then hands it to Spark anyway. Same
             // screen `SqlTable::supports_filters_pushdown` applies.
+            //
+            // `scan` gets the filter without the table's name, which `scope` lacks.
+            let filter = unnormalize_col((*filter).clone());
             if !self
                 .spark_connect
                 .function_support()
-                .supports(filter, scope.as_ref())
+                .supports(&filter, scope.as_ref())
             {
                 filter_push_down.push(TableProviderFilterPushDown::Unsupported);
                 continue;
             }
-            match expr_to_sql(filter, &self.schema) {
+            match expr_to_sql(&filter, &self.schema) {
                 Ok(_) => filter_push_down.push(TableProviderFilterPushDown::Exact),
                 Err(_) => filter_push_down.push(TableProviderFilterPushDown::Unsupported),
             }

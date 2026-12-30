@@ -25,7 +25,9 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, Cast, ScalarFunction, WindowFunction};
-use datafusion::logical_expr::{Expr, ExprSchemable, Operator, WindowFunctionDefinition};
+use datafusion::logical_expr::{
+    BinaryExpr, Expr, ExprSchemable, Operator, WindowFunctionDefinition,
+};
 use runtime_udfs_api::FunctionSupportBuilder;
 
 use crate::function_support::FunctionSupport;
@@ -77,11 +79,15 @@ const AGGREGATE_FUNCTIONS: &[&str] = &[
 pub(super) const UNFRAMED_WINDOW_FUNCTIONS: &[&str] =
     &["dense_rank", "lag", "lead", "ntile", "rank", "row_number"];
 
-pub(super) fn function_support() -> FunctionSupport {
+/// `time_zone` is the one of the Spark session, in which it starts a day and reads a
+/// timestamp without a zone. Spice takes both to be in UTC.
+pub(super) fn function_support(time_zone: &str) -> FunctionSupport {
+    let utc = ["UTC", "Etc/UTC", "Z", "+00:00"].contains(&time_zone);
     FunctionSupportBuilder::new()
         .scalar_call(Arc::new(
-            |call: &ScalarFunction, scope: Option<&DFSchema>| {
-                scalar_call_reads_the_same(call, scope.unwrap_or_else(|| DFSchema::empty_ref()))
+            move |call: &ScalarFunction, scope: Option<&DFSchema>| {
+                let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+                scalar_call_reads_the_same(call, scope, utc)
             },
         ))
         .aggregate_call(Arc::new(|call: &AggregateFunction| {
@@ -95,13 +101,13 @@ pub(super) fn function_support() -> FunctionSupport {
                 UNFRAMED_WINDOW_FUNCTIONS.contains(&window.name())
             }
         }))
-        .expression(Arc::new(|expr: &Expr, scope: Option<&DFSchema>| {
-            expression_reads_the_same(expr, scope.unwrap_or_else(|| DFSchema::empty_ref()))
+        .expression(Arc::new(move |expr: &Expr, scope: Option<&DFSchema>| {
+            expression_reads_the_same(expr, scope.unwrap_or_else(|| DFSchema::empty_ref()), utc)
         }))
         .build()
 }
 
-fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema) -> bool {
+fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema, utc: bool) -> bool {
     let name = call.func.name();
     let at_least = |arg: &Expr, low: i128| integer_literal(arg).is_some_and(|value| value >= low);
     SCALAR_FUNCTIONS.contains(&name)
@@ -112,42 +118,64 @@ fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema) -> bool {
             // A negative count leaves characters out in Spice, and all of them in Spark.
             ("left" | "right", [_, count]) => at_least(count, 0),
             // Spark takes `-0.0` and `0.0` for equal, and `DataFusion`'s `nullif` does not.
-            ("nullif", args) => args
-                .iter()
-                .all(|arg| arg.get_type(scope).is_ok_and(|t| !t.is_floating())),
+            ("nullif", args) => {
+                args.iter()
+                    .all(|arg| arg.get_type(scope).is_ok_and(|t| !t.is_floating()))
+                    && compare_the_same(args, scope, utc)
+            }
+            ("coalesce" | "greatest" | "least", args) => compare_the_same(args, scope, utc),
+            ("concat", args) => args.iter().all(|arg| reads_as_text(arg, scope)),
             ("date_part", [part, _]) => is_one_of(part, DATE_PARTS),
-            ("date_trunc", [unit, _]) => is_one_of(unit, DATE_TRUNC_UNITS),
+            // Spark answers with an instant, also for a date or a timestamp without a zone.
+            ("date_trunc", [unit, value]) => {
+                is_one_of(unit, DATE_TRUNC_UNITS)
+                    && (utc || matches!(value.get_type(scope), Ok(DataType::Timestamp(_, Some(_)))))
+            }
             ("substr" | "left" | "right" | "date_part" | "date_trunc", _) => false,
             _ => true,
         }
 }
 
-fn expression_reads_the_same(expr: &Expr, scope: &DFSchema) -> bool {
+fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
+    let same = |left: &Expr, right: &Expr| compares_the_same(left, right, scope, utc);
     match expr {
-        // Spark rounds the last digit of a decimal quotient, and answers a zero divisor
-        // with NULL unless `spark.sql.ansi.enabled` is set.
-        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::Divide | Operator::Modulo) => {
-            let not_decimal = |operand: &Expr| {
-                operand
-                    .get_type(scope)
-                    .is_ok_and(|data_type| data_type.is_integer() || data_type.is_floating())
-            };
-            not_decimal(&binary.left)
-                && not_decimal(&binary.right)
-                && divides_without_error(&binary.right)
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::Plus
+            | Operator::Minus
+            | Operator::Multiply
+            | Operator::Divide
+            | Operator::Modulo => arithmetic_reads_the_same(left, *op, right, scope),
+            Operator::StringConcat => reads_as_text(left, scope) && reads_as_text(right, scope),
+            Operator::And | Operator::Or => true,
+            _ => same(left, right),
+        },
+        Expr::InList(list) => list.list.iter().all(|item| same(&list.expr, item)),
+        Expr::Between(between) => {
+            same(&between.expr, &between.low) && same(&between.expr, &between.high)
         }
-        Expr::BinaryExpr(binary)
-            if matches!(
-                binary.op,
-                Operator::Plus | Operator::Minus | Operator::Multiply
-            ) =>
-        {
-            match (binary.left.get_type(scope), binary.right.get_type(scope)) {
-                (Ok(left), Ok(right)) => keeps_decimal_scale(binary.op, &left, &right),
+        Expr::InSubquery(within) => {
+            match (
+                within.expr.get_type(scope),
+                within.subquery.subquery.schema().fields().first(),
+            ) {
+                (Ok(left), Some(right)) => types_compare_the_same(&left, right.data_type(), utc),
                 _ => false,
             }
         }
-        Expr::Cast(cast) => cast_reads_the_same(cast, scope),
+        Expr::Case(case) => {
+            let results: Vec<Expr> = case
+                .when_then_expr
+                .iter()
+                .map(|(_, then)| then.as_ref().clone())
+                .chain(case.else_expr.as_deref().cloned())
+                .collect();
+            case.expr.as_deref().is_none_or(|value| {
+                case.when_then_expr
+                    .iter()
+                    .all(|(when, _)| same(value, when))
+            }) && compare_the_same(&results, scope, utc)
+        }
+        Expr::Cast(cast) => cast_reads_the_same(cast, scope, utc),
         Expr::TryCast(_) => false,
         Expr::Literal(value, _) => holds_whole_microseconds(value),
         Expr::AggregateFunction(call) => {
@@ -160,14 +188,131 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema) -> bool {
     }
 }
 
+/// Whether both engines answer the same for `left op right`, or both fail.
+fn arithmetic_reads_the_same(left: &Expr, op: Operator, right: &Expr, scope: &DFSchema) -> bool {
+    let (Ok(from), Ok(to)) = (left.get_type(scope), right.get_type(scope)) else {
+        return false;
+    };
+    let divides = matches!(op, Operator::Divide | Operator::Modulo);
+    if divides && !divides_without_error(right) {
+        return false;
+    }
+    match (&from, &to) {
+        (l, r) if l.is_integer() && r.is_integer() => true,
+        (DataType::Float64, r) if r.is_numeric() => true,
+        (l, DataType::Float64) if l.is_numeric() => true,
+        // Spark divides two `FLOAT`s as `DOUBLE`s, and makes a `DOUBLE` of one and an integer.
+        (DataType::Float32, DataType::Float32) => !divides,
+        // Spark rounds the last digit of a decimal quotient.
+        (l, r) if l.is_numeric() && r.is_numeric() => {
+            !divides && keeps_decimal_scale(op, operand_digits(left, l), operand_digits(right, r))
+        }
+        (DataType::Timestamp(..), DataType::Interval(_)) => true,
+        // With hours in the interval, Spark makes a timestamp of the date.
+        (DataType::Date32, DataType::Interval(_)) => matches!(
+            literal(right),
+            Some(ScalarValue::IntervalMonthDayNano(Some(value))) if value.nanoseconds == 0
+        ),
+        _ => false,
+    }
+}
+
+/// The precision and scale Spark gives a number in decimal arithmetic. A literal has as
+/// many digits as are written.
+fn operand_digits(operand: &Expr, data_type: &DataType) -> Option<(i16, i16)> {
+    if let Some(value) = integer_literal(operand) {
+        let digits = value.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
+        return Some((i16::try_from(digits).ok()?, 0));
+    }
+    decimal_digits(data_type)
+}
+
+fn compare_the_same(values: &[Expr], scope: &DFSchema, utc: bool) -> bool {
+    values.iter().enumerate().all(|(i, left)| {
+        values[i + 1..]
+            .iter()
+            .all(|right| compares_the_same(left, right, scope, utc))
+    })
+}
+
+/// Whether both engines bring two values to one type without changing either. A plan is
+/// federated before `DataFusion` adds the casts this takes, so Spark chooses its own.
+fn compares_the_same(left: &Expr, right: &Expr, scope: &DFSchema, utc: bool) -> bool {
+    let (Ok(from), Ok(to)) = (left.get_type(scope), right.get_type(scope)) else {
+        return false;
+    };
+    types_compare_the_same(&from, &to, utc)
+        || literal_converts(left, &to)
+        || literal_converts(right, &from)
+}
+
+fn types_compare_the_same(left: &DataType, right: &DataType, utc: bool) -> bool {
+    match (left, right) {
+        _ if left == right || is_string(left) && is_string(right) => true,
+        (DataType::Null, _) | (_, DataType::Null) => true,
+        _ if left.is_integer() && right.is_integer() => true,
+        (DataType::Float64, other) | (other, DataType::Float64) => other.is_numeric(),
+        (DataType::Date32, DataType::Timestamp(_, zone))
+        | (DataType::Timestamp(_, zone), DataType::Date32) => utc || zone.is_none(),
+        // A time skipped or repeated by a change of the clocks has no one instant.
+        (DataType::Timestamp(_, a), DataType::Timestamp(_, b)) => utc || a == b,
+        _ => match (decimal_digits(left), decimal_digits(right)) {
+            (Some((p1, s1)), Some((p2, s2))) => (p1 - s1).max(p2 - s2) + s1.max(s2) <= 38,
+            _ => false,
+        },
+    }
+}
+
+/// Whether a literal compared with a value of the type `to` is read as that type by both.
+fn literal_converts(expr: &Expr, to: &DataType) -> bool {
+    let Some(value) = literal(expr) else {
+        return false;
+    };
+    match (value.data_type(), to) {
+        // Every integer up to 2^24 is a `FLOAT`.
+        (from, DataType::Float32) if from.is_integer() => {
+            integer_literal(expr).is_some_and(|value| value.unsigned_abs() <= 1 << 24)
+        }
+        (from, DataType::Date32 | DataType::Timestamp(..)) if is_string(&from) => {
+            text_reads_the_same(&value, to)
+        }
+        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
+            value.cast_to(to).is_ok_and(|instant| !instant.is_null())
+        }
+        _ => false,
+    }
+}
+
+/// Whether both engines read a text literal as the same date or timestamp.
+fn text_reads_the_same(value: &ScalarValue, to: &DataType) -> bool {
+    let Some(text) = value.try_as_str().flatten() else {
+        return false;
+    };
+    match to {
+        // Spark reads a date up to the `T`; Spice first converts what follows to UTC.
+        DataType::Date32 => is_plain_date(text),
+        // Without a zone in the type, Spark leaves out the one in the text.
+        DataType::Timestamp(_, zone) => {
+            (zone.is_some() || is_plain_date(text) || is_plain_timestamp(text))
+                && value
+                    .cast_to(to)
+                    .is_ok_and(|value| !value.is_null() && holds_whole_microseconds(&value))
+        }
+        _ => false,
+    }
+}
+
+/// Whether Spice reads a value as text, and writes it as Spark does.
+fn reads_as_text(expr: &Expr, scope: &DFSchema) -> bool {
+    expr.get_type(scope)
+        .is_ok_and(|t| t.is_null() || is_string(&t) || t.is_integer())
+}
+
 /// Whether Spark keeps every digit of a sum, difference or product after the point. For a
 /// decimal result of more than 38 digits it drops them, down to six, and `DataFusion` does not.
 /// See `DecimalPrecisionTypeCoercion` and `DecimalType.adjustPrecisionScale` in Spark.
-fn keeps_decimal_scale(op: Operator, left: &DataType, right: &DataType) -> bool {
-    if !(left.is_decimal() || right.is_decimal()) || left.is_floating() || right.is_floating() {
-        return true;
-    }
-    let (Some((p1, s1)), Some((p2, s2))) = (decimal_digits(left), decimal_digits(right)) else {
+fn keeps_decimal_scale(op: Operator, left: Option<(i16, i16)>, right: Option<(i16, i16)>) -> bool {
+    let (Some((p1, s1)), Some((p2, s2))) = (left, right) else {
         return false;
     };
     let (whole, scale) = if op == Operator::Multiply {
@@ -192,8 +337,7 @@ fn decimal_digits(data_type: &DataType) -> Option<(i16, i16)> {
     }
 }
 
-/// Whether every value of `from` is one of `to`. Unless `spark.sql.ansi.enabled` is set, Spark
-/// wraps an integer that does not fit, and answers NULL for a decimal.
+/// Whether every value of `from`, rounded, is one of `to`.
 fn holds_every_value(to: &DataType, from: &DataType) -> bool {
     if to.is_integer() {
         let bits = |t: &DataType| t.primitive_width().unwrap_or(usize::MAX);
@@ -204,7 +348,11 @@ fn holds_every_value(to: &DataType, from: &DataType) -> bool {
         };
     }
     match (decimal_digits(from), decimal_digits(to)) {
-        (Some((p1, s1)), Some((p2, s2))) => p1 - s1 <= p2 - s2,
+        // Rounding can carry into one more digit, as from 9.95 to 10.0.
+        (Some((p1, s1)), Some((p2, s2))) => {
+            let signed_bigint = i16::from(*from == DataType::Int64);
+            p1 - signed_bigint - s1 + i16::from(s2 < s1) <= p2 - s2
+        }
         _ => false,
     }
 }
@@ -221,7 +369,7 @@ fn averages_a_decimal(name: &str, args: &[Expr], scope: &DFSchema) -> bool {
 /// nested values as text in other forms, reads text with spaces around it as a number, counts
 /// timestamps in seconds as numbers, has no timestamp finer or coarser than a microsecond, and
 /// starts a day in the time zone of its session.
-fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
+fn cast_reads_the_same(cast: &Cast, scope: &DFSchema, utc: bool) -> bool {
     let Ok(from) = cast.expr.get_type(scope) else {
         return false;
     };
@@ -234,15 +382,11 @@ fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
         (DataType::Null, _) => true,
         _ if from == *to => true,
         _ if is_string(&from) && is_string(to) => true,
-        (_, DataType::Date32) if is_string(&from) => {
-            string_literal(&cast.expr).is_some_and(|text| is_plain_date(&text))
-        }
-        (_, DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _))
-            if is_string(&from) =>
-        {
-            literal(&cast.expr)
-                .and_then(|text| text.cast_to(to).ok())
-                .is_some_and(|value| holds_whole_microseconds(&value))
+        (
+            _,
+            DataType::Date32 | DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _),
+        ) if is_string(&from) => {
+            literal(&cast.expr).is_some_and(|text| text_reads_the_same(&text, to))
         }
         (DataType::Boolean | DataType::Date32, _) if is_string(to) => true,
         (_, _) if from.is_integer() => {
@@ -254,18 +398,25 @@ fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
             decimal_digits(&from).is_some() && decimal_digits(to).is_some() && fits()
         }
         (DataType::Float32 | DataType::Decimal128(..), DataType::Float64)
-        | (DataType::Timestamp(..), DataType::Date32)
-        | (
-            DataType::Timestamp(TimeUnit::Microsecond, _),
-            DataType::Timestamp(TimeUnit::Nanosecond, _),
-        ) => true,
+        | (DataType::Timestamp(..), DataType::Date32) => true,
+        // Between a type with a zone and one without, Spark keeps the time of day in the
+        // zone of its session, and Spice the one in UTC.
+        (
+            DataType::Timestamp(TimeUnit::Microsecond, a),
+            DataType::Timestamp(TimeUnit::Nanosecond, b),
+        ) => a == b || utc && a.is_some() != b.is_some(),
         _ => false,
     }
 }
 
-/// Spark reads a date up to the `T`; Spice first converts what follows to UTC.
 fn is_plain_date(text: &str) -> bool {
     text.len() == 10 && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
+}
+
+fn is_plain_timestamp(text: &str) -> bool {
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+        .iter()
+        .any(|format| chrono::NaiveDateTime::parse_from_str(text, format).is_ok())
 }
 
 /// Spark's timestamps end at the microsecond.
@@ -341,7 +492,15 @@ mod tests {
             Field::new("d", DataType::Decimal128(10, 2), true),
             Field::new("w", DataType::Decimal128(38, 10), true),
             Field::new("f", DataType::Float64, true),
+            Field::new("r", DataType::Float32, true),
+            Field::new("b", DataType::Int64, true),
+            Field::new("m", DataType::Decimal128(18, 10), true),
             Field::new("dt", DataType::Date32, true),
+            Field::new(
+                "tsn",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
             Field::new(
                 "ts",
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
@@ -353,11 +512,15 @@ mod tests {
 
     /// The SQL sent to Spark for `sql`, or `None` when Spice evaluates it.
     fn sent(sql: &str) -> Option<String> {
+        sent_in("UTC", sql)
+    }
+
+    fn sent_in(time_zone: &str, sql: &str) -> Option<String> {
         let schema = schema();
         let expr = SessionContext::new()
             .parse_sql_expr(sql, &schema)
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
-        function_support()
+        function_support(time_zone)
             .supports(&expr, Some(&schema))
             .then(|| expr_to_sql(&expr, schema.inner()).unwrap_or_else(|e| panic!("{sql}: {e}")))
     }
@@ -410,6 +573,25 @@ mod tests {
             "avg(d)",
             "avg(d) OVER (ORDER BY k)",
             "upper(initcap(s)) = 'X'",
+            "dt = '1970-01-01T00:30:00+01:00'",
+            "dt IN ('1970-01-01T00:30:00+01:00')",
+            "dt BETWEEN '1970-01-01T00:30:00+01:00' AND '2024-01-07'",
+            "dt = s",
+            "s = 5",
+            "k = s",
+            "coalesce(s, k)",
+            "concat(s, f)",
+            "s || d",
+            "CASE WHEN k = 1 THEN s ELSE k END",
+            "CASE s WHEN 5 THEN 1 END",
+            "r / CAST(10 AS REAL)",
+            "r * k",
+            "r > 16777217",
+            "CAST(d AS DECIMAL(9,1))",
+            "tsn = '2024-03-01T12:34:56+01:00'",
+            "CAST('2024-03-01T12:34:56+01:00' AS TIMESTAMP) = tsn",
+            "dt + INTERVAL '1 hour'",
+            "dt - dt",
         ]
         .into_iter()
         .filter_map(sent)
@@ -438,7 +620,25 @@ mod tests {
                 "date_trunc('millisecond', ts)",
                 "date_trunc('millisecond', `ts`)",
             ),
-            ("d * (1 - d) = 0", "((`d` * (1 - `d`)) = 0)"),
+            ("d * (1 - d) = 0", "((`d` * (1L - `d`)) = 0)"),
+            ("k * 1000000000 > 0", "((`k` * 1000000000L) > 0)"),
+            ("k + -3", "(`k` + -3L)"),
+            ("f * 2.5", "(`f` * 2.5E0)"),
+            ("m * 2 > 100", "((`m` * 2L) > 100)"),
+            ("CAST(b AS DECIMAL(19,0))", "CAST(`b` AS DECIMAL(19,0))"),
+            ("CAST(d AS DECIMAL(10,1))", "CAST(`d` AS DECIMAL(10,1))"),
+            ("r > 3", "(`r` > 3)"),
+            ("d > 1.5", "(`d` > 1.5E0)"),
+            ("dt >= '2024-01-07'", "(`dt` >= '2024-01-07')"),
+            (
+                "dt + INTERVAL '1 month' > dt",
+                "((`dt` + INTERVAL '1' MONTH) > `dt`)",
+            ),
+            (
+                "tsn = TIMESTAMP '2024-03-01 12:34:56'",
+                "(`tsn` = CAST('2024-03-01 12:34:56' AS TIMESTAMP_NTZ))",
+            ),
+            ("ts >= dt", "(`ts` >= `dt`)"),
             ("d + d", "(`d` + `d`)"),
             ("CAST(k AS BIGINT)", "CAST(`k` AS BIGINT)"),
             ("CAST(5 AS SMALLINT)", "CAST(5 AS SMALLINT)"),
@@ -449,6 +649,58 @@ mod tests {
         ] {
             let sql_sent = sent(sql).unwrap_or_else(|| panic!("{sql} stayed in Spice"));
             assert_eq!(sql_sent, expected, "{sql}");
+        }
+    }
+
+    /// Shapes of TPC-H and TPC-DS, which run in Spark as a whole only if each is sent.
+    #[test]
+    fn the_predicates_of_the_tpc_queries_are_sent() {
+        let kept: Vec<_> = [
+            "dt <= DATE '1998-12-01' - INTERVAL '90 days'",
+            "dt >= DATE '1994-01-01' AND dt < DATE '1994-01-01' + INTERVAL '1 year'",
+            "dt BETWEEN CAST('1998-02-21' AS DATE) AND CAST('1998-02-21' AS DATE) + INTERVAL '30 days'",
+            "d BETWEEN 0.06 - 0.01 AND 0.06 + 0.01",
+            "sum(d * (1 - d) * (1 + d))",
+            "sum(CASE WHEN s = 'BRAZIL' THEN d * (1 - d) ELSE 0 END)",
+            "CASE WHEN s LIKE 'PROMO%' THEN d ELSE 0.0 END",
+            "substr(s, 1, 2) IN ('13', '31')",
+            "k IN (1, 2, 3)",
+            "k BETWEEN 1200 AND 1200 + 11",
+            "k = v - 53",
+            "v * 1.2 > d",
+            "d < 0.2 * k",
+            "coalesce(d, 0) + coalesce(d, 0)",
+            "s || ', ' || s",
+            "CAST(d AS DECIMAL(15,4)) > 0",
+        ]
+        .into_iter()
+        .filter(|sql| sent(sql).is_none())
+        .collect();
+        assert_eq!(kept, Vec::<&str>::new());
+    }
+
+    /// Spark starts a day, and reads a timestamp without a zone, in the zone of its session.
+    #[test]
+    fn what_depends_on_the_session_time_zone_is_sent_only_in_utc() {
+        for sql in [
+            "ts >= dt",
+            "ts = tsn",
+            "date_trunc('month', dt)",
+            "date_trunc('hour', tsn)",
+            "CAST(ts AS TIMESTAMP(9))",
+        ] {
+            assert!(sent_in("Etc/UTC", sql).is_some(), "{sql} stayed in Spice");
+            assert_eq!(sent_in("America/Los_Angeles", sql), None, "{sql}");
+        }
+        for sql in [
+            "date_trunc('month', ts)",
+            "ts >= TIMESTAMP '2024-03-01 00:00:00'",
+            "tsn >= dt",
+        ] {
+            assert!(
+                sent_in("America/Los_Angeles", sql).is_some(),
+                "{sql} stayed in Spice"
+            );
         }
     }
 }

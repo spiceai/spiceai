@@ -20,6 +20,7 @@ use arrow::{array::RecordBatch, datatypes::SchemaRef};
 use async_stream::stream;
 use async_trait::async_trait;
 use datafusion::{
+    common::tree_node::TreeNodeRecursion,
     error::{DataFusionError, Result as DataFusionResult},
     execution::SendableRecordBatchStream,
     physical_plan::stream::RecordBatchStreamAdapter,
@@ -144,6 +145,31 @@ fn spark_query_to_stream(
 fn spark_runs(plan: &LogicalPlan, function_support: &FunctionSupport) -> bool {
     !contains_unsupported_functions(plan, function_support).unwrap_or(true)
         && !holds_refused_array(plan, &spark_sql_dialect())
+        && join_keys_compare_the_same(plan, function_support).unwrap_or(false)
+}
+
+/// The two sides of an equijoin are separate expressions of the plan, so the check of
+/// each expression does not see that they are compared.
+fn join_keys_compare_the_same(
+    plan: &LogicalPlan,
+    function_support: &FunctionSupport,
+) -> DataFusionResult<bool> {
+    let mut same = true;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Join(join) = node {
+            let scope = join.left.schema().join(join.right.schema())?;
+            same = join.on.iter().all(|(left, right)| {
+                let compared = left.clone().eq(right.clone());
+                function_support.supports_expression(&compared, Some(&scope))
+            });
+        }
+        Ok(if same {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    })?;
+    Ok(same)
 }
 
 #[cfg(test)]
@@ -194,6 +220,30 @@ mod tests {
             assert_no_variable_reference_sent(send(plan));
         }
         send(&literal).expect("a string literal that holds ${ is sent");
+    }
+
+    /// Spark compares an integer with a text as integers, and Spice as texts.
+    #[test]
+    fn a_join_of_keys_of_two_types_is_not_sent() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::JoinType;
+        use datafusion::logical_expr::{LogicalPlanBuilder, table_scan};
+
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("n", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let join = |key: &str| {
+            let scan = |name| table_scan(Some(name), &schema, None);
+            let right = scan("r").and_then(LogicalPlanBuilder::build)?;
+            scan("l")?
+                .join(right, JoinType::Inner, (vec!["l.k"], vec![key]), None)?
+                .build()
+        };
+        let support = super::super::pushdown::function_support("UTC");
+        assert!(!spark_runs(&join("r.s").expect("a join"), &support));
+        assert!(spark_runs(&join("r.n").expect("a join"), &support));
     }
 
     /// Spark has `= ANY` only over a subquery, so Spice evaluates one over an array.

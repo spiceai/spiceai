@@ -48,9 +48,45 @@ pub(crate) fn spark_sql_dialect() -> BackslashEscapedStrings<SparkDialect> {
     )
 }
 
-/// [`CustomDialect`] with Spark's integer division and float literals.
+/// [`CustomDialect`] with Spark's integer division, literals and timestamp types.
 pub(crate) struct SparkDialect {
     inner: CustomDialect,
+}
+
+/// An integer literal is a `BIGINT` in Spice. Spark reads `2` as an `INT`, and then
+/// computes `k * 2` in 32 bits.
+fn arithmetic(left: ast::Expr, op: BinaryOperator, right: ast::Expr) -> ast::Expr {
+    ast::Expr::Nested(Box::new(ast::Expr::BinaryOp {
+        left: Box::new(bigint_literal(left)),
+        op,
+        right: Box::new(bigint_literal(right)),
+    }))
+}
+
+fn bigint_literal(expr: ast::Expr) -> ast::Expr {
+    match expr {
+        ast::Expr::Value(ast::ValueWithSpan {
+            value: ast::Value::Number(digits, false),
+            span,
+        }) if digits
+            .trim_start_matches('-')
+            .bytes()
+            .all(|b| b.is_ascii_digit()) =>
+        {
+            ast::Expr::Value(ast::ValueWithSpan {
+                value: ast::Value::Number(digits, true),
+                span,
+            })
+        }
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr: Box::new(bigint_literal(*expr)),
+        },
+        other => other,
+    }
 }
 
 /// Every `Dialect` method is forwarded explicitly, and the lint keeps it that way.
@@ -156,7 +192,16 @@ impl Dialect for SparkDialect {
         self.inner.int32_cast_dtype()
     }
 
+    /// Spark's `TIMESTAMP` is an instant, shown in the time zone of its session. A
+    /// timestamp without a zone is a `TIMESTAMP_NTZ`, which every server that speaks
+    /// Spark Connect has.
     fn timestamp_cast_dtype(&self, time_unit: &TimeUnit, tz: &Option<Arc<str>>) -> ast::DataType {
+        if tz.is_none() {
+            return ast::DataType::Custom(
+                ast::ObjectName::from(vec![ast::Ident::new("TIMESTAMP_NTZ")]),
+                vec![],
+            );
+        }
         self.inner.timestamp_cast_dtype(time_unit, tz)
     }
 
@@ -165,6 +210,9 @@ impl Dialect for SparkDialect {
         time_unit: &TimeUnit,
         tz: &Option<Arc<str>>,
     ) -> ast::DataType {
+        if tz.is_none() {
+            return self.timestamp_cast_dtype(time_unit, tz);
+        }
         self.inner.timestamp_literal_cast_dtype(time_unit, tz)
     }
 
@@ -218,7 +266,12 @@ impl Dialect for SparkDialect {
         &self,
         op: Operator,
     ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
-        self.inner.binary_operator_to_sql(op)
+        match op {
+            Operator::Plus => Some(|l, r| arithmetic(l, BinaryOperator::Plus, r)),
+            Operator::Minus => Some(|l, r| arithmetic(l, BinaryOperator::Minus, r)),
+            Operator::Multiply => Some(|l, r| arithmetic(l, BinaryOperator::Multiply, r)),
+            _ => self.inner.binary_operator_to_sql(op),
+        }
     }
 
     fn is_datafusion(&self) -> bool {

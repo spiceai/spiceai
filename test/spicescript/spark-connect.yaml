@@ -187,8 +187,10 @@ steps:
   - query: SELECT id FROM e WHERE CAST(k AS DECIMAL(10,-2)) = 0 ORDER BY id
     expect: { rows: [['1'], ['2'], ['3'], ['5']] }
   # Spark keeps nine digits after the point in this sum.
-  - query: SELECT CAST(dec + dec AS VARCHAR) AS twice FROM scalars WHERE id = 1
+  - query: SELECT dec + dec AS twice FROM scalars WHERE id = 1
     expect: { rows: [['2469135780246913578024691356.0246913578']] }
+  - explain: SELECT dec + dec AS twice FROM scalars WHERE id = 1
+    omits: ['`dec` + ']
   - query: SELECT CAST(ts AS BIGINT) AS us FROM scalars WHERE id = 1
     expect: { rows: [['1709296496123456']] }
   - query: SELECT id FROM scalars WHERE ts = TIMESTAMP '2024-03-01T12:34:56.123456Z' AND tsn = TIMESTAMP '2024-03-01T12:34:56.123456'
