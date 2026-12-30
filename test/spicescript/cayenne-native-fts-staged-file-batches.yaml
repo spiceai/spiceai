@@ -1,0 +1,127 @@
+name: cayenne-native-fts-staged-file-batches
+duration: 95s
+description: >
+  As `cayenne-native-fts-staged-batches`, but B stages each batch in the data
+  files form (`"form": "files"`), whatever its size. B builds the full-text
+  index runs over the batch's Vortex files when it stages them, the batch's
+  declaration carries the runs, and A commits them in the same record as the
+  files. Rows of every committed batch are searchable on both instances, with
+  the rows and BM25 scores DuckDB computes over the source rows plus the
+  batches; a batch sent twice adds its rows and its runs once, and a later
+  full refresh replaces them.
+
+sources:
+  src: { kind: files, shared: true }
+  state: { kind: files, shared: true }
+  duck: { kind: duckdb }
+
+variants:
+  a: { env: { SPICED_LOG: 'info,cayenne::native_fts=debug' } }
+  # B serves the test hook that stages a batch and sends it to A.
+  b: { env: { SPICED_LOG: 'info,cayenne::native_fts=debug', SPICE_TEST_STAGED_INGEST_HOOK: enabled } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-native-fts-staged-file-batches
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      params: { file_format: csv }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        # No primary key: a staged append is refused for a table with one,
+        # because each of its appends is checked against the table's rows.
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: duck }
+
+steps:
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          1,apple pie
+          2,banana bread
+          3,apple tart with apple sauce
+          4,pear tart
+    only: a
+  # `docs` in each oracle is the source rows plus the committed batches
+  # (`staged`), which later steps fill.
+  - source-exec:
+      duck: |
+        CREATE TABLE staged ("DocId" BIGINT, "Body" VARCHAR);
+        CREATE VIEW docs AS
+          SELECT * FROM read_csv('${sources.src.path}/docs.csv', header = true, columns = {'DocId': 'BIGINT', 'Body': 'VARCHAR'})
+          UNION ALL SELECT * FROM staged;
+        CREATE MACRO toks(s) AS list_filter(regexp_split_to_array(lower(s), '[^\p{L}\p{N}]+'), lambda x: x <> '');
+        CREATE MACRO has(s, t) AS coalesce(list_contains(toks(s), t), false);
+        -- Tantivy 0.26 rounds a field length down to one of these steps (`FIELD_NORMS_TABLE`).
+        CREATE MACRO qlen(x) AS list_max(list_filter([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,44,46,48,50,52,54,56,60,64,68,72,76,80,84,88,96,104,112,120,128,136,144,152,168,184,200,216,232,248,264,280,312,344,376,408,440,472,504,536,600,664,728,792,856,920,984], lambda v: v <= x));
+        CREATE MACRO bm25(t) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl, coalesce(len(list_filter(toks("Body"), lambda x: x = t)), 0)::DOUBLE AS f FROM docs),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl, (count(*) FILTER (WHERE f > 0))::DOUBLE AS df FROM d)
+          SELECT id, ln(1 + (s.n - s.df + 0.5) / (s.df + 0.5)) * f * 2.2 / (f + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f > 0;
+
+  - start: {}
+    only: a
+  - query: SELECT "DocId", "Body" FROM docs ORDER BY "DocId"
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+    eventually: 60s
+
+  # B stages batch 1 of slice `s` as data files and sends it twice: A
+  # commits it once.
+  - http:
+      path: /v1/test/staged_batches
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"dataset": "docs", "slice": "s", "number": 1, "sends": 2, "form": "files", "sql": "SELECT column1 AS \"DocId\", column2 AS \"Body\" FROM (VALUES (CAST(10 AS BIGINT), ''apple strudel''), (11, ''tart apple tart''), (12, ''plum jam''))"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /form, equals: files }
+        - { pointer: /outcomes/0/outcome, equals: committed }
+        - { pointer: /outcomes/1, equals: { outcome: already_committed, position: 1 } }
+    only: b
+  - source-exec:
+      duck: INSERT INTO staged VALUES (10, 'apple strudel'), (11, 'tart apple tart'), (12, 'plum jam');
+  - query: SELECT "DocId", "Body" FROM docs ORDER BY "DocId"
+    eventually: 30s
+  - query: SELECT "DocId" FROM text_search(docs, 'apple OR jam') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') OR has("Body", 'jam') ORDER BY "DocId"
+    eventually: 30s
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'tart')
+    oracle-sql: SELECT id, score FROM bm25('tart')
+    eventually: 30s
+
+  # A full refresh replaces the table with the source's rows alone.
+  - refresh: docs
+    only: a
+  - source-exec:
+      duck: DELETE FROM staged;
+  - query: SELECT "DocId" FROM text_search(docs, 'apple OR jam') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') OR has("Body", 'jam') ORDER BY "DocId"
+    eventually: 30s
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'tart')
+    oracle-sql: SELECT id, score FROM bm25('tart')
+    eventually: 30s
