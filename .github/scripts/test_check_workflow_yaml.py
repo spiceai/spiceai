@@ -1009,10 +1009,22 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 self.assertEqual(len(self.problems(text=kept)), expected)
 
     def test_the_spiceio_action_requires_the_same_verification_as_a_store_copy(self):
-        text = re.sub(r"run: bash .github/scripts/mc_cp[^\n]*", "uses: $/.github/actions/download-spiceio", self.DOC)
-        self.assertIn("uses: $/.github/actions/download-spiceio", text)
-        self.assertEqual(len(self.problems(text=text)), 1)
-        self.assertEqual(self.problems(text=text, verify=self.verify()), [])
+        for uses in ("$/.github/actions/download-spiceio", "./.github/actions/download-spiceio",
+                     "spiceai/spiceai/.github/actions/download-spiceio@trunk"):
+            with self.subTest(uses=uses):
+                action = (
+                    f"uses: {uses}\n"
+                    "        with:\n"
+                    "          endpoint: http://127.0.0.1:8333\n"
+                    "          source: s3://build/test_binaries/x.tar.zst\n"
+                    "          destination: ./x.tar.zst"
+                )
+                text = re.sub(r"run: bash .github/scripts/mc_cp[^\n]*", action, self.DOC)
+                self.assertIn(action, text)
+                self.assertEqual(len(self.problems(text=text)), 1)
+                self.assertEqual(self.problems(text=text, verify=self.verify()), [])
+                wrong = text.replace("destination: ./x.tar.zst", "destination: ./other.tar.zst")
+                self.assertEqual(len(self.problems(text=wrong, verify=self.verify())), 1)
 
     def test_a_step_that_names_a_store_key_counts_as_a_download(self):
         download = 'bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst'

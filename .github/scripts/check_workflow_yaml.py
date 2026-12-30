@@ -262,6 +262,7 @@ STORE_DOWNLOAD = re.compile(
     r"(?:\bmc\s+cp|mc_cp\.sh)\s+(?:-\S+\s+)*[\"']?spice-minio/(?:build|artifacts)/"
     r"|ARCHIVE_S3_URI|TEST_BINARY_OBJECT_KEY"
 )
+SPICEIO_DOWNLOAD = "$/.github/actions/download-spiceio"
 VERIFY_ACTION = "$/.github/actions/verify-attestation"
 SETUP_SPICED = "$/.github/actions/setup-spiced"
 WRITE_GATE = re.compile(r"steps\.ci-role\.outputs\.full\s*==\s*'true'|env\.CI_CACHE_READ_ONLY\s*!=\s*'true'")
@@ -420,7 +421,7 @@ def _script(step: dict) -> str:
 def _names_a_store_key(step: dict) -> bool:
     """Whether a step's script names one of the store's keys, read with continued lines joined or
     as written: a backslash at the end of a comment, or in another shell, continues nothing."""
-    if step.get("uses") == "$/.github/actions/download-spiceio":
+    if _local_action(step.get("uses")) == SPICEIO_DOWNLOAD:
         return True
     return bool(STORE_DOWNLOAD.search(_script(step)) or STORE_DOWNLOAD.search(str(step.get("run", ""))))
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
@@ -598,7 +599,6 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     "verifying it, or builds it with the shared compiler cache, so keep the step off trunk with "
                     f"`{REF_IS_NOT_TRUNK}` in its `if:`, or take the tool in a job whose token cannot write the repository"
                 )
-            script = _script(step)
             if not _names_a_store_key(step) or off_trunk:
                 continue
             verify = _step_after_downloads(steps, position)
@@ -619,7 +619,12 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                     "earlier step can change"
                 )
             file = str((verify.get("with") or {}).get("file") or "").strip()
-            if not file or not re.search(rf"""(?:^|(?<=[\s"'=;|&<>(])){re.escape(file)}(?=[\s"';|&<>)]|$)""", script):
+            if _local_action(step.get("uses")) == SPICEIO_DOWNLOAD:
+                inputs = step.get("with")
+                matches = isinstance(inputs, dict) and inputs.get("destination") == file
+            else:
+                matches = re.search(rf"""(?:^|(?<=[\s"'=;|&<>(])){re.escape(file)}(?=[\s"';|&<>)]|$)""", _script(step))
+            if not file or not matches:
                 problems.append(
                     f"{verifies}, but its `file:` (`{file}`) is not a file that step `{label}` names, spelled as "
                     "that step spells it, so what the store download wrote would run unverified"
