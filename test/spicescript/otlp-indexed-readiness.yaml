@@ -1,5 +1,5 @@
 name: otlp-indexed-readiness
-duration: 10s
+duration: 3s
 description: >
   An OTLP sink wrapped for full-text search has no initial refresh. It serves
   an empty table before the first INSERT. Replicas with either source fallback

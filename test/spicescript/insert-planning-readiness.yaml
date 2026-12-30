@@ -1,5 +1,5 @@
 name: insert-planning-readiness
-duration: 12s
+duration: 10s
 description: >
   Planning an INSERT must not publish a completed initial load. Both the writer
   and a joining replica refuse reads until the PostgreSQL source is released.
