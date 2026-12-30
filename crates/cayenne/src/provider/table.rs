@@ -50990,6 +50990,10 @@ impl CayenneTableProvider {
         self.expire_cached_snapshot_listing();
         self.listing_table.store(listing);
         self.notify_scan_input_change();
+        tracing::debug!(
+            "Refreshed in-memory state for table {} from catalog",
+            self.table_metadata.table_name
+        );
         if let Some(disk_cache) = &self.disk_cache {
             disk_cache.wake.notify_one();
         }
