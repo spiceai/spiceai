@@ -2888,6 +2888,9 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(pr[True]["merge_group"], e2e[True]["merge_group"])
         mac = e2e["jobs"]["build_macos"]
         self.assertEqual(mac["if"], "${{ needs.check_changes.outputs.relevant_changes == 'true' }}")
+        self.assertFalse(mac.get("continue-on-error"))
+        self.assertIn("build_macos", e2e["jobs"]["e2e-gate"]["needs"])
+
         def builds(job):
             return [
                 (step, shlex.split(line))
@@ -2896,12 +2899,13 @@ class RepositoryTest(unittest.TestCase):
                 if line.strip().startswith("cargo build ") and "testoperator" in line
             ]
 
-        (manual, _), = builds(pr["jobs"]["build-test"])
+        [(manual, dev_command)] = builds(pr["jobs"]["build-test"])
+        self.assertEqual(dev_command, ["cargo", "build", "-p", "testoperator", "--all-features", "--locked"])
         self.assertEqual(
             manual["if"],
             "${{ github.event_name == 'workflow_dispatch' && needs.check_changes.outputs.relevant_changes == 'true' }}",
         )
-        (build, command), = builds(mac)
+        [(build, command)] = builds(mac)
         self.assertNotIn("if", build)
         self.assertFalse(build.get("continue-on-error"))
         self.assertEqual(
