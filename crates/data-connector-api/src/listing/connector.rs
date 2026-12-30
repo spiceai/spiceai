@@ -6296,7 +6296,7 @@ mod tests {
     /// Two same-named provider generations on different stores use distinct
     /// cache references through the production creation path (#18503).
     #[tokio::test]
-    async fn hive_listings_cache_files_under_their_own_dataset() {
+    async fn hive_listings_have_distinct_scopes_and_see_appends() {
         let ctx = SessionContext::new();
         let objects = [
             ("one", "facts/p=a%2Bb/a.csv"),
@@ -6380,11 +6380,17 @@ mod tests {
             .await
             .expect("write later CSV");
         let (one, two) = tokio::join!(
-            pretty_rows(&ctx, "SELECT p FROM one WHERE p = 'a+b' ORDER BY id"),
-            pretty_rows(&ctx, "SELECT p FROM two WHERE p = 'other' ORDER BY id")
+            pretty_rows(
+                &ctx,
+                "SELECT id AS i, p FROM one WHERE p = 'a+b' ORDER BY id"
+            ),
+            pretty_rows(
+                &ctx,
+                "SELECT id AS i, p FROM two WHERE p = 'other' ORDER BY id"
+            )
         );
-        assert_eq!(cells(&one), ["a+b", "a+b"]);
-        assert_eq!(cells(&two), ["other"]);
+        assert_eq!(cells(&one), ["7 | a+b", "8 | a+b"]);
+        assert_eq!(cells(&two), ["7 | other"]);
     }
 
     /// `schema_source_path` replaces only the file schema. The hive partition
