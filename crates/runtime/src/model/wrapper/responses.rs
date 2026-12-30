@@ -207,6 +207,7 @@ impl Responses for ResponsesWrapper {
                     logged_stream,
                     span.clone(),
                     self.public_name.clone(),
+                    start,
                     labels,
                 )))
             }
@@ -299,6 +300,7 @@ where
         inner: S,
         span: tracing::Span,
         model_public_name: String,
+        started: Instant,
         labels: Vec<KeyValue>,
     ) -> Self {
         Self {
@@ -306,7 +308,7 @@ where
             accumulated_response: Arc::new(Mutex::new(None)),
             span,
             model_public_name,
-            started: Instant::now(),
+            started,
             labels,
         }
     }

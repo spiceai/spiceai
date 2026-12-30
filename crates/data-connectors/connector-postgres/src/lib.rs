@@ -32,9 +32,11 @@ use data_connector_api::{
     DataConnectorResult, NewDataConnectorResult, parameters::ConnectorContext,
     write_back::WriteBackDeliverer,
 };
-use datafusion::common::TableReference;
+use datafusion::common::{Constraints, TableReference};
 use datafusion::datasource::TableProvider;
-use datafusion_table_providers::postgres::{DynPostgresConnectionPool, PostgresTableFactory};
+use datafusion_table_providers::postgres::{
+    DynPostgresConnectionPool, Postgres as PostgresTable, write::PostgresTableWriter,
+};
 use datafusion_table_providers::sql::db_connection_pool::dbconnection;
 use datafusion_table_providers::sql::db_connection_pool::{
     Error as DbConnectionPoolError,
@@ -115,7 +117,6 @@ pub enum Error {
 
 /// `PostgreSQL` data connector.
 pub struct Postgres {
-    factory: PostgresTableFactory,
     pool: Arc<PostgresConnectionPool>,
     params: Parameters,
     replication_metrics:
@@ -351,13 +352,7 @@ impl DataConnectorFactory for PostgresFactory {
                     let pool = pool.with_unsupported_type_action(unsupported_type_action);
 
                     let pool = Arc::new(pool);
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "serves only the write path, whose `PostgresTableWriter` neither federates nor pushes filters, and the write-back schema probe, which reads only `schema()`; reads go through `federated_postgres_table_provider`"
-                    )]
-                    let factory = PostgresTableFactory::new(Arc::clone(&pool));
                     Ok(Arc::new(Postgres {
-                        factory,
                         pool,
                         params: params_for_replication,
                         replication_metrics:
@@ -1155,6 +1150,30 @@ async fn federated_postgres_table_provider(
     )))
 }
 
+/// Build a provider that also writes to the table. The writer hands the filters of a scan to
+/// its read provider, so that provider needs the deny-list too: it is the one of
+/// [`federated_postgres_table_provider`].
+async fn read_write_postgres_table_provider(
+    pool: Arc<PostgresConnectionPool>,
+    table_reference: TableReference,
+    on_conflict: Option<OnConflict>,
+) -> std::result::Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>>
+{
+    let read_provider =
+        federated_postgres_table_provider(Arc::clone(&pool), table_reference.clone()).await?;
+    let table = PostgresTable::new(
+        table_reference,
+        pool,
+        read_provider.schema(),
+        Constraints::default(),
+    );
+    Ok(PostgresTableWriter::create(
+        read_provider,
+        table,
+        on_conflict,
+    ))
+}
+
 /// Rejects a `refresh_mode: changes` dataset that has no key to apply UPDATE and
 /// DELETE events by, when it loads instead of after its changes stream starts.
 fn ensure_changes_primary_key(
@@ -1334,12 +1353,11 @@ async fn build_write_back_deliverer(
     // The source table schema, for the upsert leg's conflict target and for
     // casting each accelerator batch onto it. Same schema the read provider
     // reports.
-    let schema = postgres
-        .factory
-        .table_provider(dataset.path().into())
-        .await
-        .map_err(setup_error)?
-        .schema();
+    let schema =
+        federated_postgres_table_provider(Arc::clone(&postgres.pool), dataset.path().into())
+            .await
+            .map_err(setup_error)?
+            .schema();
 
     // The same `Arc` the CDC pump reads for its echo filter (cached, loaded once
     // per dataset): the deliverer registers each xid, the pump drops its echo.
@@ -1406,13 +1424,12 @@ impl DataConnector for Postgres {
         _context: &dyn ConnectorContext,
         dataset: &DatasetSpec,
     ) -> Option<DataConnectorResult<Arc<dyn TableProvider>>> {
-        match self
-            .factory
-            .read_write_table_provider_with_on_conflict(
-                dataset.path().into(),
-                durable_write_back_on_conflict(dataset),
-            )
-            .await
+        match read_write_postgres_table_provider(
+            Arc::clone(&self.pool),
+            dataset.path().into(),
+            durable_write_back_on_conflict(dataset),
+        )
+        .await
         {
             Ok(provider) => {
                 let provider = enrich_with_postgres_metadata(&self.pool, dataset, provider).await;

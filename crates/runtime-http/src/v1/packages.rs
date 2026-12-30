@@ -448,6 +448,7 @@ mod tests {
             let meta = result.meta.clone();
             let range = result.range.clone();
             let attributes = result.attributes.clone();
+            let extensions = result.extensions.clone();
             let data = result.bytes().await?.to_vec();
             self.held.fetch_add(data.len(), Ordering::SeqCst);
             let body = Bytes::from_owner(HeldBody {
@@ -464,6 +465,7 @@ mod tests {
                 meta,
                 range,
                 attributes,
+                extensions,
             })
         }
 

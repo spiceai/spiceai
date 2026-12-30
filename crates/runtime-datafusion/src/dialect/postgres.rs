@@ -20,7 +20,7 @@ use chrono::DateTime;
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::Result;
-use datafusion::logical_expr::{Expr, SortExpr};
+use datafusion::logical_expr::{Expr, Operator, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, TimezoneInfo, WindowFrameBound};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{
@@ -234,6 +234,25 @@ impl Dialect for SpicePostgreSqlDialect {
         self.inner.requires_explicit_comparison_coercion()
     }
 
+    fn is_datafusion(&self) -> bool {
+        self.inner.is_datafusion()
+    }
+
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        self.inner.array_function_is_equivalent(func_name, args)
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        self.inner.supports_any_over_nested_arrays()
+    }
+
+    fn binary_operator_to_sql(
+        &self,
+        op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        self.inner.binary_operator_to_sql(op)
+    }
+
     fn timestamp_literal_max_subsecond_digits(&self) -> Option<usize> {
         self.inner.timestamp_literal_max_subsecond_digits()
     }
@@ -420,9 +439,9 @@ mod tests {
         );
     }
 
-    /// The stock dialect is what trunk sends today. Kept as the contrast the
-    /// test above is written against: the column is wrapped and the bound is a
-    /// zone-less `TIMESTAMP`.
+    /// The stock dialect still wraps the column, which is what keeps a
+    /// `timestamptz` index from serving the predicate. The bound is already a
+    /// `TIMESTAMP WITH TIME ZONE` on this dialect.
     #[test]
     fn stock_postgres_dialect_wraps_a_timestamptz_column() {
         let data_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
@@ -430,7 +449,7 @@ mod tests {
         let sql = unparse(&PostgreSqlDialect {}, &schema, "ts", &data_type);
         assert_eq!(
             sql,
-            "(\"ts\" AT TIME ZONE 'UTC' > CAST('2021-05-03T00:00:00+00:00' AS TIMESTAMP))"
+            "(\"ts\" AT TIME ZONE 'UTC' > CAST('2021-05-03T00:00:00+00:00' AS TIMESTAMP WITH TIME ZONE))"
         );
     }
 
