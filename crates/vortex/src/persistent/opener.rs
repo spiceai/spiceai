@@ -1357,7 +1357,9 @@ mod tests {
     use crate::convert::exprs::DefaultExpressionConvertor;
     use crate::persistent::reader::DefaultVortexReaderFactory;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
+    // A synchronous test may initialize the session before a Tokio runtime is active.
+    static SESSION: LazyLock<VortexSession> =
+        LazyLock::new(|| VortexSession::default().with_tokio());
 
     #[test]
     fn bound_conjuncts_split_and_but_keep_or() -> anyhow::Result<()> {
@@ -1695,6 +1697,210 @@ mod tests {
             "a changed snapshot needs a new tree"
         );
         assert_ne!(filters[2], filters[5], "separate scans own their bindings");
+        Ok(())
+    }
+
+    fn counting_session() -> (VortexSession, impl Fn() -> usize) {
+        use std::sync::atomic::AtomicUsize;
+        use vortex::expr::stats::rewrite::StatsRewriteRule;
+        use vortex::scalar_fn::ScalarFnId;
+        use vortex::scalar_fn::builtin::compare::Compare;
+
+        // Vortex runs all registered rules on a cache miss. Contribute no proof so
+        // that only the built-in rules decide which rows the scan can skip.
+        #[derive(Debug, Default)]
+        struct RewriteMisses(AtomicUsize);
+
+        impl StatsRewriteRule for RewriteMisses {
+            fn scalar_fn_id(&self) -> ScalarFnId {
+                Compare.id()
+            }
+
+            fn falsify(
+                &self,
+                _expr: &BoundExpression,
+                _session: &VortexSession,
+            ) -> VortexResult<Option<BoundExpression>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+
+            fn satisfy(
+                &self,
+                _expr: &BoundExpression,
+                _session: &VortexSession,
+            ) -> VortexResult<Option<BoundExpression>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+        }
+
+        let session = VortexSession::default();
+        let counter = Arc::new(RewriteMisses::default());
+        session.stats().register_rewrite_ref(counter.clone());
+        (session, move || counter.0.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn scan_reuses_stats_rewrites_across_files() -> anyhow::Result<()> {
+        use crate::VortexSource;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_datasource::file::FileSource;
+        use datafusion_datasource::file_scan_config::FileScanConfig;
+        use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+        use datafusion_execution::object_store::ObjectStoreUrl;
+
+        let (session, misses) = counting_session();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let mut files = Vec::new();
+        for id in 1..=4 {
+            let path = format!("orders-{id}.vortex");
+            let batch = record_batch!(
+                ("OrderId", Int32, vec![-1, 0, id]),
+                ("Threshold", Int32, vec![1, 0, 0])
+            )?;
+            let expected = batch.slice(2, 1);
+            let size = write_arrow_to_vortex(Arc::clone(&store), &path, batch).await?;
+            files.push((PartitionedFile::new(path, size), expected));
+        }
+
+        // Both outcomes occur in every file. Comparing two columns keeps pruning
+        // at file scope, avoiding a separate rewrite in each column reader.
+        let schema = files[0].1.schema();
+        let filter = logical2physical(&ident("OrderId").gt(ident("Threshold")), &schema);
+        let base = VortexSource::new(TableSchema::from(schema), session);
+        let plan = || -> DFResult<_> {
+            let source = base
+                .try_pushdown_filters(vec![Arc::clone(&filter)], &ConfigOptions::default())?
+                .updated_node
+                .expect("pushing the filter should update the source")
+                .with_batch_size(8192);
+            let mut config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::parse("memory:///")?, source);
+            for (file, _) in &files {
+                config = config.with_file(file.clone());
+            }
+            Ok(config.build())
+        };
+        let check_file = async |scan: &FileScanConfig, partition: usize| -> anyhow::Result<()> {
+            let (file, expected) = &files[partition];
+            let batches = scan
+                .file_source
+                .create_file_opener(Arc::clone(&store), scan, partition)?
+                .open(file.clone())?
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(
+                batches,
+                std::slice::from_ref(expected),
+                "partition {partition}"
+            );
+            Ok(())
+        };
+
+        let scan = plan()?;
+        assert_eq!(misses(), 0);
+        check_file(&scan, 0).await?;
+        let first = misses();
+        assert!(first > 0, "the first file must trigger a stats rewrite");
+        for partition in 1..files.len() {
+            check_file(&scan, partition).await?;
+            assert_eq!(
+                misses(),
+                first,
+                "partition {partition} must reuse the rewrites"
+            );
+        }
+
+        let other_scan = plan()?;
+        assert_eq!(misses(), first);
+        check_file(&other_scan, 0).await?;
+        assert!(
+            misses() > first,
+            "a separate scan must rewrite its own tree"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_rewrites_a_column_filter_once_per_file() -> anyhow::Result<()> {
+        use datafusion::arrow::datatypes::Int32Type;
+
+        const ROWS: usize = 262_144;
+        // Vortex's per-file column reader rewrites its own derived predicate once.
+        const COLUMN_REWRITES_PER_FILE: usize = 1;
+
+        let (session, misses) = counting_session();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        // The payload keeps the file splittable. Only its first and last rows match.
+        let mut ids = vec![0; ROWS];
+        ids[0] = 1;
+        ids[ROWS - 1] = 2;
+        let batch = record_batch!(
+            ("OrderId", Int32, ids),
+            (
+                "Payload",
+                Utf8,
+                (0..ROWS)
+                    .map(|id| format!("payload-{id}"))
+                    .collect::<Vec<_>>()
+            )
+        )?;
+        let schema = batch.schema();
+        let size = write_arrow_to_vortex(Arc::clone(&store), "first.vortex", batch).await?;
+        let mut files = byte_splits("first.vortex", size, 2);
+        for (path, id) in [("second.vortex", 3), ("third.vortex", 4)] {
+            let batch = record_batch!(
+                ("OrderId", Int32, vec![-1, 0, id]),
+                ("Payload", Utf8, vec!["a", "b", "c"])
+            )?;
+            let size = write_arrow_to_vortex(Arc::clone(&store), path, batch).await?;
+            files.push(PartitionedFile::new(path, size));
+        }
+
+        let filter = logical2physical(&ident("OrderId").gt(lit(0)), &schema);
+        let mut opener = make_opener(store, TableSchema::from(Arc::clone(&schema)), Some(filter));
+        opener.session = session;
+        opener.projection = ProjectionExprs::from_indices(&[0, 1], &schema);
+        opener.file_pruning_predicate = opener.filter.clone();
+
+        // As in VortexSource, partition openers share the scan's bindings and weak reader map.
+        let check_file = async |partition: usize, expected: i32| -> anyhow::Result<_> {
+            let file = &files[partition];
+            let mut split = opener.clone();
+            split.partition = partition;
+            let mut stream = split.open(file.clone())?.await?;
+            let reader = split
+                .layout_readers
+                .get(&file.object_meta.location)
+                .and_then(|entry| entry.upgrade())
+                .expect("an open scan holds its layout reader");
+            let mut ids = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                ids.extend(batch.column(0).as_primitive::<Int32Type>().iter());
+            }
+            assert_eq!(ids, [Some(expected)], "partition {partition}");
+            Ok(reader)
+        };
+
+        // Hold the reader across sequential drains as overlapping splits do in a scan.
+        let first_reader = check_file(0, 1).await?;
+        let first = misses();
+        assert!(first > 0, "the first split must trigger a stats rewrite");
+        let second_reader = check_file(1, 2).await?;
+        assert!(Arc::ptr_eq(&first_reader, &second_reader));
+        assert_eq!(misses(), first, "the second split must reuse the rewrites");
+
+        for (partition, expected) in [(2, 3), (3, 4)] {
+            let before = misses();
+            check_file(partition, expected).await?;
+            let after = misses();
+            assert!(
+                (before..=before + COLUMN_REWRITES_PER_FILE).contains(&after),
+                "partition {partition}: only the column reader may add a rewrite ({before} -> {after})"
+            );
+        }
         Ok(())
     }
 
