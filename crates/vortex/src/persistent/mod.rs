@@ -2278,6 +2278,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use futures::StreamExt;
+        use vortex::array::VortexSessionExecute;
         use vortex::array::arrays::{ChunkedArray, PrimitiveArray};
         use vortex::buffer::ByteBufferMut;
         use vortex::file::OpenOptionsSessionExt;
@@ -2315,13 +2316,15 @@ mod tests {
         let source = CountingSource(file.segment_source(), Arc::clone(&reads));
         let reader = file.with_segment_source(Arc::new(source)).layout_reader()?;
 
+        let mut ctx = session.create_execution_ctx();
         let mut scan = ScanBuilder::new(session, reader)
             .with_absolute_concurrency(CONCURRENCY)
             .into_stream()?;
-        let mut yielded = 0;
+        let mut splits = Vec::new();
         while let Some(split) = scan.next().await {
-            assert_eq!(split?.len(), 2);
-            yielded += 1;
+            let split = split?.execute::<PrimitiveArray>(&mut ctx)?;
+            splits.push(split.as_slice::<i64>().to_vec());
+            let yielded = splits.len();
             let registered = reads.load(Ordering::SeqCst);
             assert!(
                 registered <= yielded + CONCURRENCY,
@@ -2329,7 +2332,9 @@ mod tests {
                  limited to {CONCURRENCY}"
             );
         }
-        assert_eq!((yielded, reads.load(Ordering::SeqCst)), (SPLITS, SPLITS));
+        let written: Vec<_> = (0..SPLITS as i64).map(|i| vec![i, i + 100]).collect();
+        assert_eq!(splits, written);
+        assert_eq!(reads.load(Ordering::SeqCst), SPLITS);
         Ok(())
     }
 }
