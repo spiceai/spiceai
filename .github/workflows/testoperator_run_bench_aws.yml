@@ -700,6 +700,14 @@ jobs:
           database: tpcds_sf${{ inputs.scale_factor }}
           sa-password: S3cretP@ssw0rd
 
+      - name: Setup ClickHouse TPC-H
+        if: ${{ contains(inputs.spicepod_path, 'clickhouse') && startsWith(inputs.query_set, 'tpch') }}
+        uses: $/.github/actions/setup-clickhouse-tpch
+        with:
+          scale-factor: ${{ inputs.scale_factor }}
+          database: tpch_sf${{ inputs.scale_factor }}
+          password: S3cretPassw0rd
+
       # Short-lived AWS credentials, kept out of the job's environment and passed to the step below.
       - name: Assume the Databricks Delta role
         id: aws-databricks-delta
@@ -806,6 +814,11 @@ jobs:
           SQL_WAREHOUSE_DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
           SQL_WAREHOUSE_DATABRICKS_SQL_WAREHOUSE_ID: ${{ vars.CI_DATABRICKS_SQL_WAREHOUSE_ID }}
           INSTA_UPDATE: ${{ steps.determine_update_snapshots.outputs.update_snapshots}}
+          CLICKHOUSE_HOST: 127.0.0.1
+          CLICKHOUSE_TCP_PORT: 19000
+          CLICKHOUSE_USER: bench
+          CLICKHOUSE_PASSWORD: S3cretPassw0rd
+          CLICKHOUSE_TPCH_DB: tpch_sf${{ inputs.scale_factor }}
           MSSQL_HOST: localhost
           MSSQL_USER: sa
           MSSQL_PASSWORD: S3cretP@ssw0rd
@@ -834,6 +847,10 @@ jobs:
       - name: Remove the SQL Server TPC-DS container
         if: ${{ always() && contains(inputs.spicepod_path, 'mssql') && inputs.query_set == 'tpcds' }}
         run: docker rm -f mssql-tpcds
+
+      - name: Remove the ClickHouse TPC-H container
+        if: ${{ always() && contains(inputs.spicepod_path, 'clickhouse') && startsWith(inputs.query_set, 'tpch') }}
+        run: docker rm -f clickhouse-tpch
 
       # The `-vnext` configs keep their `runtime.state` under
       # `s3://benchmarks/cayenne-object-native-state/<run id>-<attempt>/` (testoperator resolves both) in the
