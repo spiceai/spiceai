@@ -1,0 +1,67 @@
+name: search-results-cache-loading-dataset
+duration: 14s
+description: >
+  A `/v1/search` of every searchable dataset, asked while one of them is still
+  loading its first rows, leaves that dataset out and is not kept in the search
+  results cache: asked again it is searched again, and once the dataset is
+  ready the same request returns its row and is cached. `late` reads a view
+  that takes ten seconds, and its source is paused once `ready` has loaded, so
+  its first load cannot end while the first searches are asked.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: search-results-cache-loading-dataset
+  runtime:
+    caching:
+      search_results: { enabled: true, item_ttl: 10m }
+  datasets:
+    - from: postgres:public.docs
+      name: ready
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: DocId }
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+    - from: postgres:public.slow_docs
+      name: late
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: DocId }
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+
+steps:
+  # The function is volatile, so the view sleeps before it returns its row.
+  - source-exec:
+      src: |
+        CREATE TABLE docs ("DocId" int PRIMARY KEY, "Body" text NOT NULL);
+        INSERT INTO docs VALUES (1, 'apple pie'), (2, 'banana bread');
+        CREATE TABLE late_docs ("DocId" int PRIMARY KEY, "Body" text NOT NULL);
+        INSERT INTO late_docs VALUES (77, 'yankeeyankee strudel');
+        CREATE VIEW slow_docs AS SELECT "DocId", "Body" FROM late_docs d WHERE (SELECT true FROM pg_sleep(10 + d."DocId" * 0));
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM ready
+    expect: { rows: [['2']] }
+    eventually: 60s
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%slow_docs%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['1']] }
+    eventually: 30s
+  - pause-source: src
+
+  # `late` is still loading: the search leaves it out, and is not kept.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 0 }] }
+
+  # Once `late` is ready the same request returns its row, and is cached.
+  - unpause-source: src
+  - wait-ready: { timeout: 120s }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 77 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 77 }] }
