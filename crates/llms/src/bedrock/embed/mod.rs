@@ -30,11 +30,10 @@ use crate::bedrock::embed::titan::{
 
 use crate::embeddings::{
     Embed, Error as EmbedError, FailedToCreateEmbeddingSnafu, FailedToPrepareInputSnafu,
-    Result as EmbedResult,
+    Result as EmbedResult, encode_embedding,
 };
 use async_openai::types::embeddings::{
     CreateEmbeddingRequest, CreateEmbeddingResponse, Embedding, EmbeddingInput, EmbeddingUsage,
-    EmbeddingVector,
 };
 use async_trait::async_trait;
 use aws_sdk_bedrockruntime::types::error::ThrottlingException as BedrockThrottlingException;
@@ -305,12 +304,9 @@ where
 
         let texts = Self::convert_input_to_texts(&req.input);
 
-        let (vectors, num_tokens) = self
-            .embed_texts(texts)
-            .await
-            .boxed()
-            .context(FailedToCreateEmbeddingSnafu)?;
+        let (vectors, num_tokens) = self.embed_texts(texts).await?;
 
+        let format = req.encoding_format.clone().unwrap_or_default();
         let resp = CreateEmbeddingResponse {
             object: "list".to_string(),
             model: req.model.clone(),
@@ -321,7 +317,7 @@ where
                     #[expect(clippy::cast_possible_truncation)]
                     index: i as u32,
                     object: "embedding".to_string(),
-                    embedding: EmbeddingVector::Float(emb),
+                    embedding: encode_embedding(&format, emb),
                 })
                 .collect(),
             usage: EmbeddingUsage {
@@ -393,5 +389,90 @@ where
 
     fn size(&self) -> i32 {
         self.config.dimensions()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_bedrockruntime::config::{
+        BehaviorVersion, Credentials, Region, retry::RetryConfig,
+    };
+    use governor::Quota;
+    use runtime_rate_control::RateController;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use util::fibonacci_backoff::FibonacciBackoffBuilder;
+
+    /// A client of a local server that gives every request `response`, and that never retries.
+    async fn client(response: String, rate_controller: Arc<RateController>) -> BedrockClient {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let url = format!("http://{}", server.local_addr().expect("bound address"));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = server.accept().await {
+                let mut request = [0; 8192];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let config = aws_sdk_bedrockruntime::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .retry_config(RetryConfig::disabled())
+            .endpoint_url(url)
+            .build();
+        BedrockClient {
+            client: Arc::new(aws_sdk_bedrockruntime::Client::from_conf(config)),
+            retry_strategy: FibonacciBackoffBuilder::new().max_retries(Some(0)).build(),
+            rate_controller,
+        }
+    }
+
+    fn response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// `/v1/embeddings` answers 429 for `RateLimited` and 500 for any error that wraps it.
+    #[tokio::test]
+    async fn a_request_bedrock_keeps_throttling_fails_as_rate_limited() {
+        let throttled = response(
+            "429 Too Many Requests\r\nx-amzn-errortype: ThrottlingException",
+            r#"{"message":"Too many requests"}"#,
+        );
+        let client = client(throttled, crate::openai::default_rate_controller()).await;
+        let error = new_titan_v2(client, true, 256)
+            .embed_request(CreateEmbeddingRequest {
+                input: EmbeddingInput::String("hello".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("Bedrock throttles every request");
+        assert!(matches!(error, EmbedError::RateLimited { .. }), "{error:?}");
+    }
+
+    /// Three texts are three Titan requests, which a limit of three an hour allows at once.
+    #[tokio::test]
+    async fn a_request_counts_once_against_the_rate_limit() {
+        let rate_controller = RateController::builder()
+            .add_quota(Quota::per_hour(
+                std::num::NonZeroU32::new(3).expect("not zero"),
+            ))
+            .build();
+        let embedded = response("200 OK", r#"{"embedding":[1.0],"inputTextTokenCount":1}"#);
+        let model = new_titan_v2(client(embedded, rate_controller).await, true, 256);
+        let texts = ["one", "two", "three"].map(String::from).to_vec();
+        let vectors = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            model.embed(EmbeddingInput::StringArray(texts)),
+        )
+        .await
+        .expect("no request waits for the limit")
+        .expect("the server answers");
+        assert_eq!(*vectors, vec![vec![1.0]; 3]);
     }
 }

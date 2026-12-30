@@ -250,8 +250,8 @@ is a syntactic lint in CI: it fails when a cited run does not exist, or when a
 paragraph claims model checking in one of the few phrases it recognizes and
 cites no run. It cannot tell that an uncited sentence rests on the
 model, so review still has to. The
-merge queue runs the quick set of runs when the model changes, and the trunk
-tests run them all. A change to the protocol updates this design and the model
+trunk tests run every run twice a day; the merge queue runs none, so dispatch
+`cayenne_object_native.yml` on a branch that changes the model. A change to the protocol updates this design and the model
 together.
 
 ## Scopes

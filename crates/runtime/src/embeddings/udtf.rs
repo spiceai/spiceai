@@ -533,6 +533,10 @@ impl VectorSearchTableFunc {
 }
 
 impl TableFunctionImpl for VectorSearchTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     /// Runs the search once for each row of a `LATERAL` input whose query reads its columns,
     /// as in `FROM q CROSS JOIN LATERAL vector_search(docs, q.term)`. A row with a NULL query
     /// finds nothing.
@@ -875,7 +879,7 @@ impl TableProvider for VectorSearchUDTFProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -1166,7 +1170,7 @@ impl TableProvider for TopKByScoreProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
