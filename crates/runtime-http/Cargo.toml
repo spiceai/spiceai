@@ -16,7 +16,7 @@ data-accelerator-api = { path = "../data-accelerator-api" }
 app = { path = "../app" }
 arrow.workspace = true
 arrow-csv.workspace = true
-arrow-flight = { workspace = true, features = ["flight-sql-experimental"] }
+arrow-flight = { workspace = true, features = ["flight-sql"] }
 arrow-json.workspace = true
 async-openai.workspace = true
 async-stream.workspace = true

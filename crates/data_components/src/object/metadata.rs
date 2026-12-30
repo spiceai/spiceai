@@ -209,14 +209,14 @@ impl TableProvider for ObjectStoreMetadataTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let projected_schema = project_schema(&self.schema(), projection)?;
         Ok(Arc::new(ObjectStoreMetadataExec::new(
             projected_schema,
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
             filters,
             limit,
             self.ctx.clone(),

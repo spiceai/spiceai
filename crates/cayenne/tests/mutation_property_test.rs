@@ -2215,14 +2215,15 @@ fn overwrite_lets_a_waiting_batch_finish_its_groups() -> Result<(), String> {
 // index, but they stay durable until the orphaned-vector sweep reclaims them. The
 // protected-snapshot merge that follows runs with an empty index, and must still
 // tag its output at or above those vectors: a protected snapshot applies every
-// deletion above its tag to its rows, ignoring re-inserts, and both a reopen and
-// a retention pass reload the vectors from the catalog. The concurrent walks
-// reach this only by timing; here each maintenance pass runs at a fixed point.
+// deletion above its tag to its rows, ignoring re-inserts, and a reopen reloads
+// the vectors from the catalog, while a retention pass adds its own to the index.
+// The concurrent walks reach this only by timing; here each maintenance pass runs
+// at a fixed point.
 #[derive(Clone, Copy, Debug)]
 enum DeletionReload {
     /// Open the table again from the catalog.
     Reopen,
-    /// A retention pass that deletes a row reloads the index in place.
+    /// Keep the table open, and let a retention pass delete a row.
     RetentionPass,
 }
 
@@ -2339,7 +2340,7 @@ async fn reupsert_survives_bake_merge_and_reload(
             assert_eq!(
                 f.catalog.get_table_delete_files(&table_id).await?.len(),
                 3,
-                "the retention pass must delete its row, which reloads the deletion index"
+                "the retention pass must delete its row"
             );
             assert_converged(
                 &read_rows(&ctx, &name).await?,
@@ -2986,6 +2987,7 @@ impl object_store::MultipartUpload for DiscardedUpload {
         Ok(object_store::PutResult {
             e_tag: None,
             version: None,
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -3006,6 +3008,7 @@ impl object_store::ObjectStore for DropsOneDataPut {
             return Ok(object_store::PutResult {
                 e_tag: None,
                 version: None,
+                extensions: object_store::Extensions::default(),
             });
         }
         self.inner.put_opts(location, payload, opts).await

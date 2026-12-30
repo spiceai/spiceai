@@ -40,12 +40,13 @@ covers it too.
   first `Release` line names the release (`IANA_TZDB_VERSION`), and `LICENSE`.
 - **Kept**: every item that a workspace crate or a dependency references, with the `release`
   feature set and all targets on macOS: `Tz`, with every zone of the release, its `FromStr` parsing and
-  `name()`; `ParseError`; `TzOffset`, the offset type of `Tz`'s `chrono::TimeZone` impl; and `UTC`.
+  `name()`; `ParseError`; `TzOffset`, the offset type of `Tz`'s `chrono::TimeZone` impl; `GapInfo`, which
+  Arrow uses for local times a zone skips; and `UTC`.
   Uses were found by marking each public chrono-tz item `#[deprecated]` with a unique note and
   checking the workspace with `RUSTFLAGS="--force-warn deprecated"`, which reports uses inside
   dependencies too. The zones themselves all stay, because dependents parse zone names that
   arrive at run time.
-- **Removed**: the rest of the public API: `OffsetComponents`, `OffsetName`, `GapInfo` and
+- **Removed**: the rest of the public API: `OffsetComponents`, `OffsetName` and
   `Default for Tz`; the `serde`, `arbitrary`, `case-insensitive` and `filter-by-regex` features;
   and the `no_std` paths. `TZ_VARIANTS`, `IANA_TZDB_VERSION` and the `Europe::London`-style
   constant for each zone are no longer public and stay for the tests only (`#[cfg(test)]`).

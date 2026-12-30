@@ -242,8 +242,8 @@ is a syntactic lint in CI: it fails when a cited run does not exist, or when a
 paragraph claims model checking in one of the few phrases it recognizes and
 cites no run. It cannot tell that an uncited sentence rests on the
 model, so review still has to. The
-merge queue runs the quick set of runs when the model changes, and the trunk
-tests run them all. A change to the protocol updates this design and the model
+trunk tests run every run twice a day; the merge queue runs none, so dispatch
+`cayenne_object_native.yml` on a branch that changes the model. A change to the protocol updates this design and the model
 together.
 
 ## Scopes
@@ -327,6 +327,11 @@ promotion run on any node.
 operational limit, and it needs much less than many writers do. Maintenance records only rewrite files and draw no
 new sequence numbers (decision L4), so with one ingest writer they need no
 key footprints and no answer to decision C6 (model: `remote-maintenance*`).
+
+**Built:** the writer hands merges of protected snapshots to other instances and
+commits what they return in its next commit, so those merges leave its CPU and
+I/O without racing its commits.
+*Details:* [Merges the writer hands out](object-native-metastore-technical.md#merges-the-writer-hands-out).
 
 **Delivers:**
 

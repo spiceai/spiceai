@@ -242,8 +242,8 @@ jobs:
       # dispatch ref is the default branch the filter falls back to the last
       # commit alone (`getChangesInLastCommit`, src/main.ts). Dispatching from
       # `trunk` after an unrelated commit would therefore report this gate green
-      # having verified nothing. `integration.yml`, `e2e_test_ci.yml`,
-      # `helm-lint.yml`, and `integration_elasticsearch.yml` force the same way.
+      # having verified nothing. `integration.yml` and `e2e_test_ci.yml` force the
+      # same way.
       - name: Decide whether to run the verifier
         id: gate
         env:
