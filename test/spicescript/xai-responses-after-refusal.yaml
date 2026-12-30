@@ -9,7 +9,7 @@ description: >
   supporting it, and is not registered or checked after it leaves the Spicepod.
   A refusal in plain text, as a proxy sends, is checked again too. A check
   answered with a success Spice cannot read, which xAI bills, is not repeated,
-  whether it is the first check or a later one. In a cluster only the scheduler, which serves `/v1/responses`,
+  whether it is the first check or a later one. The checks back off. In a cluster only the scheduler, which serves `/v1/responses`,
   repeats a check.
   The server stands in for `api.x.ai` behind an HTTPS proxy; `spiced` trusts its
   certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
@@ -44,7 +44,7 @@ sources:
       - python
       - -c
       - |
-        import http.server, json, os, ssl
+        import http.server, json, os, ssl, time
         with open('/tmp/xai.pem', 'w') as f: f.write(os.environ['XAI_CERT'] + os.environ['XAI_KEY'])
         TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         TLS.load_cert_chain('/tmp/xai.pem')
@@ -84,7 +84,7 @@ sources:
                 os.makedirs(folder, exist_ok=True)
                 refused = name != 'grok-unreadable' and not os.path.exists(f'{folder}/accept-{name}')
                 if req['input'] == 'ping':
-                    with open(f'{folder}/checks', 'a') as f: f.write(f"{name} {'refused' if refused else 'accepted'}\n")
+                    with open(f'{folder}/checks', 'a') as f: f.write(f"{name} {'refused' if refused else 'accepted'} {time.time():.1f}\n")
                 # A proxy in front of xAI refuses in plain text.
                 if refused and name == 'grok-first': return self.answer(429, 'Too many requests')
                 if refused: return self.answer(429, {'code': 'resource-exhausted', 'error': 'Too many requests for team PROBE'})
@@ -115,10 +115,10 @@ spicepod:
   kind: Spicepod
   name: xai-responses-after-refusal
   models:
-    - { from: 'xai:grok-first', name: first, params: { xai_api_key: '${sources.xai.namespace}' } }
+    - &first { from: 'xai:grok-first', name: first, params: { xai_api_key: '${sources.xai.namespace}' } }
     - { from: 'xai:grok-second', name: second, params: { xai_api_key: '${sources.xai.namespace}' } }
-    - { from: 'xai:grok-unreadable', name: unreadable, params: { xai_api_key: '${sources.xai.namespace}' } }
-    - { from: 'xai:grok-garbled', name: garbled, params: { xai_api_key: '${sources.xai.namespace}' } }
+    - &unreadable { from: 'xai:grok-unreadable', name: unreadable, params: { xai_api_key: '${sources.xai.namespace}' } }
+    - &garbled { from: 'xai:grok-garbled', name: garbled, params: { xai_api_key: '${sources.xai.namespace}' } }
 
 steps:
   # Refused on the Responses API alone, the models are ready and serve chat.
@@ -155,9 +155,12 @@ steps:
       body-matches: '"id":"second"[^{]*"metadata":\{"supports_responses_api":false'
 
   # The second model is still refused, still checked, and still serves chat.
-  - source-query: { xai: "[ $(grep -c '^grok-second refused$' /tmp/${sources.xai.namespace}/checks) -ge 5 ] && echo checked again" }
+  - source-query: { xai: "[ $(grep -c '^grok-second refused' /tmp/${sources.xai.namespace}/checks) -ge 6 ] && echo checked again" }
     expect: { rows: [[checked again]] }
-    eventually: 60s
+    eventually: 90s
+  # The waits grow: the first is at most 1.3 s, and by now the last is at least 3.5 s.
+  - source-query: { xai: "awk '/^grok-second refused/ { gap = $3 - last; last = $3 } END { if (gap > 2) print \"backs off\" }' /tmp/${sources.xai.namespace}/checks" }
+    expect: { rows: [[backs off]] }
   - http:
       method: POST
       path: /v1/responses
@@ -173,13 +176,13 @@ steps:
 
   # Removed from the Spicepod, it is not checked again, though xAI would now accept it. The
   # accepted check of the first model was its last.
-  - edit-spicepod: { spicepod: { models: { second: null } } }
+  - edit-spicepod: { spicepod: { models: [*first, *unreadable, *garbled] } }
   - http: *chat
     expect: { status: 200 }
   - assert-log: { contains: ['Model \[second\] has been unloaded'] }
     eventually: 30s
   - source-exec: { xai: 'touch /tmp/${sources.xai.namespace}/accept-grok-second' }
-  - source-query: { xai: "grep -E 'first accepted|second accepted' /tmp/${sources.xai.namespace}/checks" }
+  - source-query: { xai: "grep -E 'first accepted|second accepted' /tmp/${sources.xai.namespace}/checks | cut -d' ' -f1,2" }
     expect: { rows: [[grok-first accepted]] }
     consistently: 20s
   - http:
@@ -204,6 +207,3 @@ steps:
   - source-query: { xai: 'grep -c unreadable /tmp/${sources.xai.namespace}/checks' }
     expect: { rows: [['2']] }
     cluster: true
-  # The checks back off: without the waits between them, there would be thousands.
-  - source-query: { xai: "[ $(grep -c '^grok-second refused$' /tmp/${sources.xai.namespace}/checks) -le 20 ] && echo spaced" }
-    expect: { rows: [[spaced]] }
