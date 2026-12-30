@@ -611,6 +611,30 @@ class CheckCiRoleJobsTest(unittest.TestCase):
             with self.subTest(verify=invalid):
                 self.assertEqual(len(self.problems(steps + invalid)), 1)
 
+    def test_full_roles_require_success_for_independent_steps_after_a_spiceio_download(self):
+        steps = CHOOSE + ASSUME.format(role=CHOSEN) + (
+            "      - uses: $/.github/actions/download-spiceio\n"
+            "        with:\n          destination: ./x.tar.zst\n"
+            "      - uses: $/.github/actions/verify-attestation\n"
+            "        id: verify\n"
+            "        with:\n          file: ./x.tar.zst\n"
+            "      - id: ready\n        run: test -s ./x.tar.zst\n"
+        )
+        for condition in ("!cancelled() && steps.verify.outcome == 'success'",
+                          "!cancelled() && steps.ready.outcome == 'success'", "success() && always()"):
+            consumer = "      - if: ${{ " + condition + " }}\n        run: tar -xf x.tar.zst\n"
+            self.assertEqual(self.problems(steps + consumer), [], condition)
+        cleanup = "      - if: always()\n        run: kill ${{ steps.setup-spiceio.outputs.pid }} || true\n"
+        self.assertEqual(self.problems(steps + cleanup), [])
+        for consumer in (
+            "if: always()\n        run: tar -xf x.tar.zst",
+            "if: always()\n        uses: ./consume\n        with:\n          file: ./x.tar.zst",
+            "if: steps.ready.outcome == 'success' || always()\n        run: tar -xf ./x.tar.zst",
+            "if: always() && steps.ci-role.outcome == 'success'\n        run: tar -xf ./x.tar.zst",
+        ):
+            with self.subTest(consumer=consumer):
+                self.assertEqual(len(self.problems(steps + "      - " + consumer + "\n")), 1)
+
     def test_spiced_and_verify_steps_follow_the_role_steps_output(self):
         steps = CHOOSE + ASSUME.format(role=CHOSEN)
         spiced = f"      - name: Setup spiced\n        uses: {check_workflow_yaml.SETUP_SPICED}\n"

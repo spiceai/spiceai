@@ -197,7 +197,7 @@ jobs:
           INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_test/integration.tar.zst -- bedrock_test_ai_if_answers
 
       - name: Push snapshots to branch
-        if: ${{ !cancelled() && steps.ci-role.outputs.full == 'true' && (inputs.update_snapshots == 'always' || github.event_name == 'schedule') }}
+        if: ${{ !cancelled() && steps.archive-ready.outcome == 'success' && steps.ci-role.outputs.full == 'true' && (inputs.update_snapshots == 'always' || github.event_name == 'schedule') }}
         timeout-minutes: 10
         uses: $/.github/actions/push-snap-changes
         with:

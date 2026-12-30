@@ -450,9 +450,9 @@ def _runs_after_failed_verification(steps: list[dict], verify: dict) -> bool:
     """A status function can let another test run after the verifier failed.
 
     A later step with the default success condition can establish readiness for
-    independent tests. Cleanup that never touches the download still runs.
+    independent tests. Only the proxy teardown may run unconditionally.
+    A command can refer to a download indirectly, including through an action.
     """
-    file = verify["with"]["file"]
     after = next(i for i, step in enumerate(steps) if step is verify) + 1
     ready = [verify["id"]] if verify.get("id") else []
     for step in steps[after:]:
@@ -461,7 +461,9 @@ def _runs_after_failed_verification(steps: list[dict], verify: dict) -> bool:
             if step.get("id"):
                 ready.append(step["id"])
             continue
-        if file in _script(step) and not any(_requires(condition, f"steps.{name}.outcome == 'success'") for name in ready):
+        if _script(step).strip() == "kill ${{ steps.setup-spiceio.outputs.pid }} || true":
+            continue
+        if not any(_requires(condition, f"steps.{name}.outcome == 'success'") for name in ready):
             return True
     return False
 
