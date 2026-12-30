@@ -1144,10 +1144,10 @@ fn start<'m, S: Shared<'m>>(
     );
     let read = match read {
         Ok(read) => read,
-        Err(message) => {
+        Err(unread) => {
             target.clear();
             slot.cache.forget();
-            send_unless_stopping(&events, &stopping, Event::Failed(message));
+            send_unless_stopping(&events, &stopping, unread.into());
             return;
         }
     };
@@ -1695,10 +1695,10 @@ fn resume<'m, S: Shared<'m>>(
             &running.out,
             0,
         );
-        if let Err(message) = read {
+        if let Err(unread) = read {
             target.clear();
             slot.cache.forget();
-            send_unless_stopping(&running.events, &running.stopping, Event::Failed(message));
+            send_unless_stopping(&running.events, &running.stopping, unread.into());
             return;
         }
     }

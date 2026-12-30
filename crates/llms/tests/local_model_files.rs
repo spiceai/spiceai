@@ -24,12 +24,13 @@ limitations under the License.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_openai::error::OpenAIError;
 use async_openai::types::chat::{
     ChatCompletionRequestUserMessageArgs, CreateChatCompletionRequest,
     CreateChatCompletionRequestArgs,
 };
 use futures::StreamExt;
-use llms::chat::{Chat, Error, LocalModelOptions, create_local_model};
+use llms::chat::{ApiErrorKind, Chat, Error, LocalModelOptions, create_local_model};
 use serde_json::json;
 
 const EMBD: usize = 32;
@@ -301,9 +302,61 @@ async fn a_safetensors_model_answers() {
     assert_eq!(usage.completion_tokens, 8, "the model writes to its limit");
 }
 
+/// A client retries a server error, and a request the model can't serve fails the same way
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_safetensors_model_refuses_what_it_cannot_serve_as_an_invalid_request() {
+    let dir = ModelDir::new();
+    write_safetensors(&dir.path("model.safetensors"));
+    let model = dir
+        .load("model.safetensors")
+        .await
+        .expect("the model loads");
+
+    for (request, message) in [
+        (
+            asking(&"x".repeat(513), 8),
+            "the prompt is longer than the 512 tokens the model's context holds. Shorten the conversation, or use a model with a longer context.",
+        ),
+        (asking("", 8), "Received an empty prompt."),
+        (hello(0), "max_tokens must be at least 1."),
+    ] {
+        let mut streamed = request.clone();
+        streamed.stream = Some(true);
+        let whole = model.chat_request(request).await;
+        let first = model
+            .chat_stream(streamed)
+            .await
+            .expect("a stream")
+            .next()
+            .await
+            .expect("an item");
+        for error in [whole.err(), first.err()] {
+            let Some(OpenAIError::ApiError(error)) = error else {
+                panic!("expected `{message}`, got {error:?}");
+            };
+            assert_eq!(error.message, message);
+            assert_eq!(
+                ApiErrorKind::of(&error),
+                Some(ApiErrorKind::InvalidRequest),
+                "{message}"
+            );
+        }
+    }
+
+    model
+        .chat_request(hello(8))
+        .await
+        .expect("the model answers the next request");
+}
+
 fn hello(limit: u32) -> CreateChatCompletionRequest {
+    asking("Hello", limit)
+}
+
+fn asking(prompt: &str, limit: u32) -> CreateChatCompletionRequest {
     let message = ChatCompletionRequestUserMessageArgs::default()
-        .content("Hello")
+        .content(prompt)
         .build()
         .expect("a user message");
     CreateChatCompletionRequestArgs::default()
