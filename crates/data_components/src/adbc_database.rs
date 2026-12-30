@@ -827,11 +827,9 @@ mod tests {
             assert_eq!(by_query, *returned, "{sql}");
             assert_eq!(statement.describe().expect("describe"), *returned, "{sql}");
         }
-        assert!(
-            statement(&mut connection, "CREATE TABLE made (i INTEGER)")
-                .describe_by_query()
-                .is_err()
-        );
+        statement(&mut connection, "CREATE TABLE made (i INTEGER)")
+            .describe_by_query()
+            .expect_err("describing a CREATE TABLE statement must fail");
         assert_eq!(
             read(&mut connection, "SELECT count(*) AS n FROM duckdb_tables()"),
             Ok("n Int64 | 0".into())
