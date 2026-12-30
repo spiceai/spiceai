@@ -1615,3 +1615,91 @@ async fn queries_that_are_not_one_term_do_not_take_the_single_term_count() {
         }
     }
 }
+
+#[tokio::test]
+async fn regex_counts_read_postings_only_for_overlap_or_deletes() {
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+
+    // File a has just one matching term, b has a row matching two terms, c has
+    // a deletion and d has no matches. The second run also contains a (not owned)
+    // and a file outside the snapshot. Neither can contribute to the count.
+    let a = ["connection connection", "unrelated", "connection"];
+    let b = ["connection transaction", "transaction", "unrelated"];
+    let c = ["transaction", "transaction", "unrelated"];
+    let d = ["unrelated", "", "unrelated"];
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let first = build_run(&[("a", &a), ("d", &d)]);
+    let section = Header::decode(&first, first.len() as u64)
+        .expect("decode fixture header")
+        .rows_bytes;
+    let second = build_run(&[("a", &a), ("b", &b), ("c", &c), ("stale", &a)]);
+    let runs = [
+        upload(&local, "first", first).await,
+        upload(&local, "second", second).await,
+    ];
+    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("first"), section)]));
+    let files = ["a", "b", "c", "d"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_owned(),
+                FileVisibility {
+                    row_count: 3,
+                    deleted_rows: if name == "c" { &[0] } else { &[] },
+                },
+            )
+        })
+        .collect();
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    let mut request = SearchRequest::new("Body:/.*tion/", "Body", usize::MAX);
+    request.allow_regexes();
+    let plan = plan_matches(
+        &store,
+        &headers(),
+        &runs,
+        &snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("plan regex")
+    .expect("nonempty expression");
+    let (count, remaining) = plan
+        .split_dictionary_count(plan.files().map(str::to_owned).collect())
+        .expect("split dictionary count");
+    assert_eq!(count, 2);
+    assert_eq!(remaining, ["b", "c"]);
+    let matches = plan
+        .stream(&store, &runs, remaining, Arc::new(|_| true), 2)
+        .map_ok(|file| (file.file, file.rows.into_iter().collect::<Vec<_>>()))
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("read remaining postings");
+    assert_eq!(
+        matches,
+        [("b".to_owned(), vec![0, 1]), ("c".to_owned(), vec![1])]
+    );
+    assert_eq!(store.take_length_bytes(), 0, "first run needs no postings");
+    // Independent oracle over the visible input rows, counting each row at most once.
+    let expected = a
+        .iter()
+        .chain(&b)
+        .chain(&c[1..])
+        .chain(&d)
+        .filter(|text| text.split_whitespace().any(|term| term.ends_with("tion")))
+        .count() as u64;
+    assert_eq!(
+        count
+            + matches
+                .iter()
+                .map(|(_, rows)| rows.len() as u64)
+                .sum::<u64>(),
+        expected
+    );
+}

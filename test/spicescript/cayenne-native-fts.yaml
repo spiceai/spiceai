@@ -168,6 +168,21 @@ steps:
   - assert-objects: { source: state, prefix: cayenne/v1/datasets/, contains: /_fts_index/ }
     only: [native, partitioned, keyless]
 
+  # The suffix matches both apple and pie in one row. Count each live row
+  # once, including for repeated words. An extra SQL filter needs row IDs.
+  - explain: SELECT count(*) FROM docs WHERE text_match("Body", 'Body:/zucchini/')
+    contains: [NativeMatchExec, 'files=0']
+    only: [native, partitioned, keyless]
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'Body:/apple/')
+    oracle-sql: SELECT count(*) FROM docs WHERE has("Body", 'apple')
+    only: [native, partitioned, keyless]
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'Body:/.*e/')
+    oracle-sql: >-
+      SELECT count(*) FROM docs WHERE len(list_filter(toks("Body"), lambda t: ends_with(t, 'e'))) > 0
+    only: [native, partitioned, keyless]
+  - query: SELECT count(*) FROM docs WHERE text_match("Body", 'Body:/apple/') AND "DocId" > 4
+    oracle-sql: SELECT count(*) FROM docs WHERE has("Body", 'apple') AND "DocId" > 4
+    only: [native, partitioned, keyless]
   - corpus: corpus/cayenne-native-fts-matches.sql
   - corpus: corpus/cayenne-native-fts-scores.sql
     only: [native, partitioned, keyless]

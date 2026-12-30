@@ -243,6 +243,31 @@ impl MatchPlan {
             .boxed()
     }
 
+    /// Split a partition into its count from the dictionary and the files that still
+    /// need posting reads. For unfiltered counts only. Add the row counts returned by
+    /// [`Self::stream`] for the remaining files to the count returned here.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown regex file, invalid posting count or overflow.
+    pub fn split_dictionary_count(&self, files: Vec<String>) -> Result<(u64, Vec<String>)> {
+        if !self.shape.standalone_regex {
+            return Ok((0, files));
+        }
+        let mut total = 0_u64;
+        let mut remaining = Vec::new();
+        for file in files {
+            let read = self.reads.get(&file).ok_or(Error::InvalidSnapshot {
+                reason: "file is absent from the match plan",
+            })?;
+            if let Some(count) = read.dictionary_count()? {
+                total = total.checked_add(count).ok_or(Error::Overflow)?;
+            } else {
+                remaining.push(file);
+            }
+        }
+        Ok((total, remaining))
+    }
+
     /// The number of matching rows when the query is a single term, from the posting counts
     /// in the dictionary: a file without deleted rows reads nothing more, and a file with
     /// deleted rows reads only that term's ROWS slice. `None` when the query is not a single
