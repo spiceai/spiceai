@@ -80,6 +80,9 @@ const FILTERS: &[&str] = &[
     "f <> CAST('NaN' AS DOUBLE)",
     "f IN (0.0, 1.5)",
     "f NOT IN (-0.0)",
+    // A zero inside a dictionary scalar.
+    "f IN (arrow_cast(0.0, 'Dictionary(Int32, Float64)'), arrow_cast(1.5, 'Dictionary(Int32, Float64)'))",
+    "f NOT IN (arrow_cast(-0.0, 'Dictionary(Int32, Float64)'), arrow_cast(1.5, 'Dictionary(Int32, Float64)'))",
     "f IS NOT DISTINCT FROM -0.0",
     "f IS NOT DISTINCT FROM CAST('NaN' AS DOUBLE)",
     "f IS DISTINCT FROM 0.0",
@@ -91,6 +94,7 @@ const FILTERS: &[&str] = &[
     "h <> CAST('NaN' AS REAL)",
     "h IN (arrow_cast(-0.0, 'Float32'), CAST('NaN' AS REAL))",
     "h NOT IN (arrow_cast(0.0, 'Float32'))",
+    "h IN (arrow_cast(-0.0, 'Dictionary(Int32, Float32)'), arrow_cast(1.5, 'Dictionary(Int32, Float32)'))",
     "h IS NOT DISTINCT FROM arrow_cast(0.0, 'Float32')",
     "h IS NOT DISTINCT FROM CAST('NaN' AS REAL)",
     "h IS DISTINCT FROM CAST('NaN' AS REAL)",
@@ -272,11 +276,14 @@ async fn the_differential_filters_reach_the_vortex_scan() -> anyhow::Result<()> 
         "f <> 0.0",
         "f = CAST('NaN' AS DOUBLE)",
         "f IN (0.0, 1.5)",
+        "f IN (arrow_cast(0.0, 'Dictionary(Int32, Float64)'), arrow_cast(1.5, 'Dictionary(Int32, Float64)'))",
+        "f NOT IN (arrow_cast(-0.0, 'Dictionary(Int32, Float64)'), arrow_cast(1.5, 'Dictionary(Int32, Float64)'))",
         "h = arrow_cast(0.0, 'Float32')",
         "h = arrow_cast(-0.0, 'Float32')",
         "h <> arrow_cast(0.0, 'Float32')",
         "h = CAST('NaN' AS REAL)",
         "h IN (arrow_cast(-0.0, 'Float32'), CAST('NaN' AS REAL))",
+        "h IN (arrow_cast(-0.0, 'Dictionary(Int32, Float32)'), arrow_cast(1.5, 'Dictionary(Int32, Float32)'))",
     ] {
         assert!(
             pushed.contains(&expected),

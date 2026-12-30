@@ -453,8 +453,8 @@ enum ObjectStoreRead {
 #[derive(Debug)]
 pub struct SpiceUrlTableFactory {
     /// Weak reference to the session state for schema inference.
-    /// Uses `parking_lot::RwLock` because that's what `SessionContext` uses internally.
-    state: RwLock<Option<Weak<RwLock<SessionState>>>>,
+    /// The inner lock is `DataFusion`'s own, as `SessionContext` hands it out.
+    state: RwLock<Option<Weak<parking_lot_0_13::RwLock<SessionState>>>>,
     /// The session's object-store registry. An `http://` SQL URL registers a
     /// plaintext store here without replacing one a dataset already configured.
     registry: RwLock<Option<Arc<runtime_object_store::registry::SpiceObjectStoreRegistry>>>,
@@ -493,7 +493,7 @@ impl SpiceUrlTableFactory {
     }
 
     /// Set the session state reference for schema inference.
-    pub fn with_state(&self, state: Weak<RwLock<SessionState>>) {
+    pub fn with_state(&self, state: Weak<parking_lot_0_13::RwLock<SessionState>>) {
         *self.state.write() = Some(state);
     }
 

@@ -28,6 +28,10 @@ spicepod:
       name: ev
       params: ${sources.src.params}
       access: read_write
+    - from: postgres:public.zoned
+      name: zoned
+      params: ${sources.src.params}
+      access: read_write
 
 defaults:
   # A cluster buckets each acceleration on this column (--cluster).
@@ -38,6 +42,13 @@ defaults:
 steps:
   - source-exec:
       src: CREATE TABLE items (id int PRIMARY KEY, name text NOT NULL, value int NOT NULL, n bigint NOT NULL); INSERT INTO items VALUES (1, 'alpha', 10, 100), (2, 'beta', 20, 200), (3, 'gamma', 30, 300), (4, 'delta', 40, 9223372036854775807); CREATE TABLE ev (id int PRIMARY KEY, ts timestamp NOT NULL, note text NOT NULL); INSERT INTO ev VALUES (0, '2024-01-01 00:00:00', ''), (1, '2024-01-01 00:00:00.000001', ''), (2, '2024-01-01 00:00:00.000002', '')
+  # Sessions of this database start in Seoul, 9 hours ahead of UTC, unless Spice sets a zone.
+  # `zoned` has every half hour of 2026-03-07 and 2026-03-08 in UTC, ids 0 to 95.
+  - source-exec:
+      src:
+        - DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO ''Asia/Seoul''', current_database()); END $$
+        - CREATE TABLE zoned (id int PRIMARY KEY, ts timestamptz NOT NULL, mark int NOT NULL)
+        - INSERT INTO zoned SELECT g, TIMESTAMPTZ '2026-03-07 00:00:00+00' + g * INTERVAL '30 minutes', 0 FROM generate_series(0, 95) AS g
   - start: {}
 
   - spice-exec: DELETE FROM items WHERE id = 2
@@ -118,3 +129,30 @@ steps:
       src: UPDATE ev SET note = 'speed LIMIT 50' WHERE id = 1
   - query: SELECT id FROM ev WHERE note = 'speed LIMIT 50' ORDER BY id
     expect: { rows: [['1']] }
+
+  # A bound without an offset is a time in UTC and a day starts at midnight in UTC, whatever
+  # zone the server is in. 2026-03-08 starts at id 48.
+  - query: SELECT min(id), max(id), count(*) FROM zoned WHERE ts >= TIMESTAMP '2026-03-08 00:00:00'
+    expect: { rows: [[48, 95, 48]] }
+  - query: SELECT min(id), max(id), count(*) FROM zoned WHERE date_trunc('day', ts) = TIMESTAMP '2026-03-07 00:00:00'
+    expect: { rows: [[0, 47, 48]] }
+  # The day in Seoul: 2026-03-07T15:00Z to 2026-03-08T15:00Z.
+  - query: >-
+      SELECT min(id), max(id), count(*) FROM zoned
+        WHERE date_trunc('day', ts AT TIME ZONE 'Asia/Seoul') = TIMESTAMP '2026-03-08 00:00:00'
+    expect: { rows: [[30, 77, 48]] }
+  - query: >-
+      SELECT min(id), max(id), count(*) FROM zoned
+        WHERE ts >= TIMESTAMPTZ '2026-03-08T00:00:00+09:00' AND ts < TIMESTAMPTZ '2026-03-09T00:00:00+09:00'
+    expect: { rows: [[30, 77, 48]] }
+  # 2026-03-08 in New York starts at 05:00Z and ends after the last row.
+  - spice-exec: UPDATE zoned SET mark = 1 WHERE date_trunc('day', ts AT TIME ZONE 'America/New_York') = TIMESTAMP '2026-03-08 00:00:00'
+  - source-query: { src: "SELECT min(id), max(id), count(*) FROM zoned WHERE mark = 1" }
+    expect: { rows: [['58', '95', '38']] }
+  # The filter repeats an expression.
+  - spice-exec: >-
+      DELETE FROM zoned WHERE extract(hour FROM ts AT TIME ZONE 'Asia/Seoul') = 0
+        OR extract(hour FROM ts AT TIME ZONE 'Asia/Seoul') = 5
+  # Those hours start at 15:00Z and 20:00Z.
+  - source-query: { src: "SELECT i FROM generate_series(0, 95) AS i EXCEPT SELECT id FROM zoned ORDER BY i" }
+    expect: { rows: [['30'], ['31'], ['40'], ['41'], ['78'], ['79'], ['88'], ['89']] }

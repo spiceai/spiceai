@@ -220,16 +220,16 @@ impl BedrockEmbeddingConfig<CohereEmbedRequest, CohereEmbedResponse> for CohereC
             .chunks(MAX_COHERE_TEXTS_PER_REQUEST)
             .map(|t| {
                 if let Some(message) = t.iter().find_map(|t| {
-                    if t.len() > MAX_COHERE_INPUT_CHARACTER_LENGTH {
-                        Some(format!(
-                            "Input {} is longer than maximum supported length {MAX_COHERE_INPUT_CHARACTER_LENGTH}",
-                            t.len()
-                        ))
-                    } else {
-                        None
-                    }
+                    let characters = t.chars().count();
+                    (characters > MAX_COHERE_INPUT_CHARACTER_LENGTH).then(|| {
+                        format!(
+                            "a text has {characters} characters, and Cohere models take at most {MAX_COHERE_INPUT_CHARACTER_LENGTH}. Shorten the text, or split it into chunks."
+                        )
+                    })
                 }) {
-                    return Err(EmbedError::FailedToConstructRequestBlobs { message });
+                    return Err(EmbedError::FailedToPrepareInput {
+                        source: message.into(),
+                    });
                 }
 
                 Ok(CohereEmbedRequest {
