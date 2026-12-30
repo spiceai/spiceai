@@ -38,7 +38,6 @@ graph TD
 
     F[snowflake-rs] -.-> E
     G[delta-kernel-rs] -.-> E
-    H[duckdb-rs] -.-> E
     L[spark-connect-rs] -.-> E
 ```
 
@@ -56,7 +55,6 @@ Main Spice PR: _spiceai/spiceai#NNNN_
 | DataFusion Table Providers |     | `spiceai-X` ← `spiceai-X-patches`                 |        |
 | Iceberg Rust               |     | `spiceai-<iceberg>` ← `spiceai-<iceberg>-patches` |        |
 | Arrow RS                   |     | `spiceai-<arrow>` ← `spiceai-<arrow>-patches`     |        |
-| DuckDB RS                  |     | `spiceai-<arrow>` ← `spiceai-<arrow>-patches`     |        |
 | Delta Kernel RS            |     | `spiceai-<delta>` ← `spiceai-<delta>-patches`     |        |
 | Snowflake RS               |     | `spiceai-<arrow>` ← `spiceai-<arrow>-patches`     |        |
 | Spark Connect RS           |     | `spiceai-<arrow>` ← `spiceai-<arrow>-patches`     |        |
@@ -69,6 +67,8 @@ For all forked dependencies, we use a two-branch strategy. Both branches are cut
 1. **Version branch** (`spiceai-<version>`): created from the previous version branch (`spiceai-<X-1>`), so it starts out carrying every Spice patch already on that line, with history intact. Nothing is committed here directly; it only ever moves by merging its `-patches` branch. This is the canonical branch `Cargo.toml` pins once the upgrade lands.
 2. **Patch branch** (`spiceai-<version>-patches`): created from the version branch. The upstream release is merged into it (`git merge <upstream-tag>`) and **every conflict is resolved here**.
 
+`spiceai-*` branches in the forks are protected: they cannot be deleted, renamed or force-pushed. So during the upgrade both branches carry a personal prefix (`<user>/spiceai-<version>` and `<user>/spiceai-<version>-patches`), and `spiceai-<version>` is created from the reviewed state only at finalization, right before the Spice PR is re-pinned. Until then, read `spiceai-X` and `spiceai-X-patches` in this checklist as the prefixed working branches.
+
 ### What `<version>` is
 
 `<version>` is whichever upstream forces the re-cut, which is **not always DataFusion**:
@@ -77,7 +77,7 @@ For all forked dependencies, we use a two-branch strategy. Both branches are cut
 | --- | --- | --- |
 | DataFusion major | `datafusion`, `datafusion-ballista`, `datafusion-federation`, `datafusion-table-providers`, `vortex` | `spiceai-55` |
 | Arrow major | `arrow-rs`, `snowflake-rs`, `spark-connect-rs`, `spice-rs` | `spiceai-59` |
-| The fork's own release | `delta-kernel-rs`, `duckdb-rs`, `sea-query` | `spiceai-0.28.0`, `spiceai-1.5.3`, … |
+| The fork's own release | `delta-kernel-rs`, `sea-query` | `spiceai-0.28.0`, … |
 
 Check the fork's `Cargo.toml` if unsure — a DataFusion-coupled crate keys on DataFusion even though its own version is unrelated (Vortex sits at `0.1.0` on `spiceai-54` → `spiceai-55`). Beware same-string collisions: `arrow-rs`'s `spiceai-55.x` branches are **Arrow 55**, nothing to do with DataFusion 55.
 
@@ -85,7 +85,7 @@ Check the fork's `Cargo.toml` if unsure — a DataFusion-coupled crate keys on D
 
 Merging the upstream release into a branch that already carries our patches surfaces each conflict **once**, against the patch it actually conflicts with. A patch upstream did not touch comes across untouched and is never re-examined. `git blame` keeps pointing at the original author, and the diff `spiceai-<X-1>..spiceai-<X>` is exactly "what upstream changed", which is what the post-merge patch audit reads.
 
-Resolve conflicts on `-patches` in as few merge commits as the conflicts require, and record each non-obvious resolution in the merge commit message. Where upstream has **adopted** one of our patches, take upstream's side and note the patch as upstreamed — that is the signal to drop its row from `SPICE_PATCHES.md`.
+Resolve conflicts on `-patches` in as few merge commits as the conflicts require, and record each non-obvious resolution in the merge commit message. Where upstream has **adopted** one of our patches, take upstream's side and note the patch as upstreamed — that is the signal to drop its row from `docs/dev/fork_patches.md`.
 
 > **Before forking, check whether a fork is still needed.** If the new upstream release already contains our patches (merged upstream) or the crates.io release works without Spice modifications, depend on the upstream crates.io release directly and skip the `spiceai-<version>` fork for that crate — prefer upstream-direct to reduce fork-maintenance burden. (In the v53 cycle several DataFusion-stack crates — `datafusion`, `datafusion-federation`, `datafusion-table-providers` — were taken from crates.io directly rather than via a `[patch.crates-io]` fork.) If you go upstream-direct, make sure no stale fork `[patch.crates-io]` entry for that crate is left behind.
 
@@ -97,27 +97,31 @@ git fetch origin
 git fetch upstream --tags
 
 # 1. Version branch, cut from OUR previous line
-git checkout -b spiceai-55 origin/spiceai-54
-git push origin spiceai-55
+git checkout -b <user>/spiceai-55 origin/spiceai-54
+git push origin <user>/spiceai-55
 
 # 2. Patch branch, cut from the version branch
-git checkout -b spiceai-55-patches spiceai-55
+git checkout -b <user>/spiceai-55-patches <user>/spiceai-55
 
 # 3. Merge the upstream release in, resolving conflicts here
 git merge 55.1.0
 # resolve, then: git add -A && git commit
-git push origin spiceai-55-patches
+git push origin <user>/spiceai-55-patches
 
 # 4. Open the PR
-gh pr create --repo spiceai/datafusion --base spiceai-55 --head spiceai-55-patches \
+gh pr create --repo spiceai/datafusion --base <user>/spiceai-55 --head <user>/spiceai-55-patches \
   --title "Merge upstream DataFusion 55.1.0 into spiceai-55"
+
+# 5. At finalization, after that PR merges: create the protected version branch
+git fetch origin
+git push origin origin/<user>/spiceai-55:refs/heads/spiceai-55
 ```
 
 Enable `git config rerere.enabled true` before starting: a long upgrade re-resolves the same conflicts when a merge is redone or an upstream patch release is taken, and `rerere` replays those resolutions for you.
 
 **Never rebase or force-push a version or patch branch once it is pushed** — other forks and the Spice PR pin commits on it. Move it forward with follow-up commits or another merge.
 
-**Do not merge `-patches` into `spiceai-<version>` until the Spice PR is ready** (see *Merge Order* below). The PR exists from the start so the work is reviewable; it just stays open.
+**Do not merge `-patches` into the version branch until the Spice PR is ready** (see *Merge Order* below). The PR exists from the start so the work is reviewable; it just stays open.
 
 ## Merge Order
 
@@ -125,23 +129,29 @@ The fork PRs and the Spice PR land in one sequence. Getting it wrong either stra
 ahead of a Spice branch that cannot yet build, or leaves the Spice PR pinned to commits that
 move under it.
 
-1. **Cut the branches and open every fork PR** (`spiceai-X` ← `spiceai-X-patches`). They stay
+1. **Cut the working branches and open every fork PR** (`<user>/spiceai-X` ← `<user>/spiceai-X-patches`). They stay
    open — opening early is what makes the work reviewable while it is still changing.
 2. **Pin the Spice `Cargo.toml` at the `-patches` heads** and get the Spice PR green: build,
    unit tests, integration tests, lint, benchmarks. Every pin here is a `-patches` commit, and
    it is expected to move as review lands more commits on those branches; re-pin and re-resolve
    `Cargo.lock` each time.
-3. **Finalize the Spice PR** — approved, all checks green, no further fork changes expected.
+3. **Finalize the Spice PR** — all checks green, no further fork changes expected. The Arrow bumps
+   of `spice-rs` and `spicebench` merge before this, so trunk never pins a working branch.
 4. **Merge the fork PRs**, in dependency order (see the graph above): `arrow-rs` first, then
-   `datafusion`, then everything that pins through them.
+   `datafusion`, then everything that pins through them. After each merges, create its `spiceai-X`
+   from the merged `<user>/spiceai-X`.
 5. **Re-pin the Spice PR to the merged `spiceai-X` commits.** Never ship a pin to a `-patches`
-   or personal branch — those are working refs and may be deleted or rewritten.
-6. **Merge the Spice PR.** 🎉
+   or personal branch — those are working refs and may be deleted or rewritten. Then request the
+   final approval: every push to the Spice PR dismisses its approval and removes it from the merge
+   queue.
+6. **Merge the Spice PR.** Before it enters the merge queue, look through open and queued PRs for
+   code written against the old API (for example a new `TableProvider::scan` impl): it compiles on
+   its own branch and fails once the upgrade is on trunk. 🎉
 
 Two failure modes this ordering exists to prevent:
 
-- **Merging a fork PR early** moves `spiceai-X` while other forks still pin `-patches`, and can
-  block unrelated PRs on that fork's line.
+- **Creating `spiceai-X` early** publishes a protected branch while review is still changing the
+  code, and it cannot be deleted or force-pushed afterwards.
 - **Shipping a `-patches` pin** leaves `Cargo.toml` referencing a branch nobody maintains once
   the upgrade closes. `docs/dev/fork_patches.md` records the canonical `spiceai-X` revision, so
   a `-patches` pin also makes `scripts/check_fork_patches.py` disagree with reality.
@@ -154,12 +164,17 @@ grows the longer the upgrade runs. Decide up front whether to freeze `spiceai-<X
 correctness-only fixes, and keep a list of what still needs porting. A fix landed on the old
 line and never ported is indistinguishable, later, from a patch that was never written.
 
+- [ ] Record, per fork, the last commit of the previous line that the new line contains.
+- [ ] Re-check every previous line before each fork merge and before the Spice PR merges.
+- [ ] Bring each new commit over with `git cherry-pick -x` in a fork PR on the new line.
+
 ## Pre-upgrade Tasks
 
 - [ ] Read the DataFusion [changelog](https://github.com/apache/datafusion/tree/main/dev/changelog) of the new version (open the target version's `branch-X` to see its changelog) to identify breaking changes and new features.
 - [ ] Read the DataFusion [blog](https://datafusion.apache.org/blog/) for the latest release.
 - [ ] Read the DataFusion [upgrade guides](https://datafusion.apache.org/library-user-guide/upgrading.html).
 - [ ] Identify which Arrow version the new DataFusion requires (check DataFusion's `Cargo.toml`).
+- [ ] If the target version is a release candidate, compare the stable tag with it when it is published (`git diff X.Y.Z-rcN X.Y.Z --stat`) and merge any remainder.
 
 ## Upgrade DataFusion Fork
 
@@ -170,20 +185,20 @@ line and never ported is indistinguishable, later, from a patch that was never w
   git log --oneline <upstream-base-of-X-1>..origin/spiceai-<X-1>
   ```
 
-- [ ] Create the version branch `spiceai-X` **from the previous version branch**, not from the upstream tag:
+- [ ] Create the version branch `<user>/spiceai-X` **from the previous version branch**, not from the upstream tag:
 
   ```bash
-  git checkout -b spiceai-X origin/spiceai-<X-1>
-  git push origin spiceai-X
+  git checkout -b <user>/spiceai-X origin/spiceai-<X-1>
+  git push origin <user>/spiceai-X
   ```
 
-- [ ] Create the patch branch `spiceai-X-patches` from `spiceai-X`:
+- [ ] Create the patch branch `<user>/spiceai-X-patches` from `<user>/spiceai-X`:
 
   ```bash
-  git checkout -b spiceai-X-patches spiceai-X
+  git checkout -b <user>/spiceai-X-patches <user>/spiceai-X
   ```
 
-- [ ] Merge the upstream release into `spiceai-X-patches` and resolve conflicts there:
+- [ ] Merge the upstream release into `<user>/spiceai-X-patches` and resolve conflicts there:
 
   ```bash
   git merge X.Y.Z
@@ -192,14 +207,16 @@ line and never ported is indistinguishable, later, from a patch that was never w
   For each conflict, decide whether upstream has **adopted** our patch (take upstream, mark the patch upstreamed) or merely moved the code around it (keep ours, adapted). Record the call in the merge commit message.
 
 - [ ] Run `cargo test`. Note any upstream tests that already failed before the merge so they are not mistaken for regressions.
-- [ ] Update the fork's `SPICE_PATCHES.md` on `-patches`: every patch marked **present**, **upstreamed** (cite the upstream code) or **consciously dropped** (with the rationale).
-- [ ] Push `spiceai-X-patches` and record the commit hash for `Cargo.toml`.
-- [ ] Open the `spiceai-X` ← `spiceai-X-patches` PR and add it to the *Current Upgrade PRs* table. The PR body carries the patch-survival table from the previous step, plus the test that proves each surviving patch still works. **Leave it open** — see *Merge Order*.
+- [ ] Update the fork's rows in this repository's `docs/dev/fork_patches.md`: every patch confirmed **present**, or its row removed as **upstreamed** (cite the upstream code) or **consciously dropped** (with the rationale). A fork may keep a one-line `SPICE_PATCHES.md` that points there.
+- [ ] Push `<user>/spiceai-X-patches` and record the commit hash for `Cargo.toml`.
+- [ ] Open the `<user>/spiceai-X` ← `<user>/spiceai-X-patches` PR and add it to the *Current Upgrade PRs* table. The PR body carries the patch-survival table from the previous step, plus the test that proves each surviving patch still works. **Leave it open** — see *Merge Order*.
 - [ ] If upstream now contains every patch this line carried, the fork is no longer needed: depend on the crates.io release directly and remove the stale `[patch.crates-io]` entry.
 
 ## Forked Dependency Upgrades
 
 The following forked dependencies use DataFusion and/or Arrow and need to be upgraded in lockstep. Each fork should follow the same `spiceai-<version>` / `spiceai-<version>-patches` branching convention.
+
+- [ ] For each fork, first check whether it is still needed (see the note under *Fork Branch Naming Convention*) and record the answer in the *Current Upgrade PRs* table.
 
 ### DataFusion Ecosystem Forks
 
@@ -231,14 +248,11 @@ The following forked dependencies use DataFusion and/or Arrow and need to be upg
 
 If DataFusion upgraded Arrow, the following crates should be upgraded:
 
-> Note: an Arrow-only fork (e.g. `duckdb-rs`) may temporarily lag one Arrow major behind the main stack during a transition. This is acceptable **only** if that crate's Arrow types stay isolated behind a conversion boundary and never cross into the new-Arrow stack — confirm the isolation rather than forcing a same-day bump. Watch for the inverse trap too: a `[patch.crates-io] arrow = ...` rev that still resolves to the *old* Arrow major is inert for the new stack (crates.io wins) and only patches the lagging fork — bump the fork branch to the new major and re-point, or drop the patch.
+> Note: an Arrow-only fork may temporarily lag one Arrow major behind the main stack during a transition. This is acceptable **only** if that crate's Arrow types stay isolated behind a conversion boundary and never cross into the new-Arrow stack — confirm the isolation rather than forcing a same-day bump. Watch for the inverse trap too: a `[patch.crates-io] arrow = ...` rev that still resolves to the *old* Arrow major is inert for the new stack (crates.io wins) and only patches the lagging fork — bump the fork branch to the new major and re-point, or drop the patch.
 
 - [ ] **[arrow-rs](https://github.com/spiceai/arrow-rs)**: Core Arrow implementation.
   - Cut `spiceai-<arrow-major>` from the previous Arrow line (e.g. `spiceai-59` from `spiceai-58`), then `-patches`, and merge the upstream tag (e.g. `59.2.0`) in.
   - All arrow-* crates and parquet must use the same revision.
-
-- [ ] **[duckdb-rs](https://github.com/spiceai/duckdb-rs)**: DuckDB Rust bindings with Arrow support.
-  - Cut from the previous line and merge upstream in; update arrow dependencies to match the new version. Note this fork keys on its **own** DuckDB release (`spiceai-1.5.3`), not the Arrow major.
 
 - [ ] **[delta-kernel-rs](https://github.com/spiceai/delta-kernel-rs)**: Delta Lake kernel.
   - Cut `spiceai-<delta-version>` from the previous Delta line, then `-patches`, and merge the upstream tag in; update arrow dependencies to match the new version.
@@ -272,9 +286,9 @@ These forks may not require changes for every DataFusion upgrade but should be v
 - [ ] Update the `datafusion-ballista` dependency (ballista-core, ballista-executor, ballista-scheduler) to the new patched commit.
 - [ ] Update the `datafusion-federation` dependency to the new patched commit.
 - [ ] Update the `datafusion-table-providers` dependency to the new patched commit.
+- [ ] Set `BRANCH:` in `.github/workflows/pr.yml` and `.github/workflows/pr-develop.yml` to the new `datafusion-table-providers` fork branch. The check fails unless the pinned commit is on that branch, and on `trunk` PRs it runs only in the merge queue, so a stale value removes the PR from the queue after approval.
 - [ ] Update the `vortex-*` dependencies to the new revision (direct git deps, not patches).
 - [ ] Update `iceberg-*` dependencies to the new patched commit.
-- [ ] Update `duckdb` dependency to the new patched commit.
 - [ ] Update `delta_kernel` dependency to the new patched commit.
 - [ ] Run `make build` to ensure the entire project compiles without errors.
   - [ ] Address any compilation errors. Common issues include:
@@ -285,11 +299,11 @@ These forks may not require changes for every DataFusion upgrade but should be v
 - [ ] Verify no duplicate major versions linger in `Cargo.lock`: `cargo tree -d -i datafusion` and `cargo tree -d -i arrow`. A transitive consumer can pin the previous major and silently pull a second DataFusion/Arrow tree (e.g. `geodatafusion` held DataFusion on the old major during the v53 cycle). Bump/pin or drop the offending crate until a single major remains.
 - [ ] Run all tests using `make build-cli nextest` to verify that all functionality is working as expected and snapshots have not changed.
 - [ ] Create a pull request with the changes, pinned at the `-patches` heads.
-- [ ] Ensure all CI checks pass.
+- [ ] Ensure all CI checks pass. A full sign-off attests one commit; after it has passed, a merge of trunk whose only conflict is `Cargo.lock`, or a docs-only change, can be signed off with `scripts/signoff --no-verify --note "<where the full checks passed>"`, and a code change needs the full run again.
 - [ ] Build the branch version and test with test operator, updating snapshots if needed.
-- [ ] Finalize the Spice PR — approved, green, no further fork changes expected (*Merge Order* step 3).
-- [ ] Merge the fork PRs in dependency order (*Merge Order* step 4).
-- [ ] **Re-pin `Cargo.toml` to the merged `spiceai-X` commits**, never a `-patches` or personal branch, and re-resolve `Cargo.lock`.
+- [ ] Finalize the Spice PR — green, no further fork changes expected (*Merge Order* step 3).
+- [ ] Merge the fork PRs in dependency order and create each `spiceai-X` (*Merge Order* step 4).
+- [ ] **Re-pin `Cargo.toml` to the merged `spiceai-X` commits**, never a `-patches` or personal branch, re-resolve `Cargo.lock`, and request the final approval.
 - [ ] Update `docs/dev/fork_patches.md` with the merged revisions and confirm `scripts/check_fork_patches.py` exits 0 — it fails the build when a pin moves without the ledger following it, which is what catches a patch dropped in the merge.
 - [ ] Merge PR. 🎉
 
@@ -311,100 +325,33 @@ After each fork's version-branch PR merges, double-check that no Spice patch was
 
 ## Forked Dependency Test Coverage
 
-This section documents which tests in the Spice test suite verify the functionality of each forked dependency. **If a fork's patches are missing or incompatible after an upgrade, these tests should fail.**
+[`docs/dev/fork_patches.md`](https://github.com/spiceai/spiceai/blob/trunk/docs/dev/fork_patches.md) lists each fork patch, what breaks if it is lost, and the test that guards it. `scripts/check_fork_patches.py` fails the build when a pin moves without it.
 
-When upgrading, ensure all these tests pass. If adding a new patch to a fork, add corresponding test coverage.
-
-### DataFusion (`spiceai/datafusion`)
-
-| Patch/Feature                                   | Test Location                         | What It Verifies                                                                                                 |
-| ----------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| UDTF args in TableScan name (cache correctness) | `crates/runtime/tests/results_cache/` | Different UDTF calls (e.g., `read_parquet('/a')` vs `read_parquet('/b')`) don't incorrectly share cached results |
-| Core query execution                            | All integration tests                 | DataFusion query planning and execution                                                                          |
-| UDF/UDAF support                                | `crates/runtime/tests/` (various)     | User-defined functions work correctly                                                                            |
-
-### Ballista (`spiceai/datafusion-ballista`)
-
-| Patch/Feature              | Test Location               | What It Verifies                            |
-| -------------------------- | --------------------------- | ------------------------------------------- |
-| mTLS cluster communication | `crates/runtime-http/tests/tls/` | Secure scheduler-executor connections       |
-| UDF synchronization        | Cluster mode tests          | UDFs available across distributed executors |
-| Catalog synchronization    | Cluster mode tests          | Tables visible across cluster               |
-
-### DataFusion Federation (`spiceai/datafusion-federation`)
-
-| Patch/Feature            | Test Location                                          | What It Verifies                      |
-| ------------------------ | ------------------------------------------------------ | ------------------------------------- |
-| Federated query pushdown | `crates/runtime/tests/pushdown_roundtrip/`              | Queries pushed to source databases    |
-| Multi-source federation  | Various connector tests                                | Joining across different data sources |
-
-### DataFusion Table Providers (`datafusion-contrib/datafusion-table-providers`)
-
-| Patch/Feature        | Test Location                    | What It Verifies                |
-| -------------------- | -------------------------------- | ------------------------------- |
-| PostgreSQL connector | `crates/runtime/tests/postgres/` | PostgreSQL table provider works |
-| MySQL connector      | `crates/runtime/tests/mysql/`    | MySQL table provider works      |
-| DuckDB connector     | `test/spicescript/duckdb-connector.yaml` | DuckDB table provider works     |
-
-### Vortex (`spiceai/vortex`)
-
-| Patch/Feature                 | Test Location                   | What It Verifies                                |
-| ----------------------------- | ------------------------------- | ----------------------------------------------- |
-| Vortex-DataFusion integration | `crates/runtime/tests/cayenne/` | Cayenne accelerator with Vortex columnar format |
-| Vortex array operations       | `crates/cayenne/` benchmarks    | Compressed array read/write                     |
-
-### Iceberg-Rust (`spiceai/iceberg-rust`)
-
-| Patch/Feature                  | Test Location                       | What It Verifies                   |
-| ------------------------------ | ----------------------------------- | ---------------------------------- |
-| Iceberg-DataFusion integration | `crates/runtime/tests/iceberg/`     | Iceberg table scans via DataFusion |
-| Glue catalog support           | `test/spicescript/live/glue.yaml`   | AWS Glue Iceberg catalog           |
-| REST catalog support           | `crates/runtime-http/tests/iceberg_api/` | Iceberg REST catalog               |
-
-### Arrow-RS (`spiceai/arrow-rs`)
-
-| Patch/Feature         | Test Location                  | What It Verifies            |
-| --------------------- | ------------------------------ | --------------------------- |
-| Arrow IPC / Flight    | `crates/runtime-http/tests/flight/` | Arrow Flight protocol       |
-| Parquet read/write    | All accelerator tests          | Parquet file operations     |
-| Core array operations | All tests                      | Fundamental data operations |
-
-### Delta Kernel (`spiceai/delta-kernel-rs`)
-
-| Patch/Feature    | Test Location                             | What It Verifies               |
-| ---------------- | ----------------------------------------- | ------------------------------ |
-| Delta Lake reads | `crates/runtime/tests/delta_lake/`        | Reading Delta tables           |
-| Databricks Delta | `test/spicescript/live/databricks-{delta-lake,catalog}.yaml` | Databricks-hosted Delta tables |
-
-### Snowflake-RS (`spiceai/snowflake-rs`)
-
-| Patch/Feature       | Test Location                     | What It Verifies         |
-| ------------------- | --------------------------------- | ------------------------ |
-| Snowflake connector | `crates/runtime/tests/snowflake/` | Snowflake table provider |
-
-### Spark Connect (`spiceai/spark-connect-rs`)
-
-| Patch/Feature    | Test Location                             | What It Verifies                       |
-| ---------------- | ----------------------------------------- | -------------------------------------- |
-| Spark connector  | `crates/runtime/tests/spark/`             | Spark table provider via Spark Connect |
-| Databricks Spark | `test/spicescript/live/databricks-spark-connect.yaml` | Databricks-hosted Spark |
-
-### Rusqlite (`spiceai/rusqlite`)
-
-| Patch/Feature      | Test Location                   | What It Verifies              |
-| ------------------ | ------------------------------- | ----------------------------- |
-| Cayenne metastore  | `crates/runtime/tests/cayenne/` | SQLite metadata storage       |
-
-### Candle (`spiceai/candle`)
-
-| Patch/Feature        | Test Location                           | What It Verifies             |
-| -------------------- | --------------------------------------- | ---------------------------- |
-| ML model inference   | `crates/runtime-http/tests/models/`          | Local ML model execution     |
-| Embedding generation | `crates/runtime-http/tests/models/search.rs` | Vector embeddings for search |
+When upgrading, ensure those tests pass. A new fork patch adds its row and a test that fails without the patch.
 
 ## Common API Changes Reference
 
 This section documents breaking API changes encountered during upgrades. Update this list as new patterns emerge. List newest version first.
+
+### DataFusion v56 Breaking Changes
+
+The full list is in upstream's [56.0.0 upgrade guide](https://datafusion.apache.org/versions/56.0.0/library-user-guide/upgrading/56.0.0.html). The ones most code meets:
+
+1. **`TableProvider::scan` takes the projection as a slice**
+   - `projection: Option<&Vec<usize>>` is now `Option<&[usize]>`; an impl with the old type fails with `E0053`.
+   - A PR written against the old signature compiles on its own branch and fails only after the upgrade merges, so check the open and queued PRs for new `scan` impls when the upgrade lands.
+
+   ```rust
+   // Before (DF55)
+   async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>)
+
+   // After (DF56)
+   async fn scan(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>)
+   ```
+
+2. **`ExecutionOptions::time_zone` is a validated `ConfigTimeZone`**, and the session time zone now applies to operations that mix timestamps with and without a zone.
+
+3. **A DataFusion 56 method returns a `parking_lot` 0.13 lock**, so a crate that receives it needs `parking_lot` 0.13 while the rest of the graph stays on 0.12.
 
 ### DataFusion v53 Breaking Changes
 
