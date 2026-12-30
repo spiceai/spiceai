@@ -476,7 +476,7 @@ cloud-connect-crypto = { path = "crates/cloud-connect-crypto" }
 cpu-budget = { path = "crates/cpu-budget" }
 runtime-cloud-connect = { path = "crates/runtime-cloud-connect" }
 spice-cloud-client = { path = "crates/spice-cloud-client" }
-snowflake-api = { git = "https://github.com/spiceai/snowflake-rs.git", rev = "1e84c6c04dc43dfa6e321f226399ccc983060ad7" } # branch: spiceai-60
+snowflake-api = { git = "https://github.com/spiceemma/snowflake-rs.git", rev = "57ad527bcb784508a68c4e38c943082b8f9ba6ed" } # branch: spiceai-60
 sqlparser = "0.63.0"
 ssh2 = { version = "0.9.5" }
 stateright = "=0.31.0"

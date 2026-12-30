@@ -21160,7 +21160,7 @@ dependencies = [
 [[package]]
 name = "snowflake-api"
 version = "0.14.0"
-source = "git+https://github.com/spiceai/snowflake-rs.git?rev=1e84c6c04dc43dfa6e321f226399ccc983060ad7#1e84c6c04dc43dfa6e321f226399ccc983060ad7"
+source = "git+https://github.com/spiceemma/snowflake-rs.git?rev=57ad527bcb784508a68c4e38c943082b8f9ba6ed#57ad527bcb784508a68c4e38c943082b8f9ba6ed"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -21189,7 +21189,7 @@ dependencies = [
 [[package]]
 name = "snowflake-jwt"
 version = "0.3.1"
-source = "git+https://github.com/spiceai/snowflake-rs.git?rev=1e84c6c04dc43dfa6e321f226399ccc983060ad7#1e84c6c04dc43dfa6e321f226399ccc983060ad7"
+source = "git+https://github.com/spiceemma/snowflake-rs.git?rev=57ad527bcb784508a68c4e38c943082b8f9ba6ed#57ad527bcb784508a68c4e38c943082b8f9ba6ed"
 dependencies = [
  "base64 0.22.1",
  "jsonwebtoken",

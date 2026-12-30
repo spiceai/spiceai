@@ -1,0 +1,176 @@
+name: snowflake-session-zone
+duration: 90s
+description: >
+  A Snowflake dataset reads in UTC after its login expires, and
+  after Snowflake refuses to renew its token. Each session of this server starts in
+  America/Los_Angeles, as a session does in an account with that time zone, and a
+  filter on a TIMESTAMP_LTZ column compares in the zone of the session it runs in.
+  The server stands in for Snowflake behind an HTTPS proxy; `spiced` trusts its
+  certificate through `SSL_CERT_FILE`, which macOS does not read, so run this script
+  on Linux.
+
+sources:
+  sf:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [8080]
+    # A test certificate for spicetest.snowflakecomputing.com, issued by test/tls/snowflake_root_cert.pem.
+    env:
+      SF_CERT: |
+        -----BEGIN CERTIFICATE-----
+        MIIBsjCCAVmgAwIBAgIUAXzx2AMxjP9EEWHINKlCOgXgb/0wCgYIKoZIzj0EAwIw
+        IjEgMB4GA1UEAwwXc3BpY2UgdGVzdCBTbm93Zmxha2UgQ0EwIBcNMjYxMjMwMTgy
+        MDIxWhgPMjEyNjEyMDYxODIwMjFaMCsxKTAnBgNVBAMMIHNwaWNldGVzdC5zbm93
+        Zmxha2Vjb21wdXRpbmcuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERrxY
+        7deMyG6KXBjV6Hfh5arIuR+p+Yt4Xv7m0Fe3uHD150w2nHU5Q1kWjLCr5STmOeTC
+        NrrWQsxS/CwNkcW+nqNiMGAwKwYDVR0RBCQwIoIgc3BpY2V0ZXN0LnNub3dmbGFr
+        ZWNvbXB1dGluZy5jb20wEwYDVR0lBAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIw
+        ADAOBgNVHQ8BAf8EBAMCB4AwCgYIKoZIzj0EAwIDRwAwRAIgfiWHPiU55IRzq6/Y
+        GsZHaReAp1NK/+SR09cXkMGdcq0CIFTUnk+KeXJIZ5/6Xjwo4FLlSoo1IMm73dww
+        thHOyRkQ
+        -----END CERTIFICATE-----
+      SF_KEY: |
+        -----BEGIN PRIVATE KEY-----
+        MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglkXUjwbbrkJQkWZH
+        75eZgzJidajaDicY/9lHAWxdzsyhRANCAARGvFjt14zIbopcGNXod+Hlqsi5H6n5
+        i3he/ubQV7e4cPXnTDacdTlDWRaMsKvlJOY55MI2utZCzFL8LA2Rxb6e
+        -----END PRIVATE KEY-----
+      SERVER: |
+        import base64, collections, http.server, io, json, os, re, ssl, threading, time
+        import duckdb, pyarrow as pa
+        # DuckDB runs the SQL that Spice sends, in the time zone of the session: its TIMESTAMPTZ reads
+        # a timestamp without a zone in the session's zone, as Snowflake's TIMESTAMP_LTZ does.
+        db = duckdb.connect()
+        db.execute("""ATTACH ':memory:' AS "DB"; CREATE SCHEMA "DB"."PUBLIC"; CREATE TABLE "DB"."PUBLIC"."T" ("ID" VARCHAR, "TS" TIMESTAMPTZ);
+            INSERT INTO "DB"."PUBLIC"."T" VALUES ('a', '2026-01-01 20:00:00+00'), ('b', '2026-01-02 04:00:00+00'), ('c', '2026-01-02 12:00:00+00')""")
+        def run(sql, zone):
+            db.execute(f"SET TimeZone = '{zone}'")
+            rows = [str(row[0]) for row in db.execute(sql).fetchall()]
+            s = pa.schema([pa.field('ID', pa.string(), True, {'logicalType': 'TEXT'})])
+            b = io.BytesIO()
+            with pa.ipc.new_stream(b, s) as w: w.write_batch(pa.record_batch([pa.array(rows, pa.string())], schema=s))
+            return len(rows), base64.b64encode(b.getvalue()).decode()
+        # The account's own time zone, which every new session starts with.
+        ACCOUNT = 'America/Los_Angeles'
+        # Seconds a session token and a master token last, for each user.
+        VALID = {'STEADY': (3600, 14400), 'EXPIRED': (40, 40), 'RENEWAL': (15, 14400)}
+        sessions, lock, count = {}, threading.Lock(), collections.Counter()
+        def log(*words):
+            with open('/tmp/log', 'a') as f: print(*words, file=f)
+        with open('/tmp/sf.pem', 'w') as f: f.write(os.environ['SF_CERT'] + os.environ['SF_KEY'])
+        TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        TLS.load_cert_chain('/tmp/sf.pem')
+        def ok(data): return {'code': None, 'message': None, 'success': True, 'data': data}
+        def refused(code, message): return {'code': code, 'message': message, 'success': False, 'data': {'authnMethod': None, 'errorCode': code}}
+        def result(names, rows=None, arrow=None, count=None):
+            count = len(rows) if count is None else count
+            return ok({'parameters': [], 'rowtype': [{'name': n, 'type': 'text', 'nullable': True} for n in names], 'rowset': rows, 'rowsetBase64': arrow,
+                       'total': count, 'returned': count, 'queryId': 'q', 'finalRoleName': 'R', 'statementTypeId': 4096, 'version': 1})
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args): pass
+            def do_CONNECT(self):
+                if self.path.lower() != 'spicetest.snowflakecomputing.com:443': return self.send_error(403)
+                self.send_response(200)
+                self.end_headers()
+                self.connection = TLS.wrap_socket(self.connection, server_side=True)
+                self.rfile, self.wfile = self.connection.makefile('rb'), self.connection.makefile('wb', 0)
+                self.close_connection = False
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'] or 0)) or 'null')
+                token = (re.search(r'Token="([^"]*)"', self.headers['Authorization'] or '') or [None, ''])[1]
+                with lock: out = json.dumps(self.handle_request(self.path.split('?')[0], token, body)).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            def handle_request(self, path, token, body):
+                if path.endswith('/login-request'):
+                    user = body['data']['LOGIN_NAME'].upper()
+                    count[user] += 1
+                    name = f'{user}-{count[user]}'
+                    sessions[name] = body['data']['SESSION_PARAMETERS'].get('TIMEZONE', ACCOUNT)
+                    log('login', name, 'zone', sessions[name])
+                    session, master = VALID[user]
+                    return ok({'sessionId': 1, 'token': name, 'masterToken': 'm-' + name, 'serverVersion': '9', 'parameters': [],
+                               'sessionInfo': {'databaseName': None, 'schemaName': None, 'warehouseName': 'W', 'roleName': 'R'},
+                               'masterValidityInSeconds': master, 'validityInSeconds': session})
+                if path.endswith('/token-request'):
+                    name = token.removeprefix('m-')
+                    if os.path.exists('/tmp/refuse'):
+                        log('refused renewal', name)
+                        return refused('390000', 'the stand-in refuses this renewal')
+                    log('renewed', name)
+                    session, master = VALID[name.split('-')[0]]
+                    return ok({'sessionToken': name, 'validityInSecondsST': session, 'masterToken': 'm-' + name, 'validityInSecondsMT': master, 'sessionId': 1})
+                sql = body['sqlText']
+                log('query', token, 'zone', sessions[token], sql)
+                if m := re.fullmatch(r"ALTER SESSION SET TIMEZONE = '(.*)'", sql):
+                    sessions[token] = m[1]
+                    return result(['status'], [['Statement executed successfully.']])
+                if sql == 'SELECT 1': return result(['1'], [['1']])
+                if sql.startswith('SHOW COLUMNS'):
+                    return {'code': '000002', 'message': 'not served', 'success': False,
+                            'data': {'age': 0, 'errorCode': '000002', 'internalError': False}}
+                if 'information_schema.columns' in sql:
+                    return result(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'],
+                                  [['ID', 'TEXT', 'YES'] + [None] * 5, ['TS', 'TIMESTAMP_LTZ', 'YES'] + [None] * 5])
+                try: rows, arrow = run(sql, sessions[token])
+                except Exception as e:
+                    log('DuckDB refused', e)
+                    raise
+                return result(['ID'], arrow=arrow, count=rows)
+        http.server.ThreadingHTTPServer(('0.0.0.0', 8080), Handler).serve_forever()
+    command: [bash, -c, 'pip install -q duckdb==1.4.2 pyarrow==21.0.0 && exec python -c "$SERVER"']
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"
+
+variants:
+  zone:
+    env:
+      HTTPS_PROXY: http://127.0.0.1:${sources.sf.port.8080}
+      https_proxy: http://127.0.0.1:${sources.sf.port.8080}
+      SSL_CERT_FILE: ${script.dir}/../tls/snowflake_root_cert.pem
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: snowflake-session-zone
+  runtime: { caching: { sql_results: { enabled: false } } }
+  datasets:
+    - { from: 'snowflake:DB.PUBLIC.T', name: steady, params: { snowflake_account: spicetest, snowflake_username: steady, snowflake_password: p } }
+    - { from: 'snowflake:DB.PUBLIC.T', name: expired, params: { snowflake_account: spicetest, snowflake_username: expired, snowflake_password: p } }
+    - { from: 'snowflake:DB.PUBLIC.T', name: renewal, params: { snowflake_account: spicetest, snowflake_username: renewal, snowflake_password: p } }
+
+steps:
+  - start: {}
+  - query: SELECT "ID" FROM steady WHERE "TS" >= TIMESTAMP '2026-01-02 00:00:00' ORDER BY "ID"
+    expect: &from_midnight { rows: [[b], [c]] }
+  - query: SELECT "ID" FROM expired WHERE "TS" >= TIMESTAMP '2026-01-02 00:00:00' ORDER BY "ID"
+    expect: *from_midnight
+  - query: SELECT "ID" FROM renewal WHERE "TS" >= TIMESTAMP '2026-01-02 00:00:00' ORDER BY "ID"
+    expect: *from_midnight
+  # A renewal that Snowflake grants keeps the session.
+  - sleep: 16s
+  - query: SELECT "ID" FROM renewal WHERE "TS" >= TIMESTAMP '2026-01-02 00:00:00' ORDER BY "ID"
+    expect: *from_midnight
+  - source-query: { sf: "grep -c '^login RENEWAL' /tmp/log" }
+    expect: { rows: [['1']] }
+  # One that it refuses fails the query, and the next query logs in again.
+  - source-exec: { sf: touch /tmp/refuse }
+  - sleep: 16s
+  - query: SELECT "ID" FROM renewal WHERE "TS" >= TIMESTAMP '2026-01-02 00:00:00' ORDER BY "ID"
+    expect-error: the stand-in refuses this renewal
+  - source-exec: { sf: rm /tmp/refuse }
+  - query: SELECT "ID" FROM renewal WHERE "TS" >= TIMESTAMP '2026-01-02 00:00:00' ORDER BY "ID"
+    expect: *from_midnight
+  # A login that expired: the next query logs in again.
+  - sleep: 15s
+  - query: SELECT "ID" FROM expired WHERE "TS" >= TIMESTAMP '2026-01-02 00:00:00' ORDER BY "ID"
+    expect: *from_midnight
+  - query: SELECT "ID" FROM steady WHERE "TS" >= TIMESTAMP '2026-01-02 00:00:00' ORDER BY "ID"
+    expect: *from_midnight
+  - query: SELECT "ID" FROM expired WHERE date_part('hour', "TS") = 4
+    expect: { rows: [[b]] }
+  - query: SELECT "ID" FROM steady WHERE date_part('hour', "TS") = 4
+    expect: { rows: [[b]] }
