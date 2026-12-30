@@ -6610,7 +6610,10 @@ mod tests {
         use datafusion::execution::session_state::SessionStateBuilder;
         use datafusion::physical_plan::displayable;
         use datafusion_federation::FederatedQueryPlanner;
-        use datafusion_federation::sql::federation_analyzer_rule;
+        use datafusion_federation::sql::{
+            LogicalOptimizer, MultiPartTableReference, RemoteTable, SQLTable,
+            federation_analyzer_rule,
+        };
         use rusqlite::{config::DbConfig, types::Value};
 
         /// The rows of the dataset `t`, which the source calls something else.
@@ -6972,6 +6975,184 @@ mod tests {
                 displayable(plan.as_ref()).indent(true).to_string().trim(),
                 "SqlExec sql=SELECT id FROM t WHERE (id > 1) LIMIT 5"
             );
+        }
+
+        /// Runs the statements it is sent on a source that is a `DataFusion` session.
+        struct SessionSource(SessionContext);
+
+        #[async_trait]
+        impl SQLExecutor for SessionSource {
+            fn name(&self) -> &'static str {
+                "session"
+            }
+
+            fn compute_context(&self) -> Option<String> {
+                Some("session".to_string())
+            }
+
+            fn dialect(&self) -> Arc<dyn Dialect> {
+                Arc::new(DefaultDialect {})
+            }
+
+            fn execute(
+                &self,
+                query: &str,
+                schema: SchemaRef,
+                _filters: &[Arc<dyn datafusion::physical_plan::PhysicalExpr>],
+            ) -> DataFusionResult<datafusion::physical_plan::SendableRecordBatchStream>
+            {
+                use futures::TryStreamExt;
+
+                let (source, query) = (self.0.clone(), query.to_string());
+                let rows = async move { source.sql(&query).await?.execute_stream().await };
+                Ok(Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        schema,
+                        futures::stream::once(rows).try_flatten(),
+                    ),
+                ))
+            }
+
+            async fn table_names(&self) -> DataFusionResult<Vec<String>> {
+                Err(DataFusionError::NotImplemented("queries only".to_string()))
+            }
+
+            async fn get_table_schema(&self, _table_name: &str) -> DataFusionResult<SchemaRef> {
+                Err(DataFusionError::NotImplemented("queries only".to_string()))
+            }
+        }
+
+        /// A table that keeps the plan its own optimizer receives, which is the plan the
+        /// statement for the source is written from.
+        #[derive(Debug)]
+        struct WatchedTable {
+            table: RemoteTable,
+            received: Arc<parking_lot::Mutex<Option<LogicalPlan>>>,
+        }
+
+        impl SQLTable for WatchedTable {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn table_reference(&self) -> MultiPartTableReference {
+                SQLTable::table_reference(&self.table)
+            }
+
+            fn schema(&self) -> SchemaRef {
+                SQLTable::schema(&self.table)
+            }
+
+            fn logical_optimizer(&self) -> Option<LogicalOptimizer> {
+                let received = Arc::clone(&self.received);
+                Some(Box::new(move |plan| {
+                    *received.lock() = Some(plan.clone());
+                    Ok(plan)
+                }))
+            }
+        }
+
+        /// An `UNNEST` over a dataset the source calls something else moves to the source's
+        /// name in every column it names, and the columns beside it keep their metadata.
+        #[tokio::test]
+        async fn an_unnest_moves_to_the_source_name_and_keeps_metadata() {
+            use datafusion::common::metadata::FieldMetadata;
+            use datafusion::prelude::ident;
+            use std::collections::HashMap;
+
+            let source = SessionContext::new();
+            source
+                .sql(
+                    r#"CREATE TABLE t_source AS SELECT column1 AS "Id", column2 AS "Tags"
+                       FROM (VALUES (1, ['a', 'b']), (2, ['c']))"#,
+                )
+                .await
+                .expect("create the source's table");
+            let schema = source
+                .table_provider("t_source")
+                .await
+                .expect("the source's table")
+                .schema();
+            let received = Arc::new(parking_lot::Mutex::new(None));
+            let table = WatchedTable {
+                table: RemoteTable::new(TableReference::bare("t_source").into(), schema),
+                received: Arc::clone(&received),
+            };
+            let provider = Arc::new(SQLFederationProvider::new(Arc::new(SessionSource(source))));
+            let ctx = context("t_source", "u_source");
+            ctx.deregister_table("t").expect("replace the dataset `t`");
+            ctx.register_table(
+                "t",
+                Arc::new(FederatedTableProviderAdaptor::new(Arc::new(
+                    SQLTableSource::new_with_table(provider, Arc::new(table)),
+                ))),
+            )
+            .expect("register the federated table");
+
+            let sql = r#"SELECT "Id", unnest("Tags") AS "Tag" FROM t"#;
+            assert_eq!(
+                sent(&ctx, sql).await.as_deref(),
+                Ok(r#"SELECT t_source."Id", UNNEST(t_source."Tags") AS "Tag" FROM t_source"#)
+            );
+            let answer = rows_read_back(&ctx, sql).await.expect("run the query");
+            let expected = [("1", "a"), ("1", "b"), ("2", "c")]
+                .map(|(id, tag)| vec![Some(id.to_string()), Some(tag.to_string())]);
+            assert_eq!(answer, expected);
+            let unnest = unnest_of(received.lock().take());
+            assert_eq!(
+                unnest.exec_columns,
+                [Column::from_name("__unnest_placeholder(t_source.Tags)")]
+            );
+            assert_eq!(
+                unnest.schema.field_names(),
+                ["t_source.Id", "__unnest_placeholder(t_source.Tags,depth=1)"]
+            );
+
+            // SQL cannot give a column metadata, so this plan is built.
+            let metadata = HashMap::from([("unit".to_string(), "count".to_string())]);
+            let plan = ctx
+                .table("t")
+                .await
+                .expect("read the dataset")
+                .into_unoptimized_plan();
+            let plan = LogicalPlanBuilder::from(plan)
+                .project(vec![
+                    ident("Id")
+                        .alias_with_metadata("Id", Some(FieldMetadata::from(metadata.clone()))),
+                    ident("Tags").alias("__unnest_placeholder(t.Tags)"),
+                ])
+                .expect("projection")
+                .unnest_column(Column::from_name("__unnest_placeholder(t.Tags)"))
+                .expect("unnest")
+                .project(vec![
+                    ident("Id"),
+                    ident("__unnest_placeholder(t.Tags)").alias("Tag"),
+                ])
+                .expect("projection")
+                .build()
+                .expect("build");
+            let frame = ctx.execute_logical_plan(plan).await.expect("plan");
+            assert_eq!(
+                rows_of(&frame.collect().await.expect("run the plan")),
+                expected
+            );
+            let unnest = unnest_of(received.lock().take());
+            assert_eq!(unnest.schema.field(0).metadata(), &metadata);
+        }
+
+        /// The one `UNNEST` of the plan a source's optimizer received.
+        fn unnest_of(plan: Option<LogicalPlan>) -> datafusion::logical_expr::Unnest {
+            let plan = plan.expect("the statement was written from a plan");
+            let mut unnests = vec![];
+            plan.apply(|node| {
+                if let LogicalPlan::Unnest(unnest) = node {
+                    unnests.push(unnest.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .expect("walk the plan");
+            assert_eq!(unnests.len(), 1, "{}", plan.display_indent());
+            unnests.remove(0)
         }
     }
 
