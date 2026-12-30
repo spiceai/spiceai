@@ -158,9 +158,11 @@ steps:
   - source-query: { xai: "[ $(grep -c '^grok-second refused' /tmp/${sources.xai.namespace}/checks) -ge 6 ] && echo checked again" }
     expect: { rows: [[checked again]] }
     eventually: 90s
-  # The waits grow: the first is at most 1.3 s, and by now the last is at least 3.5 s.
-  - source-query: { xai: "awk '/^grok-second refused/ { gap = $3 - last; last = $3 } END { if (gap > 2) print \"backs off\" }' /tmp/${sources.xai.namespace}/checks" }
+  # The waits grow: the first is 1 s and the fifth 8 s, each 30% more or less. A constant wait
+  # cannot double. An executor's own check would fall between the scheduler's.
+  - source-query: { xai: "awk '/^grok-second refused/ { if (n++) gap = $3 - last; if (n == 2) first = gap; last = $3 } END { if (gap > 2 * first) print \"backs off\" }' /tmp/${sources.xai.namespace}/checks" }
     expect: { rows: [[backs off]] }
+    cluster: false
   - http:
       method: POST
       path: /v1/responses
@@ -201,6 +203,12 @@ steps:
       body: '{"model": "garbled", "input": "Hello?"}'
     expect: { status: 503, body-contains: "model 'garbled' is unavailable via /v1/responses" }
   # Each node checked this model once, when it loaded it.
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "unreadable", "input": "Hello?"}'
+    expect: { status: 503, body-contains: "model 'unreadable' is unavailable via /v1/responses" }
   - source-query: { xai: 'grep -c unreadable /tmp/${sources.xai.namespace}/checks' }
     expect: { rows: [['1']] }
     cluster: false
