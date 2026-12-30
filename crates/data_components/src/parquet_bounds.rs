@@ -118,12 +118,12 @@ fn hide_untrusted_bounds(
             row_group.set_column_metadata(columns).build()
         })
         .collect::<ParquetResult<Vec<_>>>()?;
-    // A loaded column index still holds the hidden bounds. Without it the
+    // A loaded page index still holds the hidden bounds. Without it the
     // reader loads the index again, from the offsets that are left.
     Ok(Arc::new(
         builder
             .set_row_groups(row_groups)
-            .set_column_index(None)
+            .set_page_index(None)
             .build(),
     ))
 }
@@ -260,7 +260,12 @@ mod tests {
         writer.close().expect("close parquet");
         let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
         let footer = ArrowReaderMetadata::load(&Bytes::from(file), options).expect("read footer");
-        assert!(footer.metadata().column_index().is_some());
+        assert!(
+            footer
+                .metadata()
+                .page_index()
+                .is_some_and(|index| index.has_column_indexes())
+        );
 
         let bounded = |metadata: &ParquetMetaData| -> Vec<String> {
             metadata
@@ -293,7 +298,7 @@ mod tests {
         let all = hide(&["int", "double", "half", "list", "dict", "s"]);
         assert_eq!(bounded(&all), ["int", "s.i"]);
         assert!(
-            all.column_index().is_none(),
+            all.page_index().is_none(),
             "a loaded index has the bounds of every page"
         );
         assert_eq!(bounded(&hide(&["s"])).len(), 6);
