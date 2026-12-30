@@ -8,10 +8,11 @@ description: >
   registers a table whose schema the warehouse could not read before. While
   Databricks refuses the listing, the catalog keeps its tables, still answers,
   and says why in the log; a listing request that gets no answer is sent again
-  within the same refresh. A second catalog on the same workspace, token and warehouse, whose
-  schema and table have the same names, keeps its own rows throughout. The
-  warehouse speaks only HTTPS, so `spiced` trusts the test CA through
-  `SSL_CERT_FILE`, which it reads on Linux.
+  within the same refresh. A table the token may not read is never registered,
+  and result chunks are downloaded without the token. A second catalog on the
+  same workspace, token and warehouse, whose schema and table have the same
+  names, keeps its own rows throughout. The warehouse speaks only HTTPS, so
+  `spiced` trusts the test CA through `SSL_CERT_FILE`, which it reads on Linux.
 
 sources:
   # A Databricks workspace: Unity Catalog and one SQL warehouse. Each instance has a token of its
@@ -102,6 +103,7 @@ sources:
             "main.sales.dropped": ("dropped", ID_NAME, [(10, "dropped-")]),
             "main.sales.unreadable": ("unreadable", ID_NAME, None),
             "main.sales.hidden": ("hidden", ID_NAME, [(11, "hidden--")]),
+            "main.sales.denied": ("denied", ID_NAME, [(14, "denied--")]),
             "main.old.last": ("last", ID_NAME, [(12, "last----")]),
             "main.other.unlisted": ("unlisted", ID_NAME, [(13, "unlisted")]),
             "eu.sales.orders": ("eu-orders", ID_NAME, [(100, "eu-order")]),
@@ -111,6 +113,7 @@ sources:
             "main.sales.created": ("created", ID_NAME, [(20, "created-")]),
             "main.sales.unreadable": ("unreadable", ID_NAME, [(21, "readable")]),
             "main.sales.hidden": BEFORE["main.sales.hidden"],
+            "main.sales.denied": BEFORE["main.sales.denied"],
             "main.new.first": ("first", ID_NAME, [(30, "first---")]),
             "main.other.unlisted": BEFORE["main.other.unlisted"],
             "eu.sales.orders": BEFORE["eu.sales.orders"],
@@ -165,8 +168,10 @@ sources:
             def do_GET(self):
                 url = urlparse(self.path)
                 path, query = unquote(url.path), {name: values[0] for name, values in parse_qs(url.query).items()}
-                # A chunk's link is signed, so it comes without the token.
+                # A chunk's link is signed: storage must not get the workspace's token.
                 if path.startswith("/chunk/"):
+                    if self.headers["Authorization"]:
+                        return self.answer(400, b"Only one auth mechanism allowed")
                     ns, table, columns, index = path.removeprefix("/chunk/").split("/")
                     return self.answer(200, chunk(tuple(columns.split(",")), tables(ns)[table][2][int(index)]))
                 ns = self.token()
@@ -177,7 +182,8 @@ sources:
                     return self.answer(200, self.link(ns, table, columns.split(","), int(index)))
                 api = path.removeprefix("/api/2.1/unity-catalog/")
                 if api.startswith("effective-permissions/table/"):
-                    return self.answer(200, {"privilege_assignments": [{"principal": "spice", "privileges": [{"privilege": "SELECT"}]}]})
+                    privilege = "MODIFY" if api.endswith(".denied") else "SELECT"
+                    return self.answer(200, {"privilege_assignments": [{"principal": "spice", "privileges": [{"privilege": privilege}]}]})
                 if api not in ("schemas", "tables"):
                     return self.answer(404, {"error_code": "ENDPOINT_NOT_FOUND", "message": path})
                 if os.path.exists(f"/tmp/{ns}.refuse"):
@@ -251,6 +257,9 @@ sources:
                             not f".{table}".endswith("." + ".".join(name[:-1])) for name in names if name[1:]):
                         return failed(f"This stand-in cannot run: {sql}")
                     return succeeded(self.link(ns, table, selected, 0))
+                # As for a foreign table, only DESCRIBE TABLE knows the columns of this one.
+                if table == "main.sales.created" and not describe:
+                    return succeeded({"data_array": []})
                 if sql.startswith("DESCRIBE DETAIL"):
                     return succeeded({"data_array": [["delta", "id", table, None, "", "", "", "[]"]]})
                 if describe:
