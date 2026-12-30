@@ -2595,7 +2595,7 @@ mod tests {
                     // An expired hold means the order above was not kept, whatever is on disk.
                     biased;
                     Ok(()) = &mut hold_expired => {
-                        panic!("the writer did not ask for a third batch before its first write ended")
+                        panic!("the writer did not ask for a third batch within 5 s while its first write was held")
                     }
                     _ = write => panic!("the writer ended although its input has not"),
                     written = timeout(Duration::from_secs(10), both_written) => if written.is_err() {
