@@ -45,6 +45,9 @@ steps:
             (6, 3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
   - start: {}
   - corpus: corpus/mysql-functions.sql
+  # Spice does not run this one itself.
+  - query: SELECT count(DISTINCT grp, i) FROM t
+    only: federated
   # MySQL reads text that is not a number as 0, and answers every such row.
   - query: SELECT id FROM t WHERE s = 0
     expect-error: Cannot cast string
