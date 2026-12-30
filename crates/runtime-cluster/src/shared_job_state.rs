@@ -2592,6 +2592,9 @@ mod tests {
                     }
                 };
                 tokio::select! {
+                    // The writer is checked first: a read-back ready in the same poll must not hide
+                    // its end.
+                    biased;
                     _ = write => panic!("the writer ended although its input has not"),
                     written = timeout(Duration::from_secs(10), both_written) => if written.is_err() {
                         let (read, ended) = on_disk();
