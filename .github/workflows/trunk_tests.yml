@@ -30,14 +30,14 @@ name: Trunk tests
 # It also checks `spiced` with only its default features (`default-features`),
 # the configuration `make install` builds and no merge-queue job compiles.
 #
-# It tests the binaries the merge queue already built for that commit (E2E Test
+# It tests the binaries the push already built for that commit (E2E Test
 # CI's build_linux_x86_64 and build_linux_x86_64_cli), and builds them only when
 # no run still holds them.
 # It retests HEAD even when an earlier run already tested it: a repeat that
 # fails points at a flake or the environment rather than a commit.
 #
-# On demand it runs against the Linux build of an E2E Test CI push or
-# merge_group run of trunk or a release branch, with the scripts of the commit
+# On demand it runs against the Linux build of an E2E Test CI push
+# run of trunk or a release branch, with the scripts of the commit
 # that run built (`gh workflow run trunk_tests.yml -f run_id=<run>`). A pull
 # request's run is refused: its author built that spiced and wrote those
 # scripts, and these jobs have id-token: write on the self-hosted runners. A
@@ -162,7 +162,7 @@ jobs:
               sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/trunk" -q .sha)
             fi
             run=""
-            # A run of the branch under test, or of its merge queue: a run of another ref with the
+            # A push or an older queue run that retained binaries: a run of another ref with the
             # same commit used that ref's caches and store keys.
             own="${BRANCH:-trunk}"
             for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/e2e_test_ci.yml/runs?head_sha=$sha&per_page=20" \

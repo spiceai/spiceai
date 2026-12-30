@@ -1114,8 +1114,10 @@ jobs:
           CAYENNE_PROPTEST_SCALE: "0.25"
           CAYENNE_PROPTEST_OPS_SCALE: "0.25"
 
+      # Merge groups check all features in E2E's macOS smoke build.
+      # A manual run of this workflow can run independently of E2E.
       - name: Build testoperator
-        if: needs.check_changes.outputs.relevant_changes == 'true'
+        if: ${{ github.event_name == 'workflow_dispatch' && needs.check_changes.outputs.relevant_changes == 'true' }}
         env:
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
         run: cargo build -p testoperator --all-features --locked
