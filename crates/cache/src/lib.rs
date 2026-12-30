@@ -919,7 +919,7 @@ impl Caching {
 /// check and publication. Reads outnumber changes, so an `RwLock` keeps table
 /// lookups allocation-free without a lock-free map.
 ///
-/// Memory is bounded at [`MAX_TRACKED_TABLES`] regardless of how many distinct
+/// Memory is bounded at [`MOST_TRACKED_TABLES`] regardless of how many distinct
 /// tables change over a process lifetime. Table identities are not
 /// bounded by configuration — where DDL is enabled a client can create and
 /// write to arbitrarily many tables, and dataset names also churn across
@@ -954,11 +954,16 @@ struct ReadLags {
     liveness_reads: usize,
 }
 
-/// Upper bound on individually-tracked tables. Each entry is a `u64` hash of
-/// the resolved table name plus an `Instant`, so the clock stays in the tens of
-/// kilobytes while the bound sits far above the table count of any ordinary
-/// deployment — a collapse should be reachable only under deliberate churn.
+/// How many tables' stamps are added between collapses. It sits far above the
+/// table count of any ordinary deployment — a collapse should be reachable only
+/// under deliberate churn.
 const MAX_TRACKED_TABLES: usize = 4096;
+
+/// The most stamps the clock holds: those a collapse kept because they were
+/// ahead of now, and [`MAX_TRACKED_TABLES`] added since. Each entry is a `u64`
+/// hash of the resolved table name plus an `Instant`, so the clock stays under
+/// half a megabyte.
+const MOST_TRACKED_TABLES: usize = 2 * MAX_TRACKED_TABLES;
 
 #[derive(Default)]
 pub(crate) struct TableChangeState {
@@ -973,6 +978,11 @@ pub(crate) struct TableChangeState {
     /// drops a mark: it holds only the tables changing right now, which the
     /// writers bound.
     changing: std::collections::HashMap<u64, usize>,
+    /// The stamps the last collapse kept. They do not count toward the next one,
+    /// which comes after [`MAX_TRACKED_TABLES`] more tables are added.
+    kept_at_collapse: usize,
+    #[cfg(test)]
+    overflows: usize,
 }
 
 impl TableChangeClock {
@@ -1106,18 +1116,25 @@ impl TableChangeClock {
     }
 
     fn record_change_locked(state: &mut TableChangeState, key: u64, at: std::time::Instant) {
-        if state.changed_at.len() >= MAX_TRACKED_TABLES && !state.changed_at.contains_key(&key) {
+        if state.changed_at.len() >= state.kept_at_collapse + MAX_TRACKED_TABLES
+            && !state.changed_at.contains_key(&key)
+        {
             // A stamp ahead of now is the end of a table's read lag, and belongs to
             // that table alone: folded into the floor it would reject every table's
-            // results until it passed. The floor takes the stamps that are not ahead,
-            // which is what it took before a stamp could be, and stays at or above
-            // every stamp it replaces. Only when the stamps ahead fill the clock by
-            // themselves does it take them too.
+            // results until it passed. The floor takes the stamps that are not ahead
+            // and stays at or above every stamp it replaces. It takes the stamps
+            // ahead too only when keeping them would leave no room for
+            // `MAX_TRACKED_TABLES` more within `MOST_TRACKED_TABLES`.
+            #[cfg(test)]
+            {
+                state.overflows += 1;
+            }
             let now = std::time::Instant::now();
             Self::collapse(state, |stamp| stamp <= now);
-            if state.changed_at.len() >= MAX_TRACKED_TABLES {
+            if state.changed_at.len() + MAX_TRACKED_TABLES > MOST_TRACKED_TABLES {
                 Self::collapse(state, |_| true);
             }
+            state.kept_at_collapse = state.changed_at.len();
         }
 
         // Callers sample `at` before this lock. An earlier invalidation can
@@ -1208,6 +1225,11 @@ impl TableChangeClock {
     #[cfg(test)]
     fn tracked_tables(&self) -> usize {
         self.state.read().changed_at.len()
+    }
+
+    #[cfg(test)]
+    fn overflows(&self) -> usize {
+        self.state.read().overflows
     }
 }
 
@@ -2456,7 +2478,7 @@ mod tests {
                         "the clock answers a change of {name} earlier than the one recorded"
                     );
                 }
-                assert!(clock.tracked_tables() <= MAX_TRACKED_TABLES);
+                assert!(clock.tracked_tables() <= MOST_TRACKED_TABLES);
             };
         let tables = (MAX_TRACKED_TABLES + MAX_TRACKED_TABLES / 2) as u64;
         for step in 0..MAX_TRACKED_TABLES * 3 {
@@ -2490,6 +2512,36 @@ mod tests {
     /// The read lag of a table that is the lag itself: gone once dropped.
     fn lag_of(table: &Arc<std::time::Duration>) -> ReadLag {
         ReadLag::of(Arc::downgrade(table), |lag| *lag)
+    }
+
+    /// The clock never holds more than `MOST_TRACKED_TABLES` stamps. Stamps still
+    /// ahead are kept at a collapse for as long as `MAX_TRACKED_TABLES` more fit
+    /// beside them; past that every stamp folds into the floor, which still covers
+    /// each of them.
+    #[test]
+    fn stamps_ahead_fold_into_the_floor_at_the_most_the_clock_holds() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let now = std::time::Instant::now();
+        let ahead = now + Duration::from_secs(3_600);
+        let unrelated: HashSet<TableReference> = [TableReference::bare("unrelated")].into();
+        for i in 0..MOST_TRACKED_TABLES {
+            clock.record_change(&TableReference::bare(format!("lagged_{i}")), ahead);
+            assert!(clock.tracked_tables() <= MOST_TRACKED_TABLES);
+        }
+        assert_eq!(clock.tracked_tables(), MOST_TRACKED_TABLES);
+        assert!(
+            !clock.changed_since(&unrelated, now + Duration::from_secs(1)),
+            "stamps ahead that fit are kept with their tables"
+        );
+
+        clock.record_change(&TableReference::bare("one_more"), ahead);
+        assert_eq!(clock.tracked_tables(), 1);
+        assert!(clock.changed_since(&unrelated, ahead));
+        assert!(!clock.changed_since(&unrelated, ahead + Duration::from_millis(1)));
+        let first: HashSet<TableReference> = [TableReference::bare("lagged_0")].into();
+        assert!(clock.changed_since(&first, ahead));
     }
 
     /// Registering a table asks no table for its lag, however many are alive.
@@ -2533,6 +2585,56 @@ mod tests {
             assert!(clock.changed_since(&read, published + Duration::from_secs(1)));
         }
         assert_eq!(asked, [0, 0, 0]);
+    }
+
+    /// With the clock one short of full of stamps still ahead, two tables changing
+    /// in turn overflow it once: the stamps kept at an overflow do not count toward
+    /// the next. A table that never changed stays cacheable, as it did before a
+    /// stamp could be ahead.
+    #[test]
+    fn stamps_ahead_at_capacity_do_not_overflow_the_clock_at_every_change() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let now = std::time::Instant::now();
+        let base = now
+            .checked_sub(Duration::from_secs(10))
+            .expect("an instant ten seconds back");
+        for i in 0..MAX_TRACKED_TABLES - 1 {
+            clock.record_change(
+                &TableReference::bare(format!("lagged_{i}")),
+                now + Duration::from_secs(3_600),
+            );
+        }
+        let (x, y) = (TableReference::bare("x"), TableReference::bare("y"));
+        let unrelated: HashSet<TableReference> = [TableReference::bare("unrelated")].into();
+        let read_began = base + Duration::from_secs(1);
+        clock.record_change(&x, base);
+        clock.record_change(&y, base);
+        assert_eq!(clock.overflows(), 1);
+        assert!(!clock.changed_since(&unrelated, read_began));
+
+        let mut last = base;
+        for pair in 0..1_000 {
+            last = base + Duration::from_secs(2) + Duration::from_millis(pair);
+            clock.record_change(&x, last);
+            clock.record_change(&y, last);
+        }
+        println!(
+            "{} overflows in 1,001 pairs of changes; the unrelated table changed since its read: {}",
+            clock.overflows(),
+            clock.changed_since(&unrelated, read_began)
+        );
+        assert_eq!(clock.overflows(), 1);
+        assert!(
+            !clock.changed_since(&unrelated, read_began),
+            "a table that never changed is rejected again at every change of two others"
+        );
+        for changed in [x, y] {
+            let read: HashSet<TableReference> = [changed].into();
+            assert!(clock.changed_since(&read, last));
+            assert!(!clock.changed_since(&read, last + Duration::from_millis(1)));
+        }
     }
 
     /// A dataset whose table is being replaced has two tables under one name. Each
