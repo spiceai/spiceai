@@ -1955,10 +1955,9 @@ mod tests {
             to_hex(col("start")),
             date_bin(quarter_hour(), stamp(), stamp()),
             round(vec![float]),
-            round(vec![
-                cast(col("start"), DataType::Decimal128(12, 3)),
-                lit(2),
-            ]),
+            round(vec![decimal, lit(2)]),
+            to_timestamp(vec![col("start")]),
+            col("start") / lit(2),
             col("s").like(lit("%a%")),
         ] {
             assert!(
