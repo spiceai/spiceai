@@ -17,6 +17,7 @@ limitations under the License.
 use std::sync::{Arc, LazyLock};
 
 use arrow_schema::DataType;
+use datafusion::common::tree_node::TreeNode as _;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::ExprSchemable as _;
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction, WindowFunction};
@@ -476,9 +477,9 @@ pub(crate) fn divides_a_decimal(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 /// [`window_distinct_is_renderable`] refuses a window function with
 /// `DISTINCT`; [`matches_a_regex`] refuses a regular expression match, whose
 /// pattern `PostgreSQL` reads differently: `\b` is a backspace there rather than
-/// a word boundary, and `.` matches a newline; and [`divides_a_date_part`]
-/// refuses `date_part('year', ts) / 4`, because `date_part` is a
-/// `double precision` there, so the quotient keeps its fraction.
+/// a word boundary, and `.` matches a newline; and
+/// [`divides_an_integer_postgres_widens`] refuses `date_part('year', ts) / 4`,
+/// whose quotient keeps its fraction there.
 #[must_use]
 pub fn postgres_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     integer_cast_is_renderable(expr, scope)
@@ -486,18 +487,29 @@ pub fn postgres_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -
         && !divides_a_decimal(expr, scope)
         && window_distinct_is_renderable(expr)
         && !matches_a_regex(expr)
-        && !divides_a_date_part(expr)
+        && !divides_an_integer_postgres_widens(expr, scope)
 }
 
-/// Whether `expr` is a `/` or `%` with a `date_part` call as an operand.
-fn divides_a_date_part(expr: &Expr) -> bool {
-    let is_date_part = |operand: &Expr| matches!(operand, Expr::ScalarFunction(call) if call.func.name() == "date_part");
-    matches!(
-        expr,
-        Expr::BinaryExpr(binary)
-            if matches!(binary.op, Operator::Divide | Operator::Modulo)
-                && (is_date_part(&binary.left) || is_date_part(&binary.right))
-    )
+/// Whether `expr` is a `/` or `%` over an integer computed with a function whose
+/// result is an integer in `DataFusion` and `double precision` or `numeric` in
+/// `PostgreSQL`.
+fn divides_an_integer_postgres_widens(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    if !matches!(binary.op, Operator::Divide | Operator::Modulo) {
+        return false;
+    }
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    [&binary.left, &binary.right].into_iter().any(|operand| {
+        operand_type(operand, scope).is_none_or(|data_type| data_type.is_integer())
+            && operand
+                .exists(|node| {
+                    Ok(matches!(node, Expr::ScalarFunction(call)
+                        if matches!(call.func.name(), "date_part" | "factorial" | "round")))
+                })
+                .unwrap_or(true)
+    })
 }
 
 /// Whether `expr` is one of the operators `~`, `~*`, `!~` and `!~*`.

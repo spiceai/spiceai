@@ -636,8 +636,8 @@ pub const POSTGRES_PUSHABLE_ARRAY_FUNCTIONS: &[&str] = &[
 ///
 /// Notable absences, each with a function of that name in `PostgreSQL`:
 ///
-/// * `to_char`, `to_date` and `to_timestamp`: `PostgreSQL` has its own format
-///   language, so `to_char(ts, '%Y-%m-%d')` is `%4-%m-%6` there.
+/// * `to_char`, `to_date` and `to_timestamp` over text: `PostgreSQL` has its own
+///   format language, so `to_char(ts, '%Y-%m-%d')` is `%4-%m-%6` there.
 /// * `concat`: `PostgreSQL` skips a NULL argument, and the registered Spark
 ///   `concat` returns NULL for the whole call.
 /// * `encode`: `PostgreSQL` pads base64, and has no `encode` over text.
@@ -746,8 +746,12 @@ const POSTGRES_DATE_PART_FIELDS: &[&str] = &[
 /// * `date_bin` needs an origin there.
 /// * Two-argument `log` and `trunc` have no `double precision` form.
 /// * `round` to a number of digits rounds a float in decimal: `round(0.285, 2)`
-///   is `0.29`, and `0.28` in `DataFusion`.
-/// * `to_hex` of a negative `integer` has 8 digits, and 16 in `DataFusion`.
+///   is `0.29`, and `0.28` in `DataFusion`. The digits have to be an `integer`,
+///   which a literal is.
+/// * `to_hex` of a negative `integer` has 8 digits, and 16 in `DataFusion`. The
+///   operand is a `bigint` column or cast, because `PostgreSQL` types an
+///   expression such as `0 - id` more narrowly.
+/// * `to_timestamp` federates only for whole epoch seconds.
 fn postgres_can_translate(
     call: &datafusion::logical_expr::expr::ScalarFunction,
     scope: Option<&DFSchema>,
@@ -765,10 +769,14 @@ fn postgres_can_translate(
             .flatten()
             .is_some_and(|field| names_one_of(field, POSTGRES_DATE_PART_FIELDS)),
         ("log", args) => args.len() == 1,
-        ("round" | "trunc", [value, _digits]) => operand_is(value, |data_type| {
-            data_type.is_decimal() || data_type.is_integer()
-        }),
-        ("to_hex", [value]) => operand_is(value, |data_type| *data_type == DataType::Int64),
+        ("round" | "trunc", [value, digits]) => {
+            matches!(digits, Expr::Literal(..)) && operand_is(value, DataType::is_decimal)
+        }
+        ("to_hex", [value]) => {
+            matches!(value, Expr::Column(_) | Expr::Cast(_))
+                && operand_is(value, |data_type| *data_type == DataType::Int64)
+        }
+        ("to_timestamp", [seconds]) => operand_is(seconds, DataType::is_integer),
         (name, _) => {
             names_one_of(name, POSTGRES_SCALAR_FUNCTIONS)
                 || names_one_of(name, POSTGRES_PUSHABLE_ARRAY_FUNCTIONS)
@@ -815,23 +823,25 @@ const POSTGRES_AGGREGATES: &[&str] = &[
     "var_pop",
 ];
 
-/// Whether this aggregate call can be handed to `PostgreSQL`: one of
-/// [`POSTGRES_AGGREGATES`], and not `count(a, b)`, which it does not have.
+/// Whether `PostgreSQL` has this aggregate: one of [`POSTGRES_AGGREGATES`], and
+/// not `count(a, b)`.
+fn postgres_has_aggregate(name: &str, args: &[Expr]) -> bool {
+    names_one_of(name, POSTGRES_AGGREGATES) && (name != "count" || args.len() <= 1)
+}
+
 fn postgres_can_translate_aggregate(
     call: &datafusion::logical_expr::expr::AggregateFunction,
 ) -> bool {
-    let name = call.func.name();
-    names_one_of(name, POSTGRES_AGGREGATES) && (name != "count" || call.params.args.len() <= 1)
+    postgres_has_aggregate(call.func.name(), &call.params.args)
 }
 
 /// Whether this window call can be handed to `PostgreSQL`, which has every
-/// window function `DataFusion` has, and runs an aggregate over a window if it
-/// has the aggregate ([`POSTGRES_AGGREGATES`]).
+/// window function `DataFusion` has, and runs its own aggregates over a window.
 fn postgres_can_translate_window(call: &datafusion::logical_expr::expr::WindowFunction) -> bool {
     match &call.fun {
         WindowFunctionDefinition::WindowUDF(_) => true,
         WindowFunctionDefinition::AggregateUDF(aggregate) => {
-            names_one_of(aggregate.name(), POSTGRES_AGGREGATES)
+            postgres_has_aggregate(aggregate.name(), &call.params.args)
                 || names_one_of(
                     aggregate.name(),
                     &["first_value", "last_value", "nth_value"],
@@ -1902,6 +1912,7 @@ mod tests {
         };
         let quarter_hour = || lit(ScalarValue::new_interval_mdn(0, 0, 900_000_000_000));
         let float = cast(col("start"), DataType::Float64);
+        let decimal = cast(col("start"), DataType::Decimal128(12, 3));
         let regex = |op| binary_expr(col("s"), op, lit(r"\bfoo\b"));
 
         for refused in [
@@ -1918,6 +1929,10 @@ mod tests {
             to_hex(cast(col("start"), DataType::Int32)),
             date_part(lit("year"), stamp()) / lit(4),
             date_part(lit("year"), stamp()) % lit(4),
+            (date_part(lit("year"), stamp()) + lit(1)) / lit(4),
+            round(vec![col("start"), lit(0)]) / lit(2),
+            to_hex(lit(0_i64) - col("start")),
+            round(vec![decimal.clone(), col("start")]),
             datafusion::functions::datetime::date_bin().call(vec![quarter_hour(), stamp()]),
             regexp_like(col("s"), lit(r"\bfoo\b"), None),
             regexp_replace(col("s"), lit("(l+)"), lit("<$1>"), None),

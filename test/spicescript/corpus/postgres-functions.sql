@@ -75,6 +75,18 @@ SELECT id FROM t WHERE date_part('second', ts) = 56;
 -- keeps federated: date_part
 SELECT id FROM t WHERE date_part('year', ts) / 4 * 4 = date_part('year', ts);
 
+-- oracle-sql: SELECT id FROM t WHERE floor((date_part('year', ts) + 1) / 4) = 506
+-- keeps federated: date_part
+SELECT id FROM t WHERE (date_part('year', ts) + 1) / 4 = 506;
+
+-- oracle-sql: SELECT id FROM t WHERE i / 2 = 2
+-- keeps federated: round
+SELECT id FROM t WHERE round(i, 0) / 2 = 2;
+
+-- oracle-sql: SELECT id, to_hex(CAST(-id AS bigint)) FROM t
+-- keeps federated: to_hex
+SELECT id, to_hex(0 - id) FROM t;
+
 -- oracle-sql: SELECT id, to_hex(CAST(-id AS bigint)) FROM t
 -- keeps federated: to_hex
 SELECT id, to_hex(-id) FROM t;
@@ -82,6 +94,10 @@ SELECT id, to_hex(-id) FROM t;
 -- oracle-sql: SELECT count(*) FROM t WHERE i IS NOT NULL AND s IS NOT NULL
 -- keeps federated: count
 SELECT count(i, s) FROM t;
+
+-- oracle-sql: SELECT id, count(CASE WHEN s IS NOT NULL THEN i END) OVER (PARTITION BY "Grp") FROM t
+-- keeps federated: count
+SELECT id, count(i, s) OVER (PARTITION BY "Grp") FROM t;
 
 -- PostgreSQL has none of these aggregates.
 -- oracle-sql: SELECT "Grp", count(DISTINCT i) FROM t GROUP BY "Grp"
@@ -102,6 +118,10 @@ SELECT date_trunc('month', ts) AS m, count(*), sum(i) FROM t GROUP BY date_trunc
 
 -- sends federated: date_part
 SELECT id, date_part('year', ts) FROM t;
+
+-- oracle-sql: SELECT id, to_timestamp(i) AT TIME ZONE 'UTC' FROM t WHERE to_timestamp(i) > '1970-01-01 00:00:10+00'
+-- sends federated: to_timestamp
+SELECT id, to_timestamp(i) FROM t WHERE to_timestamp(i) > '1970-01-01 00:00:10';
 
 -- sends federated: to_hex
 SELECT id, to_hex(i) FROM t;
