@@ -629,15 +629,183 @@ pub const POSTGRES_PUSHABLE_ARRAY_FUNCTIONS: &[&str] = &[
     "string_to_array", // (string, delimiter[, null_string]) -> text[]
 ];
 
-/// Postgres-flavored deny-list as a value: every Spice function, plus the
-/// `DataFusion` array functions `PostgreSQL` can't execute. Used with
-/// `PostgresTableProviderFactory::with_function_support` (accelerator) and the
-/// `PostgreSQL` connector's federation deny-list. See issue #10703.
+/// The scalar functions `PostgreSQL` evaluates the way `DataFusion` does, beside
+/// [`POSTGRES_PUSHABLE_ARRAY_FUNCTIONS`]. It is an allow-list, so a function
+/// nobody has checked against `PostgreSQL` stays local. Checked on
+/// `PostgreSQL` 17.
 ///
-/// A cast from a fractional value into an integer stays local too, because
-/// `PostgreSQL` rounds it where `DataFusion` truncates, and so do a decimal `/`,
-/// which `PostgreSQL` answers with more digits than `DataFusion`'s scale, and a
-/// window function with `DISTINCT`, which `PostgreSQL` does not implement
+/// Notable absences, each with a function of that name in `PostgreSQL`:
+///
+/// * `to_char`, `to_date` and `to_timestamp`: `PostgreSQL` has its own format
+///   language, so `to_char(ts, '%Y-%m-%d')` is `%4-%m-%6` there.
+/// * `concat`: `PostgreSQL` skips a NULL argument, and the registered Spark
+///   `concat` returns NULL for the whole call.
+/// * `encode`: `PostgreSQL` pads base64, and has no `encode` over text.
+/// * the `regexp_*` functions, for the reason
+///   [`crate::dialect::postgres_can_evaluate_expression`] gives for `~`.
+/// * `version`: `PostgreSQL` answers with its own version.
+/// * `bit_count` and the `sha*` functions: `PostgreSQL` has them only over
+///   other types (`function sha256(text) does not exist`).
+const POSTGRES_SCALAR_FUNCTIONS: &[&str] = &[
+    "abs",
+    "acos",
+    "acosh",
+    "ascii",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "bit_length",
+    crate::dialect::BTRIM_NAME,
+    "cbrt",
+    "ceil",
+    "character_length",
+    "chr",
+    "coalesce",
+    "concat_ws",
+    "cos",
+    "cosh",
+    "cot",
+    "date_bin",
+    "date_part",
+    "date_trunc",
+    "degrees",
+    "exp",
+    "factorial",
+    "floor",
+    "gcd",
+    "greatest",
+    "initcap",
+    "lcm",
+    "least",
+    "left",
+    "length",
+    "ln",
+    "log",
+    "log10",
+    "lower",
+    "lpad",
+    "ltrim",
+    "make_date",
+    "make_time",
+    "md5",
+    "now",
+    "nullif",
+    "octet_length",
+    "overlay",
+    "pi",
+    "power",
+    "radians",
+    "random",
+    "repeat",
+    "replace",
+    "reverse",
+    "right",
+    "round",
+    "rpad",
+    "rtrim",
+    "sin",
+    "sinh",
+    "split_part",
+    "sqrt",
+    "starts_with",
+    "strpos",
+    "substr",
+    "tan",
+    "tanh",
+    "to_hex",
+    "translate",
+    "trunc",
+    "upper",
+];
+
+/// Whether this scalar call can be handed to `PostgreSQL`: one of
+/// [`POSTGRES_SCALAR_FUNCTIONS`] or [`POSTGRES_PUSHABLE_ARRAY_FUNCTIONS`], with
+/// arguments `PostgreSQL` has a signature for. It has no `date_bin` without an
+/// origin, and no two-argument `trunc` or `log` over `double precision`.
+fn postgres_can_translate(
+    call: &datafusion::logical_expr::expr::ScalarFunction,
+    _scope: Option<&DFSchema>,
+) -> bool {
+    match call.func.name() {
+        "date_bin" => call.args.len() == 3,
+        "trunc" | "log" => call.args.len() == 1,
+        name => {
+            names_one_of(name, POSTGRES_SCALAR_FUNCTIONS)
+                || names_one_of(name, POSTGRES_PUSHABLE_ARRAY_FUNCTIONS)
+        }
+    }
+}
+
+/// The aggregates `PostgreSQL` evaluates the way `DataFusion` does. It is an
+/// allow-list, so an aggregate nobody has checked stays local.
+///
+/// `PostgreSQL` has no `median`, `approx_distinct` or `approx_percentile_cont`,
+/// and has `first_value`, `last_value` and `nth_value` only as window functions.
+const POSTGRES_AGGREGATES: &[&str] = &[
+    "any_value",
+    "array_agg",
+    "avg",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bool_and",
+    "bool_or",
+    "corr",
+    "count",
+    "covar_pop",
+    "covar_samp",
+    "grouping",
+    "max",
+    "min",
+    "percentile_cont",
+    "regr_avgx",
+    "regr_avgy",
+    "regr_count",
+    "regr_intercept",
+    "regr_r2",
+    "regr_slope",
+    "regr_sxx",
+    "regr_sxy",
+    "regr_syy",
+    "stddev",
+    "stddev_pop",
+    "string_agg",
+    "sum",
+    "var",
+    "var_pop",
+];
+
+fn postgres_can_translate_aggregate(
+    call: &datafusion::logical_expr::expr::AggregateFunction,
+) -> bool {
+    names_one_of(call.func.name(), POSTGRES_AGGREGATES)
+}
+
+/// Whether this window call can be handed to `PostgreSQL`, which has every
+/// window function `DataFusion` has, and runs an aggregate over a window if it
+/// has the aggregate ([`POSTGRES_AGGREGATES`]).
+fn postgres_can_translate_window(call: &datafusion::logical_expr::expr::WindowFunction) -> bool {
+    match &call.fun {
+        WindowFunctionDefinition::WindowUDF(_) => true,
+        WindowFunctionDefinition::AggregateUDF(aggregate) => {
+            names_one_of(aggregate.name(), POSTGRES_AGGREGATES)
+                || names_one_of(
+                    aggregate.name(),
+                    &["first_value", "last_value", "nth_value"],
+                )
+        }
+    }
+}
+
+/// Postgres-flavored function policy as a value: only the scalar functions
+/// `postgres_can_translate` admits and the aggregates in `POSTGRES_AGGREGATES`
+/// federate. Used with `PostgresTableProviderFactory::with_function_support`
+/// (accelerator) and the `PostgreSQL` connector's federation deny-list. See
+/// issue #10703.
+///
+/// The expressions `PostgreSQL` evaluates differently stay local too
 /// ([`crate::dialect::postgres_can_evaluate_expression`]).
 #[must_use]
 pub fn deny_spice_functions_for_postgres_table_providers() -> FunctionSupport {
@@ -647,6 +815,9 @@ pub fn deny_spice_functions_for_postgres_table_providers() -> FunctionSupport {
         .cloned();
     FunctionSupportBuilder::new()
         .deny_also(unsupported_arrays)
+        .scalar_call(Arc::new(postgres_can_translate))
+        .aggregate_call(Arc::new(postgres_can_translate_aggregate))
+        .window_call(Arc::new(postgres_can_translate_window))
         .expression(Arc::new(crate::dialect::postgres_can_evaluate_expression))
         .build()
 }
@@ -1666,6 +1837,98 @@ mod tests {
     /// `DataFusion` window function is one `SQLite` has, but not with
     /// `IGNORE NULLS`, which the unparser drops, nor over a `DISTINCT` window,
     /// which `SQLite` refuses. A grouping set stays local: `SQLite` has none.
+    #[test]
+    fn postgres_federates_only_the_functions_it_evaluates_alike() {
+        use datafusion::functions::datetime::expr_fn::{
+            date_bin, date_part, to_char, to_date, to_timestamp, to_unixtime,
+        };
+        use datafusion::functions::encoding::expr_fn::encode;
+        use datafusion::functions::expr_fn::{btrim, concat, signum, substr, trunc, upper};
+        use datafusion::functions::regex::expr_fn::{regexp_like, regexp_replace};
+        use datafusion::functions_aggregate::expr_fn::{approx_distinct, first_value, median, sum};
+        use datafusion::functions_aggregate::first_last::first_value_udaf;
+        use datafusion::functions_aggregate::median::median_udaf;
+        use datafusion::logical_expr::{Operator, binary_expr};
+
+        let support = deny_spice_functions_for_postgres_table_providers();
+        let stamp = || {
+            cast(
+                col("start"),
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+            )
+        };
+        let quarter_hour = || lit(ScalarValue::new_interval_mdn(0, 0, 900_000_000_000));
+        let regex = |op| binary_expr(col("s"), op, lit(r"\bfoo\b"));
+
+        for refused in [
+            to_char(stamp(), lit("%Y-%m-%d")),
+            to_date(vec![col("s"), lit("%Y-%m-%d")]),
+            to_timestamp(vec![col("s"), lit("%Y-%m-%d")]),
+            to_unixtime(vec![stamp()]),
+            concat(vec![col("s"), lit("-")]),
+            encode(col("s"), lit("hex")),
+            signum(col("start")),
+            trunc(vec![col("start"), lit(1)]),
+            datafusion::functions::datetime::date_bin().call(vec![quarter_hour(), stamp()]),
+            regexp_like(col("s"), lit(r"\bfoo\b"), None),
+            regexp_replace(col("s"), lit("(l+)"), lit("<$1>"), None),
+            regex(Operator::RegexMatch),
+            regex(Operator::RegexIMatch),
+            regex(Operator::RegexNotMatch),
+            regex(Operator::RegexNotIMatch),
+        ] {
+            assert!(
+                !pushes(&plan_projecting(refused.clone()), &support),
+                "{refused} must stay local on PostgreSQL"
+            );
+        }
+        for federated in [
+            upper(col("s")),
+            btrim(vec![col("s")]),
+            substr(col("s"), lit(2)),
+            trunc(vec![col("start")]),
+            date_part(lit("year"), stamp()),
+            date_bin(quarter_hour(), stamp(), stamp()),
+            col("s").like(lit("%a%")),
+        ] {
+            assert!(
+                pushes(&plan_projecting(federated.clone()), &support),
+                "{federated} must keep its pushdown on PostgreSQL"
+            );
+        }
+
+        for refused in [
+            median(col("i")),
+            approx_distinct(col("i")),
+            first_value(col("i"), vec![]),
+        ] {
+            assert!(
+                !pushes(&plan_aggregating(refused.clone()), &support),
+                "{refused} must stay local on PostgreSQL"
+            );
+        }
+        assert!(pushes(&plan_aggregating(sum(col("i"))), &support));
+        assert!(!pushes(&plan_windowing(median_udaf(), "i"), &support));
+        assert!(
+            pushes(&plan_windowing(first_value_udaf(), "i"), &support),
+            "PostgreSQL has first_value as a window function"
+        );
+    }
+
+    #[test]
+    fn every_function_postgres_is_given_is_a_datafusion_function() {
+        let context = datafusion::prelude::SessionContext::new();
+        let state = context.state();
+        for name in super::POSTGRES_SCALAR_FUNCTIONS {
+            let known = state.scalar_functions().get(*name);
+            assert_eq!(known.map(|udf| udf.name()), Some(*name));
+        }
+        for name in super::POSTGRES_AGGREGATES {
+            let known = state.aggregate_functions().get(*name);
+            assert_eq!(known.map(|udf| udf.name()), Some(*name));
+        }
+    }
+
     #[test]
     fn sqlite_federates_only_the_aggregates_and_windows_it_has() {
         use datafusion::functions_aggregate::all_default_aggregate_functions;

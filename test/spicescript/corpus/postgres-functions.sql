@@ -1,0 +1,106 @@
+-- PostgreSQL has its own format language.
+-- oracle-sql: SELECT id, to_char(ts, 'YYYY-MM-DD') FROM t
+-- keeps federated: to_char
+SELECT id, to_char(ts, '%Y-%m-%d') FROM t;
+
+-- oracle-sql: SELECT id FROM t WHERE to_char(ts, 'YYYY') = '2024'
+-- keeps federated: to_char
+SELECT id FROM t WHERE to_char(ts, '%Y') = '2024';
+
+-- oracle-sql: SELECT id, CAST(floor(extract(epoch FROM ts)) AS bigint) FROM t
+-- keeps federated: to_unixtime
+SELECT id, to_unixtime(ts) FROM t;
+
+-- PostgreSQL's concat skips a NULL argument.
+-- oracle-sql: SELECT id, s || '-x' FROM t
+-- keeps federated: concat
+SELECT id, concat(s, '-x') FROM t;
+
+-- `\b` is a backspace in PostgreSQL, and `.` matches a newline.
+-- oracle-sql: SELECT id FROM t WHERE s ~ '\yfoo\y'
+-- keeps federated: foo
+SELECT id FROM t WHERE s ~ '\bfoo\b';
+
+-- oracle-sql: SELECT id FROM t WHERE s ~* '\yfoo\y'
+-- keeps federated: foo
+SELECT id FROM t WHERE s ~* '\bfoo\b';
+
+-- oracle-sql: SELECT id FROM t WHERE s !~ '\yfoo\y'
+-- keeps federated: foo
+SELECT id FROM t WHERE s !~ '\bfoo\b';
+
+-- oracle-sql: SELECT id, s ~ 'a[^\n]b' FROM t
+-- keeps federated: a.b
+SELECT id, regexp_like(s, 'a.b') FROM t;
+
+-- oracle-sql: SELECT id, regexp_replace(s, '(o+)', '<\1>') FROM t
+-- keeps federated: regexp_replace
+SELECT id, regexp_replace(s, '(o+)', '<${1}>') FROM t;
+
+-- oracle-sql: SELECT id, encode(convert_to(s, 'UTF8'), 'hex') FROM t
+-- keeps federated: encode
+SELECT id, encode(s, 'hex') FROM t;
+
+-- oracle-sql: SELECT id, encode(sha256(convert_to(s, 'UTF8')), 'hex') FROM t
+-- keeps federated: sha256
+SELECT id, encode(sha256(s), 'hex') FROM t;
+
+-- oracle-sql: SELECT id, coalesce(i, 0) FROM t
+-- keeps federated: nvl
+SELECT id, nvl(i, 0) FROM t;
+
+-- oracle-sql: SELECT id, CAST(sign(f) AS double precision) FROM t
+-- keeps federated: signum
+SELECT id, signum(f) FROM t;
+
+-- oracle-sql: SELECT id, CAST(trunc(CAST(f AS numeric), 1) AS double precision) FROM t
+-- keeps federated: trunc
+SELECT id, trunc(f, 1) FROM t;
+
+-- oracle-sql: SELECT id, date_bin('15 minutes', ts, timestamp '1970-01-01') FROM t
+-- keeps federated: date_bin
+SELECT id, date_bin(INTERVAL '15 minutes', ts) FROM t;
+
+-- PostgreSQL has none of these aggregates.
+-- oracle-sql: SELECT "Grp", count(DISTINCT i) FROM t GROUP BY "Grp"
+-- keeps federated: approx_distinct
+SELECT "Grp", approx_distinct(i) FROM t GROUP BY "Grp";
+
+-- oracle-sql: SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FROM t
+-- keeps federated: median
+SELECT median(f) FROM t;
+
+-- oracle-sql: SELECT max(i) FROM t WHERE id = 4
+-- keeps federated: first_value
+SELECT first_value(i) FROM t WHERE id = 4;
+
+-- Both engines evaluate these alike, so PostgreSQL is still sent them.
+-- sends federated: date_trunc
+SELECT date_trunc('month', ts) AS m, count(*), sum(i) FROM t GROUP BY date_trunc('month', ts);
+
+-- sends federated: date_part
+SELECT id, date_part('year', ts) FROM t;
+
+-- sends federated: upper
+SELECT id FROM t WHERE upper(s) = 'FOO';
+
+-- sends federated: substr
+SELECT id, substr(s, 2, 3) FROM t;
+
+-- sends federated: btrim
+SELECT id, trim(s) FROM t;
+
+-- sends federated: replace
+SELECT id, replace(s, 'o', '0') FROM t;
+
+-- sends federated: abs
+SELECT id, abs(i) FROM t WHERE abs(i) > 5;
+
+-- sends federated: LIKE
+SELECT id FROM t WHERE s LIKE '%foo%';
+
+-- sends federated: stddev
+SELECT "Grp", stddev(f), min(s), max(ts), avg(f) FROM t GROUP BY "Grp";
+
+-- sends federated: OVER
+SELECT id, first_value(i) OVER (PARTITION BY "Grp" ORDER BY id), sum(i) OVER (PARTITION BY "Grp" ORDER BY id) FROM t;

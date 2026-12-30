@@ -472,15 +472,32 @@ pub(crate) fn divides_a_decimal(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 /// timestamp; [`divides_a_decimal`] refuses a decimal `/`, which `DataFusion`
 /// truncates at 4 more digits of scale than the dividend while `PostgreSQL`
 /// keeps at least 16 significant digits (`dd / e` is `-6.575402` against
-/// `-6.5754026354319180`), and a `/` whose operand types cannot be read; and
+/// `-6.5754026354319180`), and a `/` whose operand types cannot be read;
 /// [`window_distinct_is_renderable`] refuses a window function with
-/// `DISTINCT`.
+/// `DISTINCT`; and [`matches_a_regex`] refuses a regular expression match, whose
+/// pattern `PostgreSQL` reads differently: `\b` is a backspace there rather than
+/// a word boundary, and `.` matches a newline.
 #[must_use]
 pub fn postgres_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     integer_cast_is_renderable(expr, scope)
         && string_timestamp_cast_is_renderable(expr, scope)
         && !divides_a_decimal(expr, scope)
         && window_distinct_is_renderable(expr)
+        && !matches_a_regex(expr)
+}
+
+/// Whether `expr` is one of the operators `~`, `~*`, `!~` and `!~*`.
+fn matches_a_regex(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::BinaryExpr(binary) if matches!(
+            binary.op,
+            Operator::RegexMatch
+                | Operator::RegexIMatch
+                | Operator::RegexNotMatch
+                | Operator::RegexNotIMatch
+        )
+    )
 }
 
 /// Whether this is anything but a window function with `DISTINCT`, such as
