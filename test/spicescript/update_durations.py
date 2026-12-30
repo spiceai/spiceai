@@ -6,7 +6,7 @@
 `--partition` deals scripts to CI shards by these durations, so they should be
 the times the scripts take on the CI runners, at the `--jobs` CI uses, not on a
 developer's machine. This reads the `spicescript-results-*` artifacts of the
-given runs (by default the newest successful E2E Test CI merge-queue runs and
+given runs (by default the newest successful E2E Test CI pushes and
 trunk tests runs), takes each script's median, and writes it to the script's
 `duration` line. A script no run reached keeps its recorded duration.
 
@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 YAML_LINE = re.compile(r"^duration: *\d+s *$", re.M)
 JSON_LINE = re.compile(r'^  "duration": *"\d+s",$', re.M)
 # The workflows whose runs carry spicescript results, and the event of the runs to read.
-SOURCES = [("e2e_test_ci.yml", "merge_group"), ("trunk_tests.yml", "schedule")]
+SOURCES = [("e2e_test_ci.yml", "push"), ("trunk_tests.yml", "schedule")]
 
 
 def gh(*args):
