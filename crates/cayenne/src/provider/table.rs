@@ -3150,8 +3150,8 @@ struct ScanViewCache {
 /// What a query's scan reads: the captured table, and the schema the query was
 /// planned against, read before the capture.
 #[derive(Clone)]
-pub(crate) struct QueryView {
-    pub(crate) view: Arc<ScanView>,
+struct QueryView {
+    view: Arc<ScanView>,
     planned_schema: SchemaRef,
     /// Whether scans of `view` stop at the read deadline (see
     /// [`crate::provider::scan::ReadDeadline`]).

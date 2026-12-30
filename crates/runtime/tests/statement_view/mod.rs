@@ -39,7 +39,6 @@ use spicepod::acceleration::{Acceleration, Mode};
 use spicepod::component::access::AccessMode;
 use spicepod::component::dataset::Dataset;
 use spicepod::component::runtime::{Runtime as RuntimeSettings, RuntimeState};
-use spicepod::param::Params;
 
 use crate::{
     configure_test_datafusion, init_tracing,
