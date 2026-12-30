@@ -1158,7 +1158,11 @@ fn extract_location_predicates(filters: &[datafusion_expr::Expr]) -> Option<Vec<
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectVersionType {
+    /// The object's version, or its `ETag` when the store keeps no versions.
     Version,
+    /// The `ETag` of the listing. An object replaced during a scan fails the scan with a
+    /// precondition error, which a refresh retries on the new object.
+    ETag,
 }
 
 #[async_trait]
@@ -2149,6 +2153,9 @@ pub trait ListingTableConnector: DataConnector {
             options.with_object_versioning_type(self.object_versioning_type().map(|v| match v {
                 ObjectVersionType::Version => {
                     datafusion::parquet::arrow::async_reader::ObjectVersionType::Version
+                }
+                ObjectVersionType::ETag => {
+                    datafusion::parquet::arrow::async_reader::ObjectVersionType::ETag
                 }
             }));
 
