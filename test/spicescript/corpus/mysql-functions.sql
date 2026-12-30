@@ -134,9 +134,13 @@ SELECT count(i, s) FROM t;
 -- keeps federated: sum
 SELECT grp, sum(i) FILTER (WHERE id > 1) FROM t GROUP BY grp;
 
+-- MySQL runs ROLLUP only.
 -- oracle-sql: SELECT grp, sum(i) FROM t GROUP BY grp UNION ALL SELECT NULL, sum(i) FROM t
--- keeps federated: ROLLUP
-SELECT grp, sum(i) FROM t GROUP BY ROLLUP (grp);
+-- keeps federated: CUBE
+SELECT grp, sum(i) FROM t GROUP BY CUBE (grp);
+
+-- sends federated: ROLLUP
+SELECT grp, grouping(grp), sum(i) FROM t GROUP BY ROLLUP (grp);
 
 -- oracle-sql: SELECT id, lead(i) OVER (ORDER BY id) FROM t
 -- keeps federated: lag
@@ -191,3 +195,20 @@ SELECT id, concat(s, f) FROM t;
 -- oracle-sql: SELECT s FROM t WHERE id = 5
 -- keeps federated: max
 SELECT max(s) FROM t;
+
+-- MySQL's arithmetic on an unsigned number is unsigned, and fails below 0.
+-- oracle-sql: SELECT id, CAST(u AS DECIMAL(20)) - 100 FROM t
+SELECT id, u - 100 FROM t;
+
+-- Spice divides a BIGINT UNSIGNED as a decimal.
+-- oracle-sql: SELECT id, u / 2.0 FROM t
+-- keeps federated: 2
+SELECT id, u / 2 FROM t;
+
+-- oracle-sql: SELECT id, id / 2.0 FROM t
+-- keeps federated: / 2
+SELECT id, row_number() OVER (ORDER BY id) / 2 FROM t;
+
+-- oracle-sql: SELECT id, datediff(dt, '2000-01-01') FROM t
+-- keeps federated: 2000-01-01
+SELECT id, dt - DATE '2000-01-01' FROM t;

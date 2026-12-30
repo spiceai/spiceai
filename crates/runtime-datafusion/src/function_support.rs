@@ -722,6 +722,7 @@ fn mysql_can_translate(
 const MYSQL_AGGREGATES: &[&str] = &[
     "avg",
     "count",
+    "grouping",
     "max",
     "min",
     "stddev",
@@ -745,7 +746,7 @@ const MYSQL_WINDOW_FUNCTIONS: &[&str] = &[
 /// Whether `MySQL` has this aggregate: one of [`MYSQL_AGGREGATES`], and not
 /// `count(a, b)`, which it takes only with `DISTINCT`.
 fn mysql_has_aggregate(name: &str, args: &[Expr]) -> bool {
-    names_one_of(name, MYSQL_AGGREGATES) && (name != "count" || args.len() <= 1)
+    names_one_of(name, MYSQL_AGGREGATES) && args.len() <= 1
 }
 
 /// `MySQL` has no `FILTER` clause.
@@ -2391,7 +2392,7 @@ mod tests {
     async fn mysql_federates_only_what_it_evaluates_alike() {
         let ctx = datafusion::prelude::SessionContext::new();
         ctx.sql(
-            "CREATE TABLE t (id INT, i BIGINT, f DOUBLE, d DECIMAL(12, 3), s VARCHAR, ts TIMESTAMP)",
+            "CREATE TABLE t (id INT, i BIGINT, f DOUBLE, d DECIMAL(12, 3), s VARCHAR, ts TIMESTAMP, u BIGINT UNSIGNED)",
         )
         .await
         .expect("the table plans")
@@ -2454,6 +2455,10 @@ mod tests {
             ("i >> 1", false),
             ("ts - INTERVAL '1 day'", true),
             ("ts - TIMESTAMP '2000-01-01'", false),
+            ("u", true),
+            ("u / 2", false),
+            ("i / 2", true),
+            ("row_number() OVER (ORDER BY id) / 2", false),
             ("max(i)", true),
             ("max(s)", false),
             ("min(s) OVER (ORDER BY id)", false),
@@ -2490,16 +2495,25 @@ mod tests {
                 assert_eq!(pushes(&plan, &support), sent, "{sql}\n{plan}");
             }
         }
-        for sql in [
-            "SELECT id, sum(i) FROM t GROUP BY ROLLUP (id)",
-            "SELECT id, sum(i) FROM t GROUP BY GROUPING SETS ((id), ())",
+        // The optimizer casts both operands to a decimal, which MySQL adds exactly.
+        let plan = ctx
+            .sql("SELECT u - 100 FROM t")
+            .await
+            .expect("the query plans")
+            .into_unoptimized_plan();
+        assert!(!pushes(&plan, &support), "{plan}");
+        for (group, sent) in [
+            ("ROLLUP (id)", true),
+            ("CUBE (id)", false),
+            ("GROUPING SETS ((id), ())", false),
         ] {
+            let sql = format!("SELECT id, grouping(id), sum(i) FROM t GROUP BY {group}");
             let plan = ctx
-                .sql(sql)
+                .sql(&sql)
                 .await
                 .expect("the query plans")
                 .into_unoptimized_plan();
-            assert!(!pushes(&plan, &support), "{sql}");
+            assert_eq!(pushes(&plan, &support), sent, "{sql}");
         }
     }
 

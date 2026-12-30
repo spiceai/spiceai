@@ -20,7 +20,9 @@ use arrow_schema::DataType;
 use datafusion::common::tree_node::TreeNode as _;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::ExprSchemable as _;
-use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction, WindowFunction};
+use datafusion::logical_expr::expr::{
+    AggregateFunction, GroupingSet, ScalarFunction, WindowFunction,
+};
 use datafusion::logical_expr::{Cast, Expr, Operator, TryCast};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{Dialect, DuckDBDialect, ScalarFnToSqlHandler};
@@ -560,8 +562,8 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
 /// `MySQL` reads as an escape; [`is_missing_from_mysql`] refuses syntax it does
 /// not have; [`writes_a_value_as_other_text`] refuses a float, a timestamp or a
 /// boolean read as text; [`calculates_as_another_type`] refuses bitwise operators,
-/// whose result is unsigned there, and the difference of two dates or times,
-/// which is a plain number; and [`picks_text_by_collation`] refuses `min` and
+/// arithmetic on an unsigned integer, and the difference of two dates or times;
+/// and [`picks_text_by_collation`] refuses `min` and
 /// `max` over text.
 #[must_use]
 pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
@@ -610,14 +612,20 @@ fn writes_a_value_as_other_text(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     })
 }
 
-/// Whether `expr` is an operator whose result has another type in `MySQL`: a
-/// bitwise operator, which answers `-7 >> 1` with `9223372036854775804`, or a `-`
-/// between two dates or times, which subtracts them as numbers such as
-/// `20240315`. A `&` with a literal that is not negative answers alike.
+/// Whether `expr` is an operator whose result has another type in `MySQL`:
+///
+/// * a bitwise operator, which answers `-7 >> 1` with `9223372036854775804`. A `&`
+///   with a literal that is not negative answers alike;
+/// * a `-` between two dates or times, which subtracts them as numbers such as
+///   `20240315`;
+/// * arithmetic on an unsigned integer, whose result is unsigned too: `u - 100`
+///   fails for a `u` of 7. `DataFusion` divides a `BIGINT UNSIGNED` by a signed
+///   integer as a decimal, so `u / 2` is `3.5000`.
 fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     let Expr::BinaryExpr(binary) = expr else {
         return false;
     };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
     match binary.op {
         Operator::BitwiseOr
         | Operator::BitwiseXor
@@ -628,12 +636,16 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
                 .and_then(|value| integer_value(&value))
                 .is_some_and(|value| value >= 0)
         }),
-        Operator::Minus => {
-            let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
-            [&binary.left, &binary.right].into_iter().all(|operand| {
-                operand_type(operand, scope)
-                    .is_some_and(|data_type| data_type.is_temporal() && !is_a_span(&data_type))
-            })
+        Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide => {
+            let operand_types: Vec<DataType> = [&binary.left, &binary.right]
+                .into_iter()
+                .filter_map(|operand| operand_type(operand, scope))
+                .collect();
+            operand_types.iter().any(DataType::is_unsigned_integer)
+                || (operand_types.len() == 2
+                    && operand_types
+                        .iter()
+                        .all(|data_type| data_type.is_temporal() && !is_a_span(data_type)))
         }
         _ => false,
     }
@@ -659,10 +671,13 @@ fn picks_text_by_collation(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 }
 
 /// Whether `expr` is an `ILIKE`, one of the operators `~`, `~*`, `!~` and `!~*`,
-/// or a grouping set: a syntax error in `MySQL`.
+/// or a `CUBE` or `GROUPING SETS`, none of which `MySQL` runs. It runs `ROLLUP`.
 fn is_missing_from_mysql(expr: &Expr) -> bool {
     matches!(expr, Expr::Like(like) if like.case_insensitive)
-        || matches!(expr, Expr::GroupingSet(_))
+        || matches!(
+            expr,
+            Expr::GroupingSet(GroupingSet::Cube(_) | GroupingSet::GroupingSets(_))
+        )
         || matches_a_regex(expr)
 }
 
