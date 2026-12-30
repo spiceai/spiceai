@@ -4480,7 +4480,7 @@ mod table_read_tests {
         write_commit(table, 1, &commits[1]);
         std::fs::write(
             table.join("_delta_log/_last_checkpoint"),
-            r#"{"version":1,"size":1}"#,
+            r#"{"version":1,"size":4}"#,
         )
         .expect("checkpoint hint");
         assert_batches_eq!(
@@ -4502,7 +4502,7 @@ mod table_read_tests {
         }
         std::fs::write(
             table.join("_delta_log/_last_checkpoint"),
-            r#"{"version":1,"size":1}"#,
+            r#"{"version":1,"size":3}"#,
         )
         .expect("checkpoint hint");
         let error = DeltaTable::open(
