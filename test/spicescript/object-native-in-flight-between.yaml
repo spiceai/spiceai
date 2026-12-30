@@ -55,6 +55,12 @@ steps:
   - query: SELECT id, v, s, a1 FROM t
     eventually: 60s
   - source-exec: { src: "ALTER TABLE t ALTER COLUMN v TYPE bigint; UPDATE t SET v = v + 3000000000 WHERE id <= 5" }
+  # Over HTTP until the widened rows are in: a Flight query that overlaps the
+  # change fails with a retryable error and is not planned again, because its
+  # client may already hold the schema of the result.
+  - http: { path: /v1/sql, body: "SELECT id, v, s, a1 FROM t" }
+    expect: { status: 200, body-contains: '3000000005' }
+    eventually: 60s
   - query: SELECT id, v, s, a1 FROM t
     eventually: 60s
   - source-exec: { src: "ALTER TABLE t ADD COLUMN a2 integer; UPDATE t SET a2 = id WHERE id <= 20" }
