@@ -708,6 +708,8 @@ async fn a_merge_returned_after_a_cancelled_reload_does_not_commit() {
     let pair = Pair::with_batches("handed_out_cancelled_reload", 9).await;
     let merge = pair.hand_out().await;
     let merged = pair.merge(&merge).await;
+    // A compaction pass still owed would complete the reload.
+    pair.drain_writes_maintenance().await;
     let table = &pair.writer.table;
     let (reload, _resume) = paused_reload(table).await;
     reload.abort();
