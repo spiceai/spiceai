@@ -7,6 +7,9 @@ description: >
   accepted, so xAI bills no more of them. Of two models, one whose checks xAI
   goes on refusing stays unavailable on `/v1/responses` alone, is not listed as
   supporting it, and is not registered or checked after it leaves the Spicepod.
+  A check answered with a success Spice cannot read, which xAI bills, is not
+  repeated. In a cluster only the scheduler, which serves `/v1/responses`,
+  repeats a check.
   The server stands in for `api.x.ai` behind an HTTPS proxy; `spiced` trusts its
   certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
   script on Linux.
@@ -44,9 +47,9 @@ sources:
         with open('/tmp/xai.pem', 'w') as f: f.write(os.environ['XAI_CERT'] + os.environ['XAI_KEY'])
         TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         TLS.load_cert_chain('/tmp/xai.pem')
-        # While /tmp/refuse-<model> exists, the Responses API refuses that model.
-        for model in ('grok-first', 'grok-second'): open(f'/tmp/refuse-{model}', 'w').close()
-        open('/tmp/checks', 'w').close()
+        # The API key names an instance's folder. The Responses API refuses a model until the
+        # folder holds accept-<model>, and lists each check of a model in the file `checks`.
+        MODELS = ('grok-first', 'grok-second', 'grok-unreadable')
         USAGE = {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
@@ -67,7 +70,7 @@ sources:
                 self.close_connection = False
             def do_GET(self):
                 name = self.path.removeprefix('/v1/models/')
-                if name not in ('grok-first', 'grok-second'): return self.answer(404, {'code': 'not-found', 'error': self.path})
+                if name not in MODELS: return self.answer(404, {'code': 'not-found', 'error': self.path})
                 self.answer(200, {'id': name, 'object': 'model', 'created': 1, 'owned_by': 'xai'})
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -75,10 +78,13 @@ sources:
                 if self.path == '/v1/chat/completions':
                     return self.answer(200, {'id': 'c', 'object': 'chat.completion', 'created': 1, 'model': name, 'usage': USAGE, 'choices': [
                         {'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': f'chat of {name}'}}]})
-                refused = os.path.exists(f'/tmp/refuse-{name}')
+                folder = f"/tmp/{self.headers['Authorization'].removeprefix('Bearer ')}"
+                os.makedirs(folder, exist_ok=True)
+                refused = name != 'grok-unreadable' and not os.path.exists(f'{folder}/accept-{name}')
                 if req['input'] == 'ping':
-                    with open('/tmp/checks', 'a') as f: f.write(f"{name} {'refused' if refused else 'accepted'}\n")
+                    with open(f'{folder}/checks', 'a') as f: f.write(f"{name} {'refused' if refused else 'accepted'}\n")
                 if refused: return self.answer(429, {'code': 'resource-exhausted', 'error': 'Too many requests for team PROBE'})
+                if name == 'grok-unreadable': return self.answer(200, {'id': 1})
                 self.answer(200, {'id': 'r', 'object': 'response', 'created_at': 1, 'status': 'completed', 'model': name, 'output': [
                     {'type': 'message', 'id': 'm', 'status': 'completed', 'role': 'assistant',
                      'content': [{'type': 'output_text', 'text': f'response of {name}', 'annotations': []}]}],
@@ -91,19 +97,23 @@ defaults:
   spiced-args: [--pods-watcher-enabled]
 
 variants:
-  xai:
-    env:
+  single:
+    env: &xai
       HTTPS_PROXY: http://127.0.0.1:${sources.xai.port.8080}
       https_proxy: http://127.0.0.1:${sources.xai.port.8080}
       SSL_CERT_FILE: ${script.dir}/../tls/xai_root_cert.pem
+  cluster:
+    cluster: { executors: 1 }
+    env: *xai
 
 spicepod:
   version: v1
   kind: Spicepod
   name: xai-responses-after-refusal
   models:
-    - { from: 'xai:grok-first', name: first, params: { xai_api_key: test-key } }
-    - { from: 'xai:grok-second', name: second, params: { xai_api_key: test-key } }
+    - { from: 'xai:grok-first', name: first, params: { xai_api_key: '${sources.xai.namespace}' } }
+    - { from: 'xai:grok-second', name: second, params: { xai_api_key: '${sources.xai.namespace}' } }
+    - { from: 'xai:grok-unreadable', name: unreadable, params: { xai_api_key: '${sources.xai.namespace}' } }
 
 steps:
   # Refused on the Responses API alone, the models are ready and serve chat.
@@ -125,7 +135,7 @@ steps:
         - "Failed to load the Responses API endpoint for model 'first', so the model is not available on `/v1/responses`\\. Cause: .*Too many requests for team PROBE"
 
   # xAI accepts the first model's next check: it answers, without a restart.
-  - source-exec: { xai: rm /tmp/refuse-grok-first }
+  - source-exec: { xai: 'touch /tmp/${sources.xai.namespace}/accept-grok-first' }
   - http: *respond
     expect: { status: 200, json: [{ pointer: /output/0/content/0/text, equals: response of grok-first }] }
     eventually: 60s
@@ -139,7 +149,7 @@ steps:
       body-matches: '"id":"second"[^{]*"metadata":\{"supports_responses_api":false'
 
   # The second model is still refused, still checked, and still serves chat.
-  - source-query: { xai: "[ $(grep -c '^grok-second refused$' /tmp/checks) -ge 4 ] && echo checked again" }
+  - source-query: { xai: "[ $(grep -c '^grok-second refused$' /tmp/${sources.xai.namespace}/checks) -ge 5 ] && echo checked again" }
     expect: { rows: [[checked again]] }
     eventually: 60s
   - http:
@@ -162,7 +172,20 @@ steps:
     expect: { status: 200 }
   - assert-log: { contains: ['Model \[second\] has been unloaded'] }
     eventually: 30s
-  - source-exec: { xai: rm /tmp/refuse-grok-second }
-  - source-query: { xai: grep accepted /tmp/checks }
+  - source-exec: { xai: 'touch /tmp/${sources.xai.namespace}/accept-grok-second' }
+  - source-query: { xai: "grep -E 'first accepted|second accepted' /tmp/${sources.xai.namespace}/checks" }
     expect: { rows: [[grok-first accepted]] }
     consistently: 20s
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "second", "input": "Hello?"}'
+    expect: { status: 404 }
+  # Each node checked it once, when it loaded the model.
+  - source-query: { xai: 'grep -c unreadable /tmp/${sources.xai.namespace}/checks' }
+    expect: { rows: [['1']] }
+    only: single
+  - source-query: { xai: 'grep -c unreadable /tmp/${sources.xai.namespace}/checks' }
+    expect: { rows: [['2']] }
+    only: cluster

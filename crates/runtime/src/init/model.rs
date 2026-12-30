@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::cluster::model_placement::{ModelPlacement, Taken, forwarded_status, held_model};
-use crate::init::llm::RefusedResponses;
+use crate::init::llm::{RefusedResponses, is_unreadable_answer};
 use crate::model::{try_to_evaluate_model, try_to_route_chat_model};
 use crate::{
     Runtime, model::ENABLE_MODEL_SUPPORT_MESSAGE,
@@ -406,7 +406,11 @@ impl Runtime {
                 attempt = self.try_load_model(&m).await;
                 self.report_held_models().await;
             }
-            if let Ok(Some(refused)) = attempt {
+            // An executor serves no `/v1/responses`, so only the scheduler checks again.
+            if let Ok(Some(refused)) = attempt
+                && self.df.cluster_config.effective_role()
+                    != Some(crate::config::ClusterRole::Executor)
+            {
                 self.serve_responses_once_accepted(&m.name, refused).await;
             }
         };
@@ -417,7 +421,7 @@ impl Runtime {
     }
 
     /// Checks the refused Responses API endpoint of loaded model `name` with backoff until its
-    /// provider accepts it, then registers it.
+    /// provider accepts it, then registers it. Gives up on an answer that Spice cannot read.
     async fn serve_responses_once_accepted(
         &self,
         name: &str,
@@ -438,6 +442,9 @@ impl Runtime {
                     tracing::debug!(
                         "Model '{name}' is still not available on `/v1/responses`: {e}"
                     );
+                    if is_unreadable_answer(&e) {
+                        return;
+                    }
                 }
             }
         }

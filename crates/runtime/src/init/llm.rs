@@ -21,6 +21,7 @@ use crate::{
     Result, Runtime, UnableToInitializeLlmSnafu,
     model::{LoadedChatModel, try_to_chat_model, try_to_messages_model, try_to_responses_model},
 };
+use async_openai::error::OpenAIError;
 use llms::{chat::try_map_boxed_error_to_box, responses::Responses};
 use messages_api::Messages;
 use model_capabilities::{Capability, ModelCapabilities};
@@ -32,13 +33,24 @@ use spicepod::component::model::{Model as SpicepodModel, ModelSource};
 pub(crate) struct LoadedLlm {
     pub(crate) chat: LoadedChatModel,
     pub(crate) responses: Option<Arc<dyn Responses>>,
-    /// The Responses API endpoint when its health check failed, for the caller to check again.
+    /// The Responses API endpoint when its provider refused the health check, for the caller to
+    /// check again.
     pub(crate) refused_responses: Option<RefusedResponses>,
     pub(crate) messages: Option<Arc<dyn Messages>>,
 }
 
-/// A Responses API endpoint whose health check failed, so it is not registered.
+/// A Responses API endpoint whose provider refused its health check, so it is not registered.
 pub(crate) struct RefusedResponses(pub(crate) Arc<dyn Responses>);
+
+/// Whether a health check got a successful answer that Spice cannot read. The provider bills
+/// it, and another check would get the same, so it is not repeated.
+pub(crate) fn is_unreadable_answer(err: &llms::responses::Error) -> bool {
+    matches!(
+        err,
+        llms::responses::Error::HealthCheckError { source }
+            if matches!(source.downcast_ref(), Some(OpenAIError::JSONDeserialize(..)))
+    )
+}
 
 impl std::fmt::Debug for RefusedResponses {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -135,7 +147,10 @@ impl Runtime {
             && let Err(e) = model.health().await
         {
             tracing::warn!("{}", responses_unavailable_warning(&m.name, &e));
-            refused_responses = responses_model.take().map(RefusedResponses);
+            refused_responses = responses_model
+                .take()
+                .filter(|_| !is_unreadable_answer(&e))
+                .map(RefusedResponses);
         }
 
         Ok(LoadedLlm {
