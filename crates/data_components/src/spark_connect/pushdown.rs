@@ -54,6 +54,12 @@ const DATE_PARTS: &[&str] = &[
     "year", "quarter", "month", "week", "day", "doy", "hour", "minute",
 ];
 
+/// The units `date_trunc` reads the same. Spark answers NULL for the other spellings
+/// `DataFusion` takes, such as `qtr`.
+const DATE_TRUNC_UNITS: &[&str] = &[
+    "year", "quarter", "month", "week", "day", "hour", "minute", "second",
+];
+
 const AGGREGATE_FUNCTIONS: &[&str] = &[
     "avg", "count", "grouping", "max", "min", "stddev", "sum", "var",
 ];
@@ -94,9 +100,9 @@ fn scalar_call_reads_the_same(call: &ScalarFunction) -> bool {
             ("substr", [_, start, length]) => at_least(start, 1) && at_least(length, 0),
             // A negative count leaves characters out in Spice, and all of them in Spark.
             ("left" | "right", [_, count]) => at_least(count, 0),
-            ("date_part", [part, _]) => string_literal(part)
-                .is_some_and(|part| DATE_PARTS.contains(&part.to_ascii_lowercase().as_str())),
-            ("substr" | "left" | "right" | "date_part", _) => false,
+            ("date_part", [part, _]) => is_one_of(part, DATE_PARTS),
+            ("date_trunc", [unit, _]) => is_one_of(unit, DATE_TRUNC_UNITS),
+            ("substr" | "left" | "right" | "date_part" | "date_trunc", _) => false,
             _ => true,
         }
 }
@@ -117,12 +123,27 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema) -> bool {
         }
         Expr::Cast(cast) => cast_reads_the_same(cast, scope),
         Expr::TryCast(_) => false,
+        Expr::AggregateFunction(call) => {
+            !averages_a_decimal(call.func.name(), &call.params.args, scope)
+        }
+        Expr::WindowFunction(call) => {
+            !averages_a_decimal(call.fun.name(), &call.params.args, scope)
+        }
         _ => true,
     }
 }
 
+/// Spark rounds a decimal average, and keeps at most 38 digits of it.
+fn averages_a_decimal(name: &str, args: &[Expr], scope: &DFSchema) -> bool {
+    name == "avg"
+        && args
+            .iter()
+            .any(|arg| arg.get_type(scope).map_or(true, |t| t.is_decimal()))
+}
+
 /// Spark writes dates with a time, floats, decimals and nested values as text in
-/// other forms, and reads text with spaces around it as a number.
+/// other forms, and reads text with spaces around it as a number. It counts a
+/// timestamp in seconds when it casts one to a number, and Spice in the column's unit.
 fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
     if matches!(cast.expr.as_ref(), Expr::Literal(..)) {
         return true;
@@ -133,7 +154,7 @@ fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
     match (is_string(&from), is_string(cast.field.data_type())) {
         (true, to_string) => to_string,
         (false, true) => from.is_integer() || matches!(from, DataType::Boolean | DataType::Date32),
-        (false, false) => true,
+        (false, false) => from.is_temporal() == cast.field.data_type().is_temporal(),
     }
 }
 
@@ -178,6 +199,10 @@ fn integer_literal(expr: &Expr) -> Option<i128> {
     }
 }
 
+fn is_one_of(name: &Expr, names: &[&str]) -> bool {
+    string_literal(name).is_some_and(|name| names.contains(&name.to_ascii_lowercase().as_str()))
+}
+
 fn string_literal(expr: &Expr) -> Option<String> {
     literal(expr)?
         .try_as_str()
@@ -187,7 +212,7 @@ fn string_literal(expr: &Expr) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::{Field, Schema};
+    use arrow::datatypes::{Field, Schema, TimeUnit};
     use datafusion::prelude::SessionContext;
 
     use super::super::expr_to_sql;
@@ -201,6 +226,11 @@ mod tests {
             Field::new("d", DataType::Decimal128(10, 2), true),
             Field::new("f", DataType::Float64, true),
             Field::new("dt", DataType::Date32, true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
         ]))
         .expect("a valid schema")
     }
@@ -219,7 +249,7 @@ mod tests {
     /// Each answers differently in Spark 4.3, or fails there.
     #[test]
     fn what_spark_reads_differently_stays_in_spice() {
-        for sql in [
+        let wrongly_sent: Vec<_> = [
             "log(f)",
             "strpos(s, 'b')",
             "initcap(s)",
@@ -232,6 +262,8 @@ mod tests {
             "left(s, -1)",
             "date_part('dow', dt)",
             "date_part('second', dt)",
+            "date_trunc('qtr', ts)",
+            "date_trunc(s, ts)",
             "k / v",
             "k / 0",
             "k % 0",
@@ -239,10 +271,16 @@ mod tests {
             "CAST(f AS VARCHAR)",
             "CAST(d AS VARCHAR)",
             "CAST(s AS INT)",
+            "CAST(ts AS BIGINT)",
+            "CAST(k AS TIMESTAMP)",
+            "avg(d)",
+            "avg(d) OVER (ORDER BY k)",
             "upper(initcap(s)) = 'X'",
-        ] {
-            assert_eq!(sent(sql), None, "{sql}");
-        }
+        ]
+        .into_iter()
+        .filter_map(sent)
+        .collect();
+        assert_eq!(wrongly_sent, Vec::<String>::new());
     }
 
     #[test]
@@ -254,6 +292,10 @@ mod tests {
             ("date_part('year', dt)", "date_part('year', `dt`)"),
             ("concat(s, 'x')", "concat(`s`, 'x')"),
             ("CAST(k AS VARCHAR)", "CAST(`k` AS STRING)"),
+            ("CAST(ts AS DATE)", "CAST(`ts` AS DATE)"),
+            ("date_trunc('Quarter', ts)", "date_trunc('Quarter', `ts`)"),
+            ("avg(k)", "avg(`k`)"),
+            ("sum(d)", "sum(`d`)"),
         ] {
             let sql_sent = sent(sql).unwrap_or_else(|| panic!("{sql} stayed in Spice"));
             assert_eq!(sql_sent, expected, "{sql}");
