@@ -27,7 +27,7 @@ use datafusion::{
     physical_plan::ExecutionPlan,
 };
 use imap_proto::Address;
-use mailparse::{MailHeaderMap, ParsedMail, dateparse, parse_mail};
+use mailparse::{ParsedMail, dateparse, parse_mail};
 use snafu::prelude::*;
 
 use data_components::arrow::write::MemTable;
@@ -133,10 +133,17 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 /// Whether the sender marked a part as an attachment
 /// ([RFC 2183 §2.2](https://www.rfc-editor.org/rfc/rfc2183#section-2.2)).
 ///
-/// Text with an unknown disposition is kept: it could be the message's own.
+/// Text with an unknown disposition is kept: it could be the message's own. Older mail
+/// can have spaces before the colon
+/// ([RFC 5322 §4.5](https://www.rfc-editor.org/rfc/rfc5322#section-4.5)), which `mailparse`
+/// keeps in the name.
 fn is_attachment(part: &ParsedMail) -> bool {
-    part.get_headers()
-        .get_first_header("Content-Disposition")
+    part.headers
+        .iter()
+        .find(|header| {
+            let name = header.get_key_ref();
+            name.trim_end().eq_ignore_ascii_case("Content-Disposition")
+        })
         .is_some_and(|header| {
             let value = String::from_utf8_lossy(header.get_value_raw());
             first_word(&value).trim().eq_ignore_ascii_case("attachment")
@@ -756,6 +763,21 @@ mod tests {
                 "<p>the body</p>",
                 "{disposition}"
             );
+        }
+    }
+
+    #[test]
+    fn extract_text_body_skips_an_attachment_with_spaces_before_the_colon() {
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        for name in ["Content-Disposition ", "Content-Disposition\t"] {
+            let headers = format!("Content-Type: text/plain\r\n{name}: attachment");
+            let attached = (headers.as_str(), "attached file");
+            assert_eq!(
+                extract_text_body(&mixed(&[attached, html])).trim(),
+                "<p>the body</p>",
+                "{name:?}"
+            );
+            assert_eq!(extract_text_body(&mixed(&[attached])), "", "{name:?}");
         }
     }
 
