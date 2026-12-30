@@ -26,7 +26,9 @@ limitations under the License.
 //! Where reading them again would cost or break more than that, an append reads only the
 //! rows after the mark and says so once (see [`RefreshTask::cannot_append_null_times`]).
 
-use super::{AppendMark, RefreshTask, StreamingDataUpdate, accelerator_df, computed_columns};
+use super::{
+    AppendMark, RefreshTask, StoredRowsFrom, StreamingDataUpdate, accelerator_df, computed_columns,
+};
 use crate::accelerated::refresh::Refresh;
 use crate::federated::FederatedTable;
 use crate::filter_converter::TimestampFilterConvert;
@@ -103,15 +105,18 @@ impl RefreshTask {
         after_mark: &Expr,
         or_null_time: &Expr,
     ) -> Option<&'static str> {
-        // Such a table does not report its key, so the refresh cannot compare versions.
+        // Such a key is unique within a partition only, and `StoredKeys` compares the key
+        // alone.
         let keyed_by_partition = spice_table::find_concrete::<PartitionTableProvider>(
             self.accelerator.as_ref(),
             LayerWalk::Write,
         )
         .is_some_and(|table| !table.creator().primary_key().is_empty());
         // The scan computes embeddings and writes the indexes before any row can be left
-        // out, so each refresh would repeat both for every row it reads again, and an
-        // index would take a version the acceleration refuses.
+        // out, so each refresh would repeat both for every row it reads again. Only a
+        // search index without a derived column is written later, once the newest version
+        // of a key is selected; a failed write of it is repaired from the stored rows read
+        // again, which are left out here.
         let computes = !computed_columns(&source.schema()).is_empty()
             || spice_table::nodes(source.as_ref(), LayerWalk::Index)
                 .any(|node| !node.indexes().is_empty());
@@ -150,16 +155,19 @@ impl RefreshTask {
     }
 
     /// `update` without the rows with a NULL time that `retention_sql` deletes or whose
-    /// key the acceleration already stores.
+    /// key the acceleration already stores. Only a read after a mark returns such rows
+    /// again.
     pub(super) fn drop_known_null_time_rows(
         &self,
         refresh: &Refresh,
+        stored_from: StoredRowsFrom,
         mut update: StreamingDataUpdate,
     ) -> StreamingDataUpdate {
+        let after_mark = matches!(stored_from, StoredRowsFrom::AfterMark(_));
         let Some(time_column) = refresh
             .time_column
             .clone()
-            .filter(|_| self.appends_null_times(refresh))
+            .filter(|_| after_mark && self.appends_null_times(refresh))
         else {
             return update;
         };

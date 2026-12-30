@@ -148,7 +148,7 @@ class PinnedToolsTest(unittest.TestCase):
         for key, value in (s.get("env") or {}).items():
             base[key] = "" if "${{" in str(value) else str(value)
         base.update(env or {})
-        script = s["run"]
+        script = s["run"].replace("/usr/sbin/pkgutil", str(self.planted / "pkgutil"))
         self.assertNotIn("${{", script)
         return subprocess.run(["bash", "-e", "-c", script], env=base, capture_output=True, text=True, timeout=120)
 
@@ -375,6 +375,29 @@ class PinnedToolsTest(unittest.TestCase):
             text = (ROOT / path).read_text()
             self.assertIn("uses: $/.github/actions/install-aws-cli", text, path)
             self.assertNotIn("aws/install", text, path)
+
+    def test_the_macos_aws_cli_is_expanded_into_a_private_job_directory(self):
+        # Exercise the install step with a local package reader on the Linux test runner.
+        self.serve("awscli-macos", b"verified package")
+        reader = self.planted / "pkgutil"
+        reader.write_text("""#!/bin/bash
+set -eu
+[[ "$1" == --expand-full && "$(cat "$2")" == "verified package" ]] || exit 1
+bin="$3/aws-cli.pkg/Payload/aws-cli"
+mkdir -p "$bin"
+printf '%s\n' '#!/bin/bash' 'echo "pinned-mac-aws $*" >> "$GITHUB_ENV"' > "$bin/aws"
+chmod +x "$bin/aws"
+""")
+        reader.chmod(0o755)
+        result = self.run_step("install-aws-cli", "Install the AWS CLI",
+                               {"FAKE_UNAME_S": "Darwin", "FAKE_UNAME_M": "arm64"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        executable = Path((self.tmp / "github_output").read_text().strip().removeprefix("executable="))
+        self.assertTrue(executable.is_relative_to(self.runner_temp))
+        self.assertEqual(executable.name, "aws")
+        self.assertTrue(os.access(executable, os.X_OK))
+        self.assertEqual((self.tmp / "github_env").read_text().strip(), "pinned-mac-aws --version")
+        self.assertEqual((self.tmp / "github_path").read_text(), "")
 
     def test_gh_is_the_pinned_one_on_linux_and_macos(self):
         for system, machine, target in (("Linux", "x86_64", "linux_amd64.tar.gz"), ("Darwin", "arm64", "macOS_arm64.zip")):
