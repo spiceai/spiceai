@@ -51,6 +51,9 @@ runs:
         MINIO_SESSION_TOKEN: ${{ inputs.minio_session_token }}
         SPICEIO_ENDPOINT: ${{ inputs.spiceio_endpoint }}
       run: |
+        # Variables a crate reads with `env!` that hold a path. sccache hashes their values as they
+        # are, so a crate that embeds one stays cached per path wherever a base directory is stripped.
+        verbatim_env_deps=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR,DEBUG_OUTPUT_DIR
         if [[ "${RUNNER_OS}" == "macOS" ]]; then
           cache_prefix="${CI_STORE_PREFIX}"
           if [[ -n "${SPICEIO_ENDPOINT}" && "${GITHUB_EVENT_NAME}" == merge_group && "${GITHUB_REF}" == refs/heads/gh-readonly-queue/trunk/* ]]; then
@@ -66,8 +69,13 @@ runs:
           # `env!` must stay cached per path, so each such variable is listed here. OUT_DIR is only
           # used to `include!` files, whose contents are hashed.
           # C and C++ objects have no such list, so `__FILE__` may name another runner's path.
-          echo "SCCACHE_BASEDIRS=$(dirname "${RUNNER_TEMP}")" >> "$GITHUB_ENV"
-          echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR,DEBUG_OUTPUT_DIR" >> "$GITHUB_ENV"
+          # A base directory the job set itself stays as the job set it.
+          if [[ -z "${SCCACHE_BASEDIRS+x}" ]]; then
+            echo "SCCACHE_BASEDIRS=$(dirname "${RUNNER_TEMP}")" >> "$GITHUB_ENV"
+          fi
+          if [[ -z "${SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS:-}" ]]; then
+            echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=${verbatim_env_deps}" >> "$GITHUB_ENV"
+          fi
           # Each work directory links a proc macro to different bytes, which are part of the keys of
           # every crate that uses it.
           echo "SCCACHE_CACHE_PROC_MACROS=1" >> "$GITHUB_ENV"
@@ -76,6 +84,23 @@ runs:
         echo "SCCACHE_DIRECT=true" >> $GITHUB_ENV
         echo "SCCACHE_SETUP=true" >> $GITHUB_ENV
         echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
+
+        # Compile defaults for every cache this action configures, without changing Cargo's profile.
+        # A setting the job made itself stays, except an empty list of variables, which would leave
+        # a stripped path unprotected. The SpiceIO steps pass `sccache-defaults: "false"`, so this
+        # step adds one base-directory mechanism per job: on macOS the directory chosen above,
+        # elsewhere the Git root. Every job gets the list of variables that embed a path.
+        if [[ "$RUNNER_OS" != "macOS" ]]; then
+          if [[ -z "${SCCACHE_BASEDIRS+x}" && -z "${SCCACHE_BASEDIRS_GIT_ROOT+x}" ]]; then
+            echo "SCCACHE_BASEDIRS_GIT_ROOT=1" >> "$GITHUB_ENV"
+          fi
+          if [[ -z "${SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS:-}" ]]; then
+            echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=${verbatim_env_deps}" >> "$GITHUB_ENV"
+          fi
+        fi
+        if [[ -z "${SCCACHE_ALLOW_INCREMENTAL+x}" ]]; then
+          echo "SCCACHE_ALLOW_INCREMENTAL=cache" >> "$GITHUB_ENV"
+        fi
 
         # Job-private config + daemon. Self-hosted Macs run several GitHub
         # runners as the same uid, so ~/.config/sccache/config and the default

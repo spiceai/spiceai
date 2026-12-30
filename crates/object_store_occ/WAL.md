@@ -233,7 +233,7 @@ though the job's 90-minute limit does:
 | Local directory | ✓ | ✓ |
 | MinIO | `cgr.dev/chainguard/minio` container | RELEASE.2025-10-15T17-29-55Z, built without cgo |
 | RustFS 1.0.1 | `rustfs/rustfs` container | release binary |
-| spiceio | not available | built from spiceai/spiceio@35977eac |
+| spiceio | not available | built from spiceai/spiceio@bd2b0aa0 (v0.12.0) |
 
 Each object store also runs `s3_integration`. The Linux job adds Redis 7.4.11 in a
 health-checked service container; GitHub service containers are unavailable on
