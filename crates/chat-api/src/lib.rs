@@ -103,14 +103,18 @@ pub enum Error {
     LocalModelFileNotProvided { weights: String, file: &'static str },
 
     #[snafu(display(
-        "The model weights '{weights}' are in the GGML format, which Spice cannot run. Use a GGUF or safetensors version of the model. See: https://spiceai.org/docs/components/models/filesystem"
-    ))]
-    GgmlWeights { weights: String },
-
-    #[snafu(display(
         "Failed to load the model. An error occurred: {source} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
     ))]
     FailedToLoadModel {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// Loading the model would take more memory than its devices have free. Memory can be freed
+    /// while Spice runs, so it is not a configuration error, and the load is retried.
+    #[snafu(display(
+        "The model needs more memory than is available. Free memory, run Spice on a machine with more, or use a smaller model, such as a GGUF quantization of this one. See: https://spiceai.org/docs/components/models"
+    ))]
+    ModelDoesNotFitMemory {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
@@ -262,7 +266,6 @@ impl Error {
             Self::LocalModelNotFound { .. }
             | Self::LocalModelConfigNotFound { .. }
             | Self::LocalTokenizerNotFound { .. }
-            | Self::GgmlWeights { .. }
             | Self::UnsupportedModelType { .. }
             | Self::UnsupportedArchitecture { .. }
             | Self::ModelNotProvided { .. }
@@ -287,6 +290,7 @@ impl Error {
             Self::HealthCheckError { .. }
             | Self::LocalWeightsNotFound { .. }
             | Self::LocalModelFileNotProvided { .. }
+            | Self::ModelDoesNotFitMemory { .. }
             | Self::FailedToRunModel { .. }
             | Self::ModelNotFound { .. }
             | Self::FailedToLoadTokenizer { .. }
@@ -355,6 +359,29 @@ impl ApiErrorKind {
             _ => None,
         }
     }
+}
+
+/// What a client is told when `model`'s endpoint gave no answer to pass on, or `None` when
+/// `error` is not such a failure.
+///
+/// The error's own text can name the endpoint's address or quote its response, which a client
+/// of this runtime may not know, so the message leaves it out. `runtime.task_history` has it.
+#[must_use]
+pub fn endpoint_failure_message(model: &str, error: &OpenAIError) -> Option<String> {
+    let cause = match error {
+        OpenAIError::Reqwest(e) if e.is_timeout() => "the model's endpoint did not answer in time",
+        OpenAIError::Reqwest(e) if e.is_connect() => "Spice could not reach the model's endpoint",
+        OpenAIError::Reqwest(_) => {
+            "the connection to the model's endpoint failed before its answer was complete"
+        }
+        OpenAIError::JSONDeserialize(..) => {
+            "the model's endpoint sent a response that Spice could not read"
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "Failed to run model '{model}': {cause}. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
+    ))
 }
 
 #[derive(Default)]

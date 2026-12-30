@@ -728,6 +728,7 @@ pub enum Error {
 const CLUSTER_EXECUTOR: &str = "cluster_executor";
 const CLUSTER_INTERNAL_SERVER: &str = "cluster_internal_server";
 const PUBLISHER_SERVER: &str = "publisher_server";
+const MERGES_FOR_WRITERS: &str = "merges_for_writers";
 const CLUSTER_SCHEDULER_REGISTRY: &str = "cluster_scheduler_registry";
 const CLUSTER_PARTITION_ASSIGNMENT_TASK: &str = "cluster_partition_assignment_task";
 #[cfg(feature = "models")]
@@ -2210,6 +2211,22 @@ impl Runtime {
                 Box::pin(std::future::ready(Ok(())))
             };
 
+        // Merge files for the instances that write the datasets this one
+        // replicates, over the same channel.
+        let merges_future: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> =
+            if self.serves_publisher() {
+                let df = Arc::clone(&self.df);
+                Box::pin(
+                    self.start_runtime_task(MERGES_FOR_WRITERS, None, async move {
+                        staged_ingest::merges::merge_for_writers(df).await;
+                        Ok(())
+                    })
+                    .await,
+                )
+            } else {
+                Box::pin(std::future::ready(Ok(())))
+            };
+
         // Start Http server
         let http_api = self.http_api.clone().context(HttpApiNotConfiguredSnafu)?;
         let http_shutdown = CancellationToken::new();
@@ -2310,6 +2327,7 @@ impl Runtime {
             pods_watcher_future,
             cache_maintenance_future,
             publisher_future,
+            merges_future,
             shutdown_signal_future,
             self.state_location_refusal()
         ) {
@@ -2766,6 +2784,18 @@ impl Runtime {
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 
+        // The change streams have ended and their last writes have landed, so no source
+        // has more to acknowledge.
+        let unclosed = data_components::cdc::close_ended_sources(
+            shutdown_timeout
+                .saturating_sub(start_time.elapsed())
+                .min(CLOSE_SOURCES_TIMEOUT),
+        )
+        .await;
+        if unclosed > 0 {
+            tracing::debug!("Shutdown gave up closing {unclosed} change source(s)");
+        }
+
         if let Some(engine) = &self.df.accelerator_engine {
             let in_flight = engine.in_flight_tasks();
             if in_flight > 0 {
@@ -2946,6 +2976,10 @@ pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
         tracing::error!("{}", refused.message());
     }
 }
+
+/// How long shutdown waits for change sources to let go of what the next instance
+/// waits for. A broker that answers takes milliseconds.
+const CLOSE_SOURCES_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hands writing of shared accelerations to other instances (`hand_over`),
 /// giving it only what remains of `shutdown_timeout` since `start`. Returns how

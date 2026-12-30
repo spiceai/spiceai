@@ -196,6 +196,30 @@ impl PartialEq<String> for ListingSuffix {
     }
 }
 
+/// The files under a listing table's path that a dataset reads, by their location in the
+/// object store. For a connector whose locations select files by a rule that
+/// [`ListingTableUrl`]'s own glob does not follow.
+#[derive(Clone)]
+pub struct FileSelection(Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl FileSelection {
+    #[must_use]
+    pub fn new(selects: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(selects))
+    }
+
+    #[must_use]
+    pub fn selects(&self, location: &Path) -> bool {
+        (self.0)(location)
+    }
+}
+
+impl std::fmt::Debug for FileSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileSelection").finish_non_exhaustive()
+    }
+}
+
 /// The listing options and file schema a dataset's listing table is built from, as
 /// [`ListingTableConnector::listing_table_template`] resolves them.
 ///
@@ -236,13 +260,39 @@ impl ListingTableTemplate {
     /// Returns an error if the listing options do not fit the file schema, such as a metadata
     /// column whose name a file column already uses.
     pub fn build(&self, table_path: ListingTableUrl) -> DFResult<Arc<dyn TableProvider>> {
-        let table = Arc::new(self.listing_table(table_path.clone())?);
-        Ok(self.wrap(table, table_path))
+        let table = Arc::new(self.listing_table(table_path.clone(), None)?);
+        Ok(self.wrap(table, table_path, None))
     }
 
-    fn listing_table(&self, table_path: ListingTableUrl) -> DFResult<ListingTable> {
-        let options =
+    /// Like [`Self::build`], reading only the data files under `table_path` that `selection`
+    /// selects, whether a scan finds a file by listing or by a `_location` predicate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::build`].
+    pub fn build_selected(
+        &self,
+        table_path: ListingTableUrl,
+        selection: &FileSelection,
+    ) -> DFResult<Arc<dyn TableProvider>> {
+        let table = Arc::new(self.listing_table(table_path.clone(), Some(selection))?);
+        Ok(self.wrap(table, table_path, Some(selection)))
+    }
+
+    fn listing_table(
+        &self,
+        table_path: ListingTableUrl,
+        selection: Option<&FileSelection>,
+    ) -> DFResult<ListingTable> {
+        let mut options =
             with_format_selected_file_filter(self.options.clone(), &table_path, &self.extension);
+        if let Some(selection) = selection {
+            let data_files = options.file_filter.take();
+            options = options.with_file_filter(Some(Arc::new(SelectedDataFiles {
+                selection: selection.clone(),
+                data_files,
+            })));
+        }
         let config = ListingTableConfig::new(table_path)
             .with_listing_options(options)
             .with_schema(Arc::clone(&self.schema));
@@ -269,15 +319,18 @@ impl ListingTableTemplate {
         &self,
         table: Arc<ListingTable>,
         table_path: ListingTableUrl,
+        selection: Option<&FileSelection>,
     ) -> Arc<dyn TableProvider> {
         let pruning = has_location_metadata(table.options()).then(|| {
-            Arc::new(LocationPruningListingTable::new(
+            let mut pruning = LocationPruningListingTable::new(
                 Arc::clone(&table),
                 Arc::clone(&self.object_store),
                 table_path.clone(),
                 Arc::clone(&self.schema),
                 self.extension.as_str(),
-            ))
+            );
+            pruning.selection = selection.cloned();
+            Arc::new(pruning)
         });
         // A file dataset is read as its files are at query time, not as they were
         // listed at its first scan. A listing with no matching data file is an
@@ -290,6 +343,7 @@ impl ListingTableTemplate {
             table_path,
             self.dataset_name.clone(),
             self.extension.clone(),
+            selection.cloned(),
         );
         match self.schema_drift_guard() {
             Some(guard) => FileSchemaDriftLayer::over(table, guard),
@@ -340,8 +394,14 @@ fn reject_empty_listing(
     table_path: ListingTableUrl,
     dataset_name: String,
     extension: String,
+    selection: Option<FileSelection>,
 ) -> Arc<dyn TableProvider> {
-    let is_data_file = move |meta: &ObjectMeta| listed_object_is_data_file(meta, &extension);
+    let is_data_file = move |meta: &ObjectMeta| {
+        listed_object_is_data_file(meta, &extension)
+            && selection
+                .as_ref()
+                .is_none_or(|selection| selection.selects(&meta.location))
+    };
     match pruning {
         Some(pruning) => {
             let skips: ScanSkipsListing = {
@@ -384,6 +444,8 @@ struct LocationPruningListingTable {
     /// A `location` predicate names objects without listing them, so the objects it names
     /// are checked against it with [`file_matches_extension`].
     listing_extension: String,
+    /// The files under `table_path` the dataset reads; every data file when `None`.
+    selection: Option<FileSelection>,
 }
 
 impl LocationPruningListingTable {
@@ -400,6 +462,7 @@ impl LocationPruningListingTable {
             table_path,
             file_schema,
             listing_extension: listing_extension.into(),
+            selection: None,
         }
     }
 
@@ -490,7 +553,7 @@ impl LocationPruningListingTable {
         &self,
         state: &dyn Session,
         files: Vec<PartitionedFile>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         if files.is_empty() {
@@ -528,7 +591,7 @@ impl LocationPruningListingTable {
                     "Failed to apply metadata columns: {e}"
                 ))
             })?
-            .with_projection_indices(projection.cloned())
+            .with_projection_indices(projection.map(<[usize]>::to_vec))
             .map_err(|e| {
                 datafusion::error::DataFusionError::Internal(format!(
                     "Failed to apply projection indices: {e}"
@@ -640,6 +703,11 @@ impl TableProvider for LocationPruningListingTable {
         self.inner.get_table_definition()
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&datafusion_expr::Expr],
@@ -693,7 +761,7 @@ impl TableProvider for LocationPruningListingTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion_expr::Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -778,6 +846,13 @@ impl TableProvider for LocationPruningListingTable {
             }
 
             let path = Path::from(url.path().trim_start_matches('/'));
+            if self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| !selection.selects(&path))
+            {
+                continue;
+            }
 
             let meta = match self.object_store.head(&path).await {
                 Ok(m) => m,
@@ -833,7 +908,7 @@ impl TableProvider for LocationPruningListingTable {
         let plan = self
             .scan(
                 state,
-                args.projection().map(<[usize]>::to_vec).as_ref(),
+                args.projection(),
                 args.filters().unwrap_or(&[]),
                 args.limit(),
             )
@@ -1686,6 +1761,9 @@ pub trait ListingTableConnector: DataConnector {
                 .with_escape(escape)
                 .with_schema_infer_max_rec(schema_infer_max_rec)
                 .with_delimiter(delimiter)
+                // A quoted value may hold a line break, and a byte range that
+                // starts inside one reads the rest of the value as a record.
+                .with_newlines_in_values(true)
                 .with_file_compression_type(file_compression_type),
         ))
     }
@@ -1858,13 +1936,16 @@ pub trait ListingTableConnector: DataConnector {
                 })?;
 
         // This shouldn't error because we're passing the schema and options correctly.
-        let table_arc = Arc::new(template.listing_table(table_path.clone()).boxed().context(
-            crate::InternalSnafu {
-                dataconnector: format!("{self}"),
-                connector_component: ConnectorComponent::from(dataset),
-                code: "LTC-RP-LTTN".to_string(), // ListingTableConnector-ReadProvider-ListingTableTryNew
-            },
-        )?);
+        let table_arc = Arc::new(
+            template
+                .listing_table(table_path.clone(), None)
+                .boxed()
+                .context(crate::InternalSnafu {
+                    dataconnector: format!("{self}"),
+                    connector_component: ConnectorComponent::from(dataset),
+                    code: "LTC-RP-LTTN".to_string(), // ListingTableConnector-ReadProvider-ListingTableTryNew
+                })?,
+        );
 
         // For S3 single-file datasets with acceleration enabled, wrap with a caching layer
         // that checks ETag/Version ID to skip unnecessary re-fetches when file hasn't changed.
@@ -1897,7 +1978,7 @@ pub trait ListingTableConnector: DataConnector {
             ));
         }
 
-        Ok(template.wrap(table_arc, table_path))
+        Ok(template.wrap(table_arc, table_path, None))
     }
 
     /// Resolves the listing options and schema [`Self::create_listing_table`] builds the
@@ -3166,6 +3247,30 @@ impl ListingFileFilter for FormatSelectedDataFiles {
     }
 }
 
+/// The data files of a table built over a [`FileSelection`]: those `data_files` accepts, of
+/// the ones it selects.
+#[derive(Debug)]
+struct SelectedDataFiles {
+    selection: FileSelection,
+    data_files: Option<Arc<dyn ListingFileFilter>>,
+}
+
+impl ListingFileFilter for SelectedDataFiles {
+    fn is_data_file(&self, object: &ObjectMeta) -> DFResult<bool> {
+        if !self.selection.selects(&object.location) {
+            return Ok(false);
+        }
+        self.data_files
+            .as_ref()
+            .map_or(Ok(true), |data_files| data_files.is_data_file(object))
+    }
+
+    fn accepts_inserted_files(&self, _file_extension: &str) -> bool {
+        // The name of an inserted file is not known here, so nothing says it is selected.
+        false
+    }
+}
+
 /// List matching `ORC` objects and merge their footers. Used instead of
 /// [`ListingOptions::infer_schema`] on a collection so format-selected
 /// listings (`*.orc`) skip job-marker files and so a last-modified-only
@@ -3248,7 +3353,13 @@ fn to_listing_table_url(
     dataconnector: &str,
 ) -> DataConnectorResult<SensitiveListingTableUrl> {
     let mut new_url = original_url.clone();
-    new_url.set_path(&format!("/{path}"));
+    // `set_path` keeps a `%` as written, so a name that holds one (`Region=50%25`, as a
+    // Hive writer escapes `50%`) would be read back as its decoded form, another object.
+    if let Ok(mut segments) = new_url.path_segments_mut() {
+        segments.clear().extend(path.parts());
+    } else {
+        new_url.set_path(&format!("/{path}"));
+    }
 
     let sensitive_url = ListingTableUrl::parse(&new_url).boxed().context(
         crate::UnableToGetSchemaInternalSnafu {
@@ -3401,6 +3512,37 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// The URL an object's schema is read from names that object, whatever its name holds.
+    #[test]
+    fn to_listing_table_url_names_the_same_object() {
+        let dataset = DatasetSpec::new("s3://bucket/t/".to_string(), TableReference::bare("t"));
+        for original in ["s3://bucket/t/#secret", "file:///data/t/"] {
+            let original = Url::parse(original).expect("a valid URL");
+            for name in [
+                "plain.parquet",
+                "Region=50%25/data.parquet",
+                "Region=north%20west/yr=2024/data.parquet",
+                "Region=%C3%A9/data.parquet",
+                "a b/c#d/e?f/g+h/i'j.parquet",
+                "back\\slash/é日本.parquet",
+            ] {
+                let path = Path::parse(format!("data/t/{name}")).expect("a valid object path");
+                let url = to_listing_table_url(&original, &path, &dataset, "test")
+                    .expect("a listing table URL");
+                assert_eq!(
+                    url.expose_sensitive_url().prefix(),
+                    &path,
+                    "{name} under {original}"
+                );
+                assert_eq!(
+                    url.expose_sensitive_url().get_url().fragment(),
+                    original.fragment()
+                );
+                assert_eq!(url.sanitized_url().fragment(), None);
+            }
+        }
+    }
 
     #[derive(Debug)]
     struct TestConnector {
@@ -7003,9 +7145,17 @@ mod tests {
     }
 
     async fn register_tricky_listing(table_url: &str) -> SessionContext {
+        register_listing(table_url, HashMap::new()).await
+    }
+
+    async fn register_listing(
+        table_url: &str,
+        dataset_params: HashMap<String, String>,
+    ) -> SessionContext {
         let mut params = HashMap::new();
         params.insert("file_format".to_string(), "parquet".to_string());
-        let (connector, dataset) = setup_connector(table_url.to_string(), params);
+        let (connector, mut dataset) = setup_connector(table_url.to_string(), params);
+        dataset.params = dataset_params;
         let url = Url::parse(table_url).expect("table url");
         let (Some(file_format), extension) = connector
             .get_file_format_and_extension(&dataset)
@@ -7469,6 +7619,130 @@ mod tests {
         }
     }
 
+    /// Write `batch` as a Parquet file that declares an order by all its columns.
+    fn write_sorted_parquet(path: &std::path::Path, batch: &RecordBatch) {
+        write_parquet_sorted_by(path, batch, 0..batch.num_columns());
+    }
+
+    /// Write `batch` as a Parquet file that declares an order by `leaves`.
+    fn write_parquet_sorted_by(
+        path: &std::path::Path,
+        batch: &RecordBatch,
+        leaves: impl IntoIterator<Item = usize>,
+    ) {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::metadata::SortingColumn;
+        use datafusion::parquet::file::properties::WriterProperties;
+
+        let order = leaves.into_iter().map(|column| SortingColumn {
+            column_idx: i32::try_from(column).expect("column index"),
+            descending: false,
+            nulls_first: false,
+        });
+        let properties = WriterProperties::builder()
+            .set_sorting_columns(Some(order.collect()))
+            .build();
+        let file = std::fs::File::create(path).expect("create file");
+        let mut writer =
+            ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
+        writer.write(batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    /// Files sorted by a time and a string that follow each other by the time
+    /// need no sort by it. The string has no usable bounds, so an order by both
+    /// is not proven.
+    #[tokio::test]
+    async fn listing_parquet_keeps_the_order_before_a_string() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1, 2, 2, 3])) as ArrayRef,
+                true,
+            ),
+            (
+                "name",
+                Arc::new(StringArray::from(vec!["d", "c", "a", "b"])) as ArrayRef,
+                true,
+            ),
+        ])
+        .expect("batch");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for file in 0..2 {
+            let path = dir.path().join(format!("{file}.parquet"));
+            write_sorted_parquet(&path, &batch.slice(file * 2, 2));
+        }
+        let ctx = register_tricky_listing(&format!("file://{}/", dir.path().display())).await;
+        ctx.sql("SET datafusion.execution.target_partitions = 1")
+            .await
+            .expect("set target_partitions");
+
+        for (sql, sorts, expected) in [
+            ("SELECT ts FROM t ORDER BY ts", false, ["1", "2", "2", "3"]),
+            (
+                "SELECT name FROM t ORDER BY ts, name",
+                true,
+                ["d", "a", "c", "b"],
+            ),
+        ] {
+            let plan = pretty_rows(&ctx, &format!("EXPLAIN {sql}")).await;
+            assert_eq!(plan.contains("SortExec"), sorts, "{sql}: {plan}");
+            assert_eq!(cells(&pretty_rows(&ctx, sql).await), expected, "{sql}");
+        }
+    }
+
+    /// A file's order is not that of the table if it begins with a column that the
+    /// table does not have, a nested field, the second column of a name, or a
+    /// string that the table reads as a number.
+    #[tokio::test]
+    async fn listing_parquet_sorts_files_whose_order_is_not_that_of_the_table() {
+        use arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
+
+        let column = |values: [i64; 2]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let ts = RecordBatch::try_from_iter([("ts", column([10, 9]))]).expect("batch");
+        let nested = Arc::new(StructArray::from(ts.clone())) as ArrayRef;
+        let text = Arc::new(StringArray::from(vec!["10", "9"])) as ArrayRef;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let schema_source = dir.path().join("schema.parquet");
+        write_sorted_parquet(&schema_source, &ts);
+
+        for (name, first, second, order) in [
+            (
+                "hidden",
+                ("shard", column([1, 2])),
+                Some(column([10, 9])),
+                vec![0, 1],
+            ),
+            ("nested", ("s", nested), Some(column([10, 9])), vec![0]),
+            (
+                "twice",
+                ("ts", column([10, 9])),
+                Some(column([1, 2])),
+                vec![1, 0],
+            ),
+            ("text", ("ts", text), None, vec![0]),
+        ] {
+            let columns = [Some(first), second.map(|column| ("ts", column))];
+            let batch = RecordBatch::try_from_iter(columns.into_iter().flatten()).expect("batch");
+            let files = dir.path().join(name);
+            std::fs::create_dir(&files).expect("create directory");
+            write_parquet_sorted_by(&files.join("0.parquet"), &batch, order);
+            let ctx = register_listing(
+                &format!("file://{}/", files.display()),
+                HashMap::from([(
+                    "schema_source_path".to_string(),
+                    format!("file://{}", schema_source.display()),
+                )]),
+            )
+            .await;
+
+            let rows = pretty_rows(&ctx, "SELECT ts FROM t ORDER BY ts").await;
+            assert_eq!(cells(&rows), ["9", "10"], "{name}");
+        }
+    }
+
     /// Files of old writers have only the deprecated bounds, which compare as
     /// signed. Those of strings and unsigned integers prune nothing and answer
     /// no `max`; signed integers and booleans still prune.
@@ -7892,6 +8166,7 @@ mod tests {
             physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
                 node: payload,
                 inputs: Vec::new(),
+                plan_name: None,
             })),
         };
 
@@ -8410,6 +8685,7 @@ mod tests {
                 attributes: object_store::Attributes::default(),
                 range: 0..0,
                 meta: self.meta.clone(),
+                extensions: object_store::Extensions::default(),
             })
         }
 
@@ -8594,6 +8870,7 @@ mod tests {
             table_path.clone(),
             "test_table".to_string(),
             ".parquet".to_string(),
+            None,
         );
 
         ctx.register_table("test_table", provider)
@@ -10033,6 +10310,40 @@ mod tests {
         }
     }
 
+    /// Ranges that lie close together are fetched with one request, as
+    /// `ObjectStore::get_ranges` does, so a scan does not make one per column chunk.
+    #[tokio::test]
+    #[expect(
+        deprecated,
+        reason = "guards the Spice patches to arrow-rs's `ParquetObjectReader`, which is deprecated upstream but still carries them (docs/dev/fork_patches.md)"
+    )]
+    async fn a_versioned_parquet_read_fetches_nearby_ranges_with_one_request() {
+        use datafusion::parquet::arrow::async_reader::{
+            AsyncFileReader, ObjectVersionType, ParquetObjectReader,
+        };
+
+        let store = Arc::new(VersionRecordingStore::new("v1"));
+        let location = Path::from("ranges.parquet");
+        store
+            .put(&location, bytes::Bytes::from_static(b"0123456789").into())
+            .await
+            .expect("stores the file");
+        let meta = store.head(&location).await.expect("heads the file");
+        store.forget_reads();
+
+        let mut reader =
+            ParquetObjectReader::new_with_meta(Arc::clone(&store) as Arc<dyn ObjectStore>, meta)
+                .with_object_versioning_type(Some(ObjectVersionType::Version));
+        let parts = reader
+            .get_byte_ranges(vec![0..2, 4..6, 8..10])
+            .await
+            .expect("reads the ranges");
+        assert_eq!(parts, ["01", "45", "89"]);
+
+        let ranges: Vec<_> = store.reads().into_iter().map(|read| read.range).collect();
+        assert_eq!(ranges, [Some(object_store::GetRange::Bounded(0..10))]);
+    }
+
     /// A truncated range body has to come back as an error the reader can act on,
     /// not take the thread down.
     ///
@@ -10944,6 +11255,7 @@ mod tests {
                     attributes: object_store::Attributes::default(),
                     range: 0..0,
                     meta,
+                    extensions: object_store::Extensions::default(),
                 })
             }
 

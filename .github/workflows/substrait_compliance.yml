@@ -3,20 +3,12 @@ name: Substrait compliance
 # Mode A TPC-H at scale factor 1: the IBM suite's Substrait plans run through
 # the workspace `datafusion-substrait` consumer over TPC-H tables the harness
 # generates with `tpchgen`, compared against the SF 1 goldens in
-# `tools/substrait-compliance/expected/sf1`. Runs on every merge-queue entry,
-# on push to trunk/release/feature branches, nightly, and on manual dispatch.
-# Not triggered on pull_request.
+# `tools/substrait-compliance/expected/sf1`. Runs on push to
+# trunk/release/feature branches, twice a day, and on manual dispatch. Not on
+# pull requests or in the merge queue.
 #
-# The merge queue runs it for every entry, with no path filter. What it
-# measures is the Substrait consumer and the DataFusion and arrow tree beneath
-# it, which a Cargo.toml, Cargo.lock or fork-pin change anywhere in the
-# workspace can move, so a filter would skip exactly the entries that change
-# the answer.
-#
-# Report-only on pass rate: per-query FAIL/ERROR exit 0, and the job is not a
-# required check (`scripts/signoff` REQUIRED_CHECKS), so the queue does not
-# wait on it and a low pass rate does not block a merge. A harness/build
-# crash still fails the job.
+# Report-only on pass rate: per-query FAIL/ERROR exit 0. A harness/build crash
+# still fails the job.
 #
 # Mode B, nightly and on dispatch only, runs the same plans through a trunk
 # spiced's FlightSQL `CommandStatementSubstraitPlan` endpoint, once per
@@ -31,14 +23,9 @@ on:
       - release-*
       - release/*
       - feature-*
-  merge_group:
-    branches:
-      - trunk
-      - release-*
-      - release/*
-      - feature-*
   schedule:
-    - cron: '30 8 * * *' # 08:30 UTC daily
+    - cron: '30 8 * * *' # 08:30 UTC daily: Mode A and Mode B
+    - cron: '30 20 * * *' # 20:30 UTC daily: Mode A only
   workflow_dispatch:
 
 concurrency:
@@ -57,17 +44,17 @@ env:
 jobs:
   mode_a_tpch:
     name: Mode A TPC-H
-    # `spiceai-macos-large` in the merge queue: on the `spiceai-macos` minis
-    # this job queued 83 min at p90 for a runner and then ran for 2.8 min at
-    # the median (merge_group, 2026-09-29..10-13). The standard pool on every
-    # other event: a debug build of the harness, then an SF 1 run that takes
-    # about 11 seconds.
-    runs-on: ${{ github.event_name == 'merge_group' && 'spiceai-macos-large' || 'spiceai-macos' }}
+    # A debug build of the harness, then an SF 1 run that takes about 11 seconds.
+    runs-on: spiceai-macos
     environment: ci
     timeout-minutes: 60
     env:
       HAS_SPICEIO_SECRET: ${{ secrets.SMB_PASSWORD != '' }}
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - name: Checkout spiceai
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,9 +78,9 @@ jobs:
         uses: $/.github/actions/install-protoc
 
       - name: Set up spiceio
-        if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true'
+        if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -101,6 +88,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -128,10 +116,8 @@ jobs:
         run: |
           sccache --show-stats || echo "::warning::sccache --show-stats failed, so the cache server is not answering either. Read a build failure in this job as a possible cache-backend outage rather than a code failure."
 
-      # Merge-queue checks keep no artifacts. The push run for the merged
-      # commit, the nightly and a dispatch still publish the reports.
       - name: Upload JSON and CSV reports
-        if: ${{ !cancelled() && github.event_name != 'merge_group' }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: substrait-compliance-mode-a-tpch
@@ -145,7 +131,7 @@ jobs:
         run: kill ${{ steps.setup-spiceio.outputs.pid }} || true
 
       - name: Upload spiceio logs
-        if: always() && runner.os == 'macOS' && github.event_name != 'merge_group'
+        if: always() && runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spiceio-substrait-compliance-logs
@@ -157,15 +143,17 @@ jobs:
     name: Mode B TPC-H (${{ matrix.engine }}, ${{ matrix.mode }})
     # Nightly and on manual dispatch only. Mode B serves the suite from a trunk
     # spiced (`setup-spiced` takes the newest build among the last 10 trunk
-    # commits) and restarts it for every layout, so it is too slow for the
-    # merge queue. `scripts/run-mode-b.sh` holds the default layout to Mode A
+    # commits) and restarts it for every layout, so it is too slow for every
+    # push. `scripts/run-mode-b.sh` holds the default layout to Mode A
     # over the same tables, and each layout to the default layout: a case that
     # passes there and not here fails the job.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '30 8 * * *' || github.event_name == 'workflow_dispatch'
     # Linux, unlike Mode A: `setup-spiced` downloads the trunk build from the
     # in-cluster MinIO, which only these runners can resolve, and the trunk
     # builds stored there are linux-x86_64 only.
     runs-on: spiceai-dev-runners
+    env:
+      CI_CACHE_URL: ${{ vars.TEST_MINIO_ENDPOINT && format('{0}/ci-cache', vars.TEST_MINIO_ENDPOINT) || '' }}
     permissions:
       contents: read
       id-token: write  # RustFS credentials

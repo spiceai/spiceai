@@ -10,6 +10,11 @@
 linker = "clang"
 rustflags = ["-Ctarget-feature=+neon,+fp16,+fhm", "-Clink-arg=-fuse-ld=lld"]
 
+# Apple's `ld` aborts on some large test binaries; the script then uses LLD.
+# See https://github.com/spiceai/spiceai/issues/14794
+[target.aarch64-apple-darwin]
+linker = "scripts/macos-linker.sh"
+
 # libtest gives each test thread the std default 2 MiB of stack, which is not
 # enough for cayenne's debug-built async futures: a scan or a CDC write nests
 # several large `async fn` frames (scan-input capture, one plan-build per tier

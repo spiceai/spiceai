@@ -18,7 +18,11 @@ limitations under the License.
 // under the full feature set; raise the recursion limit for layout computation.
 #![recursion_limit = "256"]
 
+#[cfg(feature = "dial9")]
+mod dial9_recording;
+
 use std::mem::size_of;
+use std::time::Duration;
 
 // Spice runtime requires at least 64-bit pointer size (8 bytes).
 // This compile-time assertion prevents building on 32-bit platforms.
@@ -230,17 +234,28 @@ fn load_and_run(
         Ok::<_, Box<dyn std::error::Error>>(app_bundle)
     })?;
 
+    let main_worker_threads = cpu_budget::cpu_budget().main_runtime_worker_threads();
+    #[cfg(not(feature = "dial9"))]
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(cpu_budget::cpu_budget().main_runtime_worker_threads())
+        .worker_threads(main_worker_threads)
         .enable_all()
         .build()?;
+    #[cfg(feature = "dial9")]
+    let (recorder, tokio_runtime) = dial9_recording::start(main_worker_threads)?;
     let result = tokio_runtime.block_on(spiced::run(args, app_bundle, open_file_limit));
     // However the run ended: a request, a cache or a load can hold a model past the runtime that
     // served it, as when a second signal cuts the shutdown short.
     spiced::unload_models();
+    runtime_async::stop_runtime(tokio_runtime, BLOCKING_WORK_EXIT_TIMEOUT);
+    #[cfg(feature = "dial9")]
+    dial9_recording::finish(recorder);
     result?;
     Ok(())
 }
+
+/// How long the exit waits for the main runtime's blocking work that is still
+/// running once the shutdown is done.
+const BLOCKING_WORK_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The version `--version` prints and every run opens with, naming the commit it
 /// was built from: `v2.5.0+models (6c9b6e4a7e)`.
