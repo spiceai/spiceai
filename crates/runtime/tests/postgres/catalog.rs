@@ -88,7 +88,8 @@ async fn seed_partitioned_schema(port: usize) -> Result<(), anyhow::Error> {
                  PRIMARY KEY (id) \
              ) PARTITION BY RANGE (id); \
              CREATE TABLE events_lo PARTITION OF events FOR VALUES FROM (0) TO (100); \
-             CREATE TABLE events_hi PARTITION OF events FOR VALUES FROM (100) TO (1000);",
+             CREATE TABLE events_hi PARTITION OF events FOR VALUES FROM (100) TO (1000); \
+             CREATE TABLE empty_events (id INT, amount NUMERIC(10,2)) PARTITION BY RANGE (id);",
         )
         .await?;
 
@@ -316,7 +317,7 @@ async fn test_partitioned_table_registers_parent_only() -> Result<(), anyhow::Er
 
             let rt = start_runtime(pg_catalog(port)).await?;
 
-            // Only the partitioned parent and the plain table are registered
+            // Only the partitioned parents and the plain table are registered
             // under the catalog — the two leaf partitions (`events_lo`,
             // `events_hi`) must be absent, otherwise a "count across all tables"
             // would double-count the parent's rows.
@@ -331,12 +332,13 @@ async fn test_partitioned_table_registers_parent_only() -> Result<(), anyhow::Er
             .await?;
             assert_batches_eq!(
                 &[
-                    "+------------+",
-                    "| table_name |",
-                    "+------------+",
-                    "| events     |",
-                    "| widgets    |",
-                    "+------------+",
+                    "+--------------+",
+                    "| table_name   |",
+                    "+--------------+",
+                    "| empty_events |",
+                    "| events       |",
+                    "| widgets      |",
+                    "+--------------+",
                 ],
                 &tables
             );
@@ -359,6 +361,15 @@ async fn test_partitioned_table_registers_parent_only() -> Result<(), anyhow::Er
                     "+---+", //
                 ],
                 &count
+            );
+
+            // The schema comes from the catalog, not from a row, of which this table has none.
+            assert_eq!(
+                catalog_columns(&rt, "empty_events").await?,
+                vec![
+                    ("amount".to_string(), "Decimal128(10, 2)".to_string()),
+                    ("id".to_string(), "Int32".to_string()),
+                ]
             );
 
             Ok(())
