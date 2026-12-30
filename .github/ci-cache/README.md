@@ -9,9 +9,10 @@ order:
 1. `CI_CACHE_DIR`, a directory on the runner's host that outlives the job. Used on the
    self-hosted Macs, which keep their disks between jobs.
 2. `CI_CACHE_URL`, the `ci-cache` bucket of the CI object store, read anonymously over
-   HTTP at `<CI_CACHE_URL>/sha256/<sha256>`. Two attempts (one retry); a 404 is a miss
-   and is not retried. Only runners inside the cluster reach it, and reading needs no
-   credentials; writing does (see below).
+   HTTP at `<CI_CACHE_URL>/sha256/<sha256>`. Two attempts (one retry); a 404 or a 403 is a
+   miss and is not retried, because the store answers 403 for a missing file to a reader
+   that may not list the bucket. Only runners inside the cluster reach it, and reading
+   needs no credentials; writing does (see below).
 3. The file's source, such as a GitHub release or static.rust-lang.org. Four attempts
    (three retries), retrying only network errors and 408, 429 and 5xx answers.
 
@@ -171,12 +172,12 @@ entry itself as `(Get-Content … | ConvertFrom-Json).'<name>'`, names its targe
 
 ## How the cache is filled
 
-By the jobs that use it. When the bucket answers that it lacks a file (404) or holds the
+By the jobs that use it. When the bucket lacks a file (it answers 404 or 403) or holds the
 wrong bytes, the job downloads the file from its source, checks it against the pin, and
 writes it back, so the next job reads it from the bucket. The write is best-effort: one
-try, and a failure is a warning. Nothing is written when the bucket could not be reached
-or refused the read. Objects expire 30 days after they are written, which drops files no
-pin names any more; a file still in use is written again by the next job that misses it.
+try, and a failure is a warning. Nothing is written when the bucket could not be reached.
+Objects expire 30 days after they are written, which drops files no pin names any more; a
+file still in use is written again by the next job that misses it.
 
 The CI object store accepts writes only with OIDC credentials. `cached_fetch.sh` exchanges
 the job's GitHub OIDC token for temporary credentials of the store with

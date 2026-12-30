@@ -579,11 +579,12 @@ async fn run_step(
                         .collect()
                 }
             };
+            let dataset = instance.sql(dataset)?;
             let mut outcome = Ok(());
             for _ in 0..*times {
                 outcome = instance
                     .spiced
-                    .flight_put(dataset, &rows, columns.clone(), key)
+                    .flight_put(&dataset, &rows, columns.clone(), key)
                     .await;
                 if outcome.is_err() {
                     break;

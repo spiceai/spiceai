@@ -797,7 +797,7 @@ impl AddedFilesProvider {
         self.files.iter().map(|f| f.entry.record_count()).sum()
     }
 
-    fn scan_tasks(&self, projection: Option<&Vec<usize>>) -> DFResult<Vec<FileScanTask>> {
+    fn scan_tasks(&self, projection: Option<&[usize]>) -> DFResult<Vec<FileScanTask>> {
         let iceberg_schema = Arc::clone(self.table.metadata().current_schema());
         let names: Vec<&str> = match projection {
             Some(indices) => indices
@@ -872,7 +872,7 @@ impl TableProvider for AddedFilesProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
