@@ -1670,8 +1670,7 @@ impl Runtime {
                     }
                 };
                 if loaded {
-                    // Statistics flow via the periodic ExecutorStatistics
-                    // reporter, not this readiness ack.
+                    report_table_statistics(&df, &broadcaster, &table_ref).await;
                     let sent = broadcaster
                         .broadcast_partitions_loaded(
                             table_name.clone(),
@@ -1778,15 +1777,7 @@ impl Runtime {
                 "Reporting per-executor table statistics to schedulers"
             );
             for table in tables {
-                let table_key = table.to_string();
-                if let Some((stats, column_names)) =
-                    crate::cluster::partition::local_executor_table_statistics(&df, &table).await
-                {
-                    let encoded = runtime_cluster::encode_statistics(&stats);
-                    broadcaster
-                        .broadcast_executor_statistics(table_key, encoded, column_names)
-                        .await;
-                }
+                report_table_statistics(&df, &broadcaster, &table).await;
             }
         }
     }
@@ -2942,6 +2933,28 @@ impl Runtime {
 // The accelerator data directory is named by `data-accelerator-api`, so an engine
 // below `runtime` can resolve it; re-exported here for path compatibility.
 pub use data_accelerator_api::spice_data_base_path;
+
+/// Reports the statistics of `table`, as this executor holds it, to every
+/// connected scheduler. A scheduler marks a table `Ready` only once an executor
+/// has reported its statistics, so a load reports them before its
+/// `PartitionsLoaded` ack instead of leaving them to the periodic reporter.
+pub(crate) async fn report_table_statistics(
+    df: &DataFusion,
+    broadcaster: &crate::cluster::ExecutorOutboundBroadcaster,
+    table: &TableReference,
+) {
+    if let Some((stats, column_names)) =
+        crate::cluster::partition::local_executor_table_statistics(df, table).await
+    {
+        broadcaster
+            .broadcast_executor_statistics(
+                table.to_string(),
+                runtime_cluster::encode_statistics(&stats),
+                column_names,
+            )
+            .await;
+    }
+}
 
 pub(crate) fn make_spice_data_sub_directory(directory: &[String]) -> Result<PathBuf> {
     let mut base_folder = PathBuf::from(spice_data_base_path());
