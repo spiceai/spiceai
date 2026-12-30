@@ -61,6 +61,11 @@ service PublisherService {
     // the instance its writer lease names, at the internal address that lease
     // names.
     rpc Publish(PublishRequest) returns (PublishReply);
+
+    // Take data files of a dataset this instance publishes that are due to be
+    // merged. The caller merges them and sends the result as `Publish` with
+    // `replace_files`. A publisher from before this RPC answers unimplemented.
+    rpc TakeMerge(TakeMergeRequest) returns (TakeMergeReply);
 }
 
 // Request message for GetAppDefinition RPC.
@@ -675,12 +680,13 @@ message PublishRequest {
         // its own appends, which commit together with the other writes
         // waiting. Answered committed, refused or not the publisher.
         bytes inline_rows = 4;
+        // Data files that replace the ones a `TakeMerge` reply named, as the
+        // dataset's engine encodes them (its own versioned record). Answered
+        // committed (with no rows added), already committed, refused, not the
+        // publisher, or a conflict when another change took one of the files
+        // they replace.
+        bytes replace_files = 5;
     }
-    // Kept for a variant of `change` that replaces data files with others (a
-    // compaction's result), which the publisher resolves against the changes
-    // committed since the files were read.
-    reserved 5;
-    reserved "replace_files";
     // The OpenTelemetry signal whose records the change holds (`logs`,
     // `metrics` or `traces`), or empty for any other rows. The publisher
     // refuses the change unless the dataset stores that signal, so records
@@ -688,6 +694,20 @@ message PublishRequest {
     // committed into it, and their exporter retries them. A request that sets
     // it is format 2.
     string signal = 6;
+}
+
+// Internal: asks a dataset's publisher for files to merge.
+message TakeMergeRequest {
+    uint32 format = 1;
+    string dataset = 2;
+}
+
+message TakeMergeReply {
+    uint32 format = 1;
+    // The merge, as the dataset's engine encodes it (its own versioned
+    // record). Absent when none is due or the instance asked does not write
+    // the dataset.
+    optional bytes merge = 2;
 }
 
 // What the publisher did with a change. Each outcome is definite; a failure

@@ -24,6 +24,7 @@ use chrono::TimeZone;
 use datafusion::catalog::Session;
 use datafusion::catalog::memory::DataSourceExec;
 use datafusion::common::TableReference;
+use datafusion::common::parquet_config::DFTimeUnit;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, exec_err};
 use datafusion::config::TableParquetOptions;
@@ -58,7 +59,7 @@ use delta_kernel::schema::{DecimalType, PrimitiveType};
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{
-    DeltaResult, Engine, ExpressionRef, FilteredRowVisitor, Predicate, SnapshotRef,
+    Engine, ExpressionRef, FilteredRowVisitor, KernelResult, Predicate, SnapshotRef,
 };
 use delta_kernel_default_engine::DefaultEngine;
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
@@ -78,6 +79,7 @@ use url::Url;
 use util::format_datafusion_error;
 
 use crate::Read;
+use crate::parquet_bounds::BoundsHiddenReaderFactory;
 
 mod pruning;
 
@@ -86,12 +88,12 @@ pub enum Error {
     #[snafu(display(
         "Failed to connect to the Delta Lake Table. Verify the Delta Lake Table configuration is valid, and try again. Received the following error while connecting: {source}"
     ))]
-    DeltaTableError { source: delta_kernel::Error },
+    DeltaTableError { source: delta_kernel::KernelError },
 
     #[snafu(display(
         "Delta Lake Table checkpoint files are missing or incorrect. Recreate the checkpoint for the Delta Lake Table and try again. {source}"
     ))]
-    DeltaCheckpointError { source: delta_kernel::Error },
+    DeltaCheckpointError { source: delta_kernel::KernelError },
 
     #[snafu(display(
         "Failed to plan or execute a Delta Lake table due to the following error: {}",
@@ -464,7 +466,7 @@ impl DeltaTable {
     #[expect(clippy::too_many_arguments)]
     fn create_parquet_exec(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: Option<usize>,
         schema: &Arc<Schema>,
         partition_cols: &[Field],
@@ -474,11 +476,10 @@ impl DeltaTable {
         logical_to_physical: &HashMap<String, String>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // this is needed to pass the plan_extension
-        let projection = Some(
-            projection
-                .cloned()
-                .unwrap_or((0..self.arrow_schema.fields().len()).collect::<Vec<_>>()),
-        );
+        let projection = Some(projection.map_or_else(
+            || (0..self.arrow_schema.fields().len()).collect::<Vec<_>>(),
+            <[usize]>::to_vec,
+        ));
 
         let new_projections = projection.map(|projection| {
             projection
@@ -512,8 +513,9 @@ impl DeltaTable {
         // Spark and Databricks write `timestamp` columns as INT96 by default. Read them at the
         // table's microsecond UTC type: as nanoseconds, a value outside 1677-2262 wraps.
         let mut table_parquet_options = self.table_parquet_options.clone();
-        table_parquet_options.global.coerce_int96 = Some("us".to_string());
-        table_parquet_options.global.coerce_int96_tz = Some("UTC".to_string());
+        table_parquet_options.global.coerce_int96 = Some(DFTimeUnit::Microsecond);
+        table_parquet_options.global.coerce_int96_tz =
+            Some("UTC".parse().context(DeltaTableExecutionSnafu)?);
         tracing::trace!(?table_parquet_options, "Creating Delta Lake ParquetSource");
         let parquet_source = ParquetSource::new(table_schema)
             .with_table_parquet_options(table_parquet_options)
@@ -1368,7 +1370,7 @@ impl TableProvider for DeltaTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, datafusion::error::DataFusionError> {
@@ -1378,8 +1380,13 @@ impl TableProvider for DeltaTable {
 
         let df_schema = DFSchema::try_from(Arc::clone(&self.arrow_schema))?;
 
-        let parquet_file_reader_factory = Arc::new(DefaultParquetFileReaderFactory::new(
-            Arc::clone(&self.parquet_object_store),
+        let parquet_file_reader_factory =
+            DefaultParquetFileReaderFactory::new(Arc::clone(&self.parquet_object_store));
+        // Of every column: a filter that comes while the query runs, like that of an `ORDER BY`
+        // with a `LIMIT`, can name others than `filters`.
+        let parquet_file_reader_factory = Arc::new(BoundsHiddenReaderFactory::new(
+            Arc::new(parquet_file_reader_factory),
+            None,
         )) as Arc<dyn ParquetFileReaderFactory>;
         let loaded_schema = project_delta_schema(
             &self.arrow_schema,
@@ -1438,7 +1445,14 @@ impl TableProvider for DeltaTable {
                     ScanBuilder::new(Arc::clone(&snapshot)).with_schema(Arc::new(scan_schema));
 
                 // Convert and apply predicate if possible
-                if let Some(predicate) = filters_to_delta_kernel_predicate(&filters_clone) {
+                let partition_columns = snapshot.table_configuration().logical_partition_columns();
+                let filters: Vec<_> = filters_clone
+                    .into_iter()
+                    .filter_map(|filter| {
+                        without_float_comparisons(filter, &latest_schema, partition_columns)
+                    })
+                    .collect();
+                if let Some(predicate) = filters_to_delta_kernel_predicate(&filters) {
                     tracing::debug!(
                         "Using delta_kernel predicate for filter pushdown: {predicate:?}"
                     );
@@ -1728,7 +1742,7 @@ impl FilteredRowVisitor for DeletionVectorVisitor {
         &mut self,
         getters: &[&'a dyn GetData<'a>],
         rows: RowIndexIterator<'_>,
-    ) -> DeltaResult<()> {
+    ) -> KernelResult<()> {
         for row in rows {
             let Some(path): Option<&str> = getters[0].get_opt(row, "scanFile.path")? else {
                 continue;
@@ -1754,7 +1768,7 @@ impl FilteredRowVisitor for DeletionVectorVisitor {
                     )
                 })
                 .map_err(|e| {
-                    delta_kernel::Error::generic(format!(
+                    delta_kernel::KernelError::generic(format!(
                         "Delta Lake table is corrupt: the deletion vector of data file '{path}' is \
                          not valid: {e}"
                     ))
@@ -1768,7 +1782,7 @@ impl FilteredRowVisitor for DeletionVectorVisitor {
 fn project_delta_schema(
     arrow_logical_schema: &SchemaRef,
     schema: delta_kernel::schema::SchemaRef,
-    projections: Option<&Vec<usize>>,
+    projections: Option<&[usize]>,
 ) -> Result<delta_kernel::schema::SchemaRef, DataFusionError> {
     if let Some(projections) = projections {
         let projected_fields = projections
@@ -1844,7 +1858,7 @@ fn handle_scan_file(scan_context: &mut ScanContext, scan_file: ScanFile) {
             descriptor
                 .filter(|descriptor| DvInfo::from(descriptor.clone()) == dv_info)
                 .ok_or_else(|| {
-                    delta_kernel::Error::internal_error(
+                    delta_kernel::KernelError::internal_error(
                         "the deletion vector read from the scan metadata is not the file's",
                     )
                 })?
@@ -1920,7 +1934,9 @@ fn data_file_location(
         .map_err(|e| DataFusionError::Execution(format!("Error parsing file path: {e}")))
 }
 
-fn map_delta_error_to_datafusion_err(e: delta_kernel::Error) -> datafusion::error::DataFusionError {
+fn map_delta_error_to_datafusion_err(
+    e: delta_kernel::KernelError,
+) -> datafusion::error::DataFusionError {
     datafusion::error::DataFusionError::External(Box::new(e))
 }
 
@@ -2303,6 +2319,68 @@ fn to_delta_kernel_scalar(scalar: ScalarValue) -> Option<Scalar> {
     }
 }
 
+/// `filter` without its comparisons of float data columns: it holds for every row for which `filter`
+/// holds. `None` if nothing is left that could skip a file.
+fn without_float_comparisons(
+    filter: Expr,
+    schema: &delta_kernel::schema::StructType,
+    partition_columns: &[String],
+) -> Option<Expr> {
+    let without = |side: Expr| without_float_comparisons(side, schema, partition_columns);
+    match filter {
+        Expr::BinaryExpr(binary) if binary.op == Operator::And => {
+            match (without(*binary.left), without(*binary.right)) {
+                (Some(left), Some(right)) => Some(left.and(right)),
+                (left, right) => left.or(right),
+            }
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
+            Some(without(*binary.left)?.or(without(*binary.right)?))
+        }
+        filter => (!compares_float_data(&filter, schema, partition_columns)).then_some(filter),
+    }
+}
+
+/// Whether `filter` compares a float column of the data files, whose bounds in the Delta log can
+/// leave `NaN` out like those of the Parquet footers they are taken from. The null counts of such a
+/// column are exact, and so are the values of a partition column.
+fn compares_float_data(
+    filter: &Expr,
+    schema: &delta_kernel::schema::StructType,
+    partition_columns: &[String],
+) -> bool {
+    let is_float_data = |column: &str| {
+        let data_type = schema
+            .field(column)
+            .map(delta_kernel::schema::StructField::data_type);
+        let is_float = matches!(
+            data_type,
+            Some(delta_kernel::schema::DataType::Primitive(
+                PrimitiveType::Float | PrimitiveType::Double
+            ))
+        );
+        is_float
+            && !partition_columns
+                .iter()
+                .any(|partition| partition == column)
+    };
+    let mut found = false;
+    let walk = filter.apply(|expr| {
+        if let Expr::BinaryExpr(binary) = expr
+            && !matches!(binary.op, Operator::And | Operator::Or)
+            && expr
+                .column_refs()
+                .iter()
+                .any(|column| is_float_data(&column.name))
+        {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found || walk.is_err()
+}
+
 /// Convert a list of `DataFusion` filter expressions to a single `delta_kernel` expression
 ///
 /// This function processes multiple `DataFusion` expressions and returns a predicate for `delta_kernel`.
@@ -2333,9 +2411,9 @@ fn filters_to_delta_kernel_predicate(filters: &[Expr]) -> Option<Predicate> {
     }
 }
 
-fn handle_delta_error(delta_error: delta_kernel::Error) -> Error {
+fn handle_delta_error(delta_error: delta_kernel::KernelError) -> Error {
     match delta_error {
-        delta_kernel::Error::InvalidCheckpoint(_) => Error::DeltaCheckpointError {
+        delta_kernel::KernelError::InvalidCheckpoint(_) => Error::DeltaCheckpointError {
             source: delta_error,
         },
         _ => Error::DeltaTableError {
@@ -4754,5 +4832,254 @@ mod table_read_tests {
                 && error.contains("/part-0.parquet' deletes row 10, but the file has 10 rows."),
             "{error}"
         );
+    }
+
+    /// Rows of a table whose float columns hold `NaN` of both signs, in batches. The float columns
+    /// all store these values.
+    const BATCHES_WITH_NAN: [[f64; 2]; 3] = [[4.0, 4.5], [f64::NAN, 3.0], [-f64::NAN, 5.0]];
+
+    /// A table with one file for each batch.
+    const ONE_BATCH_PER_FILE: [&[usize]; 3] = [&[0], &[1], &[2]];
+
+    fn float_batch(batch: usize) -> RecordBatch {
+        use datafusion::arrow::array::{
+            ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, StructArray,
+        };
+        let values = BATCHES_WITH_NAN[batch];
+        let first_id = i32::try_from(batch * 2).expect("small id");
+        let double = || Arc::new(Float64Array::from(values.to_vec())) as ArrayRef;
+        #[expect(clippy::cast_possible_truncation, reason = "f32 holds every value")]
+        let float = Float32Array::from(values.map(|value| value as f32).to_vec());
+        let field = Arc::new(Field::new("d", DataType::Float64, true));
+        let decimals = [first_id, first_id + 1].map(|id| i128::from(id) * 100);
+        let decimals = Decimal128Array::from(decimals.to_vec())
+            .with_precision_and_scale(10, 2)
+            .expect("decimal");
+        RecordBatch::try_from_iter_with_nullable([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![first_id, first_id + 1])) as ArrayRef,
+                true,
+            ),
+            ("price", Arc::new(decimals) as ArrayRef, true),
+            ("f", Arc::new(float) as ArrayRef, true),
+            ("d", double(), true),
+            (
+                "s",
+                Arc::new(StructArray::from(vec![(field, double())])) as ArrayRef,
+                true,
+            ),
+        ])
+        .expect("batch")
+    }
+
+    /// Writes the rows of [`BATCHES_WITH_NAN`] as a table. `files` lists the batches of each file,
+    /// which become its row groups. With `log_statistics` the log has the bounds that writers take
+    /// from the Parquet footer, which leave `NaN` out.
+    fn write_table_with_nan(table: &Path, files: &[&[usize]], log_statistics: bool) {
+        use parquet::arrow::ArrowWriter;
+        let column = |name: &str, data_type: serde_json::Value| serde_json::json!({"name": name, "type": data_type, "nullable": true, "metadata": {}});
+        let nested =
+            serde_json::json!({"type": "struct", "fields": [column("d", "double".into())]});
+        let columns = [
+            column("id", "integer".into()),
+            column("price", "decimal(10,2)".into()),
+            column("f", "float".into()),
+            column("d", "double".into()),
+            column("s", nested),
+        ];
+        let mut actions = vec![protocol(1, 2), table_metadata(&columns, false)];
+        for (file, batches) in files.iter().enumerate() {
+            let name = format!("part-{file}.parquet");
+            let out = std::fs::File::create(table.join(&name)).expect("create parquet file");
+            let mut writer =
+                ArrowWriter::try_new(out, float_batch(0).schema(), None).expect("parquet writer");
+            for &batch in *batches {
+                writer.write(&float_batch(batch)).expect("write batch");
+                writer.flush().expect("end the row group");
+            }
+            writer.close().expect("close parquet file");
+            let size = std::fs::metadata(table.join(&name))
+                .expect("parquet file")
+                .len();
+            let mut add = add_file(&name, size);
+            if log_statistics {
+                let values = || batches.iter().flat_map(|&batch| BATCHES_WITH_NAN[batch]);
+                let numbers = || values().filter(|value| !value.is_nan());
+                let (first, last) = (batches[0], batches[batches.len() - 1]);
+                let bounds = |id: usize, value: f64| serde_json::json!({"id": id, "price": id, "f": value, "d": value, "s": {"d": value}});
+                add["add"]["stats"] = serde_json::json!({
+                    "numRecords": values().count(),
+                    "minValues": bounds(first * 2, numbers().fold(f64::INFINITY, f64::min)),
+                    "maxValues": bounds(last * 2 + 1, numbers().fold(f64::NEG_INFINITY, f64::max)),
+                    "nullCount": {"id": 0, "price": 0, "f": 0, "d": 0, "s": {"d": 0}},
+                })
+                .to_string()
+                .into();
+            }
+            actions.push(add);
+        }
+        write_commit(table, 0, &actions);
+    }
+
+    /// A context that reads its files one after another, so that a `LIMIT` query has rows to
+    /// compare the bounds of the later files with.
+    fn one_partition(provider: Arc<dyn TableProvider>) -> SessionContext {
+        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table("t", provider).expect("register table");
+        ctx
+    }
+
+    fn opened(table: &Path) -> Arc<dyn TableProvider> {
+        let path = table.to_str().expect("utf-8 path").to_string();
+        Arc::new(
+            DeltaTable::from(path, HashMap::new(), &Handle::current()).expect("open Delta table"),
+        )
+    }
+
+    fn formatted(batches: &[RecordBatch]) -> String {
+        arrow::util::pretty::pretty_format_batches(batches)
+            .expect("format rows")
+            .to_string()
+    }
+
+    /// A float column's bounds leave `NaN` out, in the Parquet footer and in the Delta log. No
+    /// query may lose a row to them: each returns what it returns over the same rows in memory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_with_nan_are_not_lost_to_bounds_that_leave_nan_out() {
+        let batches: Vec<_> = (0..BATCHES_WITH_NAN.len()).map(float_batch).collect();
+        let memory = datafusion::datasource::MemTable::try_new(batches[0].schema(), vec![batches])
+            .expect("memory table");
+        let memory = one_partition(Arc::new(memory));
+        let mut wrong = vec![];
+        let tables: [(&[&[usize]], bool); 3] = [
+            (&ONE_BATCH_PER_FILE, false),
+            (&ONE_BATCH_PER_FILE, true),
+            (&[&[0, 1, 2]], false),
+        ];
+        for (files, log_statistics) in tables {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_table_with_nan(dir.path(), files, log_statistics);
+            let delta = one_partition(opened(dir.path()));
+            for column in ["f", "d", "s['d']"] {
+                let filters = [
+                    "> 4.75",
+                    ">= 5.5",
+                    "< 2.0",
+                    "<= 2.5",
+                    "= 4.0",
+                    "= CAST('NaN' AS DOUBLE)",
+                    "<> 3.0",
+                    "BETWEEN 4.75 AND CAST('NaN' AS DOUBLE)",
+                    "IS NOT NULL",
+                ];
+                let queries = filters
+                    .iter()
+                    .flat_map(|filter| {
+                        [
+                            format!("SELECT id FROM t WHERE {column} {filter} ORDER BY id"),
+                            format!("SELECT count(*) FROM t WHERE {column} {filter}"),
+                        ]
+                    })
+                    .chain(["ASC", "DESC"].map(|direction| {
+                        format!("SELECT id FROM t ORDER BY {column} {direction} LIMIT 1")
+                    }))
+                    .chain([format!("SELECT max({column}), min({column}) FROM t")]);
+                for sql in queries {
+                    let expected = formatted(&rows(&memory, &sql).await);
+                    let actual = formatted(&rows(&delta, &sql).await);
+                    if actual != expected {
+                        wrong.push(format!(
+                            "files {files:?}, log statistics {log_statistics}: {sql}\nexpected\n{expected}\ngot\n{actual}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// The data files that the scan of `sql` reads.
+    async fn files_read(ctx: &SessionContext, sql: &str) -> Vec<String> {
+        let plan = ctx.sql(sql).await.expect("plan");
+        let plan = plan.create_physical_plan().await.expect("physical plan");
+        let mut files = vec![];
+        plan.apply(|node| {
+            if let Some(exec) = node.as_ref().downcast_ref::<DataSourceExec>()
+                && let Some(scan) =
+                    exec.data_source()
+                        .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>()
+            {
+                let groups = scan.file_groups.iter().flat_map(FileGroup::iter);
+                files.extend(groups.filter_map(|file| {
+                    let name = file.object_meta.location.filename();
+                    name.map(ToString::to_string)
+                }));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("walk plan");
+        files
+    }
+
+    /// Only a comparison with a float data column gives up skipping files by the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exact_columns_still_skip_files_by_the_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_table_with_nan(dir.path(), &ONE_BATCH_PER_FILE, true);
+        let delta = one_partition(opened(dir.path()));
+        let all = ["part-0.parquet", "part-1.parquet", "part-2.parquet"];
+        for (filter, expected) in [
+            ("id > 3", &all[2..]),
+            ("price < CAST(2 AS DECIMAL(10,2))", &all[..1]),
+            ("id > 3 AND d > 4.75", &all[2..]),
+            ("d IS NULL", &[]),
+            ("d > 4.75", &all),
+            ("id > 3 OR d > 4.75", &all),
+            (
+                "(id < 4 AND d > 4.75) OR id = 0",
+                &["part-0.parquet", "part-1.parquet"],
+            ),
+        ] {
+            let mut files = files_read(&delta, &format!("SELECT id FROM t WHERE {filter}")).await;
+            files.sort();
+            assert_eq!(files, expected, "{filter}");
+        }
+    }
+
+    /// The values of a partition column are exact, those of a float column too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_float_partition_column_still_skips_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let double =
+            serde_json::json!({"name": "p", "type": "double", "nullable": true, "metadata": {}});
+        let mut metadata = table_metadata(&[int_column("id", None, true), double], false);
+        metadata["metaData"]["partitionColumns"] = serde_json::json!(["p"]);
+        let mut actions = vec![protocol(1, 2), metadata];
+        for (id, value) in [(0, "1.5"), (1, "NaN"), (2, "7.0")] {
+            let name = format!("part-{id}.parquet");
+            let size = write_i32_file(&dir.path().join(&name), &[("id", vec![Some(id)])]);
+            let mut add = add_file(&name, size);
+            add["add"]["partitionValues"] = serde_json::json!({"p": value});
+            actions.push(add);
+        }
+        write_commit(dir.path(), 0, &actions);
+        let delta = one_partition(opened(dir.path()));
+        for (filter, expected) in [
+            ("p > 5", vec!["part-1.parquet", "part-2.parquet"]),
+            ("p < 5", vec!["part-0.parquet"]),
+            ("p = 7", vec!["part-2.parquet"]),
+            ("p = CAST('NaN' AS DOUBLE)", vec!["part-1.parquet"]),
+        ] {
+            let mut files = files_read(&delta, &format!("SELECT id FROM t WHERE {filter}")).await;
+            files.sort();
+            assert_eq!(files, expected, "{filter}");
+        }
     }
 }

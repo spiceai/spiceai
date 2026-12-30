@@ -1,0 +1,96 @@
+name: prepared-write-access
+duration: 5s
+description: >
+  An INSERT prepared in a Flight SQL session is checked against the access of
+  its table each time it runs, not only when it is prepared. While a
+  PostgreSQL dataset and an Iceberg catalog have `access: read_write`, the
+  EXECUTE stores its row and is counted as a write, and the PREPARE as a read.
+  After a reload lowers both to `access: read`, the EXECUTE of the statements
+  prepared before is refused like a new INSERT, and PostgreSQL and the Iceberg
+  table keep their rows. A dataset with the default access refuses the INSERT.
+
+sources:
+  pg: { kind: postgres }
+  ice: { kind: iceberg }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: prepared-write-access
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: [one:rw]
+  datasets:
+    - &items { from: 'postgres:public.items', name: items, access: read_write, params: '${sources.pg.params}' }
+    - &items_read { from: 'postgres:public.items', name: items_read, params: '${sources.pg.params}' }
+  catalogs:
+    - &lake { from: 'iceberg:${sources.ice.catalog}/v1/namespaces', name: lake, access: read_write, include: ['${sources.ice.namespace}.*'], params: '${sources.ice.params}' }
+
+defaults:
+  api-key: one
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec: { pg: "CREATE TABLE items (id int PRIMARY KEY, v text); INSERT INTO items VALUES (1, 'a')" }
+  - source-exec: { ice: "CREATE TABLE t (id INTEGER, v VARCHAR); INSERT INTO t VALUES (1, 'seed')" }
+  - start: {}
+  - query: SELECT id FROM lake.${sources.ice.namespace}.t
+    expect: { rows: [[1]] }
+    eventually: 30s
+
+  # A PREPARE stores its INSERT and writes nothing.
+  - mark-metrics: before
+  - query: PREPARE put_items AS INSERT INTO items (id, v) VALUES ($1, $2)
+    flight-session: one
+    expect: { rows: [] }
+    expect-empty: true
+  - query: PREPARE put_lake AS INSERT INTO lake.${sources.ice.namespace}.t VALUES ($1, $2)
+    flight-session: one
+    expect: { rows: [] }
+    expect-empty: true
+  - wait-metric: { name: query_executions, labels: { tags: cache-miss, protocol: flightsql }, increased-by: 2, since: before, timeout: 30s }
+  - wait-metric: { name: query_executions, labels: { tags: 'cache-miss,write' }, increased-at-most: 0, since: before }
+  - mark-metrics: prepared
+
+  # The EXECUTE runs it.
+  - query: EXECUTE put_items(2, 'while writable')
+    flight-session: one
+    expect: { rows: [[1]] }
+  - query: EXECUTE put_lake(2, 'while writable')
+    flight-session: one
+    expect: { rows: [[1]] }
+  - wait-metric: { name: query_executions, labels: { tags: 'cache-miss,write', protocol: flightsql }, increased-by: 2, since: prepared, timeout: 30s }
+  - wait-metric: { name: query_executions, labels: { tags: cache-miss }, increased-at-most: 0, since: prepared }
+
+  # The default access.
+  - query: PREPARE put_read AS INSERT INTO items_read (id, v) VALUES ($1, $2)
+    flight-session: one
+    expect-error: "INSERT operations are not allowed on read-only dataset 'items_read'"
+
+  # A reload lowers the dataset and the catalog to `access: read`. An INSERT
+  # of no rows shows when it has applied, without writing if it has not.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - { <<: *items, access: read }
+          - *items_read
+        catalogs:
+          - { <<: *lake, access: read }
+  - query: INSERT INTO items (id, v) SELECT 9, 'never' WHERE false
+    expect-error: "INSERT operations are not allowed on read-only dataset 'items'"
+    eventually: 30s
+  - query: INSERT INTO lake.${sources.ice.namespace}.t SELECT 9, 'never' WHERE false
+    expect-error: 'INSERT operations are not allowed on read-only'
+    eventually: 30s
+  - query: EXECUTE put_items(3, 'after withdrawal')
+    flight-session: one
+    expect-error: "INSERT operations are not allowed on read-only dataset 'items'"
+  - query: EXECUTE put_lake(3, 'after withdrawal')
+    flight-session: one
+    expect-error: 'INSERT operations are not allowed on read-only'
+  - source-query: { pg: 'SELECT id, v FROM items ORDER BY id' }
+    expect: { rows: [['1', a], ['2', while writable]] }
+  - source-query: { ice: 'SELECT id, v FROM t ORDER BY id' }
+    expect: { rows: [['1', seed], ['2', while writable]] }

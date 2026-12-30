@@ -1302,6 +1302,10 @@ impl ScalarUDFImpl for ReciprocalRankFusion {
 }
 
 impl TableFunctionImpl for ReciprocalRankFusion {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     /// Runs the fusion once for each row of a `LATERAL` input whose options read its
     /// columns. The nested search calls take literal arguments only: `DataFusion` evaluates
     /// an input-dependent argument for each row, and a search call is not an expression it
@@ -1350,6 +1354,11 @@ impl TableProvider for ReciprocalRankFusion {
         TableType::Temporary
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -1384,7 +1393,7 @@ impl TableProvider for ReciprocalRankFusion {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1441,11 +1450,9 @@ impl TableProvider for ReciprocalRankFusion {
         args: datafusion::catalog::ScanArgs<'a>,
     ) -> Result<datafusion::catalog::ScanResult> {
         let filters = args.filters().unwrap_or(&[]);
-        let projection = args.projection().map(<[usize]>::to_vec);
+        let projection = args.projection();
         let limit = args.limit();
-        let plan = self
-            .scan(state, projection.as_ref(), filters, limit)
-            .await?;
+        let plan = self.scan(state, projection, filters, limit).await?;
         Ok(datafusion::catalog::ScanResult::new(plan))
     }
 
