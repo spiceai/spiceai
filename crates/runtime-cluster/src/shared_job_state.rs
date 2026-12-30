@@ -1593,7 +1593,8 @@ mod tests {
         use std::task::Poll;
         use std::time::Duration;
 
-        use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::Int64Type;
         use arrow_flight::encode::FlightDataEncoderBuilder;
         use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
         use arrow_flight::{FlightData, Ticket};
@@ -2526,15 +2527,29 @@ mod tests {
             };
             let batches = [batch(0..10_000), batch(10_000..20_000)];
 
-            // Writes run on the runtime's only blocking thread. It is held from before the first
-            // write until the writer asks for a third batch, which never comes, so the second
-            // batch always arrives before the first write ends.
+            // Declared before the input, so that the input, which can release the held thread, is
+            // dropped first: dropping the runtime waits for its blocking thread.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .expect("a runtime with one blocking thread");
+
+            // The writer writes on the runtime's blocking pool, whose one thread takes work in order,
+            // so holding it until a third batch is asked for makes the second arrive before any write.
             let (release, held) = std::sync::mpsc::channel::<()>();
-            let (mut release, mut held) = (Some(release), Some(held));
+            let (expired, mut hold_expired) = tokio::sync::oneshot::channel();
+            let (mut release, mut hold) = (Some(release), Some((held, expired)));
             let mut arriving = batches.clone().into_iter();
             let input = stream::poll_fn(move |_| {
-                if let Some(held) = held.take() {
-                    tokio::task::spawn_blocking(move || held.recv());
+                if let Some((held, expired)) = hold.take() {
+                    tokio::task::spawn_blocking(move || {
+                        let released = held.recv_timeout(Duration::from_secs(5));
+                        if released == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                            // Fails when the test has already ended.
+                            let _ = expired.send(());
+                        }
+                    });
                 }
                 let next = arriving.next();
                 if next.is_none() {
@@ -2548,33 +2563,52 @@ mod tests {
 
             let dir = tempfile::tempdir().expect("a temporary directory for the shuffle file");
             let path = dir.path().join("data.arrow");
-            // The batches the file holds in full so far.
-            let on_disk = || -> Vec<RecordBatch> {
-                std::fs::File::open(&path)
-                    .ok()
-                    .and_then(|file| arrow_ipc::reader::StreamReader::try_new(file, None).ok())
-                    .map_or_else(Vec::new, |file| file.map_while(Result::ok).collect())
+            // The batches read back, and how the reading ended: with an error where the file still
+            // being written ends inside a message.
+            let on_disk = || {
+                let mut read = Vec::new();
+                let mut read_all = || -> Result<(), ArrowError> {
+                    let file = std::fs::File::open(&path)?;
+                    for batch in arrow_ipc::reader::StreamReader::try_new(file, None)? {
+                        read.push(batch?);
+                    }
+                    Ok(())
+                };
+                let ended = read_all();
+                (read, ended)
             };
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(1)
-                .build()
-                .expect("a runtime with one blocking thread");
+            let values = |batches: &[RecordBatch]| -> Vec<i64> {
+                let columns = batches.iter().map(|batch| batch.column(0));
+                columns
+                    .flat_map(|column| column.as_primitive::<Int64Type>().values().to_vec())
+                    .collect()
+            };
             runtime.block_on(async {
                 let write_time = Time::new();
                 let write = write_stream_to_disk(&mut input, &path, &write_time, 8, None);
                 let both_written = async {
-                    while on_disk() != batches {
+                    while on_disk().0 != batches {
                         sleep(Duration::from_millis(5)).await;
                     }
                 };
                 tokio::select! {
+                    // An expired hold means the order above was not kept, whatever is on disk.
+                    biased;
+                    Ok(()) = &mut hold_expired => {
+                        panic!("the writer did not ask for a third batch before its first write ended")
+                    }
                     _ = write => panic!("the writer ended although its input has not"),
-                    written = timeout(Duration::from_secs(10), both_written) => assert!(
-                        written.is_ok(),
-                        "the writer keeps the second batch in memory: {} of 2 batches are on disk",
-                        on_disk().len()
-                    ),
+                    written = timeout(Duration::from_secs(10), both_written) => if written.is_err() {
+                        let (read, ended) = on_disk();
+                        let (read, expected) = (values(&read), values(&batches));
+                        let wrong = read.iter().zip(&expected).position(|(read, sent)| read != sent);
+                        panic!(
+                            "both batches are not on disk while the input waits: {} of {} values, \
+                             first wrong value at {wrong:?}, reading ended with {ended:?}",
+                            read.len(),
+                            expected.len()
+                        );
+                    }
                 }
             });
         }
