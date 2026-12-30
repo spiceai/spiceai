@@ -121,6 +121,16 @@
       "group": "files-and-lakes"
     }
   ],
+  "iceberg-catalog-unanswered": [
+    {
+      "run": "iceberg-catalog-unanswered",
+      "who": "default",
+      "key": "query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'stalls' AND table_schema = 'sales'",
+      "kind": "empty",
+      "signature": "still failing after <n> attempts over <duration>: Spice returned no rows, expected 1",
+      "group": "files-and-lakes"
+    }
+  ],
   "iceberg-equality-delete-nulls": [
     {
       "run": "iceberg-equality-delete-nulls",
