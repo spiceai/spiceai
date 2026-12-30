@@ -1593,8 +1593,7 @@ mod tests {
         use std::task::Poll;
         use std::time::Duration;
 
-        use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
-        use arrow::datatypes::Int64Type;
+        use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
         use arrow_flight::encode::FlightDataEncoderBuilder;
         use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
         use arrow_flight::{FlightData, Ticket};
@@ -2535,25 +2534,22 @@ mod tests {
                 .build()
                 .expect("a runtime with one blocking thread");
 
-            // The writer writes on the runtime's blocking pool, whose one thread takes work in order,
-            // so holding it until a third batch is asked for makes the second arrive before any write.
-            let (release, held) = std::sync::mpsc::channel::<()>();
-            let (expired, mut hold_expired) = tokio::sync::oneshot::channel();
-            let (mut release, mut gate) = (Some(release), Some((held, expired)));
+            // The writer writes on Tokio's blocking pool: here one thread and the standard in-order
+            // queue. Held until a third batch is asked for, it makes the second precede any write.
+            let (third_asked, held) = std::sync::mpsc::channel::<()>();
+            let (report, outcome) = tokio::sync::oneshot::channel();
+            let mut gate = Some((held, report));
             let mut arriving = batches.clone().into_iter();
             let input = stream::poll_fn(move |_| {
-                if let Some((held, expired)) = gate.take() {
+                if let Some((held, report)) = gate.take() {
                     tokio::task::spawn_blocking(move || {
-                        let released = held.recv_timeout(Duration::from_secs(5));
-                        if released == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                            // Fails when the test has already ended.
-                            let _ = expired.send(());
-                        }
+                        report.send(held.recv_timeout(Duration::from_secs(5)))
                     });
                 }
                 let next = arriving.next();
                 if next.is_none() {
-                    drop(release.take());
+                    // Fails when the hold has expired, which it reports itself.
+                    let _ = third_asked.send(());
                     return Poll::Pending;
                 }
                 Poll::Ready(next.map(Ok))
@@ -2577,36 +2573,34 @@ mod tests {
                 let ended = read_all();
                 (read, ended)
             };
-            let values = |batches: &[RecordBatch]| -> Vec<i64> {
-                let columns = batches.iter().map(|batch| batch.column(0));
-                columns
-                    .flat_map(|column| column.as_primitive::<Int64Type>().values().to_vec())
-                    .collect()
-            };
             runtime.block_on(async {
                 let write_time = Time::new();
                 let write = write_stream_to_disk(&mut input, &path, &write_time, 8, None);
                 let both_written = async {
-                    while on_disk().0 != batches {
+                    let outcome = outcome.await.expect("the held thread reports how its hold ended");
+                    assert!(
+                        outcome.is_ok(),
+                        "the writer did not ask for a third batch within 5 s while its first \
+                         write was held"
+                    );
+                    loop {
+                        let (read, ended) = on_disk();
+                        if read == batches && ended.is_ok() {
+                            break;
+                        }
                         sleep(Duration::from_millis(5)).await;
                     }
                 };
                 tokio::select! {
-                    // An expired hold means the order above was not kept, whatever is on disk.
-                    biased;
-                    Ok(()) = &mut hold_expired => {
-                        panic!("the writer did not ask for a third batch within 5 s while its first write was held")
-                    }
                     _ = write => panic!("the writer ended although its input has not"),
                     written = timeout(Duration::from_secs(10), both_written) => if written.is_err() {
                         let (read, ended) = on_disk();
-                        let (read, expected) = (values(&read), values(&batches));
-                        let wrong = read.iter().zip(&expected).position(|(read, sent)| read != sent);
+                        let rows: Vec<_> = read.iter().map(RecordBatch::num_rows).collect();
+                        let wrong = read.iter().zip(&batches).position(|(read, sent)| read != sent);
                         panic!(
-                            "both batches are not on disk while the input waits: {} of {} values, \
-                             first wrong value at {wrong:?}, reading ended with {ended:?}",
-                            read.len(),
-                            expected.len()
+                            "both batches are not on disk while the input waits: the file holds \
+                             batches of {rows:?} rows, the first wrong one is {wrong:?}, and \
+                             reading it ended with {ended:?}"
                         );
                     }
                 }
