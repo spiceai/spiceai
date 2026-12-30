@@ -86,10 +86,12 @@ pub(super) fn changes_ducklake(plan: &LogicalPlan, catalog_list: &dyn CatalogPro
 }
 
 /// The first clause of a `CREATE SCHEMA` that a `DuckLake` catalog does not run. `DataFusion`
-/// keeps only the name and `IF NOT EXISTS` in the plan, so a `CLONE` would create an empty schema.
+/// keeps only the name and `IF NOT EXISTS` in the plan, so a `CLONE` would create an empty schema
+/// and an `OR REPLACE` would replace nothing.
 pub(super) fn unsupported_schema_clause(statement: &SqlStatement) -> Option<&'static str> {
     let SqlStatement::CreateSchema {
         schema_name,
+        or_replace,
         if_not_exists: _,
         with,
         options,
@@ -100,6 +102,7 @@ pub(super) fn unsupported_schema_clause(statement: &SqlStatement) -> Option<&'st
         return None;
     };
     [
+        (*or_replace, "`OR REPLACE`"),
         (clone.is_some(), "`CLONE`"),
         (with.is_some(), "`WITH (...)`"),
         (options.is_some(), "`OPTIONS (...)`"),

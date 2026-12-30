@@ -158,6 +158,8 @@ steps:
   - query: CREATE SCHEMA IF NOT EXISTS rw.analytics
     expect: { rows: [["Schema 'rw.analytics' already exists"]] }
   # A clause the lake would not get is refused, and no schema is created.
+  - query: CREATE OR REPLACE SCHEMA rw.analytics
+    expect-error: "Failed to create schema 'rw.analytics' (ducklake): `OR REPLACE` is not supported in a DuckLake catalog"
   - query: CREATE SCHEMA rw.copied CLONE rw.analytics
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `CLONE` is not supported in a DuckLake catalog"
   - query: CREATE SCHEMA rw.copied WITH (location = 's3://elsewhere/')

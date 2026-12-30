@@ -22,23 +22,25 @@ use chrono::DateTime;
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::TimeUnit;
 use datafusion::common::Result;
-use datafusion::logical_expr::{Expr, SortExpr};
+use datafusion::logical_expr::{Expr, Operator, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{
-    CharacterLengthStyle, DateFieldExtractStyle, DefaultDialect, Dialect, DistinctFromStyle,
-    FloatLiteralStyle, IntervalStyle, ScalarFnToSqlHandler,
+    CharacterLengthStyle, DateFieldExtractStyle, Dialect, DistinctFromStyle, FloatLiteralStyle,
+    IntervalStyle, ScalarFnToSqlHandler,
 };
+use datafusion_table_providers::sql::sql_provider_datafusion::UnknownEngineDialect;
 
-/// [`DefaultDialect`] with `ClickHouse`'s integer division.
+/// [`UnknownEngineDialect`] with `ClickHouse`'s integer division. `ClickHouse` 24.8 has no
+/// `= ANY` or `<> ALL` over an array, which that dialect refuses.
 pub(crate) struct ClickHouseDialect {
-    inner: DefaultDialect,
+    inner: UnknownEngineDialect,
 }
 
 impl ClickHouseDialect {
     pub(crate) fn new() -> Self {
         Self {
-            inner: DefaultDialect {},
+            inner: UnknownEngineDialect {},
         }
     }
 }
@@ -46,7 +48,7 @@ impl ClickHouseDialect {
 /// Every `Dialect` method is forwarded explicitly, and the lint keeps it that way.
 ///
 /// An unlisted method falls back to the *trait default* rather than
-/// [`DefaultDialect`]'s rendering, with no error anywhere. Denying
+/// [`UnknownEngineDialect`]'s rendering, with no error anywhere. Denying
 /// `missing_trait_methods` turns that into a compile failure instead.
 #[deny(clippy::missing_trait_methods)]
 impl Dialect for ClickHouseDialect {
@@ -215,6 +217,25 @@ impl Dialect for ClickHouseDialect {
         self.inner.string_concat_to_sql(lhs, rhs)
     }
 
+    fn is_datafusion(&self) -> bool {
+        self.inner.is_datafusion()
+    }
+
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        self.inner.array_function_is_equivalent(func_name, args)
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        self.inner.supports_any_over_nested_arrays()
+    }
+
+    fn binary_operator_to_sql(
+        &self,
+        op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        self.inner.binary_operator_to_sql(op)
+    }
+
     fn requires_explicit_comparison_coercion(&self) -> bool {
         self.inner.requires_explicit_comparison_coercion()
     }
@@ -381,6 +402,29 @@ mod tests {
                 other => panic!("not a string literal: {other:?}"),
             },
             other => panic!("not a literal: {other:?}"),
+        }
+    }
+
+    /// The offset is in the text, and the type names no zone.
+    #[test]
+    fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
+        let dialect = ClickHouseDialect::new();
+        let unparser = Unparser::new(&dialect);
+        for (value, text) in [
+            (
+                ScalarValue::TimestampSecond(Some(1_757_934_000), Some("+00:00".into())),
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
+            ),
+            (
+                ScalarValue::TimestampMillisecond(Some(1_757_934_000_123), Some("+01:00".into())),
+                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP)",
+            ),
+        ] {
+            let sql = unparser
+                .expr_to_sql(&Expr::Literal(value, None))
+                .expect("unparse")
+                .to_string();
+            assert_eq!(sql, text);
         }
     }
 

@@ -75,6 +75,23 @@ impl CompactionKind {
     }
 }
 
+/// Which instance merged the files of a compaction pass. The dataset's writer
+/// commits every pass, and counts every outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RanOn {
+    Writer,
+    Replica,
+}
+
+impl RanOn {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Writer => "writer",
+            Self::Replica => "replica",
+        }
+    }
+}
+
 /// How a compaction pass ended.
 ///
 /// `NoOp` and the `Declined*` variants are deliberately distinct: a no-op ran
@@ -97,6 +114,9 @@ pub(crate) enum CompactionOutcome {
     AbortedConcurrentChange,
     /// The pass errored. The error is logged at the call site.
     Failed,
+    /// Another instance took the merge and did not return it in time, so the
+    /// writer released its inputs.
+    Expired,
     /// A staged append is mid-finalization, so files would be neither cleanly
     /// in nor out of the scan.
     DeclinedStagingInflight,
@@ -161,6 +181,7 @@ impl CompactionOutcome {
         Self::NoOp,
         Self::AbortedConcurrentChange,
         Self::Failed,
+        Self::Expired,
         Self::DeclinedStagingInflight,
         Self::DeclinedBelowTrigger,
         Self::DeclinedLockBusy,
@@ -185,6 +206,7 @@ impl CompactionOutcome {
             Self::NoOp => "no_op",
             Self::AbortedConcurrentChange => "aborted_concurrent_change",
             Self::Failed => "failed",
+            Self::Expired => "expired",
             Self::DeclinedStagingInflight => "declined_staging_inflight",
             Self::DeclinedBelowTrigger => "declined_below_trigger",
             Self::DeclinedLockBusy => "declined_lock_busy",
@@ -376,15 +398,62 @@ impl MaintenanceOutcome {
     }
 }
 
-/// Record how one compaction pass ended.
+/// Record how one compaction pass that ran on the dataset's writer ended.
 pub(crate) fn track_compaction(table: &str, kind: CompactionKind, outcome: CompactionOutcome) {
+    track_compaction_on(table, kind, outcome, RanOn::Writer);
+}
+
+/// Record how one compaction pass ended whose files `ran_on` merged.
+pub(crate) fn track_compaction_on(
+    table: &str,
+    kind: CompactionKind,
+    outcome: CompactionOutcome,
+    ran_on: RanOn,
+) {
     #[cfg(test)]
     recorded_compactions::record(table, kind, outcome);
     telemetry::cayenne::track_compaction_outcome(&[
         KeyValue::new("table", table.to_string()),
         KeyValue::new("kind", kind.as_str()),
         KeyValue::new("outcome", outcome.as_str()),
+        KeyValue::new("ran_on", ran_on.as_str()),
     ]);
+}
+
+/// Record how long a compaction pass that ran on this instance took.
+pub(crate) fn track_compaction_duration(
+    table: &str,
+    kind: CompactionKind,
+    ran_on: RanOn,
+    took: std::time::Duration,
+    completed: bool,
+) {
+    telemetry::cayenne::track_compaction_duration(
+        took,
+        &[
+            KeyValue::new("table", table.to_string()),
+            KeyValue::new("kind", kind.as_str()),
+            KeyValue::new("result", if completed { "completed" } else { "failed" }),
+            KeyValue::new("ran_on", ran_on.as_str()),
+        ],
+    );
+}
+
+/// Record the bytes a compaction pass that ran on this instance wrote.
+pub(crate) fn track_compaction_merged_bytes(
+    table: &str,
+    kind: CompactionKind,
+    ran_on: RanOn,
+    bytes: u64,
+) {
+    telemetry::cayenne::track_compaction_merged_bytes(
+        bytes,
+        &[
+            KeyValue::new("table", table.to_string()),
+            KeyValue::new("kind", kind.as_str()),
+            KeyValue::new("ran_on", ran_on.as_str()),
+        ],
+    );
 }
 
 /// Every compaction outcome this test process recorded, by table, so a test
@@ -555,6 +624,7 @@ mod tests {
                     | CompactionOutcome::NoOp
                     | CompactionOutcome::AbortedConcurrentChange
                     | CompactionOutcome::Failed
+                    | CompactionOutcome::Expired
             );
             assert_eq!(
                 is_decline,

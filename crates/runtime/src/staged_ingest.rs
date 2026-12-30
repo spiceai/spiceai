@@ -51,6 +51,8 @@ limitations under the License.
 //! have committed, and sending its rows again stores them twice unless the
 //! dataset's primary key drops them.
 
+pub(crate) mod merges;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,8 +68,8 @@ use data_accelerator_api::{
 use datafusion::common::TableReference;
 use runtime_proto::{
     PublishAlreadyCommitted, PublishCommitted, PublishConflict, PublishNotPublisher,
-    PublishOutOfOrder, PublishRefused, PublishReply, PublishRequest,
-    publish_reply::Outcome as ReplyOutcome, publish_request::Change,
+    PublishOutOfOrder, PublishRefused, PublishReply, PublishRequest, TakeMergeReply,
+    TakeMergeRequest, publish_reply::Outcome as ReplyOutcome, publish_request::Change,
     publisher_service_client::PublisherServiceClient, publisher_service_server::PublisherService,
 };
 use runtime_request_context::{AsyncMarker, RequestContext};
@@ -321,6 +323,10 @@ pub(crate) struct Publisher {
     /// One permit per KiB of declarations waiting for an `admission`
     /// permit, up to [`PUBLISHER_MAX_QUEUED_BYTES`].
     queue: tokio::sync::Semaphore,
+    /// The places of returned merges, which wait for storage and for other
+    /// maintenance: their own, so that no batch waits for them.
+    merge_admission: Arc<tokio::sync::Semaphore>,
+    merge_queue: tokio::sync::Semaphore,
 }
 
 impl Publisher {
@@ -330,6 +336,8 @@ impl Publisher {
             df,
             admission,
             queue: tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS),
+            merge_admission: Arc::new(tokio::sync::Semaphore::new(PUBLISHER_MAX_WAITING_COMMITS)),
+            merge_queue: tokio::sync::Semaphore::new(PUBLISHER_QUEUE_PERMITS),
         }
     }
 }
@@ -340,7 +348,21 @@ impl PublisherService for Publisher {
         &self,
         request: tonic::Request<PublishRequest>,
     ) -> std::result::Result<tonic::Response<PublishReply>, Status> {
-        handle_commit(&self.df, &self.admission, &self.queue, request.into_inner())
+        let request = request.into_inner();
+        let (admission, queue) = match &request.change {
+            Some(Change::ReplaceFiles(_)) => (&self.merge_admission, &self.merge_queue),
+            _ => (&self.admission, &self.queue),
+        };
+        handle_commit(&self.df, admission, queue, request)
+            .await
+            .map(tonic::Response::new)
+    }
+
+    async fn take_merge(
+        &self,
+        request: tonic::Request<TakeMergeRequest>,
+    ) -> std::result::Result<tonic::Response<TakeMergeReply>, Status> {
+        merges::hand_out(&self.df, request.into_inner())
             .await
             .map(tonic::Response::new)
     }
@@ -403,8 +425,13 @@ pub(crate) async fn handle_commit(
             request.dataset
         )));
     };
-    let (Change::StagedFiles(bytes) | Change::InlineRows(bytes)) = &change;
+    let (Change::StagedFiles(bytes) | Change::InlineRows(bytes) | Change::ReplaceFiles(bytes)) =
+        &change;
     let bytes = bytes.len();
+    let busy = || match &change {
+        Change::ReplaceFiles(_) => publisher_busy(&request.dataset, "merge", "merges"),
+        _ => publisher_busy(&request.dataset, "batch", "staged batches"),
+    };
     // Kept for the ingest runtime only while fewer than the bound are. Past
     // it the send waits its turn, starting nothing (its sender that stops
     // waiting leaves nothing behind), unless too many already wait or its
@@ -414,13 +441,13 @@ pub(crate) async fn handle_commit(
         permit
     } else {
         let Ok(_queued) = queue.try_acquire_many(queue_permits(bytes)) else {
-            return Err(publisher_busy(&request.dataset));
+            return Err(busy());
         };
         match tokio::time::timeout(PUBLISHER_QUEUE_WAIT, Arc::clone(admission).acquire_owned())
             .await
         {
             Ok(Ok(permit)) => permit,
-            Ok(Err(_)) | Err(_) => return Err(publisher_busy(&request.dataset)),
+            Ok(Err(_)) | Err(_) => return Err(busy()),
         }
     };
     // The commit decodes the declaration, rebuilds its statistics and
@@ -436,6 +463,11 @@ pub(crate) async fn handle_commit(
                 Change::StagedFiles(batch) => batch,
                 Change::InlineRows(rows) => {
                     return append_inline_rows(&df, &dataset, &rows, signal)
+                        .await
+                        .map(|outcome| (outcome, false));
+                }
+                Change::ReplaceFiles(merged) => {
+                    return merges::commit(&df, &dataset, &merged)
                         .await
                         .map(|outcome| (outcome, false));
                 }
@@ -507,9 +539,9 @@ pub(crate) async fn handle_commit(
 /// ([`PUBLISHER_MAX_QUEUED_BYTES`]) or the batch waited
 /// [`PUBLISHER_QUEUE_WAIT`]: nothing was started, and its sender, which reads
 /// it as an unknown outcome, may send it again.
-fn publisher_busy(dataset: &str) -> Status {
+fn publisher_busy(dataset: &str, sent: &str, others: &str) -> Status {
     Status::unavailable(format!(
-        "the batch of dataset '{dataset}' was not committed, as this instance already has {PUBLISHER_MAX_WAITING_COMMITS} staged batches committing and more waiting; send it again"
+        "the {sent} of dataset '{dataset}' was not committed, as this instance already has {PUBLISHER_MAX_WAITING_COMMITS} {others} committing and more waiting; send it again"
     ))
 }
 
@@ -1054,11 +1086,42 @@ async fn send_change_to(
     change: Change,
     signal: Option<OtlpSignal>,
 ) -> Result<Answer> {
-    let not_sent = |cause: String| Error::NotSent {
+    let unknown = |cause: String| Error::OutcomeUnknown {
         dataset: dataset.to_string(),
         cause,
     };
-    let unknown = |cause: String| Error::OutcomeUnknown {
+    // Connected before anything is sent: a failure here sent nothing.
+    let mut client = connect(dataset, id, url, tls).await?;
+    let request = publish_request(dataset, change, signal);
+    // From here on the batch may reach the publisher.
+    let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
+        Ok(Ok(reply)) => reply.into_inner(),
+        Ok(Err(status)) => return classify_status(&status, dataset, id).map(Answer::of),
+        Err(_) => {
+            return Err(unknown(format!(
+                "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
+            )));
+        }
+    };
+    let publisher_takes_no_rows = reply.takes_no_rows;
+    classify_reply(reply, dataset, id).map(|sent| Answer {
+        sent,
+        publisher_takes_no_rows,
+    })
+}
+
+/// A connection to `dataset`'s writer `id` at `url`, on its internal port.
+///
+/// # Errors
+///
+/// [`Error::NotSent`] when it cannot be reached the way this instance may.
+async fn connect(
+    dataset: &str,
+    id: &str,
+    url: &str,
+    tls: Option<tonic::transport::ClientTlsConfig>,
+) -> Result<PublisherServiceClient<tonic::transport::Channel>> {
+    let not_sent = |cause: String| Error::NotSent {
         dataset: dataset.to_string(),
         cause,
     };
@@ -1089,31 +1152,14 @@ async fn send_change_to(
             )));
         }
     };
-    // Connected before anything is sent: a failure here sent nothing.
     let channel = endpoint.connect().await.map_err(|e| {
         not_sent(format!(
             "connecting to its writer '{id}' at '{url}' failed: {e}"
         ))
     })?;
-    let mut client = PublisherServiceClient::new(channel)
+    Ok(PublisherServiceClient::new(channel)
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_MESSAGE_BYTES);
-    let request = publish_request(dataset, change, signal);
-    // From here on the batch may reach the publisher.
-    let reply = match tokio::time::timeout(ANSWER_TIMEOUT, client.publish(request)).await {
-        Ok(Ok(reply)) => reply.into_inner(),
-        Ok(Err(status)) => return classify_status(&status, dataset, id).map(Answer::of),
-        Err(_) => {
-            return Err(unknown(format!(
-                "its writer '{id}' did not answer within {ANSWER_TIMEOUT:?}"
-            )));
-        }
-    };
-    let publisher_takes_no_rows = reply.takes_no_rows;
-    classify_reply(reply, dataset, id).map(|sent| Answer {
-        sent,
-        publisher_takes_no_rows,
-    })
+        .max_encoding_message_size(MAX_MESSAGE_BYTES))
 }
 
 /// The request that sends `change` of `dataset`, holding `signal`'s records if any, in the
@@ -2838,6 +2884,55 @@ pub(crate) mod tests {
                 "Unable to get table: Error during planning: No table named 'ev'"
             )
         );
+    }
+
+    /// Merges that hold every place of theirs keep no batch waiting, nor the
+    /// other way round.
+    #[tokio::test]
+    async fn returned_merges_and_batches_take_no_place_of_each_other() {
+        let df =
+            Arc::new(instance(&["--allow-insecure-connections"], "nobody", "http://unused").await);
+        let publisher = Publisher::new(df);
+        let all = u32::try_from(PUBLISHER_MAX_WAITING_COMMITS).expect("a small bound");
+        let merge = || PublishRequest {
+            change: Some(Change::ReplaceFiles(Vec::new())),
+            ..commit_request()
+        };
+        let queued = u32::try_from(PUBLISHER_QUEUE_PERMITS).expect("a small bound");
+        let batches = (&publisher.admission, &publisher.queue);
+        let merges = (&publisher.merge_admission, &publisher.merge_queue);
+        for (own, other, sent, waits) in [
+            (batches, merges, commit_request(), false),
+            (batches, merges, commit_request(), true),
+            (merges, batches, merge(), false),
+            (merges, batches, merge(), true),
+        ] {
+            let _places = Arc::clone(other.0)
+                .acquire_many_owned(all)
+                .await
+                .expect("every place of the other kind");
+            let _queue = other.1.try_acquire_many(queued).expect("the whole queue");
+            let own_places = waits.then(|| {
+                Arc::clone(own.0)
+                    .try_acquire_many_owned(all)
+                    .expect("every place of its own kind")
+            });
+            let frees_a_place = async {
+                while waits && own.1.available_permits() == PUBLISHER_QUEUE_PERMITS {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                drop(own_places);
+            };
+            let (answer, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(publisher.publish(tonic::Request::new(sent)), frees_a_place)
+            })
+            .await
+            .expect("answered without a place of the other kind");
+            assert_eq!(
+                answer.expect_err("no dataset is loaded").message(),
+                "Unable to get table: Error during planning: No table named 'ev'"
+            );
+        }
     }
 
     /// A commit sent to `df` is queued on `runtime`, whose workers `release`
