@@ -154,14 +154,11 @@ jobs:
 
       - name: Download test binary from spiceio
         if: steps.setup-spiceio.outputs.endpoint != '' && github.ref != 'refs/heads/trunk'
-        env:
-          SPICEIO_ENDPOINT: ${{ steps.setup-spiceio.outputs.endpoint }}
-        run: |
-          set -euo pipefail
-          : "${SPICEIO_ENDPOINT:?spiceio endpoint is required to download the LLM integration test binary}"
-          mkdir -p ./integration_test
-          test_binary_url="${SPICEIO_ENDPOINT%/}/build/${TEST_BINARY_OBJECT_KEY}"
-          curl --fail --silent --show-error --output ./integration_test/llms_integration_test "$test_binary_url"
+        uses: $/.github/actions/download-spiceio
+        with:
+          endpoint: ${{ steps.setup-spiceio.outputs.endpoint }}
+          source: s3://build/${{ env.TEST_BINARY_OBJECT_KEY }}
+          destination: ./integration_test/llms_integration_test
 
       - name: Download test binary
         if: steps.setup-spiceio.outputs.endpoint == '' || github.ref == 'refs/heads/trunk'

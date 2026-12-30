@@ -1008,6 +1008,12 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 self.assertNotEqual(kept, self.DOC)
                 self.assertEqual(len(self.problems(text=kept)), expected)
 
+    def test_the_spiceio_action_requires_the_same_verification_as_a_store_copy(self):
+        text = re.sub(r"run: bash .github/scripts/mc_cp[^\n]*", "uses: $/.github/actions/download-spiceio", self.DOC)
+        self.assertIn("uses: $/.github/actions/download-spiceio", text)
+        self.assertEqual(len(self.problems(text=text)), 1)
+        self.assertEqual(self.problems(text=text, verify=self.verify()), [])
+
     def test_a_step_that_names_a_store_key_counts_as_a_download(self):
         download = 'bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst'
         self.assertIn(download, self.DOC)
@@ -2926,21 +2932,42 @@ class RepositoryTest(unittest.TestCase):
             obj.parent.mkdir(parents=True)
             obj.write_bytes(gzip.compress(data))
 
+            # Emulate the S3 endpoint in a local tree. Only an unsigned copy
+            # from the exact run key can deliver the bytes to the digest check.
+            aws = root / "aws"
+            aws.write_text("""#!/bin/bash
+set -eu
+[[ "$AWS_RETRY_MODE" == standard && "$AWS_MAX_ATTEMPTS" == 4 ]] || exit 1
+[[ -z "${AWS_PROFILE:-}${AWS_ACCESS_KEY_ID:-}${AWS_SECRET_ACCESS_KEY:-}${AWS_SESSION_TOKEN:-}" ]] || exit 1
+[[ "$AWS_CONFIG_FILE" == /dev/null && "$AWS_SHARED_CREDENTIALS_FILE" == /dev/null ]] || exit 1
+[[ "$1" == s3 && "$2" == cp && "$3" == "s3://$EXPECTED_KEY" ]] || exit 1
+[[ "$5" == --endpoint-url && "$6" == "$ENDPOINT" && "$7" == --no-sign-request ]] || exit 1
+cp "$EXPECTED_KEY" "$4"
+""")
+            aws.chmod(0o700)
+
             def fetch(**overrides):
                 env = dict(os.environ, RUNNER_OS="macOS", GITHUB_EVENT_NAME="merge_group", GITHUB_RUN_ID="123",
-                           CI_STORE_PREFIX=prefix, ENDPOINT=root.as_uri(), GITHUB_ACTION_PATH=str(transfer.parent),
+                           CI_STORE_PREFIX=prefix, ENDPOINT="http://127.0.0.1:8333", GITHUB_ACTION_PATH=str(transfer.parent),
+                           AWS_CLI=str(aws), EXPECTED_KEY=str(obj.relative_to(root)),
+                           AWS_PROFILE="other", AWS_ACCESS_KEY_ID="other", AWS_SECRET_ACCESS_KEY="other",
+                           AWS_SESSION_TOKEN="other",
                            RUNNER_TEMP=tmp, BINARIES="spiced", OPERATION="get", SPICED_SHA=digest)
                 return subprocess.run(["/bin/bash", str(transfer)], cwd=root, env={**env, **overrides},
                                       text=True, capture_output=True, timeout=15)
 
             for override in ({"GITHUB_EVENT_NAME": "push"}, {"CI_STORE_PREFIX": ""},
-                             {"OPERATION": "unknown"}, {"ENDPOINT": ""}, {"SPICED_SHA": ""}):
+                             {"OPERATION": "unknown"}, {"ENDPOINT": ""}, {"SPICED_SHA": ""},
+                             {"ENDPOINT": "http://127.0.0.1:8333@remote"}):
                 result = fetch(**override)
                 self.assertNotEqual(result.returncode, 0, override)
                 self.assertIn("::error::", result.stdout)
                 self.assertFalse((root / "build/spiced").exists())
             result = fetch()
             self.assertEqual((result.returncode, (root / "build/spiced").read_bytes()), (0, data))
+            result = fetch(AWS_CLI="/usr/bin/false")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual((root / "build/spiced").read_bytes(), data)
             obj.write_bytes(gzip.compress(b"replacement"))
             result = fetch()
             self.assertNotEqual(result.returncode, 0)

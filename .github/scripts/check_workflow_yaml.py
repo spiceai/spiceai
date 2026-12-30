@@ -420,6 +420,8 @@ def _script(step: dict) -> str:
 def _names_a_store_key(step: dict) -> bool:
     """Whether a step's script names one of the store's keys, read with continued lines joined or
     as written: a backslash at the end of a comment, or in another shell, continues nothing."""
+    if step.get("uses") == "$/.github/actions/download-spiceio":
+        return True
     return bool(STORE_DOWNLOAD.search(_script(step)) or STORE_DOWNLOAD.search(str(step.get("run", ""))))
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
 

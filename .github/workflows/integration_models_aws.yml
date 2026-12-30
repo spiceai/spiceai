@@ -124,14 +124,11 @@ jobs:
 
       - name: Download test archive from spiceio
         if: steps.setup-spiceio.outputs.endpoint != '' && github.ref != 'refs/heads/trunk'
-        env:
-          SPICEIO_ENDPOINT: ${{ steps.setup-spiceio.outputs.endpoint }}
-        run: |
-          set -euo pipefail
-          : "${SPICEIO_ENDPOINT:?spiceio endpoint is required to download the AI integration test archive}"
-          mkdir -p ./integration_test
-          archive_url="${SPICEIO_ENDPOINT%/}/${AI_INTEGRATION_TEST_ARCHIVE_S3_URI#s3://}"
-          curl --fail --silent --show-error --output ./integration_test/integration.tar.zst "$archive_url"
+        uses: $/.github/actions/download-spiceio
+        with:
+          endpoint: ${{ steps.setup-spiceio.outputs.endpoint }}
+          source: ${{ env.AI_INTEGRATION_TEST_ARCHIVE_S3_URI }}
+          destination: ./integration_test/integration.tar.zst
 
       - name: Download test archive
         if: steps.setup-spiceio.outputs.endpoint == '' || github.ref == 'refs/heads/trunk'
