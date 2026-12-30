@@ -2883,8 +2883,9 @@ mod tests {
             orders(&first).decline_lease().await;
             let first = registry_writer_runs.then_some(first);
             Recreated::wait_until(&orders(&second)).await;
-            assert!(
-                second.registry.ensure_accepting().await.is_err(),
+            assert_eq!(
+                second.registry.writer_generation().await,
+                None,
                 "precondition: the first instance writes the registry"
             );
 
@@ -2892,7 +2893,10 @@ mod tests {
             let stored = second.get_table("orders").await;
             if registry_writer_runs {
                 assert!(matches!(dropped, Ok(true)), "{dropped:?}");
-                assert!(stored.is_err(), "the table is dropped");
+                assert!(
+                    matches!(stored, Err(crate::CatalogError::TableNotFound { .. })),
+                    "{stored:?}"
+                );
             } else {
                 assert!(
                     matches!(
