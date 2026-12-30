@@ -608,7 +608,7 @@ async fn a_selective_read_of_a_decimal_dictionary_returns_its_rows(
     let values = source.column_by_name("money_dictionary").expect("a column");
     let ids = source.column_by_name("id").expect("an id column");
     let id = |id: i64| Scalar::new(Int64Array::from(vec![id]));
-    // Within one data block, and across the boundary of two.
+    // Twenty rows near the start, and fifty that straddle row 8,192.
     for (first, last) in [(100, 119), (8_170, 8_219)] {
         let in_range = and(&gt_eq(ids, &id(first))?, &lt_eq(ids, &id(last))?)?;
         let range = format!("id BETWEEN {first} AND {last}");
