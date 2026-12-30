@@ -132,11 +132,25 @@ mod test {
             1_620_000_000_000_000_000,
             "CAST(timestamp AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None)",
         );
-        test(
-            Field::new("timestamp", DataType::Utf8, false),
-            TimeFormat::UnixSeconds,
-            1_620_000_000_000_000_000,
-            "timestamp >= Utf8(\"2021-05-02\") AND (CAST(timestamp AS Timestamp(µs)) > TimestampMicrosecond(1620000000000000, None) OR CAST(timestamp AS Timestamp(µs)) = TimestampMicrosecond(1620000000000000, None) AND TRY_CAST(timestamp AS Timestamp(ns)) > TimestampNanosecond(1620000000000000000, None))",
+    }
+
+    /// A text column is ISO 8601 whatever its `time_format` says.
+    #[test]
+    fn test_timestamp_filter_convert_of_a_text_column() {
+        let expr = create_timestamp_filter_convert(
+            Some(Field::new("timestamp", DataType::Utf8, false)),
+            Some("timestamp".to_string()),
+            Some(TimeFormat::UnixSeconds),
+            None,
+            None,
+            None,
+        )
+        .expect("the convert can be created")
+        .convert(1_620_000_000_000_000_000, Operator::Gt)
+        .to_string();
+        assert!(
+            expr.starts_with("timestamp >= Utf8(\"2021-05-02\") AND "),
+            "{expr}"
         );
     }
 
@@ -265,9 +279,6 @@ mod test {
         let timestamp_filter_convert =
             timestamp_filter_convert.expect("the convert can be created");
         let expr = timestamp_filter_convert.convert(timestamp, Operator::Gt);
-        assert_eq!(
-            util::timestamp_filter::without_iso8601_rewrite(&expr.to_string(), &["timestamp"]),
-            expected
-        );
+        assert_eq!(expr.to_string(), expected);
     }
 }

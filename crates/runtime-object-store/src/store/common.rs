@@ -211,6 +211,7 @@ pub fn process_directory_entries_shallow(
     Ok(ListResult {
         common_prefixes,
         objects,
+        extensions: object_store::Extensions::default(),
     })
 }
 

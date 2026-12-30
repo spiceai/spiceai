@@ -171,7 +171,7 @@ The embedding `buffered(k)` depth should be driven by the same knob (or a fixed 
 
 **Measurement.**
 - The startup sampler already logs per-dataset load progress every 30s until all datasets settle (`crates/runtime/src/init/dataset.rs:214-265`) and the aggregate dispatch summary (`:198-212`) — use these plus `REFRESH_ROWS_WRITTEN`/`REFRESH_BYTES_WRITTEN` (`refresh_task.rs:973-975`) and `REFRESH_LAG_MS` (`:908`) as the primary time-to-materialized signals.
-- `testoperator` bench with an embeddings and an FTS spicepod (naming per `AGENTS.md`: `{connector}-{accelerator}-{variant}`), comparing `refresh_prefetch_depth` 0 vs 1 vs 4, asserting equal row counts and identical FTS/vector results (correctness gate) alongside wall-clock.
+- `testoperator` bench with an embeddings and an FTS spicepod (naming per `docs/dev/testing.md`: `{connector}-{accelerator}-{variant}`), comparing `refresh_prefetch_depth` 0 vs 1 vs 4, asserting equal row counts and identical FTS/vector results (correctness gate) alongside wall-clock.
 - A GitHub dataset bench measuring time-to-ready with prefetch on/off.
 
 **Rollout.** Land `PrefetchExec` + the `buffered` embed rewrite behind `refresh_prefetch_depth` defaulting to `0` (disabled). Validate correctness (FTS ordering, watermark, row counts) and memory on the benches above. Flip the default to `1` once green. Consider `2–4` as a later default only after the memory profile on wide embedded datasets is characterized. The FTS commit-once change (§5) should land first or together, since it is what makes deeper prefetch worthwhile.

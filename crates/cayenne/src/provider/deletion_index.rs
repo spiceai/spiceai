@@ -552,8 +552,7 @@ where
     }
 
     /// All effective entries, each key once with its fully-fused (all-runs +
-    /// active) value. O(N) into a temp map — used by listing-time consumers that
-    /// scan every entry anyway (e.g. `tombstone_exclusion_filter`).
+    /// active) value. O(N) into a temp map, so not for a scan's planning.
     fn iter_entries(&self) -> impl Iterator<Item = (K, TombstoneEntry)> {
         let mut fused: HashMap<K, TombstoneEntry, S> =
             HashMap::with_capacity_and_hasher(self.entry_count, S::default());
@@ -582,6 +581,23 @@ where
             (run.max_delete_seq != SEQUENCE_ABSENT && run.max_delete_seq <= seq)
                 || run.map.values().any(at_or_below)
         }) || self.active.iter().any(|(_, entry)| at_or_below(entry))
+    }
+
+    /// Whether a tier holds a deletion above `after` and at or below `through`,
+    /// read from each tier's own entries as [`Self::holds_delete_at_or_below`]
+    /// does, so it errs toward `true` too. A frozen run whose newest deletion is
+    /// at or below `after` is not walked.
+    fn holds_delete_between(&self, after: i64, through: i64) -> bool {
+        let between = |entry: &TombstoneEntry| {
+            entry.delete_seq != SEQUENCE_ABSENT
+                && entry.delete_seq > after
+                && entry.delete_seq <= through
+        };
+        self.runs.iter().any(|run| {
+            run.max_delete_seq != SEQUENCE_ABSENT
+                && run.max_delete_seq > after
+                && (run.max_delete_seq <= through || run.map.values().any(between))
+        }) || self.active.iter().any(|(_, entry)| between(entry))
     }
 
     /// Core of the extend methods. Distinct-key counters and the bloom/range are
@@ -840,9 +856,8 @@ where
     ///   can — every surviving delete of its key is newer — so it decides no probe
     ///   and is cleared, as the durable insert records at or below a fenced
     ///   rewrite's cutoff are. Kept, such entries would accumulate one per key ever
-    ///   upserted: every scan's tombstone pushdown walks them and the index's
-    ///   memory reservation holds them. An entry left with neither side is dropped
-    ///   entirely.
+    ///   upserted, all held in the index's memory reservation. An entry left with
+    ///   neither side is dropped entirely.
     ///
     /// ## Why a single consolidated base run (no per-run tag surgery)
     ///
@@ -1319,6 +1334,13 @@ impl DeletionIndex {
         self.core.holds_delete_at_or_below(seq)
     }
 
+    /// Whether this index may hold a deletion above `after` and at or below
+    /// `through`: erring toward `true`, without fusing the tiers or allocating.
+    #[must_use]
+    pub fn holds_delete_between(&self, after: i64, through: i64) -> bool {
+        self.core.holds_delete_between(after, through)
+    }
+
     /// Closed `[min,max]` of all **deleted** PK values in this index, or `None`
     /// when no key has a recorded deletion (`delete_len() == 0`).
     ///
@@ -1764,6 +1786,13 @@ impl KeyDeletionIndex {
     #[must_use]
     pub fn holds_delete_at_or_below(&self, seq: i64) -> bool {
         self.core.holds_delete_at_or_below(seq)
+    }
+
+    /// Whether this index may hold a deletion above `after` and at or below
+    /// `through`: erring toward `true`, without fusing the tiers or allocating.
+    #[must_use]
+    pub fn holds_delete_between(&self, after: i64, through: i64) -> bool {
+        self.core.holds_delete_between(after, through)
     }
 
     // NOTE: there is deliberately NO `deleted_key_range()` here. The core's

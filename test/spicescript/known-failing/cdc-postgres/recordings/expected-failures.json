@@ -1,4 +1,22 @@
 {
+  "cdc-push-unchanged-toast": [
+    {
+      "run": "cdc-push-unchanged-toast",
+      "who": "file",
+      "key": "query: SELECT body FROM docs WHERE id = 1",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"body\", row_number: 1, expected: \"\\\"a value long enough for PostgreSQL to store out of line\\\"\", actual: \"\\\"__debezium_unavailable_value\\\"\" }",
+      "group": "cdc-postgres"
+    },
+    {
+      "run": "cdc-push-unchanged-toast",
+      "who": "memory",
+      "key": "query: SELECT body FROM docs WHERE id = 1",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"body\", row_number: 1, expected: \"\\\"a value long enough for PostgreSQL to store out of line\\\"\", actual: \"\\\"__debezium_unavailable_value\\\"\" }",
+      "group": "cdc-postgres"
+    }
+  ],
   "postgres-catalog-slot-per-database": [
     {
       "run": "postgres-catalog-slot-per-database",

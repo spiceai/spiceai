@@ -1270,6 +1270,11 @@ impl MemoryPool for QueryPool {
         self.held.fetch_sub(shrink, Ordering::AcqRel);
     }
 
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        // The query holds as much as before.
+        self.shared.transfer(from, to, bytes);
+    }
+
     fn try_grow(
         &self,
         reservation: &MemoryReservation,
@@ -1584,6 +1589,38 @@ mod tests {
         retry
             .try_grow(1024)
             .expect("the retry gets the whole pool once the attempt released it");
+    }
+
+    /// Memory that a sort hands over to its merge is charged to the shared pool once,
+    /// and the shared pool learns its new owner.
+    #[test]
+    fn a_transfer_is_charged_to_the_shared_pool_once() {
+        use datafusion::execution::memory_pool::{FairSpillPool, PeakRecordingPool};
+
+        let recording = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(100))));
+        let recording_pool = Arc::clone(&recording) as Arc<dyn MemoryPool>;
+        let query = Arc::new(QueryPool::new(Arc::clone(&recording_pool)));
+        let pool = Arc::clone(&query) as Arc<dyn MemoryPool>;
+        let run = MemoryConsumer::new("run")
+            .with_can_spill(true)
+            .register(&pool);
+        let merge = MemoryConsumer::new("merge").register(&pool);
+        run.try_grow(60).expect("60 of 100");
+
+        pool.transfer(&run, &merge, 60);
+        // The merge cannot spill, which leaves 40 for all consumers that can.
+        let other = MemoryConsumer::new("other")
+            .with_can_spill(true)
+            .register(&recording_pool);
+        let refused = other.try_grow(41).is_err();
+        pool.transfer(&merge, &run, 60);
+
+        assert_eq!(recording.peak_reserved(), 60);
+        assert_eq!(query.held.load(Ordering::Acquire), 60);
+        assert!(
+            refused,
+            "the shared pool still counts the bytes as the run's"
+        );
     }
 
     fn int_bound(value: Option<&ScalarValue>) -> Option<i64> {
