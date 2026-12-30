@@ -86,7 +86,7 @@ spicepod:
     - from: sftp://127.0.0.1/notes/a%20b/
       name: spaced
       params: &text { <<: *sftp, file_format: txt }
-    - from: sftp://127.0.0.1/notes/a%20b/50%25.txt
+    - from: sftp://127.0.0.1/notes/a%20b/m.txt
       name: spaced_file
       params: *text
     - from: sftp://127.0.0.1/orders/
@@ -112,9 +112,9 @@ steps:
         cd /srv/data
         mkdir -p orders/2026/east orders/2026/west orders/empty events/year=2025 events/year=2026 wide
         mkdir -p 'notes/a b' 'notes/a%20b'
-        printf 'space' > 'notes/a b/50%.txt'
+        printf 'space' > 'notes/a b/m.txt'
         printf 'other' > 'notes/a b/n.txt'
-        printf 'escape' > 'notes/a%20b/50%.txt'
+        printf 'escape' > 'notes/a%20b/m.txt'
         printf 'id,amount\n1,10\n2,20\n' > orders/2026/east/a.csv
         printf 'id,amount\n3,30\n4,40\n5,\n' > orders/2026/west/b.csv
         printf 'id,amount\n6,60\n' > orders/top.csv

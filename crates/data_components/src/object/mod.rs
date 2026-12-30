@@ -14,12 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 pub mod filter;
 pub mod metadata;
 pub mod text;
 
+use futures::{StreamExt, future, stream::BoxStream};
 use object_store::{ObjectMeta, ObjectStore, path::Path};
 use regex::Regex;
 use snafu::ResultExt;
@@ -68,6 +69,28 @@ impl ObjectStoreContext {
 
     pub(crate) fn list_prefix(&self) -> Option<Path> {
         self.prefix.as_deref().map(object_path)
+    }
+
+    /// The objects a scan reads.
+    fn list(&self) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.select(self.store.list(self.list_prefix().as_ref()))
+    }
+
+    /// The objects of `listed` that a scan reads. S3 lists the folder marker `a.txt/` as `a.txt`,
+    /// after an object of that name, so a location that comes again is left out.
+    fn select(
+        &self,
+        listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let ctx = self.clone();
+        let mut seen = HashSet::new();
+        listed
+            .filter(move |meta| {
+                future::ready(meta.as_ref().map_or(true, |meta| {
+                    ctx.in_scan(meta) && seen.insert(meta.location.clone())
+                }))
+            })
+            .boxed()
     }
 
     fn in_scan(&self, meta: &ObjectMeta) -> bool {
@@ -128,7 +151,12 @@ fn parse_prefix_and_selection(
             .strip_suffix(filename.as_ref())
             .unwrap_or_default()
             .to_string();
-        return Ok((folder, Selection::Object(object_path(&prefix))));
+        // The FTP and SFTP stores percent-encode the names they list.
+        let file = match url.scheme() {
+            "ftp" | "sftp" => Path::from(prefix.as_str()),
+            _ => object_path(&prefix),
+        };
+        return Ok((folder, Selection::Object(file)));
     }
     let Some(extension) = extension else {
         return Ok((prefix, Selection::All));
@@ -184,7 +212,7 @@ mod tests {
         );
         assert_eq!(
             select("sftp://host/a%20b/50%25.txt", None),
-            expected("a b/", "object a b/50%.txt")
+            expected("a b/", "object a b/50%25.txt")
         );
         assert_eq!(select("sftp://host//a//b/", None), expected("a/b", "all"));
         assert_eq!(
@@ -222,40 +250,49 @@ mod tests {
             let ctx = ObjectStoreContext::try_new(Arc::clone(&store), &url, Some(".txt".into()))
                 .expect("parses");
             let found: Vec<String> = ctx
-                .store
-                .list(ctx.list_prefix().as_ref())
-                .try_collect::<Vec<_>>()
+                .list()
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect()
                 .await
-                .expect("lists")
-                .into_iter()
-                .filter(|meta| ctx.in_scan(meta))
-                .map(|meta| meta.location.to_string())
-                .collect();
+                .expect("lists");
             assert_eq!(found, [expected], "{url}");
         }
     }
 
-    #[test]
-    fn leaves_out_the_marker_of_the_folder() {
+    #[tokio::test]
+    async fn leaves_out_folder_markers() {
         use super::*;
+        use futures::TryStreamExt;
 
-        let in_scan = |url: &str, location: &str| {
-            let url = Url::parse(url).expect("valid url");
+        // S3 lists the key `a.txt/` as `a.txt`.
+        let meta = |key: &str| ObjectMeta {
+            location: Path::parse(key).expect("a valid path"),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: if key.ends_with('/') { 0 } else { 7 },
+            e_tag: None,
+            version: None,
+        };
+        for (url, keys, expected) in [
+            (
+                "s3://bucket/a.txt/",
+                &["a.txt/", "a.txt/b.txt", "a.txt/b.txt/"][..],
+                "a.txt/b.txt",
+            ),
+            ("s3://bucket/d/n.txt", &["d/n.txt", "d/n.txt/"], "d/n.txt"),
+            ("s3://bucket/d/", &["d/", "d/n.txt", "d/n.txt/"], "d/n.txt"),
+        ] {
             let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let listed: Vec<_> = keys.iter().map(|key| Ok(meta(key))).collect();
+            let url = Url::parse(url).expect("valid url");
             let ctx =
                 ObjectStoreContext::try_new(store, &url, Some(".txt".into())).expect("parses");
-            ctx.in_scan(&ObjectMeta {
-                location: Path::parse(location).expect("a valid path"),
-                last_modified: chrono::DateTime::UNIX_EPOCH,
-                size: 0,
-                e_tag: None,
-                version: None,
-            })
-        };
-        // S3 lists the key `a.txt/` as `a.txt`.
-        assert!(!in_scan("s3://bucket/a.txt/", "a.txt"));
-        assert!(in_scan("s3://bucket/a.txt/", "a.txt/a.txt"));
-        assert!(in_scan("s3://bucket/a.txt", "a.txt"));
+            let found: Vec<_> = ctx
+                .select(futures::stream::iter(listed).boxed())
+                .try_collect()
+                .await
+                .expect("lists");
+            assert_eq!(found, [meta(expected)], "{url}");
+        }
     }
 
     #[test]

@@ -338,16 +338,12 @@ fn to_sendable_stream(
     limit: Option<usize>,
 ) -> impl Stream<Item = DataFusionResult<RecordBatch>> + 'static {
     stream! {
-        let mut object_stream = ctx.store.list(ctx.list_prefix().as_ref());
+        let mut object_stream = ctx.list();
         let mut count = 0;
 
         while let Some(item) = object_stream.next().await {
             match item {
                 Ok(object_meta) => {
-
-                    if !ctx.in_scan(&object_meta) {
-                    continue;
-                    }
                     let batch = ObjectStoreMetadataTable::to_record_batch(&[object_meta]).and_then(
                         |batch| match &projection {
                             Some(columns) => batch.project(columns),

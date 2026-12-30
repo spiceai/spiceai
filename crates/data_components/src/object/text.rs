@@ -117,11 +117,7 @@ impl ObjectStoreTextTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Vec<ObjectMeta>> {
-        let mut object_stream = self
-            .ctx
-            .store
-            .list(self.ctx.list_prefix().as_ref())
-            .chunks(128);
+        let mut object_stream = self.ctx.list().chunks(128);
 
         let mut all_metas = Vec::new();
 
@@ -135,11 +131,7 @@ impl ObjectStoreTextTable {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| DataFusionError::Execution(format!("{e}")))?;
 
-            let filtered = filter_object_meta(filters, &metas)?
-                .into_iter()
-                .filter(|meta| self.ctx.in_scan(meta))
-                .collect::<Vec<_>>();
-            all_metas.extend(filtered);
+            all_metas.extend(filter_object_meta(filters, &metas)?);
         }
 
         Ok(all_metas)
