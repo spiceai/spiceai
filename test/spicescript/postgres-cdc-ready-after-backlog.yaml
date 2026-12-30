@@ -42,10 +42,10 @@ steps:
   - kill-spiced: {}
   - source-exec: { src: CALL change(20000) }
   - sleep: 3s
-  - start: {}
+  - start: { ready-timeout: 10s }
   - query: SELECT * FROM kv
   - stop: {}
   - source-exec: { src: CALL change(20000) }
   - sleep: 3s
-  - start: {}
+  - start: { ready-timeout: 10s }
   - query: SELECT * FROM kv

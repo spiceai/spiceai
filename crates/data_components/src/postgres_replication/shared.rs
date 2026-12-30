@@ -1926,6 +1926,9 @@ struct SharedSource {
     members: Mutex<HashMap<MemberKey, Arc<MemberHandle>>>,
     ack: Arc<AckTable>,
     pump_started: AtomicBool,
+    /// The source's WAL position as read when the last member joined, for the
+    /// next connection of the pump to catch up with (see [`CatchUp`]).
+    joined_head: Mutex<Option<SourceHead>>,
     /// Asks the pump to drop its connection and reconnect from the current
     /// shared flush LSN — set when a member joins an already-running pump so
     /// Postgres re-sends `Relation` messages (and replays held WAL on rejoin).
@@ -1988,6 +1991,7 @@ impl SharedSource {
             members: Mutex::new(HashMap::new()),
             ack: Arc::new(AckTable::default()),
             pump_started: AtomicBool::new(false),
+            joined_head: Mutex::new(None),
             restart_requested: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             watermark_notify: Arc::new(Notify::new()),
@@ -2012,6 +2016,15 @@ impl SharedSource {
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect()
+    }
+
+    /// The smallest `pg_replication_ready_lag` of the members.
+    fn least_ready_lag(&self) -> std::time::Duration {
+        lock(&self.members)
+            .values()
+            .map(|member| member.ready_lag)
+            .min()
+            .unwrap_or(self.params.ready_lag)
     }
 
     fn live_member_count(&self) -> usize {
@@ -2566,6 +2579,7 @@ async fn attach_member(
     }
 
     // Slot + publication DDL (idempotent, retried on transient errors).
+    let setup_started = std::time::Instant::now();
     let setup = slot::setup_shared_member(
         &source.params,
         &schema_name,
@@ -2574,6 +2588,7 @@ async fn attach_member(
     )
     .await?;
     apply_slot_setup(source, &setup, &metrics).await;
+    *lock(&source.joined_head) = Some((setup.current_wal_lsn, setup_started));
     if let (Some(previous), Some(outcome)) = (&params.previous_slot, &setup.previous_slot) {
         super::previous_slot::report(&dataset_name, previous, outcome);
     }
@@ -3555,63 +3570,70 @@ struct BoundaryMetrics {
     commit_watermark: Option<std::time::SystemTime>,
 }
 
-/// Longest wait for the source's WAL position before the read is given up and
-/// tried again at a later keepalive.
-const SOURCE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// A WAL position of the source, and the time just before it was read.
+type SourceHead = (u64, std::time::Instant);
 
-/// Whether one replication connection has caught up with the source.
+/// Longest wait for the source to accept a connection, and then to say its WAL
+/// position, before the read is given up and tried again at a later keepalive.
+const SOURCE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How far one replication connection is known to be behind the source.
 ///
 /// A keepalive says how far the server has read its WAL for this connection, not
 /// how much is left: the server also answers a status update in the middle of a
-/// backlog, first of all right after the connection starts. What proves that the
-/// stream has caught up is a WAL position read from the source: once the stream
-/// passes it, everything committed before that read has been delivered.
+/// backlog, first of all right after the connection starts. What bounds the lag
+/// is a WAL position read from the source: once the stream passes it, everything
+/// committed before that read has been delivered.
 #[derive(Default)]
 struct CatchUp {
-    /// The source's WAL position last read, and when.
-    head: Option<(u64, std::time::Instant)>,
-    /// When the last read was started, whether or not it succeeded.
+    /// The position the stream has yet to pass.
+    head: Option<SourceHead>,
+    /// When the position was last read, whether or not that succeeded.
     tried_at: Option<std::time::Instant>,
-    caught_up: bool,
+    /// The smallest lag proven so far on this connection.
+    lag: Option<std::time::Duration>,
 }
 
 impl CatchUp {
-    /// Whether the stream, which the server has read up to `wal_end`, has
-    /// delivered everything the source had committed less than `ready_lag` ago.
-    /// Stays `true` for the rest of the connection.
-    fn caught_up(&mut self, wal_end: u64, ready_lag: std::time::Duration) -> bool {
-        self.caught_up |= self
-            .head
-            .is_some_and(|(lsn, read_at)| wal_end >= lsn && read_at.elapsed() < ready_lag);
-        self.caught_up
+    /// Take note that the server has read its WAL up to `wal_end` and sent
+    /// everything before it.
+    fn passed(&mut self, wal_end: u64) {
+        if let Some((_, read_at)) = self.head.take_if(|(lsn, _)| wal_end >= *lsn) {
+            let lag = read_at.elapsed();
+            self.lag = Some(self.lag.map_or(lag, |least| least.min(lag)));
+        }
     }
 
-    /// Whether to read the source's position again: none is known, or the
-    /// stream has passed the one known, which was read too long ago to prove
-    /// anything. At most once per `every`.
-    fn needs_head(&self, wal_end: u64, every: std::time::Duration) -> bool {
-        !self.caught_up
-            && self.head.is_none_or(|(lsn, _)| wal_end >= lsn)
+    /// Whether the connection has been less than `ready_lag` behind the source.
+    fn within(&self, ready_lag: std::time::Duration) -> bool {
+        self.lag.is_some_and(|lag| lag < ready_lag)
+    }
+
+    /// Whether to read the source's position (again), at most once per `every`,
+    /// to prove a lag below `ready_lag`.
+    fn needs_head(&self, ready_lag: std::time::Duration, every: std::time::Duration) -> bool {
+        self.head.is_none()
+            && !self.within(ready_lag)
             && self.tried_at.is_none_or(|at| at.elapsed() >= every)
     }
 
     /// Read the source's WAL position.
     async fn read_head(&mut self, params: &ReplicationParams) {
-        self.tried_at = Some(std::time::Instant::now());
-        self.head = None;
-        let read = tokio::time::timeout(SOURCE_HEAD_TIMEOUT, slot::read_source_head(params));
-        let error = match read.await {
-            Ok(Ok(head)) => {
+        let error = match slot::read_source_head(params, SOURCE_HEAD_TIMEOUT).await {
+            Ok(Some(head)) => {
                 self.head = Some(head);
-                return;
+                None
             }
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => format!("no answer within {} s", SOURCE_HEAD_TIMEOUT.as_secs()),
+            Ok(None) => Some("the source did not answer in time".to_string()),
+            Err(error) => Some(error.to_string()),
         };
-        tracing::warn!(
-            slot = %params.slot_name,
-            "Could not read the current WAL position of the PostgreSQL source, so datasets on this replication slot that are still loading may become ready later. Retrying: {error}"
-        );
+        self.tried_at = Some(std::time::Instant::now());
+        if let Some(error) = error {
+            tracing::warn!(
+                slot = %params.slot_name,
+                "Could not read the current WAL position of the PostgreSQL source, so datasets on this replication slot that are still loading may become ready later. Retrying: {error}"
+            );
+        }
     }
 }
 
@@ -3790,11 +3812,11 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                 // member), so it covers every snapshot-complete member's gap:
                 // promote them to routable + creditable.
                 source.ack.promote_ready_members();
-                // A just-promoted member is ready on the next keepalive that finds
-                // the connection caught up (see `CatchUp`), which the client asks
-                // the server for (#15038); a heartbeat sent on the
-                // previous connection, before the member streamed, must not hold
-                // it back. Readiness follows the snapshot's publication, and the
+                // A just-promoted member is ready on the next keepalive, which the
+                // client asks the server for (#15038), once the connection has
+                // caught up (see `CatchUp`); a heartbeat sent on the previous
+                // connection, before the member streamed, must not hold it back.
+                // Readiness follows the snapshot's publication, and the
                 // accelerator does not serve a view captured before that load.
                 last_heartbeat_at = None;
                 c
@@ -3846,7 +3868,10 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
         // but never `commit`ted, so it pins this member's ack floor and the slot
         // replays it from `confirmed_flush_lsn` (applied idempotently).
         let mut eager_hold = EagerHold::default();
-        let mut catch_up = CatchUp::default();
+        let mut catch_up = CatchUp {
+            head: lock(&source.joined_head).take(),
+            ..CatchUp::default()
+        };
 
         // Reader-timing accumulators (see `BoundaryMetrics` /
         // `flush_member_metrics`): summed per decoded event, fanned out to
@@ -4133,9 +4158,13 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     should_flush = true;
                     if !txn_open {
                         source.ack.credit_idle(wal_end.0);
-                        if server_time_micros > 0
-                            && !catch_up.caught_up(wal_end.0, params.ready_lag)
-                            && catch_up.needs_head(wal_end.0, heartbeat_every)
+                        catch_up.passed(wal_end.0);
+                        // `server_time_micros` is Postgres-epoch microseconds; 0
+                        // marks a synthetic keepalive.
+                        let heartbeat_due = server_time_micros > 0
+                            && last_heartbeat_at.is_none_or(|at| at.elapsed() >= heartbeat_every);
+                        if heartbeat_due
+                            && catch_up.needs_head(source.least_ready_lag(), heartbeat_every)
                         {
                             tokio::select! {
                                 () = catch_up.read_head(&params) => {}
@@ -4143,6 +4172,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                                     continue 'recv;
                                 }
                             }
+                            catch_up.passed(wal_end.0);
                         }
                         // Idle heartbeat for lag-based readiness. Once the
                         // connection has caught up (see `CatchUp`), a streaming
@@ -4156,13 +4186,8 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                         // member can never block this fan-out and starve another
                         // member's Ready signal. Only streaming members (promoted
                         // past their snapshot) are eligible; a still-snapshotting
-                        // member has not caught up. `server_time_micros` is
-                        // Postgres-epoch microseconds; 0 marks a synthetic
-                        // keepalive, which we skip.
-                        if server_time_micros > 0
-                            && catch_up.caught_up(wal_end.0, params.ready_lag)
-                            && last_heartbeat_at.is_none_or(|at| at.elapsed() >= heartbeat_every)
-                        {
+                        // member has not caught up.
+                        if heartbeat_due && catch_up.lag.is_some() {
                             last_heartbeat_at = Some(std::time::Instant::now());
                             let heartbeat_ts_ms =
                                 client::pg_epoch_to_system_time(server_time_micros)
@@ -4170,7 +4195,9 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                                     .ok()
                                     .and_then(|d| i64::try_from(d.as_millis()).ok());
                             for (member_key, member) in source.live_members() {
-                                if !source.ack.is_streaming(&member_key) {
+                                if !source.ack.is_streaming(&member_key)
+                                    || !catch_up.within(member.ready_lag)
+                                {
                                     continue;
                                 }
                                 // A heartbeat must not overtake data still held
@@ -4947,36 +4974,44 @@ async fn deliver_commit(
 
 #[cfg(test)]
 mod tests {
-    /// A keepalive is no proof of catching up by itself: the server sends one
-    /// in the middle of a backlog. The stream has caught up once it passes a
-    /// position of the source that was read less than the ready lag ago.
+    /// A keepalive by itself says nothing about the lag, as the server sends one
+    /// in the middle of a backlog: only passing a position read from the source
+    /// does, and then for no smaller lag than the time since it was read.
     #[test]
-    fn a_connection_has_caught_up_once_it_passes_a_fresh_position_of_the_source() {
+    fn the_lag_of_a_connection_is_known_once_it_passes_a_position_of_the_source() {
         use super::CatchUp;
         use std::time::{Duration, Instant};
-        let (lag, every) = (Duration::from_mins(1), Duration::from_secs(1));
+        let (lag, every) = (Duration::from_secs(20), Duration::from_mins(1));
 
         let mut catch_up = CatchUp::default();
-        assert!(!catch_up.caught_up(100, lag), "no position of the source");
-        assert!(catch_up.needs_head(100, every));
+        catch_up.passed(100);
+        assert!(!catch_up.within(lag), "no position of the source is known");
+        assert!(catch_up.needs_head(lag, every));
 
         catch_up.head = Some((500, Instant::now()));
-        assert!(!catch_up.caught_up(499, lag), "behind the source");
-        assert!(!catch_up.needs_head(499, every), "still on its way there");
-        assert!(catch_up.caught_up(500, lag));
-        assert!(!catch_up.needs_head(500, every));
-        assert!(catch_up.caught_up(501, Duration::ZERO), "and stays so");
+        catch_up.passed(499);
+        assert!(!catch_up.within(lag), "behind the source");
+        assert!(!catch_up.needs_head(lag, every), "on its way to a position");
+        catch_up.passed(500);
+        assert!(catch_up.within(lag));
+        assert!(!catch_up.needs_head(lag, every));
 
-        // Passed, but only after a drain longer than the lag: more has been
-        // committed since, so the position is read again.
+        // Passed after a drain longer than the lag: enough for a dataset that
+        // allows a larger one, while the others need a later position.
+        let read_at = Instant::now().checked_sub(Duration::from_secs(40));
         let mut catch_up = CatchUp {
-            head: Some((500, Instant::now())),
+            head: Some((500, read_at.expect("a clock older than 40 s"))),
             ..CatchUp::default()
         };
-        assert!(!catch_up.caught_up(500, Duration::ZERO));
-        assert!(catch_up.needs_head(500, every));
+        catch_up.passed(700);
+        assert!(!catch_up.within(lag));
+        assert!(catch_up.within(Duration::from_mins(1)));
+        assert!(catch_up.needs_head(lag, every));
         catch_up.tried_at = Some(Instant::now());
-        assert!(!catch_up.needs_head(500, every), "one read at a time");
+        assert!(!catch_up.needs_head(lag, every), "not again so soon");
+        catch_up.head = Some((900, Instant::now()));
+        catch_up.passed(900);
+        assert!(catch_up.within(lag));
     }
 
     /// A dataset that leaves its slot on purpose says so, naming the dataset,
