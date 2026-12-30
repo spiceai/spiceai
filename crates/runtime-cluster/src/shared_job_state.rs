@@ -1590,6 +1590,7 @@ mod tests {
         use std::path::Path;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
         use std::time::Duration;
 
         use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
@@ -2453,11 +2454,13 @@ mod tests {
         async fn a_draining_scheduler_takes_no_new_or_recovered_job() {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let (submitter, job) = (test_state_on(Arc::clone(&store)), JobId::new("j"));
-            submitter.accept_job(&job, "test", 0).expect("accept");
+            submitter
+                .accept_job(&job, "test", 0)
+                .expect("the submitting scheduler should accept the job");
             submitter
                 .submit_job(job.clone(), &running_graph(&submitter, "s"), None)
                 .await
-                .expect("submit");
+                .expect("the running job should be saved for other schedulers");
             let cluster = Arc::new(InMemoryClusterState::default());
             let cluster = BallistaCluster::new(cluster, Arc::new(test_state_on(store)));
             let scheduler = scheduler(cluster).await;
@@ -2515,33 +2518,65 @@ mod tests {
 
         /// Rows that arrive while an earlier write is under way must not wait in memory for
         /// the next batch of a slow source.
-        #[tokio::test]
-        async fn a_shuffle_writer_writes_what_it_holds_while_its_input_waits() {
-            let rows = Int64Array::from_iter_values(0..1_000_000);
-            let batch = RecordBatch::try_from_iter([("v", Arc::new(rows) as ArrayRef)]);
-            let batch = batch.expect("batch");
-            // The second batch arrives during the write of the first, and no third ever does.
-            let input = stream::iter([Ok(batch.clone()), Ok(batch.clone())]);
-            let input = input.chain(stream::pending());
-            let mut input: SendableRecordBatchStream =
-                Box::pin(RecordBatchStreamAdapter::new(batch.schema(), input));
-
-            let dir = tempfile::tempdir().expect("dir");
-            let path = dir.path().join("data.arrow");
-            let write_time = Time::new();
-            let write = write_stream_to_disk(&mut input, &path, &write_time, 8, None);
-            let both_written = async {
-                // One million eight-byte values per batch.
-                while std::fs::metadata(&path).map_or(0, |file| file.len()) < 16_000_000 {
-                    sleep(Duration::from_millis(5)).await;
-                }
+        #[test]
+        fn a_shuffle_writer_writes_what_it_holds_while_its_input_waits() {
+            let batch = |values| {
+                let values: ArrayRef = Arc::new(Int64Array::from_iter_values(values));
+                RecordBatch::try_from_iter([("v", values)]).expect("one column makes a batch")
             };
-            tokio::select! {
-                _ = write => panic!("the input has not ended"),
-                written = timeout(Duration::from_secs(10), both_written) => {
-                    written.expect("the second batch is on disk");
+            let batches = [batch(0..10_000), batch(10_000..20_000)];
+
+            // Writes run on the runtime's only blocking thread. It is held from before the first
+            // write until the writer asks for a third batch, which never comes, so the second
+            // batch always arrives before the first write ends.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (mut release, mut held) = (Some(release), Some(held));
+            let mut arriving = batches.clone().into_iter();
+            let input = stream::poll_fn(move |_| {
+                if let Some(held) = held.take() {
+                    tokio::task::spawn_blocking(move || held.recv());
                 }
-            }
+                let next = arriving.next();
+                if next.is_none() {
+                    drop(release.take());
+                    return Poll::Pending;
+                }
+                Poll::Ready(next.map(Ok))
+            });
+            let mut input: SendableRecordBatchStream =
+                Box::pin(RecordBatchStreamAdapter::new(batches[0].schema(), input));
+
+            let dir = tempfile::tempdir().expect("a temporary directory for the shuffle file");
+            let path = dir.path().join("data.arrow");
+            // The batches the file holds in full so far.
+            let on_disk = || -> Vec<RecordBatch> {
+                std::fs::File::open(&path)
+                    .ok()
+                    .and_then(|file| arrow_ipc::reader::StreamReader::try_new(file, None).ok())
+                    .map_or_else(Vec::new, |file| file.map_while(Result::ok).collect())
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .expect("a runtime with one blocking thread");
+            runtime.block_on(async {
+                let write_time = Time::new();
+                let write = write_stream_to_disk(&mut input, &path, &write_time, 8, None);
+                let both_written = async {
+                    while on_disk() != batches {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::select! {
+                    _ = write => panic!("the writer ended although its input has not"),
+                    written = timeout(Duration::from_secs(10), both_written) => assert!(
+                        written.is_ok(),
+                        "the writer keeps the second batch in memory: {} of 2 batches are on disk",
+                        on_disk().len()
+                    ),
+                }
+            });
         }
 
         /// A later poll can start a stage whose event was lost. Until one does, the
