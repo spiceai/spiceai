@@ -67,7 +67,7 @@ steps:
         clock=1700000000
         commit() {
           clock=$((clock + 1000))
-          export GIT_AUTHOR_DATE="$clock +0000" GIT_COMMITTER_DATE="$clock +0000"
+          export GIT_AUTHOR_DATE="$((clock - 500)) +0000" GIT_COMMITTER_DATE="$clock +0000"
           "$@"
         }
         mkdir -p src bin size many .github 'docs/a b' docs/1/2/3/4/5/6/7/8/9/10/11/12
@@ -122,6 +122,8 @@ steps:
         git add README.md many
         commit git commit -q -m again
         commit git tag -a -m annotated v1
+        printf 'after v1\n' > README.md
+        commit git commit -q -a -m 'not in v1'
         git clone -q --bare . /srv/git/${sources.remote.namespace}.git
         # The files of a commit up to a size, as git lists them: mode, object, size, a tab, path.
         # The oracles below run git outside a pipeline, so a git failure fails the step.
@@ -177,7 +179,7 @@ steps:
 
   # created_at is the date of the oldest commit that holds the path. What updated_at should be is
   # an open question: https://github.com/spiceai/spiceai/issues/17891
-  - query: SELECT concat_ws(' ', CAST(CAST(created_at AS BIGINT) / 1000 AS VARCHAR), path) FROM files
+  - query: SELECT concat_ws(' ', CAST(CAST(created_at AS BIGINT) AS VARCHAR), path) FROM files
     oracle-sql: |
       set -e
       cd /srv/git/${sources.remote.namespace}.git
@@ -185,7 +187,7 @@ steps:
       git log --topo-order --format='%H %ct' v1 > /tmp/${sources.remote.namespace}.log
       while read -r commit date; do
         sh /tmp/${sources.remote.namespace}.sh "$commit" 524288 > /tmp/${sources.remote.namespace}.then
-        awk -F '\t' -v date="$date" '{ print date "\t" $2 }' /tmp/${sources.remote.namespace}.then
+        awk -F '\t' -v date="$date" '{ print date "000\t" $2 }' /tmp/${sources.remote.namespace}.then
       done < /tmp/${sources.remote.namespace}.log > /tmp/${sources.remote.namespace}.dates
       awk -F '\t' 'NR == FNR { oldest[$2] = $1; next } { print oldest[$2], $2 }' /tmp/${sources.remote.namespace}.dates /tmp/${sources.remote.namespace}.files
 
