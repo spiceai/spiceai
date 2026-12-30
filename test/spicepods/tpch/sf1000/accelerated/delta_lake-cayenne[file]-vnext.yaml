@@ -1,0 +1,52 @@
+version: v1
+kind: Spicepod
+name: delta_lake-cayenne[file]-vnext
+
+# delta_lake-cayenne[file].yaml with `runtime.params.cayenne_vnext: enabled`: every
+# Cayenne dataset uses the object-native metastore, with its state and data files
+# under the default `.spice/data`.
+runtime:
+  params:
+    cayenne_vnext: enabled
+
+datasets:
+  - from: delta_lake:s3://benchmarks/delta/tpch_sf1000/partsupp/
+    name: partsupp
+    params: &delta_lake_params
+      delta_lake_aws_access_key_id: ${secrets:S3_KEY}
+      delta_lake_aws_secret_access_key: ${secrets:S3_SECRET}
+      delta_lake_aws_session_token: ${secrets:S3_SESSION_TOKEN}
+      delta_lake_aws_endpoint: ${secrets:S3_ENDPOINT}
+      delta_lake_aws_allow_http: true
+    acceleration: &acceleration
+      enabled: true
+      engine: cayenne
+      mode: file
+  - from: delta_lake:s3://benchmarks/delta/tpch_sf1000/customer/
+    name: customer
+    params: *delta_lake_params
+    acceleration: *acceleration
+  - from: delta_lake:s3://benchmarks/delta/tpch_sf1000/lineitem/
+    name: lineitem
+    params: *delta_lake_params
+    acceleration: *acceleration
+  - from: delta_lake:s3://benchmarks/delta/tpch_sf1000/nation/
+    name: nation
+    params: *delta_lake_params
+    acceleration: *acceleration
+  - from: delta_lake:s3://benchmarks/delta/tpch_sf1000/orders/
+    name: orders
+    params: *delta_lake_params
+    acceleration: *acceleration
+  - from: delta_lake:s3://benchmarks/delta/tpch_sf1000/region/
+    name: region
+    params: *delta_lake_params
+    acceleration: *acceleration
+  - from: delta_lake:s3://benchmarks/delta/tpch_sf1000/supplier/
+    name: supplier
+    params: *delta_lake_params
+    acceleration: *acceleration
+  - from: delta_lake:s3://benchmarks/delta/tpch_sf1000/part/
+    name: part
+    params: *delta_lake_params
+    acceleration: *acceleration

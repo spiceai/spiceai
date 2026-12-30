@@ -1,0 +1,60 @@
+name: ready-allow-unhealthy-all-failed
+duration: 39s
+description: >
+  Known failing. When every dataset of the spicepod has failed to load,
+  `/v1/ready?allow_unhealthy=true` must stay 503, because the runtime has
+  nothing to serve; only a partly failed runtime reports ready with
+  `allow_unhealthy`. With every dataset in Error while its source is down,
+  it answers 200. Once the source is back and the datasets load, plain
+  `/v1/ready` is 200.
+
+sources:
+  down: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ready-allow-unhealthy-all-failed
+  datasets:
+    - from: postgres:public.r
+      name: retrying
+      params: ${sources.down.params}
+      acceleration: { enabled: true, engine: cayenne, refresh_check_interval: 2s }
+    - from: postgres:public.r
+      name: retrying_too
+      params: ${sources.down.params}
+      acceleration: { enabled: true, engine: cayenne, refresh_check_interval: 2s }
+
+defaults:
+  expect: { oracle: down }
+
+steps:
+  - source-exec:
+      down: |
+        CREATE TABLE r (id int PRIMARY KEY, v text);
+        INSERT INTO r SELECT i, 'r' || i FROM generate_series(1, 30) i;
+  - stop-source: down
+  - start: { ready: false }
+  - assert-status: { dataset: retrying, status: Error }
+    eventually: 60s
+  - assert-status: { dataset: retrying_too, status: Error }
+    eventually: 60s
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    consistently: 20s
+  # Every dataset has failed, so the runtime is not ready, even with `allow_unhealthy`.
+  - http: { path: /v1/ready, query: { allow_unhealthy: 'true' } }
+    expect: { status: 503 }
+    consistently: 20s
+
+  - start-source: down
+  - assert-status: { dataset: retrying, status: Ready }
+    eventually: 120s
+  - assert-status: { dataset: retrying_too, status: Ready }
+    eventually: 120s
+  - query: SELECT * FROM retrying
+    oracle-sql: SELECT * FROM r
+    eventually: 30s
+  - http: { path: /v1/ready }
+    expect: { status: 200 }
+    eventually: 30s

@@ -1,0 +1,127 @@
+name: schema-recreate-parameterized-types
+duration: 5s
+description: >
+  A column keeps its kind of type but changes its size, precision, scale, unit
+  or time zone at the source: a vector gains an element, a decimal's scale
+  shrinks or grows, a timestamp gains a time zone. On the next start, a full
+  refresh acceleration with `on_schema_change: drop_and_recreate`, or with
+  `mode: file_update`, is rebuilt and answers as the source does. A table whose
+  source did not change is not rebuilt, whatever its types, and neither is an
+  append acceleration, which holds rows the source no longer has.
+
+sources:
+  src: { kind: duckdb }
+
+variants:
+  drop-and-recreate: { datasets: { '*': { on_schema_change: drop_and_recreate } } }
+  file-update: { datasets: { '*': { acceleration: { mode: file_update } } } }
+  # A policy that evolves only added columns leaves these changes to `file_update`.
+  file-update-append-new-columns:
+    datasets: { '*': { on_schema_change: append_new_columns, acceleration: { mode: file_update } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: schema-recreate-parameterized-types
+  datasets:
+    - &vec
+      from: duckdb:main.vec
+      name: vec
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - { <<: *vec, from: 'duckdb:main.narrowed', name: narrowed }
+    - { <<: *vec, from: 'duckdb:main.scaled', name: scaled }
+    - { <<: *vec, from: 'duckdb:main.zoned', name: zoned }
+    - { <<: *vec, from: 'duckdb:main.same', name: same }
+    - from: duckdb:main.appended
+      name: appended
+      params: ${sources.src.params}
+      time_column: seen
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE vec (id INTEGER, v FLOAT[2]);
+        INSERT INTO vec VALUES (1, [1.0, 0.5]), (2, NULL);
+        CREATE TABLE narrowed (id INTEGER, v DECIMAL(10,4));
+        INSERT INTO narrowed VALUES (1, 1.2345), (2, NULL);
+        CREATE TABLE scaled (id INTEGER, v DECIMAL(10,2));
+        INSERT INTO scaled VALUES (1, 1.23), (2, NULL);
+        CREATE TABLE zoned (id INTEGER, v TIMESTAMP);
+        INSERT INTO zoned VALUES (1, '2026-01-02 03:04:05'), (2, NULL);
+        CREATE TABLE same (
+          id INTEGER PRIMARY KEY, ns TIMESTAMP_NS, ms TIMESTAMP_MS, s TIMESTAMP_S,
+          tz TIMESTAMPTZ, big HUGEINT, dec DECIMAL(38,10), small DECIMAL(4,1),
+          day DATE, tod TIME, txt VARCHAR NOT NULL, blb BLOB, list INTEGER[],
+          vec FLOAT[3], st STRUCT(a INTEGER, b VARCHAR), tiny UTINYINT, real FLOAT
+        );
+        INSERT INTO same VALUES (
+          1, '2026-01-02 03:04:05.123456789', '2026-01-02 03:04:05.123', '2026-01-02 03:04:05',
+          '2026-01-02 03:04:05+00', 12345678901234567890, 1.5, 2.5,
+          '2026-01-02', '03:04:05', 'é', 'ab'::BLOB, [1, NULL, 3],
+          [1.0, 2.0, 3.0], {'a': 1, 'b': 'x'}, 255, 0.5
+        );
+        CREATE TABLE appended (id INTEGER, seen TIMESTAMP, v DECIMAL(10,2));
+        INSERT INTO appended VALUES (1, '2026-01-01 00:00:00', 1.25);
+  - start: {}
+  - query: SELECT id, v[2] AS second, array_length(v) AS n FROM vec
+    expect: { rows: [[1, '0.5', 2], [2, null, null]] }
+  - query: SELECT id, CAST(v AS VARCHAR) AS v FROM narrowed
+    expect: { rows: [[1, '1.2345'], [2, null]] }
+  - query: SELECT id, CAST(v AS VARCHAR) AS v FROM scaled
+    expect: { rows: [[1, '1.23'], [2, null]] }
+  - query: SELECT id, arrow_typeof(v) AS type FROM zoned
+    expect: { rows: [[1, 'Timestamp(µs)'], [2, 'Timestamp(µs)']] }
+
+  # A restart alone serves the rows a file acceleration holds, so each table is
+  # refreshed to read the source again.
+  - stop: {}
+  - source-exec:
+      src: |
+        DROP TABLE vec;
+        CREATE TABLE vec (id INTEGER, v FLOAT[3]);
+        INSERT INTO vec VALUES (1, [1.0, 0.5, 0.25]), (2, NULL);
+        DROP TABLE narrowed;
+        CREATE TABLE narrowed (id INTEGER, v DECIMAL(10,2));
+        INSERT INTO narrowed VALUES (1, 12345678.91), (2, NULL);
+        DROP TABLE scaled;
+        CREATE TABLE scaled (id INTEGER, v DECIMAL(18,6));
+        INSERT INTO scaled VALUES (1, 1.234567), (2, NULL);
+        DROP TABLE zoned;
+        CREATE TABLE zoned (id INTEGER, v TIMESTAMPTZ);
+        INSERT INTO zoned VALUES (1, '2026-01-02 03:04:05+00'), (2, NULL);
+        DROP TABLE appended;
+        CREATE TABLE appended (id INTEGER, seen TIMESTAMP, v DECIMAL(18,6));
+        INSERT INTO appended VALUES (2, '2026-01-02 00:00:00', 2.5);
+  # Waits for every dataset: a refresh of one still being rebuilt is refused.
+  - start: {}
+  - refresh: { dataset: vec, wait: false }
+  - refresh: { dataset: narrowed, wait: false }
+  - refresh: { dataset: scaled, wait: false }
+  - refresh: { dataset: zoned, wait: false }
+  - refresh: { dataset: appended, wait: false }
+  - query: SELECT id, v[3] AS third, array_length(v) AS n FROM vec
+    expect: { rows: [[1, '0.25', 3], [2, null, null]] }
+    eventually: 5s
+  - query: SELECT id, CAST(v AS VARCHAR) AS v FROM narrowed
+    expect: { rows: [[1, '12345678.91'], [2, null]] }
+    eventually: 5s
+  - query: SELECT id, CAST(v AS VARCHAR) AS v FROM scaled
+    expect: { rows: [[1, '1.234567'], [2, null]] }
+    eventually: 5s
+  - query: SELECT id, arrow_typeof(v) AS type, date_part('hour', v AT TIME ZONE 'UTC') AS h FROM zoned
+    expect: { rows: [[1, 'Timestamp(µs, "UTC")', 3], [2, 'Timestamp(µs, "UTC")', null]] }
+    eventually: 5s
+  - query: SELECT id, big, dec, small, day, txt FROM same
+    eventually: 5s
+  # Row 1 is no longer in the source, so a rebuild would lose it.
+  - query: SELECT id FROM appended ORDER BY id
+    expect: { rows: [[1], [2]] }
+    eventually: 5s
+  # The table whose source did not change is neither reported nor rebuilt.
+  - assert-log: { lacks: 'Dataset same schema change|[Ss]chema change detected.*dataset=same' }

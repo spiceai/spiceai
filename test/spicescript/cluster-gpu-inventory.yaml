@@ -1,0 +1,28 @@
+name: cluster-gpu-inventory
+duration: 60s
+description: >
+  A scheduler with two executors. Each executor reports its GPUs to the
+  scheduler when it joins, and the scheduler logs them once per executor:
+  each GPU with its free and total memory, or that the executor has no GPU.
+  An executor added later reports its GPUs too. A host without a GPU logs
+  `no GPU` for each executor.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-gpu-inventory
+
+defaults:
+  cluster: { executors: 2, spare: 1 }
+
+steps:
+  - start: {}
+  - assert-log:
+      count:
+        "INFO .*Executor '[^']+' has (no GPU|\\d+ GPUs?: .+ \\(\\d+\\.\\d GiB free of \\d+\\.\\d GiB\\))\\.$": 2
+    eventually: 30s
+  - add-executor: {}
+  - assert-log:
+      count:
+        "INFO .*Executor '[^']+' has (no GPU|\\d+ GPUs?: .+ \\(\\d+\\.\\d GiB free of \\d+\\.\\d GiB\\))\\.$": 3
+    eventually: 30s

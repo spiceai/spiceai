@@ -1,0 +1,43 @@
+# Known failing: a GROUP BY over a dictionary-encoded Parquet column fails
+# when the answer is sent over Flight, on a server as well as through a
+# sidecar: "Dictionary replacement detected when writing IPC file format.
+# Arrow IPC files only support a single dictionary for a given field across
+# all batches." A plain projection of the same column answers.
+# Move this script to test/spicescript/ once it passes.
+name: sidecar-types-dictionary-group-by
+duration: 1s
+description: >
+  A GROUP BY over a dictionary-encoded Parquet column answers over Flight
+  with the counts the file holds, on the upstream directly and through a
+  sidecar.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sidecar-types-dictionary-group-by-upstream
+  datasets:
+    - from: 'file:${script.dir}/../../seed/sidecar-types-nested.parquet'
+      name: nested
+      params: { file_format: parquet }
+
+sidecar:
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: sidecar-types-dictionary-group-by-app
+    datasets:
+      - { from: 'spice.ai:nested', name: nested, params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' } }
+
+steps:
+  - start: {}
+  # The file's `dct` column: red, green, NULL, red, blue
+  # (seed/sidecar-types-nested.py).
+  - query: SELECT dct FROM nested
+    on: upstream
+    expect: { rows: [[red], [green], [null], [red], [blue]] }
+  # Fails on the upstream and through the sidecar.
+  - query: &grouped SELECT dct, count(*) AS n FROM nested GROUP BY dct
+    on: upstream
+    expect: { rows: [[red, '2'], [green, '1'], [blue, '1'], [null, '1']] }
+  - query: *grouped
+    expect: { rows: [[red, '2'], [green, '1'], [blue, '1'], [null, '1']] }

@@ -1,0 +1,92 @@
+name: postgres-cayenne-memory-live-schema-queries
+duration: 6s
+description: >
+  Concurrent queries keep serving during a PostgreSQL CDC column widening
+  from integer to double precision. The invariant query has the same exact
+  answer before and after; PostgreSQL supplies the final rows and types.
+sources:
+  src: { kind: postgres }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cayenne-memory-live-schema-queries
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.w
+      name: w
+      params: ${sources.src.params}
+      on_schema_change: sync_all_columns
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: changes, primary_key: id }
+defaults:
+  expect: { oracle: src }
+steps:
+  - source-exec: { src: 'CREATE TABLE w (id bigint PRIMARY KEY, k integer); INSERT INTO w VALUES (1,10),(2,20),(3,30)' }
+  - start: {}
+  - query: SELECT * FROM w
+  - explain: &read_seed_rows |
+      SELECT count(*) AS n, count(DISTINCT id) AS ids,
+             count(*) FILTER (WHERE
+               (id = 1 AND CAST(k AS DOUBLE) = 10.0) OR
+               (id = 2 AND CAST(k AS DOUBLE) = 20.0) OR
+               (id = 3 AND CAST(k AS DOUBLE) = 30.0)) AS correct,
+             max(CAST(k AS DOUBLE)) AS m
+      FROM w WHERE id <= 3
+    contains: CayenneAccelerationExec
+  - background:
+      id: scans
+      concurrency: 4
+      every: 1ms
+      query: *read_seed_rows
+      expect: { n: '3', ids: '3', correct: '3', m: '30.0' }
+  # The uncast projection also exercises logical optimization across a type
+  # change; its result schema can legitimately change between requests.
+  - background:
+      id: typed_scans
+      concurrency: 4
+      every: 1ms
+      query: SELECT id, k, arrow_typeof(k) AS t FROM w ORDER BY id
+  # ID 4 exists only after the widening. It must never be read through the
+  # former integer type or lose its fractional value during schema adaptation.
+  - background:
+      id: fractional_row
+      concurrency: 4
+      every: 1ms
+      query: |
+        SELECT count(*) FILTER (WHERE id = 4 AND
+          (arrow_typeof(k) IS DISTINCT FROM 'Float64' OR
+           CAST(k AS DOUBLE) IS DISTINCT FROM 1.5)) AS bad
+        FROM w
+      expect: { bad: '0' }
+  # These expressions keep the same answer across the change while exercising
+  # the runtime's checked arithmetic and Spark string implementations.
+  - background:
+      id: weighted_rows
+      concurrency: 4
+      every: 1ms
+      query: |
+        SELECT 100 * count(*) FILTER (WHERE id = 4 AND arrow_typeof(k) IS DISTINCT FROM 'Float64')
+             + count(*) FILTER (WHERE id = 4 AND CAST(k AS DOUBLE) IS DISTINCT FROM 1.5) AS bad
+        FROM w
+      expect: { bad: '0' }
+  - background:
+      id: formatted_row
+      concurrency: 4
+      every: 1ms
+      query: |
+        SELECT replace(COALESCE(max(CASE WHEN id = 4 THEN
+            concat(arrow_typeof(k), '|', CAST(CAST(k AS DOUBLE) AS VARCHAR))
+          END), 'Float64|1.5'), 'Float64|1.5', 'ok') AS observed
+        FROM w
+      expect: { observed: 'ok' }
+  - source-exec: { src: 'ALTER TABLE w ALTER COLUMN k TYPE double precision; INSERT INTO w VALUES (4,1.5)' }
+  - query: SELECT * FROM w
+    eventually: 30s
+  - query: SELECT arrow_typeof(k) AS kind, count(*) AS n FROM w GROUP BY arrow_typeof(k)
+    oracle-sql: SELECT 'Float64' AS kind, count(*) AS n FROM w
+    eventually: 30s
+  - stop-background: scans
+  - stop-background: typed_scans
+  - stop-background: fractional_row
+  - stop-background: weighted_rows
+  - stop-background: formatted_row

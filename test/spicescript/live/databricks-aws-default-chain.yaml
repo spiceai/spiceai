@@ -1,0 +1,55 @@
+name: databricks-aws-default-chain
+duration: 3s
+requires-env:
+  - DATABRICKS_HOST
+  - DATABRICKS_OIDC_CLIENT_ID
+  - DATABRICKS_OIDC_AUDIENCE
+  - AWS_DATABRICKS_DELTA_ACCESS_KEY_ID
+  - AWS_DATABRICKS_DELTA_SECRET_ACCESS_KEY
+  - AWS_DATABRICKS_DELTA_SESSION_TOKEN
+  - ACTIONS_ID_TOKEN_REQUEST_URL
+  - ACTIONS_ID_TOKEN_REQUEST_TOKEN
+description: >
+  A Databricks dataset (mode: delta_lake) that names no AWS credentials reads
+  its table's storage with the ones the AWS SDK's default credential chain
+  finds: here the default profile of the shared config file
+  (aws-default-chain.config), whose `credential_process` hands over the
+  Databricks Delta role's credentials, and leaves a marker file the script
+  checks for. The AWS credential environment variables are blanked, so the
+  chain cannot stop before the profile. Needs
+  what live/databricks-delta-lake.yaml needs.
+
+variants:
+  default-chain:
+    env:
+      AWS_CONFIG_FILE: '${script.dir}/aws-default-chain.config'
+      AWS_SHARED_CREDENTIALS_FILE: '${instance.dir}/no-shared-credentials'
+      # Blank counts as unset for the SDK's environment provider.
+      AWS_ACCESS_KEY_ID: ''
+      AWS_SECRET_ACCESS_KEY: ''
+      AWS_SESSION_TOKEN: ''
+      AWS_PROFILE: default
+      # The profile's credential_process touches this file, so the script can tell its
+      # credentials from any other source the chain might reach.
+      SPICESCRIPT_CREDENTIAL_PROCESS_MARKER: '${instance.dir}/credential-process-ran'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: databricks-aws-default-chain
+  datasets:
+    - from: databricks:spiceai_ci.tpch.region
+      name: region
+      params:
+        mode: delta_lake
+        databricks_endpoint: ${env:DATABRICKS_HOST}
+        databricks_client_id: ${secrets:DATABRICKS_OIDC_CLIENT_ID}
+        databricks_token_audience: ${secrets:DATABRICKS_OIDC_AUDIENCE}
+        databricks_aws_region: us-west-2
+
+steps:
+  - start: {}
+  - query: SELECT r_regionkey, r_name FROM region
+    expect:
+      rows: [['0', AFRICA], ['1', AMERICA], ['2', ASIA], ['3', EUROPE], ['4', MIDDLE EAST]]
+  - assert-files: { contains: [credential-process-ran] }

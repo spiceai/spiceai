@@ -1,0 +1,65 @@
+name: http-api-bodies
+duration: 1s
+description: >
+  `POST /v1/sql` accepts the documented JSON body `{"sql": ...}` without
+  `parameters` and with `"parameters": null`, and reads it as JSON also when
+  the content type has a charset or another letter case. `GET
+  /v1/datasets?format=csv` answers a flat CSV listing with a header and one
+  row for each dataset, the dataset in Error included.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: http-api-bodies
+  datasets:
+    - from: 'file://${sources.lake.path}/t.csv'
+      name: good
+      params: { file_format: csv }
+    - from: 'file://${sources.lake.path}/missing.parquet'
+      name: broken
+      params: { file_format: parquet }
+
+steps:
+  - source-exec:
+      lake: |
+        t.csv: "id,v\n1,a\n2,b\n"
+  - start: { ready: false }
+  - assert-status: { dataset: broken, status: Error }
+    eventually: 30s
+  - query: SELECT id, v FROM good ORDER BY id
+    expect: { rows: [['1', a], ['2', b]] }
+    eventually: 30s
+
+  # The JSON body is read as JSON for every spelling of the JSON content type.
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql":"SELECT 1 AS x"}' }
+    expect: { status: 200, json: [ { pointer: '', type: array, length: 1 }, { pointer: /0/x, equals: 1 } ] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json; charset=utf-8 }, body: '{"sql":"SELECT 1 AS x"}' }
+    expect: { status: 200, json: [ { pointer: '', type: array, length: 1 }, { pointer: /0/x, equals: 1 } ] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: Application/JSON }, body: '{"sql":"SELECT 1 AS x"}' }
+    expect: { status: 200, json: [ { pointer: '', type: array, length: 1 }, { pointer: /0/x, equals: 1 } ] }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql":"SELECT 1 AS x","parameters":null}' }
+    expect: { status: 200, json: [ { pointer: '', type: array, length: 1 }, { pointer: /0/x, equals: 1 } ] }
+  # The JSON body reads datasets as SQL text does.
+  - http: { method: POST, path: /v1/sql, headers: { content-type: application/json; charset=utf-8 }, body: '{"sql":"SELECT id, v FROM good ORDER BY id"}' }
+    expect: { status: 200, json: [ { pointer: '', type: array, length: 2 }, { pointer: /1/v, equals: b } ] }
+
+  # A flat CSV listing: the header, then one row for each dataset.
+  - http: { path: /v1/datasets, query: { format: csv } }
+    expect:
+      status: 200
+      body-matches:
+        - '(?m)^from,name,replication_enabled,acceleration_enabled,status,error,error_message,last_refresh,next_refresh,properties\.search,properties\.vector_search\r?$'
+        - '(?m)^file://[^,]*/t\.csv,good,'
+        - '(?m)^file://[^,]*/missing\.parquet,broken,'
+      body-lacks: [rust-csv, serializing maps]
+  - http: { path: /v1/datasets, query: { format: csv, status: 'true' } }
+    expect:
+      status: 200
+      body-matches:
+        - '(?m)^from,name,'
+        - '(?m)^file://[^,]*/t\.csv,good,false,false,Ready,'
+        - '(?m)^file://[^,]*/missing\.parquet,broken,false,false,Error,[^,\r\n]+,'
+      body-lacks: [rust-csv, serializing maps]

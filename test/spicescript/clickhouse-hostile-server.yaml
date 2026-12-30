@@ -1,0 +1,90 @@
+name: clickhouse-hostile-server
+duration: 10s
+description: >
+  A ClickHouse server that declares a string far longer than any packet it sends
+  (a server name of 2^62 bytes in its Hello) fails that dataset with a protocol
+  error. spiced does not try to allocate the declared size: it keeps serving
+  /health and a healthy dataset beside the failed one.
+
+sources:
+  lake: { kind: files }
+  # Answers every client hello with a Hello packet (type 0) whose server-name
+  # length is the varint 2^62, then a few bytes, and holds the connection open.
+  hostile:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [9000]
+    command:
+      - python
+      - -c
+      - |
+        import socket, threading
+        def varint(v):
+            out = bytearray()
+            while True:
+                b = v & 0x7f
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+        HELLO = varint(0) + varint(1 << 62) + b'ClickHouse'
+        def serve(conn):
+            try:
+                conn.recv(65536)
+                conn.sendall(HELLO)
+                while conn.recv(65536):
+                    pass
+            except OSError:
+                pass
+            finally:
+                conn.close()
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('0.0.0.0', 9000))
+        srv.listen(16)
+        print('listening', flush=True)
+        while True:
+            c, _ = srv.accept()
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 9000), 1).close()"
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: clickhouse-hostile-server
+  datasets:
+    - from: 'clickhouse:t'
+      name: hostile
+      params:
+        clickhouse_host: 127.0.0.1
+        clickhouse_tcp_port: '${sources.hostile.port.9000}'
+        clickhouse_user: default
+        clickhouse_pass: ''
+        clickhouse_db: default
+        clickhouse_secure: 'false'
+    - from: 'file://${sources.lake.path}/healthy/'
+      name: healthy
+      params: { file_format: parquet }
+
+steps:
+  - generate:
+      lake:
+        table: healthy
+        rows: 10
+        seed: 1
+        columns:
+          - { name: id, sequence: 1 }
+  - start: { ready: false }
+  - assert-status: { dataset: hostile, status: Error, message-contains: hostile }
+    eventually: 60s
+  # The process is alive and serves.
+  - http: { path: /health }
+    expect: { status: 200 }
+  - query: SELECT count(*) AS n, sum(id) AS s FROM healthy
+    expect: { rows: [['10', '55']] }
+  # The error names the bound the declared length broke, not a short read.
+  - assert-log:
+      contains: ['longer than the \d+-byte limit']
+      lacks: ['memory allocation of \d+ bytes failed']

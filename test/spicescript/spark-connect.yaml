@@ -1,0 +1,213 @@
+name: spark-connect
+duration: 47s
+description: >
+  Tables of a real Apache Spark Connect server answer as PostgreSQL does over
+  the same rows, for the operators and functions Spark reads differently from
+  Spice; every Spark type is read, all but the intervals and VARIANT as its
+  value; a table with no rows, a table
+  of 1,000 columns, and a join that needs none of a table's columns answer
+  right.
+
+sources:
+  spark:
+    kind: docker
+    image: apache/spark:4.3.0
+    ports: [15002]
+    env:
+      SPARK_NO_DAEMONIZE: '1'
+      INIT: |
+        CREATE TABLE e (id INT, k INT, v INT, s STRING, d DECIMAL(10,2), f DOUBLE, dt DATE) USING parquet;
+        INSERT INTO e VALUES
+          (1, 5, 2, 'a', 1.00, 100.0, DATE'2024-01-07'),
+          (2, 7, 7, 'b%c b', 2.50, 1000.0, DATE'2024-02-29'),
+          (3, -7, 2, NULL, NULL, 10.0, NULL),
+          (4, NULL, 3, 'abab', -3.25, NULL, DATE'2024-12-30'),
+          (5, 10, 4, 'Ünï xx', 10.10, 1.0, DATE'1969-12-31');
+        CREATE TABLE none (id INT, s STRING) USING parquet;
+        CREATE TABLE scalars (id INT, b BOOLEAN, i8 TINYINT, i16 SMALLINT, i64 BIGINT, f32 FLOAT, dec DECIMAL(38,10),
+          bin BINARY, ts TIMESTAMP, tsn TIMESTAMP_NTZ, c CHAR(4), vc VARCHAR(10)) USING parquet;
+        INSERT INTO scalars VALUES
+          (1, true, -128, -32768, -9223372036854775808, 1.5, 1234567890123456789012345678.0123456789, X'00FF',
+           TIMESTAMP'2024-03-01 12:34:56.123456Z', TIMESTAMP_NTZ'2024-03-01 12:34:56.123456', 'ab', 'xyz'),
+          (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        CREATE TABLE nested (id INT, a ARRAY<INT>, st STRUCT<x: INT, y: STRING>) USING parquet;
+        INSERT INTO nested VALUES (1, array(1, NULL, 3), named_struct('x', 7, 'y', 'z')), (2, NULL, NULL);
+        CREATE TABLE maps (id INT, m MAP<STRING, INT>) USING parquet;
+        INSERT INTO maps VALUES (1, map('one', 1));
+        CREATE TABLE daytime (id INT, i INTERVAL DAY TO SECOND) USING parquet;
+        INSERT INTO daytime VALUES (1, INTERVAL '1 02:03:04' DAY TO SECOND);
+        CREATE TABLE yearmonth (id INT, i INTERVAL YEAR TO MONTH) USING parquet;
+        INSERT INTO yearmonth VALUES (1, INTERVAL '1-2' YEAR TO MONTH);
+        CREATE TABLE variants (id INT, j VARIANT) USING parquet;
+        INSERT INTO variants SELECT 1, parse_json('{"a":1}');
+        CREATE TABLE `MixedCase` (`Id` INT, `Two Words` STRING) USING parquet;
+        INSERT INTO `MixedCase` VALUES (1, 'x');
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /tmp/w && cd /tmp/w
+        conf="--conf spark.sql.catalogImplementation=hive --conf spark.sql.session.timeZone=UTC --conf spark.sql.shuffle.partitions=2 --conf spark.ui.enabled=false"
+        if [ ! -f loaded ]; then
+          printf '%s\n' "$INIT" > init.sql
+          { echo "CREATE TABLE wide USING parquet AS SELECT 1 AS c0"; for i in $(seq 999); do echo ", $i AS c$i"; done; echo ";"; } >> init.sql
+          /opt/spark/bin/spark-sql $conf -f init.sql && touch loaded || exit 1
+        fi
+        exec /opt/spark/sbin/start-connect-server.sh $conf
+    ready: bash -c '</dev/tcp/127.0.0.1/15002'
+  pg: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spark-connect
+  datasets:
+    - &e
+      from: spark:default.e
+      name: e
+      params: &spark { spark_remote: 'sc://${sources.spark.host}:${sources.spark.port.15002}' }
+    - { from: 'spark:default.e', name: copy, params: *spark, acceleration: { enabled: true } }
+    - from: spark:default.e
+      name: filtered
+      params: *spark
+      acceleration: { enabled: true, refresh_sql: SELECT * FROM filtered WHERE k / v = 2 }
+    - { from: 'spark:default.none', name: nothing, params: *spark }
+    - { from: 'spark:default.scalars', name: scalars, params: *spark }
+    - { from: 'spark:default.nested', name: nested, params: *spark }
+    - { from: 'spark:default.maps', name: maps, params: *spark }
+    - { from: 'spark:default.daytime', name: daytime, params: *spark }
+    - { from: 'spark:default.yearmonth', name: yearmonth, params: *spark }
+    - { from: 'spark:default.variants', name: variants, params: *spark }
+    - { from: 'spark:default.wide', name: wide, params: *spark }
+    - { from: 'spark:default."MixedCase"', name: mixed, params: *spark }
+
+defaults:
+  expect: { oracle: pg }
+
+steps:
+  - source-exec:
+      pg: |
+        CREATE TABLE e (id int, k int, v int, s text, d numeric(10,2), f double precision, dt date);
+        INSERT INTO e VALUES
+          (1, 5, 2, 'a', 1.00, 100.0, '2024-01-07'),
+          (2, 7, 7, 'b%c b', 2.50, 1000.0, '2024-02-29'),
+          (3, -7, 2, NULL, NULL, 10.0, NULL),
+          (4, NULL, 3, 'abab', -3.25, NULL, '2024-12-30'),
+          (5, 10, 4, 'Ünï xx', 10.10, 1.0, '1969-12-31');
+        CREATE TABLE copy AS SELECT * FROM e;
+        CREATE TABLE filtered AS SELECT * FROM e WHERE k / v = 2;
+        CREATE TABLE nothing (id int, s text);
+  - start: { ready: false }
+  - query: SELECT * FROM e
+    eventually: 60s
+  - explain: SELECT id FROM e WHERE k > 5
+    contains: ['VirtualExecutionPlan name=SparkConnect']
+  # Spark still filters, groups and sorts what it evaluates as Spice does.
+  - explain: SELECT v, count(*) AS n FROM e WHERE k / 2 > 1 AND upper(s) <> 'A' GROUP BY v ORDER BY n DESC LIMIT 3
+    contains: ['VirtualExecutionPlan name=SparkConnect']
+    omits: [AggregateExec, FilterExec, SortExec]
+
+  # Operators and functions with one meaning in Spice and PostgreSQL.
+  - query: SELECT id, k / v AS q FROM e
+  - query: SELECT id FROM e WHERE k / v = 2
+  - query: SELECT * FROM filtered
+    eventually: 30s
+  - query: SELECT sum(k) / count(*) AS q FROM e
+  - query: SELECT id, k % v AS r FROM e
+  - query: SELECT id, k / 30000.0 AS q FROM e
+  # Spice's `concat` is Spark's, NULL when an argument is, as `||` is in PostgreSQL.
+  - query: SELECT id, concat(s, '-', 'x') AS c FROM e
+    oracle-sql: SELECT id, s || '-' || 'x' AS c FROM e
+  - query: SELECT id FROM e WHERE concat(s, 'x') = 'ax'
+  - query: SELECT id, s || '-x' AS c FROM e
+  - query: SELECT id, log(f) AS l FROM e
+  - query: SELECT id, ln(f) AS l FROM e
+  - query: SELECT id, substr(s, 0, 2) AS c FROM e
+  - query: SELECT id, substr(s, -1) AS c FROM e
+  - query: SELECT id, substr(s, 2, 2) AS c, substr(s, 3) AS t, left(s, 2) AS l FROM e
+  - query: SELECT id, upper(s) AS u, lower(s) AS l, character_length(s) AS n, abs(k) AS a FROM e
+  - query: SELECT id, strpos(s, 'b') AS p FROM e
+  - query: SELECT id, left(s, -1) AS c, right(s, 2) AS r FROM e
+  - query: SELECT id, initcap(s) AS c FROM e
+  - query: SELECT id, regexp_replace(s, 'b', 'X') AS c FROM e
+  - query: SELECT id, ltrim(s, 'a') AS l, rtrim(s, 'b') AS r, btrim(s, 'ab') AS b FROM e
+  - query: SELECT id, date_part('dow', dt) AS dow FROM e
+  - query: SELECT id, date_part('year', dt) AS y, date_part('month', dt) AS m, date_part('day', dt) AS d FROM e
+  - query: SELECT id, date_part('week', dt) AS w, date_part('doy', dt) AS y, date_part('quarter', dt) AS q FROM e
+  - query: SELECT id, date_trunc('month', dt) AS m FROM e
+  - query: SELECT id, date_trunc('year', dt) AS y, date_trunc('quarter', dt) AS q, date_trunc('week', dt) AS w, date_trunc('day', dt) AS d FROM e
+  # Spark answers NULL for this spelling of `quarter`.
+  - query: SELECT id FROM e WHERE date_trunc('qtr', dt) IS NULL
+    expect: { rows: [['3']] }
+  - query: SELECT id FROM e WHERE dt >= DATE '2024-01-07' + INTERVAL '1 month'
+  - query: SELECT id FROM e WHERE s LIKE 'b\%c%'
+  - query: SELECT id FROM e WHERE s ILIKE 'A%'
+  - query: SELECT id FROM e WHERE s IS DISTINCT FROM 'a'
+  - query: SELECT s FROM e ORDER BY s LIMIT 5
+  - query: SELECT id, s FROM e ORDER BY s DESC, id LIMIT 1
+  - query: SELECT id, greatest(k, v) AS g, least(k, v) AS l, coalesce(k, v) AS c, nullif(k, v) AS n FROM e
+  - query: SELECT count(*) AS n, count(k) AS k, count(DISTINCT v) AS v, sum(d) AS d, min(s) AS s, avg(k) AS a, stddev(k) AS sd FROM e
+  - query: SELECT max(d) AS d, max(s) AS s, var_samp(k) AS v FROM e
+  # Spark rounds a decimal average.
+  - explain: SELECT avg(d) AS a FROM e
+    contains: [AggregateExec, 'VirtualExecutionPlan name=SparkConnect']
+  - query: SELECT v, grouping(v) AS g, count(*) AS n FROM e GROUP BY ROLLUP (v)
+  - query: SELECT stddev(k) AS sd, sum(k) AS s FROM e WHERE id = 1
+  - query: SELECT id, CAST(k AS VARCHAR) AS t, CAST(d AS DOUBLE PRECISION) AS dd FROM e
+  - query: SELECT id, CAST(dt AS TIMESTAMP) AS t FROM e
+  - query: SELECT id, row_number() OVER (ORDER BY k NULLS LAST, id) AS n, lag(k) OVER (ORDER BY id) AS p, lead(k, 2) OVER (ORDER BY id) AS q FROM e
+  - query: SELECT id, rank() OVER (ORDER BY v) AS r, dense_rank() OVER (ORDER BY v) AS d, ntile(2) OVER (ORDER BY id) AS t FROM e
+  - query: SELECT id, sum(v) OVER (ORDER BY id) AS s, count(*) OVER (PARTITION BY v) AS n FROM e
+  - query: SELECT a.id, b.id AS other FROM e a JOIN e b ON a.v = b.v AND a.id < b.id
+  - query: SELECT id FROM e WHERE k IN (SELECT max(k) FROM e)
+  - query: SELECT id FROM e WHERE v NOT IN (2, NULL)
+    expect-empty: true
+
+  # No column of `e` is needed.
+  - query: SELECT copy.id FROM copy CROSS JOIN e
+  - query: SELECT sum(copy.id) AS n FROM e CROSS JOIN copy
+  - query: SELECT count(*) AS n FROM e
+
+  - query: SELECT * FROM nothing
+    expect-empty: true
+  - query: SELECT count(*) AS n, max(id) AS m FROM nothing
+
+  # The values written above.
+  - query: SELECT id, b, i8, i16, i64, f32, dec, encode(bin, 'hex') AS bin, c, vc FROM scalars
+    expect:
+      rows:
+        - ['1', 'true', '-128', '-32768', '-9223372036854775808', '1.5', '1234567890123456789012345678.0123456789', '00ff', 'ab  ', xyz]
+        - ['2', null, null, null, null, null, null, null, null, null]
+  - query: SELECT CAST(ts AS VARCHAR) AS ts, CAST(tsn AS VARCHAR) AS tsn FROM scalars WHERE id = 1
+    expect: { rows: [['2024-03-01T12:34:56.123456Z', '2024-03-01T12:34:56.123456']] }
+  - query: SELECT CAST(date_trunc('hour', ts) AS VARCHAR) AS h, CAST(date_trunc('minute', ts) AS VARCHAR) AS m, CAST(date_trunc('second', ts) AS VARCHAR) AS s, CAST(date_trunc('millisecond', ts) AS VARCHAR) AS ms FROM scalars WHERE id = 1
+    expect: { rows: [['2024-03-01T12:00:00Z', '2024-03-01T12:34:00Z', '2024-03-01T12:34:56Z', '2024-03-01T12:34:56.123Z']] }
+  - query: SELECT id FROM scalars WHERE tsn > CAST(tsn AS TIMESTAMP(0)) AND tsn < CAST('2024-03-01 12:34:56.123456001' AS TIMESTAMP(9))
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM e WHERE CAST(k AS DECIMAL(10,-2)) = 0 ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3'], ['5']] }
+  # Spark keeps nine digits after the point in this sum.
+  - query: SELECT CAST(dec + dec AS VARCHAR) AS twice FROM scalars WHERE id = 1
+    expect: { rows: [['2469135780246913578024691356.0246913578']] }
+  - query: SELECT CAST(ts AS BIGINT) AS us FROM scalars WHERE id = 1
+    expect: { rows: [['1709296496123456']] }
+  - query: SELECT id FROM scalars WHERE ts = TIMESTAMP '2024-03-01T12:34:56.123456Z' AND tsn = TIMESTAMP '2024-03-01T12:34:56.123456'
+    expect: { rows: [['1']] }
+  - query: SELECT id, a[1] AS a1, a[2] AS a2, st['y'] AS y FROM nested
+    expect: { rows: [['1', '1', null, z], ['2', null, null, null]] }
+  - query: SELECT id, m['one'] AS one FROM maps
+    expect: { rows: [['1', '1']] }
+  - query: SELECT id FROM daytime
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM yearmonth
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM variants
+    expect: { rows: [['1']] }
+  - query: SELECT "Id", "Two Words" FROM mixed WHERE "Two Words" = 'x'
+    expect: { rows: [['1', x]] }
+  - query: SELECT c0 + c500 + c999 AS n FROM wide
+    expect: { rows: [['1500']] }
+  - query: SELECT count(*) AS n FROM information_schema.columns WHERE table_name = 'wide'
+    expect: { rows: [['1000']] }
+  - http: { path: /v1/datasets?status=true }
+    expect: { json: [{ pointer: /*/status, equals: Ready }] }

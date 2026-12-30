@@ -1,0 +1,70 @@
+name: databricks-sql-literals
+duration: 60s
+requires-env:
+  - DATABRICKS_HOST
+  - DATABRICKS_TOKEN
+  - DATABRICKS_SQL_WAREHOUSE_ID
+description: >
+  String literals that Spice sends in SQL text to a Databricks SQL warehouse
+  (mode: sql_warehouse) reach it as the same value: a backslash, a backslash
+  before a quote, a quote, `${...}` (which Spark substitutes in SQL text), a
+  trailing backslash and a line break. Each value is appended to TPC-H
+  `n_name` in the projection and the filter, so a value read another way
+  changes the answer, its length or the matched rows, and a literal ended
+  early fails the query. Needs DATABRICKS_HOST, DATABRICKS_TOKEN and
+  DATABRICKS_SQL_WAREHOUSE_ID.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: databricks-sql-literals
+  datasets:
+    - from: databricks:spiceai_ci.tpch.nation
+      name: nation
+      params:
+        mode: sql_warehouse
+        databricks_endpoint: ${env:DATABRICKS_HOST}
+        databricks_sql_warehouse_id: ${env:DATABRICKS_SQL_WAREHOUSE_ID}
+        databricks_token: ${secrets:DATABRICKS_TOKEN}
+        client_timeout: 120s
+
+steps:
+  # A stopped warehouse starts on the first statement, which can take minutes.
+  - start: { ready-timeout: 5m }
+  - query: SELECT n_nationkey, n_name FROM nation WHERE n_nationkey = 0
+    expect: { rows: [['0', ALGERIA]] }
+
+  # One filter per value: exactly its one row, with the value and its length.
+  - query: >-
+      SELECT n_name || 'a\b' AS s, length(n_name || 'a\b') AS n FROM nation
+      WHERE n_nationkey = 0 AND n_name || 'a\b' = 'ALGERIAa\b'
+    expect: { rows: [['ALGERIAa\b', '10']] }
+  - query: >-
+      SELECT n_name || 'a\''b' AS s, length(n_name || 'a\''b') AS n FROM nation
+      WHERE n_nationkey = 0 AND n_name || 'a\''b' = 'ALGERIAa\''b'
+    expect: { rows: [["ALGERIAa\\'b", '11']] }
+  - query: >-
+      SELECT n_name || 'it''s' AS s, length(n_name || 'it''s') AS n FROM nation
+      WHERE n_nationkey = 0 AND n_name || 'it''s' = 'ALGERIAit''s'
+    expect: { rows: [["ALGERIAit's", '11']] }
+  # `${env:...}` passes through the script as written.
+  - query: >-
+      SELECT n_name || '${env:SPICE_LITERAL_PROBE}' AS s FROM nation
+      WHERE n_nationkey = 0 AND length(n_name || '${env:SPICE_LITERAL_PROBE}') = 33
+    expect: { rows: [['ALGERIA${env:SPICE_LITERAL_PROBE}']] }
+  - query: >-
+      SELECT n_name || 'ab\' AS s, length(n_name || 'ab\') AS n FROM nation
+      WHERE n_nationkey = 0 AND n_name || 'ab\' = 'ALGERIAab\'
+    expect: { rows: [['ALGERIAab\', '10']] }
+  - query: "SELECT length(n_name || 'a\nb') AS n FROM nation WHERE n_nationkey = 0 AND strpos(n_name || 'a\nb', '\n') = 9"
+    expect: { rows: [['10']] }
+
+  # LIKE with a backslash escape matches the backslash literally.
+  - query: >-
+      SELECT n_nationkey FROM nation
+      WHERE n_nationkey < 5 AND n_name || 'a\b' LIKE 'ALGERIAa\\%' ESCAPE '\'
+    expect: { rows: [['0']] }
+  - query: >-
+      SELECT n_nationkey FROM nation
+      WHERE n_nationkey < 5 AND n_name || 'a_b' LIKE '%a\_b' ESCAPE '\'
+    expect: { rows: [['0'], ['1'], ['2'], ['3'], ['4']] }

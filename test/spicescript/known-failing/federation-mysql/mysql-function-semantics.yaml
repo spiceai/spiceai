@@ -1,0 +1,46 @@
+name: mysql-function-semantics
+duration: 16s
+description: >
+  A federated MySQL table answers substr and to_char as Spice does locally
+  (the Cayenne variant) and as PostgreSQL does with the same rows: substr
+  counts positions from 1 and a start below 1 shortens the result. Today Spice
+  sends substr to MySQL as written, where a start of 0 returns '' and a
+  negative start counts from the end, and sends DataFusion's to_char, which
+  MySQL does not have, so the query fails.
+
+sources:
+  src: { kind: mysql }
+  ref: { kind: postgres }
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mysql-function-semantics
+  datasets:
+    - { from: 'mysql:w', name: w, params: '${sources.src.params}' }
+
+defaults:
+  expect: { oracle: ref }
+  compare-variants: false
+
+steps:
+  - generate:
+      src:
+        table: w
+        rows: 200
+        seed: 41
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: p, choice: [abc, bcd, a, xy, abcdef], nulls: 0.1 }
+          - { name: ts, timestamp: ['2024-01-01', '2024-12-31'] }
+    mirror: ref
+  - start: {}
+  - query: SELECT id, substr(p, 0, 2), substr(p, -1, 3), substr(p, 2) FROM w
+  - query: SELECT id FROM w WHERE substr(p, -1, 3) = 'a'
+  - query: SELECT id, to_char(ts, '%Y-%m-%d') FROM w
+    oracle-sql: SELECT id, to_char(ts, 'YYYY-MM-DD') FROM w

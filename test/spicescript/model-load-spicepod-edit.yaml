@@ -1,0 +1,49 @@
+name: model-load-spicepod-edit
+duration: 21s
+description: >
+  A spicepod edit applied while a model is still loading leaves `/v1/ready`
+  answering and the model loading: `/v1/ready` answers 503 while the model's
+  startup health check is outstanding, then 200 once the model has loaded.
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-load-spicepod-edit
+  models:
+    - name: chat
+      from: openai:gpt-4o-mini
+      # `spice_tools` makes the load read the installed spicepod for its tools.
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, spice_tools: auto }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  # The model's startup health check, answered only after the edit below has been applied.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          delay-ms: 20000
+          headers: { content-type: application/json }
+          body: '{"id":"health","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}'
+  - start: { ready: false }
+  - assert-log: { contains: ['Loading model \[chat\]'] }
+    eventually: 30s
+  # Also gives the spicepod watcher, which says nothing when it starts, time to start.
+  - http: { path: /v1/ready }
+    expect: { status: 503, body-contains: not ready }
+    consistently: 1s
+  # An edit no model depends on, so the model's load goes on through it.
+  - edit-spicepod:
+      spicepod:
+        runtime:
+          task_history: { captured_output: truncated }
+  - assert-log: { contains: ['`runtime\.task_history` changed'], lacks: ['Model \[chat\] deployed'] }
+    eventually: 8s
+  - http: { path: /v1/ready }
+    expect: { status: 503, body-contains: not ready }
+  - wait-ready: { timeout: 60s }
+  - assert-log: { count: { 'Model \[chat\] deployed': 1 } }
