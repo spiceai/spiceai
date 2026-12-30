@@ -403,6 +403,7 @@ mod tests {
     use runtime_component::dataset::TimeFormat;
     use runtime_component::dataset::acceleration::RefreshMode;
     use runtime_datafusion::refresh_sql::parse_refresh_sql;
+    use runtime_datafusion::session_config::get_df_default_config;
     use runtime_table_partition::creator::{Error as PartitionCreatorError, PartitionCreator};
     use runtime_table_partition::{Partition, expression::PartitionedBy};
     use spice_table::{Index, IndexLayer, SpiceTable};
@@ -581,15 +582,15 @@ mod tests {
     async fn a_late_null_time_row_never_replaces_a_stored_key() {
         let schema = schema(true);
         let stored = [(1, Some(50), 0), (2, None, 0), (3, Some(100), 0)];
-        let source = [
-            (1, None, 9),
-            (2, None, 9),
-            (4, None, 1),
-            (5, None, 9),
-            (5, Some(200), 1),
-        ];
+        // The filter of the read joins small batches: a full one keeps the two versions
+        // of key 5 apart.
+        let mut full = vec![(5, None, 9), (2, None, 9), (4, None, 1)];
+        full.resize(get_df_default_config().batch_size(), (1, None, 9));
+        let source = [&full[..], &[(5, Some(200), 1)]].map(|rows| batch(&schema, rows));
+        let source = MemTable::try_new(Arc::clone(&schema), vec![source.to_vec()])
+            .expect("the rows make a table");
         let rows = appended(
-            table(&schema, &source, &[]).await,
+            Arc::new(source),
             table(&schema, &stored, &[0]).await,
             &append().versions_by_time(Some(VersionsByTime::default())),
         )
@@ -854,8 +855,8 @@ mod tests {
     }
 
     /// An append asks for no rows with a NULL time where its scan computes a column or
-    /// writes an index for every row it reads, nor for a partitioned table whose key the
-    /// refresh cannot see.
+    /// writes an index for every row it reads, nor for a partitioned table whose key is
+    /// unique within a partition only.
     #[tokio::test]
     async fn null_time_rows_stay_out_where_reading_them_again_does_harm() {
         let plain = schema(true);
