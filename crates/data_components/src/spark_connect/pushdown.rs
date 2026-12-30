@@ -57,7 +57,16 @@ const DATE_PARTS: &[&str] = &[
 /// The units `date_trunc` reads the same. Spark answers NULL for the other spellings
 /// `DataFusion` takes, such as `qtr`.
 const DATE_TRUNC_UNITS: &[&str] = &[
-    "year", "quarter", "month", "week", "day", "hour", "minute", "second",
+    "year",
+    "quarter",
+    "month",
+    "week",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "millisecond",
+    "microsecond",
 ];
 
 const AGGREGATE_FUNCTIONS: &[&str] = &[
@@ -123,6 +132,7 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema) -> bool {
         }
         Expr::Cast(cast) => cast_reads_the_same(cast, scope),
         Expr::TryCast(_) => false,
+        Expr::Literal(value, _) => holds_whole_microseconds(value),
         Expr::AggregateFunction(call) => {
             !averages_a_decimal(call.func.name(), &call.params.args, scope)
         }
@@ -141,34 +151,52 @@ fn averages_a_decimal(name: &str, args: &[Expr], scope: &DFSchema) -> bool {
             .any(|arg| arg.get_type(scope).map_or(true, |t| t.is_decimal()))
 }
 
-/// Spark writes dates with a time, floats, decimals and nested values as text in
-/// other forms, and reads text with spaces around it as a number. It counts a
-/// timestamp in seconds when it casts one to a number, and Spice in the column's unit.
+/// The casts Spark does as Spice does. Among the others, Spark writes floats, decimals and
+/// nested values as text in other forms, reads text with spaces around it as a number, counts
+/// timestamps in seconds as numbers, and has no timestamp finer or coarser than a microsecond.
 fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
     let Ok(from) = cast.expr.get_type(scope) else {
         return false;
     };
     let to = cast.field.data_type();
-    // Spark's timestamps hold microseconds, and the cast it is sent names no other unit.
-    let drops_digits = matches!(
-        to,
-        DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, _)
-    );
-    let number_and_time = !is_string(&from)
-        && !is_string(to)
-        && !from.is_null()
-        && from.is_temporal() != to.is_temporal();
-    if drops_digits || number_and_time {
-        return false;
+    let whole = |scale: i8| scale >= 0;
+    match (&from, to) {
+        (DataType::Null, _) => true,
+        _ if from == *to => true,
+        _ if is_string(&from) && is_string(to) => true,
+        (_, DataType::Date32) if is_string(&from) => string_literal(&cast.expr).is_some(),
+        (_, DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _))
+            if is_string(&from) =>
+        {
+            literal(&cast.expr)
+                .and_then(|text| text.cast_to(to).ok())
+                .is_some_and(|value| holds_whole_microseconds(&value))
+        }
+        (DataType::Boolean | DataType::Date32, _) if is_string(to) => true,
+        (_, _) if from.is_integer() => {
+            is_string(to)
+                || to.is_integer()
+                || to.is_floating()
+                || matches!(to, DataType::Decimal128(_, scale) if whole(*scale))
+        }
+        (DataType::Decimal128(_, from), DataType::Decimal128(_, to)) => whole(*from) && whole(*to),
+        (DataType::Float32 | DataType::Decimal128(..), DataType::Float64)
+        | (
+            DataType::Date32,
+            DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _),
+        )
+        | (DataType::Timestamp(..), DataType::Date32)
+        | (
+            DataType::Timestamp(TimeUnit::Microsecond, _),
+            DataType::Timestamp(TimeUnit::Nanosecond, _),
+        ) => true,
+        _ => false,
     }
-    if matches!(cast.expr.as_ref(), Expr::Literal(..)) {
-        return true;
-    }
-    match (is_string(&from), is_string(to)) {
-        (true, to_string) => to_string,
-        (false, true) => from.is_integer() || matches!(from, DataType::Boolean | DataType::Date32),
-        (false, false) => true,
-    }
+}
+
+/// Spark's timestamps end at the microsecond.
+fn holds_whole_microseconds(value: &ScalarValue) -> bool {
+    !matches!(value, ScalarValue::TimestampNanosecond(Some(ns), _) if ns % 1000 != 0)
 }
 
 fn is_string(data_type: &DataType) -> bool {
@@ -287,6 +315,12 @@ mod tests {
             "CAST(ts AS BIGINT)",
             "CAST(k AS TIMESTAMP)",
             "ts > CAST(1800000000 AS TIMESTAMP)",
+            "ts > CAST(1800000000 AS TIMESTAMP(6))",
+            "ts < CAST('2024-03-01 12:34:56.123456001' AS TIMESTAMP(9))",
+            "ts < TIMESTAMP '2024-03-01 12:34:56.123456001'",
+            "CAST(10000000.0 AS VARCHAR)",
+            "CAST(k AS DECIMAL(10,-2)) = 0",
+            "CAST(f AS DECIMAL(10,2))",
             "ts > CAST(ts AS TIMESTAMP(0))",
             "ts > CAST(ts AS TIMESTAMP(3))",
             "avg(d)",
@@ -314,6 +348,12 @@ mod tests {
                 "(`dt` = CAST('2024-01-07' AS DATE))",
             ),
             ("date_trunc('Quarter', ts)", "date_trunc('Quarter', `ts`)"),
+            ("CAST(k AS DECIMAL(12,2))", "CAST(`k` AS DECIMAL(12,2))"),
+            ("CAST(d AS DOUBLE)", "CAST(`d` AS DOUBLE)"),
+            (
+                "date_trunc('millisecond', ts)",
+                "date_trunc('millisecond', `ts`)",
+            ),
             ("avg(k)", "avg(`k`)"),
             ("sum(d)", "sum(`d`)"),
         ] {
