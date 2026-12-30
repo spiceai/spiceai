@@ -3144,7 +3144,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn refresh_scheduler_stops_after_the_runner_drains_at_shutdown() {
-        for manual in [false, true] {
+        for (manual, shutdown) in [(false, false), (true, false), (false, true), (true, true)] {
             let status = status::RuntimeStatus::new();
             let mut refresh = Refresh::new(RefreshMode::Full);
             if !manual {
@@ -3159,7 +3159,9 @@ mod tests {
                 crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered
             );
 
-            status.mark_shutdown();
+            if shutdown {
+                status.mark_shutdown();
+            }
             let mut tasks = Arc::get_mut(&mut refresher)
                 .expect("unique refresher")
                 .take_background_tasks();
@@ -3170,10 +3172,19 @@ mod tests {
             if manual {
                 trigger.send(None).await.expect("trigger reaches scheduler");
             }
-            timeout(Duration::from_secs(2), scheduler.expect("scheduler"))
-                .await
-                .expect("the scheduler stops when the runner has drained")
-                .expect("the scheduler exits normally");
+            let mut scheduler = scheduler.expect("scheduler");
+            let result = timeout(Duration::from_secs(2), &mut scheduler).await;
+            if shutdown {
+                result
+                    .expect("the scheduler stops when the runner has drained")
+                    .expect("the scheduler exits normally");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "a live scheduler must keep accepting triggers"
+                );
+                scheduler.abort();
+            }
         }
     }
 

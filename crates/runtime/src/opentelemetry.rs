@@ -80,7 +80,8 @@ pub enum Error {
     #[snafu(display(
         "Failed to ingest OpenTelemetry metric {metric}: metric type {data_type} is not supported. \
         Supported metric types are Gauge, Sum and Histogram; its data points were rejected. \
-        A metrics store dataset (`from: otlp:metrics`) stores every metric type. \
+        To store every metric type, add a dataset with `from: otlp:metrics`, \
+        `access: read_write` and Cayenne acceleration. \
         See: https://spiceai.org/docs/features/data-ingestion#metrics-store"
     ))]
     UnsupportedMetricDataType {
@@ -3070,6 +3071,12 @@ mod tests {
         assert!(
             message.contains("gc_pause_seconds") && message.contains("Summary"),
             "error must name the metric and its type, got: {message}"
+        );
+        assert!(
+            message.contains("from: otlp:metrics")
+                && message.contains("access: read_write")
+                && message.contains("Cayenne"),
+            "error must explain how to configure a writable metrics store: {message}"
         );
         assert!(
             message.ends_with("https://spiceai.org/docs/features/data-ingestion#metrics-store"),
