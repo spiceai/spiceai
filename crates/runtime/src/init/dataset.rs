@@ -452,7 +452,8 @@ impl Runtime {
         // writing the acceleration, which component startup does not wait for. The tasks of
         // the former stay registered for cancellation on reload or shutdown.
         let mut background_roots = HashSet::new();
-        // The datasets that wait for another instance, and those chained behind them.
+        // The datasets that wait for another instance, those that load after them, and every
+        // `localpod` dataset in a chain with one of them: a chain runs in the background whole.
         let mut awaiting_writer: HashSet<ResolvedTableReference> = init_results
             .iter()
             .filter(|(_, result)| result.as_ref().is_err_and(awaits_writer))
@@ -524,9 +525,9 @@ impl Runtime {
         // dataset reading from another `localpod` dataset loads after that one, so every chain
         // hangs off the load of a non-`localpod` dataset.
         // The done-token of each startup dataset that loads in a chain: the parent of
-        // each chain, and every `localpod` dataset in a chain component startup waits
-        // for. Each is cancelled when that dataset's own load ends, not when the
-        // chain does, so a view waits only for the datasets it reads.
+        // each chain, and every `localpod` dataset in it, unless the chain runs in the
+        // background for a snapshot. Each is cancelled when that dataset's own load ends,
+        // not when the chain does, so a view waits only for the datasets it reads.
         let mut chain_done: HashMap<ResolvedTableReference, CancellationToken> = HashMap::new();
         let roots: Vec<_> = localpod_by_parent
             .extract_if(|parent, _| dataset_futures.contains_key(parent))
