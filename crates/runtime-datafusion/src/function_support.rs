@@ -767,20 +767,19 @@ fn postgres_can_translate(
     match (call.func.name(), call.args.as_slice()) {
         ("date_bin", args) => args.len() == 3,
         ("date_part", [Expr::Literal(field, _), source]) => {
-            field
-                .try_as_str()
-                .flatten()
-                .is_some_and(|field| names_one_of(field, POSTGRES_DATE_PART_FIELDS))
-                && operand_is(source, |data_type| {
-                    matches!(data_type, DataType::Date32 | DataType::Timestamp(..))
-                })
-        }
-        ("log", args) => args.len() == 1,
-        ("round", [value]) | ("round" | "trunc", [value, Expr::Literal(..)]) => {
-            operand_is(value, |data_type| {
-                data_type.is_decimal() || data_type.is_integer()
+            field.try_as_str().flatten().is_some_and(|field| {
+                names_one_of(field, POSTGRES_DATE_PART_FIELDS)
+                    && (!field.eq_ignore_ascii_case("epoch")
+                        || operand_is(source, |data_type| {
+                            matches!(data_type, DataType::Date32 | DataType::Timestamp(..))
+                        }))
             })
         }
+        ("log", args) => args.len() == 1,
+        ("round", [value] | [value, Expr::Literal(..)]) => operand_is(value, |data_type| {
+            data_type.is_decimal() || data_type.is_integer()
+        }),
+        ("trunc", [value, Expr::Literal(..)]) => operand_is(value, DataType::is_decimal),
         ("round" | "trunc", [_, _]) => false,
         ("to_hex", [value]) => {
             matches!(value, Expr::Column(_) | Expr::Cast(_))
@@ -1920,6 +1919,7 @@ mod tests {
                 DataType::Timestamp(TimeUnit::Microsecond, None),
             )
         };
+        let span = || cast(col("s"), DataType::Interval(IntervalUnit::MonthDayNano));
         let quarter_hour = || lit(ScalarValue::new_interval_mdn(0, 0, 900_000_000_000));
         let float = cast(col("start"), DataType::Float64);
         let decimal = cast(col("start"), DataType::Decimal128(12, 3));
@@ -1936,11 +1936,9 @@ mod tests {
             trunc(vec![float.clone(), lit(1)]),
             round(vec![float.clone()]),
             round(vec![float, lit(2)]),
-            date_part(
-                lit("epoch"),
-                cast(col("s"), DataType::Interval(IntervalUnit::MonthDayNano)),
-            ),
+            date_part(lit("epoch"), span()),
             date_part(lit("second"), stamp()),
+            trunc(vec![col("start"), lit(2)]),
             to_hex(cast(col("start"), DataType::Int32)),
             date_part(lit("year"), stamp()) / lit(4),
             date_part(lit("year"), stamp()) % lit(4),
@@ -1967,6 +1965,8 @@ mod tests {
             substr(col("s"), lit(2)),
             trunc(vec![col("start")]),
             date_part(lit("YEAR"), stamp()),
+            date_part(lit("quarter"), span()),
+            trunc(vec![decimal.clone(), lit(2)]),
             to_hex(col("start")),
             date_bin(quarter_hour(), stamp(), stamp()),
             round(vec![decimal, lit(2)]),
