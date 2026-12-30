@@ -1070,6 +1070,10 @@ async fn a_merge_reads_files_replaced_after_it_listed_them() {
         .list_files_with_pin(&snapshot, Some(&pin))
         .await
         .expect("list the merge's files");
+    assert!(
+        matches!(provider.snapshot_scan_refs.lock().oldest_listed_at(), Some(commit) if commit > 0),
+        "premise: the merge's pin has the commit of its list"
+    );
     let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
     let (picked, _, _) = provider
         .committed_rows_named(&snapshot, &names, &[])
@@ -1119,6 +1123,10 @@ async fn a_merge_reads_files_replaced_after_it_listed_them() {
         "the merge reads every row once"
     );
 
+    assert!(
+        cached_for(&retired).await > 0,
+        "premise: the merge's reads cached the files again"
+    );
     drop(pin);
     wait_for_release(&retired, "after the merge ended").await;
 }
@@ -1159,7 +1167,7 @@ async fn a_merge_whose_files_no_commit_covers_holds_every_release() {
         .await
         .expect("list the live snapshot");
     assert!(
-        !holds_every_release(),
+        matches!(provider.snapshot_scan_refs.lock().oldest_listed_at(), Some(commit) if commit > 0),
         "premise: a list of committed files of the live snapshot has a commit"
     );
     drop(pin);
