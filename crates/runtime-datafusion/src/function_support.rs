@@ -1939,7 +1939,7 @@ mod tests {
             date_part(lit("YEAR"), stamp()),
             to_hex(col("start")),
             date_bin(quarter_hour(), stamp(), stamp()),
-            round(vec![float.clone()]),
+            round(vec![float]),
             round(vec![
                 cast(col("start"), DataType::Decimal128(12, 3)),
                 lit(2),
