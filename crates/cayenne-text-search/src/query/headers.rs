@@ -24,6 +24,7 @@ use std::num::NonZeroU64;
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use snafu::{OptionExt, ResultExt};
@@ -31,8 +32,8 @@ use tantivy_fst::Regex;
 
 use super::plan::{regex_matcher, regex_matches};
 use super::{
-    FormatSnafu, OverflowSnafu, Result, RunObject, TextSearchConfig, read_prefix, read_range,
-    read_ranges,
+    CancelledSnafu, FormatSnafu, OverflowSnafu, Result, RunObject, TextSearchConfig, read_prefix,
+    read_range, read_ranges,
 };
 use crate::{DictionaryIndex, DictionaryPage, Header, PREFIX_BYTES, PostingList, RunHeader};
 
@@ -145,12 +146,13 @@ impl RunHeaderCache {
     /// The dictionary blocks of `run` that can hold `terms` or terms in `ranges`, from the
     /// cache or the store. The pages that hold them are read first, one range read per run
     /// of adjacent missing pages. When only a regex selects terms, an uncached scan
-    /// can discard nonmatching entries as it decodes the blocks.
+    /// can discard nonmatching entries as it decodes the blocks. A scan decodes on a
+    /// blocking thread, so the scans of many runs use many cores.
     pub(super) async fn read_blocks(
         &self,
         store: &dyn ObjectStore,
         run: &RunObject,
-        index: &RunIndex,
+        index: &Arc<RunIndex>,
         terms: &[&str],
         ranges: &[TermBounds],
         regex: Option<&Arc<Regex>>,
@@ -190,9 +192,44 @@ impl RunHeaderCache {
             .map(|(_, range)| range.clone())
             .collect::<Vec<_>>();
         let fetched = read_ranges(store, &run.path, &fetch).await?;
+        let lookup = BlockLookup {
+            run: run.path.clone(),
+            index: Arc::clone(index),
+            sorted: sorted.into_iter().map(str::to_owned).collect(),
+            term_pages,
+            ranges: ranges.to_vec(),
+            regex: regex.cloned(),
+            scan,
+            pages,
+            missing,
+        };
+        if !scan {
+            return self.decode_blocks(lookup, fetched);
+        }
+        let cache = self.clone();
+        match tokio::task::spawn_blocking(move || cache.decode_blocks(lookup, fetched)).await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => CancelledSnafu.fail(),
+        }
+    }
+
+    /// Decode the pages `fetched` for `lookup`, then the blocks it needs from every page.
+    fn decode_blocks(&self, lookup: BlockLookup, fetched: Vec<Bytes>) -> Result<LoadedBlocks> {
+        let BlockLookup {
+            run,
+            index,
+            sorted,
+            term_pages,
+            ranges,
+            regex,
+            scan,
+            mut pages,
+            missing,
+        } = lookup;
+        let dictionary = &index.dictionary;
         for ((group, range), bytes) in missing.into_iter().zip(fetched) {
             for page in group {
-                tokio::task::consume_budget().await;
                 let within = dictionary.page_bytes(page);
                 let start = usize::try_from(within.start - range.start)
                     .ok()
@@ -206,15 +243,19 @@ impl RunHeaderCache {
                         .context(FormatSnafu)?,
                 );
                 if !scan {
-                    self.pages
-                        .insert((run.path.clone(), page), Arc::clone(&decoded));
+                    self.pages.insert((run.clone(), page), Arc::clone(&decoded));
                 }
                 pages.insert(page, decoded);
             }
         }
+        let pending_regex = regex.as_ref().filter(|_| !scan).cloned();
+        let sorted = sorted.iter().map(String::as_str).collect::<Vec<_>>();
         // Only filter scans that bypass the block cache. A shared entry must always
         // contain the entire block for later queries with different predicates.
-        let mut matcher = regex.filter(|_| scan).map(|re| regex_matcher(re));
+        let mut matcher = regex
+            .as_deref()
+            .filter(|_| scan)
+            .map(|re| regex_matcher(re));
         let mut blocks = BTreeMap::new();
         for (&page, decoded) in &pages {
             // Sorted terms map to pages in order, so this page's terms are contiguous.
@@ -227,18 +268,17 @@ impl RunHeaderCache {
                     .into_iter()
                     .flatten(),
             );
-            for range in ranges {
+            for range in &ranges {
                 let (lower, upper) = bounds(range);
                 if dictionary.pages_between(lower, upper).contains(&page) {
                     needed.extend(decoded.blocks_between(lower, upper));
                 }
             }
             for block in needed {
-                let key = (run.path.clone(), page, block);
+                let key = (run.clone(), page, block);
                 let entry = if let Some(entry) = self.blocks.get(&key).filter(|_| !scan) {
                     entry
                 } else {
-                    tokio::task::consume_budget().await;
                     let terms = match &mut matcher {
                         Some(keep) => decoded.decode_block_matching(block, keep),
                         None => decoded.decode_block(block),
@@ -256,9 +296,25 @@ impl RunHeaderCache {
         Ok(LoadedBlocks {
             pages,
             blocks,
-            pending_regex: regex.filter(|_| !scan).cloned(),
+            pending_regex,
         })
     }
+}
+
+/// A dictionary lookup whose missing pages are read, with owned data so that a blocking
+/// thread can decode it.
+struct BlockLookup {
+    run: Path,
+    index: Arc<RunIndex>,
+    sorted: Vec<String>,
+    term_pages: Vec<Option<usize>>,
+    ranges: Vec<TermBounds>,
+    regex: Option<Arc<Regex>>,
+    scan: bool,
+    /// Pages found in the cache.
+    pages: BTreeMap<usize, Arc<DictionaryPage>>,
+    /// Pages to decode from the fetched bytes: page numbers, and their byte range.
+    missing: Vec<(Range<usize>, Range<u64>)>,
 }
 
 impl fmt::Debug for RunHeaderCache {
