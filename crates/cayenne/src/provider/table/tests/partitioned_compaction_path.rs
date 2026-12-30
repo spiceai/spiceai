@@ -277,7 +277,7 @@ impl Table {
         use futures::StreamExt;
         use vortex::VortexSessionDefault;
         use vortex::array::VortexSessionExecute;
-        use vortex::arrow::ArrowSessionExt;
+        use vortex::arrow::ExecuteArrowExt;
         use vortex::file::OpenOptionsSessionExt;
         use vortex_session::VortexSession;
 
@@ -314,10 +314,9 @@ impl Table {
         let mut values = Vec::new();
         while let Some(chunk) = stream.next().await {
             let mut ctx = session.create_execution_ctx();
-            let arrow_session = ctx.session().clone();
-            let arrow = arrow_session
-                .arrow()
-                .execute_arrow(chunk.expect("a chunk"), None, &mut ctx)
+            let arrow = chunk
+                .expect("a chunk")
+                .execute_arrow(None, &mut ctx)
                 .expect("decode a chunk");
             let batch = RecordBatch::from(arrow.as_struct().clone());
             values.extend(

@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::DefaultExpressionConvertor;
 use vortex_datafusion::ExpressionConvertor;
@@ -65,9 +65,7 @@ fn chunk_to_arrow(
     vortex_session: &VortexSession,
     chunk: vortex::array::ArrayRef,
 ) -> vortex::error::VortexResult<arrow::array::ArrayRef> {
-    vortex_session
-        .arrow()
-        .execute_arrow(chunk, None, &mut vortex_session.create_execution_ctx())
+    chunk.execute_arrow(None, &mut vortex_session.create_execution_ctx())
 }
 
 /// A strict time cutoff in the retention column's own type.
@@ -1553,7 +1551,9 @@ fn build_vortex_filter(
     // deletes), try decomposing the expression into Vortex-compatible form.
     let mut combined: Option<vortex::expr::Expression> = None;
     for phys_filter in &physical_filters {
-        let vortex_expr = match expr_convertor.convert_predicate(phys_filter.as_ref()) {
+        let vortex_expr = match expr_convertor
+            .convert_predicate(phys_filter.as_ref(), df_schema.as_arrow())
+        {
             Ok(expr) => expr,
             Err(_) => {
                 match try_decompose_struct_in_list(phys_filter.as_ref(), &expr_convertor, df_schema)
@@ -1618,10 +1618,10 @@ fn try_decompose_struct_in_list(
     let mut vortex_columns: Vec<vortex::expr::Expression> =
         Vec::with_capacity(struct_fn.args().len());
     let mut col_types: Vec<arrow::datatypes::DataType> = Vec::with_capacity(struct_fn.args().len());
-    let arrow_schema: arrow::datatypes::Schema = df_schema.as_arrow().as_ref().clone();
+    let arrow_schema = df_schema.as_arrow();
     for arg in struct_fn.args() {
-        let vx = convertor.convert(arg.as_ref()).ok()?;
-        let dt = arg.data_type(&arrow_schema).ok()?;
+        let vx = convertor.convert(arg.as_ref(), arrow_schema).ok()?;
+        let dt = arg.data_type(arrow_schema).ok()?;
         vortex_columns.push(vx);
         col_types.push(dt);
     }
@@ -1651,7 +1651,7 @@ fn try_decompose_struct_in_list(
                         .ok()
                         .unwrap_or(field_scalar);
                     let phys_lit = phys_expr::Literal::new(cast_scalar);
-                    let vortex_lit = convertor.convert(&phys_lit).ok()?;
+                    let vortex_lit = convertor.convert(&phys_lit, arrow_schema).ok()?;
                     Some(vortex::expr::eq(vortex_columns[i].clone(), vortex_lit))
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -1715,13 +1715,13 @@ fn try_decompose_struct_eq(
     };
 
     // Convert each column arg to a Vortex expression and collect native types.
-    let arrow_schema: arrow::datatypes::Schema = df_schema.as_arrow().as_ref().clone();
+    let arrow_schema = df_schema.as_arrow();
     let mut vortex_columns: Vec<vortex::expr::Expression> =
         Vec::with_capacity(struct_fn.args().len());
     let mut col_types: Vec<arrow::datatypes::DataType> = Vec::with_capacity(struct_fn.args().len());
     for arg in struct_fn.args() {
-        let vx = convertor.convert(arg.as_ref()).ok()?;
-        let dt = arg.data_type(&arrow_schema).ok()?;
+        let vx = convertor.convert(arg.as_ref(), arrow_schema).ok()?;
+        let dt = arg.data_type(arrow_schema).ok()?;
         vortex_columns.push(vx);
         col_types.push(dt);
     }
@@ -1738,7 +1738,7 @@ fn try_decompose_struct_eq(
                 .ok()
                 .unwrap_or(field_scalar);
             let phys_lit = phys_expr::Literal::new(cast_scalar);
-            let vortex_lit = convertor.convert(&phys_lit).ok()?;
+            let vortex_lit = convertor.convert(&phys_lit, arrow_schema).ok()?;
             Some(vortex::expr::eq(vortex_columns[i].clone(), vortex_lit))
         })
         .collect::<Option<Vec<_>>>()?;
