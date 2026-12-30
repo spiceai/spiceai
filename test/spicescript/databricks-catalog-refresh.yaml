@@ -18,7 +18,7 @@ sources:
   # A Databricks workspace: Unity Catalog and one SQL warehouse. Each instance has a token of its
   # own, NS, and state of its own: `main` changes when /tmp/NS.changed exists, listing requests are
   # refused while /tmp/NS.refuse does, and the next one for `main.sales` is never answered when
-  # /tmp/NS.stall does.
+  # /tmp/NS.stall does. With /tmp/NS.once, no refresh is served after the first to list `main.sales`.
   # https://docs.databricks.com/api/workspace/tables/list
   # https://docs.databricks.com/api/workspace/statementexecution/executestatement
   workspace:
@@ -186,7 +186,7 @@ sources:
                     return self.answer(200, {"privilege_assignments": [{"principal": "spice", "privileges": [{"privilege": privilege}]}]})
                 if api not in ("schemas", "tables"):
                     return self.answer(404, {"error_code": "ENDPOINT_NOT_FOUND", "message": path})
-                if os.path.exists(f"/tmp/{ns}.refuse"):
+                if os.path.exists(f"/tmp/{ns}.refuse") or api == "schemas" and os.path.exists(f"/tmp/{ns}.served"):
                     return self.answer(403, {"error_code": "PERMISSION_DENIED", "message": "User does not have USE CATALOG"})
                 catalog = query["catalog_name"]
                 changed = catalog == "main" and os.path.exists(f"/tmp/{ns}.changed")
@@ -204,6 +204,8 @@ sources:
                     return
                 if changed and schema == "main.sales":
                     log(ns, "sales listed")
+                    if os.path.exists(f"/tmp/{ns}.once"):
+                        os.rename(f"/tmp/{ns}.once", f"/tmp/{ns}.served")
                 listed = []
                 for table, (id, columns, _) in tables(ns).items():
                     if table.rpartition(".")[0] == schema:
@@ -334,6 +336,9 @@ steps:
     expect: { rows: *eu-rows }
 
   # `main` changes. The first request for the tables of `main.sales` is never answered.
+  # The nodes of a cluster each refresh, so only a single node must do with one refresh.
+  - source-exec: { workspace: "touch /tmp/${sources.workspace.namespace}.once" }
+    cluster: false
   - source-exec: { workspace: "touch /tmp/${sources.workspace.namespace}.changed /tmp/${sources.workspace.namespace}.stall && rm /tmp/${sources.workspace.namespace}.refuse" }
   - query: *tables
     expect:
@@ -346,8 +351,7 @@ steps:
     eventually: 180s
   - query: *schemas
     expect: { rows: [[new], [other], [sales]] }
-  # The unanswered request was repeated, and its answer used, before the next refresh. The nodes of
-  # a cluster each refresh, on schedules of their own.
+  # The unanswered request was repeated, and its answer used, in one refresh.
   - source-query: { workspace: "cat /tmp/${sources.workspace.namespace}.log" }
     cluster: false
     expect: { rows: [[schemas listed], [sales unanswered], [sales listed]] }
