@@ -127,7 +127,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `cc41b5b779ae7860152c70445419305592bbb892` | `spiceai-56` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
-| [iceberg-rust](#iceberg-rust) | `f68fe66c0e9e6d8e499f47723bc8ecb3ce9c7fad` | `spiceai-0.11.0-df-56` |
+| [iceberg-rust](#iceberg-rust) | `1856753a530ca5fa5ec5b89e4a015630a22b4830` | `spiceai-0.11.0-df-56` |
 | [llama.cpp](#llamacpp) | `ae6713cbe257c75bb191108f83a2f7aeb0d50d9e` | `spiceai-v1.3.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `6beceecdbb0e787eaf92f423040fb9ca9ea029ae` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
@@ -967,6 +967,7 @@ for extended file metadata is dropped there, and its row here with it.
 | DataFusion 56 and Arrow 60, with the API changes they need (spiceai/iceberg-rust#65); upstream's `0.11.x` is on DataFusion 54 and Arrow 58 | The table provider and its record batches are of other DataFusion and Arrow versions than the rest of Spice | build | compile-guarded by `crates/data_components/src/iceberg/provider.rs`, which uses `IcebergTableProvider` as a DataFusion table |
 | `reqwest` 0.13 (fork PR #46; on upstream `main` as apache/iceberg-rust#3603, not in `0.11.x`) | The Spice.ai catalog passes its own `reqwest` 0.13 client to `RestCatalogBuilder::with_client`, which would accept only a 0.12 one | build | compile-guarded by `crates/runtime/src/catalogconnector/spice_cloud.rs`, which passes it |
 | The Python bindings build their table-provider capsule with `PyCapsule::new_with_value` (`c9725dff4`) | Nothing in Spice, which does not build the bindings. The fork's lint fails on the deprecated call it replaces | none in Spice (fork CI) | not applicable |
+| Keep timestamp column casts in DataFusion when building scan predicates (spiceai/iceberg-rust#68) | A nanosecond bound can be read as microseconds, silently dropping rows from queries and windowed refreshes | silent (wrong data) | `test/spicescript/iceberg-window.yaml` |
 
 ## async-openai
 
