@@ -16,7 +16,8 @@ limitations under the License.
 
 //! A grouped inline write releases `write_lock` before its group commits and
 //! publishes. What it committed is published even when its caller is dropped
-//! in that window.
+//! in that window, and the entry it hands the inline cache at its publish is
+//! the one the readers would build.
 
 use super::*;
 
@@ -31,10 +32,12 @@ fn schema() -> SchemaRef {
     ]))
 }
 
-/// A table with no primary key whose appends go inline and take the grouped
-/// path: no stream segments, and no checkpoint or background pass of its own.
+/// A table whose appends go inline and take the grouped path: no stream
+/// segments, and no checkpoint or background pass of its own. With `keyed`,
+/// `id` is its primary key and an append upserts; otherwise it has none.
 async fn grouped_inline_table(
     name: &str,
+    keyed: bool,
 ) -> (CayenneTableProvider, tempfile::TempDir, SessionContext) {
     let dir = tempfile::tempdir().expect("temp dir created");
     let catalog = Arc::new(
@@ -50,8 +53,18 @@ async fn grouped_inline_table(
         .create(CreateTableOptions {
             table_name: name.to_string(),
             schema: schema(),
-            primary_key: vec![],
-            on_conflict: None,
+            primary_key: if keyed {
+                vec!["id".to_string()]
+            } else {
+                vec![]
+            },
+            on_conflict: keyed.then(|| {
+                OnConflict::Upsert(
+                    datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                        "id".to_string(),
+                    ]),
+                )
+            }),
             base_path: dir.path().join("data").to_string_lossy().into_owned(),
             partition_column: None,
             vortex_config: VortexConfig {
@@ -109,7 +122,7 @@ async fn eventually_scans(provider: &CayenneTableProvider, ids: &[i64], what: &s
 /// publishes its rows, and the table stays usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grouped_write_dropped_before_its_publish_still_publishes_its_rows() {
-    let (provider, _dir, _ctx) = grouped_inline_table("grouped_write_dropped").await;
+    let (provider, _dir, _ctx) = grouped_inline_table("grouped_write_dropped", false).await;
     let ids: Vec<i64> = (0..10).collect();
 
     let (parked, resume) = park_next_inline_publish(&provider);
@@ -130,4 +143,78 @@ async fn a_grouped_write_dropped_before_its_publish_still_publishes_its_rows() {
     provider
         .ensure_publication_outcome_known()
         .expect("the table still knows what it published");
+}
+
+/// A pure append to a table with a primary key hands the readers its own entry
+/// at its publish, so the scan after it decodes nothing; an append whose
+/// publish follows a later sequence leaves its entry to the readers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_append_hands_its_entry_to_the_inline_cache() {
+    let (provider, _dir, _ctx) = grouped_inline_table("keyed_own_append", true).await;
+    assert!(
+        !provider.is_position_based(),
+        "premise: the table deletes by key"
+    );
+    insert_batch(&provider, id_value_batch(schema(), &[1], &[1])).await;
+    insert_batch(&provider, id_value_batch(schema(), &[2], &[2])).await;
+    assert_eq!(scan_sorted_ids(&provider).await, vec![1, 2]);
+    let filled = provider.inline_cache_refills();
+
+    insert_batch(&provider, id_value_batch(schema(), &[3], &[3])).await;
+    assert_eq!(scan_sorted_ids(&provider).await, vec![1, 2, 3]);
+    let after_own_append = provider.inline_cache_refills() - filled;
+
+    // A sequence handed out between the append's commit and its publish.
+    let (parked, resume) = park_next_inline_publish(&provider);
+    let insert = spawn_insert(&provider, &[4]);
+    tokio::time::timeout(STEP_TIMEOUT, parked.notified())
+        .await
+        .expect("premise: the write committed and reached its publish");
+    provider
+        .reserve_sequences_local(1)
+        .await
+        .expect("sequence reserved");
+    resume.notify_one();
+    insert.await.expect("insert finished");
+    assert_eq!(scan_sorted_ids(&provider).await, vec![1, 2, 3, 4]);
+    let after_later_sequence = provider.inline_cache_refills() - filled;
+
+    assert_eq!(
+        (after_own_append, after_later_sequence),
+        (0, 1),
+        "refills of the inline cache: after a pure append, and after one whose publish \
+         followed a later sequence"
+    );
+}
+
+/// A key delete with a sequence above a parked append's, published before the
+/// append publishes, hides the appended row of its key: the append's publish
+/// must not hand the readers an entry that still holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_delete_published_above_a_parked_append_hides_its_row() {
+    let (provider, _dir, _ctx) = grouped_inline_table("keyed_delete_above_append", true).await;
+    insert_batch(&provider, id_value_batch(schema(), &[1], &[1])).await;
+    insert_batch(&provider, id_value_batch(schema(), &[2], &[2])).await;
+    assert_eq!(scan_sorted_ids(&provider).await, vec![1, 2]);
+
+    let (parked, resume) = park_next_inline_publish(&provider);
+    let insert = spawn_insert(&provider, &[3, 4]);
+    tokio::time::timeout(STEP_TIMEOUT, parked.notified())
+        .await
+        .expect("premise: the write committed and reached its publish");
+    // A delete of key 3 that took its sequence after the append's and
+    // published first, as a delete's publish puts its keys in the index.
+    let delete_sequence = provider
+        .reserve_sequences_local(1)
+        .await
+        .expect("sequence reserved");
+    provider.update_file_deletion_cache(&[3], &[], delete_sequence);
+    resume.notify_one();
+    insert.await.expect("insert finished");
+
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        vec![1, 2, 4],
+        "the delete published above the append hides its row of key 3"
+    );
 }
