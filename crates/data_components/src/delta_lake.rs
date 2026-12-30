@@ -4464,7 +4464,7 @@ mod table_read_tests {
     async fn a_missing_hinted_checkpoint_is_read_from_a_complete_commit_log() {
         let dir = tempfile::tempdir().expect("tempdir");
         let table = dir.path();
-        let mut commits = vec![
+        let mut commits = [
             vec![
                 protocol(1, 2),
                 table_metadata(&[int_column("OrderId", None, true)], false),
