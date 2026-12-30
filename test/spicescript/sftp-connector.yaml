@@ -82,6 +82,13 @@ spicepod:
     - from: sftp://127.0.0.1/wide/
       name: wide
       params: *sftp
+    # The folder `a b`, beside one that is named `a%20b`.
+    - from: sftp://127.0.0.1/notes/a%20b/
+      name: spaced
+      params: &text { <<: *sftp, file_format: txt }
+    - from: sftp://127.0.0.1/notes/a%20b/50%25.txt
+      name: spaced_file
+      params: *text
     - from: sftp://127.0.0.1/orders/
       name: wrong_password
       params: { <<: *sftp, sftp_pass: wrong }
@@ -104,6 +111,10 @@ steps:
       sftp: |
         cd /srv/data
         mkdir -p orders/2026/east orders/2026/west orders/empty events/year=2025 events/year=2026 wide
+        mkdir -p 'notes/a b' 'notes/a%20b'
+        printf 'space' > 'notes/a b/50%.txt'
+        printf 'other' > 'notes/a b/n.txt'
+        printf 'escape' > 'notes/a%20b/50%.txt'
         printf 'id,amount\n1,10\n2,20\n' > orders/2026/east/a.csv
         printf 'id,amount\n3,30\n4,40\n5,\n' > orders/2026/west/b.csv
         printf 'id,amount\n6,60\n' > orders/top.csv
@@ -120,6 +131,12 @@ steps:
   - query: SELECT id, amount FROM one_file
     eventually: 30s
     expect: { rows: [['6', '60']] }
+  - query: SELECT content FROM spaced ORDER BY content
+    eventually: 30s
+    expect: { rows: [[other], [space]] }
+  - query: SELECT content FROM spaced_file
+    eventually: 30s
+    expect: { rows: [[space]] }
   - query: SELECT id FROM events WHERE year = '2025' ORDER BY id
     eventually: 30s
     expect: { rows: [['1'], ['2']] }

@@ -33,6 +33,10 @@ pub(crate) struct ObjectStoreContext {
     prefix: Option<String>,
 
     selection: Selection,
+
+    /// Whether an object listed under the prefix itself is a folder marker, the S3 key `notes/`,
+    /// which is listed as `notes`. Reading it would read another object of that name.
+    skip_prefix: bool,
 }
 
 /// Which of the objects below the prefix a scan reads. [`ObjectStore::list`] does not filter
@@ -57,6 +61,8 @@ impl ObjectStoreContext {
             store,
             prefix: Some(prefix),
             selection,
+            // A local path without a slash at its end can be a file.
+            skip_prefix: url.path().ends_with('/') || url.scheme() != "file",
         })
     }
 
@@ -65,6 +71,9 @@ impl ObjectStoreContext {
     }
 
     fn in_scan(&self, meta: &ObjectMeta) -> bool {
+        if self.skip_prefix && self.list_prefix().as_ref() == Some(&meta.location) {
+            return false;
+        }
         match &self.selection {
             Selection::All => true,
             Selection::Object(path) => meta.location == *path,
@@ -84,7 +93,13 @@ fn object_path(path: &str) -> Path {
 
 pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     match url.scheme() {
-        "ftp" | "sftp" => Ok(PathBuf::from(url.path())),
+        "ftp" | "sftp" => {
+            // `Path` refuses the empty segment of `sftp://host//folder`.
+            let path: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+            Ok(PathBuf::from(
+                Path::from_url_path(path.join("/"))?.to_string(),
+            ))
+        }
         _ => {
             let (_, obj_prefix) = object_store::parse_url(url)?;
             let obj_prefix_path = PathBuf::from(&obj_prefix.to_string()); // Convert to std::path::PathBuf
@@ -165,14 +180,19 @@ mod tests {
         );
         assert_eq!(
             select("sftp://user:pw@sftp.example.com:22/path/to/file.txt", None),
-            expected("/path/to/", "object path/to/file.txt")
+            expected("path/to/", "object path/to/file.txt")
         );
+        assert_eq!(
+            select("sftp://host/a%20b/50%25.txt", None),
+            expected("a b/", "object a b/50%.txt")
+        );
+        assert_eq!(select("sftp://host//a//b/", None), expected("a/b", "all"));
         assert_eq!(
             select(
                 "ftp://user:pw@ftp.example.com:21/path/to/file",
                 Some(".txt")
             ),
-            expected("/path/to/file", r"name ^.*\.txt$")
+            expected("path/to/file", r"name ^.*\.txt$")
         );
     }
 
@@ -213,6 +233,29 @@ mod tests {
                 .collect();
             assert_eq!(found, [expected], "{url}");
         }
+    }
+
+    #[test]
+    fn leaves_out_the_marker_of_the_folder() {
+        use super::*;
+
+        let in_scan = |url: &str, location: &str| {
+            let url = Url::parse(url).expect("valid url");
+            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let ctx =
+                ObjectStoreContext::try_new(store, &url, Some(".txt".into())).expect("parses");
+            ctx.in_scan(&ObjectMeta {
+                location: Path::parse(location).expect("a valid path"),
+                last_modified: chrono::DateTime::UNIX_EPOCH,
+                size: 0,
+                e_tag: None,
+                version: None,
+            })
+        };
+        // S3 lists the key `a.txt/` as `a.txt`.
+        assert!(!in_scan("s3://bucket/a.txt/", "a.txt"));
+        assert!(in_scan("s3://bucket/a.txt/", "a.txt/a.txt"));
+        assert!(in_scan("s3://bucket/a.txt", "a.txt"));
     }
 
     #[test]

@@ -84,12 +84,18 @@ pub fn build_full_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// The path of a listed file or directory. `Path::from` alone percent-encodes a name such as
+/// `50%.csv`, and the server would then be asked for `50%25.csv`.
+fn listed_path(full_path: &str) -> Path {
+    Path::parse(full_path.trim_start_matches('/')).unwrap_or_else(|_| Path::from(full_path))
+}
+
 /// Convert a `DirEntry` to an `ObjectMeta` for files.
 #[inline]
 #[must_use]
 pub fn entry_to_object_meta(full_path: String, entry: &DirEntry) -> ObjectMeta {
     ObjectMeta {
-        location: Path::from(full_path),
+        location: listed_path(&full_path),
         size: entry.size,
         last_modified: entry.last_modified,
         e_tag: None,
@@ -150,7 +156,7 @@ pub fn process_directory_entries_shallow(
 
         if entry.is_dir {
             // Directory paths are stored without trailing slashes (Path normalizes them)
-            common_prefixes.push(Path::from(full_path));
+            common_prefixes.push(listed_path(&full_path));
         } else {
             objects.push(entry_to_object_meta(full_path, &entry));
         }
@@ -223,6 +229,21 @@ mod tests {
         assert_eq!(build_full_path("", "file.txt"), "file.txt");
         assert_eq!(build_full_path("dir", "file.txt"), "dir/file.txt");
         assert_eq!(build_full_path("a/b/c", "file.txt"), "a/b/c/file.txt");
+    }
+
+    #[test]
+    fn lists_names_as_the_server_has_them() {
+        for (parent, name, location) in [
+            ("/", "50%.csv", "50%.csv"),
+            ("/caf\u{e9}", "a%20b#1.csv", "caf\u{e9}/a%20b#1.csv"),
+            ("a b", "n.csv", "a b/n.csv"),
+        ] {
+            let file = DirEntry::file(name.to_string(), 1, Utc::now());
+            let dir = DirEntry::directory(name.to_string());
+            let listed = process_directory_entries_shallow(parent, [file, dir]);
+            assert_eq!(listed.objects[0].location.as_ref(), location);
+            assert_eq!(listed.common_prefixes[0].as_ref(), location);
+        }
     }
 
     #[test]
