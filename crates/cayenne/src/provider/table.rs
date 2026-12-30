@@ -3134,6 +3134,9 @@ pub(crate) struct ReplacedFilesScan;
 struct ScanViewCache {
     /// The newest completed bundle. `None` until the first build resolves.
     latest_complete: ArcSwapOption<CompletedScanView>,
+    /// The `scan_input_version` a view must have been captured at or after to be
+    /// reused (see [`CayenneTableProvider::retire_scan_views`]).
+    reusable_from: AtomicU64,
     /// Builds still resolving. Self-trims on [`Self::drain_completed`].
     in_flight: ParkingMutex<Vec<InFlightScanView>>,
     /// Admit a miss before capturing snapshots. The build's driver task owns
@@ -3290,6 +3293,7 @@ impl Default for ScanViewCache {
     fn default() -> Self {
         Self {
             latest_complete: ArcSwapOption::empty(),
+            reusable_from: AtomicU64::new(0),
             in_flight: ParkingMutex::new(Vec::new()),
             build_lock: Arc::new(tokio::sync::Mutex::new(())),
             batches: BatchVisibility::default(),
@@ -57459,7 +57463,12 @@ impl CayenneTableProvider {
         if let Some((structural, (version_before, candidate, version_after))) =
             self.structural_version.read_validated(|| {
                 let version_before = self.scan_input_version.load(Ordering::Acquire);
-                let candidate = self.scan_view_cache.latest_complete.load_full();
+                let reusable_from = self.scan_view_cache.reusable_from.load(Ordering::Acquire);
+                let candidate = self
+                    .scan_view_cache
+                    .latest_complete
+                    .load_full()
+                    .filter(|view| view.order >= reusable_from);
                 let version_after = self.scan_input_version.load(Ordering::Acquire);
                 (version_before, candidate, version_after)
             })
@@ -58121,6 +58130,19 @@ impl CayenneTableProvider {
                 }
             };
         }
+    }
+
+    /// Scans that start after this call do not reuse a completed view from before
+    /// the writes visible now, whatever lag their [`ScanViewReuse`] allows. While
+    /// a batch is becoming visible, they may still get the view kept from before
+    /// that batch. The runtime calls this before it first reports a dataset
+    /// ready: applying the changes the dataset missed reads the table too, and
+    /// leaves a view from before them that is still within the lag.
+    pub fn retire_scan_views(&self) {
+        self.scan_view_cache.reusable_from.fetch_max(
+            self.scan_input_version.load(Ordering::Acquire),
+            Ordering::AcqRel,
+        );
     }
 
     /// Build the scan view of the table as it is now, with its files' statistics,
@@ -113531,6 +113553,57 @@ mod tests {
             collect_segment_pairs(&expired.visible_segments),
             vec![(1, 10), (2, 20), (3, 30)],
             "once the lag elapses, WithinLag recaptures and sees the write"
+        );
+    }
+
+    /// After `retire_scan_views`, [`ScanViewReuse::WithinLag`] sees every write
+    /// made before it, and goes on batching the writes made after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_view_cache_within_lag_does_not_reuse_a_retired_view() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "scan_view_cache_retired",
+            Arc::clone(&ctx.runtime_env()),
+            VortexConfig {
+                cdc_durability: crate::metadata::CdcDurability::Memory,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                inline_max_rows: 1024,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        provider.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+        let write = async |id: i64| {
+            let _ = provider
+                .write_cdc_append_stream(
+                    single_batch_stream(id_value_batch(Arc::clone(&schema), &[id], &[id * 10])),
+                    &ctx.task_ctx(),
+                )
+                .await
+                .expect("write");
+        };
+        let read = async || {
+            let view = provider
+                .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::from_hours(1)))
+                .await
+                .expect("within lag");
+            collect_segment_pairs(&view.visible_segments)
+        };
+
+        write(1).await;
+        assert_eq!(read().await, vec![(1, 10)]);
+        write(2).await;
+        assert_eq!(read().await, vec![(1, 10)], "the lag allows the older view");
+
+        provider.retire_scan_views();
+        assert_eq!(read().await, vec![(1, 10), (2, 20)]);
+
+        write(3).await;
+        assert_eq!(
+            read().await,
+            vec![(1, 10), (2, 20)],
+            "a view captured since is reused within the lag"
         );
     }
 
