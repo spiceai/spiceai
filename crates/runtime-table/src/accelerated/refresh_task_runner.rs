@@ -430,8 +430,10 @@ impl RefreshTaskRunner {
                         res = task => {
                             match res {
                                 Ok(Ok(outcome)) => {
-                                    tracing::debug!("Dataset {dataset_name} refreshed successfully ({outcome:?})");
-                                    if let Some(generation) = running_reload.take() {
+                                    tracing::debug!("Dataset {dataset_name} refresh ended ({outcome:?})");
+                                    if outcome.completed()
+                                        && let Some(generation) = running_reload.take()
+                                    {
                                         base_refresh.write().await.reload_succeeded(generation);
                                     }
                                     if let Err(err) = notify_refresh_complete.send((running_request, Ok(outcome))) {

@@ -1,0 +1,97 @@
+name: caching-request-reservations
+duration: 53s
+description: >
+  Keep the query pool charge for bound HTTP request values while the origin
+  is replying, then release it on completion or cancellation (#18478).
+sources:
+  api: { kind: mock-http }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: caching-request-reservations
+  runtime:
+    query: { memory_limit: 32MiB, target_partitions: 1, timeout: 10s }
+  datasets:
+    - from: ${sources.api.url}/v1
+      name: zero_ttl
+      params: { file_format: json, allowed_request_paths: '/*', request_body_filters: enabled, max_retries: '0' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 0s } }
+steps:
+  - source-exec:
+      api:
+        - "{ path: /v1/hold, method: POST, delay-ms: 8000, headers: { content-type: application/json }, body: '[{\"rank\": 3}]' }"
+        - "{ path: /v1/one, method: POST, delay-ms: 8000, headers: { content-type: application/json }, body: '[{\"rank\": 5}]' }"
+        # The last matching route wins. First hold the POST beyond the
+        # query timeout, then answer the next request immediately.
+        - "{ path: /v1/cancel, method: POST, headers: { content-type: application/json }, body: '[{\"rank\": 4}]' }"
+        - "{ path: /v1/cancel, method: POST, times: 1, delay-ms: 40000, headers: { content-type: application/json }, body: '[{\"rank\": 4}]' }"
+  - start: {}
+  - wait-metric: { name: query_memory_pool_used_bytes, below: 1, timeout: 15s }
+  - background:
+      id: slow
+      query: SELECT content FROM zero_ttl WHERE request_path = '/hold' AND request_body IN (SELECT repeat('x', 14000))
+      every: 10s
+      expect: { content: '{"rank":3}' }
+  - source-query: { api: count /v1/hold }
+    expect: { rows: [['1']] }
+    eventually: 10s
+  # Observe the in-flight request across a full two-second sampling interval.
+  - source-query: { api: count /v1/hold }
+    expect: { rows: [['1']] }
+    consistently: 2500ms
+  # One 14,000-byte body must remain charged until the POST completes.
+  - wait-metric: { name: query_memory_pool_used_bytes, above: 13999, timeout: 2s }
+  - stop-background: { id: slow }
+  - wait-metric: { name: query_memory_pool_used_bytes, below: 1, timeout: 15s }
+  - source-query: { api: count /v1/hold }
+    expect: { rows: [['1']] }
+
+  # A scalar body supplied through an alias retains the same payload.
+  - background:
+      id: scalar
+      query: SELECT content FROM (SELECT request_path, request_body AS b, content FROM zero_ttl) s WHERE request_path = '/one' AND b = (SELECT repeat('z', 14000))
+      every: 10s
+      expect: { content: '{"rank":5}' }
+  - source-query: { api: count /v1/one }
+    expect: { rows: [['1']] }
+    eventually: 10s
+  - source-query: { api: count /v1/one }
+    expect: { rows: [['1']] }
+    consistently: 2500ms
+  - wait-metric: { name: query_memory_pool_used_bytes, above: 13999, timeout: 2s }
+  - stop-background: { id: scalar }
+  - wait-metric: { name: query_memory_pool_used_bytes, below: 1, timeout: 15s }
+  - source-query: { api: count /v1/one }
+    expect: { rows: [['1']] }
+
+  # The query times out while the POST is pending. The charge must be
+  # released before the origin replies.
+  - background:
+      id: cancel
+      query: SELECT content FROM zero_ttl WHERE request_path = '/cancel' AND request_body IN (SELECT repeat('y', 14000))
+      every: 16s
+      expect: { content: '{"rank":4}' }
+  - source-query: { api: count /v1/cancel }
+    expect: { rows: [['1']] }
+    eventually: 10s
+  # Observe the in-flight request across a full two-second sampling interval.
+  - source-query: { api: count /v1/cancel }
+    expect: { rows: [['1']] }
+    consistently: 2500ms
+  - wait-metric: { name: query_memory_pool_used_bytes, above: 13999, timeout: 2s }
+  - query: |
+      SELECT count(*) FROM runtime.task_history WHERE task = 'sql_query'
+        AND input LIKE 'SELECT content FROM zero_ttl WHERE request_path = ''/cancel''%'
+        AND error_message LIKE '%exceeded the configured timeout of 10s%'
+    expect: { rows: [['1']] }
+    eventually: 17s
+  - wait-metric: { name: query_memory_pool_used_bytes, below: 1, timeout: 5s }
+  - source-query: { api: count /v1/cancel }
+    expect: { rows: [['1']] }
+  - source-query: { api: count /v1/cancel }
+    expect: { rows: [['2']] }
+    eventually: 10s
+  - stop-background: { id: cancel, allow: ['exceeded the configured timeout of 10s and was cancelled'] }
+  - wait-metric: { name: query_memory_pool_used_bytes, below: 1, timeout: 8s }
+  - source-query: { api: count /v1/cancel }
+    expect: { rows: [['2']] }

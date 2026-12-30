@@ -48,6 +48,7 @@ use std::{
     sync::Arc,
 };
 
+use app::App;
 use datafusion::common::{ResolvedTableReference, TableReference};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -65,6 +66,64 @@ pub(crate) struct DatasetLoads {
     /// The spicepod names of the datasets whose definition was rejected before any load
     /// ([`DatasetLoads::reject_definitions`]).
     rejected: parking_lot::Mutex<HashSet<String>>,
+    /// Datasets the Spicepod change being applied loads again or removes, until
+    /// its app is installed ([`DatasetLoads::is_changing`]).
+    changing: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
+    /// The app with the definition that stands for each dataset whose installed one was
+    /// refused ([`DatasetLoads::stands`]).
+    standing: parking_lot::Mutex<HashMap<ResolvedTableReference, Standing>>,
+    /// Publish a change of definition or refusal only with its app.
+    pending: parking_lot::Mutex<HashMap<ResolvedTableReference, DefinitionChange>>,
+    /// How many of those have been installed for each dataset
+    /// ([`DatasetLoads::replacements`]).
+    replacements: parking_lot::Mutex<HashMap<ResolvedTableReference, u64>>,
+}
+
+struct Standing {
+    app: Arc<App>,
+    // An accelerator that failed to open can recover. Only a configuration
+    // refusal lets an export skip the requested store.
+    configuration_refused: bool,
+}
+
+enum DefinitionChange {
+    Replace,
+    Retain(Standing),
+}
+
+/// A Spicepod change being applied, from [`DatasetLoads::begin_change`] until its
+/// app is installed or it is given up.
+pub(crate) struct DatasetChange(Arc<DatasetLoads>);
+
+impl DatasetChange {
+    /// The app of this change is installed.
+    pub(crate) fn installed(self) {
+        for (name, change) in self.0.pending.lock().drain() {
+            match change {
+                DefinitionChange::Replace => {
+                    self.0.standing.lock().remove(&name);
+                    *self.0.replacements.lock().entry(name).or_default() += 1;
+                }
+                DefinitionChange::Retain(retained) => {
+                    self.0
+                        .standing
+                        .lock()
+                        .entry(name)
+                        .and_modify(|standing| {
+                            standing.configuration_refused = retained.configuration_refused;
+                        })
+                        .or_insert(retained);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DatasetChange {
+    fn drop(&mut self) {
+        self.0.pending.lock().clear();
+        self.0.changing.lock().clear();
+    }
 }
 
 impl Default for DatasetLoads {
@@ -74,6 +133,10 @@ impl Default for DatasetLoads {
             before_startup: parking_lot::Mutex::new(Some(HashSet::new())),
             refused: parking_lot::Mutex::new(HashSet::new()),
             rejected: parking_lot::Mutex::new(HashSet::new()),
+            changing: parking_lot::Mutex::new(HashSet::new()),
+            standing: parking_lot::Mutex::new(HashMap::new()),
+            pending: parking_lot::Mutex::new(HashMap::new()),
+            replacements: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -191,13 +254,17 @@ impl DatasetLoads {
             .contains(&resolve_table_reference(name.clone()))
     }
 
-    /// Whether `name` was refused and no load of it is running, so nothing will register a
-    /// table for it until its configuration changes. A refusal while a load runs is not
-    /// trusted: it may come from the configuration that load replaces (a deferred dataset
-    /// whose first query fails after an edit), and the load decides the configuration's
-    /// outcome itself.
+    /// Whether the requested configuration cannot load. When a different
+    /// definition stands, its loads cannot decide this. Otherwise a running
+    /// load decides its own outcome, since a refusal may come from the
+    /// configuration it replaces (such as a delayed first query).
     pub(crate) fn refuses(&self, name: &TableReference) -> bool {
-        !self.is_active(name) && self.is_refused(name)
+        let configuration_refused = self
+            .standing
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .map(|standing| standing.configuration_refused);
+        configuration_refused.unwrap_or_else(|| !self.is_active(name) && self.is_refused(name))
     }
 
     /// Records `names`, the spicepod names of the datasets the app being applied defines but
@@ -235,6 +302,74 @@ impl DatasetLoads {
             .contains_key(&resolve_table_reference(name.clone()))
     }
 
+    /// Starts applying a Spicepod change. The caller holds the runtime's apply
+    /// lock, and calls [`DatasetChange::installed`] once the change's app is.
+    pub(crate) fn begin_change(self: &Arc<Self>) -> DatasetChange {
+        DatasetChange(Arc::clone(self))
+    }
+
+    /// Records that a Spicepod change to `name` was refused, so the definition `app` has
+    /// for it stands, unless an earlier one already does.
+    pub(crate) fn stands(
+        &self,
+        name: &TableReference,
+        app: &Arc<App>,
+        configuration_refused: bool,
+    ) {
+        self.pending.lock().insert(
+            resolve_table_reference(name.clone()),
+            DefinitionChange::Retain(Standing {
+                app: Arc::clone(app),
+                configuration_refused,
+            }),
+        );
+    }
+
+    /// Records that the Spicepod change being applied replaces the definition of `name`
+    /// or removes it. One given up before its app is installed replaces nothing.
+    pub(crate) fn replaced(&self, name: &TableReference) {
+        self.pending.lock().insert(
+            resolve_table_reference(name.clone()),
+            DefinitionChange::Replace,
+        );
+    }
+
+    /// How many installed Spicepod changes have replaced the definition of `name` or
+    /// removed it.
+    pub(crate) fn replacements(&self, name: &TableReference) -> u64 {
+        self.replacements
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The app with the definition that stands for `name`, if the installed one was
+    /// refused ([`Self::stands`]).
+    pub(crate) fn standing(&self, name: &TableReference) -> Option<Arc<App>> {
+        self.standing
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .map(|standing| Arc::clone(&standing.app))
+    }
+
+    /// Notes that the Spicepod change being applied replaces or removes the table of
+    /// `name`, for one that does so before it supersedes the loads of `name`.
+    pub(crate) fn mark_changing(&self, name: &TableReference) {
+        self.changing
+            .lock()
+            .insert(resolve_table_reference(name.clone()));
+    }
+
+    /// Whether a Spicepod change being applied loads `name` again or removes it.
+    /// Its table may be replaced already, while the installed app still has the
+    /// old definition.
+    pub(crate) fn is_changing(&self, name: &TableReference) -> bool {
+        self.changing
+            .lock()
+            .contains(&resolve_table_reference(name.clone()))
+    }
+
     /// Stops every running load of `name`, and returns once none of them is
     /// attempting or will attempt again. Returns whether a load was running: a
     /// load still retrying never registered the dataset, so the configuration
@@ -245,6 +380,7 @@ impl DatasetLoads {
         if let Some(before_startup) = self.before_startup.lock().as_mut() {
             before_startup.insert(name.clone());
         }
+        self.changing.lock().insert(name.clone());
         let Some((attempt_lock, token)) = self
             .loads
             .lock()
@@ -298,6 +434,45 @@ impl Drop for DatasetLoad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A definition stands until a change that replaces it is installed, and a refusal
+    /// after another keeps the first.
+    #[test]
+    fn a_definition_stands_until_a_change_that_replaces_it_is_installed() {
+        let loads = Arc::new(DatasetLoads::default());
+        let name = TableReference::bare("orders");
+        let [first, second] =
+            ["first", "second"].map(|app| Arc::new(app::AppBuilder::new(app).build()));
+        let standing = || loads.standing(&name).map(|app| app.name.clone());
+
+        let change = loads.begin_change();
+        loads.stands(&name, &first, true);
+        change.installed();
+        loads.attempting(&name);
+        assert!(loads.refuses(&name));
+        let abandoned = loads.begin_change();
+        loads.stands(&name, &second, false);
+        drop(abandoned);
+        assert!(loads.refuses(&name));
+        let change = loads.begin_change();
+        loads.stands(&name, &second, false);
+        change.installed();
+        assert!(!loads.refuses(&name));
+        assert_eq!(standing().as_deref(), Some("first"));
+
+        let given_up = loads.begin_change();
+        loads.replaced(&name);
+        drop(given_up);
+        loads.begin_change().installed();
+        assert_eq!(standing().as_deref(), Some("first"));
+        assert_eq!(loads.replacements(&name), 0);
+
+        let change = loads.begin_change();
+        loads.replaced(&name);
+        change.installed();
+        assert_eq!(standing(), None);
+        assert_eq!(loads.replacements(&name), 1);
+    }
     use std::{future::Future, time::Duration};
 
     fn name(table: &str) -> TableReference {
