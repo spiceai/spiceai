@@ -3,7 +3,8 @@ duration: 47s
 description: >
   Tables of a real Apache Spark Connect server answer as PostgreSQL does over
   the same rows, for the operators and functions Spark reads differently from
-  Spice; every Spark type is read as its value; a table with no rows, a table
+  Spice; every Spark type is read, all but the intervals and VARIANT as its
+  value; a table with no rows, a table
   of 1,000 columns, and a join that needs none of a table's columns answer
   right.
 
@@ -134,6 +135,10 @@ steps:
   - query: SELECT id, date_part('year', dt) AS y, date_part('month', dt) AS m, date_part('day', dt) AS d FROM e
   - query: SELECT id, date_part('week', dt) AS w, date_part('doy', dt) AS y, date_part('quarter', dt) AS q FROM e
   - query: SELECT id, date_trunc('month', dt) AS m FROM e
+  - query: SELECT id, date_trunc('year', dt) AS y, date_trunc('quarter', dt) AS q, date_trunc('week', dt) AS w, date_trunc('day', dt) AS d FROM e
+  # Spark answers NULL for this spelling of `quarter`.
+  - query: SELECT id FROM e WHERE date_trunc('qtr', dt) IS NULL
+    expect: { rows: [['3']] }
   - query: SELECT id FROM e WHERE dt >= DATE '2024-01-07' + INTERVAL '1 month'
   - query: SELECT id FROM e WHERE s LIKE 'b\%c%'
   - query: SELECT id FROM e WHERE s ILIKE 'A%'
@@ -143,9 +148,13 @@ steps:
   - query: SELECT id, greatest(k, v) AS g, least(k, v) AS l, coalesce(k, v) AS c, nullif(k, v) AS n FROM e
   - query: SELECT count(*) AS n, count(k) AS k, count(DISTINCT v) AS v, sum(d) AS d, min(s) AS s, avg(k) AS a, stddev(k) AS sd FROM e
   - query: SELECT max(d) AS d, max(s) AS s, var_samp(k) AS v FROM e
+  # Spark rounds a decimal average.
+  - explain: SELECT avg(d) AS a FROM e
+    contains: [AggregateExec, 'VirtualExecutionPlan name=SparkConnect']
   - query: SELECT v, grouping(v) AS g, count(*) AS n FROM e GROUP BY ROLLUP (v)
   - query: SELECT stddev(k) AS sd, sum(k) AS s FROM e WHERE id = 1
   - query: SELECT id, CAST(k AS VARCHAR) AS t, CAST(d AS DOUBLE PRECISION) AS dd FROM e
+  - query: SELECT id, CAST(dt AS TIMESTAMP) AS t FROM e
   - query: SELECT id, row_number() OVER (ORDER BY k NULLS LAST, id) AS n, lag(k) OVER (ORDER BY id) AS p, lead(k, 2) OVER (ORDER BY id) AS q FROM e
   - query: SELECT id, rank() OVER (ORDER BY v) AS r, dense_rank() OVER (ORDER BY v) AS d, ntile(2) OVER (ORDER BY id) AS t FROM e
   - query: SELECT id, sum(v) OVER (ORDER BY id) AS s, count(*) OVER (PARTITION BY v) AS n FROM e
@@ -171,6 +180,19 @@ steps:
         - ['2', null, null, null, null, null, null, null, null, null]
   - query: SELECT CAST(ts AS VARCHAR) AS ts, CAST(tsn AS VARCHAR) AS tsn FROM scalars WHERE id = 1
     expect: { rows: [['2024-03-01T12:34:56.123456Z', '2024-03-01T12:34:56.123456']] }
+  - query: SELECT CAST(date_trunc('hour', ts) AS VARCHAR) AS h, CAST(date_trunc('minute', ts) AS VARCHAR) AS m, CAST(date_trunc('second', ts) AS VARCHAR) AS s, CAST(date_trunc('millisecond', ts) AS VARCHAR) AS ms FROM scalars WHERE id = 1
+    expect: { rows: [['2024-03-01T12:00:00Z', '2024-03-01T12:34:00Z', '2024-03-01T12:34:56Z', '2024-03-01T12:34:56.123Z']] }
+  - query: SELECT id FROM scalars WHERE tsn > CAST(tsn AS TIMESTAMP(0)) AND tsn < CAST('2024-03-01 12:34:56.123456001' AS TIMESTAMP(9))
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM e WHERE CAST(k AS DECIMAL(10,-2)) = 0 ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3'], ['5']] }
+  # Spark keeps nine digits after the point in this sum.
+  - query: SELECT dec + dec AS twice FROM scalars WHERE id = 1
+    expect: { rows: [['2469135780246913578024691356.0246913578']] }
+  - explain: SELECT dec + dec AS twice FROM scalars WHERE id = 1
+    omits: ['`dec` + ']
+  - query: SELECT CAST(ts AS BIGINT) AS us FROM scalars WHERE id = 1
+    expect: { rows: [['1709296496123456']] }
   - query: SELECT id FROM scalars WHERE ts = TIMESTAMP '2024-03-01T12:34:56.123456Z' AND tsn = TIMESTAMP '2024-03-01T12:34:56.123456'
     expect: { rows: [['1']] }
   - query: SELECT id, a[1] AS a1, a[2] AS a2, st['y'] AS y FROM nested
