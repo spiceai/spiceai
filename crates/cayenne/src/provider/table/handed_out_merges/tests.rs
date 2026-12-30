@@ -43,6 +43,7 @@ use crate::metastore::object_native::{
 use crate::provider::maintenance_metrics::recorded_compactions;
 use crate::provider::partition_key::PartitionKeyField;
 use crate::provider::table::CayenneTableProviderBuilder;
+use crate::provider::uncommitted_files::WrittenFileRecord;
 use crate::provider::{StagedBatchId, StagedCommit};
 
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
@@ -2638,6 +2639,12 @@ async fn a_delete_while_the_merge_is_recorded_waits_for_it() {
     let record = tokio::time::timeout(Duration::from_secs(30), faults.wait_held(None))
         .await
         .expect("the record is being written");
+    let table = &trio.writer.table;
+    assert!(
+        table.write_lock_arc().try_lock_owned().is_err()
+            && table.visibility_lock_arc().try_lock_owned().is_err(),
+        "no write starts before the record is written"
+    );
     let delete = tokio::spawn({
         let ctx = trio.writer.ctx.clone();
         let sql = format!("DELETE FROM {} WHERE id = {id}", trio.name);
@@ -2651,6 +2658,62 @@ async fn a_delete_while_the_merge_is_recorded_waits_for_it() {
     assert_eq!(committed, MergeCommitOutcome::Committed);
     delete.await.expect("join").expect("delete");
     trio.expected.retain(|(deleted, _)| *deleted != id);
+    trio.assert_rows().await;
+}
+
+/// An instance that stops being the writer while a commit waits for its writers
+/// commits nothing, and leaves the files to whoever writes the dataset next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_waited_for_writers_checks_again_who_writes() {
+    let trio = Trio::with_batches("small_files_writer_left", 8).await;
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let merged = trio.merge(0, &merge).await;
+    let before = trio.files().await;
+    let table = Arc::clone(&trio.writer.table);
+    let writers = table.write_lock_arc();
+    let write = Arc::clone(&writers).lock_owned().await;
+    let idle = Arc::strong_count(&writers);
+    let commit = tokio::spawn({
+        let table = Arc::clone(&table);
+        let merged = merged.clone();
+        async move { table.commit_handed_out_merge(&merged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while Arc::strong_count(&writers) == idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the commit waits for the writers");
+    assert!(table.table_writes.suspend(), "the gate was open");
+    drop(write);
+    let outcome = commit.await.expect("join").expect("a definite outcome");
+    assert_eq!(outcome, MergeCommitOutcome::NotWriter);
+    assert_eq!(trio.files().await, before);
+    trio.assert_stored(&merged).await;
+}
+
+/// A file a write put in the current snapshot, whose commit is still to come, is
+/// handed to no instance, and does not keep the committed files from one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_no_commit_names_is_not_handed_out() {
+    let trio = Trio::with_batches("small_files_uncommitted", 8).await;
+    let table = &trio.writer.table;
+    let current = table.get_current_snapshot_id();
+    let written = "01b0000000000000000000000000000d_00000.vortex";
+    table
+        .uncommitted_files()
+        .note(&current, written, 8, WrittenFileRecord::default());
+    let listed = table
+        .list_snapshot_files_with_sizes(&current)
+        .await
+        .expect("list the files");
+    assert!(listed.iter().any(|(name, _)| name == written));
+    let merge = trio.hand_out().await.expect("the committed files are due");
+    assert_eq!(input_names(&merge), trio.files().await);
+    let merged = trio.merge(0, &merge).await;
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+    table.uncommitted_files().forget(&current);
     trio.assert_rows().await;
 }
 
