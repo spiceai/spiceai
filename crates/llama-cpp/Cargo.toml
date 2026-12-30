@@ -25,6 +25,9 @@ cmake = "0.1.58"
 [dev-dependencies]
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["net"] }
+
 [[test]]
 name = "integration"
 path = "tests/integration.rs"

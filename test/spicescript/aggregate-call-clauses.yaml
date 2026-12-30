@@ -1,0 +1,61 @@
+name: aggregate-call-clauses
+duration: 10s
+description: >
+  A clause of a call that asks for what the call does without it is left out of
+  the SQL a source gets: an `ORDER BY` inside `sum`, `avg`, `count`, `min` or
+  `max`, which MySQL refuses, and `RESPECT NULLS`, the default, which PostgreSQL
+  refuses. A call whose answer depends on the clause runs in Spice. PostgreSQL,
+  MySQL and DuckDB answer as PostgreSQL does for the plain SQL.
+
+sources:
+  pg: { kind: postgres }
+  my: { kind: mysql }
+  duck: { kind: duckdb }
+
+variants:
+  postgres: {}
+  mysql: { datasets: { t: { from: 'mysql:t', params: '${sources.my.params}' } } }
+  duckdb: { datasets: { t: { from: 'duckdb:t', params: '${sources.duck.params}' } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: aggregate-call-clauses
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.pg.params}
+
+defaults:
+  expect: { oracle: pg }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      pg: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50), (6,'b',30);
+  - source-exec:
+      my: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50), (6,'b',30);
+  - source-exec:
+      duck: CREATE TABLE t (id int PRIMARY KEY, g varchar(8) NOT NULL, v int); INSERT INTO t VALUES (1,'a',10),(2,'a',NULL),(3,'b',30),(4,'b',NULL),(5,'b',50), (6,'b',30);
+  - start: {}
+  - query: SELECT g, sum(v ORDER BY id) AS s FROM t GROUP BY g ORDER BY g
+  - explain: SELECT g, sum(v ORDER BY id) AS s FROM t GROUP BY g ORDER BY g
+    contains: ['base_sql=SELECT', 'sum(']
+    omits: [AggregateExec]
+  - query: SELECT count(v ORDER BY id) AS c, min(v ORDER BY id) AS lo, max(v ORDER BY id DESC) AS hi, sum(DISTINCT v ORDER BY v) AS s FROM t
+  - query: SELECT avg(v ORDER BY id) AS a FROM t
+  - query: SELECT sum(DISTINCT v ORDER BY id) AS s, count(DISTINCT v ORDER BY id) AS c FROM t
+    oracle-sql: SELECT sum(DISTINCT v) AS s, count(DISTINCT v) AS c FROM t
+  - query: SELECT g FROM t GROUP BY g HAVING sum(v ORDER BY id) > 20 ORDER BY sum(v ORDER BY id DESC)
+  - query: SELECT id, lag(v) RESPECT NULLS OVER (ORDER BY id) AS w FROM t ORDER BY id
+    oracle-sql: SELECT id, lag(v) OVER (ORDER BY id) AS w FROM t ORDER BY id
+  - query: SELECT g, array_agg(v) RESPECT NULLS AS a FROM t WHERE id IN (1, 5) GROUP BY g ORDER BY g
+    oracle-sql: SELECT g, array_agg(v) AS a FROM t WHERE id IN (1, 5) GROUP BY g ORDER BY g
+    except: mysql # has no array_agg
+  # The order of the rows is part of these answers.
+  - query: SELECT string_agg(g, ',' ORDER BY id DESC) AS s FROM t
+  - query: SELECT g, array_agg(id ORDER BY id DESC) AS a FROM t GROUP BY g ORDER BY g
+  - query: SELECT first_value(id ORDER BY id DESC) AS f, last_value(id ORDER BY id DESC) AS l FROM t
+    oracle-sql: SELECT max(id) AS f, min(id) AS l FROM t
+  - query: SELECT id, lag(v) IGNORE NULLS OVER (ORDER BY id) AS w FROM t ORDER BY id
+    oracle-sql: SELECT * FROM (VALUES (1, NULL), (2, 10), (3, 10), (4, 30), (5, 30), (6, 50)) AS x(id, w)

@@ -549,7 +549,7 @@ impl NativeTextQuery {
     async fn search_batches(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
         let Prepared {
             data,
@@ -603,7 +603,7 @@ impl NativeTextQuery {
     async fn match_exec(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -687,12 +687,13 @@ impl NativeTextQuery {
         data: &DataFiles,
         live: &BTreeMap<String, LiveFile>,
         hits: &ScoredHits,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
         let table_fields = self.table.table_schema().fields().clone();
-        let projection: Vec<usize> = projection
-            .cloned()
-            .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let projection: Vec<usize> = projection.map_or_else(
+            || (0..self.schema.fields().len()).collect(),
+            <[usize]>::to_vec,
+        );
         let output_schema = Arc::new(self.schema.project(&projection)?);
         let table_columns: Vec<usize> = projection
             .iter()
@@ -1197,7 +1198,7 @@ impl TableProvider for NativeTextQuery {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
