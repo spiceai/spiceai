@@ -15,8 +15,8 @@ spicepod:
   kind: Spicepod
   name: iceberg-catalog-unanswered
   catalogs:
-    - { from: 'iceberg:${sources.api.url}/answers/v1/namespaces', name: answers, params: { iceberg_token: test } }
     - { from: 'iceberg:${sources.api.url}/stalls/v1/namespaces', name: stalls, params: { iceberg_token: test } }
+    - { from: 'iceberg:${sources.api.url}/answers/v1/namespaces', name: answers, params: { iceberg_token: test } }
 
 steps:
   - source-exec:
@@ -55,12 +55,12 @@ steps:
           path: /stalls/v1/namespaces/sales/tables
           status: 200
           headers: { content-type: application/json }
-          body: '{"identifiers":[{"namespace":["sales"],"name":"orders"}]}'
+          body: '{"identifiers":[{"namespace":["sales"],"name":"late_orders"}]}'
         - |
-          path: /stalls/v1/namespaces/sales/tables/orders
+          path: /stalls/v1/namespaces/sales/tables/late_orders
           status: 200
           headers: { content-type: application/json }
-          body: '{"metadata-location":"s3://warehouse/sales/orders/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555551","location":"s3://warehouse/sales/orders","last-sequence-number":0,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"snapshots":[],"refs":{},"snapshot-log":[],"metadata-log":[]},"config":{}}'
+          body: '{"metadata-location":"s3://warehouse/sales/late_orders/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555552","location":"s3://warehouse/sales/late_orders","last-sequence-number":0,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"snapshots":[],"refs":{},"snapshot-log":[],"metadata-log":[]},"config":{}}'
         # The first request that lists the namespaces gets no answer; the ones after it do.
         - |
           path: /stalls/v1/namespaces
@@ -78,5 +78,5 @@ steps:
     expect: { rows: [[orders]] }
     eventually: 30s
   - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'stalls' AND table_schema = 'sales'
-    expect: { rows: [[orders]] }
+    expect: { rows: [[late_orders]] }
     eventually: 150s

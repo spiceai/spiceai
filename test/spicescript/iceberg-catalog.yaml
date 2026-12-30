@@ -65,14 +65,25 @@ steps:
       WHERE catalog_name = 'ice' AND schema_name IN ('${sources.ice.namespace}_other', '${sources.ice.namespace}_other2')
     expect: { rows: [[main_other]] }
 
+  - query: SELECT * FROM ice.${sources.ice.namespace}.items
+    oracle-sql: SELECT * FROM items
+    comparison: exact
   - query: SELECT * FROM ice.${sources.ice.namespace}.orders
     oracle-sql: SELECT * FROM orders
+    comparison: exact
   - query: SELECT * FROM ice.${sources.ice.namespace}_other.orders
     oracle-sql: SELECT * FROM lake.${sources.ice.namespace}_other.orders
+    comparison: exact
   - query: &typed SELECT * FROM ice.${sources.ice.namespace}.typed
     oracle-sql: SELECT * FROM typed
+    comparison: exact
+  # Integer microseconds, so an instant before 1970 cannot be printed as another.
+  - query: SELECT id, arrow_cast(stamp, 'Int64') AS us FROM ice.${sources.ice.namespace}.typed
+    oracle-sql: SELECT id, epoch_us(stamp) AS us FROM typed
+    comparison: exact
   - query: SELECT * FROM ice.${sources.ice.namespace}."Order Lines"
     oracle-sql: SELECT * FROM "Order Lines"
+    comparison: exact
   - query: SELECT "OrderId", "select" FROM ice.${sources.ice.namespace}."Order Lines" WHERE "Unit Price" > 1 AND "select" IS NOT NULL
     oracle-sql: SELECT "OrderId", "select" FROM "Order Lines" WHERE "Unit Price" > 1 AND "select" IS NOT NULL
   - query: SELECT count(*) AS n, sum(id) AS total FROM ice.${sources.ice.namespace}.empty_t
@@ -123,13 +134,16 @@ steps:
     expect: { rows: [[main_other2]] }
   - query: SELECT * FROM ice.${sources.ice.namespace}.later
     oracle-sql: SELECT * FROM later
+    comparison: exact
   - query: SELECT * FROM ice.${sources.ice.namespace}_other2.t2
     oracle-sql: SELECT * FROM lake.${sources.ice.namespace}_other2.t2
+    comparison: exact
   - query: SELECT count(*) AS n, max(id) AS last FROM ice.${sources.ice.namespace}.orders
     oracle-sql: SELECT count(*) AS n, max(id) AS last FROM orders
   # The refresh discards cached plans just after it installs the new tables.
   - query: *typed
     oracle-sql: SELECT * FROM typed
+    comparison: exact
     eventually: 10s
   - query: SELECT * FROM ice.${sources.ice.namespace}.items
     expect-error: not found
