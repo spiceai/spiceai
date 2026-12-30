@@ -169,26 +169,49 @@ async fn a_scan_after_a_failed_or_cancelled_one_takes_its_own_view() {
     }
 }
 
-/// Two scans planned at the same time take one view between them.
+/// A scan planned while the first one still captures the table waits for that
+/// view, and takes one of its own if the first scan is cancelled.
 #[tokio::test(flavor = "multi_thread")]
-async fn two_scans_planned_together_take_one_view() {
-    let table = Table::create("planned_together").await;
-    table.write(&[1, 2], 10).await;
-    let views = Arc::new(StatementViews::default());
-    let writer = Table {
-        provider: Arc::clone(&table.provider),
-        ctx: table.ctx.clone(),
-    };
-    // The write lands while the first scan is about to capture.
-    *table.provider.test_pre_scan_view_admission_hook.lock() = Some(Box::new(move || {
-        Box::pin(async move { writer.write(&[3], 20).await })
-    }));
-    let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(table.plan(&views), table.plan(&views))
-    })
-    .await
-    .expect("the scans do not wait for each other");
-    assert_eq!(table.rows(first).await, table.rows(second).await);
+async fn a_scan_planned_beside_the_first_waits_for_its_view() {
+    for cancelled in [false, true] {
+        let table = Table::create("planned_together").await;
+        table.write(&[1, 2], 10).await;
+        let views = Arc::new(StatementViews::default());
+        let (captured, first_captured) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+        *table.provider.test_post_scan_view_selection_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                captured.send(()).expect("the test waits");
+                let _ = resumed.await;
+            })
+        }));
+        let mut first = Box::pin(table.plan(&views));
+        tokio::select! {
+            _ = &mut first => panic!("the first scan holds its view back"),
+            reached = first_captured => reached.expect("the first scan captured the table"),
+        }
+        let mut second = Box::pin(table.plan(&views));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut second).await;
+        assert!(early.is_err(), "the second scan did not wait for the first");
+        table.write(&[3], 20).await;
+
+        let limit = Duration::from_secs(30);
+        if cancelled {
+            drop(first);
+            let second = tokio::time::timeout(limit, second)
+                .await
+                .expect("the second scan waits for nobody");
+            assert_eq!(table.rows(second).await, vec![(1, 10), (2, 10), (3, 20)]);
+        } else {
+            resume.send(()).expect("the first scan waits");
+            let (first, second) =
+                tokio::time::timeout(limit, async { tokio::join!(first, second) })
+                    .await
+                    .expect("the scans do not wait for each other");
+            assert_eq!(table.rows(first).await, vec![(1, 10), (2, 10)]);
+            assert_eq!(table.rows(second).await, vec![(1, 10), (2, 10)]);
+        }
+    }
 }
 
 /// The views are kept per table, not per name: a table dropped and created

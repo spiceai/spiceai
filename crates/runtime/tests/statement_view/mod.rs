@@ -16,7 +16,8 @@ limitations under the License.
 
 //! Every scan of one query reads the same state of a table. The query scans the
 //! table twice with [`WriteBetween`] in the middle, whose scan writes the table
-//! while the query is planned, so the write lands between the two scans.
+//! while the query is planned, so the write lands between the two scans. The
+//! joins are outer ones, which the optimizer does not reorder.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -219,17 +220,17 @@ async fn a_full_refresh_between_two_scans_shows_in_both_or_neither() {
     let dir = tempfile::tempdir().expect("temp dir");
     let rt = start(dir.path(), false).await;
     write(&rt, UpdateType::Overwrite, rows(0, 0)).await;
-    // Every row of the first state joins itself; none joins the second.
     let counts = answer(
         &rt,
         UpdateType::Overwrite,
         rows(ROWS, 1),
-        "SELECT count(*) FROM events a \
-         JOIN between m ON a.id = m.id \
-         JOIN events b ON a.id = b.id",
+        "SELECT count(m.id), count(b.id) FROM events a \
+         LEFT JOIN between m ON a.id = m.id \
+         LEFT JOIN events b ON a.id = b.id",
     )
     .await;
-    assert_eq!(counts, [ROWS]);
+    // Every row of the first state joins itself; none joins the second.
+    assert_eq!(counts, [ROWS, ROWS]);
     rt.shutdown().await;
 }
 
@@ -244,19 +245,21 @@ async fn an_upsert_between_the_scans_of_a_self_join_leaves_every_row_equal_to_it
         &rt,
         UpdateType::Append,
         rows(0, 1),
-        "SELECT count(*), count(*) FILTER (WHERE a.version <> b.version) FROM events a \
-         JOIN between m ON a.id = m.id \
-         JOIN events b ON a.id = b.id",
+        "SELECT count(m.id), count(*) FILTER (WHERE a.version <> b.version) FROM events a \
+         LEFT JOIN between m ON a.id = m.id \
+         LEFT JOIN events b ON a.id = b.id",
     )
     .await;
     assert_eq!(counts, [ROWS, 0]);
     rt.shutdown().await;
 }
 
-/// A table whose scan keeps the views of the statement that plans it.
+/// A table whose scan keeps the views of the statement that plans it, and then
+/// fails if it `fails`.
 #[derive(Debug)]
 struct KeepViews {
     views: std::sync::mpsc::SyncSender<Arc<util::session_state::StatementViews>>,
+    fails: bool,
     ids: MemTable,
 }
 
@@ -283,38 +286,44 @@ impl TableProvider for KeepViews {
             .expect("a statement's scans share its views");
         assert!(views.slot::<_, ()>(&Arc::new(())).is_some(), "still open");
         self.views.send(views).expect("the test reads the views");
+        if self.fails {
+            return Err(DataFusionError::Execution("the scan fails".to_string()));
+        }
         self.ids.scan(state, projection, filters, limit).await
     }
 }
 
 /// A query has let go of its views once it is planned, also when nobody reads
-/// its rows, and so has a prepared one.
+/// its rows or its planning failed, and so has a prepared one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_planned_query_holds_no_views() {
     let _tracing = init_tracing(Some("integration=debug,info"));
     register_test_connectors().await;
     let dir = tempfile::tempdir().expect("temp dir");
     let rt = start(dir.path(), false).await;
+    let ctx = &rt.datafusion().ctx;
     let (views, kept) = std::sync::mpsc::sync_channel(8);
-    let ids = MemTable::try_new(schema(), vec![vec![rows(0, 0)]]).expect("ids");
-    rt.datafusion()
-        .ctx
-        .register_table("keep_views", Arc::new(KeepViews { views, ids }))
-        .expect("register");
-    run_query(&rt, "PREPARE ids AS SELECT id FROM keep_views")
+    for (name, fails) in [("keep_views", false), ("keep_views_and_fail", true)] {
+        let table = KeepViews {
+            views: views.clone(),
+            fails,
+            ids: MemTable::try_new(schema(), vec![vec![rows(0, 0)]]).expect("ids"),
+        };
+        ctx.register_table(name, Arc::new(table)).expect("register");
+    }
+    // Queries without a session of their own see the statements prepared here.
+    ctx.sql("PREPARE ids AS SELECT id FROM keep_views")
         .await
         .expect("prepare");
-    for sql in ["SELECT id FROM keep_views", "EXECUTE ids"] {
-        let unread = rt
-            .datafusion()
-            .query_builder(sql)
-            .build()
-            .run()
-            .await
-            .expect("plan the query");
+    for (sql, fails) in [
+        ("SELECT id FROM keep_views", false),
+        ("EXECUTE ids", false),
+        ("SELECT id FROM keep_views_and_fail", true),
+    ] {
+        let unread = rt.datafusion().query_builder(sql).build().run().await;
+        assert_eq!(unread.is_err(), fails, "{sql}");
         let views = kept.try_recv().expect("the query scanned the table");
         assert!(views.slot::<_, ()>(&Arc::new(())).is_none(), "{sql}");
-        drop(unread);
     }
     rt.shutdown().await;
 }

@@ -1894,7 +1894,7 @@ impl Query {
                         }
                     };
 
-                    views.close();
+                    drop(views);
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
                     let task_ctx = Arc::new(TaskContext::from(&session));
                     let stream = match execute_stream_preserving_output_order(
@@ -2056,7 +2056,7 @@ impl Query {
                     } else {
                         Arc::new(TaskContext::from(&session))
                     };
-                    views.close();
+                    drop(views);
 
                     Self::ensure_not_cancelled(&query_cancel_token, &query_id_str, &timeout_state)?;
 
@@ -4130,11 +4130,21 @@ fn statement_runs_dml(statement: &datafusion::sql::parser::Statement) -> bool {
 }
 
 /// Lets every scan planned on `session` from now on read the same view of each
-/// table, until the returned views are closed.
-fn one_view_per_table(session: &mut SessionState) -> Arc<util::session_state::StatementViews> {
+/// table, until the returned value is dropped.
+fn one_view_per_table(session: &mut SessionState) -> OpenViews {
     let views = Arc::new(util::session_state::StatementViews::default());
     session.config_mut().set_extension(Arc::clone(&views));
-    views
+    OpenViews(views)
+}
+
+/// Closes a statement's views when its planning ends, also when it fails or is
+/// cancelled: whoever kept the session then keeps no view alive.
+struct OpenViews(Arc<util::session_state::StatementViews>);
+
+impl Drop for OpenViews {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// Whether any node of `plan` writes: DML, a CTAS, or a DDL/DML extension node.
