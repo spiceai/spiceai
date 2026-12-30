@@ -40,6 +40,7 @@ use vortex::arrow::ArrowSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::io::InstrumentedReadAt;
 use vortex::layout::LayoutReader;
+use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::metrics::DefaultMetricsRegistry;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
@@ -96,6 +97,7 @@ pub struct VortexSource {
     pub(super) expected_etags: bool,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
+    scan_metrics: ScanMetrics,
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
     segment_cache: Option<Arc<SharedSegmentCache>>,
     target_partitions: Option<usize>,
@@ -181,6 +183,8 @@ impl VortexSource {
         let full_schema = table_schema.table_schema();
         let indices = (0..full_schema.fields().len()).collect::<Vec<_>>();
         let projection = ProjectionExprs::from_indices(&indices, full_schema);
+        let vx_metrics_registry = Arc::new(DefaultMetricsRegistry::default());
+        let scan_metrics = ScanMetrics::new(vx_metrics_registry.as_ref());
 
         Self {
             session,
@@ -196,7 +200,8 @@ impl VortexSource {
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
             expected_etags: false,
             vortex_reader_factory: None,
-            vx_metrics_registry: Arc::new(DefaultMetricsRegistry::default()),
+            vx_metrics_registry,
+            scan_metrics,
             file_metadata_cache: None,
             segment_cache: None,
             target_partitions: None,
@@ -543,6 +548,7 @@ impl FileSource for VortexSource {
             batch_size,
             limit: base_config.limit.map(|l| l as u64),
             metrics_registry: Arc::clone(&self.vx_metrics_registry),
+            scan_metrics: self.scan_metrics.clone(),
             layout_readers: Arc::clone(&self.layout_readers),
             natural_split_ranges: Arc::clone(&self.natural_split_ranges),
             has_output_ordering: !base_config.output_ordering.is_empty(),
