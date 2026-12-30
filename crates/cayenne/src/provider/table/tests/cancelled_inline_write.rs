@@ -918,9 +918,23 @@ async fn a_bake_dropped_after_it_settled_the_inline_rows_leaves_the_table_writab
 
         let baking = table.provider.clone_for_write();
         let settle = Box::pin(async move { baking.drop_hidden_inline_rows().await });
-        drop_at(&table.provider, settle, Dropped::AfterCommit)
+        let resume = drop_at(&table.provider, settle, Dropped::AfterCommit).await;
+        let mut quiesced = Box::pin(table.provider.quiesce());
+        if tokio::time::timeout(Duration::from_millis(200), &mut quiesced)
             .await
-            .notify_one();
+            .is_ok()
+        {
+            wrong.0.push(format!(
+                "{case}: the close of maintenance did not wait for the bake's commit"
+            ));
+        }
+        resume.notify_one();
+        if !wrong.0.is_empty() {
+            break;
+        }
+        tokio::time::timeout(STEP_TIMEOUT, quiesced)
+            .await
+            .expect("the close ends once the commit has");
         writes_ended(&table.provider).await;
 
         if let Err(error) = write(&table.provider, &keys(5..10, 2)).await {

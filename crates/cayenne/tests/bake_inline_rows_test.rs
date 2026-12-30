@@ -33,6 +33,7 @@ use datafusion_table_providers::util::{
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -491,17 +492,41 @@ async fn a_bake_prunes_under_overlapping_updates(fixture: TestFixture) -> TestRe
     let provider = Arc::clone(&table.provider);
     let bake = tokio::spawn(async move { provider.bake_seq_prefix_protected_snapshots().await });
     let mut overlaps = 0;
+    let mut kept_out = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !bake.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "the bake never ends");
+        let staged = AtomicBool::new(false);
+        let stage_next = async {
+            let next = table.stage_update().await;
+            staged.store(true, Ordering::Release);
+            next
+        };
+        // Publishes once the next update is staged, or the bake keeps it out.
         let publish = async {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            while !staged.load(Ordering::Acquire) {
+                if table.provider.append_admission_held_exclusively() {
+                    kept_out = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
             update.await
         };
-        let (next, published) = tokio::join!(table.stage_update(), publish);
+        let (next, published) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(stage_next, publish)
+        })
+        .await
+        .map_err(|_| "overlapping updates block each other")?;
         published?;
         update = next?.0;
         overlaps += 1;
     }
     update.await?;
+    assert!(
+        kept_out,
+        "with an update always staged, the bake keeps new ones out"
+    );
     assert!(bake.await??, "the bake commits");
     assert!(overlaps > 1, "updates overlapped while the bake ran");
     assert!(

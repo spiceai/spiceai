@@ -36731,8 +36731,8 @@ impl CayenneTableProvider {
     /// runtime's generation drain checkpoints the tier when it closes the
     /// table's change sink, but only if that close succeeds.
     ///
-    /// Closing maintenance ends these waits at once: a bake's wait for the bake
-    /// slot, a whole-table reclaim's wait for its permit, a position-delete
+    /// Closing maintenance ends these waits at once: a bake's waits for the bake
+    /// slot and for unpublished changes to the inline rows, a whole-table reclaim's wait for its permit, a position-delete
     /// merge's wait for the visibility lock, the deletion-vector count's catalog
     /// read, a file read to rebuild missing sketches, a manifest-rebuild
     /// retry's backoff, and the write-driven task's merge-selection read and
@@ -36981,7 +36981,10 @@ impl CayenneTableProvider {
                     .fetch_max(cutoff, Ordering::AcqRel);
                 cutoff
             }
-            Ok(false) => floor,
+            Ok(false) => {
+                self.log_inline_rows_not_settled(&"they cannot be rewritten now");
+                floor
+            }
             Err(error) => {
                 self.log_inline_rows_not_settled(&error);
                 floor
@@ -36989,11 +36992,11 @@ impl CayenneTableProvider {
         }
     }
 
-    fn log_inline_rows_not_settled(&self, error: &dyn std::error::Error) {
+    fn log_inline_rows_not_settled(&self, reason: &dyn std::fmt::Display) {
         tracing::debug!(
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
-            %error,
+            %reason,
             "Could not settle the inline rows; keeping the tombstones that may hide one"
         );
     }
@@ -37034,6 +37037,8 @@ impl CayenneTableProvider {
         }
         let table = self.clone_for_write();
         super::finish_when_dropped::run(async move {
+            // `quiesce` waits for this mark once a dropped bake holds no lock.
+            let _running = MaintenanceTickRunning::enter(&table.maintenance_ticks_running);
             let _locks = (write, checkpoint);
             table.drop_hidden_inline_rows_locked().await
         })
