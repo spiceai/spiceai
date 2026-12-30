@@ -2930,7 +2930,7 @@ impl AcceleratedTable {
         &self,
         _below: &Arc<dyn TableProvider>,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -3038,7 +3038,7 @@ impl AcceleratedTable {
             projection.map(|projection| {
                 let schema = self.accelerator.schema();
                 let mut extended = extend_projection_for_caching(Some(projection), &schema)
-                    .unwrap_or_else(|| projection.clone());
+                    .unwrap_or_else(|| projection.to_vec());
                 let required: std::collections::HashSet<_> = filters_to_reapply
                     .iter()
                     .flat_map(Expr::column_refs)
@@ -3054,7 +3054,7 @@ impl AcceleratedTable {
         } else {
             None
         };
-        let scan_projection = extended_projection.as_ref().or(projection);
+        let scan_projection = extended_projection.as_deref().or(projection);
         let input = if matches!(
             (is_caching_mode, &self.zero_results_action),
             (false, ZeroResultsAction::ReturnEmpty)
@@ -3153,7 +3153,7 @@ impl AcceleratedTable {
                     self.io_runtime.clone(),
                     restriction,
                     filters.to_vec(),
-                    projection.cloned(),
+                    projection.map(<[usize]>::to_vec),
                     limit,
                     Arc::clone(&self.accelerator_write_mutex),
                     Arc::clone(&self.in_flight_revalidations),
@@ -3245,7 +3245,7 @@ impl AcceleratedTable {
     /// build/probe swap flip the surviving values, so the rule's output schema
     /// no longer equals its input and the physical-optimizer schema invariant
     /// fails. See `data_components::inferred_schema`.
-    fn scan_output_schema(&self, projection: Option<&Vec<usize>>) -> SchemaRef {
+    fn scan_output_schema(&self, projection: Option<&[usize]>) -> SchemaRef {
         let full_schema = self.schema();
         let mut metadata = full_schema.metadata().clone();
         data_components::inferred_schema::strip_inferred_metadata(&mut metadata);
@@ -3281,7 +3281,7 @@ impl data_accelerator_api::AccelerationRead for AcceleratedTable {
     }
 
     fn scan_output_schema(&self, projection: &[usize]) -> SchemaRef {
-        AcceleratedTable::scan_output_schema(self, Some(&projection.to_vec()))
+        AcceleratedTable::scan_output_schema(self, Some(projection))
     }
 }
 
@@ -3451,6 +3451,27 @@ impl TableLayer for AcceleratedTable {
 
     fn schema(&self, _below: &Arc<dyn TableProvider>) -> SchemaRef {
         AcceleratedTable::schema(self)
+    }
+
+    /// The default an `INSERT` uses for a column it leaves out. In every write
+    /// mode but `AcceleratorOnly` the source stores the row, so the source's
+    /// answer comes first: it refuses a column whose default it applies itself.
+    fn get_column_default<'a>(
+        &'a self,
+        below: &'a Arc<dyn TableProvider>,
+        column: &str,
+    ) -> Option<&'a Expr> {
+        let source_default = match &self.write_mode {
+            WriteMode::AcceleratorOnly => None,
+            WriteMode::WriteThrough | WriteMode::WriteBack => self
+                .federated
+                .try_table_provider_sync_ref()
+                .and_then(|source| source.get_column_default(column)),
+            WriteMode::DualWrite {
+                federated_provider, ..
+            } => federated_provider.get_column_default(column),
+        };
+        source_default.or_else(|| below.get_column_default(column))
     }
 
     fn supports_filters_pushdown(
@@ -3820,12 +3841,11 @@ impl TableLayer for AcceleratedTable {
         state: &dyn Session,
         args: ScanArgs<'a>,
     ) -> DataFusionResult<ScanResult> {
-        let projection = args.projection().map(<[usize]>::to_vec);
         let plan = self
             .scan_plan(
                 below,
                 state,
-                projection.as_ref(),
+                args.projection(),
                 args.filters().unwrap_or(&[]),
                 args.limit(),
             )
@@ -3843,7 +3863,7 @@ impl TableLayer for AcceleratedTable {
 /// `None` if both columns are already present (or `projection` is `None`,
 /// meaning the caller already wants the full schema).
 fn extend_projection_for_caching(
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     schema: &SchemaRef,
 ) -> Option<Vec<usize>> {
     let proj = projection?;
@@ -3859,7 +3879,7 @@ fn extend_projection_for_caching(
         if proj.contains(&idx) {
             continue;
         }
-        let target = extended.get_or_insert_with(|| proj.clone());
+        let target = extended.get_or_insert_with(|| proj.to_vec());
         if !target.contains(&idx) {
             target.push(idx);
         }

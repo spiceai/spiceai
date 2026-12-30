@@ -372,7 +372,7 @@ class CachedFetchTest(unittest.TestCase):
         self.assertEqual(self.source.count(SOURCE_PATH), 1)
         self.assertIn("attempt 2 of 2", proc.stdout)
 
-    def test_cache_refusal_is_not_retried(self):
+    def test_cache_403_is_not_retried(self):
         self.cache.script[CACHE_PATH] = [403]
         self.source.script[SOURCE_PATH] = [CONTENT]
         self.assert_fetched(self.run_fetch())
@@ -485,12 +485,24 @@ class CachedFetchTest(unittest.TestCase):
         self.assert_no_write_attempt()
         self.assertEqual(self.cache.sts_requests, [])
 
-    def test_nothing_is_written_when_the_cache_refused_the_read(self):
+    def test_a_403_is_a_miss_and_is_written_back(self):
+        # What S3 answers for a missing object to a reader that may not list the bucket.
         self.cache.script[CACHE_PATH] = [403]
         self.source.script[SOURCE_PATH] = [CONTENT]
         self.assert_fetched(self.run_fetch(oidc=True))
-        self.assert_no_write_attempt()
-        self.assertEqual(self.cache.sts_requests, [])
+        self.assertEqual(self.cache.count(CACHE_PATH), 1)
+        self.assertEqual(self.cache.puts, [CACHE_PATH])
+        self.assertEqual(self.cache.stored[CACHE_PATH], CONTENT)
+
+    def test_a_cache_that_refuses_reads_and_writes_does_not_fail_the_job(self):
+        self.cache.script[CACHE_PATH] = [403]
+        self.cache.put_status = 403
+        self.source.script[SOURCE_PATH] = [CONTENT]
+        proc = self.run_fetch(oidc=True)
+        self.assert_fetched(proc)
+        self.assertEqual(self.cache.puts, [CACHE_PATH])
+        self.assertNotIn(CACHE_PATH, self.cache.stored)
+        self.assertIn("::warning::Could not write", proc.stdout)
 
     def test_nothing_is_written_when_the_cache_kept_failing(self):
         self.cache.script[CACHE_PATH] = [503, 503]

@@ -4545,6 +4545,7 @@ fn protected_snapshot<'a>(
         pending_durable_flips: &[],
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
+        joins_current_snapshot: false,
         full_text_runs: &[],
         lookup_runs: &[],
     }

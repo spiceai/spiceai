@@ -32,7 +32,7 @@ use arrow::{
     error::ArrowError,
     row::{RowConverter, Rows, SortField},
 };
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{Metadata, Schema, SchemaRef};
 use arrow_tools::record_batch::{slice_memory_size, try_cast_to};
 use arrow_tools::schema::schema_meta_get_computed_columns;
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
@@ -164,7 +164,7 @@ fn table_provider_with_existing_metadata(
 /// layer above it intact so indexes and federation stay discoverable.
 fn metadata_enriched_table_provider_preserving_indexes(
     provider: Arc<dyn TableProvider>,
-    table_metadata: &HashMap<String, String>,
+    table_metadata: &Metadata,
     field_metadata: &FieldMetadata,
 ) -> Arc<dyn TableProvider> {
     if table_metadata.is_empty() && field_metadata.is_empty() {
@@ -237,7 +237,8 @@ pub(crate) fn collect_all_indexes(
         .collect()
 }
 
-/// Whether a successful refresh changed the accelerator's contents.
+/// How a refresh that did not fail ended, and whether it changed the accelerator's
+/// contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshOutcome {
     /// The refresh may have written to or reloaded the accelerator.
@@ -245,6 +246,20 @@ pub enum RefreshOutcome {
     /// The accelerator already matched the source, so nothing was written:
     /// the source reported unchanged data, or no newer snapshot was available.
     UpToDate,
+    /// The refresh failed while the runtime was shutting down. It may have written
+    /// to the accelerator, but it must not be recorded or acknowledged as a load.
+    Interrupted,
+}
+
+impl RefreshOutcome {
+    /// Whether the accelerator holds everything the refresh was to load.
+    #[must_use]
+    pub fn completed(self) -> bool {
+        match self {
+            Self::Refreshed | Self::UpToDate => true,
+            Self::Interrupted => false,
+        }
+    }
 }
 
 pub struct RefreshTaskBuilder {
@@ -528,10 +543,14 @@ impl RefreshTaskBuilder {
 
     #[must_use]
     pub fn build(self) -> RefreshTask {
-        self.build_with_refresh_write(Arc::default())
+        self.build_with_refresh_write(Arc::default(), None)
     }
 
-    pub(super) fn build_with_refresh_write(self, refresh_write: Arc<Mutex<()>>) -> RefreshTask {
+    pub(super) fn build_with_refresh_write(
+        self,
+        refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+        initial_copy: Option<std::sync::Weak<InitialCopy>>,
+    ) -> RefreshTask {
         let semaphore = self
             .semaphore
             .unwrap_or_else(|| Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)));
@@ -607,6 +626,7 @@ impl RefreshTaskBuilder {
             leaves_out_source_text_bound: AtomicBool::new(false),
             session_state,
             refresh_write,
+            initial_copy,
         }
     }
 }
@@ -648,6 +668,24 @@ impl DatasetMetricLabels {
     /// no string copy.
     pub(crate) fn tagged(&self, key: &'static str, value: &'static str) -> [KeyValue; 2] {
         [self.dataset_only[0].clone(), KeyValue::new(key, value)]
+    }
+}
+
+/// A localpod copy reads its parent once. Keep that snapshot current until
+/// its completion handler has checkpointed it and joined the parent's sink.
+pub(super) struct InitialCopy {
+    parent_writes: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    snapshot: std::sync::OnceLock<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl InitialCopy {
+    pub(super) fn new(
+        parent_writes: &Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    ) -> Self {
+        Self {
+            parent_writes: Arc::clone(parent_writes),
+            snapshot: std::sync::OnceLock::new(),
+        }
     }
 }
 
@@ -720,7 +758,8 @@ pub struct RefreshTask {
     session_state: Arc<SessionState>,
     /// A replacement must see the previous save before choosing its append window.
     /// Lock order is subscriber fence, `refresh_write`, sink, accelerator write lock.
-    refresh_write: Arc<Mutex<()>>,
+    refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    initial_copy: Option<std::sync::Weak<InitialCopy>>,
 }
 
 impl std::fmt::Debug for RefreshTask {
@@ -914,8 +953,27 @@ impl RefreshTask {
             // Limit parallel refreshes via a semaphore. The permit covers one attempt, so a
             // refresh waiting out a retry backoff does not hold back other datasets.
             let _permit = self.semaphore.acquire().await;
+            // Take the slot first: the parent may need the last slot to save.
+            // A failed attempt releases the parent before retry backoff. Only
+            // the successful attempt hands its snapshot to the completion loop.
+            let snapshot = match self
+                .initial_copy
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                Some(copy) => {
+                    let guard = Arc::clone(&copy.parent_writes).shared_owned().await;
+                    Some((copy, guard))
+                }
+                None => None,
+            };
             match self.run_once(&refresh).await {
-                Ok(outcome) => Ok(outcome),
+                Ok(outcome) => {
+                    if let Some((copy, guard)) = snapshot {
+                        copy.snapshot.get_or_init(|| guard);
+                    }
+                    Ok(outcome)
+                }
                 Err(retry_err) => {
                     self.leave_out_source_text_bound(&refresh);
                     if !self.runtime_status.is_shutdown()
@@ -1149,9 +1207,8 @@ impl RefreshTask {
             Err(e) => {
                 // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
                 // This is expected and should not be logged as an error.
-                // Report `Refreshed` so a canceled refresh never keeps cached results.
                 if self.runtime_status.is_shutdown() {
-                    return Ok(RefreshOutcome::Refreshed);
+                    return Ok(RefreshOutcome::Interrupted);
                 }
                 self.log_refresh_error(
                     inner_err_from_retry_ref(&e),
@@ -1194,9 +1251,8 @@ impl RefreshTask {
         {
             // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
             // This is expected and should not be logged as an error.
-            // Report `Refreshed` so a canceled refresh never keeps cached results.
             if self.runtime_status.is_shutdown() {
-                return Ok(RefreshOutcome::Refreshed);
+                return Ok(RefreshOutcome::Interrupted);
             }
             tracing::warn!(
                 "Failed to load data for {} {}: {}",
@@ -4956,9 +5012,9 @@ mod tests {
         let schema = Arc::new(Schema::new_with_metadata(
             vec![
                 Field::new("id", DataType::Int64, false)
-                    .with_metadata([("field_meta".to_string(), "field_value".to_string())].into()),
+                    .with_metadata([("field_meta".to_string(), "field_value".to_string())]),
             ],
-            [("table_meta".to_string(), "table_value".to_string())].into(),
+            [("table_meta".to_string(), "table_value".to_string())],
         ));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -5933,7 +5989,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -6642,7 +6698,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -7048,7 +7104,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {

@@ -38,7 +38,7 @@ limitations under the License.
 //! `None`, leaving the original scan+aggregate in place.
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::Decimal128Type;
+use arrow::datatypes::{Decimal256Type, i256};
 use arrow_schema::Schema;
 use arrow_schema::{DataType, FieldRef};
 use datafusion::error::Result as DataFusionResult;
@@ -347,38 +347,43 @@ fn scalar_for_kind(
 /// `DataFusion`'s [`DecimalAverager`], so truncation, precision validation and
 /// overflow match the `AvgAccumulator` bit for bit.
 ///
-/// Only a `Decimal128` output over a decimal sum that fits `i128` is folded.
-/// Anything else (another decimal width, a non-decimal sum, a sum out of
-/// `i128` range, or an averager that would overflow) returns `None`, leaving
-/// the real scan and aggregate to answer.
+/// It divides in 256 bits for every output width: the quotient is the exact one,
+/// truncated, whichever width the scan's accumulator divides in.
+///
+/// Only a `Decimal128` or `Decimal256` output is folded: `avg` widens to the
+/// latter past 34 digits of input precision. Anything else (a narrower decimal,
+/// a non-decimal sum, or an averager that would overflow) returns `None`,
+/// leaving the real scan and aggregate to answer.
 fn decimal_avg(sum: &ScalarValue, non_null: usize, field: &FieldRef) -> Option<ScalarValue> {
-    let DataType::Decimal128(target_precision, target_scale) = *field.data_type() else {
+    let (DataType::Decimal128(target_precision, target_scale)
+    | DataType::Decimal256(target_precision, target_scale)) = *field.data_type()
+    else {
         return None;
     };
     let (sum, sum_scale) = match sum {
-        ScalarValue::Decimal128(Some(value), _, scale) => (*value, *scale),
-        ScalarValue::Decimal256(Some(value), _, scale) => (value.to_i128()?, *scale),
+        ScalarValue::Decimal128(Some(value), _, scale) => (i256::from_i128(*value), *scale),
+        ScalarValue::Decimal256(Some(value), _, scale) => (*value, *scale),
         _ => return None,
     };
     // `DecimalAverager`'s `10^scale` factors are only meaningful for scales >= 0.
     if sum_scale < 0 || target_scale < 0 {
         return None;
     }
-    let Ok(count) = i128::try_from(non_null) else {
-        return None;
-    };
-    let Ok(averager) =
-        DecimalAverager::<Decimal128Type>::try_new(sum_scale, target_precision, target_scale)
-    else {
-        return None;
-    };
+    let count = i256::from_i128(i128::try_from(non_null).ok()?);
     // An overflowing quotient is a query error on the scan path; decline so the
     // scan reports it rather than folding a different outcome.
-    let Ok(avg) = averager.avg(sum, count) else {
-        return None;
-    };
+    let avg = DecimalAverager::<Decimal256Type>::try_new(sum_scale, target_precision, target_scale)
+        .and_then(|averager| averager.avg(sum, count))
+        .ok()?;
+    if matches!(field.data_type(), DataType::Decimal256(..)) {
+        return Some(ScalarValue::Decimal256(
+            Some(avg),
+            target_precision,
+            target_scale,
+        ));
+    }
     Some(ScalarValue::Decimal128(
-        Some(avg),
+        Some(avg.to_i128()?),
         target_precision,
         target_scale,
     ))
@@ -856,7 +861,7 @@ mod tests {
     fn folds_wide_decimal_avg_without_f64_precision_loss() {
         // DECIMAL(38,10): SUM = -139628283172.3247345130 over 19999 non-null rows.
         // The exact quotient is -6981763.24677857565443..., truncated at the
-        // Decimal128(38, 14) output scale. Through f64 only ~17 significant
+        // Decimal256(42, 14) output scale. Through f64 only ~17 significant
         // digits survive (-6981763.24677857574912).
         let exec = decimal_avg_aggregate(38, 10);
         let folded = folded_scalar(
@@ -869,9 +874,9 @@ mod tests {
         );
         assert_eq!(
             folded,
-            Some(ScalarValue::Decimal128(
-                Some(-698_176_324_677_857_565_443),
-                38,
+            Some(ScalarValue::Decimal256(
+                Some(i256::from_i128(-698_176_324_677_857_565_443)),
+                42,
                 14
             ))
         );

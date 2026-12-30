@@ -217,11 +217,11 @@ every object under an `s3://` prefix; it refuses a bare bucket.
 
 `.github/workflows/object_store_wal.yml` runs on the self-hosted pools:
 `spiceai-dev-runners` for Linux, and for macOS whichever Mac is free first in
-`spiceai-macos` or `spiceai-macos-large`. It runs for
-changes to this crate, its harness, the workflow, the workspace manifest and
-lockfile, or the toolchain, in pull requests and in the merge queue. A pull
-request from a fork or from Dependabot runs no leg, since its code would run on
-those persistent runners before review; the merge queue runs them. Each OS runs
+`spiceai-macos` or `spiceai-macos-large`. `trunk_tests.yml` calls it on trunk
+twice a day. It does not run in pull requests or in the merge queue, so dispatch
+it on a branch that changes this crate before queueing. A scheduled run includes
+spiceio only when this crate, its harness or the workflow changed since spiceio
+last passed, or when it has not passed in a week; a dispatch always includes it. Each OS runs
 as one job on one runner, so a run waits for two runners rather than one per
 store. The job builds once, runs the in-process suites, then runs
 `test/object_store_occ/ci_store.sh` for each store in turn, each with the
@@ -233,7 +233,7 @@ though the job's 90-minute limit does:
 | Local directory | ✓ | ✓ |
 | MinIO | `cgr.dev/chainguard/minio` container | RELEASE.2025-10-15T17-29-55Z, built without cgo |
 | RustFS 1.0.1 | `rustfs/rustfs` container | release binary |
-| spiceio | not available | built from spiceai/spiceio@35977eac |
+| spiceio | not available | built from spiceai/spiceio@bd2b0aa0 (v0.12.0) |
 
 Each object store also runs `s3_integration`. The Linux job adds Redis 7.4.11 in a
 health-checked service container; GitHub service containers are unavailable on
