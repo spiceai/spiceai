@@ -3147,6 +3147,17 @@ struct ScanViewCache {
     after_drain_publish: ParkingMutex<Option<DrainPublishHook>>,
 }
 
+/// What a query's scan reads: the captured table, and the schema the query was
+/// planned against, read before the capture.
+#[derive(Clone)]
+struct QueryView {
+    view: Arc<ScanView>,
+    planned_schema: SchemaRef,
+    /// Whether scans of `view` stop at the read deadline (see
+    /// [`crate::provider::scan::ReadDeadline`]).
+    limited: bool,
+}
+
 /// What queries read of a change batch whose parts (its deletes, then its
 /// upserts) become visible one after another: all of it or nothing. A query
 /// that captured the table in between would miss a row the batch deletes and
@@ -55990,13 +56001,21 @@ impl CayenneTableProvider {
     /// returned for it. It holds no change batch in part, except for a scan a
     /// batch may be waiting for: one under `write_lock` (an UPDATE rereading
     /// its rows), one of the batch itself ([`PartlyVisibleBatch::within`]), or
-    /// one on a [`CapturePartOfABatch`] session.
+    /// one on a [`CapturePartOfABatch`] session. Every other scan of a statement
+    /// takes the view its first scan of the table got ([`StatementViews`]), if
+    /// the table's data is in the object-native location.
+    ///
+    /// With `follow_replacement`, a scan that finds the table replaced since it
+    /// chose how to read reads the head, which may widen the schema.
+    ///
+    /// [`StatementViews`]: util::session_state::StatementViews
     async fn scan_view_for_query(
         &self,
         state: &dyn Session,
         reuse: ScanViewReuse,
         confirm_head: bool,
-    ) -> datafusion_common::Result<Arc<ScanView>> {
+        follow_replacement: bool,
+    ) -> datafusion_common::Result<QueryView> {
         let part_of_the_batch = PART_OF_A_BATCH
             .try_with(|cache| Arc::ptr_eq(cache, &self.scan_view_cache))
             .unwrap_or(false);
@@ -56012,6 +56031,68 @@ impl CayenneTableProvider {
                 .config()
                 .get_extension::<CapturePartOfABatch>()
                 .is_none();
+        let slot = state
+            .config()
+            .get_extension::<util::session_state::StatementViews>()
+            .filter(|_| whole_batches && self.data_in_object_native_location())
+            .and_then(|views| {
+                views.slot::<_, tokio::sync::OnceCell<QueryView>>(&self.scan_view_cache)
+            });
+        let capture =
+            || self.capture_query_view(reuse, confirm_head, whole_batches, follow_replacement);
+        match slot {
+            // A capture that fails or is cancelled leaves the slot empty, and
+            // the next scan captures for itself.
+            Some(slot) => slot.get_or_try_init(capture).await.cloned(),
+            None => capture().await,
+        }
+    }
+
+    async fn capture_query_view(
+        &self,
+        reuse: ScanViewReuse,
+        confirm_head: bool,
+        whole_batches: bool,
+        follow_replacement: bool,
+    ) -> datafusion_common::Result<QueryView> {
+        // The schema the statement was planned against. A replica that confirms
+        // the head may take up a wider schema the writer committed before the
+        // scan is built (see `adopt_committed_schema`).
+        let planned_schema = self.read_schema();
+        let mut view = self
+            .current_scan_view(reuse, confirm_head, whole_batches)
+            .await?;
+        #[cfg(test)]
+        {
+            let hook = self.test_post_scan_view_selection_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        let follows = self.serves_from_writer();
+        let overtaken = follow_replacement
+            && !confirm_head
+            && self.data_in_object_native_location()
+            && self.write_admission.is_replaced();
+        if overtaken {
+            // Replaced since the scan chose how to read: its view may have been
+            // confirmed too long ago for the read deadline, so it reads the head.
+            let now = ScanViewReuse::WithinLag(Duration::ZERO);
+            view = self.current_scan_view(now, true, whole_batches).await?;
+        }
+        Ok(QueryView {
+            view,
+            planned_schema,
+            limited: follows || overtaken,
+        })
+    }
+
+    async fn current_scan_view(
+        &self,
+        reuse: ScanViewReuse,
+        confirm_head: bool,
+        whole_batches: bool,
+    ) -> datafusion_common::Result<Arc<ScanView>> {
         if let Some(view) = self
             .scan_view_confirming_head(reuse, confirm_head, whole_batches)
             .await?
@@ -68610,10 +68691,6 @@ impl CayenneTableProvider {
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
         }
         let (reuse, confirm_head) = self.prepare_scan(state, filters).await?;
-        // The schema this query was planned against. A replica that confirms
-        // the head may take up a wider schema the writer committed before the
-        // scan is built (see `adopt_committed_schema`).
-        let planned_schema = self.read_schema();
         // Obtain the scan-view bundle from the demand cache. See
         // [`Self::scan_view_at_current_input`]. The KDI merge + visible mem-tier
         // segments are computed OFF the query path (in `spawn_blocking`) and
@@ -68630,24 +68707,13 @@ impl CayenneTableProvider {
             self.last_query_ns
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
-        let mut scan_view = self.scan_view_for_query(state, reuse, confirm_head).await?;
-        #[cfg(test)]
-        {
-            let hook = self.test_post_scan_view_selection_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
-        let follows = self.serves_from_writer();
-        let overtaken = !confirm_head
-            && self.data_in_object_native_location()
-            && self.write_admission.is_replaced();
-        if overtaken {
-            // Replaced since the scan chose how to read: its view may have been
-            // confirmed too long ago for the read deadline, so it reads the head.
-            let now = ScanViewReuse::WithinLag(Duration::ZERO);
-            scan_view = self.scan_view_for_query(state, now, true).await?;
-        }
+        let QueryView {
+            view: scan_view,
+            planned_schema,
+            limited,
+        } = self
+            .scan_view_for_query(state, reuse, confirm_head, true)
+            .await?;
         // A commit that held the listing fence marks the table before releasing
         // it when it was cancelled or could not learn its outcome, and a view
         // captured on that fence may hold state the catalog no longer has.
@@ -68660,9 +68726,9 @@ impl CayenneTableProvider {
         // retention counted from the latest head read that found the view's
         // files current. The writer's own scans are not limited: its views
         // are reused until a write replaces them, and its sweep is its own.
-        // Decided for this scan alone: the view may be cached across a change
-        // of role, and a scan planned earlier keeps the deadline it got.
-        let read_deadline = (follows || overtaken).then(|| {
+        // Decided for this statement alone: the view may be cached across a
+        // change of role, and a scan planned earlier keeps the deadline it got.
+        let read_deadline = limited.then(|| {
             crate::provider::scan::ReadDeadline::new(
                 crate::metastore_layout::data_file_retention(),
                 Arc::from(self.table_metadata.table_name.as_str()),
@@ -121311,6 +121377,7 @@ mod tests {
     mod sqlite_listing_statistics;
     mod staged_files;
     mod staged_publish_drain;
+    mod statement_views;
     mod update_visibility;
     mod warm_tier_uncommitted_files;
 

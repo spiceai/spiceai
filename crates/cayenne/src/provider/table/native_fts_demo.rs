@@ -519,8 +519,9 @@ impl NativeTextQuery {
         // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table
-            .scan_view_for_query(state, reuse, confirm_head)
-            .await?;
+            .scan_view_for_query(state, reuse, confirm_head, false)
+            .await?
+            .view;
         table.text_query_gate.pass().await;
         let (live, runs) = self.live_files(state, &view, store).await?;
         let root = table
