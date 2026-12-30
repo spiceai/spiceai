@@ -67,6 +67,7 @@ pub mod hll;
 #[doc(hidden)]
 pub mod inline_payload;
 pub mod json_shred;
+pub mod lock_trace;
 pub use ddl::CayenneDdlHandler;
 pub(crate) mod bounded_fifo;
 pub mod cte_materialization;

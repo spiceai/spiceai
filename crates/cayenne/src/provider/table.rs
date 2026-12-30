@@ -3887,7 +3887,7 @@ pub struct CayenneTableProvider {
     /// Sync `TableProvider` methods (`statistics`, `supports_filters_pushdown`)
     /// do *not* take the fence — they read a snapshot of the listing table
     /// atomically via [`Self::listing_table`] and never observe partial state.
-    listing_fence: Arc<tokio::sync::RwLock<()>>,
+    listing_fence: Arc<crate::lock_trace::TracedRwLock>,
     /// File statistics cache used by the direct snapshot scan planner. This
     /// replaces the per-scan `ListingTable` cache while preserving repeated
     /// scan behavior when `collect_statistics` asks us to read Vortex footers.
@@ -4041,7 +4041,7 @@ pub struct CayenneTableProvider {
     /// written its isolated staging WAL. CDC pipelining releases `write_lock`
     /// after Stage A, then Stage B takes this lock for move + listing cache
     /// invalidation so readers still observe one ordered visibility boundary.
-    visibility_lock: Arc<tokio::sync::Mutex<()>>,
+    visibility_lock: Arc<crate::lock_trace::TracedMutex>,
     /// Signalled after a transaction that marked durable write-back keys has
     /// committed and published, so the backlog gauge can count the new markers
     /// at once instead of when the next delivery attempt returns. Shared across
@@ -7441,14 +7441,14 @@ struct SubsetInPlace<'a> {
 /// for their `Drop`.
 struct PositionRewriteGuards {
     _write: tokio::sync::OwnedMutexGuard<()>,
-    _visibility: tokio::sync::OwnedMutexGuard<()>,
+    _visibility: crate::lock_trace::TrackedOwnedMutexGuard,
 }
 
 /// The scan fences a delete is published under
 /// ([`CayenneTableProvider::lock_delete_publish`]); held only for their `Drop`.
 pub(crate) struct DeletePublishFences {
-    _visibility: tokio::sync::OwnedMutexGuard<()>,
-    _fence: tokio::sync::OwnedRwLockWriteGuard<()>,
+    _visibility: crate::lock_trace::TrackedOwnedMutexGuard,
+    _fence: crate::lock_trace::TrackedOwnedWriteGuard,
     _view: tokio::sync::OwnedRwLockWriteGuard<()>,
 }
 
@@ -11175,7 +11175,7 @@ impl CayenneTableProvider {
     }
 
     #[must_use]
-    pub(crate) fn visibility_lock_arc(&self) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn visibility_lock_arc(&self) -> Arc<crate::lock_trace::TracedMutex> {
         Arc::clone(&self.visibility_lock)
     }
 
@@ -18806,6 +18806,10 @@ impl CayenneTableProvider {
                 .map(|indices| Constraints::new_unverified(vec![Constraint::PrimaryKey(indices)]))
         };
 
+        let lock_label = format!(
+            "{} ({})",
+            table_metadata.table_name, table_metadata.table_id
+        );
         let provider = Self {
             current_snapshot_id: Arc::new(RwLock::new(table_metadata.current_snapshot_id.clone())),
             snapshot_dir_ensured_for: Arc::new(ParkingMutex::new(None)),
@@ -18964,7 +18968,7 @@ impl CayenneTableProvider {
             table_metadata,
             catalog,
             listing_table: Arc::new(ArcSwap::new(listing_table)),
-            listing_fence: Arc::new(tokio::sync::RwLock::new(())),
+            listing_fence: Arc::new(crate::lock_trace::TracedRwLock::new("listing_fence")),
             scan_file_statistics: Arc::new(
                 DefaultCache::<TableScopedPath, CachedFileMetadata>::new(
                     DEFAULT_FILE_STATISTICS_MEMORY_LIMIT,
@@ -19007,7 +19011,7 @@ impl CayenneTableProvider {
             row_versions: None,
             dataset_name,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            visibility_lock: Arc::new(tokio::sync::Mutex::new(())),
+            visibility_lock: Arc::new(crate::lock_trace::TracedMutex::new("visibility_lock")),
             write_back_commits: Arc::new(tokio::sync::Notify::new()),
             scan_state_lock: Arc::new(tokio::sync::RwLock::new(())),
             replica_catalog_view: Arc::new(ArcSwapOption::from(
@@ -19249,6 +19253,8 @@ impl CayenneTableProvider {
             cold_gc_clock: ColdGcClock::default(),
             pk_constraints,
         };
+        provider.listing_fence.set_label(&lock_label);
+        provider.visibility_lock.set_label(&lock_label);
 
         provider.refresh_deletion_memory_accounting();
 
@@ -48748,7 +48754,7 @@ impl CayenneTableProvider {
     /// visible) until the returned guard drops. Exposed for tests of what a
     /// reader sees between a commit and its publish.
     #[doc(hidden)]
-    pub async fn hold_publications(&self) -> tokio::sync::OwnedMutexGuard<()> {
+    pub async fn hold_publications(&self) -> crate::lock_trace::TrackedOwnedMutexGuard {
         self.visibility_lock_arc().lock_owned().await
     }
 
@@ -50723,8 +50729,12 @@ impl CayenneTableProvider {
     /// Used by the cross-partition append coordinator (#10125 step 6) so it
     /// can hold fences across every participating partition for the duration
     /// of one barrier window.
-    pub async fn lock_listing_fence_write_owned(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        Arc::clone(&self.listing_fence).write_owned().await
+    #[track_caller]
+    pub fn lock_listing_fence_write_owned(
+        &self,
+    ) -> impl std::future::Future<Output = crate::lock_trace::TrackedOwnedWriteGuard> + Send + 'static
+    {
+        Arc::clone(&self.listing_fence).write_owned()
     }
 
     /// Return the absolute path to the table's data root. Used by the

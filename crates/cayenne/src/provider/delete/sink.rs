@@ -976,7 +976,7 @@ pub struct CayenneDeletionSink {
 /// The locks a coherent (listing, deletion index) capture holds, outer first.
 #[derive(Clone)]
 pub(crate) struct CaptureLocks {
-    pub(crate) listing_fence: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) listing_fence: Arc<crate::lock_trace::TracedRwLock>,
     pub(crate) scan_state_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
@@ -986,7 +986,7 @@ impl CaptureLocks {
     pub(crate) async fn read(
         &self,
     ) -> (
-        tokio::sync::RwLockReadGuard<'_, ()>,
+        crate::lock_trace::TrackedReadGuard<'_>,
         tokio::sync::RwLockReadGuard<'_, ()>,
     ) {
         let fence = self.listing_fence.read().await;
