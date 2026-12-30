@@ -255,8 +255,13 @@ impl ListingTableTemplate {
     }
 
     fn listing_table(&self, table_path: ListingTableUrl) -> DFResult<ListingTable> {
-        let options =
-            with_format_selected_file_filter(self.options.clone(), &table_path, &self.extension);
+        let options = with_format_selected_file_filter(
+            self.options
+                .clone()
+                .with_fresh_file_listing(table_path.is_collection()),
+            &table_path,
+            &self.extension,
+        );
         let config = ListingTableConfig::new(table_path)
             .with_listing_options(options)
             .with_schema(Arc::clone(&self.schema));
@@ -356,13 +361,7 @@ fn reject_empty_listing(
     extension: String,
 ) -> Arc<dyn TableProvider> {
     let is_data_file = move |meta: &ObjectMeta| listed_object_is_data_file(meta, &extension);
-    let partition_columns = table
-        .options()
-        .table_partition_cols
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect();
-    let (below, skips): (Arc<dyn TableProvider>, Option<ScanSkipsListing>) = match pruning {
+    match pruning {
         Some(pruning) => {
             let skips: ScanSkipsListing = {
                 let pruning = Arc::clone(&pruning);
@@ -370,18 +369,21 @@ fn reject_empty_listing(
                     pruning.answers_without_listing(filters)
                 })
             };
-            (pruning, Some(skips))
+            FreshFileListingLayer::over_rejecting_empty_unless(
+                pruning,
+                vec![table_path],
+                dataset_name,
+                is_data_file,
+                Some(skips),
+            )
         }
-        None => (table, None),
-    };
-    FreshFileListingLayer::over_rejecting_empty_unless(
-        below,
-        vec![table_path],
-        dataset_name,
-        is_data_file,
-        skips,
-        partition_columns,
-    )
+        None => FreshFileListingLayer::over_rejecting_empty(
+            table,
+            vec![table_path],
+            dataset_name,
+            is_data_file,
+        ),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3546,6 +3548,7 @@ mod tests {
     /// exercise `list_all_files` without writing thousands of files to disk.
     #[derive(Debug)]
     struct ListingStoreConnector {
+        runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         params: Parameters,
         store: Arc<dyn ObjectStore>,
     }
@@ -3563,6 +3566,17 @@ mod tests {
 
         fn get_params(&self) -> &Parameters {
             &self.params
+        }
+
+        fn get_session_context(&self) -> SessionContext {
+            // Inference and the SQL session must resolve the same in-memory stores.
+            SessionContext::new_with_config_rt(
+                get_df_default_config().set_bool(
+                    "datafusion.execution.listing_table_ignore_subdirectory",
+                    false,
+                ),
+                Arc::clone(&self.runtime_env),
+            )
         }
 
         fn get_tokio_io_runtime(&self) -> Handle {
@@ -3936,6 +3950,7 @@ mod tests {
             .collect();
         let store = Arc::new(TestObjectStore::new(meta_files));
         let connector = ListingStoreConnector {
+            runtime_env: SessionContext::new().runtime_env(),
             params: Parameters::new(
                 to_secret_map(HashMap::from([(
                     "file_format".to_string(),
@@ -6278,45 +6293,64 @@ mod tests {
             .expect("scan-path merge must keep extra from table/data/id_extra.orc");
     }
 
-    /// A listing with an ambiguous partition value can populate the list-files
-    /// cache. Two stores with the same relative path must retain distinct
-    /// entries even if one scan publishes while the other starts (#18503).
+    /// Two same-named provider generations on different stores use distinct
+    /// cache references through the production creation path (#18503).
     #[tokio::test]
     async fn hive_listings_cache_files_under_their_own_dataset() {
         let ctx = SessionContext::new();
-        let cache = ctx
-            .runtime_env()
-            .cache_manager
-            .get_list_files_cache()
-            .expect("list-files cache");
         let objects = [
             ("one", "facts/p=a%2Bb/a.csv"),
             ("two", "facts/p=other/b.csv"),
         ];
         let mut cache_refs = Vec::new();
+        let mut stores = Vec::new();
         for (name, key) in objects {
             let store = Arc::new(object_store::memory::InMemory::new());
             store
                 .put(&Path::parse(key).expect("object path"), "id\n7\n".into())
                 .await
                 .expect("write CSV");
-            let url = Url::parse(&format!("s3://{name}/facts/")).expect("listing URL");
+            let url = Url::parse(&format!("memory://{name}/facts/")).expect("listing URL");
             ctx.runtime_env()
                 .register_object_store(&url, Arc::clone(&store) as Arc<dyn ObjectStore>);
-            let template = ListingTableTemplate {
-                options: ListingOptions::new(Arc::new(CsvFormat::default().with_has_header(true)))
-                    .with_file_extension(".csv")
-                    .with_table_partition_cols(vec![("p".to_string(), DataType::Utf8)]),
-                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-                object_store: store,
-                extension: ".csv".to_string(),
-                dataset_name: "orders".to_string(),
-                listing_cache_ref: next_listing_cache_ref(),
-                check_schema_drift: false,
+            stores.push(Arc::clone(&store));
+            let connector = ListingStoreConnector {
+                runtime_env: ctx.runtime_env(),
+                params: Parameters::new(
+                    to_secret_map(HashMap::from([(
+                        "file_format".to_string(),
+                        "csv".to_string(),
+                    )]))
+                    .into_iter()
+                    .collect(),
+                    "test",
+                    TEST_PARAMETERS,
+                )
+                .with_tracked_origins(),
+                store,
             };
-            let table = template
-                .build(ListingTableUrl::parse(url).expect("listing path"))
-                .expect("build listing");
+            let mut dataset = DatasetSpec::new(url.to_string(), TableReference::bare("orders"));
+            dataset
+                .params
+                .insert("hive_partitioning_enabled".to_string(), "true".to_string());
+            let (Some(file_format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("CSV file format")
+            else {
+                panic!("expected a CSV file format");
+            };
+            let table = connector
+                .create_listing_table(
+                    &dataset,
+                    &url,
+                    &extension,
+                    file_format,
+                    &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                        as Arc<dyn MemoryPool>),
+                )
+                .await
+                .expect("create_listing_table production path");
             let listing = spice_table::find_concrete::<ListingTable>(
                 table.as_ref(),
                 spice_table::LayerWalk::Read,
@@ -6326,7 +6360,8 @@ mod tests {
                 .get_table_ref()
                 .clone()
                 .expect("scoped listing reference");
-            cache_refs.push((key, cache_ref));
+            assert!(listing.options().fresh_file_listing);
+            cache_refs.push(cache_ref);
             ctx.register_table(name, table).expect("register table");
         }
         let rows = pretty_rows(
@@ -6336,18 +6371,20 @@ mod tests {
         .await;
         assert_eq!(cells(&rows), ["a+b", "other"]);
 
-        assert_ne!(cache_refs[0].1, cache_refs[1].1);
-        for (key, listing_cache_ref) in cache_refs {
-            let entry = cache
-                .get(&TableScopedPath {
-                    table: Some(listing_cache_ref),
-                    path: Path::from("facts"),
-                })
-                .expect("dataset-scoped listing");
-            let files = entry.files_matching_prefix(&None);
-            assert_eq!(files.len(), 1);
-            assert_eq!(files[0].location, Path::parse(key).expect("object path"));
-        }
+        assert_ne!(cache_refs[0], cache_refs[1]);
+        stores[0]
+            .put(
+                &Path::parse("facts/p=a%2Bb/new.csv").expect("object path"),
+                "id\n8\n".into(),
+            )
+            .await
+            .expect("write later CSV");
+        let (one, two) = tokio::join!(
+            pretty_rows(&ctx, "SELECT p FROM one WHERE p = 'a+b' ORDER BY id"),
+            pretty_rows(&ctx, "SELECT p FROM two WHERE p = 'other' ORDER BY id")
+        );
+        assert_eq!(cells(&one), ["a+b", "a+b"]);
+        assert_eq!(cells(&two), ["other"]);
     }
 
     /// `schema_source_path` replaces only the file schema. The hive partition

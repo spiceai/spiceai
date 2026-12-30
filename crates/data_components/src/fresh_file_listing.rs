@@ -25,7 +25,7 @@ limitations under the License.
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::logical_expr::{Expr, Operator};
+use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::{
     catalog::{ScanArgs, ScanResult, Session},
@@ -68,7 +68,6 @@ pub struct FreshFileListingLayer {
     dataset_name: String,
     is_data_file: Option<IsListedDataFile>,
     scan_skips_listing: Option<ScanSkipsListing>,
-    partition_columns: Vec<String>,
 }
 
 impl std::fmt::Debug for FreshFileListingLayer {
@@ -78,7 +77,6 @@ impl std::fmt::Debug for FreshFileListingLayer {
             .field("dataset_name", &self.dataset_name)
             .field("reject_empty_listing", &self.is_data_file.is_some())
             .field("scan_skips_listing", &self.scan_skips_listing.is_some())
-            .field("partition_columns", &self.partition_columns)
             .finish()
     }
 }
@@ -91,7 +89,6 @@ impl FreshFileListingLayer {
             dataset_name: String::new(),
             is_data_file: None,
             scan_skips_listing: None,
-            partition_columns: Vec::new(),
         }
     }
 
@@ -113,21 +110,12 @@ impl FreshFileListingLayer {
         dataset_name: impl Into<String>,
         is_data_file: impl Fn(&ObjectMeta) -> bool + Send + Sync + 'static,
     ) -> Arc<dyn TableProvider> {
-        Self::over_rejecting_empty_unless(
-            table,
-            table_paths,
-            dataset_name,
-            is_data_file,
-            None,
-            Vec::new(),
-        )
+        Self::over_rejecting_empty_unless(table, table_paths, dataset_name, is_data_file, None)
     }
 
     /// Like [`Self::over_rejecting_empty`], except a scan `scan_skips_listing` accepts is
     /// not checked: the table beneath answers it without listing, so listing here would
     /// add a list call (and a list permission) the scan does not otherwise need.
-    /// For Hive listings, pass the partition column names so equalities can
-    /// match directories written with different escaping rules.
     #[must_use]
     pub fn over_rejecting_empty_unless(
         table: Arc<dyn TableProvider>,
@@ -135,7 +123,6 @@ impl FreshFileListingLayer {
         dataset_name: impl Into<String>,
         is_data_file: impl Fn(&ObjectMeta) -> bool + Send + Sync + 'static,
         scan_skips_listing: Option<ScanSkipsListing>,
-        partition_columns: Vec<String>,
     ) -> Arc<dyn TableProvider> {
         SpiceTable::over(
             Arc::new(Self {
@@ -143,62 +130,9 @@ impl FreshFileListingLayer {
                 dataset_name: dataset_name.into(),
                 is_data_file: Some(Arc::new(is_data_file)),
                 scan_skips_listing,
-                partition_columns,
             }),
             table,
         )
-    }
-
-    /// `DataFusion` builds a directory prefix from column/literal equalities
-    /// joined by AND. Hive writers and `object_store` disagree on escaping
-    /// punctuation. For example, `a+b` can be in both `region=a+b` and
-    /// `region=a%2Bb` in the same table.
-    ///
-    /// In a WHERE conjunction, an equality and (equality) IS TRUE accept the
-    /// same rows, including for NULL. The latter prunes files by the decoded
-    /// value without guessing one directory (#18503). Keep plain equalities
-    /// visible so the listing can start at the known parent prefix.
-    fn decoded_partition_filter(&self, filter: &Expr) -> Option<Expr> {
-        let Expr::BinaryExpr(binary) = filter else {
-            return None;
-        };
-        if binary.op == Operator::And {
-            let left = self.decoded_partition_filter(&binary.left);
-            let right = self.decoded_partition_filter(&binary.right);
-            if left.is_none() && right.is_none() {
-                return None;
-            }
-            return Some(
-                left.unwrap_or_else(|| binary.left.as_ref().clone())
-                    .and(right.unwrap_or_else(|| binary.right.as_ref().clone())),
-            );
-        }
-
-        let ((Operator::Eq, Expr::Column(column), Expr::Literal(value, _))
-        | (Operator::Eq, Expr::Literal(value, _), Expr::Column(column))) =
-            (binary.op, binary.left.as_ref(), binary.right.as_ref())
-        else {
-            return None;
-        };
-        if !self.partition_columns.contains(&column.name) {
-            return None;
-        }
-        let text = value.try_as_str().flatten()?;
-        let plain = text.bytes().all(|b| b.is_ascii_alphanumeric());
-        (!plain).then(|| filter.clone().is_true())
-    }
-
-    fn listing_filters(&self, filters: &[Expr]) -> Option<Vec<Expr>> {
-        if self.partition_columns.is_empty() {
-            return None;
-        }
-        let mut rewritten = None;
-        for (index, filter) in filters.iter().enumerate() {
-            if let Some(decoded) = self.decoded_partition_filter(filter) {
-                rewritten.get_or_insert_with(|| filters.to_vec())[index] = decoded;
-            }
-        }
-        rewritten
     }
 
     fn forget_listing(&self, state: &dyn Session) {
@@ -305,11 +239,6 @@ impl TableLayer for FreshFileListingLayer {
             .scan_skips_listing
             .as_ref()
             .is_some_and(|skips| skips(args.filters().unwrap_or_default()));
-        let rewritten = self.listing_filters(args.filters().unwrap_or_default());
-        let args = match &rewritten {
-            Some(filters) => args.with_filters(Some(filters)),
-            None => args,
-        };
         let result = below.scan_with_args(state, args).await?;
         if !skips_listing
             && !is_appending_acceleration_refresh(state)
@@ -637,12 +566,13 @@ mod tests {
     }
 
     impl CountingStore {
-        fn record_list(&self, prefix: Option<&ObjectPath>) {
+        fn record_list(&self, prefix: Option<&ObjectPath>, operation: &str) {
             self.counts.list.fetch_add(1, Ordering::SeqCst);
+            let prefix = prefix.map_or_default(ObjectPath::as_ref);
             self.counts
                 .list_prefixes
                 .lock()
-                .push(prefix.map_or_default(ToString::to_string));
+                .push(format!("{operation} {prefix}"));
         }
     }
 
@@ -658,7 +588,7 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.record_list(prefix);
+            self.record_list(prefix, "files");
             self.inner.list(prefix)
         }
 
@@ -666,7 +596,7 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> object_store::Result<ListResult> {
-            self.record_list(prefix);
+            self.record_list(prefix, "directories");
             self.inner.list_with_delimiter(prefix).await
         }
 
@@ -729,8 +659,8 @@ mod tests {
         PutPayload::from(buffer)
     }
 
-    /// The `ListingTable` over `url` the way a file dataset builds it, with the empty-listing
-    /// check (`guarded`) or without it.
+    /// Isolate the cost of the empty-listing check with the same cache key and
+    /// listing options on both sides.
     fn listing_over(url: &str, guarded: bool) -> Arc<dyn TableProvider> {
         let url = ListingTableUrl::parse(url).expect("listing url");
         let config = ListingTableConfig::new(url.clone())
@@ -866,14 +796,18 @@ mod tests {
         std::mem::take(&mut *store.counts.list_prefixes.lock())
     }
 
-    /// A `ListingTable` over `url` partitioned by `day`, the way a file dataset builds it,
-    /// with the empty-listing check (`guarded`) or without the layer at all.
-    fn day_partitioned(url: &str, guarded: bool) -> Arc<dyn TableProvider> {
-        let url = ListingTableUrl::parse(url).expect("listing url");
+    /// With a provider name, use the file connector's scoped, fresh listing.
+    /// Without one, exercise the layer with DataFusion's shared cache entry.
+    fn day_partitioned(url: &str, guarded: bool, provider: Option<&str>) -> Arc<dyn TableProvider> {
+        let mut url = ListingTableUrl::parse(url).expect("listing url");
+        if let Some(name) = provider {
+            url = url.with_table_ref(datafusion::common::TableReference::bare(name));
+        }
         let config = ListingTableConfig::new(url.clone())
             .with_listing_options(
                 ListingOptions::new(Arc::new(ParquetFormat::default()))
                     .with_file_extension(".parquet")
+                    .with_fresh_file_listing(provider.is_some())
                     .with_table_partition_cols(vec![("day".to_string(), DataType::Utf8)]),
             )
             .with_schema(Arc::new(Schema::new(vec![Field::new(
@@ -895,39 +829,9 @@ mod tests {
         }
     }
 
-    /// A caller can pass the conjunction as one filter or as two. Both
-    /// should LIST just the tenant prefix, leaving the region for decoded
-    /// comparison. The end-to-end script checks the files and rows.
-    #[test]
-    fn escaped_child_keeps_the_plain_parent_prefix() {
-        use datafusion::datasource::listing::helpers::evaluate_partition_prefix;
-        use datafusion::prelude::{col, lit};
-
-        let mut layer = FreshFileListingLayer::new(vec![]);
-        layer.partition_columns = vec!["tenant".into(), "region".into()];
-        let columns = [
-            ("tenant".to_string(), DataType::Utf8),
-            ("region".to_string(), DataType::Utf8),
-        ];
-        let tenant = col("tenant").eq(lit("one"));
-        let region = col("region").eq(lit("x=y"));
-        for filters in [
-            vec![tenant.clone(), region.clone()],
-            vec![tenant.and(region)],
-        ] {
-            let rewritten = layer.listing_filters(&filters);
-            assert_eq!(
-                evaluate_partition_prefix(&columns, rewritten.as_deref().unwrap_or(&filters)),
-                Some(ObjectPath::from("tenant=one"))
-            );
-        }
-    }
-
-    /// The layer drops the cached listing before every scan, so every scan misses the
-    /// list-files cache. A scan whose partition filter names one partition lists only
-    /// that partition, every time, not the whole dataset. A scan that finds no file in
-    /// its partition then lists the dataset once to check that the source still has a
-    /// data file.
+    /// Directory discovery finds every spelling of the selected day. Only
+    /// those directories receive recursive file listings. A missing day
+    /// still needs one source-wide check for an empty dataset.
     #[tokio::test]
     async fn a_partition_filtered_scan_lists_only_its_partition() {
         let ctx = SessionContext::new();
@@ -949,27 +853,56 @@ mod tests {
             &url::Url::parse("memory://probe").expect("store url"),
             Arc::clone(&store) as Arc<dyn ObjectStore>,
         );
-        ctx.register_table("t", day_partitioned("memory://probe/facts/", true))
-            .expect("register");
+        ctx.register_table(
+            "t",
+            day_partitioned("memory://probe/facts/", true, Some("t")),
+        )
+        .expect("register");
 
         let in_partition = "SELECT count(*) FROM t WHERE day = '2'";
         for _ in 0..2 {
             assert_eq!(
                 lists_per_query(&ctx, &store, in_partition, 20).await,
-                ["facts/day=2"]
+                ["directories facts", "files facts/day=2"]
             );
         }
         assert_eq!(
             lists_per_query(&ctx, &store, "SELECT count(*) FROM t", 30).await,
-            ["facts"]
+            ["files facts"]
         );
         assert_eq!(
             lists_per_query(&ctx, &store, in_partition, 20).await,
-            ["facts/day=2"]
+            ["directories facts", "files facts/day=2"]
         );
         assert_eq!(
             lists_per_query(&ctx, &store, "SELECT count(*) FROM t WHERE day = '9'", 0).await,
-            ["facts/day=9", "facts"]
+            ["directories facts", "files facts"]
+        );
+        // A bare provider has no layer to evict a stale listing for it.
+        ctx.register_table(
+            "bare",
+            day_partitioned("memory://probe/facts/", false, Some("bare")),
+        )
+        .expect("register bare provider");
+        assert_eq!(count(&ctx, "SELECT count(*) FROM bare").await, 30);
+        // An added partition with the same decoded value must appear on the
+        // next scan. Neither spelling permits listing the files for day 1.
+        store
+            .inner
+            .put(
+                &ObjectPath::parse("facts/day=%32/part-1.parquet").expect("encoded day"),
+                parquet_payload(31..=33),
+            )
+            .await
+            .expect("put second spelling");
+        assert_eq!(count(&ctx, "SELECT count(*) FROM bare").await, 33);
+        assert_eq!(
+            lists_per_query(&ctx, &store, in_partition, 23).await,
+            [
+                "directories facts",
+                "files facts/day=%32",
+                "files facts/day=2"
+            ]
         );
     }
 
@@ -1002,11 +935,11 @@ mod tests {
             &url::Url::parse("memory://probe").expect("store url"),
             Arc::clone(&store) as Arc<dyn ObjectStore>,
         );
-        ctx.register_table("t", day_partitioned("memory://probe/facts/", true))
+        ctx.register_table("t", day_partitioned("memory://probe/facts/", true, None))
             .expect("register t");
-        ctx.register_table("p", day_partitioned("memory://probe/facts/", false))
+        ctx.register_table("p", day_partitioned("memory://probe/facts/", false, None))
             .expect("register p");
-        ctx.register_table("o", day_partitioned("memory://probe/other/", true))
+        ctx.register_table("o", day_partitioned("memory://probe/other/", true, None))
             .expect("register o");
 
         // The guarded table's partition scan misses the cache and lists one partition;

@@ -55,10 +55,11 @@ steps:
           (25, 'north west', '2024-01'), (26, NULL, '2024'), (29, 'plain', '2024-01')
         ) AS v("Id", "Region", yr);
         COPY staged TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr));
-        INSERT INTO staged VALUES (27, 'mix+b', '2024'), (28, 'north west', '2024-01'), (30, 'plain', '2024-01');
+        INSERT INTO staged VALUES (27, 'mix+b', '2024'), (28, 'north west', '2024-01'), (30, 'plain', '2024-01'), (32, 'plain', 'x=y');
         COPY (SELECT "Id", yr FROM staged WHERE "Id" = 27) TO '${instance.dir}/lake/Region=mix+b' (FORMAT parquet, PARTITION_BY (yr));
         COPY (SELECT "Id" FROM staged WHERE "Id" = 28) TO '${instance.dir}/lake/Region=north%20west/yr=2024%2D01' (FORMAT parquet, PER_THREAD_OUTPUT);
         COPY (SELECT "Id" FROM staged WHERE "Id" = 30) TO '${instance.dir}/lake/Region=plain/yr=2024%2D01' (FORMAT parquet, PER_THREAD_OUTPUT);
+        COPY (SELECT "Id", yr FROM staged WHERE "Id" = 32) TO '${instance.dir}/lake/Region=%70lain' (FORMAT parquet, PARTITION_BY(yr));
         CREATE VIEW h AS SELECT * FROM read_parquet('${instance.dir}/lake/**/*.parquet', hive_partitioning = true, hive_types_autocast = false);
   - source-query:
       src: >-
@@ -72,6 +73,11 @@ steps:
                count(*) FILTER (WHERE contains(filename, '/Region=mix%2Bb/'))
         FROM read_parquet('${instance.dir}/lake/**/*.parquet', filename = true)
     expect: { rows: [[1, 1]] }
+  - source-query:
+      src: >-
+        SELECT count(*) FROM read_parquet('${instance.dir}/lake/**/*.parquet', filename = true)
+        WHERE contains(filename, '/Region=%70lain/yr=x%3Dy/')
+    expect: { rows: [[1]] }
   - start: {}
   - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'mix+b' ORDER BY "Id"
   # Without a filter every row is read, under its unescaped value.
@@ -122,8 +128,8 @@ steps:
       - 'files_opened=2'
     omits: ['Region=mix%2Bb2', 'Region=mix%252Bb']
 
-  # The full copy filters after loading. Push the equality into the source
-  # read as well, at startup and on a refresh after another file arrives.
+  # Check the contents of the copy filtered by refresh_sql at startup
+  # and after another matching file arrives.
   - explain: SELECT "Id" FROM selected
     only: cayenne
     contains: [CayenneAccelerationExec]
