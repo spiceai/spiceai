@@ -771,7 +771,7 @@ fn postgres_can_translate(
                 names_one_of(field, POSTGRES_DATE_PART_FIELDS)
                     && (!field.eq_ignore_ascii_case("epoch")
                         || operand_is(source, |data_type| {
-                            matches!(data_type, DataType::Date32 | DataType::Timestamp(..))
+                            !matches!(data_type, DataType::Interval(_) | DataType::Duration(_))
                         }))
             })
         }
@@ -1966,6 +1966,10 @@ mod tests {
             trunc(vec![col("start")]),
             date_part(lit("YEAR"), stamp()),
             date_part(lit("quarter"), span()),
+            date_part(
+                lit("epoch"),
+                cast(col("s"), DataType::Time64(TimeUnit::Nanosecond)),
+            ),
             trunc(vec![decimal.clone(), lit(2)]),
             to_hex(col("start")),
             date_bin(quarter_hour(), stamp(), stamp()),
