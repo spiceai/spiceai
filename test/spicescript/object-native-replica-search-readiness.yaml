@@ -1,5 +1,5 @@
 name: object-native-replica-search-readiness
-duration: 10s
+duration: 6s
 description: >
   SQL text_search cannot answer from an empty local index while the first
   load is pending. A writer and a joining replica must both report the same
@@ -7,11 +7,13 @@ description: >
 
 sources:
   src: { kind: postgres, shared: true }
-  lake: { kind: rustfs, shared: true }
+  lake: { kind: rustfs, latency: 1ms }
 
 variants:
   writer: {}
-  replica: {}
+  replica:
+    spicepod:
+      runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
 
 spicepod:
   version: v1
@@ -21,7 +23,7 @@ spicepod:
     params: { cayenne_vnext: enabled }
     caching: { sql_results: { enabled: false }, search_results: { enabled: false } }
     state:
-      location: s3://${sources.lake.bucket}/state/
+      location: s3://${sources.lake.shared_bucket}/state/
       params:
         s3_endpoint: ${sources.lake.direct_endpoint}
         s3_region: us-east-1
@@ -82,14 +84,43 @@ steps:
     expect-error: *loading
     eventually: 20s
     only: replica
-  - query: SELECT count(*) AS n FROM text_search(items, 'quartz', body, 10)
+  - query: SELECT * FROM text_search(items, 'quartz', id)
+    expect-error: "does not have a full text search index on 'id' column"
+  - query: SELECT * FROM text_search(items, 'quartz')
+    expect-error: "Must call 'text_search' with column parameter"
+  - query: &count SELECT count(*) AS n FROM text_search(items, 'quartz', body, 10)
     expect-error: *loading
+  # Keep the replica from seeing the commit while the writer serves the hits.
+  - source-exec: { lake: proxy-disable }
+    only: replica
   - source-exec: { src: INSERT INTO gate VALUES (true) }
     only: writer
+  - query: &body SELECT id FROM text_search(items, 'quartz', body, 10) ORDER BY id
+    expect: &hits { rows: [['1'], ['3']] }
+    eventually: 30s
+    only: writer
+  - query: *scan
+    expect-error: *loading
+    only: replica
+  - query: *count
+    expect-error: *loading
+    only: replica
+  # Any successful answer during replay must already include both hits.
+  - background:
+      id: replay
+      query: *count
+      expect: { n: 2 }
+      every: 5ms
+    only: replica
+  - source-exec: { lake: proxy-enable }
+    only: replica
   - http: { path: /v1/ready, method: GET }
     expect: { status: 200 }
     eventually: 30s
-  - query: SELECT id FROM text_search(items, 'quartz', body, 10) ORDER BY id
-    expect: { rows: [['1'], ['3']] }
+  - query: *body
+    expect: *hits
+    consistently: 250ms
+  - stop-background: { id: replay, allow: [*loading] }
+    only: replica
   - query: SELECT id FROM text_search(items, 'quartz', title, 10)
     expect: { rows: [['2']] }
