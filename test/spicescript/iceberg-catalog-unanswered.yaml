@@ -80,4 +80,4 @@ steps:
   - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'stalls' AND table_schema = 'sales'
     expect: { rows: [[late_orders]] }
     eventually: 240s
-  - assert-log: { contains: ["The Iceberg catalog service did not answer a request to list the namespaces within 120s"] }
+  - assert-log: { contains: ["Could not list the namespaces within 120s, because the Iceberg catalog service"] }

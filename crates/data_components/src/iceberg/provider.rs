@@ -56,7 +56,7 @@ pub struct IcebergCatalogProvider {
     catalog: Arc<dyn Catalog>,
     /// Optional root namespace to scope namespace discovery.
     root_namespace: Option<NamespaceIdent>,
-    /// How long each request of a load or refresh may take.
+    /// How long each listing and table load of a load or refresh may take.
     request_limit: Option<Duration>,
     /// Which discovered tables the catalog registers.
     selector: TableSelector,
@@ -101,8 +101,9 @@ impl IcebergCatalogProvider {
             .await
     }
 
-    /// Like [`Self::try_new`], giving up on a request of the load, or of a later refresh, that
-    /// takes longer than `request_limit`. A request that never ends would otherwise stop both.
+    /// Like [`Self::try_new`], giving up on a listing or a table load, here or in a later
+    /// refresh, that takes longer than `request_limit`, all its pages and any token request
+    /// included. A request that never ends would otherwise stop both.
     ///
     /// Queries and writes keep the limits of `client`: a write that is given up may still be
     /// applied.
@@ -131,6 +132,40 @@ impl IcebergCatalogProvider {
             table_wrapper,
             schemas: RwLock::new(schemas),
         })
+    }
+
+    /// Refreshes the catalog without the request limit, for a statement that has already changed
+    /// the catalog: giving up would report it as failed.
+    pub async fn refresh_without_limit(&self) -> Result<()> {
+        self.refresh_schemas(None).await
+    }
+
+    async fn refresh_schemas(&self, request_limit: Option<Duration>) -> Result<()> {
+        let previous = self
+            .schemas
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let new_schemas = Self::load_schemas(
+            Arc::clone(&self.catalog),
+            self.root_namespace.as_ref(),
+            request_limit,
+            &self.selector,
+            self.table_wrapper.as_ref(),
+            &previous,
+        )
+        .await?;
+
+        match self.schemas.write() {
+            Ok(mut schemas) => {
+                *schemas = new_schemas;
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = new_schemas;
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns a reference to the underlying Iceberg catalog client.
@@ -332,31 +367,7 @@ impl CatalogProvider for IcebergCatalogProvider {
 #[async_trait]
 impl RefreshableCatalogProvider for IcebergCatalogProvider {
     async fn refresh(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let previous = self
-            .schemas
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let new_schemas = Self::load_schemas(
-            Arc::clone(&self.catalog),
-            self.root_namespace.as_ref(),
-            self.request_limit,
-            &self.selector,
-            self.table_wrapper.as_ref(),
-            &previous,
-        )
-        .await?;
-
-        match self.schemas.write() {
-            Ok(mut schemas) => {
-                *schemas = new_schemas;
-            }
-            Err(poisoned) => {
-                *poisoned.into_inner() = new_schemas;
-            }
-        }
-
-        Ok(())
+        Ok(self.refresh_schemas(self.request_limit).await?)
     }
 }
 
@@ -773,6 +784,7 @@ mod tests {
         let schemas = IcebergCatalogProvider::load_schemas(
             catalog,
             Some(&root),
+            None,
             &TableSelector::new(None, None),
             None,
             &HashMap::new(),
@@ -1050,7 +1062,7 @@ mod tests {
             .expect_err("the load fails at the limit");
         assert_eq!(
             error.to_string(),
-            "The Iceberg catalog service did not answer a request to list the namespaces within 2s. Verify that the service, and any proxy in front of it, is healthy. For details, visit: https://spiceai.org/docs/components/catalogs/iceberg/deployment"
+            "Could not list the namespaces within 2s, because the Iceberg catalog service, or the service that issues its tokens, did not finish answering. Verify that both, and any proxy in front of them, are healthy. For details, visit: https://spiceai.org/docs/components/catalogs/iceberg/deployment"
         );
 
         let catalog = load(Some(LIMIT)).await.expect("the next load is answered");
@@ -1084,6 +1096,11 @@ mod tests {
             .refresh()
             .await
             .expect("the next refresh is answered");
+
+        leave_unanswered(&server, "/v1/namespaces", 1).await;
+        tokio::time::timeout(LIMIT * 2, catalog.refresh_without_limit())
+            .await
+            .expect_err("a refresh without the limit still waits");
     }
 
     const NAMESPACE: &str = "guard_ns";

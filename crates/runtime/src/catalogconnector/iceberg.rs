@@ -136,7 +136,7 @@ impl Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// How long the catalog service may take over one request when the catalog loads or refreshes.
+/// How long each listing and table load may take when the catalog loads or refreshes.
 const REST_CATALOG_REQUEST_LIMIT: std::time::Duration = std::time::Duration::from_mins(2);
 
 #[derive(Clone)]

@@ -84,4 +84,4 @@ steps:
   - query: *tables
     expect: { rows: [[added], [later], [orders]] }
     eventually: 330s
-  - assert-log: { contains: ["Failed to refresh catalog 'ice'.*did not answer a request to list the namespaces within 120s"] }
+  - assert-log: { contains: ["Failed to refresh catalog 'ice'.*Could not list the namespaces within 120s"] }

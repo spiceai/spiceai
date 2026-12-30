@@ -57,7 +57,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "The Iceberg catalog service did not answer a request to {request} within {limit:?}. Verify that the service, and any proxy in front of it, is healthy. For details, visit: https://spiceai.org/docs/components/catalogs/iceberg/deployment"
+        "Could not {request} within {limit:?}, because the Iceberg catalog service, or the service that issues its tokens, did not finish answering. Verify that both, and any proxy in front of them, are healthy. For details, visit: https://spiceai.org/docs/components/catalogs/iceberg/deployment"
     ))]
     NoAnswer {
         request: String,

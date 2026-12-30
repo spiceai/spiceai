@@ -41,7 +41,6 @@ use super::acceleration_options::DatasetOptions;
 use crate::accelerated::AcceleratedTable;
 use crate::cluster::ExecutorRegistry;
 use crate::datafusion::DataFusion;
-use data_components::RefreshableCatalogProvider;
 use datafusion::catalog::CatalogProviderList;
 
 use crate::component::dataset::acceleration::{Acceleration as RuntimeAcceleration, Mode};
@@ -1317,11 +1316,14 @@ async fn refresh_iceberg_catalog_provider(
         )));
     };
 
-    iceberg_provider.refresh().await.map_err(|e| {
-        DataFusionError::Execution(format!(
-            "Failed to refresh Iceberg catalog '{df_catalog_name}': {e}"
-        ))
-    })?;
+    iceberg_provider
+        .refresh_without_limit()
+        .await
+        .map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to refresh Iceberg catalog '{df_catalog_name}': {e}"
+            ))
+        })?;
     Ok(())
 }
 
