@@ -1062,6 +1062,7 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
     def test_the_spiceio_action_requires_the_same_verification_as_a_store_copy(self):
         for uses in ("$/.github/actions/download-spiceio", "./.github/actions/download-spiceio",
                      "./.github/actions/download-spiceio/",
+                     "SpiceAI/SpiceAI/.github/actions/download-spiceio@trunk",
                      "spiceai/spiceai/.github/actions/download-spiceio@trunk"):
             with self.subTest(uses=uses):
                 action = (

@@ -563,7 +563,7 @@ STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(", re.
 
 def _local_action(uses: object) -> str:
     """A step's `uses` in the `$/` spelling when it names an action of this repository another way."""
-    return re.sub(r"^(?:\./|spiceai/spiceai/)", "$/", str(uses or "")).split("@", 1)[0]
+    return re.sub(r"^(?:\./|(?i:spiceai/spiceai/))", "$/", str(uses or "")).split("@", 1)[0]
 
 
 def _step_after_downloads(steps: list[dict], position: int) -> dict:
