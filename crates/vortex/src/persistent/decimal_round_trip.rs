@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use datafusion::arrow::array::{
     Array as _, ArrayRef, BooleanArray, Decimal128Array, Int64Array, RecordBatch, Scalar,
 };
@@ -33,6 +34,7 @@ use vortex::expr::{get_item, root};
 use vortex::file::{OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt};
 use vortex::io::VortexWrite;
 use vortex::io::object_store::ObjectStoreWrite;
+use vortex::layout::{LayoutChildType, LayoutRef};
 use vortex::session::VortexSession;
 
 use self::Stored::{Parts, Plain};
@@ -194,7 +196,7 @@ const COLUMNS: &[Column] = &[
         (15, 2),
         (-nines(4), nines(4)),
         Nulls::Most,
-        None,
+        Some(Parts(PType::I16)),
     ),
     column("money_all_null", (15, 2), (0, 0), Nulls::All, None),
     Column {
@@ -414,17 +416,52 @@ async fn decimal_columns_read_back_what_was_written(
                 );
             }
         }
-        let has_dictionary = file
-            .footer()
-            .layout()
-            .depth_first_traversal()
-            .any(|node| node.is_ok_and(|node| node.encoding_id().as_ref() == "vortex.dict"));
-        assert!(has_dictionary, "money_dictionary is stored as a dictionary");
+        dictionary_entries(file, "money_dictionary")?;
     }
 
     let rows = read(&ctx, "SELECT * FROM v").await?;
     assert_same_rows(&rows, &source, "SELECT * FROM v");
     Ok(())
+}
+
+/// The number of entries of each dictionary that `file` stores `column` in, in row order, or an
+/// error when it stores any row of the column another way.
+fn dictionary_entries(file: &VortexFile, column: &str) -> anyhow::Result<Vec<u64>> {
+    fn visit(layout: &LayoutRef, entries: &mut Vec<u64>) -> anyhow::Result<()> {
+        let id = layout.encoding_id();
+        if id.as_str() == "vortex.dict" {
+            // The values are the first child.
+            let values = layout.slot(0)?.context("a dictionary layout has values")?;
+            entries.push(values.row_count());
+            return Ok(());
+        }
+        // Chunks, or zone maps over a data child. The zone maps are not the column's rows.
+        let mut has_data = false;
+        for slot in 0..layout.nslots() {
+            if let Some(LayoutChildType::Chunk(_) | LayoutChildType::Transparent(_)) =
+                layout.slot_type(slot)
+            {
+                has_data = true;
+                visit(
+                    &layout.slot(slot)?.context("a data child is present")?,
+                    entries,
+                )?;
+            }
+        }
+        anyhow::ensure!(has_data, "rows are stored as {id}, not as a dictionary");
+        Ok(())
+    }
+
+    let root = file.footer().layout();
+    let slot = (0..root.nslots())
+        .find(|&slot| {
+            matches!(root.slot_type(slot), Some(LayoutChildType::Field(name)) if name.as_ref() == column)
+        })
+        .with_context(|| format!("the file has a column {column}"))?;
+    let layout = root.slot(slot)?.context("a field has a layout")?;
+    let mut entries = Vec::new();
+    visit(&layout, &mut entries).with_context(|| format!("the layout of {column}"))?;
+    Ok(entries)
 }
 
 /// A filter on one column, as SQL and as the Arrow kernels that decide it. Values are
@@ -485,25 +522,35 @@ async fn filters_on_narrow_decimals_keep_the_rows_arrow_keeps(
     let source = write_source(&ctx).await?;
 
     for column in COLUMNS.iter().filter(|column| column.precision == 15) {
+        let max = column.high.max(10_i128.pow(12));
+        let some = column.nulls != Nulls::All;
+        // `None` leaves open whether a value between the extremes is the constant.
+        let within = |value: i128| {
+            if value > column.high {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        // Each filter, and whether it keeps rows.
         let filters = [
-            Filter::Eq(column.high),
-            Filter::Eq(column.low),
+            (Filter::Eq(column.high), Some(some)),
+            (Filter::Eq(column.low), Some(some)),
             // `1.00` has three digits, one more than a decimal stored in 8 bits may have.
-            Filter::Eq(100),
+            (Filter::Eq(100), within(100)),
             // Past what 32 bits hold.
-            Filter::Eq(10_i128.pow(12)),
-            Filter::Lt(column.high),
-            Filter::Lt(column.low),
-            Filter::Lt(100),
-            Filter::Lt(10_i128.pow(12)),
-            Filter::Between(column.low / 2, column.high / 2),
-            Filter::Between(-100, 100),
-            Filter::Between(column.high, column.high.max(10_i128.pow(12))),
-            Filter::IsNull,
+            (Filter::Eq(10_i128.pow(12)), within(10_i128.pow(12))),
+            (Filter::Lt(column.high), Some(some)),
+            (Filter::Lt(column.low), Some(false)),
+            (Filter::Lt(100), Some(some)),
+            (Filter::Lt(10_i128.pow(12)), Some(some)),
+            (Filter::Between(column.low / 2, column.high / 2), Some(some)),
+            (Filter::Between(-100, 100), Some(some)),
+            (Filter::Between(column.high, max), Some(some)),
+            (Filter::IsNull, Some(column.nulls != Nulls::Never)),
         ];
         let projection = [0, source.schema().index_of(column.name)?];
-        let mut kept = 0;
-        for filter in filters {
+        for (filter, keeps_rows) in filters {
             let sql = format!(
                 "SELECT id, {} FROM v WHERE {}",
                 column.name,
@@ -511,7 +558,9 @@ async fn filters_on_narrow_decimals_keep_the_rows_arrow_keeps(
             );
             let keep = filter.keep(source.column(projection[1]))?;
             let expected = filter_record_batch(&source.project(&projection)?, &keep)?;
-            kept += expected.num_rows();
+            if let Some(keeps_rows) = keeps_rows {
+                assert_eq!(expected.num_rows() > 0, keeps_rows, "{sql} keeps rows");
+            }
 
             let plan = physical_plan_display(&ctx.session, &sql).await?;
             // `IS NULL` on a `NOT NULL` column needs no scan.
@@ -523,7 +572,6 @@ async fn filters_on_narrow_decimals_keep_the_rows_arrow_keeps(
             }
             assert_same_rows(&read(&ctx, &sql).await?, &expected, &sql);
         }
-        assert!(kept > 0, "a filter on {} keeps rows", column.name);
         if column.name == "money_i8" {
             assert_eq!(
                 Filter::Eq(100)
@@ -532,6 +580,60 @@ async fn filters_on_narrow_decimals_keep_the_rows_arrow_keeps(
                 0,
                 "no value of money_i8 has three digits"
             );
+        }
+    }
+    Ok(())
+}
+
+/// A read that keeps few rows of a dictionary column exports them without widening the whole
+/// dictionary first, which a full read does.
+#[rstest]
+#[tokio::test]
+async fn a_selective_read_of_a_decimal_dictionary_returns_its_rows(
+    #[values(false, true)] projection_pushdown: bool,
+) -> anyhow::Result<()> {
+    let ctx = TestSessionContext::new(projection_pushdown);
+    let source = write_source(&ctx).await?;
+    let mut fewest_entries = u64::MAX;
+    for file in files(&ctx).await? {
+        assert_eq!(
+            stored(&file, "money_dictionary").await?,
+            vec![Parts(PType::I32)]
+        );
+        for entries in dictionary_entries(&file, "money_dictionary")? {
+            fewest_entries = fewest_entries.min(entries);
+        }
+    }
+
+    let values = source.column_by_name("money_dictionary").expect("a column");
+    let ids = source.column_by_name("id").expect("an id column");
+    let id = |id: i64| Scalar::new(Int64Array::from(vec![id]));
+    // Within one data block, and across the boundary of two.
+    for (first, last) in [(100, 119), (8_170, 8_219)] {
+        let in_range = and(&gt_eq(ids, &id(first))?, &lt_eq(ids, &id(last))?)?;
+        let range = format!("id BETWEEN {first} AND {last}");
+        let negative = Filter::Lt(0);
+        for (condition, keep) in [
+            (range.clone(), in_range.clone()),
+            (
+                format!("{range} AND {}", negative.sql("money_dictionary")),
+                and(&in_range, &negative.keep(values)?)?,
+            ),
+        ] {
+            let sql = format!("SELECT id, money_dictionary FROM v WHERE {condition}");
+            let columns = [0, source.schema().index_of("money_dictionary")?];
+            let expected = filter_record_batch(&source.project(&columns)?, &keep)?;
+            let rows = u64::try_from(expected.num_rows())?;
+            assert!(
+                rows > 0 && rows < 2 * fewest_entries,
+                "{sql} keeps {rows} rows of a dictionary of {fewest_entries}"
+            );
+            let plan = physical_plan_display(&ctx.session, &sql).await?;
+            assert!(
+                plan.contains("predicate:") && !plan.contains("FilterExec"),
+                "the scan alone answers {sql}:\n{plan}"
+            );
+            assert_same_rows(&read(&ctx, &sql).await?, &expected, &sql);
         }
     }
     Ok(())
