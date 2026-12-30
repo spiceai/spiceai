@@ -240,6 +240,7 @@ vortex-datafusion.workspace = true
 
 [dev-dependencies]
 cayenne = { path = "../cayenne" }
+libc = "0.2"
 anyhow.workspace = true
 object_store_sim = { path = "../object_store_sim" }
 # `TestAccelerationSource`, for unit tests that create a Cayenne table, which

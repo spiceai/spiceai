@@ -742,20 +742,120 @@ async fn start_runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
     rt
 }
 
+/// A segment write can fail after admission. Drive the OTLP handler through
+/// that fault and check its answer and the recovered rows.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_wal_segment_write_reports_an_unknown_outcome() -> Result<(), anyhow::Error> {
+    crate::utils::require_process_per_test(
+        "the test changes the process file-size limit and signal handler",
+    );
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    register_test_connectors().await;
+    let state = tempfile::tempdir()?;
+    let rt = start_runtime_with_ingest_log(state.path()).await;
+    let logs = ingest_log_dirs(state.path());
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].join("000000.seg").exists());
+    let seed = 0x5eed_1072;
+    eprintln!("seed = {seed}");
+    let mut rng = StdRng::seed_from_u64(seed);
+    let request = seeded_export(&mut rng, 1_700_000_000_000_000_000, 20);
+    let expected = sorted(expected_rows(&request));
+    assert_eq!(expected.len(), 20);
+
+    let mut original_limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointers are valid, and nextest runs this test in its own process.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &raw mut original_limit) },
+        0
+    );
+    // SAFETY: SIG_IGN is a valid disposition and this test owns its process.
+    let original_handler = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    assert_ne!(original_handler, libc::SIG_ERR);
+    let limited = libc::rlimit {
+        rlim_cur: 20,
+        rlim_max: original_limit.rlim_max,
+    };
+    // SAFETY: the limit is valid and this test owns its process.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limited) },
+        0
+    );
+
+    let receipt =
+        tokio::time::timeout(Duration::from_secs(15), try_export(&rt, request.clone())).await;
+
+    // SAFETY: these are the saved process settings from before the fault.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const original_limit) },
+        0
+    );
+    // SAFETY: this restores the saved signal disposition in the same process.
+    assert_ne!(
+        unsafe { libc::signal(libc::SIGXFSZ, original_handler) },
+        libc::SIG_ERR
+    );
+
+    let refused = receipt?.expect_err("the segment write must fail after admission");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert!(refused.message().contains("000000.seg"), "{refused}");
+    assert!(
+        refused.message().contains("the outcome is unknown"),
+        "{refused}"
+    );
+    assert!(
+        refused
+            .message()
+            .contains("retrying may duplicate its rows"),
+        "{refused}"
+    );
+
+    rt.shutdown().await;
+    drop(rt);
+    let reopened = start_runtime_with_ingest_log(state.path()).await;
+    assert_eq!(stored_rows(&reopened).await?, Vec::new());
+    export(&reopened, request).await?;
+    assert_eq!(stored_rows(&reopened).await?, expected);
+    reopened.shutdown().await;
+    Ok(())
+}
+
 async fn start_runtime_with_unreadable_ingest_log(
     state: &Path,
-) -> Result<Arc<Runtime>, anyhow::Error> {
+    expected_error: &str,
+) -> Result<(Arc<Runtime>, tokio::task::JoinHandle<()>), anyhow::Error> {
     let rt = runtime_with_ingest_log(state).await;
-    tokio::time::timeout(Duration::from_secs(30), Arc::clone(&rt).load_components()).await?;
+    let cloned = Arc::clone(&rt);
+    let loading = tokio::spawn(async move { cloned.load_components().await });
     let dataset = datafusion::common::TableReference::bare(TABLE);
-    anyhow::ensure!(
-        rt.status()
-            .get_dataset_status(&dataset)
-            .is_some_and(|status| matches!(status, runtime::status::ComponentStatus::Error(_))),
-        "the damaged ingest log did not mark {TABLE} unhealthy"
-    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if rt
+                .status()
+                .get_dataset_status(&dataset)
+                .is_some_and(|status| {
+                    status
+                        .error_message()
+                        .is_some_and(|message| message.contains(expected_error))
+                })
+            {
+                break;
+            }
+            anyhow::ensure!(
+                !loading.is_finished(),
+                "loading finished before {TABLE} reported {expected_error}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
     anyhow::ensure!(!rt.status().is_ready(), "the damaged log reported ready");
-    Ok(rt)
+    Ok((rt, loading))
 }
 
 /// The receiver accepts messages larger than one WAL record. Deny
@@ -945,7 +1045,7 @@ impl UnreadableLog {
     /// What an exporter is answered with while the log's file cannot be read.
     fn error(&self) -> String {
         format!(
-            "Failed to replay the ingest log of dataset '{TABLE}' (cayenne), so 1 acknowledged export is not readable and queries and new exports to it are refused. Cause: record 3 of '{}' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without that export. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            "Failed to replay the ingest log of dataset '{TABLE}' (cayenne), so 1 acknowledged export is not readable and queries and new exports to it are refused. Cause: record 3 of '{}' failed its checksum. Restore that file from a backup. Removing it can lose acknowledged exports. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
             self.segment.display()
         )
     }
@@ -1156,56 +1256,62 @@ async fn check_replay_readiness(hold_past_timeout: bool) -> Result<(), anyhow::E
     Ok(())
 }
 
-/// Sends `request` until it is stored, for up to a minute: the dataset looks at the file of
-/// its log again every few seconds.
-async fn export_until_stored(
-    rt: &Arc<Runtime>,
-    request: &ExportLogsServiceRequest,
-) -> Result<(), anyhow::Error> {
-    let started = std::time::Instant::now();
-    loop {
-        match try_export(rt, request.clone()).await {
-            Ok(()) => return Ok(()),
-            Err(status) if started.elapsed() < Duration::from_mins(1) => {
-                anyhow::ensure!(
-                    status.code() == tonic::Code::Unavailable,
-                    "the export was refused as not retryable: {status}"
-                );
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            Err(status) => anyhow::bail!("the export was still refused after a minute: {status}"),
-        }
-    }
+/// Removing a file with acknowledged exports keeps the dataset unhealthy.
+/// Restoring that file recovers every export and permits new ones.
+#[tokio::test]
+async fn a_missing_ingest_log_file_blocks_startup_until_it_is_restored() -> Result<(), anyhow::Error>
+{
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let mut log = unreadable_log(0x5eed_3001).await?;
+    let more = seeded_export(&mut log.rng, 1_800_000_000_000_000_000, 10);
+    log.flip_changed_byte();
+    let moved = log.state.join("000000.seg.unreadable");
+    std::fs::rename(&log.segment, &moved)?;
+    let (rt, loading) = start_runtime_with_unreadable_ingest_log(&log.state, "missing").await?;
+    std::fs::rename(&moved, &log.segment)?;
+    tokio::time::timeout(Duration::from_mins(1), loading).await??;
+    runtime_ready_check(&rt).await;
+    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 2, 3]));
+    export(&rt, more.clone()).await?;
+    let expected = sorted(
+        log.rows(&[0, 1, 2, 3])
+            .into_iter()
+            .chain(expected_rows(&more))
+            .collect(),
+    );
+    assert_eq!(stored_rows(&rt).await?, expected);
+    rt.shutdown().await;
+    drop(rt);
+
+    // Every acknowledged export survives restart and the dataset takes more.
+    let rt = start_runtime_with_ingest_log(&log.state).await;
+    assert_eq!(stored_rows(&rt).await?, expected);
+    let last = seeded_export(&mut log.rng, 1_900_000_000_000_000_000, 5);
+    export(&rt, last.clone()).await?;
+    assert_eq!(
+        stored_rows(&rt).await?,
+        sorted(expected.into_iter().chain(expected_rows(&last)).collect())
+    );
+    rt.shutdown().await;
+    Ok(())
 }
 
-/// An unreadable acknowledged export blocks queries and new exports. Moving
-/// its file out of the log explicitly discards that export and lets the dataset
-/// take new exports without a restart.
+/// Deliberately removing an unreadable file after recovery made a kept copy
+/// discards only that export. All other acknowledged exports remain visible.
 #[tokio::test]
 async fn an_unreadable_ingest_log_file_is_reported_and_left_behind_once_moved_out()
 -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some("integration=debug,info"));
-    let mut log = unreadable_log(0x5eed_3001).await?;
+    let mut log = unreadable_log(0x5eed_3004).await?;
     let more = seeded_export(&mut log.rng, 1_800_000_000_000_000_000, 10);
 
-    let rt = start_runtime_with_unreadable_ingest_log(&log.state).await?;
-    let query_error = run_query(&rt, SELECT_ALL)
-        .await
-        .expect_err("the query must refuse incomplete rows");
-    assert!(query_error.to_string().contains(&log.query_error()));
-    let refused = try_export(&rt, more.clone())
-        .await
-        .expect_err("the export is refused");
-    assert_eq!(refused.code(), tonic::Code::Unavailable);
-    assert_eq!(refused.message(), log.error());
-    let query_error = run_query(&rt, SELECT_ALL)
-        .await
-        .expect_err("the unreadable log still blocks the query");
-    assert!(query_error.to_string().contains(&log.query_error()));
-
+    let (rt, loading) = start_runtime_with_unreadable_ingest_log(&log.state, &log.error()).await?;
     let moved = log.state.join("000000.seg.unreadable");
     std::fs::rename(&log.segment, &moved)?;
-    export_until_stored(&rt, &more).await?;
+    tokio::time::timeout(Duration::from_mins(1), loading).await??;
+    runtime_ready_check(&rt).await;
+    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 3]));
+    export(&rt, more.clone()).await?;
     let expected = sorted(
         log.rows(&[0, 1, 3])
             .into_iter()
@@ -1216,15 +1322,8 @@ async fn an_unreadable_ingest_log_file_is_reported_and_left_behind_once_moved_ou
     rt.shutdown().await;
     drop(rt);
 
-    // Every export that was kept is committed: a restart reads the same rows, and takes more.
     let rt = start_runtime_with_ingest_log(&log.state).await;
     assert_eq!(stored_rows(&rt).await?, expected);
-    let last = seeded_export(&mut log.rng, 1_900_000_000_000_000_000, 5);
-    export(&rt, last.clone()).await?;
-    assert_eq!(
-        stored_rows(&rt).await?,
-        sorted(expected.into_iter().chain(expected_rows(&last)).collect())
-    );
     rt.shutdown().await;
     Ok(())
 }
@@ -1260,7 +1359,7 @@ async fn an_ingest_log_file_with_a_damaged_header_loses_no_export() -> Result<()
 }
 
 /// Once the unreadable file of its ingest log is put right, the dataset reads every export of
-/// it and takes exports again, without a restart.
+/// it and takes exports again after startup completes.
 #[tokio::test]
 async fn an_unreadable_ingest_log_file_that_is_put_right_loses_no_export()
 -> Result<(), anyhow::Error> {
@@ -1268,18 +1367,25 @@ async fn an_unreadable_ingest_log_file_that_is_put_right_loses_no_export()
     let mut log = unreadable_log(0x5eed_3002).await?;
     let more = seeded_export(&mut log.rng, 1_800_000_000_000_000_000, 10);
 
-    let rt = start_runtime_with_unreadable_ingest_log(&log.state).await?;
+    let (rt, loading) = start_runtime_with_unreadable_ingest_log(&log.state, &log.error()).await?;
     let query_error = run_query(&rt, SELECT_ALL)
         .await
         .expect_err("the query must refuse incomplete rows");
     assert!(query_error.to_string().contains(&log.query_error()));
     let refused = try_export(&rt, more.clone())
         .await
-        .expect_err("the export is refused");
+        .expect_err("the export must be refused while the log is unreadable");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
     assert_eq!(refused.message(), log.error());
-
+    let query_error = run_query(&rt, SELECT_ALL)
+        .await
+        .expect_err("the log still blocks a second query");
+    assert!(query_error.to_string().contains(&log.query_error()));
     log.flip_changed_byte();
-    export_until_stored(&rt, &more).await?;
+    tokio::time::timeout(Duration::from_mins(1), loading).await??;
+    runtime_ready_check(&rt).await;
+    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 2, 3]));
+    export(&rt, more.clone()).await?;
     let expected = sorted(
         log.rows(&[0, 1, 2, 3])
             .into_iter()

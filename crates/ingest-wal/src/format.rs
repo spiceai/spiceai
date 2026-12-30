@@ -20,9 +20,9 @@ use twox_hash::XxHash3_64;
 
 pub(crate) const BLOCK: usize = 4096;
 pub(crate) const FRAME_HEADER: usize = 32;
-const SEGMENT_HEADER: usize = 56;
+const SEGMENT_HEADER: usize = 80;
 const MAGIC: &[u8; 8] = b"SPICEWAL";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 pub(crate) type LogId = [u8; 16];
 
@@ -36,6 +36,8 @@ pub(crate) enum Kind {
     Kept,
     /// A kept copy that took its segment's place: the log goes past the records it lacks.
     Adopted,
+    /// A segment that can be discarded once the caller has advanced to `first_seq`.
+    Clearing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,12 @@ pub(crate) struct SegmentHeader {
     pub segment_no: u64,
     pub first_seq: u64,
     pub kind: Kind,
+    /// Hash of a kept copy's immutable prefix; zero for written segments.
+    pub content_hash: u64,
+    /// Byte boundary before which an adopted copy's body cannot change.
+    pub sealed_until: u64,
+    /// Last sequence whose absence an adopted copy can authorize.
+    pub adopted_through: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,13 +71,17 @@ impl SegmentHeader {
             Kind::Written => 0,
             Kind::Kept => 1,
             Kind::Adopted => 2,
+            Kind::Clearing => 3,
         };
         block[12..16].copy_from_slice(&kind.to_le_bytes());
         block[16..32].copy_from_slice(&self.log_id);
         block[32..40].copy_from_slice(&self.segment_no.to_le_bytes());
         block[40..48].copy_from_slice(&self.first_seq.to_le_bytes());
-        let sum = checksum(&self.log_id, &block[..48], &[]);
-        block[48..SEGMENT_HEADER].copy_from_slice(&sum.to_le_bytes());
+        block[56..64].copy_from_slice(&self.content_hash.to_le_bytes());
+        block[64..72].copy_from_slice(&self.sealed_until.to_le_bytes());
+        block[72..SEGMENT_HEADER].copy_from_slice(&self.adopted_through.to_le_bytes());
+        let sum = checksum(&self.log_id, &block[..48], &block[56..SEGMENT_HEADER]);
+        block[48..56].copy_from_slice(&sum.to_le_bytes());
     }
 
     pub(crate) fn decode(block: &[u8]) -> HeaderBlock {
@@ -81,23 +93,48 @@ impl SegmentHeader {
         }
         let mut log_id = [0; 16];
         log_id.copy_from_slice(&block[16..32]);
-        if u64_at(block, 48) != checksum(&log_id, &block[..48], &[]) {
-            return HeaderBlock::Invalid;
-        }
         if u32_at(block, 8) != VERSION {
-            return HeaderBlock::Unsupported;
+            // A different format needs its own intact checksum. A damaged
+            // version and checksum still leave the record frames available
+            // for recovery. Format one covered only the first 48 bytes.
+            let sum = u64_at(block, 48);
+            return if sum == checksum(&log_id, &block[..48], &block[56..SEGMENT_HEADER])
+                || sum == checksum(&log_id, &block[..48], &[])
+            {
+                HeaderBlock::Unsupported
+            } else {
+                HeaderBlock::Invalid
+            };
+        }
+        if u64_at(block, 48) != checksum(&log_id, &block[..48], &block[56..SEGMENT_HEADER]) {
+            return HeaderBlock::Invalid;
         }
         let kind = match u32_at(block, 12) {
             0 => Kind::Written,
             1 => Kind::Kept,
             2 => Kind::Adopted,
+            3 => Kind::Clearing,
             _ => return HeaderBlock::Unsupported,
         };
+        let content_hash = u64_at(block, 56);
+        let sealed_until = u64_at(block, 64);
+        let adopted_through = u64_at(block, 72);
+        if matches!(kind, Kind::Written | Kind::Clearing)
+            && (content_hash != 0 || sealed_until != 0 || adopted_through != 0)
+        {
+            return HeaderBlock::Invalid;
+        }
+        if kind == Kind::Clearing && (u64_at(block, 32) != 0 || u64_at(block, 40) == 0) {
+            return HeaderBlock::Invalid;
+        }
         HeaderBlock::Valid(Self {
             log_id,
             segment_no: u64_at(block, 32),
             first_seq: u64_at(block, 40),
             kind,
+            content_hash,
+            sealed_until,
+            adopted_through,
         })
     }
 }

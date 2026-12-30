@@ -22,6 +22,7 @@ mod floors;
 mod group_commit;
 mod index_runs;
 mod ingest_log;
+mod ingest_log_recovery;
 mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
@@ -2422,6 +2423,94 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-design-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-refuse-read-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-refuse-read",
+            bound: 2,
+            seed: None,
+            failure: "an intact adopted copy can be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-no-prefix-hash-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-no-prefix-hash",
+            bound: 2,
+            seed: None,
+            failure: "a changed adopted prefix cannot be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-unbounded-adoption-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-unbounded-adoption",
+            bound: 2,
+            seed: None,
+            failure: "post-adoption damage cannot be discarded",
+        },
+        Run {
+            name: "ingest-log-recovery-unbound-identity-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-unbound-identity",
+            bound: 2,
+            seed: None,
+            failure: "a foreign segment cannot be readied",
+        },
+        Run {
+            name: "ingest-log-recovery-forget-release-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-forget-release",
+            bound: 2,
+            seed: None,
+            failure: "an idle roll retains released capacity",
+        },
+        Run {
+            name: "ingest-log-recovery-definite-error-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-definite-error",
+            bound: 2,
+            seed: None,
+            failure: "an ambiguous write is not reported unstored",
+        },
+        Run {
+            name: "ingest-log-recovery-no-clear-marker-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-no-clear-marker",
+            bound: 2,
+            seed: None,
+            failure: "an interrupted clear can resume",
+        },
+        Run {
+            name: "ingest-log-recovery-forget-recovered-witness-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-forget-recovered-witness",
+            bound: 2,
+            seed: None,
+            failure: "post-adoption damage after idle is reported",
+        },
+        Run {
+            name: "ingest-log-recovery-verify-released-prefix-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-verify-released-prefix",
+            bound: 2,
+            seed: None,
+            failure: "a committed copied prefix cannot block the intact suffix",
+        },
+        Run {
+            name: "ingest-log-recovery-recopy-adopted-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-recopy-adopted",
+            bound: 2,
+            seed: None,
+            failure: "an intact copied export is not discarded by a second kept copy",
         },
         Run {
             name: "ingest-log-replay-before-claim-2-exhaust",
@@ -5376,6 +5465,9 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             v.visit(rewrite_statistics::Protocol::new(r.mode, r.bound), r, None)
         }
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
+        "ingest-log" if r.mode.starts_with("recovery-") => {
+            v.visit(ingest_log_recovery::Protocol::new(r.mode, r.bound), r, None)
+        }
         "ingest-log" => v.visit(ingest_log::Protocol::new(r.mode, r.bound), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
         "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),

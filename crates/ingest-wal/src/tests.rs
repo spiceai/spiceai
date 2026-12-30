@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::engine::Engine;
-use crate::format::{BLOCK, FRAME_HEADER, checksum};
+use crate::format::{BLOCK, FRAME_HEADER, checksum, frame_len};
 use crate::sim::{Rng, SimDisk};
 use crate::storage::{SegmentFile, Storage};
 use crate::{Error, Log, Options, Unreadable};
@@ -39,9 +39,15 @@ fn open(
     from_seq: u64,
 ) -> (Result<Engine<SimDisk>, Error>, Records) {
     let mut records = Records::new();
-    let engine = Engine::open(disk.clone(), options, from_seq, &mut |seq, payload| {
-        records.push((seq, payload.to_vec()));
-    });
+    let engine = Engine::open(
+        disk.clone(),
+        options,
+        None,
+        from_seq,
+        &mut |seq, payload| {
+            records.push((seq, payload.to_vec()));
+        },
+    );
     (engine, records)
 }
 
@@ -99,6 +105,22 @@ fn a_full_log_takes_no_record_until_a_release_frees_a_segment() {
     let (engine, records) = open(&disk, options(2, 2), 2);
     assert_eq!(records, vec![(2, record.clone()), (3, record.clone())]);
     assert_eq!(engine.expect("reopen").next_seq(), 4);
+}
+
+#[test]
+fn an_idle_witness_preserves_the_release_that_preceded_its_roll() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(2, 2), 1).0.expect("open");
+    let record = payload(1, 3000);
+    let group: [&[u8]; 1] = [&record];
+    assert_eq!(engine.append(&group).expect("first acknowledgement"), 1);
+    engine.release_through(1);
+    engine.witness().expect("idle witness and successor roll");
+    assert_eq!(
+        engine.append(&group).expect("append after the idle roll"),
+        1
+    );
+    assert_eq!(engine.next_seq(), 3);
 }
 
 /// Three records, each a write of its own, with a byte of the second one changed on the device.
@@ -687,10 +709,10 @@ fn a_segment_of_a_newer_format_is_refused_and_left_alone() {
     assert_eq!(engine.append(&[b"record".as_slice()]).expect("append"), 1);
     drop(engine);
     rewrite_header(&disk, 0, |block| {
-        block[8] = 2;
+        block[8] = 3;
         let mut log_id = [0; 16];
         log_id.copy_from_slice(&block[16..32]);
-        let sum = checksum(&log_id, &block[..48], &[]);
+        let sum = checksum(&log_id, &block[..48], &block[56..80]);
         block[48..56].copy_from_slice(&sum.to_le_bytes());
     });
     let before = disk.durable(0);
@@ -702,6 +724,24 @@ fn a_segment_of_a_newer_format_is_refused_and_left_alone() {
         other => panic!("expected the segment to be refused, got {:?}", other.err()),
     }
     assert_eq!(disk.durable(0), before);
+}
+
+#[test]
+fn a_segment_with_a_damaged_version_and_checksum_is_read_by_its_records() {
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, options(4, 2), 1).0.expect("open");
+    assert_eq!(engine.append(&[b"record".as_slice()]).expect("append"), 1);
+    drop(engine);
+    let written = disk.durable(0);
+    rewrite_header(&disk, 0, |block| {
+        block[8] ^= 1;
+        block[48] ^= 1;
+    });
+
+    let (engine, records) = open(&disk, options(4, 2), 1);
+    assert_eq!(records, vec![(1, b"record".to_vec())]);
+    assert_eq!(engine.expect("recover from intact frames").next_seq(), 2);
+    assert_eq!(disk.durable(0)[..BLOCK], written[..BLOCK]);
 }
 
 /// Seven records over three segments, in slots 0 to 2: records 1 to 3, 4 to 6, and 7.
@@ -1365,6 +1405,145 @@ fn closing_a_full_log_wakes_the_append_that_holds_it_open() {
 }
 
 #[test]
+fn losing_the_writer_reply_does_not_prove_the_append_was_refused() {
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    let pending = crate::Ack(Ok(ack));
+    drop(reply);
+    assert!(matches!(pending.wait_blocking(), Err(Error::ReplyLost)));
+}
+
+#[test]
+fn an_append_queued_after_stop_is_explicitly_refused() {
+    let disk = SimDisk::default();
+    let opts = options(2, 2);
+    let engine = open(&disk, opts, 1).0.expect("open log");
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (stop_reply, stopped) = tokio::sync::oneshot::channel();
+    let (append_reply, append_result) = tokio::sync::oneshot::channel();
+    commands
+        .send(crate::Command::Stop(stop_reply))
+        .expect("queue stop");
+    commands
+        .send(crate::Command::Append(payload(1, 100), append_reply))
+        .expect("queue append after stop");
+    drop(commands);
+
+    crate::write(engine, &receiver, test_cursor());
+    drop(receiver);
+    stopped.blocking_recv().expect("stop reply").expect("stop");
+    assert!(matches!(
+        append_result.blocking_recv(),
+        Ok(Err(Error::Closed))
+    ));
+    assert_eq!(open(&disk, opts, 1).1, [] as [(u64, Vec<u8>); 0]);
+}
+
+#[test]
+fn a_valid_format_one_position_is_preserved_when_its_segments_are_missing() {
+    let dir = tempfile::tempdir().expect("temporary log directory");
+    let epoch = [7; 16];
+    let through = 2_u64.to_le_bytes();
+    let mut cursor = Vec::from(epoch);
+    cursor.extend_from_slice(&through);
+    cursor.extend_from_slice(&checksum(&epoch, &through, &[]).to_le_bytes());
+    let path = dir.path().join(crate::CURSOR);
+    std::fs::write(&path, &cursor).expect("write a valid format-one cursor");
+
+    let result = Log::open(dir.path(), options(2, 2), 1, &mut |_, _| {});
+    assert!(matches!(result, Err(Error::Inconsistent { .. })));
+    assert_eq!(std::fs::read(path).expect("read preserved cursor"), cursor);
+}
+
+#[test]
+fn an_append_rejected_after_writer_failure_was_not_written() {
+    let disk = SimDisk::default();
+    let opts = options(2, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open log");
+    engine.ensure_segment().expect("start the first segment");
+    disk.fail_after(0);
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (first_reply, first_ack) = tokio::sync::oneshot::channel();
+    commands
+        .send(crate::Command::Append(b"first".to_vec(), first_reply))
+        .expect("queue first append");
+    let writer = std::thread::spawn(move || crate::write(engine, &receiver, test_cursor()));
+    assert!(matches!(
+        first_ack.blocking_recv(),
+        Ok(Err(Error::Io { .. }))
+    ));
+    let (second_reply, second_ack) = tokio::sync::oneshot::channel();
+    commands
+        .send(crate::Command::Append(b"second".to_vec(), second_reply))
+        .expect("queue second append after writer failure");
+    assert!(matches!(
+        second_ack.blocking_recv(),
+        Ok(Err(Error::RejectedAfterFailure { .. }))
+    ));
+    drop(commands);
+    writer.join().expect("join writer");
+    assert_eq!(open(&disk, opts, 1).1, [] as [(u64, Vec<u8>); 0]);
+}
+
+#[test]
+fn a_failed_group_refuses_its_unattempted_suffix() {
+    let disk = SimDisk::default();
+    let mut opts = options(8, 2);
+    opts.max_group_bytes = 4096;
+    let mut engine = open(&disk, opts, 1).0.expect("open log");
+    engine.ensure_segment().expect("start the first segment");
+    disk.fail_after(0);
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (first_reply, first_ack) = tokio::sync::oneshot::channel();
+    let (second_reply, second_ack) = tokio::sync::oneshot::channel();
+    commands
+        .send(crate::Command::Append(payload(1, 3000), first_reply))
+        .expect("queue first append");
+    commands
+        .send(crate::Command::Append(payload(2, 3000), second_reply))
+        .expect("queue unattempted append");
+    drop(commands);
+    crate::write(engine, &receiver, test_cursor());
+    assert!(matches!(
+        first_ack.blocking_recv(),
+        Ok(Err(Error::Io { .. }))
+    ));
+    assert!(matches!(
+        second_ack.blocking_recv(),
+        Ok(Err(Error::RejectedAfterFailure { .. }))
+    ));
+    assert_eq!(open(&disk, opts, 1).1, [] as [(u64, Vec<u8>); 0]);
+}
+
+#[test]
+fn a_failed_segment_setup_refuses_all_unattempted_exports() {
+    let disk = SimDisk::default();
+    let opts = options(8, 2);
+    let engine = open(&disk, opts, 1).0.expect("open log");
+    disk.fail_after(0);
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (first_reply, first_ack) = tokio::sync::oneshot::channel();
+    let (second_reply, second_ack) = tokio::sync::oneshot::channel();
+    for (payload, reply) in [
+        (b"first".to_vec(), first_reply),
+        (b"second".to_vec(), second_reply),
+    ] {
+        commands
+            .send(crate::Command::Append(payload, reply))
+            .expect("queue append");
+    }
+    drop(commands);
+    crate::write(engine, &receiver, test_cursor());
+    for ack in [first_ack, second_ack] {
+        assert!(matches!(
+            ack.blocking_recv(),
+            Ok(Err(Error::RejectedAfterFailure { cause }))
+                if matches!(cause.as_ref(), Error::Io { action: "create", .. })
+        ));
+    }
+    assert_eq!(open(&disk, opts, 1).1, [] as [(u64, Vec<u8>); 0]);
+}
+
+#[test]
 fn restarting_past_the_log_can_be_interrupted_while_clearing_a_segment() {
     let opts = options(2, 4);
     for seed in 1..=64 {
@@ -1425,6 +1604,198 @@ fn the_copy_of_a_full_segment_replays_the_last_readable_record() {
     for length in [1984, 1952, 1920] {
         check_last_readable_record(length);
     }
+}
+
+#[test]
+fn an_interrupted_clear_of_an_adopted_released_segment_restarts() {
+    let opts = options(2, 2);
+    for cut in 0..16 {
+        let disk = SimDisk::default();
+        let mut engine = open(&disk, opts, 1).0.expect("open");
+        let first = payload(1, 100);
+        let broken = payload(2, 2016);
+        let last = payload(3, 1920);
+        assert_eq!(engine.append(&[&first]).expect("ack first"), 1);
+        assert_eq!(engine.append(&[&broken, &last]).expect("ack group"), 2);
+        idle(&mut engine);
+        drop(engine);
+        disk.flip(1, BLOCK + 32);
+        let (engine, _) = open(&disk, opts, 1);
+        assert_eq!(
+            engine.expect("keep copy").unreadable().map(|u| u.seq),
+            Some(2)
+        );
+        disk.remove(1).expect("remove damaged original");
+        drop(open(&disk, opts, 1).0.expect("adopt kept copy"));
+
+        disk.fail_after(cut);
+        let _ = open(&disk, opts, 20);
+        disk.power_loss(&mut Rng(0xabc0 + cut));
+        let (reopened, rows) = open(&disk, opts, 20);
+        assert_eq!(rows, [] as [(u64, Vec<u8>); 0], "cut {cut}");
+        assert_eq!(
+            reopened
+                .expect("resume clearing released segment")
+                .next_seq(),
+            20
+        );
+    }
+}
+
+#[test]
+fn a_recovered_append_after_adoption_gets_a_new_witness() {
+    let opts = options(8, 2);
+    let (disk, sent) = second_of_three_unreadable();
+    let (engine, _) = open(&disk, opts, 1);
+    assert_eq!(
+        engine.expect("keep a copy").unreadable().map(|u| u.seq),
+        Some(2)
+    );
+    disk.remove(0).expect("remove damaged original");
+    let (engine, rows) = open(&disk, opts, 1);
+    assert_eq!(rows, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    let mut engine = engine.expect("adopt kept copy");
+    assert_eq!(engine.skipped(), 1);
+
+    let fourth = payload(4, 100);
+    disk.fail_after(2);
+    assert!(matches!(
+        engine.append(&[fourth.as_slice()]),
+        Err(Error::Io { .. })
+    ));
+    disk.power_loss(&mut Rng(0x4242));
+    drop(engine);
+
+    let (reopened, rows) = open(&disk, opts, 1);
+    assert_eq!(
+        rows,
+        vec![
+            (1, sent[0].clone()),
+            (3, sent[2].clone()),
+            (4, fourth.clone())
+        ],
+    );
+    let mut reopened = reopened.expect("replay the synced but unwitnessed record");
+    assert_eq!(reopened.next_seq(), 5);
+    let before = disk.durable(1);
+    idle(&mut reopened);
+    let after = disk.durable(1);
+    assert!(after != before, "idle must witness the recovered record");
+    drop(reopened);
+
+    let offset = after
+        .windows(fourth.len())
+        .position(|window| window == fourth)
+        .expect("find the recovered fourth record");
+    disk.flip(1, offset);
+    let (damaged, rows) = open(&disk, opts, 1);
+    assert_eq!(rows, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    assert_eq!(
+        damaged
+            .expect("report the damaged fourth record")
+            .unreadable()
+            .map(|u| u.seq),
+        Some(4),
+    );
+}
+
+#[test]
+fn an_unreadable_committed_prefix_does_not_block_an_adopted_suffix() {
+    let opts = options(8, 2);
+    let (disk, _) = second_of_three_unreadable();
+    let (engine, _) = open(&disk, opts, 1);
+    drop(engine.expect("keep a copy of damaged record"));
+    disk.remove(0).expect("remove damaged original");
+    let (engine, _) = open(&disk, opts, 1);
+    let mut engine = engine.expect("adopt kept copy");
+    assert_eq!(engine.skipped(), 1);
+    assert_eq!(
+        engine.append(&[b"intact suffix"]).expect("append suffix"),
+        1
+    );
+    drop(engine);
+    disk.fail_reads_overlapping(1, BLOCK + 32, BLOCK + 33);
+
+    let (reopened, rows) = open(&disk, opts, 4);
+    assert_eq!(rows, vec![(4, b"intact suffix".to_vec())]);
+    assert_eq!(
+        reopened
+            .expect("read suffix past committed bytes")
+            .next_seq(),
+        5
+    );
+}
+
+#[test]
+fn a_skipped_adopted_prefix_preserves_the_header_witness_for_a_damaged_suffix() {
+    let opts = options(8, 2);
+    let (disk, _) = second_of_three_unreadable();
+    drop(open(&disk, opts, 1).0.expect("keep damaged segment"));
+    disk.remove(0).expect("remove damaged original");
+    let mut engine = open(&disk, opts, 1).0.expect("adopt kept copy");
+    let later = b"later acknowledged export";
+    assert_eq!(
+        engine
+            .append(&[later.as_slice()])
+            .expect("acknowledge suffix"),
+        1
+    );
+    drop(engine);
+
+    let mut image = disk.durable(1);
+    let mut log_id = [0; 16];
+    log_id.copy_from_slice(&image[16..32]);
+    assert_eq!(
+        crate::format::decode_frame(&image, BLOCK - FRAME_HEADER, &log_id)
+            .expect("header acknowledgement witness")
+            .durable,
+        4
+    );
+    let payload = image
+        .windows(later.len())
+        .position(|bytes| bytes == later)
+        .expect("find the later export");
+    let frame = payload - FRAME_HEADER;
+    let inline_witness = frame + frame_len(later.len());
+    image[frame..payload].fill(0);
+    image[inline_witness..inline_witness + FRAME_HEADER].fill(0);
+    disk.put(1, image);
+
+    let (reopened, rows) = open(&disk, opts, 4);
+    assert_eq!(rows, [] as [(u64, Vec<u8>); 0]);
+    assert_eq!(
+        reopened
+            .expect("locate the damaged acknowledged suffix")
+            .unreadable()
+            .map(|found| found.seq),
+        Some(4)
+    );
+}
+
+#[test]
+fn an_unreadable_committed_kept_copy_does_not_block_a_later_segment() {
+    let opts = options(2, 4);
+    let disk = SimDisk::default();
+    let mut engine = open(&disk, opts, 1).0.expect("open log");
+    for seq in 1..=3 {
+        assert_eq!(engine.append(&[&payload(seq, 3000)]).expect("append"), 1);
+    }
+    drop(engine);
+    disk.flip(1, BLOCK + 32);
+    let (engine, _) = open(&disk, opts, 1);
+    assert_eq!(
+        engine
+            .expect("keep damaged second segment")
+            .unreadable()
+            .map(|u| u.seq),
+        Some(2)
+    );
+    disk.remove(1).expect("remove damaged second segment");
+    disk.fail_reads_overlapping(3, BLOCK + 32, BLOCK + 33);
+
+    let (reopened, rows) = open(&disk, opts, 3);
+    assert_eq!(rows, vec![(3, payload(3, 3000))]);
+    assert_eq!(reopened.expect("read later segment").next_seq(), 4);
 }
 
 fn check_last_readable_record(length: usize) {
@@ -1515,15 +1886,39 @@ fn a_failed_full_log_witness_answers_the_waiting_append() {
     writer.join().expect("writer");
     listener.join().expect("listener");
     assert!(
-        matches!(
-            outcome,
-            Ok(Ok(Err(Error::Io {
-                action: "write",
-                ..
-            })))
-        ),
+        matches!(outcome, Ok(Ok(Err(Error::RejectedAfterFailure { .. })))),
         "{outcome:?}"
     );
+}
+
+#[test]
+fn a_failed_position_update_refuses_the_unattempted_group_suffix() {
+    let disk = SimDisk::default();
+    let opts = options(2, 2);
+    let engine = open(&disk, opts, 1).0.expect("open log");
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (first_reply, first_ack) = tokio::sync::oneshot::channel();
+    let (second_reply, second_ack) = tokio::sync::oneshot::channel();
+    commands
+        .send(crate::Command::Append(payload(1, 3000), first_reply))
+        .expect("queue first append");
+    commands
+        .send(crate::Command::Append(payload(2, 3000), second_reply))
+        .expect("queue second append");
+    let file = tempfile::NamedTempFile::new().expect("test cursor");
+    let mut cursor = test_cursor();
+    cursor.file = std::fs::File::open(file.path()).expect("read-only cursor");
+    drop(commands);
+    crate::write(engine, &receiver, cursor);
+    assert!(matches!(
+        first_ack.blocking_recv(),
+        Ok(Err(Error::Io { .. }))
+    ));
+    assert!(matches!(
+        second_ack.blocking_recv(),
+        Ok(Err(Error::RejectedAfterFailure { .. }))
+    ));
+    assert_eq!(open(&disk, opts, 1).1, vec![(1, payload(1, 3000))]);
 }
 
 #[test]

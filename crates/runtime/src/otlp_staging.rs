@@ -846,9 +846,8 @@ impl Drop for Turn {
 ///
 /// # Errors
 ///
-/// `UNAVAILABLE` when the export was not stored, or may have been stored
-/// only by a batch whose outcome stayed unknown (see the module
-/// documentation); the exporter retries it.
+/// `UNAVAILABLE` when the export was not stored or its WAL append or batch
+/// commit has an unknown outcome (see the module documentation).
 pub(crate) async fn store_export(
     df: &Arc<DataFusion>,
     table: &TableReference,
@@ -891,7 +890,7 @@ pub(crate) async fn store_export(
             let Some(whole) = log
                 .store(df, &stager.name.get(), batches)
                 .await
-                .map_err(not_stored)?
+                .map_err(|error| wal_store_error_status(name, &dataset, error))?
             else {
                 return Ok(());
             };
@@ -916,6 +915,17 @@ pub(crate) async fn store_export(
         Err(_) => Err(Status::unavailable(format!(
             "The OpenTelemetry {name} export was not stored in dataset '{dataset}': its stager stopped; retry the export"
         ))),
+    }
+}
+
+fn wal_store_error_status(name: &str, dataset: &str, error: ingest_log::StoreError) -> Status {
+    match error {
+        ingest_log::StoreError::NotStored(cause) => Status::unavailable(format!(
+            "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
+        )),
+        ingest_log::StoreError::OutcomeUnknown(cause) => Status::unavailable(format!(
+            "Failed to store OpenTelemetry {name} export in dataset '{dataset}' (cayenne): the outcome is unknown, so retrying may duplicate its rows. Cause: {cause}. Check `/v1/datasets?status=true` and the exported rows before retrying. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        )),
     }
 }
 
@@ -2054,6 +2064,30 @@ mod tests {
     use crate::staged_ingest::PUBLISHER_MAX_WAITING_COMMITS;
     use crate::staged_ingest::tests::{instance, quiet_listener};
     use futures::FutureExt;
+
+    #[test]
+    fn a_failed_wal_write_reports_an_unknown_outcome_instead_of_a_definite_refusal() {
+        let unknown = wal_store_error_status(
+            "log",
+            "otel_logs",
+            ingest_log::StoreError::OutcomeUnknown("segment write failed".into()),
+        );
+        assert_eq!(unknown.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            unknown.message(),
+            "Failed to store OpenTelemetry log export in dataset 'otel_logs' (cayenne): the outcome is unknown, so retrying may duplicate its rows. Cause: segment write failed. Check `/v1/datasets?status=true` and the exported rows before retrying. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        let refused = wal_store_error_status(
+            "log",
+            "otel_logs",
+            ingest_log::StoreError::NotStored("admission closed".into()),
+        );
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            refused.message(),
+            "The OpenTelemetry log export was not stored in dataset 'otel_logs'; retry the export. Cause: admission closed"
+        );
+    }
 
     /// A stager for [`take`] alone: no lanes.
     fn empty_stager() -> Arc<Stager> {

@@ -54,6 +54,7 @@ struct FileState {
 #[derive(Default)]
 struct State {
     files: BTreeMap<u32, FileState>,
+    read_fault: Option<(u32, usize, usize)>,
     fuse: Option<u64>,
     down: bool,
     skip_sync: bool,
@@ -82,6 +83,10 @@ pub(crate) struct SimFile(SimDisk, u32);
 impl SimDisk {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().expect("the simulated disk's lock")
+    }
+
+    pub(crate) fn fail_reads_overlapping(&self, slot: u32, start: usize, end: usize) {
+        self.state().read_fault = Some((slot, start, end));
     }
 
     /// The write, sync or create after `operations` more of them fails, and so does each one
@@ -194,6 +199,11 @@ impl Storage for SimDisk {
 impl SegmentFile for SimFile {
     fn read_at(&mut self, offset: usize, buf: &mut [u8]) -> io::Result<()> {
         let state = self.0.state();
+        if state.read_fault.is_some_and(|(slot, start, end)| {
+            slot == self.1 && offset < end && offset + buf.len() > start
+        }) {
+            return Err(io::Error::other("injected unreadable range"));
+        }
         let file = state.files.get(&self.1).ok_or(io::ErrorKind::NotFound)?;
         let mut image = file.durable.clone();
         for (at, data) in &file.pending {

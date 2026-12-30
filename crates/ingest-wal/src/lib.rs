@@ -86,6 +86,12 @@ pub enum Error {
 
     #[snafu(display("the log is closed"))]
     Closed,
+
+    #[snafu(display("the log writer stopped before reporting the append outcome"))]
+    ReplyLost,
+
+    #[snafu(display("the log refused an unwritten append after its writer failed: {cause}"))]
+    RejectedAfterFailure { cause: Arc<Error> },
 }
 
 /// An acknowledged record that cannot be read, in a segment file as the log wrote it.
@@ -163,8 +169,13 @@ enum Command {
     Stop(oneshot::Sender<Result<()>>),
 }
 
+struct CommandGate {
+    sender: Option<mpsc::Sender<Command>>,
+    stopping: bool,
+}
+
 pub struct Log {
-    commands: Option<mpsc::Sender<Command>>,
+    commands: parking_lot::Mutex<CommandGate>,
     writer: Option<JoinHandle<()>>,
     max_record: usize,
     first_new: u64,
@@ -193,10 +204,26 @@ struct Cursor {
     epoch: format::LogId,
 }
 
+#[derive(Clone, Copy)]
+struct Position {
+    epoch: format::LogId,
+    log_id: format::LogId,
+    through: u64,
+}
+
 impl Cursor {
-    fn decode(path: &Path, bytes: &[u8]) -> Result<(format::LogId, u64)> {
+    fn is_format_one(bytes: &[u8]) -> bool {
+        if bytes.len() != 32 {
+            return false;
+        }
+        let mut epoch = [0; 16];
+        epoch.copy_from_slice(&bytes[..16]);
+        bytes[24..] == format::checksum(&epoch, &bytes[16..24], &[]).to_le_bytes()
+    }
+
+    fn decode(path: &Path, bytes: &[u8]) -> Result<Position> {
         ensure!(
-            bytes.len() == 32,
+            bytes.len() == 48,
             InconsistentSnafu {
                 path,
                 reason: "does not hold a complete synced position"
@@ -204,19 +231,25 @@ impl Cursor {
         );
         let mut epoch = [0; 16];
         epoch.copy_from_slice(&bytes[..16]);
+        let mut log_id = [0; 16];
+        log_id.copy_from_slice(&bytes[16..32]);
         let mut position = [0; 8];
-        position.copy_from_slice(&bytes[16..24]);
+        position.copy_from_slice(&bytes[32..40]);
         ensure!(
-            bytes[24..] == format::checksum(&epoch, &position, &[]).to_le_bytes(),
+            bytes[40..] == format::checksum(&epoch, &bytes[16..40], &[]).to_le_bytes(),
             InconsistentSnafu {
                 path,
                 reason: "does not hold a complete synced position"
             }
         );
-        Ok((epoch, u64::from_le_bytes(position)))
+        Ok(Position {
+            epoch,
+            log_id,
+            through: u64::from_le_bytes(position),
+        })
     }
 
-    fn previous(dir: &Path) -> Result<Option<(format::LogId, u64)>> {
+    fn previous(dir: &Path) -> Result<Option<Position>> {
         let path = dir.join(CURSOR);
         match std::fs::read(&path) {
             Ok(bytes) => Self::decode(&path, &bytes).map(Some),
@@ -261,9 +294,9 @@ impl Cursor {
                 path: &path,
             })?
             .len()
-            > 32
+            > 48
         {
-            file.set_len(32).context(IoSnafu {
+            file.set_len(48).context(IoSnafu {
                 action: "size",
                 path: &path,
             })?;
@@ -275,13 +308,15 @@ impl Cursor {
         })
     }
 
-    fn publish(&mut self, through: u64) -> Result<()> {
+    fn publish(&mut self, log_id: &format::LogId, through: u64) -> Result<()> {
         use std::io::{Seek, Write};
-        let mut bytes = [0_u8; 32];
+        let mut bytes = [0_u8; 48];
         let position = through.to_le_bytes();
         bytes[..16].copy_from_slice(&self.epoch);
-        bytes[16..24].copy_from_slice(&position);
-        bytes[24..].copy_from_slice(&format::checksum(&self.epoch, &position, &[]).to_le_bytes());
+        bytes[16..32].copy_from_slice(log_id);
+        bytes[32..40].copy_from_slice(&position);
+        let sum = format::checksum(&self.epoch, &bytes[16..40], &[]);
+        bytes[40..].copy_from_slice(&sum.to_le_bytes());
         let io = |action| IoSnafu {
             action,
             path: &self.path,
@@ -295,7 +330,7 @@ impl Cursor {
             .context(io("sync the acknowledged position in"))
     }
 
-    fn read(dir: &Path) -> Result<(format::LogId, u64)> {
+    fn read(dir: &Path) -> Result<Position> {
         use std::io::Read;
         let path = dir.join(CURSOR);
         let io = |action| IoSnafu {
@@ -303,7 +338,7 @@ impl Cursor {
             path: &path,
         };
         let mut file = std::fs::File::open(&path).context(io("open"))?;
-        let mut bytes = [0_u8; 32];
+        let mut bytes = [0_u8; 48];
         file.read_exact(&mut bytes).context(io("read"))?;
         match file.try_lock_shared() {
             Err(std::fs::TryLockError::WouldBlock) => {}
@@ -322,7 +357,7 @@ impl Cursor {
     }
 }
 
-fn previous_position(dir: &Path) -> Result<Option<(format::LogId, u64)>> {
+fn previous_position(dir: &Path) -> Result<Option<Position>> {
     let slots = || {
         Directory::<true>(dir.to_path_buf())
             .slots()
@@ -331,7 +366,22 @@ fn previous_position(dir: &Path) -> Result<Option<(format::LogId, u64)>> {
                 path: dir,
             })
     };
-    match Cursor::previous(dir) {
+    let prior = Cursor::previous(dir);
+    if matches!(&prior, Err(Error::Inconsistent { .. })) {
+        let path = dir.join(CURSOR);
+        let bytes = std::fs::read(&path).context(IoSnafu {
+            action: "read",
+            path: &path,
+        })?;
+        ensure!(
+            !Cursor::is_format_one(&bytes),
+            InconsistentSnafu {
+                path,
+                reason: "uses a format-1 synced position; drain and archive that log before upgrading",
+            }
+        );
+    }
+    match prior {
         Ok(Some(prior)) => Ok(Some(prior)),
         Ok(None) => {
             ensure!(
@@ -356,15 +406,23 @@ fn previous_position(dir: &Path) -> Result<Option<(format::LogId, u64)>> {
 
 fn check_previous_position(
     dir: &Path,
-    prior: Option<(format::LogId, u64)>,
+    prior: Option<Position>,
+    log_id: &format::LogId,
     from_seq: u64,
     next_seq: u64,
     unreadable: Option<&Unreadable>,
 ) -> Result<()> {
+    ensure!(
+        prior.is_none_or(|position| position.log_id == *log_id),
+        InconsistentSnafu {
+            path: dir,
+            reason: "belongs to another log"
+        }
+    );
     if unreadable.is_none() {
         let recovered = next_seq.saturating_sub(1).max(from_seq.saturating_sub(1));
         ensure!(
-            prior.is_none_or(|(_, through)| through <= recovered),
+            prior.is_none_or(|position| position.through <= recovered),
             InconsistentSnafu {
                 path: dir,
                 reason: "is missing an acknowledged ingest log position; restore the log from backup"
@@ -423,9 +481,9 @@ impl Ack {
     ///
     /// # Errors
     ///
-    /// The record was not written: it is too large, a write or sync failed, or the log closed.
+    /// A lost reply or write failure may leave the record on the device without an acknowledgement.
     pub async fn wait(self) -> Result<u64> {
-        self.0?.await.unwrap_or(Err(Error::Closed))
+        self.0?.await.unwrap_or(Err(Error::ReplyLost))
     }
 
     /// [`Ack::wait`] for a thread outside an async runtime.
@@ -434,7 +492,7 @@ impl Ack {
     ///
     /// As [`Ack::wait`].
     pub fn wait_blocking(self) -> Result<u64> {
-        self.0?.blocking_recv().unwrap_or(Err(Error::Closed))
+        self.0?.blocking_recv().unwrap_or(Err(Error::ReplyLost))
     }
 }
 
@@ -533,33 +591,43 @@ impl Log {
             .fail();
         }
         let live = guard.is_none();
-        if live && cursor.is_some_and(|(_, through)| through < from_seq) {
+        if live && cursor.is_some_and(|position| position.through < from_seq) {
             return Ok(records);
         }
         let engine = Engine::open(
             Directory::<true>(dir.to_path_buf()),
             options,
+            cursor.map(|position| position.log_id),
             from_seq,
             &mut |id, bytes| {
-                if !live || cursor.is_none_or(|(_, through)| id <= through) {
+                if !live || cursor.is_none_or(|position| id <= position.through) {
                     records.push((id, bytes.to_vec()));
                 }
             },
         )?;
         drop(guard);
         if let Some(found) = engine.unreadable()
-            && (!live || cursor.is_none_or(|(_, through)| found.seq <= through))
+            && (!live || cursor.is_none_or(|position| found.seq <= position.through))
         {
             return Err(Error::Unreadable {
                 path: found.path.clone(),
                 seq: found.seq,
             });
         }
-        if let Some((epoch, through)) = cursor {
+        if let Some(position) = cursor {
+            ensure!(
+                position.log_id == *engine.log_id(),
+                InconsistentSnafu {
+                    path: dir,
+                    reason: "belongs to another log"
+                }
+            );
             if live {
-                let (now, end) = Cursor::read(dir)?;
+                let now = Cursor::read(dir)?;
                 ensure!(
-                    epoch == now && through <= end,
+                    position.epoch == now.epoch
+                        && position.log_id == now.log_id
+                        && position.through <= now.through,
                     InconsistentSnafu {
                         path: dir,
                         reason: "changed owners during a snapshot"
@@ -567,7 +635,11 @@ impl Log {
                 );
             }
             ensure!(
-                engine.covers_prefix(from_seq, through, records.iter().map(|(id, _)| *id)),
+                engine.covers_prefix(
+                    from_seq,
+                    position.through,
+                    records.iter().map(|(id, _)| *id)
+                ),
                 InconsistentSnafu {
                     path: dir,
                     reason: "no longer holds the requested synced prefix"
@@ -596,10 +668,18 @@ impl Log {
         let engine = Engine::open(
             Directory::<true>(dir.to_path_buf()),
             options,
+            prior.map(|position| position.log_id),
             from_seq,
             on_record,
         )?;
-        check_previous_position(dir, prior, from_seq, engine.next_seq(), engine.unreadable())?;
+        check_previous_position(
+            dir,
+            prior,
+            engine.log_id(),
+            from_seq,
+            engine.next_seq(),
+            engine.unreadable(),
+        )?;
         Ok(engine.unreadable().cloned())
     }
 
@@ -676,12 +756,14 @@ impl Log {
             let observed = Engine::open(
                 Directory::<true>(dir.to_path_buf()),
                 options,
+                prior.map(|position| position.log_id),
                 from_seq,
                 &mut |_, _| {},
             )?;
             check_previous_position(
                 dir,
                 prior,
+                observed.log_id(),
                 from_seq,
                 observed.next_seq(),
                 observed.unreadable(),
@@ -690,17 +772,32 @@ impl Log {
         let mut engine = Engine::open(
             Directory::<false>(dir.to_path_buf()),
             options,
+            prior.map(|position| position.log_id),
             from_seq,
             on_record,
         )?;
         let first_new = engine.next_seq();
         let skipped = engine.skipped();
-        check_previous_position(dir, prior, from_seq, first_new, engine.unreadable())?;
+        check_previous_position(
+            dir,
+            prior,
+            engine.log_id(),
+            from_seq,
+            first_new,
+            engine.unreadable(),
+        )?;
         if let Some(unreadable) = engine.unreadable().cloned() {
-            cursor
-                .publish(prior.map_or(first_new - 1, |(_, through)| through.max(first_new - 1)))?;
+            cursor.publish(
+                engine.log_id(),
+                prior.map_or(first_new - 1, |position| {
+                    position.through.max(first_new - 1)
+                }),
+            )?;
             return Ok(Self {
-                commands: None,
+                commands: parking_lot::Mutex::new(CommandGate {
+                    sender: None,
+                    stopping: false,
+                }),
                 writer: None,
                 max_record: options.max_record_bytes(),
                 first_new,
@@ -713,7 +810,7 @@ impl Log {
         // The dataset can name this log in its committed head before its first
         // export. A durable empty segment lets recovery tell that state from
         // an operator deleting every segment after acknowledged exports.
-        cursor.publish(first_new - 1)?;
+        cursor.publish(engine.log_id(), first_new - 1)?;
         engine.ensure_segment()?;
         let (commands, receiver) = mpsc::channel();
         let writer = std::thread::Builder::new()
@@ -721,7 +818,10 @@ impl Log {
             .spawn(move || write(engine, &receiver, cursor))
             .context(io("start the writer of"))?;
         Ok(Self {
-            commands: Some(commands),
+            commands: parking_lot::Mutex::new(CommandGate {
+                sender: Some(commands),
+                stopping: false,
+            }),
             writer: Some(writer),
             max_record: options.max_record_bytes(),
             first_new,
@@ -778,10 +878,12 @@ impl Log {
             .fail());
         }
         let (reply, ack) = oneshot::channel();
-        let sent = self
-            .commands
-            .as_ref()
-            .is_some_and(|commands| commands.send(Command::Append(payload, reply)).is_ok());
+        let commands = self.commands.lock();
+        let sent = !commands.stopping
+            && commands
+                .sender
+                .as_ref()
+                .is_some_and(|sender| sender.send(Command::Append(payload, reply)).is_ok());
         Ack(if sent { Ok(ack) } else { Err(Error::Closed) })
     }
 
@@ -793,10 +895,16 @@ impl Log {
     #[must_use]
     pub fn stop(&self) -> oneshot::Receiver<Result<()>> {
         let (reply, result) = oneshot::channel();
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(Command::Stop(reply));
+        let mut commands = self.commands.lock();
+        if commands.stopping {
+            let _ = reply.send(Err(Error::Closed));
         } else {
-            let _ = reply.send(Ok(()));
+            commands.stopping = true;
+            if let Some(sender) = &commands.sender {
+                let _ = sender.send(Command::Stop(reply));
+            } else {
+                let _ = reply.send(Ok(()));
+            }
         }
         result
     }
@@ -804,15 +912,18 @@ impl Log {
     /// Records through `seq` are stored elsewhere: the log may reuse the segments that hold them
     /// and will not replay them.
     pub fn release_through(&self, seq: u64) {
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(Command::Release(seq));
+        let commands = self.commands.lock();
+        if !commands.stopping
+            && let Some(sender) = &commands.sender
+        {
+            let _ = sender.send(Command::Release(seq));
         }
     }
 }
 
 impl Drop for Log {
     fn drop(&mut self) {
-        self.commands = None;
+        self.commands.get_mut().sender = None;
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
@@ -831,7 +942,9 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                     && let Err(error) = engine.witness()
                 {
                     for (_, reply) in waiting.drain(..) {
-                        let _ = reply.send(Err(error.clone()));
+                        let _ = reply.send(Err(Error::RejectedAfterFailure {
+                            cause: Arc::new(error.clone()),
+                        }));
                     }
                     failed = Some(error);
                 }
@@ -840,9 +953,13 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                     mpsc::RecvTimeoutError::Disconnected => Err(()),
                 }
             });
-            match command {
-                Ok(command) => Some(command),
-                Err(()) => return,
+            if let Ok(command) = command {
+                Some(command)
+            } else {
+                for (_, reply) in waiting.drain(..) {
+                    let _ = reply.send(Err(Error::Closed));
+                }
+                return;
             }
         } else {
             commands.try_recv().ok()
@@ -850,7 +967,9 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
         while let Some(command) = next {
             match (command, &failed) {
                 (Command::Append(_, reply), Some(error)) => {
-                    let _ = reply.send(Err(error.clone()));
+                    let _ = reply.send(Err(Error::RejectedAfterFailure {
+                        cause: Arc::new(error.clone()),
+                    }));
                 }
                 (Command::Append(payload, reply), None) => waiting.push_back((payload, reply)),
                 (Command::Stop(reply), failure) => {
@@ -858,6 +977,20 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                         Some(error) => Err(error.clone()),
                         None => engine.witness(),
                     };
+                    for (_, pending) in waiting.drain(..) {
+                        let _ = pending.send(Err(Error::Closed));
+                    }
+                    while let Ok(queued) = commands.try_recv() {
+                        match queued {
+                            Command::Append(_, pending) => {
+                                let _ = pending.send(Err(Error::Closed));
+                            }
+                            Command::Stop(pending) => {
+                                let _ = pending.send(Err(Error::Closed));
+                            }
+                            Command::Release(_) => {}
+                        }
+                    }
                     let _ = reply.send(result);
                     return;
                 }
@@ -883,11 +1016,16 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                 // be published. A process restart would otherwise have no
                 // evidence if this group's segment disappeared.
                 if let Some(cursor) = &mut publisher
-                    && let Err(error) = cursor.publish(engine.next_seq() - 1)
+                    && let Err(error) = cursor.publish(engine.log_id(), engine.next_seq() - 1)
                 {
                     publisher = None;
-                    for (_, reply) in waiting.drain(..) {
+                    for (_, reply) in waiting.drain(..taken) {
                         let _ = reply.send(Err(error.clone()));
+                    }
+                    for (_, reply) in waiting.drain(..) {
+                        let _ = reply.send(Err(Error::RejectedAfterFailure {
+                            cause: Arc::new(error.clone()),
+                        }));
                     }
                     failed = Some(error);
                     continue;
@@ -902,8 +1040,14 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                 }
             }
             Err(error) => {
-                for (_, reply) in waiting.drain(..) {
+                let attempted = engine.attempted_in_last_append().min(waiting.len());
+                for (_, reply) in waiting.drain(..attempted) {
                     let _ = reply.send(Err(error.clone()));
+                }
+                for (_, reply) in waiting.drain(..) {
+                    let _ = reply.send(Err(Error::RejectedAfterFailure {
+                        cause: Arc::new(error.clone()),
+                    }));
                 }
                 failed = Some(error);
             }

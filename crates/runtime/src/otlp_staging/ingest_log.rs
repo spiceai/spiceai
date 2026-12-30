@@ -143,13 +143,13 @@ struct UnreadableLog {
 
 /// What a dataset reports while a file of its ingest log cannot be read.
 fn unreadable_log_error(dataset: &str, found: &ingest_wal::Unreadable) -> String {
-    let (exports, are, those) = if found.records == 1 {
-        ("export", "is", "that export")
+    let (exports, are) = if found.records == 1 {
+        ("export", "is")
     } else {
-        ("exports", "are", "those exports")
+        ("exports", "are")
     };
     format!(
-        "Failed to replay the ingest log of dataset '{dataset}' (cayenne), so {} acknowledged {exports} {are} not readable and queries and new exports to it are refused. Cause: record {} of '{}' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without {those}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        "Failed to replay the ingest log of dataset '{dataset}' (cayenne), so {} acknowledged {exports} {are} not readable and queries and new exports to it are refused. Cause: record {} of '{}' failed its checksum. Restore that file from a backup. Removing it can lose acknowledged exports. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         found.records,
         found.seq,
         found.path.display()
@@ -272,6 +272,14 @@ enum Append {
     Empty,
     Synced,
     Commit(Vec<RecordBatch>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StoreError {
+    /// Admission or encoding failed before any log write for this export.
+    NotStored(String),
+    /// A write, sync, cursor publication or task failed after admission.
+    OutcomeUnknown(String),
 }
 
 fn acknowledged(record: u64, schema: SchemaRef, batches: Vec<RecordBatch>) -> Acknowledged {
@@ -599,6 +607,7 @@ type Replayed = Vec<(u64, SchemaRef, Vec<RecordBatch>)>;
 
 /// Opens the log in `dir` and reads the records past `position` that can be read. When a file
 /// of the log cannot be read, also returns the state that file was read in. Blocks on file I/O.
+#[cfg(test)]
 fn open(
     dir: &Path,
     position: u64,
@@ -653,13 +662,13 @@ impl IngestLog {
     ///
     /// # Errors
     ///
-    /// Returns why the export was not stored.
+    /// Reports a refusal before admission or an unknown outcome after admission.
     pub(super) async fn store(
         self: &Arc<Self>,
         df: &Arc<DataFusion>,
         dataset: &str,
         batches: Vec<RecordBatch>,
-    ) -> Result<Option<Vec<RecordBatch>>, String> {
+    ) -> Result<Option<Vec<RecordBatch>>, StoreError> {
         match self.append(df.ingest_runtime(), batches).await? {
             Append::Empty => return Ok(None),
             Append::Commit(batches) => return Ok(Some(batches)),
@@ -678,14 +687,15 @@ impl IngestLog {
         self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
         batches: Vec<RecordBatch>,
-    ) -> Result<Append, String> {
+    ) -> Result<Append, StoreError> {
         if let Some(cause) = self.refusing.lock().clone() {
-            return Err(cause);
+            return Err(StoreError::NotStored(cause));
         }
         let Some(schema) = batches.first().map(RecordBatch::schema) else {
             return Ok(Append::Empty);
         };
-        let payload = encode(&schema, &batches).map_err(|error| error.to_string())?;
+        let payload =
+            encode(&schema, &batches).map_err(|error| StoreError::NotStored(error.to_string()))?;
         if payload.len() > self.log.max_record_bytes() {
             return Ok(Append::Commit(batches));
         }
@@ -696,11 +706,13 @@ impl IngestLog {
             let ack = {
                 let mut appends = log.appends.lock();
                 if appends.sealed || log.closing.load(Ordering::Acquire) {
-                    return Err(RELEASED.to_string());
+                    return Err(StoreError::NotStored(RELEASED.to_string()));
                 }
                 // The task may resume after the table has lost its lease,
                 // even before the runtime learns of a change of writer.
-                log.held.ensure_writes_allowed()?;
+                log.held
+                    .ensure_writes_allowed()
+                    .map_err(StoreError::NotStored)?;
                 appends.open += 1;
                 log.log.append(payload)
             };
@@ -713,15 +725,24 @@ impl IngestLog {
                 Err(error) => {
                     let cause = format!("its ingest log could not be written: {error}");
                     log.refuse(&cause);
-                    Err(cause)
+                    if matches!(
+                        error,
+                        ingest_wal::Error::Closed | ingest_wal::Error::RejectedAfterFailure { .. }
+                    ) {
+                        Err(StoreError::NotStored(cause))
+                    } else {
+                        Err(StoreError::OutcomeUnknown(cause))
+                    }
                 }
             };
             log.appends.lock().open -= 1;
             stored
         });
-        appended
-            .await
-            .unwrap_or_else(|error| Err(format!("its append stopped: {error}")))
+        appended.await.unwrap_or_else(|error| {
+            Err(StoreError::OutcomeUnknown(format!(
+                "its append stopped: {error}"
+            )))
+        })
     }
 
     fn queue(&self, export: Acknowledged) {
@@ -1528,7 +1549,7 @@ mod tests {
                 vec![batch(&schema, 20..40)]
             )
             .await,
-            Err("writer lease expired".to_string()),
+            Err(StoreError::NotStored("writer lease expired".to_string())),
             "a new export must be refused after the lease expires"
         );
         drop(log);
@@ -1578,7 +1599,38 @@ mod tests {
         assert!(log.seal_if_committed(), "both exports are committed");
         assert_eq!(
             log.append(&runtime, vec![batch(&schema, 6..9)]).await,
-            Err(RELEASED.to_string())
+            Err(StoreError::NotStored(RELEASED.to_string()))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_closed_writer_proves_its_unwritten_export_was_not_stored() {
+        let dir = tempfile::tempdir().expect("temporary ingest log");
+        let (wal, _, _) = open(dir.path(), 0).expect("open ingest log");
+        let (log, _held) = ingest_log(wal);
+        let log = Arc::new(log);
+        log.log
+            .stop()
+            .await
+            .expect("receive writer stop")
+            .expect("stop the writer cleanly");
+
+        let schema = schema();
+        assert_eq!(
+            log.append(
+                &tokio::runtime::Handle::current(),
+                vec![batch(&schema, 0..1)]
+            )
+            .await,
+            Err(StoreError::NotStored(
+                "its ingest log could not be written: the log is closed".to_string()
+            ))
+        );
+        drop(log);
+        assert_eq!(
+            ingest_wal::Log::snapshot(dir.path(), ingest_wal::Options::default(), 1)
+                .expect("no rows were written"),
+            [] as [(u64, Vec<u8>); 0],
         );
     }
 
@@ -1655,11 +1707,11 @@ mod tests {
         };
         assert_eq!(
             unreadable_log_error("logs", &found(3)),
-            "Failed to replay the ingest log of dataset 'logs' (cayenne), so 3 acknowledged exports are not readable and queries and new exports to it are refused. Cause: record 1841 of '/data/logs/ingest-wal/000007.seg' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without those exports. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Failed to replay the ingest log of dataset 'logs' (cayenne), so 3 acknowledged exports are not readable and queries and new exports to it are refused. Cause: record 1841 of '/data/logs/ingest-wal/000007.seg' failed its checksum. Restore that file from a backup. Removing it can lose acknowledged exports. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
             unreadable_log_error("logs", &found(1)),
-            "Failed to replay the ingest log of dataset 'logs' (cayenne), so 1 acknowledged export is not readable and queries and new exports to it are refused. Cause: record 1841 of '/data/logs/ingest-wal/000007.seg' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without that export. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Failed to replay the ingest log of dataset 'logs' (cayenne), so 1 acknowledged export is not readable and queries and new exports to it are refused. Cause: record 1841 of '/data/logs/ingest-wal/000007.seg' failed its checksum. Restore that file from a backup. Removing it can lose acknowledged exports. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
             unreadable_query_error("logs", &found(1)),
@@ -2006,7 +2058,10 @@ mod tests {
                 log.append(&runtime, vec![batch(&schema, 30..40)])
                     .await
                     .expect_err("refused"),
-                "the exports acknowledged before it are not committed yet: no space"
+                StoreError::NotStored(
+                    "the exports acknowledged before it are not committed yet: no space"
+                        .to_string()
+                )
             );
         }
         // The dataset committed record 1: the log gives back the two after it.

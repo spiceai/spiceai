@@ -1297,19 +1297,37 @@ recovery check and error under one lock, so a replacement table cannot
 observe an unchecked state between updates. An open failure leaves that
 refusal in place. The live read-only owner publishes a cursor so replicas name the
 same unreadable record instead of treating the absent writer as a torn cursor.
+An unsupported segment format requires an intact header checksum for that
+format. When the version field and checksum are damaged, recovery reads the
+checksummed record frames before deciding whether the segment is usable.
 If a record header has lost its length, later bytes in that group cannot be
 trusted as record boundaries and remain on disk for repair. The
 idle witness may use the reserved end of the header block when the log
-fills. Clear released segment
-contents before clearing the header so a torn cleanup retains the log
-identity. A recovery copy uses the reserved header space even when a
+fills. Before erasing a released segment, sync a header marker bound to the
+log identity and the minimum replay position at which its contents may be
+discarded. Erase the body, then the marker. Recovery resumes an interrupted
+clear only when the caller's replay position is at or beyond that bound;
+an older checkpoint is refused. This prevents a torn cleanup from making an
+adopted copy's sealed-prefix checksum look like damage to live rows.
+A recovery copy uses the reserved header space even when a
 partial block remains.
+The writer retains the released position across an idle witness roll and
+reclaims a preceding segment as soon as the roll supplies its successor.
+An earlier release need not be repeated to make room for the next export.
+If recovery finds a synced but unwitnessed append after an adopted copy's
+sealed prefix, the writer keeps it eligible for an idle witness. Once that
+witness syncs, later media damage to the recovered record is reported instead
+of being mistaken for an unacknowledged tail.
 
 A replica pins a table view and reads the suffix after its committed
 checkpoint, both before readiness and when planning a query. A live writer
 publishes a checksummed position in `ingest-wal/SNAPSHOT` after each
 successful group sync and before replying. Each open gets a fresh random
 epoch. The writer keeps an exclusive lock on this file while publishing.
+The 48-byte position contains the epoch, the log identity, the last
+acknowledged sequence and a checksum. The writer checks that identity in a
+read-only walk before changing a segment, so a segment restored from another
+dataset cannot satisfy the position even when its sequence number matches.
 If a position update fails, the writer refuses that group's acknowledgements
 and further appends. The synced group may still be adopted during recovery,
 so a failed export has an ambiguous outcome. A replica requires a
@@ -1337,11 +1355,21 @@ checked the log and publishes the next position before creating an empty
 segment. An empty, invalid position with no segment can be reinitialized. Its
 file is resized to the encoded position before the new position is synced, so
 trailing bytes cannot make a later open reject an acknowledged export; one
-with segments refuses recovery. An inactive replica reads every intact record
+with segments refuses recovery. The cursor's log identity anchors a retry after
+the first segment's header
+was not created. A valid cursor with no acknowledged records can therefore
+recover an empty non-required log. A required log with no segment still refuses
+recovery because its committed head names that log. An inactive replica reads
+every intact record
 and uses the position as a required floor, so a stale position cannot hide
 readable rows. A kept copy adopted after an explicit discard records the exact
-sequence ranges it skipped. An inactive reader accepts those ranges as
-coverage, but refuses any other gap through the published position. An invalid
+sequence ranges it skipped. Its format-2 header records the boundary and
+checksum of the copied prefix and the last sequence the discard can cover.
+Later appends may use only space after that prefix. A changed copied prefix
+still needed after the checkpoint, or a new gap beyond the recorded sequence,
+fails recovery rather than becoming
+another implicit discard. An inactive reader accepts the original skipped
+ranges as coverage, but refuses any other gap through the published position. An invalid
 cursor or missing newest acknowledged segment
 refuses a partial result. A power loss while rewriting this single position
 can leave it invalid; recovery then refuses a partial result until the file
@@ -1349,6 +1377,39 @@ is restored. A
 replica cannot repair files, change the head feature
 or admit writes. A takeover that installs a new table but fails to acquire
 the log retries against that table while the same definition is installed.
+Once the dataset checkpoint passes a kept or adopted copy's last copied
+sequence, recovery does not require that copy's body or witness. It starts an
+adopted copy at the sealed boundary and verifies only the suffix it still
+needs. Damage to an already committed copied record cannot block a later
+intact acknowledged export. The checksummed header and the published position
+still bind the suffix to the log identity and its committed floor.
+Recovery reads only from an adopted segment's sealed boundary when the caller
+has committed the copied prefix. It does not read the body of a kept copy
+whose entire range is committed. A read fault in either copied body therefore
+cannot block a later intact required suffix.
+The adopted segment's header is still read because its fixed-position witness
+can prove that a damaged later export was acknowledged even when that export's
+own frame and inline witness cannot be read.
+If a later record in an adopted segment is damaged, recovery keeps that
+segment for repair instead of making another kept copy. The adopted segment
+may contain intact copied records before the new damage; a second copy from
+only its readable suffix could make those records appear discardable after
+the adopted file is moved out. Restore the segment from backup before
+resuming the affected suffix.
+Recovery errors direct restoration for any unreadable segment. They do not
+offer removal as a default action, because removing a segment can lose
+acknowledged exports and cannot recover an adopted segment.
+
+Format 1 was written only by builds of this unmerged preview. Format 2 does
+not open those directories. Before replacing a preview build, stop admission,
+let that build drain and stop cleanly, and verify in its catalog that the
+`ingest-wal` checkpoint covers the old position file and the dataset head no
+longer lists the ingest-log feature. Archive the old `ingest-wal` directory
+before starting the format-2 build, which creates a new log. If either check
+cannot be made, keep the old build and directory for recovery; removing the
+directory could discard acknowledged exports.
+A valid format-1 position remains a refusal even when every segment is gone:
+that position may be the sole evidence of acknowledged exports.
 
 Native full-text search uses the same view and uncovered rows as a scan.
 A query builds a temporary run for those rows, applies retention and
@@ -1360,12 +1421,39 @@ declaration racing a retry, and downgrade eligibility. It models the
 record sync before the witness sync and acknowledgement. The engine can adopt
 a readable unwitnessed tail on restart. Retrying a failed export can therefore
 duplicate its rows without an idempotency key; the exactly-once guarantee is
-for acknowledged exports. The model does not explore tail adoption. Its
+for acknowledged exports. An attempted payload write, sync, position update
+or append task failure after admission has an unknown outcome; the OTLP error
+says retrying may duplicate rows. A refusal before admission, or proof that
+the writer never attempted an export, says the export was not stored.
+A writer that explicitly refuses an unwritten queued append reports that
+definite refusal. A reply lost when the writer stops unexpectedly has an
+unknown outcome, even if no reply reached the caller.
+A later append refused after the writer has failed is definitely unwritten;
+the append attempted at the failure retains its unknown outcome.
+When an idle witness fails before a waiting append is attempted, that append
+is definitely unwritten. If publishing a group's position fails, attempted
+records have unknown outcomes and the group's unattempted suffix is refused.
+A group write failure applies to the records selected for that device write;
+records left beyond the group limit were not attempted and are refused.
+A segment setup failure before the payload write refuses every queued export.
+The log serializes append admission with a clean stop. Appends sent before
+the stop are answered after sync or explicitly refused as unwritten; ones
+attempted after the stop are refused without entering the writer channel.
+The writer and follower model does not explore tail adoption. Its
 cursor-lock case holds a reader's shared position-file lock across a writer's
 failed reopen and retry. No replay callback may escape the failed owner claim.
 Delivering callbacks before the claim duplicates a record in the
-`replay-before-claim` control. Segment filename parsing, media damage, and
-explicit adoption of a kept copy are checked by real-file and engine tests.
+`replay-before-claim` control. Segment filename parsing and media damage are
+checked by real-file and engine tests. The recovery model abstracts the
+original copied prefix, later acknowledgements, a foreign segment, release
+capacity, interrupted clearing, a released copied prefix, a recovered
+append's idle witness, recopy of an adopted segment, and ambiguous failures. Its committed-prefix coverage
+requires an actual later acknowledged record to be returned by the read; a
+successful empty read does not satisfy it. A successful read of an intact
+copy is also required. Its ten negative controls each violate the
+corresponding invariant. Real-file and engine tests check these states against
+the WAL implementation. This is an abstract protocol model; it does not
+execute the WAL, compute byte checksums, or simulate cursor-file I/O.
 Acknowledging before either sync violates the durable
 acknowledgement invariants. A replica captures a position and reads the suffix
 while publication, further syncs and restart can interleave. The model
@@ -1375,7 +1463,8 @@ last record's segment after a crash and checks that the preserved cursor
 refuses the shortened log; controls show that ignoring the cursor or
 acknowledging before publishing it violates this requirement.
 
-Model: `ingest-log-design-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`.
+Model: `ingest-log-design-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`, `ingest-log-recovery-design-2-exhaust`, `ingest-log-recovery-refuse-read-2-exhaust`, `ingest-log-recovery-no-prefix-hash-2-exhaust`, `ingest-log-recovery-unbounded-adoption-2-exhaust`, `ingest-log-recovery-unbound-identity-2-exhaust`, `ingest-log-recovery-forget-release-2-exhaust`, `ingest-log-recovery-definite-error-2-exhaust`, `ingest-log-recovery-no-clear-marker-2-exhaust`, `ingest-log-recovery-forget-recovered-witness-2-exhaust`, `ingest-log-recovery-verify-released-prefix-2-exhaust`.
+Additional recovery control: `ingest-log-recovery-recopy-adopted-2-exhaust`.
 
 ## Data files
 
