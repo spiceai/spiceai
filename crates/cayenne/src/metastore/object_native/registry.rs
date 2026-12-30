@@ -1258,32 +1258,36 @@ impl ObjectNativeCatalog {
     }
 
     /// Wait until this instance writes the registry, asking the instance that writes
-    /// it for its lease, which its holder hands over at its next renewal. Bounded by
-    /// two lease durations: the lease of a holder that ended lapses within one.
+    /// it for its lease each lease duration, as [`Self::wait_for_registration`] does.
+    /// Bounded by two lease durations: the lease of a holder that ended lapses by
+    /// then, and one that runs has had two requests.
     /// # Errors
     /// Returns [`CatalogError::WrittenByAnotherInstance`] when another instance still
     /// writes the registry then, or the error of a registry that accepts no change.
     async fn take_registry(&self) -> CatalogResult<()> {
         let lease = self.lease_duration();
-        let deadline = tokio::time::Instant::now() + lease * 2;
-        // Withdraws the request when the wait ends, however it ends.
-        let mut requested = None;
+        let started = tokio::time::Instant::now();
+        let deadline = started + lease * 2;
+        let mut next_request = started;
+        // Withdraws the requests when the wait ends, however it ends.
+        let mut requested = self
+            .registry
+            .unit
+            .as_ref()
+            .map(|unit| super::unit::HandoffRequested::new(Arc::clone(unit)));
         loop {
             let refused = match self.registry.ensure_accepting().await {
                 Err(refused @ CatalogError::WrittenByAnotherInstance { .. }) => refused,
                 accepting => return accepting,
             };
-            let Some(unit) = &self.registry.unit else {
+            let now = tokio::time::Instant::now();
+            let Some(requested) = requested.as_mut().filter(|_| now < deadline) else {
                 return Err(refused);
             };
-            if tokio::time::Instant::now() >= deadline {
-                return Err(refused);
-            }
-            if requested.is_none() {
-                let request =
-                    requested.insert(super::unit::HandoffRequested::new(Arc::clone(unit)));
+            if now >= next_request {
                 // Bounded, so a stalled write does not hold the wait past its deadline.
-                let _ = tokio::time::timeout(lease / 6, request.request()).await;
+                let _ = tokio::time::timeout(lease / 6, requested.request()).await;
+                next_request = now + lease;
             }
             tokio::time::sleep((lease / 6).max(std::time::Duration::from_millis(50))).await;
         }
@@ -2861,9 +2865,10 @@ mod tests {
         );
     }
 
-    /// An instance that writes a dataset, but not the registry, drops the dataset
-    /// only once it writes both: the instance that writes the registry hands it over
-    /// when asked, and while it cannot, the refused drop leaves the table as it is.
+    /// An instance drops a dataset only once it writes both the dataset and the
+    /// registry. It does not ask for the registry while another instance writes the
+    /// dataset. Then the instance that writes the registry hands it over when asked,
+    /// and while it cannot, the refused drop leaves the table as it is.
     #[tokio::test]
     async fn a_drop_changes_nothing_until_this_instance_writes_the_registry() {
         use crate::catalog::MetadataCatalog;
@@ -2880,6 +2885,14 @@ mod tests {
                 let log = catalog.routes.read().datasets.get("orders").cloned();
                 log.expect("the log of orders")
             };
+            let refused = second.drop_table("orders").await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::CatalogError::WrittenByAnotherInstance { .. })
+                ),
+                "{refused:?}"
+            );
             orders(&first).decline_lease().await;
             let first = registry_writer_runs.then_some(first);
             Recreated::wait_until(&orders(&second)).await;
