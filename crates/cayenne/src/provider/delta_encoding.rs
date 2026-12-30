@@ -1432,6 +1432,92 @@ mod tests {
         assert_eq!(read_file(file_without_reuse, &batch).await, batch);
     }
 
+    /// The lengths of the samples [`RecordingBitPacking`] compressed, in order.
+    static BIT_PACKED_SAMPLES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    /// Bit-packing, which is chosen by a trial on a sample, recording the samples it compresses.
+    #[derive(Debug)]
+    struct RecordingBitPacking;
+
+    impl vortex::compressor::Scheme for RecordingBitPacking {
+        fn scheme_name(&self) -> &'static str {
+            "spice.test.recording_bit_packing"
+        }
+
+        fn matches(&self, canonical: &vortex::array::Canonical) -> bool {
+            integer::BitPackingScheme::v1().matches(canonical)
+        }
+
+        fn produced_encodings(&self) -> Vec<vortex::array::ArrayId> {
+            integer::BitPackingScheme::v1().produced_encodings()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &vortex_btrblocks::ArrayAndStats,
+            _compress_ctx: vortex_btrblocks::CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> vortex_compressor::scheme::CompressionEstimate {
+            vortex_compressor::scheme::CompressionEstimate::Deferred(
+                vortex_compressor::scheme::DeferredEstimate::Sample,
+            )
+        }
+
+        fn compress(
+            &self,
+            compressor: &vortex_btrblocks::CascadingCompressor,
+            data: &vortex_btrblocks::ArrayAndStats,
+            compress_ctx: vortex_btrblocks::CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<vortex::array::ArrayRef> {
+            if compress_ctx.is_sample() {
+                BIT_PACKED_SAMPLES
+                    .lock()
+                    .expect("no compression panicked")
+                    .push(data.array().len());
+            }
+            integer::BitPackingScheme::v1().compress(compressor, data, compress_ctx, exec_ctx)
+        }
+    }
+
+    /// Choosing an encoding compresses each sample with a candidate once: inside a sample, the
+    /// trial of the candidate that wins is also its result. The bytes are the same either way,
+    /// so only the count shows a second compression.
+    #[test]
+    fn a_samples_winning_encoding_compresses_it_once() {
+        use vortex::array::VortexSessionExecute;
+        use vortex::array::arrays::VarBinViewArray;
+
+        // The smallest sample a trial takes of a longer array.
+        const SAMPLE: usize = 1024;
+
+        // 8 to 23 bytes, so FSST's child of string lengths packs from 8 bits into 5.
+        let strings = VarBinViewArray::from_iter_str(
+            (0..8 * SAMPLE).map(|row| format!("spice-ai{}", &"-spice-ai-spice"[..row * 7 % 16])),
+        )
+        .into_array();
+        let encodings = builder_with_schemes(&[string::FSSTScheme.id()])
+            .with_new_scheme(&RecordingBitPacking)
+            .build()
+            .compress(&strings, &mut WRITE_SESSION.create_execution_ctx())
+            .expect("compress")
+            .display_tree_encodings_only()
+            .to_string();
+        assert!(
+            encodings.starts_with("root: vortex.fsst(")
+                && encodings.contains("fastlanes.bitpacked"),
+            "FSST with a bit-packed child: {encodings}"
+        );
+
+        // FSST has two integer children: a length per string, and one more offset than strings.
+        // The first two are the children of its own sample, the last two samples of the children
+        // of the whole array.
+        assert_eq!(
+            *BIT_PACKED_SAMPLES.lock().expect("no compression panicked"),
+            [SAMPLE, SAMPLE + 1, SAMPLE, SAMPLE]
+        );
+    }
+
     /// How many dictionaries the columns of `file` are written with.
     fn dictionary_runs(file: vortex::buffer::ByteBuffer) -> usize {
         use vortex::file::OpenOptionsSessionExt;
