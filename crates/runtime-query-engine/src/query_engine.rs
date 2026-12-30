@@ -34,7 +34,8 @@ use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::logical_plan::information_schema::ColumnsDetail;
+use datafusion::logical_expr::{LogicalPlan, Show, ShowKind};
 use datafusion::prelude::SessionContext;
 use snafu::Snafu;
 
@@ -142,7 +143,14 @@ pub fn fetch_applies_to(plan: &LogicalPlan) -> bool {
             | LogicalPlan::Statement(_)
             | LogicalPlan::Explain(_)
             | LogicalPlan::Analyze(_)
-            | LogicalPlan::DescribeTable(_)
+            | LogicalPlan::Show(Show {
+                kind: ShowKind::Describe { .. }
+                    | ShowKind::Columns {
+                        detail: ColumnsDetail::Describe,
+                        ..
+                    },
+                ..
+            })
     )
 }
 

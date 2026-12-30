@@ -1,0 +1,180 @@
+name: sftp-connector
+duration: 20s
+description: >
+  A directory on an SFTP server returns the rows of every file below it, federated and
+  accelerated, and a file added later. Spice refuses a server that `known_hosts` does not
+  list, or lists with another key, before it sends the password, and says so. A server
+  that stops answering fails a query within `client_timeout` and holds up no other one,
+  and queries work again once the server does.
+
+sources:
+  # The home directory `spiced` runs with, for its .ssh/known_hosts.
+  home: { kind: files }
+  sftp:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [2222]
+    command:
+      - sh
+      - -c
+      - |
+        python -c 'import asyncssh' 2>/dev/null || pip install -q --disable-pip-version-check asyncssh==2.25.0
+        mkdir -p /srv/data
+        cat > /srv/sftp.py <<'EOF'
+        import asyncio, asyncssh
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+
+        # A fixed key, so known_hosts can list its public half before the server starts.
+        key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+        key = asyncssh.import_private_key(key.private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()))
+
+        class Logins(asyncssh.SSHServer):
+            def password_auth_supported(self): return True
+            def validate_password(self, user, password):
+                with open("/srv/logins", "a") as f: f.write(f"{user}\n")
+                return password == "pw"
+
+        async def main():
+            await asyncssh.create_server(Logins, "0.0.0.0", 2222, server_host_keys=[key],
+                sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot="/srv/data"))
+            await asyncio.Event().wait()
+
+        asyncio.run(main())
+        EOF
+        exec python /srv/sftp.py
+    ready: python -c "import socket; s = socket.create_connection(('127.0.0.1', 2222), 1); assert s.recv(4) == b'SSH-'"
+
+variants:
+  default:
+    env: { HOME: '${sources.home.path}' }
+
+defaults:
+  # Shorter than the 5 s that a query waits for the paused server.
+  query-timeout: 3s
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sftp-connector
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: sftp://127.0.0.1/orders/
+      name: orders
+      params: &sftp
+        file_format: csv
+        sftp_port: '${sources.sftp.port.2222}'
+        sftp_user: spice
+        sftp_pass: pw
+        client_timeout: 5s
+    - from: sftp://127.0.0.1/orders/top.csv
+      name: one_file
+      params: *sftp
+    - from: sftp://127.0.0.1/orders/
+      name: loaded
+      params: *sftp
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
+    - from: sftp://127.0.0.1/events/
+      name: events
+      params: { <<: *sftp, hive_partitioning_enabled: true }
+    - from: sftp://127.0.0.1/wide/
+      name: wide
+      params: *sftp
+    - from: sftp://127.0.0.1/orders/
+      name: wrong_password
+      params: { <<: *sftp, sftp_pass: wrong }
+    # Both names reach the same server. known_hosts has another key for the first one, and
+    # no entry for the second.
+    - from: sftp://localhost/orders/
+      name: other_key
+      params: { <<: *sftp, sftp_user: other_key }
+    - from: sftp://127.0.0.2/orders/
+      name: unlisted
+      params: { <<: *sftp, sftp_user: unlisted }
+
+steps:
+  - source-exec:
+      home: |
+        .ssh/known_hosts: |
+          [127.0.0.1]:${sources.sftp.port.2222} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4
+          [localhost]:${sources.sftp.port.2222} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHm1Vi6P5lT5QHixEuipi6eQH4U65pW+1+DjkQutBJZk
+  - source-exec:
+      sftp: |
+        cd /srv/data
+        mkdir -p orders/2026/east orders/2026/west orders/empty events/year=2025 events/year=2026 wide
+        printf 'id,amount\n1,10\n2,20\n' > orders/2026/east/a.csv
+        printf 'id,amount\n3,30\n4,40\n5,\n' > orders/2026/west/b.csv
+        printf 'id,amount\n6,60\n' > orders/top.csv
+        printf 'id\n1\n2\n' > events/year=2025/a.csv
+        printf 'id\n3\n' > events/year=2026/a.csv
+        python -c "print(','.join(f'c{i}' for i in range(1000))); print(','.join(str(i * 7) for i in range(1000)))" > wide/w.csv
+  - start: { ready: false }
+  - query: SELECT id, amount FROM orders ORDER BY id
+    eventually: 30s
+    expect: &rows { rows: [['1', '10'], ['2', '20'], ['3', '30'], ['4', '40'], ['5', null], ['6', '60']] }
+  - query: SELECT id, amount FROM loaded ORDER BY id
+    eventually: 30s
+    expect: *rows
+  - query: SELECT id, amount FROM one_file
+    eventually: 30s
+    expect: { rows: [['6', '60']] }
+  - query: SELECT id FROM events WHERE year = '2025' ORDER BY id
+    eventually: 30s
+    expect: { rows: [['1'], ['2']] }
+  - query: SELECT count(*) AS n FROM information_schema.columns WHERE table_name = 'wide'
+    eventually: 30s
+    expect: { rows: [['1000']] }
+  - query: SELECT c0, c500, c999 FROM wide
+    expect: { rows: [['0', '3500', '6993']] }
+
+  - assert-status: { dataset: wrong_password, status: Error, message-contains: 'Authentication failed (username/password)' }
+  - assert-status: { dataset: other_key, status: Error, message-contains: '/.ssh/known_hosts, so the connection was refused before authentication' }
+  - assert-status: { dataset: unlisted, status: Error, message-contains: 'has no Ed25519, ECDSA or RSA host key for the SFTP server 127.0.0.2:' }
+  # The server never saw a login of the two datasets whose key is not verified.
+  - source-query: { sftp: sort -u /srv/logins }
+    expect: { rows: [[spice]] }
+
+  # A file added in an empty directory is read by the next query and the next refresh.
+  - source-exec:
+      sftp: printf 'id,amount\n7,70\n' > /srv/data/orders/empty/c.csv
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM orders
+    expect: { rows: [['7', '230']] }
+  - refresh: loaded
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM loaded
+    expect: { rows: [['7', '230']] }
+
+  - pause-source: sftp
+  # Each of these waits 5 s for the server, and `loaded` has to answer before they do. They
+  # have failed when the server goes on: with the default wait of 20 s they would succeed.
+  - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS n FROM orders, background: waiting-1 }
+    expect: { status: 400, body-contains: Timed out waiting on socket }
+  - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS n FROM orders, background: waiting-2 }
+    expect: { status: 400, body-contains: Timed out waiting on socket }
+  - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS n FROM orders, background: waiting-3 }
+    expect: { status: 400, body-contains: Timed out waiting on socket }
+  - http: { method: POST, path: /v1/sql, body: SELECT count(*) AS n FROM orders, background: waiting-4 }
+    expect: { status: 400, body-contains: Timed out waiting on socket }
+  - sleep: 1s
+  - query: SELECT count(*) AS n FROM loaded
+    expect: { rows: [['7']] }
+  - sleep: 6s
+  - unpause-source: sftp
+  - stop-background: waiting-1
+  - stop-background: waiting-2
+  - stop-background: waiting-3
+  - stop-background: waiting-4
+  - query: SELECT count(*) AS n FROM orders
+    eventually: 30s
+    expect: { rows: [['7']] }
+
+  - stop-source: sftp
+  - query: SELECT count(*) AS n FROM orders
+    expect-error: Object Store error
+  - query: SELECT count(*) AS n FROM loaded
+    expect: { rows: [['7']] }
+  - start-source: sftp
+  - query: SELECT count(*) AS n, sum(amount) AS s FROM orders
+    eventually: 30s
+    expect: { rows: [['7', '230']] }

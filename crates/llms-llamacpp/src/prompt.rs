@@ -1076,6 +1076,70 @@ mod tests {
         .map_err(|e| e.to_string())
     }
 
+    /// GLM-5.3-Flash's template finds the last user turn with a `break`.
+    #[test]
+    fn a_chat_template_can_break_out_of_a_loop_and_continue_it() {
+        let turns = [
+            ("system", json!("S")),
+            ("user", json!("A")),
+            ("assistant", json!("B")),
+            ("user", json!("C")),
+        ];
+        for (template, expected) in [
+            (
+                "{% for m in messages %}{% if m.role == 'assistant' %}{% break %}{% endif %}[{{ m.content }}]{% endfor %}",
+                "[S][A]",
+            ),
+            (
+                "{% for m in messages %}{% if m.role != 'user' %}{% continue %}{% endif %}[{{ m.content }}]{% endfor %}",
+                "[A][C]",
+            ),
+        ] {
+            let messages = turns.iter().map(message).collect();
+            assert_eq!(
+                rendered(template, messages, Vec::new()).as_deref(),
+                Ok(expected),
+                "{template}"
+            );
+        }
+    }
+
+    /// Templates disagree on whether a model thinks when the request does not say. The second is
+    /// Qwen3's rule, and the last tells an undefined setting from one set to `none`.
+    #[test]
+    fn a_request_silent_about_thinking_gets_the_template_s_own_default() {
+        const OFF_BY_DEFAULT: &str = "{% if enable_thinking is defined and enable_thinking %}<think>{% else %}</think>{% endif %}";
+        const ON_BY_DEFAULT: &str = "{% if enable_thinking is defined and enable_thinking is false %}</think>{% else %}<think>{% endif %}";
+        const SAID: &str = "{% if enable_thinking is defined %}said{% else %}unsaid{% endif %}";
+        let now = json!([{ "type": "function", "function": { "name": "now" } }]);
+        let now: Vec<Tool> = serde_json::from_value(now).expect("the tool parses");
+        for (thinking, off_by_default, on_by_default, said) in [
+            (None, "</think>", "<think>", "unsaid"),
+            (Some(true), "<think>", "<think>", "said"),
+            (Some(false), "</think>", "</think>", "said"),
+        ] {
+            for (template, expected) in [
+                (OFF_BY_DEFAULT, off_by_default),
+                (ON_BY_DEFAULT, on_by_default),
+                (SAID, said),
+            ] {
+                for tools in [Vec::new(), now.clone()] {
+                    let sample = Sample {
+                        messages: vec![message(&("user", json!("Hi")))],
+                        tools,
+                        thinking,
+                        begins_reply: true,
+                    };
+                    assert_eq!(
+                        sampled(template, sample).as_deref(),
+                        Ok(expected),
+                        "thinking {thinking:?}: {template}"
+                    );
+                }
+            }
+        }
+    }
+
     fn special(text: &str) -> SpecialToken {
         SpecialToken {
             token: Token(0),

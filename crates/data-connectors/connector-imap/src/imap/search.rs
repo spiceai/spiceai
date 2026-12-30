@@ -98,22 +98,31 @@ fn collect_date_keys(left: &Expr, op: Operator, right: &Expr, keys: &mut Vec<Str
         return;
     };
 
-    // A lower bound becomes `SENTSINCE`, an upper bound `SENTBEFORE`, and an
-    // equality bounds the day from both sides.
+    // A lower bound becomes `SENTSINCE` or `SINCE`, an upper bound `SENTBEFORE` or
+    // `BEFORE`, and an equality bounds the day from both sides.
     if matches!(op, Operator::Gt | Operator::GtEq | Operator::Eq) {
         keys.extend(
             day.checked_sub_days(Days::new(SKEW_DAYS))
-                .map(|since| format!("SENTSINCE {}", imap_date(since))),
+                .map(|since| sent_or_received("SINCE", since)),
         );
     }
     if matches!(op, Operator::Lt | Operator::LtEq | Operator::Eq) {
-        // `SENTBEFORE` is exclusive, so the day itself needs one more day on top
+        // Both keys are exclusive, so the day itself needs one more day on top
         // of the skew allowance to stay included.
         keys.extend(
             day.checked_add_days(Days::new(SKEW_DAYS + 1))
-                .map(|before| format!("SENTBEFORE {}", imap_date(before))),
+                .map(|before| sent_or_received("BEFORE", before)),
         );
     }
+}
+
+/// The key matching a message by when it was sent or when the server received it.
+///
+/// `date` holds the received date of a message with no readable `Date:` header (RFC 5256 §2.2),
+/// which `SENTSINCE` and `SENTBEFORE` do not match.
+fn sent_or_received(key: &str, day: NaiveDate) -> String {
+    let day = imap_date(day);
+    format!("OR SENT{key} {day} {key} {day}")
 }
 
 /// The operator with its operands swapped: `5 < date` is `date > 5`.
@@ -217,7 +226,7 @@ mod tests {
             ));
             assert_eq!(
                 search_criteria([&filter]).as_deref(),
-                Some("SENTSINCE 30-Jun-2026"),
+                Some("OR SENTSINCE 30-Jun-2026 SINCE 30-Jun-2026"),
                 "unexpected criteria for {op}"
             );
         }
@@ -235,7 +244,7 @@ mod tests {
             ));
             assert_eq!(
                 search_criteria([&filter]).as_deref(),
-                Some("SENTBEFORE 03-Jul-2026"),
+                Some("OR SENTBEFORE 03-Jul-2026 BEFORE 03-Jul-2026"),
                 "unexpected criteria for {op}"
             );
         }
@@ -246,7 +255,9 @@ mod tests {
         let filter = col("date").eq(timestamp(JULY_FIRST));
         assert_eq!(
             search_criteria([&filter]).as_deref(),
-            Some("SENTSINCE 30-Jun-2026 SENTBEFORE 03-Jul-2026")
+            Some(
+                "OR SENTSINCE 30-Jun-2026 SINCE 30-Jun-2026 OR SENTBEFORE 03-Jul-2026 BEFORE 03-Jul-2026"
+            )
         );
     }
 
@@ -260,7 +271,7 @@ mod tests {
         ));
         assert_eq!(
             search_criteria([&filter]).as_deref(),
-            Some("SENTSINCE 30-Jun-2026")
+            Some("OR SENTSINCE 30-Jun-2026 SINCE 30-Jun-2026")
         );
     }
 
@@ -272,7 +283,9 @@ mod tests {
             .and(col("date").lt(timestamp(JULY_FIRST + 86_400_000)));
         assert_eq!(
             search_criteria([&filter]).as_deref(),
-            Some("SENTSINCE 30-Jun-2026 SENTBEFORE 04-Jul-2026")
+            Some(
+                "OR SENTSINCE 30-Jun-2026 SINCE 30-Jun-2026 OR SENTBEFORE 04-Jul-2026 BEFORE 04-Jul-2026"
+            )
         );
     }
 
@@ -282,7 +295,9 @@ mod tests {
         let upper = col("date").lt(timestamp(JULY_FIRST));
         assert_eq!(
             search_criteria([&lower, &upper]).as_deref(),
-            Some("SENTSINCE 30-Jun-2026 SENTBEFORE 03-Jul-2026")
+            Some(
+                "OR SENTSINCE 30-Jun-2026 SINCE 30-Jun-2026 OR SENTBEFORE 03-Jul-2026 BEFORE 03-Jul-2026"
+            )
         );
     }
 
@@ -300,7 +315,7 @@ mod tests {
             let filter = col("date").gt(lit(value.clone()));
             assert_eq!(
                 search_criteria([&filter]).as_deref(),
-                Some("SENTSINCE 30-Jun-2026"),
+                Some("OR SENTSINCE 30-Jun-2026 SINCE 30-Jun-2026"),
                 "unexpected criteria for {value:?}"
             );
         }
@@ -316,7 +331,7 @@ mod tests {
         )));
         assert_eq!(
             search_criteria([&filter]).as_deref(),
-            Some("SENTSINCE 30-Jun-2026")
+            Some("OR SENTSINCE 30-Jun-2026 SINCE 30-Jun-2026")
         );
     }
 
@@ -330,7 +345,7 @@ mod tests {
         )));
         assert_eq!(
             search_criteria([&filter]).as_deref(),
-            Some("SENTSINCE 30-Dec-1969")
+            Some("OR SENTSINCE 30-Dec-1969 SINCE 30-Dec-1969")
         );
     }
 
@@ -373,7 +388,7 @@ mod tests {
             .and(col("subject").eq(lit("hello")));
         assert_eq!(
             search_criteria([&filter]).as_deref(),
-            Some("SENTSINCE 30-Jun-2026")
+            Some("OR SENTSINCE 30-Jun-2026 SINCE 30-Jun-2026")
         );
     }
 

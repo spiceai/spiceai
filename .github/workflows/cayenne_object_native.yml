@@ -2,11 +2,10 @@
 name: Cayenne object-native
 
 # Checks the object-native metastore model, stores, and conditional writes.
-# The merge queue runs the quick set; trunk_tests.yml calls this with `set: all`
-# so a failure of the deep set counts toward Trunk Health. Pull requests do not
-# run it: dispatch it to check a branch before queueing.
+# trunk_tests.yml calls this twice a day with `set: all`, so a failure counts toward
+# Trunk Health. Pull requests and the merge queue do not run it: dispatch it to check a
+# branch before queueing.
 on:
-  merge_group:
   workflow_call:
     inputs:
       ref:
@@ -15,13 +14,13 @@ on:
         type: string
         default: ''
       set:
-        description: 'quick (the merge-queue set) or all (the trunk tests set)'
+        description: 'quick (a bounded set) or all (the trunk tests set)'
         required: true
         type: string
   workflow_dispatch:
     inputs:
       set:
-        description: 'quick (the merge-queue set) or all (the trunk tests set)'
+        description: 'quick (a bounded set) or all (the trunk tests set)'
         type: choice
         options: [quick, all]
         default: quick
@@ -55,62 +54,8 @@ env:
     test(/^uncommitted_file_adoption_test::/) | test(/^disk_cache_test::/)
 
 jobs:
-  changes:
-    environment: secret-free
-    runs-on: spiceai-dev-runners
-    permissions:
-      contents: read
-    outputs:
-      model: ${{ github.event_name != 'merge_group' || steps.paths.outputs.model == 'true' }}
-      stores: ${{ github.event_name != 'merge_group' || steps.paths.outputs.stores == 'true' }}
-      object_store_occ: ${{ github.event_name != 'merge_group' || steps.paths.outputs.object_store_occ == 'true' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'merge_group' && 0 || 1 }}
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        id: paths
-        if: github.event_name == 'merge_group'
-        with:
-          # The target branch, not `base_sha` (the previous queue entry's commit): the
-          # diff must cover every change the merge would land, since the queue merges
-          # the entries below one that passes. See .github/actions/check-code-changes.
-          base: ${{ github.event.merge_group.base_ref }}
-          filters: |
-            model:
-              - 'crates/cayenne-metastore-model/**'
-              - 'docs/design/object-native-metastore.md'
-              - 'docs/design/object-native-metastore-technical.md'
-              - '.github/workflows/cayenne_object_native.yml'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain.toml'
-            stores:
-              - 'crates/cayenne/**'
-              - 'crates/accelerators/accelerator-cayenne/**'
-              - 'crates/cayenne-metastore-actions/**'
-              - 'crates/object_store_occ/**'
-              - 'crates/object_store_sim/**'
-              - 'crates/object-store-cache/**'
-              - '.github/workflows/cayenne_object_native.yml'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain.toml'
-            object_store_occ:
-              - 'crates/object_store_occ/**'
-              - 'crates/object_store_sim/**'
-              - 'crates/cayenne-metastore-actions/**'
-              - 'crates/cayenne-metastore-model/**'
-              - '.github/workflows/cayenne_object_native.yml'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain.toml'
-
   model:
-    needs: changes
     name: Check the metastore model (${{ inputs.set == 'all' && 'all' || 'quick' }})
-    if: needs.changes.outputs.model == 'true'
     environment: secret-free
     runs-on: spiceai-dev-runners
     # Build included, on the dev runners: `quick` 14-20 min, `all` 55-62 min.
@@ -125,8 +70,6 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-          # The merge-group path filter diffs against the queue's base.
-          fetch-depth: ${{ github.event_name == 'merge_group' && 0 || 1 }}
       - uses: $/.github/actions/setup-rust
       # The dev runner image has no C toolchain; mimalloc builds C.
       - uses: $/.github/actions/setup-cc
@@ -162,12 +105,10 @@ jobs:
   # The data-path suites on each store: `rustfs` is a RustFS container standing
   # in for S3 (real HTTP, conditional writes and ranged reads), `memory` an
   # in-process store, and `local-location` a local directory in the store the
-  # runtime builds for a `file://` location, keyed by absolute paths. The merge
-  # queue runs all three: only `local-location` writes through that store.
+  # runtime builds for a `file://` location, keyed by absolute paths:
+  # only `local-location` writes through that store.
   data-path:
-    needs: changes
     name: Object-native (${{ matrix.store }})
-    if: needs.changes.outputs.stores == 'true'
     environment: secret-free
     runs-on: spiceai-dev-runners
     strategy:
@@ -179,7 +120,7 @@ jobs:
     timeout-minutes: ${{ inputs.set == 'all' && 180 || 120 }}
     env:
       CAYENNE_TEST_DATA_STORE: ${{ matrix.store }}
-      # Bounded seeds in the merge queue; full depth in `all`.
+      # Bounded seeds in `quick`; full depth in `all`.
       CAYENNE_PROPTEST_SCALE: ${{ inputs.set == 'all' && '1' || '0.25' }}
       CAYENNE_PROPTEST_OPS_SCALE: ${{ inputs.set == 'all' && '1' || '0.25' }}
       RUSTFS_CONTAINER: cayenne-data-${{ github.run_id }}-${{ github.run_attempt }}
@@ -188,7 +129,6 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'merge_group' && 0 || 1 }}
       - uses: $/.github/actions/setup-rust
       # The dev runner image has no C toolchain, and rustc links through cc.
       - uses: $/.github/actions/setup-cc
@@ -250,9 +190,7 @@ jobs:
           docker rm -f "$RUSTFS_CONTAINER" > /dev/null 2>&1 || true
 
   object_store_occ:
-    needs: changes
     name: Object store OCC
-    if: needs.changes.outputs.object_store_occ == 'true'
     environment: secret-free
     runs-on: spiceai-dev-runners
     timeout-minutes: 60
@@ -261,7 +199,6 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'merge_group' && 0 || 1 }}
       - uses: $/.github/actions/setup-rust
       # The dev runner image has no C toolchain, and rustc links through cc.
       - uses: $/.github/actions/setup-cc
