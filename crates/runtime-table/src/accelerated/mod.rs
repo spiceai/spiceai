@@ -1343,7 +1343,8 @@ impl Builder {
         self
     }
 
-    /// Set for a `sink` that a write registers: only the write knows the schema its rows have.
+    /// Set for a `sink` that its first write registers: the schema is recorded before the first
+    /// refresh, because the write is answered before a refresh checkpoints it.
     pub fn schema_from_write(&mut self, schema_from_write: bool) -> &mut Self {
         self.schema_from_write = schema_from_write;
         self

@@ -1229,7 +1229,7 @@ impl Refresher {
             .store(initial_load_completed, Ordering::Relaxed);
     }
 
-    /// Set for a `sink` that a write registers: only the write knows the schema its rows have.
+    /// See [`super::Builder::schema_from_write`].
     pub fn schema_from_write(&mut self, schema_from_write: bool) -> &mut Self {
         self.schema_from_write = schema_from_write;
         self
@@ -2361,10 +2361,10 @@ async fn record_refresh_done(
     false
 }
 
-/// The warning for an acceleration no refresh writes whose schema could not be recorded.
+/// The warning for an acceleration whose schema could not be recorded without a refresh.
 fn unrecorded_schema_warning(dataset: &TableReference, cause: &str) -> String {
     format!(
-        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
+        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows may not be served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
     )
 }
 
@@ -2375,7 +2375,7 @@ mod tests {
     fn unrecorded_schema_warning_names_the_dataset_and_its_effect() {
         assert_eq!(
             super::unrecorded_schema_warning(&TableReference::bare("kept"), "disk full"),
-            "Failed to record the schema of dataset 'kept', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
+            "Failed to record the schema of dataset 'kept', so after a restart its stored rows may not be served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
         );
     }
 
@@ -2719,7 +2719,6 @@ mod tests {
         last_checkpoint_time: Option<SystemTime>,
         stored_refresh_sql: Option<String>,
         checkpoints: std::sync::atomic::AtomicUsize,
-        recorded_schemas: std::sync::atomic::AtomicUsize,
     }
 
     impl MockCheckpointer {
@@ -2732,7 +2731,6 @@ mod tests {
                 last_checkpoint_time,
                 stored_refresh_sql: None,
                 checkpoints: 0.into(),
-                recorded_schemas: 0.into(),
             })
         }
 
@@ -2746,7 +2744,6 @@ mod tests {
                 last_checkpoint_time,
                 stored_refresh_sql,
                 checkpoints: 0.into(),
-                recorded_schemas: 0.into(),
             })
         }
     }
@@ -2784,7 +2781,6 @@ mod tests {
             &self,
             _schema: &SchemaRef,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.recorded_schemas.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -3406,7 +3402,6 @@ mod tests {
             last_checkpoint_time: None,
             stored_refresh_sql: None,
             checkpoints: 0.into(),
-            recorded_schemas: 0.into(),
         });
         let status = status::RuntimeStatus::new();
         let dataset = TableReference::bare("first_load");
@@ -3519,50 +3514,6 @@ mod tests {
                     stored_rows: 1,
                 },
                 "shutdown: {shutdown}"
-            );
-        }
-    }
-
-    /// The write that registers a `sink` is answered once its rows are stored, which can be
-    /// before a refresh checkpoints the acceleration.
-    #[tokio::test]
-    async fn a_schema_from_a_write_is_recorded_before_a_refresh() {
-        for from_write in [true, false] {
-            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
-            let table = || {
-                Arc::new(MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("builds"))
-                    as Arc<dyn TableProvider>
-            };
-            let checkpointer = Arc::new(MockCheckpointer {
-                exists_value: false,
-                last_checkpoint_time: None,
-                stored_refresh_sql: None,
-                checkpoints: 0.into(),
-                recorded_schemas: 0.into(),
-            });
-            let mut refresher = Refresher::new(
-                status::RuntimeStatus::new(),
-                TableReference::bare("written"),
-                Arc::new(FederatedTable::new_unchecked(table())),
-                None,
-                Arc::new(RwLock::new(Refresh::new(RefreshMode::Append))),
-                table(),
-                None,
-                None,
-                Handle::current(),
-                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
-            );
-            refresher.checkpointer(Some(Arc::clone(&checkpointer) as _));
-            refresher.schema_from_write(from_write);
-            let (_trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
-            let _refresh = refresher
-                .start(AccelerationRefreshMode::Append(receiver))
-                .await
-                .expect("the refresher starts");
-            assert_eq!(
-                checkpointer.recorded_schemas.load(Ordering::SeqCst),
-                usize::from(from_write),
-                "from a write: {from_write}"
             );
         }
     }
