@@ -600,10 +600,13 @@ class CheckCiRoleJobsTest(unittest.TestCase):
             "        with:\n          file: ./x.tar.zst\n"
         )
         self.assertEqual(self.problems(steps + verify), [])
+        mutable = (steps + verify).replace("./x.tar.zst", "${{ env.TARGET }}")
+        self.assertEqual(len(self.problems(mutable)), 1)
         for invalid in (
             verify.replace("./x.tar.zst", "./other.tar.zst"),
             verify.replace("'true'", "'true' && steps.download.outputs.path != ''"),
             verify + "        continue-on-error: true\n",
+            verify + "      - if: always()\n        run: tar -xf ./x.tar.zst\n",
         ):
             with self.subTest(verify=invalid):
                 self.assertEqual(len(self.problems(steps + invalid)), 1)

@@ -146,6 +146,12 @@ jobs:
           signer-workflow: .github/workflows/integration_models.yml
           source-commit: ${{ github.sha }}
 
+      # The remaining Bedrock tests run independently after a test failure.
+      # They still require a successful download and any required attestation.
+      - name: Check the Bedrock test archive
+        id: archive-ready
+        run: test -s ./integration_test/integration.tar.zst
+
       - name: Run Beta functionality embedding tests
         env:
           INSTA_UPDATE: ${{ github.event_name == 'schedule' && 'always' || inputs.update_snapshots }}
@@ -157,7 +163,7 @@ jobs:
           INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_test/integration.tar.zst -- bedrock_test
 
       - name: Run Bedrock decisions tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.archive-ready.outcome == 'success' }}
         env:
           INSTA_UPDATE: ${{ github.event_name == 'schedule' && 'always' || inputs.update_snapshots }}
           AWS_BEDROCK_KEY: ${{ steps.bedrock-role.outputs.aws-access-key-id }}
@@ -172,7 +178,7 @@ jobs:
       # exchanges with STS itself. A GitHub OIDC token lives 5 minutes, which this one test
       # needs for a single exchange; STS's credentials then last the role's session.
       - name: Run a Bedrock test with web identity credentials
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.archive-ready.outcome == 'success' }}
         env:
           AWS_ROLE_ARN: ${{ steps.ci-role.outputs.full == 'true' && secrets.CI_AWS_BEDROCK_ROLE_ARN || secrets.CI_AWS_PULL_REQUEST_ROLE_ARN }}
           AWS_ROLE_SESSION_NAME: gha-bedrock-web-identity-${{ github.run_id }}

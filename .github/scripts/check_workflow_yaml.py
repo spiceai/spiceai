@@ -370,6 +370,7 @@ def check_ci_role_jobs(document: dict) -> list[str]:
                     )
                 elif _is_spiceio_download(step) and (
                     not _verifies_spiceio_destination(step, verify)
+                    or _runs_after_failed_verification(steps, verify)
                     or verify.get("continue-on-error") not in (None, False)
                     or _verification_can_be_skipped(
                         verify, ("steps.ci-role.outputs.full == 'true'", REF_IS_TRUNK), downloaded_if, set()
@@ -440,8 +441,29 @@ def _verifies_spiceio_destination(step: dict, verify: dict) -> bool:
     verification = verify.get("with")
     return bool(
         isinstance(inputs, dict) and isinstance(verification, dict)
-        and inputs.get("destination") and inputs["destination"] == verification.get("file")
+        and isinstance(inputs.get("destination"), str) and inputs["destination"]
+        and "${{" not in inputs["destination"] and inputs["destination"] == verification.get("file")
     )
+
+
+def _runs_after_failed_verification(steps: list[dict], verify: dict) -> bool:
+    """A status function can let another test run after the verifier failed.
+
+    A later step with the default success condition can establish readiness for
+    independent tests. Cleanup that never touches the download still runs.
+    """
+    file = verify["with"]["file"]
+    after = next(i for i, step in enumerate(steps) if step is verify) + 1
+    ready = [verify["id"]] if verify.get("id") else []
+    for step in steps[after:]:
+        condition = step.get("if", "")
+        if not STATUS_FUNCTION.search(STRING_LITERAL.sub("''", str(condition))) or _requires(condition, "success()"):
+            if step.get("id"):
+                ready.append(step["id"])
+            continue
+        if file in _script(step) and not any(_requires(condition, f"steps.{name}.outcome == 'success'") for name in ready):
+            return True
+    return False
 
 
 def _names_a_store_key(step: dict) -> bool:
