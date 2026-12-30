@@ -563,7 +563,7 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
 /// not have; [`writes_a_value_as_other_text`] refuses a float, a timestamp or a
 /// boolean read as text; [`calculates_as_another_type`] refuses bitwise operators,
 /// arithmetic on an unsigned integer, and the difference of two dates or times;
-/// [`reads_text_as_a_number`] refuses `s = 5`; and [`picks_text_by_collation`] refuses `min` and
+/// [`reads_another_type_as_a_number`] refuses `s = 5`; and [`picks_text_by_collation`] refuses `min` and
 /// `max` over text.
 #[must_use]
 pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
@@ -577,7 +577,7 @@ pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> b
         && !is_missing_from_mysql(expr)
         && !writes_a_value_as_other_text(expr, scope)
         && !calculates_as_another_type(expr, scope)
-        && !reads_text_as_a_number(expr, scope)
+        && !reads_another_type_as_a_number(expr, scope)
         && !picks_text_by_collation(expr, scope)
 }
 
@@ -658,15 +658,17 @@ fn is_a_point_in_time(data_type: &DataType) -> bool {
     data_type.is_temporal() && !is_a_span(data_type)
 }
 
-/// Whether `expr` casts a text column to a number, or compares the two. `MySQL`
-/// reads text that is not a number as 0, so `'abc' = 0` holds there, where
-/// `DataFusion` fails the query.
-fn reads_text_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+/// Whether `expr` casts text, a date or a time to a number, or compares text with
+/// a number. `MySQL` reads text that is not a number as 0, so `'abc' = 0` holds
+/// there, where `DataFusion` fails the query, and a date as a number such as
+/// `20240315`, where `DataFusion` counts the days since 1970.
+fn reads_another_type_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = expr {
         let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
         return field.data_type().is_numeric()
             && !matches!(expr.as_ref(), Expr::Literal(..))
-            && operand_type(expr, scope).is_some_and(|data_type| is_text(&data_type));
+            && operand_type(expr, scope)
+                .is_some_and(|data_type| is_text(&data_type) || data_type.is_temporal());
     }
     let Some(types) = compared_types(expr, scope) else {
         return false;

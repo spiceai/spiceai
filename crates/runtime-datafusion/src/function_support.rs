@@ -623,7 +623,7 @@ fn sqlite_cast_is_faithful(from: &DataType, to: &DataType) -> bool {
 /// * `ascii`: the first byte, where `DataFusion` answers the code point.
 /// * `lpad`, `rpad` and `repeat`: a negative length is NULL or a type Spice
 ///   cannot read.
-/// * `md5`: `MySQL` 9.7 has none.
+/// * `md5`: `MySQL` 9.7 has it only as an optional component.
 /// * `regexp_like`: `MySQL` matches in the column's collation.
 /// * `from_unixtime`: NULL before 1970.
 /// * `version`: `MySQL` answers with its own version.
@@ -631,16 +631,11 @@ const MYSQL_SCALAR_FUNCTIONS: &[&str] = &[
     "abs",
     "atan",
     "atan2",
-    "bit_length",
-    "ceil",
     "character_length",
-    "coalesce",
     "cos",
     "degrees",
-    "floor",
     "length",
     "lower",
-    "octet_length",
     "pi",
     "radians",
     "random",
@@ -668,6 +663,10 @@ fn is_an_integer_from(expr: &Expr, least: i64) -> bool {
 ///   drops that many characters from the other end.
 /// * `ltrim` and `rtrim` take no second argument.
 /// * `round` takes a tie in a `DOUBLE` to the nearest even number.
+/// * `ceil`, `floor` and `round` keep every digit of an integer, where `DataFusion`
+///   reads it as a float, which holds 53 bits.
+/// * `octet_length` and `bit_length` count the bytes of the column's character set,
+///   and Spice reads text as UTF-8.
 /// * `concat` and `concat_ws` write a float or a timestamp as other text, for the
 ///   reason [`crate::dialect::mysql_can_evaluate_expression`] gives for a cast.
 /// * `nullif` compares text in the column's collation, and text with a number, or
@@ -691,14 +690,19 @@ fn mysql_can_translate(
         }
         ("left" | "right", [_, count]) => is_an_integer_from(count, 0),
         ("ltrim" | "rtrim", args) => args.len() == 1,
-        ("round", [value] | [value, Expr::Literal(..)]) => operand_is(value, |data_type| {
-            data_type.is_decimal() || data_type.is_integer()
+        ("round", [value] | [value, Expr::Literal(..)]) => operand_is(value, DataType::is_decimal),
+        ("ceil" | "floor", [value]) => operand_is(value, |data_type| {
+            data_type.is_decimal() || data_type.is_floating()
         }),
-        ("concat" | "concat_ws", args) => args.iter().all(|arg| {
-            operand_is(arg, |data_type| {
-                data_type.is_string() || data_type.is_integer()
-            })
-        }),
+        ("octet_length" | "bit_length", [value]) => operand_is(value, DataType::is_binary),
+        ("concat" | "concat_ws", args) => {
+            !args.is_empty()
+                && args.iter().all(|arg| {
+                    operand_is(arg, |data_type| {
+                        data_type.is_string() || data_type.is_integer()
+                    })
+                })
+        }
         ("nullif", [value, other]) => {
             let (Ok(value), Ok(other)) = (value.get_type(scope), other.get_type(scope)) else {
                 return false;
@@ -2460,7 +2464,13 @@ mod tests {
             ("ascii(s)", false),
             ("round(f)", false),
             ("round(d, 1)", true),
-            ("round(i)", true),
+            ("round(i)", false),
+            ("ceil(d)", true),
+            ("ceil(f)", true),
+            ("octet_length(s)", false),
+            ("bit_length(s)", false),
+            ("length(s)", true),
+            ("CAST(CAST(ts AS DATE) AS INT)", false),
             ("round(d, id)", false),
             ("trunc(d, 1)", false),
             ("date_part('year', ts)", true),
@@ -2531,6 +2541,8 @@ mod tests {
             "u - 100",
             "i IN ('5', '6')",
             "nullif(d, f)",
+            "ceil(i)",
+            "floor(i)",
             "CAST(ts AS DATE) + 1",
             "coalesce(i, s)",
         ] {
@@ -2807,8 +2819,8 @@ mod tests {
             first_value, lag, last_value, lead, nth_value,
         };
         [
-            lag(col("i"), None, None),
-            lead(col("i"), None, None),
+            lag(col("i"), Some(1), None),
+            lead(col("i"), Some(1), None),
             first_value(col("i")),
             last_value(col("i")),
             nth_value(col("i"), 2),

@@ -232,3 +232,19 @@ SELECT id, count(*) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW
 
 -- sends federated: GROUPING
 SELECT grp, id, grouping(grp, id), count(*) FROM t GROUP BY ROLLUP (grp, id);
+
+-- MySQL counts the bytes of the column's character set, latin1 here. Spice reads the text as UTF-8.
+-- oracle-sql: SELECT id, length(convert(l USING utf8mb4)) FROM t
+-- keeps federated: octet_length
+SELECT id, octet_length(l) FROM t;
+
+-- ceil, floor and round of an integer are floats in Spice, which has no 2^53 + 1.
+-- oracle-sql: SELECT id FROM t WHERE id = 1 AND 1 = 0
+-- expect-empty
+-- keeps federated: ceil
+SELECT id FROM t WHERE ceil(9007199254740992 + id) > 9007199254740992 AND id = 1;
+
+-- A date cast to a number is the days since 1970 in Spice, and 20240315 in MySQL.
+-- oracle-sql: SELECT id, datediff(dt, '1970-01-01') FROM t
+-- keeps federated: CAST
+SELECT id, CAST(dt AS INT) FROM t;

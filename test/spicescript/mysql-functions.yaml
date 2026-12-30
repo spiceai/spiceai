@@ -34,15 +34,15 @@ defaults:
 steps:
   - source-exec:
       src:
-        - CREATE TABLE t (id INT PRIMARY KEY, grp INT, s VARCHAR(40), i BIGINT, f DOUBLE, d DECIMAL(12, 3), ts DATETIME(6), dt DATE, u BIGINT UNSIGNED)
+        - CREATE TABLE t (id INT PRIMARY KEY, grp INT, s VARCHAR(40), i BIGINT, f DOUBLE, d DECIMAL(12, 3), ts DATETIME(6), dt DATE, u BIGINT UNSIGNED, l VARCHAR(10) CHARACTER SET latin1)
         - |
           INSERT INTO t VALUES
-            (1, 1, 'hello foo world', 5, 2.5, 2.545, '2024-03-15 13:45:56.789', '2024-03-15', 100),
-            (2, 1, 'foobar', -7, -2.55, -2.555, '1971-12-31 23:59:59.5', '1971-12-31', 7),
-            (3, 2, '', 0, 0, 0, '2000-02-29 00:00:00', '2000-02-29', 0),
-            (4, 2, 'Foo', 1234567, 100.126, 100.126, '2023-12-31 12:00:00.000001', '2023-12-31', 4294967296),
-            (5, 2, 'éa', 42, 0.285, 0.285, '2024-01-01 06:07:08', '2024-01-01', 5),
-            (6, 3, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+            (1, 1, 'hello foo world', 5, 2.5, 2.545, '2024-03-15 13:45:56.789', '2024-03-15', 100, 'josé'),
+            (2, 1, 'foobar', -7, -2.55, -2.555, '1971-12-31 23:59:59.5', '1971-12-31', 7, 'abc'),
+            (3, 2, '', 0, 0, 0, '2000-02-29 00:00:00', '2000-02-29', 0, ''),
+            (4, 2, 'Foo', 1234567, 100.126, 100.126, '2023-12-31 12:00:00.000001', '2023-12-31', 4294967296, 'é'),
+            (5, 2, 'éa', 42, 0.285, 0.285, '2024-01-01 06:07:08', '2024-01-01', 5, 'x'),
+            (6, 3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
   - start: {}
   - corpus: corpus/mysql-functions.sql
   - query: SELECT id, substr(s, -1, 3), greatest(i, 3), date_trunc('month', ts) FROM my.${sources.src.namespace}.t
