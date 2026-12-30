@@ -2117,7 +2117,8 @@ mod tests {
     /// has no answer.
     #[tokio::test]
     async fn a_streamed_result_is_handed_on_before_its_last_chunk_is_downloaded() {
-        // Chunks the client downloads at once (`MAX_CHUNK_DOWNLOAD_WORKERS`, private to it).
+        // `MAX_CHUNK_DOWNLOAD_WORKERS` of `snowflake-api`, private to it: the chunks it downloads as
+        // one group. If that number changes, this test can fail with `unexpected request: GET one`.
         const AT_ONCE: usize = 10;
 
         let batch = |value: i64| column_batch("FIXED", 0, Arc::new(Int64Array::from(vec![value])));
@@ -2138,7 +2139,12 @@ mod tests {
             .expect("rows should decode");
         let mut expected = vec!["5"];
         expected.extend(["4"; AT_ONCE]);
-        assert_eq!(rows_as_text(&batches), expected);
+        assert_eq!(
+            rows_as_text(&batches),
+            expected,
+            "the row in the response, then one group of {AT_ONCE} downloaded chunks \
+             (`MAX_CHUNK_DOWNLOAD_WORKERS` of `snowflake-api`)"
+        );
     }
 
     /// Snowflake answers a query that is still running, and each early read of its result, with

@@ -1488,7 +1488,8 @@ mod tests {
         use vortex::array::VortexSessionExecute;
         use vortex::array::arrays::VarBinViewArray;
 
-        // The smallest sample a trial takes of a longer array.
+        // The smallest sample a trial takes of a longer array (`SAMPLE_SIZE * SAMPLE_COUNT` of
+        // `vortex-compressor`, private to it).
         const SAMPLE: usize = 1024;
 
         // 8 to 23 bytes, so FSST's child of string lengths packs from 8 bits into 5.
@@ -1500,7 +1501,7 @@ mod tests {
             .with_new_scheme(&RecordingBitPacking)
             .build()
             .compress(&strings, &mut WRITE_SESSION.create_execution_ctx())
-            .expect("compress")
+            .expect("FSST and bit-packing should compress the strings")
             .display_tree_encodings_only()
             .to_string();
         assert!(
@@ -1514,7 +1515,9 @@ mod tests {
         // of the whole array.
         assert_eq!(
             *BIT_PACKED_SAMPLES.lock().expect("no compression panicked"),
-            [SAMPLE, SAMPLE + 1, SAMPLE, SAMPLE]
+            [SAMPLE, SAMPLE + 1, SAMPLE, SAMPLE],
+            "rows of each sample compressed. One more entry is a sample compressed twice; other \
+             sizes mean Vortex's smallest sample is no longer {SAMPLE} rows"
         );
     }
 
