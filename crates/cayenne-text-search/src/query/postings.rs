@@ -659,6 +659,16 @@ impl ListingRead {
         if self.count == 0 || self.count > row_count {
             return Err(invalid_payload("invalid posting count"));
         }
+        // Check what the ROWS length can rule out without reading the postings.
+        // A full block needs two bit widths, each trailing posting two varints,
+        // and every block except the last a skip entry of three varints.
+        let count = u128::from(self.count);
+        let block = POSTING_BLOCK as u128;
+        let skips = (count - 1) / block;
+        let minimum = 2 * (count / block + count % block) + 3 * skips;
+        if u128::from(self.rows.end.saturating_sub(self.rows.start)) < minimum {
+            return Err(invalid_payload("invalid posting count"));
+        }
         Ok(self.count)
     }
 }
