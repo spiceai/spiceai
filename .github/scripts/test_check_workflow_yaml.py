@@ -2879,6 +2879,35 @@ class CheckHashedPythonInstallsTest(unittest.TestCase):
 
 
 class RepositoryTest(unittest.TestCase):
+    def test_merge_queue_builds_testoperator_once_on_macos(self):
+        """The E2E smoke binary also checks that all testoperator features link."""
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        pr = yaml.safe_load((workflows / "pr.yml").read_text())
+        e2e = yaml.safe_load((workflows / "e2e_test_ci.yml").read_text())
+        # PyYAML reads the unquoted "on" key as True.
+        self.assertEqual(pr[True]["merge_group"], e2e[True]["merge_group"])
+        mac = e2e["jobs"]["build_macos"]
+        self.assertEqual(mac["if"], "${{ needs.check_changes.outputs.relevant_changes == 'true' }}")
+        def builds(job):
+            return [
+                (step, shlex.split(line))
+                for step in job["steps"]
+                for line in step.get("run", "").splitlines()
+                if line.strip().startswith("cargo build ") and "testoperator" in line
+            ]
+
+        (manual, _), = builds(pr["jobs"]["build-test"])
+        self.assertEqual(
+            manual["if"],
+            "${{ github.event_name == 'workflow_dispatch' && needs.check_changes.outputs.relevant_changes == 'true' }}",
+        )
+        (build, command), = builds(mac)
+        self.assertNotIn("if", build)
+        self.assertFalse(build.get("continue-on-error"))
+        self.assertEqual(
+            command, ["cargo", "build", "--locked", "--release", "-p", "testoperator", "--all-features"]
+        )
+
     def test_gemma_smoke_covers_both_model_endpoints(self):
         """A valid workflow can still drop a model or run only the offline suite."""
         root = Path(__file__).resolve().parents[2]

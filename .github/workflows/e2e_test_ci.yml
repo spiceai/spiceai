@@ -568,6 +568,7 @@ jobs:
       # this job holds no OIDC token, while `test_macos` holds OpenAI's, and a build runs
       # every dependency's build script. The same profile and target directory as spiced,
       # so it reuses the dependencies that build just compiled.
+      # This also supplies the merge queue's all-features link check for testoperator.
       - name: Build testoperator (macOS)
         id: build-testoperator
         timeout-minutes: 30
@@ -576,7 +577,7 @@ jobs:
           CARGO_INCREMENTAL: 0
           CARGO_NET_GIT_FETCH_WITH_CLI: true
         run: |
-          cargo build --locked --release -p testoperator
+          cargo build --locked --release -p testoperator --all-features
           mkdir -p "$RUNNER_TEMP/spicescript-bin"
           cp "$CARGO_TARGET_DIR/release/testoperator" "$RUNNER_TEMP/spicescript-bin/testoperator"
 
