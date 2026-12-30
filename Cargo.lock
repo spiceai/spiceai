@@ -11672,6 +11672,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "hash-index",
+ "lru 0.16.4",
  "parking_lot",
  "rand 0.10.4",
  "snafu",
