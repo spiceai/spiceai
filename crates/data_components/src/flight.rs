@@ -380,7 +380,7 @@ impl FlightTable {
 
     fn create_physical_plan(
         &self,
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         filters: &[Expr],
         limit: Option<usize>,
@@ -470,7 +470,7 @@ impl TableProvider for FlightTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -493,7 +493,7 @@ struct FlightExec {
 
 impl FlightExec {
     fn new(
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         table_reference: &RemoteTableRef,
         client: FlightClient,
@@ -705,7 +705,7 @@ fn map_query_stream_error(error: FlightError) -> DataFusionError {
 mod tests {
     use super::FlightTable;
     use arrow::array::{
-        Array, ArrayData, ArrayRef, MapArray, RecordBatch, StringArray, StructArray,
+        Array, ArrayData, ArrayRef, Int64Array, MapArray, RecordBatch, StringArray, StructArray,
     };
     use arrow::buffer::Buffer;
     use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
@@ -783,6 +783,39 @@ mod tests {
         /// numbered the way a producer other than `arrow-rs` may number them (see
         /// [`crate::flight::dictionary_id_fixture`]).
         MapWithReorderedDictionaryIds,
+        /// The orders of the customer a request names, out of order. A request that names none,
+        /// such as one asking what the server supports, is refused.
+        OrdersOfCustomer,
+    }
+
+    pub(crate) fn orders_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("customer", DataType::Utf8, true),
+            Field::new("amount", DataType::Int64, true),
+        ]))
+    }
+
+    /// The orders of the customer whose name `request` holds. Protobuf carries a string as its
+    /// own bytes, so the name is found without decoding the plan.
+    fn orders_of_customer(request: &[u8]) -> Result<RecordBatch, Status> {
+        let names = |customer: &str| {
+            request
+                .windows(customer.len())
+                .any(|bytes| bytes == customer.as_bytes())
+        };
+        let (customer, amounts) = match (names("customer-high"), names("customer-low")) {
+            (true, false) => ("customer-high", vec![70, 100, 80, 90]),
+            (false, true) => ("customer-low", vec![3, 5, 1, 4]),
+            _ => return Err(Status::invalid_argument("the request names no customer")),
+        };
+        RecordBatch::try_new(
+            orders_schema(),
+            vec![
+                Arc::new(StringArray::from(vec![customer; amounts.len()])) as ArrayRef,
+                Arc::new(Int64Array::from(amounts)) as ArrayRef,
+            ],
+        )
+        .map_err(|e| Status::internal(format!("building the orders: {e}")))
     }
 
     impl Payload {
@@ -792,21 +825,24 @@ mod tests {
                 Payload::MapWithReorderedDictionaryIds => {
                     crate::flight::dictionary_id_fixture::schema()
                 }
+                Payload::OrdersOfCustomer => orders_schema(),
             }
         }
 
-        fn flight_data(self) -> Result<Vec<FlightData>, Status> {
+        fn flight_data(self, request: &[u8]) -> Result<Vec<FlightData>, Status> {
             match self {
                 Payload::Map => {
                     let batch = nullable_entries_map_batch();
-                    arrow_flight::utils::batches_to_flight_data(
-                        batch.schema().as_ref(),
-                        vec![batch],
-                    )
-                    .map_err(|e| Status::internal(format!("encoding the map batch: {e}")))
+                    arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), [&batch])
+                        .map_err(|e| Status::internal(format!("encoding the map batch: {e}")))
                 }
                 Payload::MapWithReorderedDictionaryIds => {
                     Ok(crate::flight::dictionary_id_fixture::reordered_ids_flight_data())
+                }
+                Payload::OrdersOfCustomer => {
+                    let batch = orders_of_customer(request)?;
+                    arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), [&batch])
+                        .map_err(|e| Status::internal(format!("encoding the orders: {e}")))
                 }
             }
         }
@@ -886,9 +922,9 @@ mod tests {
 
         async fn do_get(
             &self,
-            _request: Request<Ticket>,
+            request: Request<Ticket>,
         ) -> Result<Response<Self::DoGetStream>, Status> {
-            let data = self.0.flight_data()?;
+            let data = self.0.flight_data(&request.into_inner().ticket)?;
             Ok(Response::new(Box::pin(futures::stream::iter(
                 data.into_iter().map(Ok),
             ))))
@@ -905,7 +941,7 @@ mod tests {
             &self,
             _request: Request<tonic::Streaming<FlightData>>,
         ) -> Result<Response<Self::DoExchangeStream>, Status> {
-            let data = self.0.flight_data()?;
+            let data = self.0.flight_data(&[])?;
             Ok(Response::new(Box::pin(futures::stream::iter(
                 data.into_iter().map(Ok),
             ))))
@@ -1077,6 +1113,55 @@ mod tests {
         };
         assert_eq!(values(batch), expected_values());
 
+        server.shutdown().await;
+    }
+
+    /// A Flight server that is not Spice need not have `x = ANY (a)`, so Spice evaluates it.
+    #[tokio::test]
+    async fn array_comparison_is_sent_only_to_datafusion() {
+        use crate::sql_expr::test_plans;
+        use datafusion::logical_expr::TableProviderFilterPushDown::{Inexact, Unsupported};
+        use datafusion::sql::unparser::dialect::{CustomDialectBuilder, Dialect};
+        use datafusion_federation::sql::SQLExecutor;
+
+        let server = TestServer::start().await;
+        let dialects: [(Arc<dyn Dialect>, bool); 2] = [
+            (Arc::new(CustomDialectBuilder::new().build()), false),
+            (Arc::new(DefaultDialect {}), true),
+        ];
+        for (dialect, is_datafusion) in dialects {
+            let client = FlightClient::try_new(
+                Arc::from(format!("http://{}", server.addr)),
+                Credentials::anonymous(),
+                None,
+                None,
+            )
+            .await
+            .expect("client should connect");
+            let table = FlightTable::create_with_schema(
+                "flight",
+                client,
+                TableReference::bare("t"),
+                test_plans::schema(),
+                dialect,
+                None,
+            );
+
+            assert_eq!(
+                table.can_execute_plan(&test_plans::filtered(test_plans::eq_any())),
+                is_datafusion
+            );
+            assert!(table.can_execute_plan(&test_plans::filtered(test_plans::plain())));
+            // A scan writes its filters for an unknown engine.
+            assert_eq!(
+                TableProvider::supports_filters_pushdown(
+                    &table,
+                    &[&test_plans::eq_any(), &test_plans::plain()]
+                )
+                .expect("asked"),
+                [Unsupported, Inexact]
+            );
+        }
         server.shutdown().await;
     }
 }

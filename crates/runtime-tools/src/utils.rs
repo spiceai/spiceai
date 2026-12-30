@@ -146,15 +146,7 @@ pub async fn collect_batches_bounded(
 /// Memory that the rows of `batch` take. A batch sliced from a larger batch shares its buffers,
 /// and `get_array_memory_size` counts those buffers in full.
 pub(crate) fn rows_memory_size(batch: &RecordBatch) -> usize {
-    batch
-        .columns()
-        .iter()
-        .map(|c| {
-            c.to_data()
-                .get_slice_memory_size()
-                .unwrap_or_else(|_| c.get_array_memory_size())
-        })
-        .sum()
+    arrow_tools::record_batch::slice_memory_size(batch)
 }
 
 /// Row `row` of `batch`, copied into a batch of its own: it holds only that row's memory, not
