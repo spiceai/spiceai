@@ -254,6 +254,7 @@ impl ObjectStore for NFSObjectStore {
             payload: GetResultPayload::Stream(Box::pin(stream)),
             range: build_byte_range(start, end),
             attributes: Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
 

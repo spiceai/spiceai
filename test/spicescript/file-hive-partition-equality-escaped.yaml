@@ -1,11 +1,5 @@
-# Known failing (#18503): read in place, an equality filter on a Hive partition column
-# returns no rows when the value holds a character that the writer of the tree
-# and Spice's file listing spell differently in a directory name: `=`, `+`,
-# `'`, `:`, `&`, `,`, `;`, `@`, `$`, `(`, `)` and `!`, which DuckDB escapes and
-# the listing does not, and `~`, which the listing escapes and DuckDB does not.
-# The listing asks the store for one spelling of `Region=<value>`, finds no
-# such directory and scans nothing. Move this script up a level once the
-# equality reads the directory under either spelling.
+# DuckDB and Spice's file listing escape different characters in a directory name (`=` only by
+# DuckDB, `~` only by the listing), so an equality has to read the directory in either spelling.
 name: file-hive-partition-equality-escaped
 duration: 5s
 description: >

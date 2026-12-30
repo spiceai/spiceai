@@ -312,7 +312,7 @@ impl TableProvider for GithubFilesTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -1656,29 +1656,8 @@ impl GithubRestClient {
         ];
 
         if let Some(logs_map) = run_logs {
-            use arrow::array::{MapBuilder, StringBuilder as MapStringBuilder};
-
-            fields.push(Field::new(
-                "logs",
-                DataType::Map(
-                    Arc::new(Field::new(
-                        "entries",
-                        DataType::Struct(
-                            vec![
-                                Field::new("keys", DataType::Utf8, false),
-                                Field::new("values", DataType::Utf8, true),
-                            ]
-                            .into(),
-                        ),
-                        false,
-                    )),
-                    false,
-                ),
-                true,
-            ));
-
-            let mut map_builder =
-                MapBuilder::new(None, MapStringBuilder::new(), MapStringBuilder::new());
+            fields.push(logs_field());
+            let mut map_builder = logs_builder();
 
             for run in &all_runs {
                 if let Some(logs) = logs_map.get(&run.id) {
@@ -2288,6 +2267,68 @@ fn extract_root_logs(
     drop(zip);
     reservation.shrink(archive_len.min(reservation.size()));
     Ok(logs)
+}
+
+/// The `logs` column of a workflow run: its log files by name.
+fn logs_field() -> Field {
+    Field::new(
+        "logs",
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("keys", DataType::Utf8, false),
+                        Field::new("values", DataType::Utf8, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        ),
+        true,
+    )
+}
+
+/// A builder of [`logs_field`] values. It names the map's fields as declared there; the
+/// builder's own names are `key` and `value`.
+fn logs_builder() -> arrow::array::MapBuilder<StringBuilder, StringBuilder> {
+    arrow::array::MapBuilder::new(
+        Some(arrow::array::MapFieldNames {
+            entry: "entries".to_string(),
+            key: "keys".to_string(),
+            value: "values".to_string(),
+        }),
+        StringBuilder::new(),
+        StringBuilder::new(),
+    )
+}
+
+#[cfg(test)]
+mod logs_column_tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Array, RecordBatch};
+    use arrow::datatypes::Schema;
+
+    use super::{logs_builder, logs_field};
+
+    /// A run with a log file and a run without logs make a batch of the declared schema.
+    #[test]
+    fn the_logs_builder_builds_the_declared_column() {
+        let mut logs = logs_builder();
+        logs.keys().append_value("0_build.txt");
+        logs.values().append_value("done");
+        logs.append(true).expect("a run with a log");
+        logs.append(false).expect("a run without logs");
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![logs_field()])),
+            vec![Arc::new(logs.finish())],
+        )
+        .expect("the column has the declared type");
+        assert_eq!((batch.num_rows(), batch.column(0).null_count()), (2, 1));
+    }
 }
 
 /// Workflow log archives are held to the query memory pool, however far their

@@ -6071,7 +6071,9 @@ mod tests {
 
         // The compaction rewrites a tenth of the files and keeps the rest.
         // A task beside the commit counts how often it runs. Applied on this
-        // thread, the commit lets it run only at its own few `.await`s.
+        // thread, the commit lets it run only at its own few `.await`s: about
+        // once. Applied away from it, the task runs thousands of times even on a
+        // slow machine.
         let stop = Arc::new(AtomicBool::new(false));
         let ticker = tokio::spawn({
             let stop = Arc::clone(&stop);
@@ -6122,7 +6124,7 @@ mod tests {
         );
         assert_eq!(s2(&written.state).len(), FILES);
         assert!(
-            ticks > 10_000,
+            ticks > 100,
             "a task beside the commit ran only {ticks} times while it applied"
         );
     }
