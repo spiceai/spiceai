@@ -845,14 +845,46 @@ async fn configure_proxy(api_port: u16, latency: Duration) -> Result<()> {
 /// Enables or disables the proxy `configure_proxy` created. Disabled, it
 /// closes every connection it relays and refuses new ones.
 async fn set_proxy_enabled(api_port: u16, enabled: bool) -> Result<()> {
+    set_proxy_enabled_with_limits(
+        api_port,
+        enabled,
+        Duration::from_secs(10),
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+async fn set_proxy_enabled_with_limits(
+    api_port: u16,
+    enabled: bool,
+    per_try: Duration,
+    total: Duration,
+) -> Result<()> {
+    use tokio::time::{Instant, sleep_until};
+
     let path = format!("http://127.0.0.1:{api_port}/proxies/store");
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?
-        .post(&path)
-        .json(&json!({ "enabled": enabled }))
-        .send()
-        .await?;
+    let client = reqwest::Client::builder().build()?;
+    let deadline = Instant::now() + total;
+    // The proxy may have applied the state and lost the reply; setting it again changes nothing
+    // unless another instance switched the same proxy in between.
+    let response = loop {
+        let result = client
+            .post(&path)
+            .json(&json!({ "enabled": enabled }))
+            .timeout(per_try.min(deadline.saturating_duration_since(Instant::now())))
+            .send()
+            .await;
+        match result {
+            Ok(response) => break response,
+            Err(error) => {
+                sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
+                if Instant::now() >= deadline {
+                    return Err(error)
+                        .with_context(|| format!("POST {path} failed after {total:?}"));
+                }
+            }
+        }
+    };
     let status = response.status();
     if !status.is_success() {
         bail!("POST {path}: {status}: {}", response.text().await?);
@@ -1443,6 +1475,78 @@ mod object_command_tests {
             ]
         );
         assert_eq!(deletes, ["meta/deleted", "table/data/deleted"]);
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::{Duration, set_proxy_enabled_with_limits};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn proxy_exchange(enabled: bool, replies: &[&str]) -> (u16, anyhow::Result<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let port = listener.local_addr().expect("proxy address").port();
+        let mut requests = Vec::new();
+        let serve = async {
+            for reply in replies {
+                let (stream, _) = listener.accept().await.expect("accept proxy request");
+                let mut stream = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    let n = stream.read_line(&mut headers).await.expect("read headers");
+                    assert_ne!(n, 0, "incomplete headers");
+                }
+                assert!(headers.starts_with("POST /proxies/store HTTP/1.1\r\n"));
+                let length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .expect("content length")
+                    .1
+                    .trim()
+                    .parse::<usize>()
+                    .expect("numeric content length");
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.expect("read body");
+                requests.push(serde_json::from_slice::<Value>(&body).expect("JSON body"));
+                stream
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("send reply");
+            }
+            listener.accept().await.expect("accept another request");
+        };
+        let result = tokio::select! {
+            result = set_proxy_enabled_with_limits(
+                port, enabled, Duration::from_secs(1), Duration::from_secs(3),
+            ) => result,
+            () = serve => panic!("unexpected extra proxy request"),
+        };
+        assert_eq!(requests, vec![json!({ "enabled": enabled }); replies.len()]);
+        (port, result)
+    }
+
+    #[tokio::test]
+    async fn retries_proxy_update_after_a_lost_reply() {
+        let (_, result) =
+            proxy_exchange(false, &["", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"]).await;
+        result.expect("second request disables the proxy");
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_proxy_http_errors() {
+        let (port, result) = proxy_exchange(
+            true,
+            &["HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nboom"],
+        )
+        .await;
+        let error = result.expect_err("the proxy rejected the update");
+        assert_eq!(
+            error.to_string(),
+            format!("POST http://127.0.0.1:{port}/proxies/store: 500 Internal Server Error: boom")
+        );
     }
 }
 

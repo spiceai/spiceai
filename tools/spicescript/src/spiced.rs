@@ -35,6 +35,8 @@ use tokio::process::{Child, Command};
 
 use crate::docker::free_port;
 
+// Only persistent non-timeout errors end readiness early. A timed-out
+// first load can still succeed on a retry before the step's deadline.
 const ERROR_GRACE: Duration = Duration::from_secs(20);
 
 /// How long to wait, once `/v1/ready` has answered 200, for datasets still
@@ -190,6 +192,30 @@ pub struct RawHttpResponse {
 }
 
 impl RawHttpResponse {
+    pub async fn from_request(request: reqwest::RequestBuilder) -> Result<Self> {
+        let response = request.send().await?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_ascii_lowercase(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .cloned();
+        let bytes = response
+            .bytes()
+            .await
+            .context("connection lost while reading the response body")?;
+        Self::received(status, headers, content_type, bytes).await
+    }
+
     /// The response of `status` and `headers` whose body is `bytes`, sent as
     /// `content_type`.
     ///
@@ -715,11 +741,12 @@ impl Spiced {
                 self.wait_loaded_after_ready().await;
                 return self.wait_flight(deadline, timeout).await;
             }
-            // A dataset can report `Error` while it retries a transient
-            // failure, so only an error that persists ends the wait early.
-            let status = self.dataset_status().await.unwrap_or_default();
-            let erroring = status.contains(r#""status":"Error""#);
-            if erroring {
+            let status = self.dataset_status().await;
+            let errors = status
+                .as_deref()
+                .map_or(DatasetErrors::None, dataset_errors);
+            let status = status.unwrap_or_default();
+            if errors == DatasetErrors::Other {
                 erroring_since.get_or_insert_with(tokio::time::Instant::now);
             } else {
                 erroring_since = None;
@@ -728,7 +755,7 @@ impl Spiced {
             // the same way, so the same failure always reads the same.
             let error_persisted = erroring_since.is_some_and(|since| since.elapsed() > ERROR_GRACE);
             let timed_out = tokio::time::Instant::now() > deadline;
-            if erroring && (error_persisted || timed_out) {
+            if errors != DatasetErrors::None && (error_persisted || timed_out) {
                 bail!(
                     "spiced not ready: a dataset is in Error: {status}; see {}",
                     self.log_path().display()
@@ -1354,7 +1381,8 @@ impl Spiced {
         body: Option<&[u8]>,
         key: &Key,
     ) -> Result<HttpResponse> {
-        let response = self.http_request(method, path, headers, body, key)?.await?;
+        let request = self.http_request(method, path, headers, body, key)?;
+        let response = RawHttpResponse::from_request(request).await?;
         Ok((response.status, response.headers, response.text))
     }
 
@@ -1367,7 +1395,7 @@ impl Spiced {
         headers: &[(String, String)],
         body: Option<&[u8]>,
         key: &Key,
-    ) -> Result<impl std::future::Future<Output = Result<RawHttpResponse>> + Send + 'static> {
+    ) -> Result<reqwest::RequestBuilder> {
         let url = format!("{}://127.0.0.1:{}{path}", self.scheme(), self.http);
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .with_context(|| format!("'{method}' is not an HTTP method"))?;
@@ -1382,29 +1410,7 @@ impl Spiced {
         if let Some(body) = body {
             request = request.body(body.to_vec());
         }
-        Ok(async move {
-            let response = request.send().await?;
-            let status = response.status().as_u16();
-            let headers = response
-                .headers()
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.as_str().to_ascii_lowercase(),
-                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                    )
-                })
-                .collect();
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .cloned();
-            let bytes = response
-                .bytes()
-                .await
-                .context("connection lost while reading the response body")?;
-            RawHttpResponse::received(status, headers, content_type, bytes).await
-        })
+        Ok(request)
     }
 
     /// Runs a statement through `/v1/sql`, which unlike a Flight ticket accepts
@@ -1538,6 +1544,34 @@ fn declared_datasets(spicepod_yaml: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DatasetErrors {
+    None,
+    TimeoutsOnly,
+    Other,
+}
+
+fn dataset_errors(body: &str) -> DatasetErrors {
+    let Ok(datasets) = serde_json::from_str::<Vec<serde_json::Value>>(body) else {
+        // Not the dataset list: an error only if it says so, with a cause nothing names.
+        return if body.contains(r#""status":"Error""#) {
+            DatasetErrors::Other
+        } else {
+            DatasetErrors::None
+        };
+    };
+    let mut errors = DatasetErrors::None;
+    for dataset in datasets {
+        if dataset["status"] == "Error" {
+            if dataset["error"]["code"] != "dataset.timeout" {
+                return DatasetErrors::Other;
+            }
+            errors = DatasetErrors::TimeoutsOnly;
+        }
+    }
+    errors
+}
+
 /// The datasets of `declared` that `/v1/datasets?status=true` (its body,
 /// `text`) does not list yet, then those it reports as not loaded:
 /// `Initializing` or `NotLoaded`.
@@ -1624,7 +1658,39 @@ mod container_image_tests {
 
 #[cfg(test)]
 mod not_yet_loaded_tests {
-    use super::{declared_datasets, not_yet_loaded};
+    use super::{DatasetErrors, dataset_errors, declared_datasets, not_yet_loaded};
+
+    #[test]
+    fn only_timeout_errors_get_the_full_readiness_wait() {
+        let timeouts = r#"[
+            {"status":"Error","error":{"code":"dataset.timeout"}},
+            {"status":"Ready"},
+            {"status":"Error","error":{"code":"dataset.timeout"}}
+        ]"#;
+        assert_eq!(dataset_errors(timeouts), DatasetErrors::TimeoutsOnly);
+        let mixed = r#"[
+            {"status":"Error","error":{"code":"dataset.timeout"}},
+            {"status":"Error","error":{"code":"dataset.connection"}}
+        ]"#;
+        assert_eq!(dataset_errors(mixed), DatasetErrors::Other);
+        assert_eq!(
+            dataset_errors(r#"[{"status":"Error"}]"#),
+            DatasetErrors::Other
+        );
+        assert_eq!(
+            dataset_errors(r#"[{"status":"Error","error":{}}]"#),
+            DatasetErrors::Other
+        );
+        assert_eq!(
+            dataset_errors(r#"[{"status":"Ready"}]"#),
+            DatasetErrors::None
+        );
+        assert_eq!(dataset_errors("not JSON"), DatasetErrors::None);
+        assert_eq!(
+            dataset_errors(r#"{"status":"Error"}"#),
+            DatasetErrors::Other
+        );
+    }
 
     #[test]
     fn names_the_declared_datasets_not_listed_or_loaded_yet() {

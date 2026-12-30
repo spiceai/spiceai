@@ -24,6 +24,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
 use crate::script::{HttpStep, SourceQueryExpectation, Tier, Timing};
+use crate::spiced::{RawHttpResponse, Spiced};
 
 use super::{
     Instance, Sources, container_host, max_wait, metric_value, namespace, one_line, settled,
@@ -362,7 +363,7 @@ fn adopt_spicepod(
 /// The response an `http` step with `background` is waiting for.
 pub(super) struct PendingHttp {
     step: HttpStep,
-    response: tokio::task::JoinHandle<Result<crate::spiced::RawHttpResponse>>,
+    response: tokio::task::JoinHandle<Result<RawHttpResponse>>,
 }
 
 impl PendingHttp {
@@ -372,8 +373,23 @@ impl PendingHttp {
     }
 }
 
-/// How long a `stop-background` waits for a background request's response.
+// The client's default timeout would cut the request short before `stop-background`.
 const BACKGROUND_HTTP_LIMIT: Duration = Duration::from_secs(600);
+
+fn http_step_request(
+    spiced: &Spiced,
+    step: &HttpStep,
+    path: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<reqwest::RequestBuilder> {
+    let request = spiced.http_request(&step.method, path, headers, body, &step.key)?;
+    Ok(if step.background.is_some() {
+        request.timeout(BACKGROUND_HTTP_LIMIT)
+    } else {
+        request
+    })
+}
 
 /// Sends the step's request, retrying as its timing asks, until the response
 /// carries what the step expects, then keeps the values it captures. With
@@ -424,34 +440,25 @@ pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Resul
         json,
         ..step.clone()
     };
+    let request = || http_step_request(&instance.spiced, step, &path, &headers, body.as_deref());
     if let Some(id) = &step.background {
         ensure!(
             !instance.pending_http.contains_key(id) && !instance.background.contains_key(id),
             "background '{id}' is already running"
         );
-        let request = instance.spiced.http_request(
-            &step.method,
-            &path,
-            &headers,
-            body.as_deref(),
-            &step.key,
-        )?;
+        let response = RawHttpResponse::from_request(request()?);
         instance.pending_http.insert(
             id.clone(),
             PendingHttp {
                 step: step.clone(),
-                response: tokio::spawn(request),
+                response: tokio::spawn(response),
             },
         );
         return Ok(format!("sent in the background as '{id}'"));
     }
-    let instance_ref = &*instance;
     let outcome = loop {
         let result = async {
-            let response = instance_ref
-                .spiced
-                .http_request(&step.method, &path, &headers, body.as_deref(), &step.key)?
-                .await;
+            let response = RawHttpResponse::from_request(request()?).await;
             if step.refused {
                 return match response {
                     Err(e) if is_connection_refused(&e) => {
@@ -507,13 +514,10 @@ pub(super) async fn finish_http_background(
 
 /// Checks a response against what `step` expects; returns what to show of it
 /// and its body.
-fn check_http_response(
-    step: &HttpStep,
-    response: &crate::spiced::RawHttpResponse,
-) -> Result<(String, String)> {
+fn check_http_response(step: &HttpStep, response: &RawHttpResponse) -> Result<(String, String)> {
     // Every check but `body-hex` reads the body as text, in which a byte that is not text
     // is U+FFFD, whichever byte it is.
-    let crate::spiced::RawHttpResponse {
+    let RawHttpResponse {
         status,
         headers: got,
         text,
@@ -732,8 +736,36 @@ pub(super) async fn source_query(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_http_response, with_query};
+    use super::{
+        BACKGROUND_HTTP_LIMIT, RawHttpResponse, Spiced, check_http_response, http_step_request,
+        with_query,
+    };
     use crate::script::{Action, Script};
+
+    #[test]
+    fn only_background_http_requests_override_the_client_timeout() {
+        let dir = tempfile::tempdir().expect("instance directory");
+        let spiced = Spiced::new(
+            "spiced".into(),
+            dir.path().into(),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("create the instance");
+        let script = Script::parse(
+            "name: t\nspicepod: {}\nsteps:\n  - http: { path: /p, background: pending }\n  - http: { path: /p }\n  - stop-background: pending\n",
+        )
+        .expect("script parses");
+        for (index, expected) in [(0, Some(&BACKGROUND_HTTP_LIMIT)), (1, None)] {
+            let Action::Http(step) = &script.steps[index].action else {
+                panic!("expected an HTTP step");
+            };
+            let request = http_step_request(&spiced, step, &step.path, &[], None)
+                .expect("prepare request")
+                .build()
+                .expect("build request");
+            assert_eq!(request.timeout(), expected);
+        }
+    }
 
     /// `expect: { body-hex }` holds when the body is those bytes, each of them. Two bytes
     /// that are not text read as the same character in every other check of the body, so
@@ -790,11 +822,8 @@ mod tests {
     }
 
     /// A response of status 200 whose body is `bytes`, sent as `content_type`.
-    async fn received(
-        content_type: Option<&'static str>,
-        bytes: &'static [u8],
-    ) -> crate::spiced::RawHttpResponse {
-        crate::spiced::RawHttpResponse::received(
+    async fn received(content_type: Option<&'static str>, bytes: &'static [u8]) -> RawHttpResponse {
+        RawHttpResponse::received(
             200,
             Vec::new(),
             content_type.map(reqwest::header::HeaderValue::from_static),
