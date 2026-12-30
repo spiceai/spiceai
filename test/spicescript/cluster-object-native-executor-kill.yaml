@@ -1,5 +1,5 @@
 name: cluster-object-native-executor-kill
-duration: 175s
+duration: 216s
 description: >
   On a cluster of two executors whose CDC Cayenne dataset is in the
   object-native metastore, the executors share one copy in the state
@@ -27,6 +27,13 @@ spicepod:
   version: v1
   kind: Spicepod
   name: cluster-object-native-executor-kill
+  runtime:
+    scheduler:
+      # The scheduler places partitions only on executors that have
+      # registered, and moves none to one that registers later. Its first
+      # placement waits one interval, so a slow start of either executor
+      # still leaves both a share to serve.
+      partition_assignment_interval: 60s
   datasets:
     - from: postgres:public.acct
       name: acct
@@ -51,7 +58,7 @@ steps:
   - start: { ready: false }
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
     expect: { rows: [['1000', '1000']] }
-    eventually: 90s
+    eventually: 180s
 
   # Only the writer ingests, and the cluster's queries read both executors.
   - mark-metrics: quiet
