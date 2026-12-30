@@ -644,15 +644,9 @@ impl<'a> AppendMutationWriter<'a> {
                 rows,
                 post_validation,
             } => {
-                // Mirror `write_prepared_stream`: this outcome arms retention (see the
-                // inline commit in `try_inline_or_restream`), which runs asynchronously
-                // after this returns and may delete the very rows these keys name. A
-                // later `DoNothing` insert validating against one of them would be
-                // dropped as a duplicate of a row that no longer exists, so clear the
-                // cache conservatively rather than record. The staged path never reaches
-                // here — `InlineMutationPolicy` bars inlining for a retention table — but
-                // the pipelined path does not consult it.
-                if self.table.has_retention_delete_filters() {
+                if self.table.has_retention_delete_filters() && !self.table.upsert_bloom_eligible()
+                {
+                    // As `record_written_file_pk_keys` does.
                     self.table.clear_cached_pk_keyset();
                 } else {
                     let record_seq = self.table.sequence_high_water().await;
@@ -899,7 +893,8 @@ impl<'a> AppendMutationWriter<'a> {
                         }
                     }
                 };
-                self.table.record_file_pk_keys(&validated_keys, record_seq);
+                self.table
+                    .record_staged_pk_keys(&validated_keys, record_seq);
                 self.table.attach_inflight_staged_pk_keys(
                     prepared_append.staging_snapshot_id(),
                     &validated_keys,
@@ -1729,20 +1724,12 @@ impl<'a> AppendMutationWriter<'a> {
             published_live_rows_delta,
         );
 
-        if retention_requested {
-            // Retention runs asynchronously after this write returns; its delete
-            // outcome is not yet known. Clearing the cache is the conservative
-            // path — any subsequent insert pays one fresh disk-scan to rebuild
-            // (vs the existing pre-fix logic, which read the inline delete
-            // count and cleared only when retention had actually deleted rows).
-            self.table.clear_cached_pk_keyset();
-        } else {
-            let record_seq = match append_sequence {
-                Some(sequence) => sequence,
-                None => self.table.sequence_high_water().await,
-            };
-            self.table.record_file_pk_keys(&validated_keys, record_seq);
-        }
+        let record_seq = match append_sequence {
+            Some(sequence) => sequence,
+            None => self.table.sequence_high_water().await,
+        };
+        self.table
+            .record_written_file_pk_keys(&validated_keys, record_seq);
 
         Ok(total_rows)
     }
