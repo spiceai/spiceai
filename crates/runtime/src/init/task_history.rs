@@ -164,26 +164,16 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        component::dataset::acceleration::Engine, spice_metrics::get_metrics_table_reference,
-        status::ComponentStatus,
-    };
+    use crate::{spice_metrics::get_metrics_table_reference, status::ComponentStatus};
+    use spicepod::component::runtime::TaskHistory;
     use std::time::Duration;
 
     /// Loads the components as `spiced` does, beside servers that answer already, and returns
     /// whether `runtime.task_history` was there when the runtime first said that it is ready.
-    async fn is_there_once_ready(enabled: bool, engine: bool) -> bool {
+    async fn is_there_once_ready(configure: impl FnOnce(&mut TaskHistory)) -> bool {
         let mut app = app::AppBuilder::new("task_history").build();
-        app.runtime.task_history.enabled = enabled;
+        configure(&mut app.runtime.task_history);
         let rt = Arc::new(Runtime::builder().with_app(app).build().await);
-        if engine {
-            rt.accelerator_engine_registry
-                .register_accelerator_engine(
-                    Engine::Cayenne,
-                    Arc::new(accelerator_cayenne::CayenneAccelerator::new()),
-                )
-                .await;
-        }
         rt.status.hold_ready_for_components();
         rt.status
             .update_dataset(&get_metrics_table_reference(), ComponentStatus::Ready);
@@ -209,12 +199,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_runtime_is_ready_once_the_table_is_there() {
-        assert!(is_there_once_ready(true, true).await);
+        assert!(is_there_once_ready(|_| ()).await);
     }
 
     #[tokio::test]
     async fn the_runtime_is_ready_without_the_table_when_it_is_disabled_or_cannot_be_created() {
-        assert!(!is_there_once_ready(false, true).await);
-        assert!(!is_there_once_ready(true, false).await);
+        assert!(!is_there_once_ready(|history| history.enabled = false).await);
+        assert!(!is_there_once_ready(|history| history.retention_period = "soon".into()).await);
     }
 }
