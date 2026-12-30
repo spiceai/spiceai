@@ -22,7 +22,7 @@ use arrow::array::timezone::Tz;
 use arrow::datatypes::TimeUnit;
 use chrono::DateTime;
 use datafusion::common::Result;
-use datafusion::logical_expr::{Expr, SortExpr};
+use datafusion::logical_expr::{Expr, Operator, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{
@@ -212,6 +212,25 @@ impl Dialect for SparkDialect {
 
     fn string_concat_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
         self.inner.string_concat_to_sql(lhs, rhs)
+    }
+
+    fn binary_operator_to_sql(
+        &self,
+        op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        self.inner.binary_operator_to_sql(op)
+    }
+
+    fn is_datafusion(&self) -> bool {
+        self.inner.is_datafusion()
+    }
+
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        self.inner.array_function_is_equivalent(func_name, args)
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        self.inner.supports_any_over_nested_arrays()
     }
 
     fn requires_explicit_comparison_coercion(&self) -> bool {

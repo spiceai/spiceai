@@ -122,11 +122,25 @@ fn unloadable(
     }
 }
 
+/// What mistral.rs says when a model does not fit in memory: for its layers, for the parts that
+/// cannot be split, and on a GPU that shares the machine's memory. It gives the reason only as
+/// text; `local_model_files` loads such models, so a rewording in the engine fails there.
+const DOES_NOT_FIT: [&str; 3] = [
+    "This model does not fit on the devices",
+    "cannot fit its fixed model components",
+    "within the unified-memory budget",
+];
+
 /// A mistral.rs load error with every cause: its outermost message alone can be as little as
 /// "reading checkpoint tensor inventory", without the file or the reason.
 fn failed_to_load(error: &impl std::fmt::Display) -> ChatError {
-    ChatError::FailedToLoadModel {
-        source: format!("{error:#}.").into(),
+    let message = format!("{error:#}");
+    let source = format!("{}.", message.trim_end_matches('.')).into();
+    if DOES_NOT_FIT.iter().any(|reason| message.contains(reason)) {
+        tracing::debug!("The model does not fit in memory: {source}");
+        ChatError::ModelDoesNotFitMemory { source }
+    } else {
+        ChatError::FailedToLoadModel { source }
     }
 }
 
@@ -676,7 +690,7 @@ impl MistralLlama {
                 None,
                 paged_attn_config,
             )
-            .map_err(|e| ChatError::FailedToLoadModel { source: e.into() })?;
+            .map_err(|e| failed_to_load(&e))?;
 
         Self::from_pipeline(pipeline, paged_attn_requested, ring_config_path, reasoning).await
     }
@@ -1279,11 +1293,10 @@ fn chunk_choices_to_openai(choice: &ChunkChoice) -> Result<ChatChoiceStream, Ope
             // empty.
             reasoning_content: delta.reasoning_content.clone().filter(|r| !r.is_empty()),
             function_call: None,
-            tool_calls: delta.tool_calls.as_ref().map(|t| {
-                t.iter()
-                    .map(|x| parse_tool_call_response(*index as u32, x))
-                    .collect()
-            }),
+            tool_calls: delta
+                .tool_calls
+                .as_ref()
+                .map(|t| t.iter().map(parse_tool_call_response).collect()),
             role: Some(role),
             refusal: None,
         },
@@ -1629,13 +1642,11 @@ pub fn convert_tool(x: &ChatCompletionTools) -> Tool {
     }
 }
 
-fn parse_tool_call_response(
-    index: u32,
-    r: &ToolCallResponse,
-) -> ChatCompletionMessageToolCallChunk {
+#[expect(clippy::cast_possible_truncation)]
+fn parse_tool_call_response(r: &ToolCallResponse) -> ChatCompletionMessageToolCallChunk {
     ChatCompletionMessageToolCallChunk {
         id: Some(r.id.clone()),
-        index,
+        index: r.index as u32,
         r#type: Some(FunctionType::Function),
         function: Some(FunctionCallStream {
             name: Some(r.function.name.clone()),

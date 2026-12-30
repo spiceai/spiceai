@@ -835,7 +835,7 @@ impl FileSink for VortexSink {
         let dtype = writer_dtype(&self.writer.session, &get_writer_schema(&self.config))?;
         let mut write_tasks: JoinSet<DFResult<(u64, Option<StagedFile>)>> = JoinSet::new();
 
-        while let Some((path, mut rx)) = file_stream_rx.recv().await {
+        while let Some((file, mut rx)) = file_stream_rx.recv().await {
             let writer_config = self.writer.clone();
             let object_store = Arc::clone(&object_store);
             let dtype = dtype.clone();
@@ -843,8 +843,9 @@ impl FileSink for VortexSink {
                 let mut writer = Some(start_file_writer(
                     &writer_config,
                     object_store,
-                    path,
+                    file.path,
                     dtype,
+                    None,
                     None,
                 ));
                 let mut rows: u64 = 0;
@@ -855,9 +856,20 @@ impl FileSink for VortexSink {
                             exec_datafusion_err!("Row count overflow in partitioned Vortex write")
                         })?;
                     send_batch_to_active_writer(&mut writer, batch).await?;
+                    if let Some(writer) = &writer {
+                        file.size.store(
+                            writer.observed_compressed_bytes(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                 }
                 let staged = match writer.take() {
-                    Some(writer) => Some(finish_file_writer(writer).await?),
+                    Some(writer) => {
+                        let staged = finish_file_writer(writer).await?;
+                        file.size
+                            .store(staged.summary.size(), std::sync::atomic::Ordering::Relaxed);
+                        Some(staged)
+                    }
                     None => None,
                 };
                 Ok((rows, staged))
@@ -2045,6 +2057,7 @@ impl<'w, 'a> PartitionFiles<'w, 'a> {
             path,
             self.write.dtype.clone(),
             Some(Arc::clone(&self.taken)),
+            self.write.write_observer.clone(),
         );
         self.aborts.push(writer.task.abort_handle());
         self.open.insert(
@@ -2642,6 +2655,7 @@ async fn run_shard_writer(
                         file_path,
                         dtype.clone(),
                         None,
+                        write_observer.clone(),
                     ));
                 }
 
@@ -2758,13 +2772,15 @@ fn writer_dtype(session: &VortexSession, schema: &Schema) -> DFResult<DType> {
 
 /// Start a task that encodes the batches sent to it into a Vortex file at
 /// `path` and stages it. The task holds `encoders` until it ends or is
-/// dropped, so they outlast the work they pay for.
+/// dropped, so they outlast the work they pay for. It reports the staged file to
+/// `observer`.
 fn start_file_writer(
     writer: &FileWriterConfig,
     object_store: Arc<dyn ObjectStore>,
     path: Path,
     dtype: DType,
     encoders: Option<Arc<TakenEncoders>>,
+    observer: Option<Arc<dyn VortexWriteObserver>>,
 ) -> ActiveFileWriter {
     // Use a small bounded channel to enforce backpressure and avoid unbounded buffering.
     let (sender, receiver) = futures::channel::mpsc::channel::<RecordBatch>(1);
@@ -2829,6 +2845,9 @@ fn start_file_writer(
                 exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
             })?;
         let digest = object_writer.digest(summary.size());
+        if let Some(observer) = &observer {
+            observer.file_staged(&path_for_task, summary.footer());
+        }
         Ok(StagedFile {
             path: path_for_task,
             summary,
@@ -2933,19 +2952,10 @@ fn batch_uncompressed_bytes(batch: &RecordBatch) -> DFResult<u64> {
     // of how many rows the slice actually covers. That over-counts the size-based
     // file-roll heuristic and rolls output files far below the target size (it
     // multiplied the merge's file count under DataFusion 54, where the merge
-    // read hands the writer such sliced sub-batches). `get_slice_memory_size`
+    // read hands the writer such sliced sub-batches). `slice_memory_size`
     // counts only the portion of each buffer the slice references, so the
     // estimate scales with the rows actually written.
-    let mut total: usize = 0;
-    for column in batch.columns() {
-        let slice_bytes = column
-            .to_data()
-            .get_slice_memory_size()
-            .map_err(|e| exec_datafusion_err!("Failed to measure sink batch slice size: {e}"))?;
-        total = total.checked_add(slice_bytes).ok_or_else(|| {
-            exec_datafusion_err!("RecordBatch slice size overflow while sizing sink output")
-        })?;
-    }
+    let total = arrow_tools::record_batch::slice_memory_size(batch);
     u64::try_from(total)
         .map_err(|_| exec_datafusion_err!("RecordBatch slice size does not fit in u64: {total}"))
 }
@@ -3026,6 +3036,7 @@ mod tests {
     use datafusion::arrow::array::Int8Array;
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::array::RecordBatch;
+    use datafusion::arrow::array::StringViewArray;
     use datafusion::assert_batches_sorted_eq;
     use datafusion::datasource::DefaultTableSource;
     use datafusion::logical_expr::Expr;
@@ -3069,6 +3080,7 @@ mod tests {
     use crate::persistent::sink::ShardSpec;
     use crate::persistent::sink::WriteOutputOptions;
     use crate::persistent::sink::WrittenFile;
+    use crate::persistent::sink::batch_uncompressed_bytes;
     use crate::persistent::sink::finish_file_writer;
     use crate::persistent::sink::get_record_batch_memory_size;
     use crate::persistent::sink::range_partition;
@@ -3394,6 +3406,16 @@ mod tests {
         Ok(())
     }
 
+    /// A slice of string views keeps all of its parent's value buffers. Counting them would
+    /// roll a file per slice.
+    #[test]
+    fn a_slice_of_string_views_weighs_only_its_views() -> anyhow::Result<()> {
+        let values = StringViewArray::from_iter_values((0..100).map(|i| format!("{i:01000}")));
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(values) as _)])?;
+        assert_eq!(batch_uncompressed_bytes(&batch.slice(40, 2))?, 2 * 16);
+        Ok(())
+    }
+
     /// Reproduction by <https://github.com/vortex-data/vortex/issues/4315>.
     /// Uses a 1MB target file size to exercise file splitting behavior.
     ///
@@ -3402,7 +3424,7 @@ mod tests {
     /// data (5 MiB -> 5, 10 MiB -> ~9 after the writer recalibrates its size
     /// estimate from the first finished file). They are intentionally lower than
     /// `bytes / target` would naively suggest: `batch_uncompressed_bytes` now
-    /// measures `get_slice_memory_size` rather than the backing buffers'
+    /// measures `slice_memory_size` rather than the backing buffers'
     /// `get_array_memory_size`, so sliced scan batches no longer over-count and
     /// roll files below the target size.
     #[rstest]
@@ -6444,6 +6466,9 @@ mod tests {
     struct RecordingObserver {
         batches: parking_lot::Mutex<Vec<(String, u64, usize)>>,
         files: parking_lot::Mutex<Vec<RecordedFile>>,
+        /// Each staged file's path and rows, and the number of files reported written
+        /// when it was staged.
+        staged: parking_lot::Mutex<Vec<(String, u64, usize)>>,
     }
 
     /// A closed file as a write reported it: its path, rows and partition key.
@@ -6470,6 +6495,13 @@ mod tests {
                 footer.row_count(),
                 partition.map(<[ScalarValue]>::to_vec),
             ));
+        }
+
+        fn file_staged(&self, file_path: &Path, footer: &vortex::file::Footer) {
+            let written = self.files.lock().len();
+            self.staged
+                .lock()
+                .push((file_path.to_string(), footer.row_count(), written));
         }
     }
 
@@ -8560,6 +8592,24 @@ mod tests {
                 file.path
             );
         }
+
+        // Each file is reported staged once, with its rows, before any file is reported
+        // written: an observer can finish a file's state as the file closes.
+        let staged = observer.staged.lock().clone();
+        assert_eq!(staged.len(), files.len(), "every file is staged once");
+        for file in &files {
+            let path = file.path.to_string();
+            let rows: Vec<u64> = staged
+                .iter()
+                .filter(|(staged, ..)| *staged == path)
+                .map(|(_, rows, _)| *rows)
+                .collect();
+            assert_eq!(rows, vec![file.summary.row_count()], "{path} staged once");
+        }
+        assert!(
+            staged.iter().all(|(.., written)| *written == 0),
+            "files are staged before the write reports them written"
+        );
         Ok(())
     }
 
