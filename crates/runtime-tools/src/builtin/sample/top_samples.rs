@@ -29,7 +29,7 @@ use datafusion::{
         parser::{DFParser, Statement},
         sqlparser::{
             ast::{
-                Expr as SqlExpr, Ident, OrderBy, OrderByExpr, OrderByKind, Query,
+                Expr as SqlExpr, Ident, OrderBy, OrderByExpr, OrderByKind, OrderBySort, Query,
                 Statement as SQLStatement,
             },
             dialect::PostgreSqlDialect,
@@ -241,9 +241,10 @@ fn format_order_by_clause(order_expr: &OrderByExpr, order_by_raw: &str) -> Resul
         _ => return Err(invalid_order_by(order_by_raw)),
     };
 
-    match order_expr.options.asc {
-        Some(true) => sanitized.push_str(" ASC"),
-        Some(false) => sanitized.push_str(" DESC"),
+    match &order_expr.options.sort {
+        Some(OrderBySort::Asc) => sanitized.push_str(" ASC"),
+        Some(OrderBySort::Desc) => sanitized.push_str(" DESC"),
+        Some(OrderBySort::Using(_)) => return Err(invalid_order_by(order_by_raw)),
         None => {}
     }
 

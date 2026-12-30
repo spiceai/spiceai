@@ -20,7 +20,7 @@ Sort: nation.n_name ASC NULLS LAST, supplier.su_name ASC NULLS LAST, item.i_id A
                         Projection: stock.s_i_id AS m_i_id, min(stock.s_quantity) AS m_s_quantity
                           Aggregate: groupBy=[[stock.s_i_id]], aggr=[[min(stock.s_quantity)]]
                             Projection: stock.s_i_id, stock.s_quantity
-                              Inner Join: nation.n_regionkey = region.r_regionkey
+                              LeftSemi Join: nation.n_regionkey = region.r_regionkey
                                 Projection: stock.s_i_id, stock.s_quantity, nation.n_regionkey
                                   Inner Join: supplier.su_nationkey = nation.n_nationkey
                                     Projection: stock.s_i_id, stock.s_quantity, supplier.su_nationkey

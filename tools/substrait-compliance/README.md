@@ -7,8 +7,8 @@ accelerated datasets (Mode B). Mode A runs the suite's 22 plans over its own
 SF 0.01 data, or at any `--scale-factor` over tables the harness generates; CI
 runs SF 1. Mode B serves generated tables through `spiced`.
 
-This is a **DataFusion consumer baseline**. CI (every merge-queue entry,
-pushes, and nightly) is report-only on pass rate: it does not fail the
+This is a **DataFusion consumer baseline**. CI (pushes and
+twice a day) is report-only on pass rate: it does not fail the
 repository on a low pass rate. A harness or build crash still fails the
 job.
 
@@ -186,15 +186,11 @@ layout, then each layout against the default.
 
 ## CI
 
-`.github/workflows/substrait_compliance.yml` runs Mode A at SF 1 for every
-merge-queue entry on the `spiceai-macos-large` runners, and on push to
-trunk/release/feature branches, nightly, and on `workflow_dispatch` on the
-`spiceai-macos` runners; not on `pull_request`. The merge-queue run has no
-path filter: the consumer it measures moves with any DataFusion, arrow or
-fork-pin change in the workspace. Per-query FAIL/ERROR exit 0; a
+`.github/workflows/substrait_compliance.yml` runs Mode A at SF 1 on push to
+trunk/release/feature branches, twice a day, and on `workflow_dispatch`; not on
+pull requests or in the merge queue. Per-query FAIL/ERROR exit 0; a
 harness/build crash fails the job (no `continue-on-error`). Uploads the JSON
-and CSV reports as an artifact. The job is not in `REQUIRED_CHECKS`, so the
-queue does not wait on it. Do not gate merge on pass rate until a threshold
+and CSV reports as an artifact. Do not gate merge on pass rate until a threshold
 is set from this baseline.
 
 The same workflow runs Mode B nightly and on `workflow_dispatch`, one job per
