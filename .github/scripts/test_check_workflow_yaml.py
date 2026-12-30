@@ -625,7 +625,9 @@ class CheckCiRoleJobsTest(unittest.TestCase):
             consumer = "      - if: ${{ " + condition + " }}\n        run: tar -xf x.tar.zst\n"
             self.assertEqual(self.problems(steps + consumer), [], condition)
         cleanup = "      - if: always()\n        run: kill ${{ steps.setup-spiceio.outputs.pid }} || true\n"
-        self.assertEqual(self.problems(steps + cleanup), [])
+        self.assertEqual(len(self.problems(steps + cleanup)), 1)
+        explicit = cleanup.replace("        run:", "        shell: /bin/bash --noprofile --norc -p -e {0}\n        run:")
+        self.assertEqual(self.problems(steps + explicit), [])
         for consumer in (
             "if: always()\n        run: tar -xf x.tar.zst",
             "if: always()\n        shell: bash ./x {0}\n        run: kill ${{ steps.setup-spiceio.outputs.pid }} || true",

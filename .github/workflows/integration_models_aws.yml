@@ -205,4 +205,6 @@ jobs:
 
       - name: Kill spiceio
         if: always() && runner.os == 'macOS' && steps.setup-spiceio.outputs.pid != ''
+        # Always runs, even on failed verification. Ignore inherited shell defaults and BASH_ENV.
+        shell: /bin/bash --noprofile --norc -p -e {0}
         run: kill ${{ steps.setup-spiceio.outputs.pid }} || true

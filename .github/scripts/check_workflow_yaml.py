@@ -462,7 +462,8 @@ def _runs_after_failed_verification(steps: list[dict], verify: dict) -> bool:
                 ready.append(step["id"])
             continue
         if (
-            step.keys() <= {"name", "if", "run"}
+            step.keys() <= {"name", "if", "run", "shell"}
+            and step.get("shell") == "/bin/bash --noprofile --norc -p -e {0}"
             and _script(step).strip() == "kill ${{ steps.setup-spiceio.outputs.pid }} || true"
         ):
             continue
