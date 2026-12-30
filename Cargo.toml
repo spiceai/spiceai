@@ -617,7 +617,7 @@ inherits = "dev"
 lto = "off"
 
 [patch.crates-io]
-datafusion = { git = "https://github.com/spiceai/datafusion.git", rev = "35ec36f2a3d8c46c2aca90418cdb39e1c5479e92" } # branch: spiceai-56 (DataFusion 56.1.0-rc1)
+datafusion = { git = "https://github.com/spiceai/datafusion.git", rev = "35ec36f2a3d8c46c2aca90418cdb39e1c5479e92" } # branch: spiceai-56 (DataFusion 56.1.0)
 datafusion-catalog = { git = "https://github.com/spiceai/datafusion.git", rev = "35ec36f2a3d8c46c2aca90418cdb39e1c5479e92" }
 datafusion-catalog-listing = { git = "https://github.com/spiceai/datafusion.git", rev = "35ec36f2a3d8c46c2aca90418cdb39e1c5479e92" }
 datafusion-common = { git = "https://github.com/spiceai/datafusion.git", rev = "35ec36f2a3d8c46c2aca90418cdb39e1c5479e92" }
