@@ -1,5 +1,11 @@
+# Regression test: a comparison between a decimal column with a negative scale
+# (PostgreSQL `numeric(5, -2)`, Arrow `Decimal128(5, -2)`) and a literal,
+# evaluated by DataFusion over an acceleration, used to panic with "attempt to
+# divide by zero" in datafusion/expr-common/src/casts.rs, and the query failed
+# with "Query driver task ended unexpectedly". It passes since the Arrow 60 /
+# DataFusion 56.1 upgrade. Federated, PostgreSQL evaluates the filter.
 name: negative-scale-decimal-filter
-duration: 9s
+duration: 4s
 description: >
   A filter on a decimal column with a negative scale returns the rows
   PostgreSQL returns, when the column is accelerated into Cayenne.
@@ -25,5 +31,6 @@ steps:
   - source-exec: { src: "CREATE TABLE n (id int PRIMARY KEY, v numeric(5, -2)); INSERT INTO n VALUES (1, 12300), (2, -9999900), (3, NULL), (4, 0), (5, 9999900);" }
   - start: {}
   - query: SELECT count(*) AS n FROM n
+  # Fails on `cayenne`.
   - query: SELECT id FROM n WHERE v >= 0
   - query: SELECT id FROM n WHERE v < 100
