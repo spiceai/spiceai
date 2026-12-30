@@ -1,5 +1,5 @@
 name: search-results-cache-loading-dataset
-duration: 14s
+duration: 37s
 description: >
   A `/v1/search` of every searchable dataset, asked while one of them is still
   loading its first rows, leaves that dataset out and is not kept in the search

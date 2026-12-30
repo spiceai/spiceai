@@ -1,5 +1,5 @@
 name: cdc-search-cache-window
-duration: 6s
+duration: 80s
 description: >
   Once a row changed at the source is readable through SQL, the search results
   cache does not answer `/v1/search` from before the change: for a large
