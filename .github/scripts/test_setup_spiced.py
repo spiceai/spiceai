@@ -119,7 +119,15 @@ def evaluate(expression, context):
 FAKE_MC = """#!/usr/bin/env bash
 echo "mc $*" >> "$MC_LOG"
 case "$1" in
-  stat) grep -qxF -- "$2" "$MC_STORED" ;;
+  stat)
+    if [[ -n "$MC_FAIL_HASH" && "$2" == *"$MC_FAIL_HASH"* ]]; then
+      echo "mc: <ERROR> Unable to stat \\`$2\\`. $MC_FAILURE" >&2
+      exit 1
+    fi
+    if ! grep -qxF -- "$2" "$MC_STORED"; then
+      echo "mc: <ERROR> Unable to stat \\`$2\\`. Object does not exist." >&2
+      exit 1
+    fi ;;
   cp) grep -qxF -- "$2" "$MC_STORED" && : > "$3" ;;
 esac
 """
@@ -192,6 +200,7 @@ class SetupSpicedTest(unittest.TestCase):
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(self.dir),
             "RUNNER_TEMP": str(self.dir),
+            "GITHUB_ACTION_PATH": str(ACTION.parent),
             "GITHUB_OUTPUT": str(github_output),
             "GITHUB_ENV": str(github_env),
             "GITHUB_SERVER_URL": self.server,
@@ -228,6 +237,22 @@ class SetupSpicedTest(unittest.TestCase):
         self.assertEqual(found["SPICED_COMMIT"], self.trunk)
         self.assertIn(f"mc stat {self.key('', self.trunk)}", self.mc_log.read_text())
         self.assertNotIn("untrusted", self.mc_log.read_text())
+
+    def test_only_a_missing_object_allows_an_older_build(self):
+        self.stored.write_text(self.key("", self.trunk) + "\n")
+        for failure in ("503 Service Unavailable", "Access Denied.", "Object does not exist."):
+            with self.subTest(failure=failure):
+                proc, found = self.run_step("Find the latest built spiced commit", {
+                    "REF": "refs/heads/feature", "SOURCE_PREFIX": "", "MC_FAIL_HASH": self.feature,
+                    "MC_FAILURE": failure, "MC_CP_DELAY_SECONDS": "0", "MC_CP_ATTEMPTS": "2",
+                })
+                if failure == "Object does not exist.":
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(found, {"SPICED_COMMIT": self.trunk})
+                else:
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertNotIn("SPICED_COMMIT", found)
+                    self.assertIn(failure, proc.stdout + proc.stderr)
 
     def test_a_trunk_commit_is_read_at_trunks_keys_from_any_ref(self):
         for github_ref in (PULL_REQUEST, "refs/heads/feature", "refs/heads/trunk"):

@@ -96,6 +96,12 @@ class McCpTest(unittest.TestCase):
         for message in (
             UNAVAILABLE,
             RESET,
+            "mc: <ERROR> Get https://store/artifacts/blob: EOF",
+            "mc: <ERROR> Get https://store/artifacts/blob: EOF.",
+            "mc: <ERROR> dial tcp: lookup store: Temporary failure in name resolution",
+            "mc: <ERROR> dial tcp: lookup store: temporary failure in name resolution",
+            "mc: <ERROR> An error occurred (429 Too Many Requests)",
+            "mc: <ERROR> read tcp: broken pipe",
             SLOW_DOWN,
             INTERNAL_ERROR,
             SERVICE_UNAVAILABLE,
@@ -109,6 +115,22 @@ class McCpTest(unittest.TestCase):
                 self.assertEqual(calls, [CALL, CALL])
                 self.assertIn("attempt 1 of 4", proc.stdout)
 
+    def test_stat_retries_a_disconnect_but_passes_a_cache_miss_back_to_the_caller(self):
+        status, calls = self.run_cp([(1, RESET), (0, "object present")], args=("--stat", SOURCE))
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        self.assertEqual(calls, [f"stat {SOURCE}"] * 2)
+        missing = f"mc: <ERROR> Unable to stat `{SOURCE}`. Object does not exist."
+        status, calls = self.run_cp([(1, missing)], args=("--stat", SOURCE))
+        self.assertEqual(status.returncode, 3)
+        self.assertEqual(calls, [f"stat {SOURCE}"])
+        self.assertNotIn("::error::", status.stdout)
+
+    def test_an_ambiguous_stat_failure_is_not_a_miss(self):
+        message = f"mc: <ERROR> Unable to stat `{SOURCE}`. Access Denied. Object does not exist."
+        status, calls = self.run_cp([(1, message)], args=("--stat", SOURCE))
+        self.assertEqual(status.returncode, 1)
+        self.assertEqual(calls, [f"stat {SOURCE}"])
+
     def test_gives_up_after_the_attempt_budget(self):
         proc, calls = self.run_cp([(1, UNAVAILABLE)] * 3, MC_CP_ATTEMPTS="3")
         self.assertEqual(proc.returncode, 1)
@@ -116,7 +138,8 @@ class McCpTest(unittest.TestCase):
         self.assertIn("failed 3 times with an object store or network error", proc.stdout)
 
     def test_does_not_retry_other_errors(self):
-        for message in (MISSING, DENIED, EXPIRED, MISSING_503_KEY):
+        for message in (MISSING, DENIED, EXPIRED, MISSING_503_KEY,
+                        "mc: <ERROR> Failed to copy `broken pipe.zip`. Object does not exist."):
             with self.subTest(message=message):
                 proc, calls = self.run_cp([(1, message), (0, COPIED)])
                 self.assertEqual(proc.returncode, 1)
