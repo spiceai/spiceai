@@ -26,12 +26,13 @@ limitations under the License.
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::ops::{Deref, DerefMut};
+use std::future::poll_fn;
 use std::panic::Location;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{
@@ -100,48 +101,52 @@ impl Holders {
         let start = Instant::now();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut fut = pin!(fut);
-        let guard = if let Ok(g) = tokio::time::timeout(SLOW, &mut fut).await {
-            g
-        } else {
-            self.waiting.lock().insert(
-                id,
-                Holder {
-                    site,
-                    mode,
-                    since: start,
-                },
-            );
-            let _wait_mark = WaitMark {
-                holders: Arc::clone(&self),
-                id,
-            };
-            let now = Instant::now();
-            let holders = Self::describe(&self.held.lock(), now);
-            let waiters = Self::describe(&self.waiting.lock(), now);
-            tracing::warn!(
-                "lock_trace: {} '{}' {} at {}:{} waiting >{}ms; holders: {}; waiters: {}",
-                self.kind,
-                self.label(),
+        if let Poll::Ready(g) = poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await {
+            return self.register(id, site, mode, g);
+        }
+        if let Ok(g) = tokio::time::timeout(SLOW, &mut fut).await {
+            return self.register(id, site, mode, g);
+        }
+        self.waiting.lock().insert(
+            id,
+            Holder {
+                site,
                 mode,
-                site.file(),
-                site.line(),
-                SLOW.as_millis(),
-                holders,
-                waiters
-            );
-            let g = fut.await;
-            tracing::warn!(
-                "lock_trace: {} '{}' {} at {}:{} acquired after {}ms",
-                self.kind,
-                self.label(),
-                mode,
-                site.file(),
-                site.line(),
-                start.elapsed().as_millis()
-            );
-            g
+                since: start,
+            },
+        );
+        let wait_mark = WaitMark {
+            holders: Arc::clone(&self),
+            id,
         };
-        self.register(id, site, mode, guard)
+        let now = Instant::now();
+        let holders = Self::describe(&self.held.lock(), now);
+        let waiters = Self::describe(&self.waiting.lock(), now);
+        tracing::warn!(
+            "lock_trace: {} '{}' {} at {}:{} waiting >{}ms; holders: {}; waiters: {}",
+            self.kind,
+            self.label(),
+            mode,
+            site.file(),
+            site.line(),
+            SLOW.as_millis(),
+            holders,
+            waiters
+        );
+        let g = fut.await;
+        drop(wait_mark);
+        let waited = start.elapsed();
+        let tracked = Arc::clone(&self).register(id, site, mode, g);
+        tracing::warn!(
+            "lock_trace: {} '{}' {} at {}:{} acquired after {}ms",
+            self.kind,
+            self.label(),
+            mode,
+            site.file(),
+            site.line(),
+            waited.as_millis()
+        );
+        tracked
     }
 
     fn register<G>(
@@ -160,7 +165,7 @@ impl Holders {
             },
         );
         Tracked {
-            guard,
+            guard: Some(guard),
             holders: self,
             id,
         }
@@ -180,14 +185,16 @@ impl Drop for WaitMark {
 
 /// A lock guard that records its holder's call site until dropped.
 pub struct Tracked<G> {
-    guard: G,
+    guard: Option<G>,
     holders: Arc<Holders>,
     id: u64,
 }
 
 impl<G> Drop for Tracked<G> {
     fn drop(&mut self) {
-        let Some(h) = self.holders.held.lock().remove(&self.id) else {
+        let holder = self.holders.held.lock().remove(&self.id);
+        drop(self.guard.take());
+        let Some(h) = holder else {
             return;
         };
         let held = h.since.elapsed();
@@ -202,19 +209,6 @@ impl<G> Drop for Tracked<G> {
                 held.as_millis()
             );
         }
-    }
-}
-
-impl<G: Deref> Deref for Tracked<G> {
-    type Target = G::Target;
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl<G: DerefMut> DerefMut for Tracked<G> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
     }
 }
 
@@ -346,10 +340,54 @@ impl TracedRwLock {
     ///
     /// Returns the inner error when the lock is held.
     #[track_caller]
+    pub fn try_read_owned(self: Arc<Self>) -> Result<TrackedOwnedReadGuard, TryLockError> {
+        let site = Location::caller();
+        let g = Arc::clone(&self.inner).try_read_owned()?;
+        let id = self.holders.next.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::clone(&self.holders).register(id, site, "read", g))
+    }
+
+    /// # Errors
+    ///
+    /// Returns the inner error when the lock is held.
+    #[track_caller]
     pub fn try_write(&self) -> Result<TrackedWriteGuard<'_>, TryLockError> {
         let site = Location::caller();
         let g = self.inner.try_write()?;
         let id = self.holders.next.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::clone(&self.holders).register(id, site, "write", g))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_wait_names_the_holder() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let fence = Arc::new(TracedRwLock::new("listing_fence"));
+        fence.set_label("t (id)");
+        let held = Arc::clone(&fence).write_owned().await;
+        let waiter = tokio::spawn({
+            let fence = Arc::clone(&fence);
+            async move {
+                let started = Instant::now();
+                let _g = fence.read().await;
+                started.elapsed()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(fence.holders.held.lock().len(), 1);
+        assert_eq!(fence.holders.waiting.lock().len(), 1);
+        drop(held);
+        let waited = waiter.await.expect("waiter finishes");
+        assert!(waited >= Duration::from_millis(1_400), "waited {waited:?}");
+        assert!(fence.holders.held.lock().is_empty());
+        assert!(fence.holders.waiting.lock().is_empty());
+        let fast = fence.try_write().expect("free after both release");
+        assert_eq!(fence.holders.held.lock().len(), 1);
+        drop(fast);
+        assert!(fence.holders.held.lock().is_empty());
     }
 }
