@@ -720,18 +720,56 @@ const POSTGRES_SCALAR_FUNCTIONS: &[&str] = &[
     "upper",
 ];
 
+/// The `date_part` fields whose value `PostgreSQL` and `DataFusion` agree on.
+/// `second` and `millisecond` are absent: `PostgreSQL` keeps their fraction,
+/// which `DataFusion` drops.
+const POSTGRES_DATE_PART_FIELDS: &[&str] = &[
+    "year",
+    "isoyear",
+    "quarter",
+    "month",
+    "week",
+    "day",
+    "doy",
+    "dow",
+    "isodow",
+    "hour",
+    "minute",
+    "microsecond",
+    "epoch",
+];
+
 /// Whether this scalar call can be handed to `PostgreSQL`: one of
 /// [`POSTGRES_SCALAR_FUNCTIONS`] or [`POSTGRES_PUSHABLE_ARRAY_FUNCTIONS`], with
-/// arguments `PostgreSQL` has a signature for. It has no `date_bin` without an
-/// origin, and no two-argument `trunc` or `log` over `double precision`.
+/// arguments it evaluates alike.
+///
+/// * `date_bin` needs an origin there.
+/// * Two-argument `log` and `trunc` have no `double precision` form.
+/// * `round` to a number of digits rounds a float in decimal: `round(0.285, 2)`
+///   is `0.29`, and `0.28` in `DataFusion`.
+/// * `to_hex` of a negative `integer` has 8 digits, and 16 in `DataFusion`.
 fn postgres_can_translate(
     call: &datafusion::logical_expr::expr::ScalarFunction,
-    _scope: Option<&DFSchema>,
+    scope: Option<&DFSchema>,
 ) -> bool {
-    match call.func.name() {
-        "date_bin" => call.args.len() == 3,
-        "trunc" | "log" => call.args.len() == 1,
-        name => {
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    let operand_is = |operand: &Expr, accepts: fn(&DataType) -> bool| {
+        operand
+            .get_type(scope)
+            .is_ok_and(|data_type| accepts(&data_type))
+    };
+    match (call.func.name(), call.args.as_slice()) {
+        ("date_bin", args) => args.len() == 3,
+        ("date_part", [Expr::Literal(field, _), _]) => field
+            .try_as_str()
+            .flatten()
+            .is_some_and(|field| names_one_of(field, POSTGRES_DATE_PART_FIELDS)),
+        ("log", args) => args.len() == 1,
+        ("round" | "trunc", [value, _digits]) => operand_is(value, |data_type| {
+            data_type.is_decimal() || data_type.is_integer()
+        }),
+        ("to_hex", [value]) => operand_is(value, |data_type| *data_type == DataType::Int64),
+        (name, _) => {
             names_one_of(name, POSTGRES_SCALAR_FUNCTIONS)
                 || names_one_of(name, POSTGRES_PUSHABLE_ARRAY_FUNCTIONS)
         }
@@ -777,10 +815,13 @@ const POSTGRES_AGGREGATES: &[&str] = &[
     "var_pop",
 ];
 
+/// Whether this aggregate call can be handed to `PostgreSQL`: one of
+/// [`POSTGRES_AGGREGATES`], and not `count(a, b)`, which it does not have.
 fn postgres_can_translate_aggregate(
     call: &datafusion::logical_expr::expr::AggregateFunction,
 ) -> bool {
-    names_one_of(call.func.name(), POSTGRES_AGGREGATES)
+    let name = call.func.name();
+    names_one_of(name, POSTGRES_AGGREGATES) && (name != "count" || call.params.args.len() <= 1)
 }
 
 /// Whether this window call can be handed to `PostgreSQL`, which has every
@@ -1843,7 +1884,9 @@ mod tests {
             date_bin, date_part, to_char, to_date, to_timestamp, to_unixtime,
         };
         use datafusion::functions::encoding::expr_fn::encode;
-        use datafusion::functions::expr_fn::{btrim, concat, signum, substr, trunc, upper};
+        use datafusion::functions::expr_fn::{
+            btrim, concat, round, signum, substr, to_hex, trunc, upper,
+        };
         use datafusion::functions::regex::expr_fn::{regexp_like, regexp_replace};
         use datafusion::functions_aggregate::expr_fn::{approx_distinct, first_value, median, sum};
         use datafusion::functions_aggregate::first_last::first_value_udaf;
@@ -1858,6 +1901,7 @@ mod tests {
             )
         };
         let quarter_hour = || lit(ScalarValue::new_interval_mdn(0, 0, 900_000_000_000));
+        let float = cast(col("start"), DataType::Float64);
         let regex = |op| binary_expr(col("s"), op, lit(r"\bfoo\b"));
 
         for refused in [
@@ -1868,7 +1912,12 @@ mod tests {
             concat(vec![col("s"), lit("-")]),
             encode(col("s"), lit("hex")),
             signum(col("start")),
-            trunc(vec![col("start"), lit(1)]),
+            trunc(vec![float.clone(), lit(1)]),
+            round(vec![float.clone(), lit(2)]),
+            date_part(lit("second"), stamp()),
+            to_hex(cast(col("start"), DataType::Int32)),
+            date_part(lit("year"), stamp()) / lit(4),
+            date_part(lit("year"), stamp()) % lit(4),
             datafusion::functions::datetime::date_bin().call(vec![quarter_hour(), stamp()]),
             regexp_like(col("s"), lit(r"\bfoo\b"), None),
             regexp_replace(col("s"), lit("(l+)"), lit("<$1>"), None),
@@ -1887,8 +1936,14 @@ mod tests {
             btrim(vec![col("s")]),
             substr(col("s"), lit(2)),
             trunc(vec![col("start")]),
-            date_part(lit("year"), stamp()),
+            date_part(lit("YEAR"), stamp()),
+            to_hex(col("start")),
             date_bin(quarter_hour(), stamp(), stamp()),
+            round(vec![float.clone()]),
+            round(vec![
+                cast(col("start"), DataType::Decimal128(12, 3)),
+                lit(2),
+            ]),
             col("s").like(lit("%a%")),
         ] {
             assert!(
@@ -1901,6 +1956,7 @@ mod tests {
             median(col("i")),
             approx_distinct(col("i")),
             first_value(col("i"), vec![]),
+            datafusion::functions_aggregate::count::count_udaf().call(vec![col("i"), col("g")]),
         ] {
             assert!(
                 !pushes(&plan_aggregating(refused.clone()), &support),
@@ -1915,17 +1971,16 @@ mod tests {
         );
     }
 
+    /// A misspelled name would silently cost its function the pushdown.
     #[test]
     fn every_function_postgres_is_given_is_a_datafusion_function() {
         let context = datafusion::prelude::SessionContext::new();
         let state = context.state();
         for name in super::POSTGRES_SCALAR_FUNCTIONS {
-            let known = state.scalar_functions().get(*name);
-            assert_eq!(known.map(|udf| udf.name()), Some(*name));
+            assert!(state.scalar_functions().contains_key(*name), "{name}");
         }
         for name in super::POSTGRES_AGGREGATES {
-            let known = state.aggregate_functions().get(*name);
-            assert_eq!(known.map(|udf| udf.name()), Some(*name));
+            assert!(state.aggregate_functions().contains_key(*name), "{name}");
         }
     }
 

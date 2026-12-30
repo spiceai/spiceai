@@ -35,7 +35,7 @@ SELECT id, regexp_like(s, 'a.b') FROM t;
 
 -- oracle-sql: SELECT id, regexp_replace(s, '(o+)', '<\1>') FROM t
 -- keeps federated: regexp_replace
-SELECT id, regexp_replace(s, '(o+)', '<${1}>') FROM t;
+SELECT id, regexp_replace(s, '(o+)', '<$1>') FROM t;
 
 -- oracle-sql: SELECT id, encode(convert_to(s, 'UTF8'), 'hex') FROM t
 -- keeps federated: encode
@@ -57,9 +57,31 @@ SELECT id, signum(f) FROM t;
 -- keeps federated: trunc
 SELECT id, trunc(f, 1) FROM t;
 
+-- PostgreSQL rounds a float in decimal, to 0.29. The float nearest 0.285 is below it.
+-- oracle-sql: SELECT id, CAST(0.28 AS double precision) FROM t WHERE id = 5
+-- keeps federated: round
+SELECT id, round(f, 2) FROM t WHERE id = 5;
+
 -- oracle-sql: SELECT id, date_bin('15 minutes', ts, timestamp '1970-01-01') FROM t
 -- keeps federated: date_bin
 SELECT id, date_bin(INTERVAL '15 minutes', ts) FROM t;
+
+-- PostgreSQL's date_part keeps the fraction of a second, and is not an integer.
+-- oracle-sql: SELECT id FROM t WHERE floor(date_part('second', ts)) = 56
+-- keeps federated: date_part
+SELECT id FROM t WHERE date_part('second', ts) = 56;
+
+-- oracle-sql: SELECT id FROM t WHERE floor(date_part('year', ts) / 4) * 4 = date_part('year', ts)
+-- keeps federated: date_part
+SELECT id FROM t WHERE date_part('year', ts) / 4 * 4 = date_part('year', ts);
+
+-- oracle-sql: SELECT id, to_hex(CAST(-id AS bigint)) FROM t
+-- keeps federated: to_hex
+SELECT id, to_hex(-id) FROM t;
+
+-- oracle-sql: SELECT count(*) FROM t WHERE i IS NOT NULL AND s IS NOT NULL
+-- keeps federated: count
+SELECT count(i, s) FROM t;
 
 -- PostgreSQL has none of these aggregates.
 -- oracle-sql: SELECT "Grp", count(DISTINCT i) FROM t GROUP BY "Grp"
@@ -80,6 +102,9 @@ SELECT date_trunc('month', ts) AS m, count(*), sum(i) FROM t GROUP BY date_trunc
 
 -- sends federated: date_part
 SELECT id, date_part('year', ts) FROM t;
+
+-- sends federated: to_hex
+SELECT id, to_hex(i) FROM t;
 
 -- sends federated: upper
 SELECT id FROM t WHERE upper(s) = 'FOO';
