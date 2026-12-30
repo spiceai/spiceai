@@ -325,7 +325,8 @@ impl CayenneJsonKeyRewrite {
         .with_projection(Some(new_projection))
         .with_filters(scan.filters.clone())
         .with_fetch(scan.fetch)
-        .with_statistics_requests(scan.statistics_requests.clone())
+        .with_skip(scan.skip)
+        .with_statistics_requests((*scan.statistics_requests).clone())
         .build()?;
         let input = replace_scan(&projection.input, LogicalPlan::TableScan(new_scan))?;
         let rewritten = Projection::try_new(exprs, Arc::new(input))?;
@@ -347,10 +348,6 @@ impl OptimizerRule for CayenneJsonKeyRewrite {
         None
     }
 
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -366,6 +363,7 @@ impl OptimizerRule for CayenneJsonKeyRewrite {
             return Ok(Transformed::no(plan));
         }
         plan.transform_up_with_subqueries(|node| self.rewrite_projection(node))?
+            .transform_data(|plan| plan.transform_up_with_subqueries(filter_on_dictionaries))?
             .transform_data(|plan| {
                 plan.transform_up_with_subqueries(|node| self.group_on_dictionaries(node))
             })
@@ -651,7 +649,8 @@ impl CayenneJsonKeyRewrite {
         .with_projection(Some(new_projection))
         .with_filters(scan.filters.clone())
         .with_fetch(scan.fetch)
-        .with_statistics_requests(scan.statistics_requests.clone())
+        .with_skip(scan.skip)
+        .with_statistics_requests((*scan.statistics_requests).clone())
         .build() else {
             return Ok(None);
         };
@@ -991,6 +990,75 @@ fn grouped_on_dictionaries(aggregate: &Aggregate) -> Option<LogicalPlan> {
     same.then_some(LogicalPlan::Projection(restored))
 }
 
+/// `plan` filtering a scan's dictionary answer columns directly, when it is a
+/// filter over a projection that casts them to the function's type.
+///
+/// `DataFusion` keeps a filter above the projection its leaf-expression
+/// extraction made, so the filter would compare a string cast from the
+/// dictionary for every row. Below it, the predicate reads the cast itself, which
+/// `DataFusion` then folds into a comparison with the dictionary's values. Only a
+/// predicate reading plain columns and such casts moves, so it computes nothing
+/// the projection computed for it.
+fn filter_on_dictionaries(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Filter(filter) = &plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let LogicalPlan::Projection(projection) = filter.input.as_ref() else {
+        return Ok(Transformed::no(plan));
+    };
+    if scan_below(&projection.input).is_none() {
+        return Ok(Transformed::no(plan));
+    }
+    let dictionaries = dictionary_answer_columns(&projection.input);
+    let projected = |column: &datafusion::common::Column| {
+        let index = projection.schema.maybe_index_of_column(column)?;
+        Some(projection.expr[index].clone().unalias())
+    };
+    let casts_a_dictionary = |expr: &Expr| {
+        let Expr::Cast(Cast { expr, field }) = expr else {
+            return false;
+        };
+        let Expr::Column(column) = expr.as_ref() else {
+            return false;
+        };
+        dictionaries
+            .iter()
+            .any(|key| key.name() == column.name && key.value_type() == field.data_type())
+    };
+    let mut reads_a_dictionary = false;
+    for column in filter.predicate.column_refs() {
+        match projected(column) {
+            Some(Expr::Column(_)) => {}
+            Some(expr) if casts_a_dictionary(&expr) => reads_a_dictionary = true,
+            _ => return Ok(Transformed::no(plan)),
+        }
+    }
+    if !reads_a_dictionary || filter.predicate.is_volatile() {
+        return Ok(Transformed::no(plan));
+    }
+    let predicate = filter
+        .predicate
+        .clone()
+        .transform_up(|expr| {
+            Ok(match &expr {
+                Expr::Column(column) => {
+                    projected(column).map_or(Transformed::no(expr), Transformed::yes)
+                }
+                _ => Transformed::no(expr),
+            })
+        })?
+        .data;
+    let filtered = Filter::try_new(predicate, Arc::clone(&projection.input))?;
+    let moved = Projection::try_new(
+        projection.expr.clone(),
+        Arc::new(LogicalPlan::Filter(filtered)),
+    )?;
+    if !same_fields(projection, &moved) {
+        return Ok(Transformed::no(plan));
+    }
+    Ok(Transformed::yes(LogicalPlan::Projection(moved)))
+}
+
 /// The answer columns `plan` reads as dictionaries: those of the rewritten scan
 /// under it, through projections and filters.
 fn dictionary_answer_columns(plan: &LogicalPlan) -> Vec<JsonKeyColumn> {
@@ -1206,12 +1274,12 @@ impl TableProvider for JsonKeyScanTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let args = ScanArgs::default()
-            .with_projection(projection.map(Vec::as_slice))
+            .with_projection(projection)
             .with_filters(Some(filters))
             .with_limit(limit);
         Ok(self.scan_with_args(state, args).await?.into_inner())

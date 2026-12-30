@@ -398,6 +398,10 @@ impl Debug for JsonTreeTableFunc {
 }
 
 impl TableFunctionImpl for JsonTreeTableFunc {
+    fn volatility(&self) -> Volatility {
+        Volatility::Immutable
+    }
+
     /// Walks the JSON of each row of a `LATERAL` input, as in
     /// `FROM docs d CROSS JOIN LATERAL json_tree(d.body)`. A NULL document gives no rows.
     fn bind_with_input(
@@ -511,7 +515,7 @@ impl TableProvider for JsonTreeTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -523,7 +527,7 @@ impl TableProvider for JsonTreeTable {
         let src = MemorySourceConfig::try_new(
             &[vec![batch]],
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?;
         Ok(Arc::new(DataSourceExec::new(Arc::new(src))))
     }

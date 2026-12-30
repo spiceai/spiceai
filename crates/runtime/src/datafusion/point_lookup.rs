@@ -243,7 +243,8 @@ pub(super) async fn create_physical_plan_by_phase(
 pub(crate) enum Optimized {
     /// Still a point lookup: planned with the physical rules in [`SKIPPABLE_RULES`] skipped.
     Lookup(LogicalPlan),
-    /// Taken out of the lookup shape by analysis, and optimized with every rule: planned in full.
+    /// Taken out of the lookup shape by analysis, or by a predicate that folds to a constant, and
+    /// optimized with every rule: planned in full.
     Full(LogicalPlan),
 }
 
@@ -279,7 +280,10 @@ pub(crate) fn optimize_lean(
     });
     session.config_mut().options_mut().optimizer.max_passes = max_passes;
     let optimized = optimized?;
-    if has_constant_predicate(&optimized) || limit_can_reach_scan(&optimized) {
+    if folds_to_a_constant(&optimized) {
+        return session.optimize(plan).map(Optimized::Full);
+    }
+    if limit_can_reach_scan(&optimized) {
         return session.optimize(&optimized).map(Optimized::Lookup);
     }
     Ok(Optimized::Lookup(optimized))
@@ -346,11 +350,12 @@ fn limit_can_reach_scan(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// Whether a filter in `plan` still holds a boolean or null constant. The next pass's expression
-/// simplification folds it — `id = 5 AND false` to `false` — and `eliminate_filter` then removes
-/// the filter or turns it into an empty relation. A filter on a boolean column compared with a
+/// Whether a filter in `plan` still holds a boolean or null constant, or has already become an
+/// empty relation. The next pass's expression simplification folds the constant — `id = 5 AND
+/// false` to `false` — `eliminate_filter` then removes the filter or turns it into an empty
+/// relation, and an empty relation takes the nodes above it with it. A filter on a boolean column compared with a
 /// literal also counts; it pays for a pass it did not need rather than risk skipping one.
-fn has_constant_predicate(plan: &LogicalPlan) -> bool {
+fn folds_to_a_constant(plan: &LogicalPlan) -> bool {
     fn holds_constant(predicate: &Expr) -> bool {
         predicate
             .exists(|expr| {
@@ -363,6 +368,7 @@ fn has_constant_predicate(plan: &LogicalPlan) -> bool {
         Ok(match node {
             LogicalPlan::Filter(filter) => holds_constant(&filter.predicate),
             LogicalPlan::TableScan(scan) => scan.filters.iter().any(holds_constant),
+            LogicalPlan::EmptyRelation(_) => true,
             _ => false,
         })
     })
@@ -848,14 +854,6 @@ impl OptimizerRule for SkippableOptimizerRule {
         }
     }
 
-    #[expect(
-        deprecated,
-        reason = "a wrapper forwards every trait method to the rule it wraps"
-    )]
-    fn supports_rewrite(&self) -> bool {
-        self.0.supports_rewrite()
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -957,7 +955,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[datafusion::logical_expr::Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -990,7 +988,7 @@ mod tests {
         async fn scan(
             &self,
             _state: &dyn datafusion::catalog::Session,
-            _projection: Option<&Vec<usize>>,
+            _projection: Option<&[usize]>,
             _filters: &[datafusion::logical_expr::Expr],
             _limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {

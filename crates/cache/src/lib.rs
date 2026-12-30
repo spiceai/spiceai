@@ -1504,7 +1504,7 @@ impl QueryResultsCacheProvider {
             }
             LogicalPlan::Explain { .. }
             | LogicalPlan::Analyze { .. }
-            | LogicalPlan::DescribeTable { .. }
+            | LogicalPlan::Show(_)
             | LogicalPlan::Ddl(..)
             | LogicalPlan::Dml(..)
             | LogicalPlan::Copy { .. }
@@ -2589,7 +2589,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[datafusion::logical_expr::Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
