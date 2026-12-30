@@ -1,11 +1,12 @@
 name: iceberg-catalog-unanswered
-duration: 62s
+duration: 125s
 description: >
   An Iceberg catalog service that accepts one request and never answers it does
   not keep the catalog from loading: Spice gives up on that request and asks
   again, and the tables appear without a restart. A second catalog, whose
   service answers every request, loads meanwhile. A mock server stands in for
-  both services.
+  both services. A query whose request gets no answer fails, and the next one
+  answers.
 
 sources:
   api: { kind: mock-http }
@@ -14,6 +15,7 @@ spicepod:
   version: v1
   kind: Spicepod
   name: iceberg-catalog-unanswered
+  runtime: { caching: { sql_results: { enabled: false } } }
   catalogs:
     - { from: 'iceberg:${sources.api.url}/stalls/v1/namespaces', name: stalls, params: { iceberg_token: test } }
     - { from: 'iceberg:${sources.api.url}/answers/v1/namespaces', name: answers, params: { iceberg_token: test } }
@@ -80,3 +82,20 @@ steps:
   - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'stalls' AND table_schema = 'sales'
     expect: { rows: [[late_orders]] }
     eventually: 150s
+
+  # A query that gets no answer from the service fails, and the next one answers.
+  - query: SELECT id FROM stalls.sales.late_orders
+    expect-empty: true
+  - source-exec:
+      api:
+        - |
+          path: /stalls/v1/namespaces/sales/tables/late_orders
+          times: 1
+          delay-ms: 3600000
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"metadata-location":"s3://warehouse/sales/late_orders/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555552","location":"s3://warehouse/sales/late_orders","last-sequence-number":0,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"snapshots":[],"refs":{},"snapshot-log":[],"metadata-log":[]},"config":{}}'
+  - query: SELECT id FROM stalls.sales.late_orders
+    expect-error: Failed to execute http request
+  - query: SELECT id FROM stalls.sales.late_orders
+    expect-empty: true

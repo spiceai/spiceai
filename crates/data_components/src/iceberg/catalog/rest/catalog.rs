@@ -28,12 +28,28 @@ use iceberg_catalog_rest::RestCatalog as IcebergRestCatalog;
 #[derive(Debug)]
 pub struct RestCatalog {
     inner: IcebergRestCatalog,
+    writes: Option<IcebergRestCatalog>,
 }
 
 impl RestCatalog {
     #[must_use]
     pub fn new(inner: IcebergRestCatalog) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            writes: None,
+        }
+    }
+
+    /// Sends every request that changes the catalog through `writes`, such as a client with
+    /// other time limits.
+    #[must_use]
+    pub fn with_writes_through(mut self, writes: IcebergRestCatalog) -> Self {
+        self.writes = Some(writes);
+        self
+    }
+
+    fn writes(&self) -> &IcebergRestCatalog {
+        self.writes.as_ref().unwrap_or(&self.inner)
     }
 }
 
@@ -45,7 +61,7 @@ impl Catalog for RestCatalog {
         table: &TableIdent,
         metadata_location: String,
     ) -> IcebergResult<Table> {
-        self.inner.register_table(table, metadata_location).await
+        self.writes().register_table(table, metadata_location).await
     }
 
     /// List namespaces inside the catalog.
@@ -62,7 +78,7 @@ impl Catalog for RestCatalog {
         namespace: &NamespaceIdent,
         properties: HashMap<String, String>,
     ) -> IcebergResult<Namespace> {
-        self.inner.create_namespace(namespace, properties).await
+        self.writes().create_namespace(namespace, properties).await
     }
 
     /// Get a namespace information from the catalog.
@@ -85,12 +101,12 @@ impl Catalog for RestCatalog {
         namespace: &NamespaceIdent,
         properties: HashMap<String, String>,
     ) -> IcebergResult<()> {
-        self.inner.update_namespace(namespace, properties).await
+        self.writes().update_namespace(namespace, properties).await
     }
 
     /// Drop a namespace from the catalog.
     async fn drop_namespace(&self, namespace: &NamespaceIdent) -> IcebergResult<()> {
-        self.inner.drop_namespace(namespace).await
+        self.writes().drop_namespace(namespace).await
     }
 
     /// List tables from namespace.
@@ -104,7 +120,7 @@ impl Catalog for RestCatalog {
         namespace: &NamespaceIdent,
         creation: TableCreation,
     ) -> IcebergResult<Table> {
-        self.inner.create_table(namespace, creation).await
+        self.writes().create_table(namespace, creation).await
     }
 
     /// Load table from the catalog.
@@ -114,12 +130,12 @@ impl Catalog for RestCatalog {
 
     /// Drop a table from the catalog.
     async fn drop_table(&self, table: &TableIdent) -> IcebergResult<()> {
-        self.inner.drop_table(table).await
+        self.writes().drop_table(table).await
     }
 
     /// Drop a table from the catalog and delete the underlying table data.
     async fn purge_table(&self, table: &TableIdent) -> IcebergResult<()> {
-        self.inner.purge_table(table).await
+        self.writes().purge_table(table).await
     }
 
     /// Check if a table exists in the catalog.
@@ -129,12 +145,89 @@ impl Catalog for RestCatalog {
 
     /// Rename a table in the catalog.
     async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> IcebergResult<()> {
-        self.inner.rename_table(src, dest).await
+        self.writes().rename_table(src, dest).await
     }
 
     /// Update a table to the catalog.
     async fn update_table(&self, commit: TableCommit) -> IcebergResult<Table> {
-        self.inner.update_table(commit).await
+        self.writes().update_table(commit).await
+    }
+}
+
+#[cfg(test)]
+mod request_time_limits {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use iceberg::{Catalog as _, CatalogBuilder, NamespaceIdent};
+    use iceberg_catalog_rest::RestCatalogBuilder;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::RestCatalog;
+
+    const READ_LIMIT: Duration = Duration::from_millis(500);
+    const SLOW_ANSWER: Duration = Duration::from_secs(2);
+
+    /// A service that answers `GET /v1/config` at once, and lists and drops namespaces slowly.
+    async fn slow_service() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "defaults": {},
+                "overrides": {},
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "namespaces": [["db"]] }))
+                    .set_delay(SLOW_ANSWER),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/namespaces/db"))
+            .respond_with(ResponseTemplate::new(204).set_delay(SLOW_ANSWER))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_slow_read_is_given_up_and_a_slow_write_is_waited_for() {
+        let server = slow_service().await;
+        let props = HashMap::from([("uri".to_string(), server.uri())]);
+        let limited = reqwest::Client::builder()
+            .read_timeout(READ_LIMIT)
+            .build()
+            .expect("the client is configured");
+        let reads = RestCatalogBuilder::default()
+            .with_client(limited)
+            .load("rest", props.clone())
+            .await
+            .expect("the REST catalog for reads is configured");
+        let writes = RestCatalogBuilder::default()
+            .load("rest", props)
+            .await
+            .expect("the REST catalog for writes is configured");
+        let catalog = RestCatalog::new(reads).with_writes_through(writes);
+
+        let error = catalog
+            .list_namespaces(None)
+            .await
+            .expect_err("a read past the limit fails");
+        assert!(
+            error.to_string().contains("error sending request for url"),
+            "expected the request to be given up, got: {error}"
+        );
+        catalog
+            .drop_namespace(&NamespaceIdent::new("db".to_string()))
+            .await
+            .expect("a write past the limit is waited for");
     }
 }
 

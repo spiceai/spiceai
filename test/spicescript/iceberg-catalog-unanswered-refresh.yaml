@@ -84,3 +84,4 @@ steps:
   - query: *tables
     expect: { rows: [[added], [later], [orders]] }
     eventually: 210s
+  - assert-log: { contains: ["Failed to refresh catalog 'ice'.*/v1/namespaces"] }

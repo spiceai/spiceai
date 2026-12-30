@@ -399,10 +399,19 @@ impl IcebergSchemaProvider {
         table_wrapper: Option<&CatalogTableWrapper>,
         previous: Option<&dyn SchemaProvider>,
     ) -> Result<(HashMap<String, Arc<dyn TableProvider>>, Loads)> {
-        let table_names: Vec<_> = client
-            .list_tables(namespace)
-            .await
-            .map_err(handle_iceberg_error)?
+        // A listing takes a permit too: the time limit of a request also runs while it waits for
+        // the service to get to it, behind the listings of the other namespaces.
+        let listing = {
+            let _permit = load_semaphore
+                .acquire()
+                .await
+                .map_err(|e| Error::SemaphoreError { source: e })?;
+            client
+                .list_tables(namespace)
+                .await
+                .map_err(handle_iceberg_error)?
+        };
+        let table_names: Vec<_> = listing
             .into_iter()
             // Iceberg matches against the fully qualified `TableIdent`, not
             // `"{schema}.{table}"` -- both halves of the selector see that name.
