@@ -162,6 +162,11 @@ steps:
   - spice-exec: UPDATE zoned SET mark = 1 WHERE date_trunc('day', ts AT TIME ZONE 'America/New_York') = TIMESTAMP '2026-03-08 00:00:00'
   - source-query: { src: "SELECT min(id), max(id), count(*) FROM zoned WHERE mark = 1" }
     expect: { rows: [['58', '95', '38']] }
+  # The scan takes the filters whole, so the repeated `abs(id)` is not computed below them under a name
+  # PostgreSQL does not have.
+  - explain: UPDATE zoned SET mark = 2 WHERE abs(id) >= 10 AND abs(id) < 20
+    contains: ['full_filters=[abs(zoned.id) >= Int32(10), abs(zoned.id) < Int32(20)]']
+    omits: ['Filter:', __common_expr]
   # The filter repeats an expression.
   - spice-exec: >-
       DELETE FROM zoned WHERE extract(hour FROM ts AT TIME ZONE 'Asia/Seoul') = 0
