@@ -65,10 +65,11 @@ spicepod:
     - from: imap:ann@example.com
       name: mail_loaded
       params: *mail
-      acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
+      acceleration: &loaded { enabled: true, engine: cayenne, refresh_mode: full }
     - from: imap:ann@example.com
       name: mail_with_files
       params: { <<: *mail, imap_mailbox: Files }
+      acceleration: *loaded
     - from: imap:ann@example.com
       name: wrong_password
       params: { <<: *mail, imap_password: wrong }
