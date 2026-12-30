@@ -1125,13 +1125,15 @@ impl Refresher {
         self.caching = caching.as_ref().map(Arc::downgrade);
         // The engine may answer a query from the table as it was up to a lag before
         // (a view it reuses across writes). The caches ask the table for that lag
-        // each time they record a change of it, whichever write made the change.
+        // each time they record a change of it, whichever write made the change,
+        // for as long as this table lives: a table built to replace it answers
+        // beside it, not in its place.
         if let Some(caching) = caching {
             let table = Arc::downgrade(&self.accelerator);
-            caching.set_table_read_lag(
+            caching.add_table_read_lag(
                 &self.dataset_name,
                 Arc::new(move || {
-                    table.upgrade().map_or(Duration::ZERO, |table| {
+                    table.upgrade().map(|table| {
                         data_accelerator_api::read_lag(
                             table.as_ref(),
                             spice_table::LayerWalk::Write,
