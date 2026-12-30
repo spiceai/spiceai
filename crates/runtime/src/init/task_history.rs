@@ -160,3 +160,61 @@ impl Runtime {
             .context(UnableToCreateBackendSnafu)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        component::dataset::acceleration::Engine, spice_metrics::get_metrics_table_reference,
+        status::ComponentStatus,
+    };
+    use std::time::Duration;
+
+    /// Loads the components as `spiced` does, beside servers that answer already, and returns
+    /// whether `runtime.task_history` was there when the runtime first said that it is ready.
+    async fn is_there_once_ready(enabled: bool, engine: bool) -> bool {
+        let mut app = app::AppBuilder::new("task_history").build();
+        app.runtime.task_history.enabled = enabled;
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        if engine {
+            rt.accelerator_engine_registry
+                .register_accelerator_engine(
+                    Engine::Cayenne,
+                    Arc::new(accelerator_cayenne::CayenneAccelerator::new()),
+                )
+                .await;
+        }
+        rt.status.hold_ready_for_components();
+        rt.status
+            .update_dataset(&get_metrics_table_reference(), ComponentStatus::Ready);
+
+        let first_ready = async {
+            while !rt.status.is_ready() {
+                tokio::task::yield_now().await;
+            }
+            rt.df
+                .get_table(&TableReference::partial(
+                    SPICE_RUNTIME_SCHEMA,
+                    task_history::DEFAULT_TASK_HISTORY_TABLE,
+                ))
+                .await
+                .is_some()
+        };
+        let loaded = async { tokio::join!(first_ready, Arc::clone(&rt).load_components()) };
+        let (is_there, ()) = tokio::time::timeout(Duration::from_mins(1), loaded)
+            .await
+            .expect("the runtime becomes ready");
+        is_there
+    }
+
+    #[tokio::test]
+    async fn the_runtime_is_ready_once_the_table_is_there() {
+        assert!(is_there_once_ready(true, true).await);
+    }
+
+    #[tokio::test]
+    async fn the_runtime_is_ready_without_the_table_when_it_is_disabled_or_cannot_be_created() {
+        assert!(!is_there_once_ready(false, true).await);
+        assert!(!is_there_once_ready(true, false).await);
+    }
+}
