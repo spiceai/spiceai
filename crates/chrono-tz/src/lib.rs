@@ -109,10 +109,10 @@ mod directory {
     )]
     include!(concat!(env!("OUT_DIR"), "/directory.rs"));
 }
-#[cfg(test)]
-use directory::*;
 /// The release of the IANA tz database in `tz/`, such as `2026f`.
 pub use directory::IANA_TZDB_VERSION;
+#[cfg(test)]
+use directory::*;
 
 #[cfg(test)]
 mod numberphile;

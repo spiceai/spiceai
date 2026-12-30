@@ -10550,7 +10550,9 @@ mod tests {
         std::fs::write(&honest_path, &file).expect("writes the honest file");
         std::fs::write(&over_capacity_path, &over_capacity).expect("writes the patched file");
 
-        let batches = scan_parquet_file(&honest_path).await.expect("scans the honest file");
+        let batches = scan_parquet_file(&honest_path)
+            .await
+            .expect("scans the honest file");
         let read: Vec<i64> = batches
             .iter()
             .flat_map(|batch| {
