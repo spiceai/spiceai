@@ -29,14 +29,14 @@ defaults:
 steps:
   - source-exec:
       src:
-        - CREATE TABLE t (id int PRIMARY KEY, "Grp" int, s text, i bigint, f double precision, ts timestamp)
+        - CREATE TABLE t (id int PRIMARY KEY, "Grp" int, s text, i bigint, f double precision, ts timestamp, span interval)
         - |
           INSERT INTO t VALUES
-            (1, 1, 'hello foo world', 5, 2.55, '2024-03-15 13:45:56.789'),
-            (2, 1, 'foobar', -7, -2.55, '1971-12-31 23:59:59.5'),
-            (3, 2, E'a\nb', 0, 0, '2000-02-29 00:00:00'),
-            (4, 2, 'Foo', 1234567, 100.126, '2023-12-31 12:00:00.000001'),
-            (5, 2, '', 42, 0.285, '2024-01-01 06:07:08'),
-            (6, 3, NULL, NULL, NULL, NULL)
+            (1, 1, 'hello foo world', 5, 2.55, '2024-03-15 13:45:56.789', '1 year'),
+            (2, 1, 'foobar', -7, -2.55, '1971-12-31 23:59:59.5', '3 days'),
+            (3, 2, E'a\nb', 0, 0, '2000-02-29 00:00:00', '3 days'),
+            (4, 2, 'Foo', 1234567, 100.126, '2023-12-31 12:00:00.000001', '3 days'),
+            (5, 2, '', 42, 0.285, '2024-01-01 06:07:08', '3 days'),
+            (6, 3, NULL, NULL, NULL, NULL, NULL)
   - start: {}
   - corpus: corpus/postgres-functions.sql

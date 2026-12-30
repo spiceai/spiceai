@@ -745,9 +745,11 @@ const POSTGRES_DATE_PART_FIELDS: &[&str] = &[
 ///
 /// * `date_bin` needs an origin there.
 /// * Two-argument `log` and `trunc` have no `double precision` form.
-/// * `round` to a number of digits rounds a float in decimal: `round(0.285, 2)`
-///   is `0.29`, and `0.28` in `DataFusion`. The digits have to be an `integer`,
-///   which a literal is.
+/// * `round` takes a float as a decimal of 15 digits: `round(0.285, 2)` is
+///   `0.29`, and `0.28` in `DataFusion`. The number of digits has to be an
+///   `integer`, which a literal is.
+/// * `date_part('epoch', …)` of an interval counts 365.25 days in a year, and 360
+///   in `DataFusion`.
 /// * `to_hex` of a negative `integer` has 8 digits, and 16 in `DataFusion`. The
 ///   operand is a `bigint` column or cast, because `PostgreSQL` types an
 ///   expression such as `0 - id` more narrowly.
@@ -764,14 +766,22 @@ fn postgres_can_translate(
     };
     match (call.func.name(), call.args.as_slice()) {
         ("date_bin", args) => args.len() == 3,
-        ("date_part", [Expr::Literal(field, _), _]) => field
-            .try_as_str()
-            .flatten()
-            .is_some_and(|field| names_one_of(field, POSTGRES_DATE_PART_FIELDS)),
-        ("log", args) => args.len() == 1,
-        ("round" | "trunc", [value, digits]) => {
-            matches!(digits, Expr::Literal(..)) && operand_is(value, DataType::is_decimal)
+        ("date_part", [Expr::Literal(field, _), source]) => {
+            field
+                .try_as_str()
+                .flatten()
+                .is_some_and(|field| names_one_of(field, POSTGRES_DATE_PART_FIELDS))
+                && operand_is(source, |data_type| {
+                    matches!(data_type, DataType::Date32 | DataType::Timestamp(..))
+                })
         }
+        ("log", args) => args.len() == 1,
+        ("round", [value]) | ("round" | "trunc", [value, Expr::Literal(..)]) => {
+            operand_is(value, |data_type| {
+                data_type.is_decimal() || data_type.is_integer()
+            })
+        }
+        ("round" | "trunc", [_, _]) => false,
         ("to_hex", [value]) => {
             matches!(value, Expr::Column(_) | Expr::Cast(_))
                 && operand_is(value, |data_type| *data_type == DataType::Int64)
@@ -885,7 +895,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
     use datafusion::common::DFSchema;
     use datafusion::functions::core::expr_fn::{
         arrow_cast, arrow_field, arrow_metadata, arrow_try_cast, arrow_typeof, cast_to_type,
@@ -1924,7 +1934,12 @@ mod tests {
             encode(col("s"), lit("hex")),
             signum(col("start")),
             trunc(vec![float.clone(), lit(1)]),
-            round(vec![float.clone(), lit(2)]),
+            round(vec![float.clone()]),
+            round(vec![float, lit(2)]),
+            date_part(
+                lit("epoch"),
+                cast(col("s"), DataType::Interval(IntervalUnit::MonthDayNano)),
+            ),
             date_part(lit("second"), stamp()),
             to_hex(cast(col("start"), DataType::Int32)),
             date_part(lit("year"), stamp()) / lit(4),
@@ -1954,8 +1969,8 @@ mod tests {
             date_part(lit("YEAR"), stamp()),
             to_hex(col("start")),
             date_bin(quarter_hour(), stamp(), stamp()),
-            round(vec![float]),
             round(vec![decimal, lit(2)]),
+            round(vec![col("start"), lit(2)]),
             to_timestamp(vec![col("start")]),
             col("start") / lit(2),
             col("s").like(lit("%a%")),
