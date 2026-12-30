@@ -704,11 +704,9 @@ fn mysql_can_translate(
             (value.is_integer() && other.is_integer()) || (value == other && !value.is_string())
         }
         ("coalesce", args) => {
-            let text = args
-                .iter()
-                .filter(|arg| operand_is(arg, DataType::is_string))
-                .count();
-            text == 0 || text == args.len()
+            let is_text_or_null =
+                |arg: &Expr| operand_is(arg, |data_type| is_text(data_type) || data_type.is_null());
+            args.iter().all(is_text_or_null) || !args.iter().any(text)
         }
         ("date_part", [Expr::Literal(field, _), source]) => {
             field
@@ -2449,6 +2447,7 @@ mod tests {
             ("nullif(s, 'x')", false),
             ("nullif(i, s)", false),
             ("coalesce(i, 0)", true),
+            ("coalesce(s, NULL)", true),
             ("s = 'x'", true),
             ("s = 5", false),
             ("CAST(s AS INT)", false),
@@ -2499,6 +2498,7 @@ mod tests {
             ("s || f", false),
             ("i & 3", true),
             ("i & -8", false),
+            ("CAST(d AS BIGINT) & 1", false),
             ("i | 8", false),
             ("i >> 1", false),
             ("ts - INTERVAL '1 day'", true),
@@ -2553,6 +2553,7 @@ mod tests {
             "i IN ('5', '6')",
             "nullif(d, f)",
             "CAST(id AS DATE)",
+            "d & 1",
             "concat(s, u)",
             "ceil(i)",
             "floor(i)",

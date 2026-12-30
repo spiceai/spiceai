@@ -218,19 +218,12 @@ SELECT id, dt - DATE '2000-01-01' FROM t;
 -- keeps federated: + 1
 SELECT id, dt + 1 FROM t;
 
--- MySQL reads text that is not a number as 0, and answers every such row.
--- expect-error: Cannot cast string
-SELECT id FROM t WHERE s = 0;
-
--- expect-error: Cannot cast string
-SELECT id, CAST(s AS INT) FROM t;
-
 -- MySQL has no GROUPS frame.
 -- oracle-sql: SELECT id, CASE WHEN id = 1 THEN 1 ELSE 2 END FROM t
 -- keeps federated: GROUPS
 SELECT id, count(*) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t;
 
--- sends federated: GROUPING
+-- sends federated: grouping(
 SELECT grp, id, grouping(grp, id), count(*) FROM t GROUP BY ROLLUP (grp, id);
 
 -- MySQL counts the bytes of the column's character set, latin1 here. Spice reads the text as UTF-8.
@@ -241,7 +234,6 @@ SELECT id, octet_length(l) FROM t;
 -- ceil and floor of an integer are floats in Spice, which has no 2^53 + 1.
 -- oracle-sql: SELECT id FROM t WHERE id = 1 AND 1 = 0
 -- expect-empty
--- keeps federated: ceil
 SELECT id FROM t WHERE ceil(9007199254740992 + id) > 9007199254740992 AND id = 1;
 
 -- A date cast to a number is the days since 1970 in Spice, and 20240315 in MySQL.

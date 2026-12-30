@@ -619,7 +619,7 @@ pub(crate) fn is_written_alike_in_mysql(data_type: &DataType) -> bool {
 /// Whether `expr` is an operator whose result has another type in `MySQL`:
 ///
 /// * a bitwise operator, which answers `-7 >> 1` with `9223372036854775804`. A `&`
-///   with a literal that is not negative answers alike;
+///   of an integer and a literal that is not negative answers alike;
 /// * a `-` between two dates or times, or a number added to one, which read a date
 ///   as a number such as `20240315`, or a time of day taken from a `DATE`, which
 ///   stays a whole day in `DataFusion`;
@@ -636,11 +636,16 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
         | Operator::BitwiseXor
         | Operator::BitwiseShiftLeft
         | Operator::BitwiseShiftRight => true,
-        Operator::BitwiseAnd => ![&binary.left, &binary.right].into_iter().any(|operand| {
-            literal_value(operand)
-                .and_then(|value| integer_value(&value))
-                .is_some_and(|value| value >= 0)
-        }),
+        Operator::BitwiseAnd => {
+            let operands = [&binary.left, &binary.right];
+            !operands.into_iter().all(|operand| {
+                operand_type(operand, scope).is_some_and(|data_type| data_type.is_integer())
+            }) || !operands.into_iter().any(|operand| {
+                literal_value(operand)
+                    .and_then(|value| integer_value(&value))
+                    .is_some_and(|value| value >= 0)
+            })
+        }
         Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide => {
             let operand_types: Vec<DataType> = [&binary.left, &binary.right]
                 .into_iter()

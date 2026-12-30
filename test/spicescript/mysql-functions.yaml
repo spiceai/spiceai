@@ -45,5 +45,10 @@ steps:
             (6, 3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
   - start: {}
   - corpus: corpus/mysql-functions.sql
+  # MySQL reads text that is not a number as 0, and answers every such row.
+  - query: SELECT id FROM t WHERE s = 0
+    expect-error: Cannot cast string
+  - query: SELECT id, CAST(s AS INT) FROM t
+    expect-error: Cannot cast string
   - query: SELECT id, substr(s, -1, 3), greatest(i, 3), date_trunc('month', ts) FROM my.${sources.src.namespace}.t
     oracle-sql: SELECT id, substr(s, 1, 1), CASE WHEN i > 3 THEN i ELSE 3 END, CAST(date_format(ts, '%Y-%m-01') AS DATETIME) FROM t
