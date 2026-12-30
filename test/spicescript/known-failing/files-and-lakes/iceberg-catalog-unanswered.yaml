@@ -70,6 +70,10 @@ steps:
           headers: { content-type: application/json }
           body: '{"namespaces":[["sales"]]}'
   - start: { ready: false }
+  # Spice sent the request that gets no answer.
+  - source-query: { api: count /stalls/v1/namespaces }
+    expect: { rows: [['1']] }
+    eventually: 10s
   - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'answers' AND table_schema = 'sales'
     expect: { rows: [[orders]] }
     eventually: 30s

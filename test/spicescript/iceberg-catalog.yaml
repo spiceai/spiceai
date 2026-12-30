@@ -1,4 +1,5 @@
 name: iceberg-catalog
+duration: 90s
 tags: [long]
 description: >
   An Iceberg REST catalog registers exactly the tables its include and exclude
@@ -7,7 +8,7 @@ description: >
   column, the same table name in two namespaces, an empty table), and follows
   tables and namespaces added, dropped and recreated in the catalog service on
   its own refresh, without a restart. A query repeated after the refresh answers
-  for the table as it is now. Rows added to a known table need no refresh.
+  for the table as it is now.
 
 sources:
   ice: { kind: iceberg }
@@ -33,7 +34,7 @@ steps:
         INSERT INTO items SELECT i, 'item ' || i, i * 2.5 FROM range(1, 51) r(i);
         CREATE TABLE orders (id BIGINT, item_id INTEGER, qty INTEGER, placed TIMESTAMP, note VARCHAR);
         INSERT INTO orders SELECT i, 1 + i % 50, i % 7, TIMESTAMP '2024-01-01 00:00:00' + to_hours(i), CASE WHEN i % 5 = 0 THEN NULL ELSE 'n' || i END FROM range(1, 501) r(i);
-        CREATE TABLE typed (id INTEGER, big BIGINT, amount DECIMAL(38, 6), ratio DOUBLE, day DATE, at TIMESTAMP, ok BOOLEAN);
+        CREATE TABLE typed (id INTEGER, big BIGINT, amount DECIMAL(38, 6), ratio DOUBLE, day DATE, stamp TIMESTAMP, ok BOOLEAN);
         INSERT INTO typed VALUES (1, 9223372036854775807, -12345678901234567890.123456, 0.1, DATE '2024-02-29', TIMESTAMP '2024-02-29 23:59:59.123456', true), (2, NULL, NULL, NULL, NULL, NULL, NULL), (3, -9223372036854775808, 0, -1.5, DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59.999999', false);
         CREATE TABLE "Order Lines" ("OrderId" INTEGER, "select" INTEGER, "Unit Price" DECIMAL(8, 2));
         INSERT INTO "Order Lines" VALUES (1, 10, 1.25), (2, NULL, 99.99), (3, 30, NULL);
@@ -58,6 +59,11 @@ steps:
         - [main, orders]
         - [main, typed]
         - [main_other, orders]
+
+  - query: &namespaces >
+      SELECT replace(schema_name, '${sources.ice.namespace}', 'main') AS ns FROM information_schema.schemata
+      WHERE catalog_name = 'ice' AND schema_name IN ('${sources.ice.namespace}_other', '${sources.ice.namespace}_other2')
+    expect: { rows: [[main_other]] }
 
   - query: SELECT * FROM ice.${sources.ice.namespace}.orders
     oracle-sql: SELECT * FROM orders
@@ -113,6 +119,8 @@ steps:
         - [main, typed]
         - [main_other2, t2]
     eventually: 150s
+  - query: *namespaces
+    expect: { rows: [[main_other2]] }
   - query: SELECT * FROM ice.${sources.ice.namespace}.later
     oracle-sql: SELECT * FROM later
   - query: SELECT * FROM ice.${sources.ice.namespace}_other2.t2
