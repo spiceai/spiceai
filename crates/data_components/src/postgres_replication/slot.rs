@@ -22,6 +22,7 @@ limitations under the License.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
 use snafu::ResultExt;
 use tokio_postgres::NoTls;
@@ -931,6 +932,17 @@ async fn advance_slot_for_rebootstrap(
             None
         }
     }
+}
+
+/// The source's current WAL position, with the time just before it was read:
+/// every change durably committed at the source before then is at or below it.
+pub async fn read_source_head(params: &ReplicationParams) -> Result<(u64, Instant)> {
+    let (client, conn_task) = connect_setup(params).await?;
+    let read_at = Instant::now();
+    let lsn = current_wal_lsn(&client).await;
+    drop(client);
+    let _ = conn_task.await;
+    Ok((lsn?, read_at))
 }
 
 /// The server's current WAL insert position.
