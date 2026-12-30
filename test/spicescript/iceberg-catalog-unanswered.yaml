@@ -1,5 +1,5 @@
 name: iceberg-catalog-unanswered
-duration: 31s
+duration: 62s
 description: >
   An Iceberg catalog service that accepts one request and never answers it does
   not keep the catalog from loading: Spice gives up on that request and asks

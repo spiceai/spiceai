@@ -1321,6 +1321,10 @@ fn config_endpoint_refused_message(
     )
 }
 
+/// How long a catalog service may send nothing while Spice waits for its answer.
+/// Every part of an answer that arrives starts the time again, so a long answer is not cut off.
+const REST_CATALOG_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Builds an `IcebergRestCatalog` from a base URI and properties.
 ///
 /// `component` names the dataset or catalog (e.g. `dataset 'orders'`) in errors.
@@ -1335,7 +1339,12 @@ pub async fn get_rest_catalog(
     let endpoint_check = Arc::new(ConfigEndpointGuard::new(&props, component.clone()));
     let factory: Arc<dyn StorageFactory> =
         Arc::new(VendedEndpointGuard::new(inner, &props, component));
+    let client = reqwest::Client::builder()
+        .read_timeout(REST_CATALOG_READ_TIMEOUT)
+        .build()
+        .context(UnableToBuildCatalogClientSnafu)?;
     RestCatalogBuilder::default()
+        .with_client(client)
         .with_storage_factory(factory)
         .with_endpoint_override_check(endpoint_check)
         .load("rest", props)

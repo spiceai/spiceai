@@ -1,0 +1,86 @@
+name: iceberg-catalog-unanswered-refresh
+duration: 190s
+description: >
+  An Iceberg catalog service that accepts one request of a refresh and never
+  answers it does not stop the refreshes after it: a table added later appears
+  in the catalog without a restart. A mock server stands in for the service.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-catalog-unanswered-refresh
+  catalogs:
+    - { from: 'iceberg:${sources.api.url}/v1/namespaces', name: ice, params: { iceberg_token: test } }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/config
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"defaults":{},"overrides":{}}'
+        - |
+          path: /v1/namespaces
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"namespaces":[["sales"]]}'
+        - |
+          path: /v1/namespaces/sales/tables
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"identifiers":[{"namespace":["sales"],"name":"orders"}]}'
+        - |
+          path: /v1/namespaces/sales/tables/orders
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"metadata-location":"s3://warehouse/sales/orders/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555551","location":"s3://warehouse/sales/orders","last-sequence-number":0,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"snapshots":[],"refs":{},"snapshot-log":[],"metadata-log":[]},"config":{}}'
+        - |
+          path: /v1/namespaces/sales/tables/added
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"metadata-location":"s3://warehouse/sales/added/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555552","location":"s3://warehouse/sales/added","last-sequence-number":0,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"snapshots":[],"refs":{},"snapshot-log":[],"metadata-log":[]},"config":{}}'
+        - |
+          path: /v1/namespaces/sales/tables/later
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"metadata-location":"s3://warehouse/sales/later/metadata/v1.metadata.json","metadata":{"format-version":2,"table-uuid":"11111111-2222-4333-8444-555555555552","location":"s3://warehouse/sales/later","last-sequence-number":0,"last-updated-ms":1750000000000,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],"properties":{},"current-snapshot-id":-1,"snapshots":[],"refs":{},"snapshot-log":[],"metadata-log":[]},"config":{}}'
+  - start: {}
+  - query: &tables >
+      SELECT table_name FROM information_schema.tables
+      WHERE table_catalog = 'ice' AND table_schema <> 'information_schema' ORDER BY 1
+    expect: { rows: [[orders]] }
+
+  # Control: a refresh that is answered adds the table.
+  - source-exec:
+      api:
+        - |
+          path: /v1/namespaces/sales/tables
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"identifiers":[{"namespace":["sales"],"name":"added"},{"namespace":["sales"],"name":"orders"}]}'
+  - query: *tables
+    expect: { rows: [[added], [orders]] }
+    eventually: 90s
+
+  # The next refresh lists the namespaces once without an answer; every later request is answered.
+  - source-exec:
+      api:
+        - |
+          path: /v1/namespaces/sales/tables
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"identifiers":[{"namespace":["sales"],"name":"added"},{"namespace":["sales"],"name":"later"},{"namespace":["sales"],"name":"orders"}]}'
+        - |
+          path: /v1/namespaces
+          times: 1
+          delay-ms: 3600000
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"namespaces":[["sales"]]}'
+  - query: *tables
+    expect: { rows: [[added], [later], [orders]] }
+    eventually: 210s
