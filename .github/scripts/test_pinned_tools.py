@@ -211,19 +211,29 @@ class PinnedToolsTest(unittest.TestCase):
     def test_sccache_compile_defaults_preserve_job_settings(self):
         step_name = "Set sccache environment variables"
         job_env = self.tmp / "github_env"
+        # Every job gets the list of the variables that embed a path, unless it brings its own.
+        verbatim = "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR,DEBUG_OUTPUT_DIR"
+        git_root = ["SCCACHE_BASEDIRS_GIT_ROOT=1", verbatim]
         # On macOS the action strips the runner's work directory and caches proc macros itself.
-        mac = [
-            f"SCCACHE_BASEDIRS={self.tmp}",
-            "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR,DEBUG_OUTPUT_DIR",
-            "SCCACHE_CACHE_PROC_MACROS=1",
-        ]
+        mac = [f"SCCACHE_BASEDIRS={self.tmp}", verbatim, "SCCACHE_CACHE_PROC_MACROS=1"]
+        spiceio = {"RUNNER_OS": "macOS", "SPICEIO_ENDPOINT": "http://localhost:8333"}
+        incremental = ["SCCACHE_ALLOW_INCREMENTAL=cache"]
         cases = [
-            ({}, ["SCCACHE_BASEDIRS_GIT_ROOT=1", "SCCACHE_ALLOW_INCREMENTAL=cache"]),
-            ({"RUNNER_OS": "macOS", "SPICEIO_ENDPOINT": "http://localhost:8333"}, mac),
-            ({"RUNNER_OS": "macOS"}, mac + ["SCCACHE_BASEDIRS_GIT_ROOT=1", "SCCACHE_ALLOW_INCREMENTAL=cache"]),
-            ({"SCCACHE_BASEDIRS": "/checkout"}, ["SCCACHE_ALLOW_INCREMENTAL=cache"]),
-            ({"SCCACHE_ALLOW_INCREMENTAL": "1"}, ["SCCACHE_BASEDIRS_GIT_ROOT=1"]),
-            ({"SCCACHE_BASEDIRS_GIT_ROOT": "0", "SCCACHE_ALLOW_INCREMENTAL": ""}, []),
+            ({}, git_root + incremental),
+            (spiceio, mac + incremental),
+            ({"RUNNER_OS": "macOS"}, mac + incremental),
+            # A job that kept the SpiceIO action's own defaults: nothing is written over them.
+            ({**spiceio, "SCCACHE_BASEDIRS_GIT_ROOT": "1", "SCCACHE_ALLOW_INCREMENTAL": "cache"}, mac),
+            ({**spiceio, "SCCACHE_BASEDIRS": "/checkout"}, mac[1:] + incremental),
+            ({**spiceio, "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": "MY_PATH"}, [mac[0], mac[2]] + incremental),
+            ({"SCCACHE_BASEDIRS": "/checkout"}, [verbatim] + incremental),
+            ({"SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": "MY_PATH"}, ["SCCACHE_BASEDIRS_GIT_ROOT=1"] + incremental),
+            # An empty list would protect nothing, whoever turned the stripping on.
+            ({"SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": ""}, git_root + incremental),
+            ({"SCCACHE_BASEDIRS_GIT_ROOT": "1", "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": ""}, [verbatim] + incremental),
+            ({**spiceio, "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": ""}, mac + incremental),
+            ({"SCCACHE_ALLOW_INCREMENTAL": "1"}, git_root),
+            ({"SCCACHE_BASEDIRS_GIT_ROOT": "0", "SCCACHE_ALLOW_INCREMENTAL": ""}, [verbatim]),
         ]
         for settings, expected in cases:
             with self.subTest(settings=settings):
@@ -234,6 +244,28 @@ class PinnedToolsTest(unittest.TestCase):
                 self.assertIn("SCCACHE_SETUP=true", lines)
                 knobs = ("SCCACHE_BASEDIRS", "SCCACHE_ALLOW_INCREMENTAL=", "SCCACHE_CACHE_PROC_MACROS=", "CARGO_INCREMENTAL=")
                 self.assertEqual([line for line in lines if line.startswith(knobs)], expected)
+
+    def test_spiceio_cache_steps_leave_the_compile_defaults_to_setup_sccache(self):
+        # The SpiceIO action would add its Git-root default before setup-sccache picks the macOS base directory.
+        import yaml
+
+        cache_steps = []
+        for definition in sorted((ROOT / ".github").glob("**/*.y*ml")):
+            document = yaml.safe_load(definition.read_text())
+            if not isinstance(document, dict):
+                continue
+            jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
+            owners = [owner for owner in [*jobs.values(), document.get("runs")] if isinstance(owner, dict)]
+            for owner in owners:
+                steps = owner.get("steps") if isinstance(owner.get("steps"), list) else []
+                for step in (step for step in steps if isinstance(step, dict)):
+                    settings = step.get("with") if isinstance(step.get("with"), dict) else {}
+                    if "spiceai/spiceio/.github/actions/setup@" in str(step.get("uses", "")) and "immutable-objects" in settings:
+                        cache_steps.append((definition.name, step.get("name"), settings))
+        self.assertTrue(cache_steps)
+        for name, step, settings in cache_steps:
+            with self.subTest(definition=name, step=step):
+                self.assertEqual(str(settings.get("sccache-defaults")).lower(), "false")
 
     def test_setup_sccache_wraps_rustc_only_in_its_pinned_sccache(self):
         archive = tar_gz_of({"sccache-v1/sccache": (recorder(self.log, "pinned-sccache"), 0o755)})

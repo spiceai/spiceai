@@ -88,6 +88,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -169,6 +170,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 

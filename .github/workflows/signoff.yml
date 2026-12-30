@@ -483,6 +483,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: 'true'
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           # Cap spiceio's machine-wide disk spill (/var/tmp/spiceio-cache, on the
           # same volume as the work dir) at 8 GiB. spiceio's own default is 64 GiB,
           # clamped to half the space above 10 GiB free: ~27 GiB on a 64 GiB
