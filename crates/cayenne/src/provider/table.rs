@@ -56005,12 +56005,16 @@ impl CayenneTableProvider {
     /// takes the view its first scan of the table got ([`StatementViews`]), if
     /// the table's data is in the object-native location.
     ///
+    /// With `follow_replacement`, a scan that finds the table replaced since it
+    /// chose how to read reads the head, which may widen the schema.
+    ///
     /// [`StatementViews`]: util::session_state::StatementViews
     async fn scan_view_for_query(
         &self,
         state: &dyn Session,
         reuse: ScanViewReuse,
         confirm_head: bool,
+        follow_replacement: bool,
     ) -> datafusion_common::Result<QueryView> {
         let part_of_the_batch = PART_OF_A_BATCH
             .try_with(|cache| Arc::ptr_eq(cache, &self.scan_view_cache))
@@ -56034,7 +56038,8 @@ impl CayenneTableProvider {
             .and_then(|views| {
                 views.slot::<_, tokio::sync::OnceCell<QueryView>>(&self.scan_view_cache)
             });
-        let capture = || self.capture_query_view(reuse, confirm_head, whole_batches);
+        let capture =
+            || self.capture_query_view(reuse, confirm_head, whole_batches, follow_replacement);
         match slot {
             // A capture that fails or is cancelled leaves the slot empty, and
             // the next scan captures for itself.
@@ -56048,6 +56053,7 @@ impl CayenneTableProvider {
         reuse: ScanViewReuse,
         confirm_head: bool,
         whole_batches: bool,
+        follow_replacement: bool,
     ) -> datafusion_common::Result<QueryView> {
         // The schema the statement was planned against. A replica that confirms
         // the head may take up a wider schema the writer committed before the
@@ -56064,7 +56070,8 @@ impl CayenneTableProvider {
             }
         }
         let follows = self.serves_from_writer();
-        let overtaken = !confirm_head
+        let overtaken = follow_replacement
+            && !confirm_head
             && self.data_in_object_native_location()
             && self.write_admission.is_replaced();
         if overtaken {
@@ -68704,7 +68711,9 @@ impl CayenneTableProvider {
             view: scan_view,
             planned_schema,
             limited,
-        } = self.scan_view_for_query(state, reuse, confirm_head).await?;
+        } = self
+            .scan_view_for_query(state, reuse, confirm_head, true)
+            .await?;
         // A commit that held the listing fence marks the table before releasing
         // it when it was cancelled or could not learn its outcome, and a view
         // captured on that fence may hold state the catalog no longer has.

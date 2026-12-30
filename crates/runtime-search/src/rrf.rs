@@ -1414,15 +1414,11 @@ impl TableProvider for ReciprocalRankFusion {
             )?;
         }
 
-        // The searches are planned on this function's own session, and read the
-        // same state of a table as the rest of the statement.
+        // The searches are planned on this function's own session. With the
+        // statement's configuration they read a table as its other scans do: the
+        // same state of it, and the current one for a write or a transaction.
         let (mut session, plan) = df.limit(0, limit)?.into_parts();
-        if let Some(views) = state
-            .config()
-            .get_extension::<util::session_state::StatementViews>()
-        {
-            session.config_mut().set_extension(views);
-        }
+        *session.config_mut() = state.config().clone();
         DataFrame::new(session, plan).create_physical_plan().await
     }
 
@@ -1525,7 +1521,7 @@ mod tests {
     use datafusion::logical_expr::Expr;
     use datafusion::logical_expr::expr::FieldMetadata;
     use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
-    use datafusion::prelude::{SessionContext, coalesce};
+    use datafusion::prelude::{SessionConfig, SessionContext, coalesce};
     use datafusion::scalar::ScalarValue;
     use datafusion_expr::expr::ScalarFunction;
     use datafusion_expr::{col, lit};
@@ -1948,15 +1944,15 @@ mod tests {
         assert!(error.to_string().contains("supports at most"));
     }
 
-    /// A search whose scan reports the statement's views it was planned with.
+    /// A search whose scan reports the configuration it was planned with.
     #[derive(Debug)]
-    struct ReportViews {
-        views: std::sync::mpsc::SyncSender<Option<Arc<util::session_state::StatementViews>>>,
+    struct ReportConfig {
+        configs: std::sync::mpsc::SyncSender<SessionConfig>,
         found: Arc<MemTable>,
     }
 
     #[async_trait::async_trait]
-    impl TableProvider for ReportViews {
+    impl TableProvider for ReportConfig {
         fn schema(&self) -> SchemaRef {
             self.found.schema()
         }
@@ -1972,24 +1968,24 @@ mod tests {
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-            self.views
-                .send(state.config().get_extension())
-                .expect("the test reads the views");
+            self.configs
+                .send(state.config().clone())
+                .expect("the test reads the configurations");
             self.found.scan(state, projection, filters, limit).await
         }
     }
 
     #[derive(Debug)]
-    struct ReportViewsSearch(Arc<ReportViews>);
+    struct ReportConfigSearch(Arc<ReportConfig>);
 
-    impl TableFunctionImpl for ReportViewsSearch {
+    impl TableFunctionImpl for ReportConfigSearch {
         fn call(&self, _args: &[Expr]) -> datafusion::common::Result<Arc<dyn TableProvider>> {
             Ok(Arc::clone(&self.0) as Arc<dyn TableProvider>)
         }
     }
 
     #[tokio::test]
-    async fn the_searches_share_the_views_of_the_statement() {
+    async fn the_searches_read_tables_as_the_statement_does() {
         let schema = Arc::new(arrow_schema::Schema::new(vec![
             arrow_schema::Field::new("id", DataType::Utf8, false),
             arrow_schema::Field::new("_score", DataType::Float64, false),
@@ -2003,11 +1999,14 @@ mod tests {
         )
         .expect("valid batch");
         let found = Arc::new(MemTable::try_new(schema, vec![vec![found]]).expect("valid memtable"));
-        let (views, seen) = std::sync::mpsc::sync_channel(8);
+        let (configs, seen) = std::sync::mpsc::sync_channel(8);
         let ctx = Arc::new(SessionContext::new());
         ctx.register_udtf(
             "vector_search",
-            Arc::new(ReportViewsSearch(Arc::new(ReportViews { views, found }))),
+            Arc::new(ReportConfigSearch(Arc::new(ReportConfig {
+                configs,
+                found,
+            }))),
         );
         let args = ReciprocalRankFusionArgs::from_udtf_exprs(&[
             vector_search_expr("docs", "one"),
@@ -2019,14 +2018,20 @@ mod tests {
         let mut state = SessionContext::new().state();
         let shared = Arc::new(util::session_state::StatementViews::default());
         state.config_mut().set_extension(Arc::clone(&shared));
+        state
+            .config_mut()
+            .set_extension(Arc::new(util::session_state::CurrentScanView));
         fused
             .scan(&state, None, &[], None)
             .await
             .expect("plan the searches");
         let seen: Vec<_> = seen.try_iter().collect();
         assert_eq!(seen.len(), 2);
-        for views in seen {
+        for config in seen {
+            let views = config.get_extension::<util::session_state::StatementViews>();
             assert!(views.is_some_and(|views| Arc::ptr_eq(&views, &shared)));
+            let current = config.get_extension::<util::session_state::CurrentScanView>();
+            assert!(current.is_some());
         }
     }
 

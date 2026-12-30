@@ -11161,7 +11161,7 @@ async fn a_scan_view_plans_from_the_sorted_run_claim_it_captured() {
         .await
         .expect("prepare the scan");
     let view = provider
-        .scan_view_for_query(&state, reuse, confirm_head)
+        .scan_view_for_query(&state, reuse, confirm_head, true)
         .await
         .expect("capture the scan view")
         .view;

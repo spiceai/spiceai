@@ -24,6 +24,7 @@ use util::session_state::StatementViews;
 
 /// An upsert table keyed by `id` in the object-native location, with a context
 /// of its own.
+#[derive(Clone)]
 struct Table {
     provider: Arc<CayenneTableProvider>,
     ctx: SessionContext,
@@ -190,9 +191,15 @@ async fn a_scan_planned_beside_the_first_waits_for_its_view() {
             _ = &mut first => panic!("the first scan holds its view back"),
             reached = first_captured => reached.expect("the first scan captured the table"),
         }
-        let mut second = Box::pin(table.plan(&views));
-        let early = tokio::time::timeout(Duration::from_millis(200), &mut second).await;
-        assert!(early.is_err(), "the second scan did not wait for the first");
+        let second = tokio::spawn({
+            let (table, views) = (table.clone(), Arc::clone(&views));
+            async move { table.plan(&views).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !second.is_finished(),
+            "the second scan did not wait for the first"
+        );
         table.write(&[3], 20).await;
 
         let limit = Duration::from_secs(30);
@@ -200,7 +207,8 @@ async fn a_scan_planned_beside_the_first_waits_for_its_view() {
             drop(first);
             let second = tokio::time::timeout(limit, second)
                 .await
-                .expect("the second scan waits for nobody");
+                .expect("the second scan waits for nobody")
+                .expect("the second scan is planned");
             assert_eq!(table.rows(second).await, vec![(1, 10), (2, 10), (3, 20)]);
         } else {
             resume.send(()).expect("the first scan waits");
@@ -208,6 +216,7 @@ async fn a_scan_planned_beside_the_first_waits_for_its_view() {
                 tokio::time::timeout(limit, async { tokio::join!(first, second) })
                     .await
                     .expect("the scans do not wait for each other");
+            let second = second.expect("the second scan is planned");
             assert_eq!(table.rows(first).await, vec![(1, 10), (2, 10)]);
             assert_eq!(table.rows(second).await, vec![(1, 10), (2, 10)]);
         }

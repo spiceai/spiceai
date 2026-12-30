@@ -245,12 +245,13 @@ async fn an_upsert_between_the_scans_of_a_self_join_leaves_every_row_equal_to_it
         &rt,
         UpdateType::Append,
         rows(0, 1),
-        "SELECT count(m.id), count(*) FILTER (WHERE a.version <> b.version) FROM events a \
+        "SELECT count(m.id), count(b.id), count(*) FILTER (WHERE a.version <> b.version) \
+         FROM events a \
          LEFT JOIN between m ON a.id = m.id \
          LEFT JOIN events b ON a.id = b.id",
     )
     .await;
-    assert_eq!(counts, [ROWS, 0]);
+    assert_eq!(counts, [ROWS, ROWS, 0]);
     rt.shutdown().await;
 }
 
