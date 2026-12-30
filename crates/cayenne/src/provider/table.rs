@@ -67970,17 +67970,24 @@ impl CayenneTableProvider {
     }
 
     /// How long after a write to this table has published a query can still be
-    /// answered from a view captured before it: the lag a query's scan reuses a
-    /// view within, read from the rule the scan itself applies. Zero when a
-    /// published write is in every scan that starts after it: a view reused until
-    /// a write invalidates it, or only at the table's current input.
+    /// answered from a view captured before it: the lag the table's scans reuse a
+    /// view within whenever the table may write. Zero when a published write is in
+    /// every scan that starts after it: a view reused until a write invalidates
+    /// it, and a table that never writes again, which reuses a view only at its
+    /// current input.
+    ///
+    /// A writer whose gate has lapsed for a late lease renewal reuses a view only
+    /// at its current input for now, and its own lag again as soon as the renewal
+    /// lands. A change recorded during the lapse is read through that lag
+    /// afterwards, so the lag reported is the writer's, not the lapse's.
     #[must_use]
     pub fn read_lag(&self) -> Duration {
-        match self.scan_view_reuse_now(false) {
-            (ScanViewReuse::WithinLag(lag), false) => lag,
-            (ScanViewReuse::WithinLag(_), true) | (ScanViewReuse::UntilInvalidated, _) => {
-                Duration::ZERO
-            }
+        if self.only_follows() {
+            return Duration::ZERO;
+        }
+        match self.scan_view_reuse {
+            ScanViewReuse::WithinLag(lag) => lag,
+            ScanViewReuse::UntilInvalidated => Duration::ZERO,
         }
     }
 

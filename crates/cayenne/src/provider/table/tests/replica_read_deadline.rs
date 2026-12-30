@@ -110,6 +110,20 @@ async fn writer_with_offset(
     SessionContext,
     Arc<CayenneTableProvider>,
 ) {
+    writer_reusing_views(offset, config, ScanViewReuse::default()).await
+}
+
+/// [`writer_with_offset`], with how the writer's scans reuse a cached view.
+async fn writer_reusing_views(
+    offset: i64,
+    config: VortexConfig,
+    reuse: ScanViewReuse,
+) -> (
+    Arc<dyn ObjectStore>,
+    String,
+    SessionContext,
+    Arc<CayenneTableProvider>,
+) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer_catalog = open_catalog(&bucket, Access::Writer).await;
     let data_url = format!(
@@ -125,6 +139,7 @@ async fn writer_with_offset(
         ..config
     };
     let table = builder(&bucket, &data_url, writer_catalog, &writer)
+        .with_scan_view_reuse(reuse)
         .with_context(CayenneContext::new(&config, writer.runtime_env(), TABLE))
         .create(CreateTableOptions {
             table_name: TABLE.to_string(),
@@ -319,6 +334,62 @@ async fn a_reuse_without_a_head_read_keeps_the_deadline() {
         run(&replica, &reused).await,
         retention,
         "a scan of a reused view past its only confirmation's deadline",
+    );
+}
+
+/// The lag a table reports to the caches is the lag its scans reuse a view
+/// within whenever it may write. A writer whose gate lapses reuses a view only
+/// at its current input for a while, and its own lag again once a renewal
+/// reopens the gate: it serves the view it cached before the lapse. A change
+/// recorded during the lapse is read through that lag afterwards, so the lag
+/// reported then is still the writer's. A replica, which never writes, reports
+/// none.
+#[tokio::test]
+async fn a_writer_whose_gate_lapsed_reports_the_read_lag_it_applies_once_it_reopens() {
+    let lag = Duration::from_secs(5);
+    let (bucket, data_url, writer, table) =
+        writer_reusing_views(0, VortexConfig::default(), ScanViewReuse::WithinLag(lag)).await;
+    assert_eq!(table.read_lag(), lag, "a writer reports its own lag");
+    let _warm = plan_scan(&writer).await;
+    let warmed = cached_view(&table);
+
+    // The gate's deadline passes before a renewal extends it.
+    table.table_writes.hold_until_boot_ns(0);
+    assert!(
+        table.serves_from_writer() && !table.only_follows(),
+        "precondition: with its gate lapsed, the table serves from the head and may write again"
+    );
+    assert_eq!(
+        table.read_lag(),
+        lag,
+        "a change recorded while the gate is lapsed is read through the writer's lag once it reopens"
+    );
+
+    // A continuous renewal reopens the gate: the view cached before the lapse is
+    // served again, within the writer's lag.
+    table.table_writes.hold_until_boot_ns(u64::MAX);
+    let _reopened = plan_scan(&writer).await;
+    assert!(
+        Arc::ptr_eq(&warmed, &cached_view(&table)),
+        "precondition: the reopened writer reuses the view it cached before the lapse"
+    );
+    assert_eq!(table.read_lag(), lag);
+
+    let replica = SessionContext::new();
+    let replica_catalog = open_catalog(&bucket, Access::Replica).await;
+    let follower = builder(&bucket, &data_url, replica_catalog, &replica)
+        .with_scan_view_reuse(ScanViewReuse::WithinLag(lag))
+        .open(TABLE)
+        .await
+        .expect("open the replica's table");
+    assert!(
+        follower.only_follows(),
+        "precondition: a replica's table never writes"
+    );
+    assert_eq!(
+        follower.read_lag(),
+        Duration::ZERO,
+        "a table that only follows reuses a view only at its current input"
     );
 }
 
