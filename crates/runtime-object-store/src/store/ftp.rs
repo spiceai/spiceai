@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,17 +34,16 @@ use object_store::{
 };
 use suppaftp::tokio::AsyncFtpStream;
 use suppaftp::types::FileType;
+use suppaftp::{FtpError, Status};
 use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
 use super::common::{
-    DirEntry, build_byte_range, build_object_meta, ensure_distinct, generic_error,
+    DirEntry, build_byte_range, build_full_path, build_object_meta, ensure_distinct, generic_error,
     process_directory_entries, process_directory_entries_shallow, resolve_range, should_skip_entry,
 };
 
 const STORE_NAME: &str = "FTP";
-/// Maximum number of concurrent directory listings for parallel traversal.
-const MAX_CONCURRENT_LISTINGS: usize = 4;
 /// Default connection pool size.
 const DEFAULT_POOL_SIZE: u32 = 4;
 /// Wall-clock bound for one connection attempt — name resolution, TCP connect, greeting
@@ -71,7 +71,10 @@ async fn with_connect_deadline<T>(
     }
 }
 
-/// Open a session to `host:port` and log in, under a single deadline.
+/// Open a session to `host:port`, log in and select binary transfers, under a single deadline.
+///
+/// A session starts in ASCII (RFC 959), where servers such as `ProFTPD` and `pyftpdlib` refuse
+/// `SIZE`: the size of a file depends on the transfer type (RFC 3659, section 4).
 ///
 /// The deadline covers the whole sequence rather than each stage, so a peer that
 /// accepts TCP and then stalls cannot spend the budget once on the greeting and again
@@ -102,6 +105,11 @@ async fn connect_and_login(
 
         client
             .login(user, password)
+            .await
+            .map_err(|e| generic_error(STORE_NAME, e))?;
+
+        client
+            .transfer_type(FileType::Binary)
             .await
             .map_err(|e| generic_error(STORE_NAME, e))?;
 
@@ -301,72 +309,75 @@ impl FTPObjectStore {
         }
     }
 
+    /// The names `NLST` gives for a directory. Fails for a file.
+    async fn directory_names(
+        conn: &mut AsyncFtpStream,
+        dir_path: &str,
+    ) -> object_store::Result<Vec<String>> {
+        let path = (!dir_path.is_empty()).then_some(dir_path);
+        let list = conn
+            .nlst(path)
+            .await
+            .map_err(|e| listing_error(dir_path, &e))?;
+
+        // Asked for a file, `NLST` answers with that file's path or name. A directory whose only
+        // entry has its name can give the same answer, but that entry can be listed in turn.
+        let name = dir_path.rsplit('/').next().unwrap_or(dir_path);
+        let child = build_full_path(dir_path, name);
+        if let [only] = list.as_slice()
+            && !dir_path.is_empty()
+            && (only == dir_path || only == name)
+            && !matches!(conn.nlst(Some(&child)).await, Ok(entry) if !entry.is_empty())
+        {
+            return Err(generic_error(
+                STORE_NAME,
+                format!("the server did not give the size of '/{dir_path}'"),
+            ));
+        }
+
+        Ok(list)
+    }
+
     /// List a single directory and return its entries.
+    ///
+    /// `NLST` answers with names only, with or without the directory in front of each. `SIZE`
+    /// tells files from the rest: a server refuses it with 550 for anything that is not a
+    /// regular file. Such an entry is returned as a directory, and listing it in turn fails
+    /// when it is not one.
     async fn list_directory(
         conn: &mut AsyncFtpStream,
         dir_path: &str,
     ) -> object_store::Result<Vec<DirEntry>> {
-        let path = if dir_path.is_empty() {
-            None
-        } else {
-            Some(dir_path)
-        };
-
-        let list = conn
-            .nlst(path)
-            .await
-            .map_err(|e| object_store::Error::NotFound {
-                path: dir_path.to_string(),
-                source: e.into(),
-            })?;
-
-        let mut entries = Vec::new();
+        let list = Self::directory_names(conn, dir_path).await?;
+        let mut entries = Vec::with_capacity(list.len());
 
         for item in list {
             let name = item.rsplit('/').next().unwrap_or(&item);
-            if should_skip_entry(name) {
+            if name.is_empty() || should_skip_entry(name) {
                 continue;
             }
+            let full_path = build_full_path(dir_path, name);
 
-            // Check if it's a directory by listing it
-            let children =
-                conn.nlst(Some(&item))
-                    .await
-                    .map_err(|e| object_store::Error::NotFound {
-                        path: item.clone(),
-                        source: e.into(),
-                    })?;
+            let size = match conn.size(&full_path).await {
+                Ok(size) => size,
+                Err(FtpError::UnexpectedResponse(response))
+                    if response.status == Status::FileUnavailable =>
+                {
+                    entries.push(DirEntry::directory(name.to_string()));
+                    continue;
+                }
+                Err(e) => return Err(listing_error(&full_path, &e)),
+            };
+            let last_modified = conn
+                .mdtm(&full_path)
+                .await
+                .map_err(|e| listing_error(&full_path, &e))?;
 
-            if children.is_empty() {
-                continue;
-            }
-
-            if children[0] == item {
-                // It's a file
-                let size = conn
-                    .size(&item)
-                    .await
-                    .map_err(|e| object_store::Error::NotFound {
-                        path: item.clone(),
-                        source: e.into(),
-                    })?;
-                let last_modified =
-                    conn.mdtm(&item)
-                        .await
-                        .map_err(|e| object_store::Error::NotFound {
-                            path: item.clone(),
-                            source: e.into(),
-                        })?;
-
-                entries.push(DirEntry::file(
-                    name.to_string(),
-                    u64::try_from(size).unwrap_or(0),
-                    last_modified.and_utc(),
-                ));
-            } else {
-                // It's a directory
-                entries.push(DirEntry::directory(name.to_string()));
-            }
+            entries.push(DirEntry::file(
+                name.to_string(),
+                u64::try_from(size).unwrap_or(0),
+                last_modified.and_utc(),
+            ));
         }
 
         Ok(entries)
@@ -374,42 +385,35 @@ impl FTPObjectStore {
 
     /// List all files recursively using sequential directory traversal.
     ///
-    /// Note: FTP is a stateful protocol where commands like NLST, SIZE, and MDTM modify
-    /// connection state. We must use fresh connections for each directory to avoid race
-    /// conditions. The batching here is for queue management, not parallelism.
+    /// Every directory is listed on the same connection, one at a time. The server may have
+    /// closed it since the last directory, so a directory that fails is tried once more on a
+    /// new one.
     async fn list_all_files(
         &self,
         location: Option<Path>,
     ) -> object_store::Result<Vec<ObjectMeta>> {
         let path = location.map(|v| v.to_string());
-        let mut queue = vec![path.unwrap_or_default()];
+        let mut queue = VecDeque::from([path.unwrap_or_default()]);
         let mut results = Vec::new();
 
-        while !queue.is_empty() {
-            // Drain up to MAX_CONCURRENT_LISTINGS from the queue for processing.
-            // Note: directories are processed sequentially (not in parallel) because FTP
-            // is a stateful protocol and each operation requires its own fresh connection.
-            let batch: Vec<_> = queue
-                .drain(..queue.len().min(MAX_CONCURRENT_LISTINGS))
-                .collect();
+        let mut client = self.inner.config.get_fresh_client().await?;
 
-            let mut batch_results = Vec::with_capacity(batch.len());
-            for dir_path in &batch {
-                let mut client = self.inner.config.get_fresh_client().await?;
-                let result = Self::list_directory(&mut client, dir_path).await;
-                batch_results.push(result);
+        while let Some(dir_path) = queue.pop_front() {
+            let mut listed = Self::list_directory(&mut client, &dir_path).await;
+            if listed.is_err() {
+                // Frees its slot on a server that limits sessions.
+                drop(client);
+                client = self.inner.config.get_fresh_client().await?;
+                listed = Self::list_directory(&mut client, &dir_path).await;
             }
-
-            for (dir_path, result) in batch.into_iter().zip(batch_results) {
-                match result {
-                    Ok(entries) => {
-                        let (files, dirs) = process_directory_entries(&dir_path, entries);
-                        results.extend(files);
-                        queue.extend(dirs);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to list directory {dir_path}: {e}");
-                    }
+            match listed {
+                Ok(entries) => {
+                    let (files, dirs) = process_directory_entries(&dir_path, entries);
+                    results.extend(files);
+                    queue.extend(dirs);
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to list directory {dir_path}: {e}");
                 }
             }
         }
@@ -426,8 +430,15 @@ impl FTPObjectStore {
         let prefix_str = prefix.map_or(String::new(), Path::to_string);
 
         let entries = Self::list_directory(&mut conn, &prefix_str).await?;
+        for entry in entries.iter().filter(|entry| entry.is_dir) {
+            Self::directory_names(&mut conn, &build_full_path(&prefix_str, &entry.name)).await?;
+        }
         process_directory_entries_shallow(STORE_NAME, &prefix_str, entries)
     }
+}
+
+fn listing_error(path: &str, error: &FtpError) -> object_store::Error {
+    generic_error(STORE_NAME, format!("listing '/{path}' failed: {error}"))
 }
 
 /// Read `read_size` bytes starting at `start` from `location` on a single-use connection.
@@ -435,6 +446,7 @@ impl FTPObjectStore {
 /// `read_to_eof` is set when the range ends at the file size. Such a download is read
 /// to end of file and finished: the server's completion reply is read, and a reply
 /// other than success fails the read, because the bytes received may be truncated.
+/// So does a download that ends before `read_size` bytes, even when the server reports success.
 /// A range that ends before the file does is aborted with `ABOR` once `read_size` bytes
 /// have arrived; those bytes already hold the whole range, so a failed abort is only
 /// logged. So is a download that turns out longer than `read_size` (the file grew after
@@ -449,11 +461,6 @@ async fn read_ftp_data(
     read_to_eof: bool,
     reply_timeout: Duration,
 ) -> object_store::Result<Vec<u8>> {
-    client
-        .transfer_type(FileType::Binary)
-        .await
-        .map_err(|e| generic_error(STORE_NAME, e))?;
-
     client
         .resume_transfer(start)
         .await
@@ -501,6 +508,12 @@ async fn read_ftp_data(
                     ),
                 ));
             }
+        }
+        if total < read_size {
+            return Err(generic_error(
+                STORE_NAME,
+                format!("reading '{location}': got {total} of {read_size} bytes"),
+            ));
         }
     } else {
         match tokio::time::timeout(reply_timeout, client.abort(stream)).await {
@@ -900,6 +913,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_fails_when_the_server_sends_fewer_bytes_than_the_file_has() {
+        for sent in [0, 4_000] {
+            let (result, _) = read_from_scripted_server(
+                file_bytes(sent),
+                "226 transfer complete",
+                0,
+                10_000,
+                true,
+            )
+            .await;
+            let error = result.expect_err("a short download must not pass for the whole file");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("got {sent} of 10000 bytes")),
+                "the error says how much arrived: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn empty_file_read_reaches_eof_without_aborting() {
         let (result, commands) =
             read_from_scripted_server(Vec::new(), "226 transfer complete", 0, 0, true).await;
@@ -919,5 +953,138 @@ mod tests {
             commands,
             ["USER", "PASS", "TYPE", "PASV", "REST", "RETR", "ABOR"]
         );
+    }
+
+    /// A server that answers `NLST` from `names`, and refuses `SIZE` and any other path.
+    async fn list_one_level(
+        names: &'static [(&'static str, &'static str)],
+        prefix: Option<&str>,
+    ) -> object_store::Result<ListResult> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let control = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the control listener");
+        let port = control
+            .local_addr()
+            .expect("control listener address")
+            .port();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = control.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = socket.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut data: Option<TcpListener> = None;
+                    let mut reply = "220 ready".to_string();
+                    loop {
+                        if write
+                            .write_all(format!("{reply}\r\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let Ok(Some(line)) = lines.next_line().await else {
+                            return;
+                        };
+                        let (verb, path) = line.split_once(' ').unwrap_or((&line, ""));
+                        reply = match verb {
+                            "USER" => "331 password required".to_string(),
+                            "PASS" => "230 logged in".to_string(),
+                            "TYPE" | "NOOP" => "200 ok".to_string(),
+                            "PASV" => {
+                                let listener = TcpListener::bind("127.0.0.1:0")
+                                    .await
+                                    .expect("bind the data listener");
+                                let port =
+                                    listener.local_addr().expect("data listener address").port();
+                                data = Some(listener);
+                                format!(
+                                    "227 Entering Passive Mode (127,0,0,1,{},{})",
+                                    port >> 8,
+                                    port & 0xff
+                                )
+                            }
+                            "NLST" => match names.iter().find(|(asked, _)| *asked == path) {
+                                Some((_, listing)) => {
+                                    write.write_all(b"150 sending\r\n").await.expect("send 150");
+                                    let (mut stream, _) = data
+                                        .take()
+                                        .expect("PASV before NLST")
+                                        .accept()
+                                        .await
+                                        .expect("accept the data connection");
+                                    stream
+                                        .write_all(format!("{listing}\r\n").as_bytes())
+                                        .await
+                                        .expect("send the names");
+                                    "226 done".to_string()
+                                }
+                                None => "550 no such file".to_string(),
+                            },
+                            _ => "550 unavailable".to_string(),
+                        };
+                    }
+                });
+            }
+        });
+        let store = FTPObjectStore::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "127.0.0.1".to_string(),
+            port.to_string(),
+            Some(Duration::from_secs(5)),
+        );
+        let result = store
+            .list_with_delimiter(prefix.map(Path::from).as_ref())
+            .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn one_level_listing_fails_for_a_file_without_a_size() {
+        // At the top level, and nested with full and with bare names.
+        for (names, prefix) in [
+            (&[("", "a.csv"), ("a.csv", "a.csv")][..], None),
+            (&[("d", "d/a.csv"), ("d/a.csv", "d/a.csv")][..], Some("d")),
+            (&[("d", "a.csv"), ("d/a.csv", "a.csv")][..], Some("d")),
+        ] {
+            let error = list_one_level(names, prefix)
+                .await
+                .expect_err("a file must not pass for a directory");
+            assert!(
+                error.to_string().contains("did not give the size of"),
+                "{names:?}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_level_listing_keeps_a_directory_whose_only_entry_has_its_name() {
+        // `same/same/same/x`, where the last `same` is a directory.
+        for (names, prefix, expected) in [
+            (
+                &[("", "same"), ("same", "same"), ("same/same", "x")][..],
+                None,
+                "same",
+            ),
+            (
+                &[
+                    ("same", "same"),
+                    ("same/same", "same"),
+                    ("same/same/same", "x"),
+                ][..],
+                Some("same"),
+                "same/same",
+            ),
+        ] {
+            let listing = list_one_level(names, prefix)
+                .await
+                .expect("a directory is listed");
+            assert_eq!(listing.common_prefixes, [Path::from(expected)]);
+            assert_eq!(listing.objects, []);
+        }
     }
 }
