@@ -35,7 +35,7 @@ use datafusion::{
 use datafusion_table_providers::util::supported_functions::{ExpressionSupport, FunctionSupport};
 use runtime_udfs_api::{FunctionSupportBuilder, datafusion_nested_function_names};
 
-use crate::dialect::{is_text, is_written_alike_in_mysql};
+use crate::dialect::{is_text, is_written_alike_in_mysql, operand_type};
 
 /// The [`FunctionSupport`] for `DuckDB` connectors and accelerators: allows
 /// every function the `DuckDB` dialect can rewrite into native SQL (e.g.
@@ -672,9 +672,7 @@ fn mysql_can_translate(
 ) -> bool {
     let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
     let operand_is = |operand: &Expr, accepts: fn(&DataType) -> bool| {
-        operand
-            .get_type(scope)
-            .is_ok_and(|data_type| accepts(&data_type))
+        operand_type(operand, scope).is_some_and(|data_type| accepts(&data_type))
     };
     let text = |operand: &Expr| operand_is(operand, is_text);
     match (call.func.name(), call.args.as_slice()) {
@@ -698,7 +696,9 @@ fn mysql_can_translate(
                     .all(|arg| operand_is(arg, is_written_alike_in_mysql))
         }
         ("nullif", [value, other]) => {
-            let (Ok(value), Ok(other)) = (value.get_type(scope), other.get_type(scope)) else {
+            let (Some(value), Some(other)) =
+                (operand_type(value, scope), operand_type(other, scope))
+            else {
                 return false;
             };
             (value.is_integer() && other.is_integer()) || (value == other && !value.is_string())
@@ -2581,6 +2581,34 @@ mod tests {
                 .expect("the query plans")
                 .into_unoptimized_plan();
             assert_eq!(pushes(&plan, &support), sent, "{sql}");
+        }
+    }
+
+    /// A scan is asked about each of its filters with a schema that does not qualify
+    /// the columns, although the filters do.
+    #[test]
+    fn mysql_reads_the_type_of_a_qualified_column_in_a_scan_filter() {
+        let scope = DFSchema::try_from(Schema::new(vec![
+            Field::new("i", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]))
+        .expect("schema");
+        let support = deny_spice_functions_for_mysql_table_providers();
+        for (filter, sent) in [
+            (
+                datafusion::functions::math::expr_fn::abs(col("t.i")).eq(lit(1)),
+                true,
+            ),
+            (
+                datafusion::functions::expr_fn::upper(col("t.s")).eq(lit("X")),
+                true,
+            ),
+            (
+                datafusion::functions::math::expr_fn::abs(col("t.missing")).eq(lit(1)),
+                false,
+            ),
+        ] {
+            assert_eq!(support.supports(&filter, Some(&scope)), sent, "{filter}");
         }
     }
 

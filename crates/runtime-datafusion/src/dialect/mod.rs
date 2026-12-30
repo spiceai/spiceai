@@ -932,7 +932,7 @@ pub(crate) fn integer_cast_is_renderable(expr: &Expr, scope: Option<&DFSchema>) 
 /// cast would cost the pushdown of an integral operand the engines agree on.
 /// An ambiguous bare name resolves to nothing, and the resolution error is
 /// deliberately not propagated — see the caller.
-fn operand_type(operand: &Expr, scope: &DFSchema) -> Option<DataType> {
+pub(crate) fn operand_type(operand: &Expr, scope: &DFSchema) -> Option<DataType> {
     if let Ok(data_type) = operand.get_type(scope) {
         return Some(data_type);
     }
