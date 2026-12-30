@@ -628,6 +628,8 @@ class CheckCiRoleJobsTest(unittest.TestCase):
         self.assertEqual(self.problems(steps + cleanup), [])
         for consumer in (
             "if: always()\n        run: tar -xf x.tar.zst",
+            "if: always()\n        shell: bash ./x {0}\n        run: kill ${{ steps.setup-spiceio.outputs.pid }} || true",
+            "if: always()\n        run: ./indirect-consumer",
             "if: always()\n        uses: ./consume\n        with:\n          file: ./x.tar.zst",
             "if: steps.ready.outcome == 'success' || always()\n        run: tar -xf ./x.tar.zst",
             "if: always() && steps.ci-role.outcome == 'success'\n        run: tar -xf ./x.tar.zst",
@@ -1074,6 +1076,8 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 gate = "github.ref == 'refs/heads/trunk' && steps.download.outputs.path != ''"
                 self.assertEqual(len(self.problems(text=text, download_if="        id: download\n",
                                                    verify=self.verify(gate))), 1)
+                consumer = "      - if: always()\n        uses: ./consume\n"
+                self.assertEqual(len(self.problems(text=text + consumer, verify=self.verify())), 1)
                 wrong = text.replace("destination: ./x.tar.zst", "destination: ./other.tar.zst")
                 self.assertEqual(len(self.problems(text=wrong, verify=self.verify())), 1)
 

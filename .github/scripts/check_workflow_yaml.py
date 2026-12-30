@@ -461,7 +461,10 @@ def _runs_after_failed_verification(steps: list[dict], verify: dict) -> bool:
             if step.get("id"):
                 ready.append(step["id"])
             continue
-        if _script(step).strip() == "kill ${{ steps.setup-spiceio.outputs.pid }} || true":
+        if (
+            step.keys() <= {"name", "if", "run"}
+            and _script(step).strip() == "kill ${{ steps.setup-spiceio.outputs.pid }} || true"
+        ):
             continue
         if not any(_requires(condition, f"steps.{name}.outcome == 'success'") for name in ready):
             return True
@@ -681,6 +684,10 @@ def check_store_downloads_with_a_write_token(document: dict) -> list[str]:
                 )
             if verify.get("continue-on-error") not in (None, False):
                 problems.append(f"{verifies} with `continue-on-error`, so the job goes on when the verification fails")
+            if _is_spiceio_download(step):
+                if _runs_after_failed_verification(steps, verify):
+                    problems.append(f"{verifies}, but a subsequent step can run after failed verification")
+                continue
             after = next(index for index, other in enumerate(steps) if other is verify) + 1
             verified = f"steps.{verify.get('id')}.outcome == 'success'"
             for later in steps[after:]:
