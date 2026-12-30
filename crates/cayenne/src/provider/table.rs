@@ -31838,9 +31838,11 @@ impl CayenneTableProvider {
             if let Some(auto) = self.pk_deletion_mode.auto() {
                 auto.record_reclaim(started.elapsed(), Instant::now());
             } else {
-                self.context
-                    .whole_table_reclaim_pace()
-                    .record(started.elapsed(), Instant::now());
+                self.context.whole_table_reclaim_pace().record(
+                    started.elapsed(),
+                    Instant::now(),
+                    self.deletion_index_over_memory_ceiling(),
+                );
             }
         }
         result.map(|merge| matches!(merge, KeyDeletionVectorMerge::Committed))
