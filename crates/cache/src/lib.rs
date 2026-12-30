@@ -915,7 +915,8 @@ impl Caching {
 /// a single conservative `discarded_floor`, which rejects *every* write whose
 /// read began before that point. That is sound (it can only over-reject) and
 /// self-healing (later changes repopulate per-table entries), at the cost
-/// of some lost cache entries in the moments after a collapse.
+/// of some lost cache entries in the moments after a collapse. A stamp still
+/// ahead of now, the end of one table's read lag, stays with its table.
 #[derive(Default)]
 pub(crate) struct TableChangeClock {
     state: parking_lot::RwLock<TableChangeState>,
@@ -1014,9 +1015,13 @@ impl TableChangeClock {
     /// inside the lag, which the engine may have answered from before the change,
     /// is neither served nor kept.
     fn readable_from(&self, key: u64, at: std::time::Instant) -> std::time::Instant {
+        // A lag too long to add to an instant counts as the longest that can be:
+        // falling back to `at` would count it as no lag at all.
+        const LONGEST: std::time::Duration = std::time::Duration::from_hours(876000);
         let of_table = self.read_lags.read().get(&key).cloned();
         let lag = of_table.into_iter().flatten().filter_map(|lag| lag()).max();
-        lag.and_then(|lag| at.checked_add(lag)).unwrap_or(at)
+        lag.and_then(|lag| at.checked_add(lag).or_else(|| at.checked_add(LONGEST)))
+            .unwrap_or(at)
     }
 
     /// Marks `table_ref` as changing until the matching [`Self::end_change`].
@@ -1054,9 +1059,17 @@ impl TableChangeClock {
 
     fn record_change_locked(state: &mut TableChangeState, key: u64, at: std::time::Instant) {
         if state.changed_at.len() >= MAX_TRACKED_TABLES && !state.changed_at.contains_key(&key) {
-            let newest = state.changed_at.values().copied().max();
-            state.discarded_floor = state.discarded_floor.max(newest);
-            state.changed_at.clear();
+            // A stamp ahead of now is the end of a table's read lag, and belongs to
+            // that table alone: folded into the floor it would reject every table's
+            // results until it passed. The floor takes the stamps that are not ahead,
+            // which is what it took before a stamp could be, and stays at or above
+            // every stamp it replaces. Only when the stamps ahead fill the clock by
+            // themselves does it take them too.
+            let now = std::time::Instant::now();
+            Self::collapse(state, |stamp| stamp <= now);
+            if state.changed_at.len() >= MAX_TRACKED_TABLES {
+                Self::collapse(state, |_| true);
+            }
         }
 
         // Callers sample `at` before this lock. An earlier invalidation can
@@ -1067,6 +1080,19 @@ impl TableChangeClock {
             .entry(key)
             .and_modify(|recorded| *recorded = (*recorded).max(at))
             .or_insert(at);
+    }
+
+    /// Drops the stamps `folded` accepts and raises the floor to the newest of them,
+    /// so the floor is at or above every stamp it stands in for.
+    fn collapse(state: &mut TableChangeState, folded: impl Fn(std::time::Instant) -> bool) {
+        let newest = state
+            .changed_at
+            .values()
+            .copied()
+            .filter(|stamp| folded(*stamp))
+            .max();
+        state.discarded_floor = state.discarded_floor.max(newest);
+        state.changed_at.retain(|_, stamp| !folded(*stamp));
     }
 
     /// Records a change to every table, so a result whose read began at or before
@@ -2264,6 +2290,21 @@ mod tests {
         assert!(!clock.changed_since(&read_docs, later + Duration::from_millis(1)));
     }
 
+    /// A lag too long to add to an instant counts as the longest there is, not as
+    /// none: the change is not read past for as long as anyone waits.
+    #[test]
+    fn a_read_lag_too_long_to_add_to_an_instant_is_not_counted_as_none() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let docs = TableReference::bare("docs");
+        let read_docs: HashSet<TableReference> = [docs.clone()].into();
+        clock.add_read_lag(&docs, Arc::new(|| Some(Duration::MAX)));
+        let published = std::time::Instant::now();
+        clock.record_change(&docs, published);
+        assert!(clock.changed_since(&read_docs, published + Duration::from_hours(8760)));
+    }
+
     /// The read-lag registry holds a registration for each table alive, whatever its
     /// lag, and none for a table that is gone, whether or not its name is ever
     /// registered again. A table that stays keeps its lag.
@@ -2305,6 +2346,105 @@ mod tests {
         clock.record_change(&kept, published);
         assert!(clock.changed_since(&read_kept, published + Duration::from_secs(5)));
         assert!(!clock.changed_since(&read_kept, published + Duration::from_millis(5_001)));
+    }
+
+    /// When the clock overflows, the end of one table's read lag, which is ahead of
+    /// now, does not become the floor of every table: an unrelated table read a
+    /// second after the overflow is as cacheable as it was before a stamp could be
+    /// ahead. The lagged table still counts from the end of its lag, and a table
+    /// whose stamp was dropped is still covered.
+    #[test]
+    fn a_read_lag_ahead_of_now_is_not_every_tables_floor_when_the_clock_overflows() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let lagged = TableReference::bare("lagged");
+        clock.add_read_lag(&lagged, Arc::new(|| Some(Duration::from_secs(3_600))));
+        let published = std::time::Instant::now();
+        clock.record_change(&lagged, published);
+        for i in 0..MAX_TRACKED_TABLES {
+            clock.record_change(&TableReference::bare(format!("other_{i}")), published);
+        }
+        assert!(clock.tracked_tables() <= MAX_TRACKED_TABLES);
+
+        let unrelated: HashSet<TableReference> = [TableReference::bare("unrelated")].into();
+        assert!(
+            !clock.changed_since(&unrelated, published + Duration::from_secs(1)),
+            "a table that never changed must not wait for another table's read lag"
+        );
+        let read_lagged: HashSet<TableReference> = [lagged].into();
+        assert!(clock.changed_since(&read_lagged, published + Duration::from_secs(3_600)));
+        assert!(!clock.changed_since(&read_lagged, published + Duration::from_millis(3_600_001)));
+        let dropped: HashSet<TableReference> = [TableReference::bare("other_0")].into();
+        assert!(
+            clock.changed_since(&dropped, published),
+            "a table whose stamp was dropped is still covered by the floor"
+        );
+    }
+
+    /// Whatever is recorded, and however often the clock overflows, the clock never
+    /// answers an earlier change for a table than the newest one recorded for it:
+    /// the floor is at or above every stamp it replaced. Stamps behind now, at now
+    /// and an hour ahead are recorded for more tables than the clock tracks, in a
+    /// seeded order, then more stamps ahead than it tracks.
+    #[test]
+    fn the_floor_covers_every_stamp_the_clock_drops() {
+        use std::time::Duration;
+
+        let seed: u64 = 0x5eed_17466;
+        println!("seed {seed:#x}");
+        let mut next = {
+            let mut state = seed;
+            move || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                state >> 33
+            }
+        };
+        let clock = TableChangeClock::default();
+        let base = std::time::Instant::now();
+        let mut newest: std::collections::HashMap<String, std::time::Instant> =
+            std::collections::HashMap::new();
+        let check =
+            |clock: &TableChangeClock,
+             newest: &std::collections::HashMap<String, std::time::Instant>| {
+                for (name, stamp) in newest {
+                    let read: HashSet<TableReference> = [TableReference::bare(name.clone())].into();
+                    assert!(
+                        clock.latest_change(&read) >= Some(*stamp),
+                        "the clock answers a change of {name} earlier than the one recorded"
+                    );
+                }
+                assert!(clock.tracked_tables() <= MAX_TRACKED_TABLES);
+            };
+        let tables = MAX_TRACKED_TABLES + MAX_TRACKED_TABLES / 2;
+        for step in 0..MAX_TRACKED_TABLES * 3 {
+            let name = format!("t{}", next() as usize % tables);
+            let stamp = match next() % 8 {
+                0 => base + Duration::from_secs(3_600),
+                1 => std::time::Instant::now(),
+                behind => base
+                    .checked_sub(Duration::from_millis(behind * 100))
+                    .unwrap_or(base),
+            };
+            clock.record_change(&TableReference::bare(name.clone()), stamp);
+            newest
+                .entry(name)
+                .and_modify(|recorded| *recorded = (*recorded).max(stamp))
+                .or_insert(stamp);
+            if step % 512 == 0 {
+                check(&clock, &newest);
+            }
+        }
+        check(&clock, &newest);
+        for i in 0..MAX_TRACKED_TABLES + 10 {
+            let name = format!("ahead_{i}");
+            let stamp = base + Duration::from_secs(7_200);
+            clock.record_change(&TableReference::bare(name.clone()), stamp);
+            newest.insert(name, stamp);
+        }
+        check(&clock, &newest);
     }
 
     /// A dataset whose table is being replaced has two tables under one name. Each
