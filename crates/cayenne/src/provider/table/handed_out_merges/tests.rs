@@ -639,6 +639,89 @@ async fn a_return_during_the_commit_of_another_gets_no_definite_answer() {
     pair.assert_rows().await;
 }
 
+/// Starts a reload of the writer's table while its lease is late, and returns
+/// once the reload has read the list of deletes, with the lease renewed. The
+/// reload goes on when the sender is used or dropped.
+async fn paused_reload(
+    table: &Arc<CayenneTableProvider>,
+) -> (
+    tokio::task::JoinHandle<Result<u64>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reach, reached) = tokio::sync::oneshot::channel::<()>();
+    let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+    crate::provider::table::TEST_POST_DELETION_ROWS_READ_HOOKS
+        .lock()
+        .insert(
+            table.table_id().to_string(),
+            Box::new(move || {
+                Box::pin(async move {
+                    let _ = reach.send(());
+                    let _ = resumed.await;
+                })
+            }),
+        );
+    table.table_writes.hold_until_boot_ns(0);
+    let reload = tokio::spawn({
+        let table = Arc::clone(table);
+        async move { table.follow_committed_revision().await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached)
+        .await
+        .expect("the reload starts in time")
+        .expect("the reload reads the list of deletes");
+    table.table_writes.hold_until_boot_ns(u64::MAX);
+    (reload, resume)
+}
+
+/// A reload that read the table before a returned merge committed does not
+/// publish what it read over the merge, whose inputs' files get deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_that_commits_during_a_reload_stays_published() {
+    let pair = Pair::with_batches("handed_out_reload", 9).await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    // Another commit during the reload would have it start over by itself.
+    pair.drain_writes_maintenance().await;
+    let table = &pair.writer.table;
+    let (reload, resume) = paused_reload(table).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(30), pair.commit(&merged))
+        .await
+        .expect("the commit does not wait for the reload");
+    assert_eq!(outcome, MergeCommitOutcome::Committed);
+    let _ = resume.send(());
+    reload.await.expect("join").expect("the reload ends");
+    let committed = table
+        .catalog
+        .get_all_snapshot_sequences(table.table_id())
+        .await
+        .expect("the committed snapshots");
+    assert_eq!(**table.protected_snapshots.load(), committed);
+    table.reclaim_retired_snapshots_now().await;
+    pair.assert_rows().await;
+}
+
+/// After a reload that was cut short the table may hold its state in part, so
+/// a returned merge does not commit, as a merge of the writer's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_returned_after_a_cancelled_reload_does_not_commit() {
+    let pair = Pair::with_batches("handed_out_cancelled_reload", 9).await;
+    let merge = pair.hand_out().await;
+    let merged = pair.merge(&merge).await;
+    let table = &pair.writer.table;
+    let (reload, _resume) = paused_reload(table).await;
+    reload.abort();
+    assert!(
+        reload
+            .await
+            .expect_err("the reload is cancelled")
+            .is_cancelled()
+    );
+    assert!(table.reload_incomplete(), "a reload was cut short");
+    assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Overtaken);
+    pair.assert_rows().await;
+}
+
 /// A commit that fails gives the inputs back at once: the instance does not
 /// send the merge again, and a held claim would keep others from being merged.
 #[tokio::test(flavor = "multi_thread")]
