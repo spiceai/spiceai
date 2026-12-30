@@ -105,6 +105,8 @@ variants:
     env: &xai
       HTTPS_PROXY: http://127.0.0.1:${sources.xai.port.8080}
       https_proxy: http://127.0.0.1:${sources.xai.port.8080}
+      NO_PROXY: 127.0.0.1,localhost
+      no_proxy: 127.0.0.1,localhost
       SSL_CERT_FILE: ${script.dir}/../tls/xai_root_cert.pem
   cluster:
     cluster: { executors: 1 }
@@ -158,9 +160,9 @@ steps:
   - source-query: { xai: "[ $(grep -c '^grok-second refused' /tmp/${sources.xai.namespace}/checks) -ge 6 ] && echo checked again" }
     expect: { rows: [[checked again]] }
     eventually: 90s
-  # The waits grow: the first is 1 s and the fifth 8 s, each 30% more or less. A constant wait
-  # cannot double. An executor's own check would fall between the scheduler's.
-  - source-query: { xai: "awk '/^grok-second refused/ { if (n++) gap = $3 - last; if (n == 2) first = gap; last = $3 } END { if (gap > 2 * first) print \"backs off\" }' /tmp/${sources.xai.namespace}/checks" }
+  # The waits grow: the first is 1 s and the fifth 8 s, each 30% more or less. No
+  # constant wait can double its shortest. An executor's own check would fall between the scheduler's.
+  - source-query: { xai: "awk '/^grok-second refused/ { if (n++) { gap = $3 - last; if (n == 2 || gap < least) least = gap } last = $3 } END { if (gap > 2 * least) print \"backs off\" }' /tmp/${sources.xai.namespace}/checks" }
     expect: { rows: [[backs off]] }
     cluster: false
   - http:
@@ -175,6 +177,10 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "second", "messages": [{"role": "user", "content": "Hello?"}]}'
     expect: { status: 200, json: [{ pointer: /choices/0/message/content, equals: chat of grok-second }] }
+
+  - source-query: { xai: 'grep -o "garbled accepted" /tmp/${sources.xai.namespace}/checks | head -1' }
+    expect: { rows: [[garbled accepted]] }
+    eventually: 120s
 
   # Removed from the Spicepod, it is not checked again, though xAI would now accept it. The
   # accepted check of the first model was its last.
