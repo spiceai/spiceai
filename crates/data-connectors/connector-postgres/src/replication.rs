@@ -1513,10 +1513,8 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         );
     }
 
-    /// The connection pool reads `pg_sslrootcert` itself, and it takes the
-    /// certificate's text too. Nothing listens on the port, so a pool that
-    /// accepts the text gets as far as the connection, and one that takes the
-    /// text for a path fails before it. Guards the table-providers patch.
+    /// Nothing listens on the port, so a pool that accepts a certificate's text gets as far
+    /// as the connection, and one that takes the text for a path fails before it.
     #[tokio::test]
     async fn the_pool_accepts_an_inline_pem_sslrootcert() {
         use datafusion_table_providers::sql::db_connection_pool::postgrespool::{

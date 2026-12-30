@@ -7121,17 +7121,20 @@ mod tests {
                         .alias_with_metadata("Id", Some(FieldMetadata::from(metadata.clone()))),
                     ident("Tags").alias("__unnest_placeholder(t.Tags)"),
                 ])
-                .expect("projection")
+                .expect("project the id with its metadata and the list under its placeholder name")
                 .unnest_column(Column::from_name("__unnest_placeholder(t.Tags)"))
-                .expect("unnest")
+                .expect("unnest the list column")
                 .project(vec![
                     ident("Id"),
                     ident("__unnest_placeholder(t.Tags)").alias("Tag"),
                 ])
-                .expect("projection")
+                .expect("project the unnested column under its alias")
                 .build()
-                .expect("build");
-            let frame = ctx.execute_logical_plan(plan).await.expect("plan");
+                .expect("build the plan over the dataset");
+            let frame = ctx
+                .execute_logical_plan(plan)
+                .await
+                .expect("plan the query on the source");
             assert_eq!(
                 rows_of(&frame.collect().await.expect("run the plan")),
                 expected
