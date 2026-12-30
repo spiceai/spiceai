@@ -148,6 +148,10 @@ sources:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def token(self):
+                bearer = re.fullmatch(r"Bearer (\w+)", self.headers["Authorization"] or "")
+                return bearer and bearer[1]
+
             def link(self, ns, table, columns, index):
                 rows = tables(ns)[table][2]
                 path = f"{ns}/{table}/{','.join(columns)}"
@@ -165,8 +169,8 @@ sources:
                 if path.startswith("/chunk/"):
                     ns, table, columns, index = path.removeprefix("/chunk/").split("/")
                     return self.answer(200, chunk(tuple(columns.split(",")), tables(ns)[table][2][int(index)]))
-                ns = self.headers["Authorization"].removeprefix("Bearer ")
-                if not re.fullmatch(r"\w+", ns):
+                ns = self.token()
+                if not ns:
                     return self.answer(401, {"error_code": "UNAUTHENTICATED", "message": "Invalid token"})
                 if path.startswith("/api/2.0/sql/statements/next/"):
                     _, table, columns, index = path.removeprefix("/api/2.0/sql/statements/next/").split("/")
@@ -207,7 +211,9 @@ sources:
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                ns, sql = self.headers["Authorization"].removeprefix("Bearer "), request["statement"]
+                ns, sql = self.token(), request["statement"]
+                if not ns:
+                    return self.answer(401, {"error_code": "UNAUTHENTICATED", "message": "Invalid token"})
                 if self.path != "/api/2.0/sql/statements/" or request["warehouse_id"] != "warehouse":
                     return self.answer(404, {"error_code": "NOT_FOUND", "message": f"{self.path}: {request['warehouse_id']}"})
                 delivery = (request["disposition"], request["format"])
@@ -218,13 +224,14 @@ sources:
                 def succeeded(result):
                     self.answer(200, {"statement_id": "s", "status": {"state": "SUCCEEDED"}, "result": result})
 
-                name = r"`?(\w+)`?\.`?(\w+)`?\.`?(\w+)`?"
-                select = re.fullmatch(rf"SELECT ([\w`., ]+) FROM {name}", sql)
+                part = r"(?:`\w+`|\w+)"
+                name = rf"({part}\.{part}\.{part})"
+                select = re.fullmatch(rf"SELECT ({part}(?:\.{part})*(?:, {part}(?:\.{part})*)*) FROM {name}", sql)
                 describe = re.fullmatch(rf"DESCRIBE (?:TABLE|DETAIL) {name}", sql)
                 if select:
-                    table, wanted = ".".join(select.groups()[1:]), ("EXTERNAL_LINKS", "ARROW_STREAM")
+                    table, wanted = select[2].replace("`", ""), ("EXTERNAL_LINKS", "ARROW_STREAM")
                 elif describe:
-                    table, wanted = ".".join(describe.groups()), ("INLINE", "JSON_ARRAY")
+                    table, wanted = describe[1].replace("`", ""), ("INLINE", "JSON_ARRAY")
                 elif " FROM information_schema.columns c " in sql:
                     table = ".".join(re.search(rf"c\.table_{part} = '(\w+)'", sql)[1] for part in ("catalog", "schema", "name"))
                     wanted = ("INLINE", "JSON_ARRAY")
@@ -238,7 +245,7 @@ sources:
                     return failed(f"[TABLE_OR_VIEW_NOT_FOUND] The table or view {table} cannot be found")
                 if select:
                     # A column stands alone or behind the end of its own table's name.
-                    names = [[part.strip("`") for part in column.strip().split(".")] for column in select[1].split(",")]
+                    names = [column.split(".") for column in select[1].replace("`", "").split(", ")]
                     selected = tuple(name[-1] for name in names)
                     if selected not in ROW or not set(selected) <= set(columns) or any(
                             not f".{table}".endswith("." + ".".join(name[:-1])) for name in names if name[1:]):
@@ -330,8 +337,10 @@ steps:
     eventually: 180s
   - query: *schemas
     expect: { rows: [[new], [other], [sales]] }
-  # The unanswered request was repeated before the next refresh listed the schemas again.
-  - source-query: { workspace: "head -n 3 /tmp/${sources.workspace.namespace}.log" }
+  # The unanswered request was repeated, and its answer used, before the next refresh. The nodes of
+  # a cluster each refresh, on schedules of their own.
+  - source-query: { workspace: "cat /tmp/${sources.workspace.namespace}.log" }
+    cluster: false
     expect: { rows: [[schemas listed], [sales unanswered], [sales listed]] }
   - query: >
       SELECT data_type FROM information_schema.columns
