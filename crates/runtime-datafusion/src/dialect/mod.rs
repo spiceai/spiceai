@@ -555,9 +555,14 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
 /// `NULL`; [`distinct_is_renderable_in_mysql`] refuses a `DISTINCT`
 /// aggregate `MySQL` cannot parse; [`compares_a_decimal_with_a_float`]
 /// refuses a comparison of a decimal with a float, which `MySQL` makes in
-/// `DOUBLE` where `DataFusion` makes it in decimal; and
+/// `DOUBLE` where `DataFusion` makes it in decimal;
 /// [`holds_a_backslash_string`] refuses a string with a backslash, which
-/// `MySQL` reads as an escape.
+/// `MySQL` reads as an escape; [`is_missing_from_mysql`] refuses syntax it does
+/// not have; [`writes_a_value_as_other_text`] refuses a float, a timestamp or a
+/// boolean read as text; [`calculates_as_another_type`] refuses bitwise operators,
+/// whose result is unsigned there, and the difference of two dates or times,
+/// which is a plain number; and [`picks_text_by_collation`] refuses `min` and
+/// `max` over text.
 #[must_use]
 pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     integer_cast_is_renderable(expr, scope)
@@ -567,6 +572,98 @@ pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> b
         && distinct_is_renderable_in_mysql(expr)
         && !compares_a_decimal_with_a_float(expr, scope)
         && !holds_a_backslash_string(expr)
+        && !is_missing_from_mysql(expr)
+        && !writes_a_value_as_other_text(expr, scope)
+        && !calculates_as_another_type(expr, scope)
+        && !picks_text_by_collation(expr, scope)
+}
+
+fn is_text(data_type: &DataType) -> bool {
+    data_type.is_string()
+        || matches!(data_type, DataType::Dictionary(_, value) if value.is_string())
+}
+
+/// Whether `expr` turns a value into text that `MySQL` spells differently: `0.0`
+/// is `0` there, `true` is `1`, and `2024-03-15T13:45:56.789` is
+/// `2024-03-15 13:45:56.789000`. A type that cannot be read is refused.
+fn writes_a_value_as_other_text(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let operands = match expr {
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })
+            if is_text(field.data_type()) =>
+        {
+            vec![expr.as_ref()]
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::StringConcat => {
+            vec![binary.left.as_ref(), binary.right.as_ref()]
+        }
+        _ => return false,
+    };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    operands.into_iter().any(|operand| {
+        operand_type(operand, scope).is_none_or(|data_type| {
+            !(is_text(&data_type)
+                || data_type.is_integer()
+                || data_type.is_decimal()
+                || data_type.is_null()
+                || matches!(data_type, DataType::Date32))
+        })
+    })
+}
+
+/// Whether `expr` is an operator whose result has another type in `MySQL`: a
+/// bitwise operator, which answers `-7 >> 1` with `9223372036854775804`, or a `-`
+/// between two dates or times, which subtracts them as numbers such as
+/// `20240315`. A `&` with a literal that is not negative answers alike.
+fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    match binary.op {
+        Operator::BitwiseOr
+        | Operator::BitwiseXor
+        | Operator::BitwiseShiftLeft
+        | Operator::BitwiseShiftRight => true,
+        Operator::BitwiseAnd => ![&binary.left, &binary.right].into_iter().any(|operand| {
+            literal_value(operand)
+                .and_then(|value| integer_value(&value))
+                .is_some_and(|value| value >= 0)
+        }),
+        Operator::Minus => {
+            let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+            [&binary.left, &binary.right].into_iter().all(|operand| {
+                operand_type(operand, scope)
+                    .is_some_and(|data_type| data_type.is_temporal() && !is_a_span(&data_type))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_a_span(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Interval(_) | DataType::Duration(_))
+}
+
+/// Whether `expr` is a `min` or `max` of text, which `MySQL` picks by the
+/// column's collation: `max` of `Foo` and `éa` is `Foo` there.
+fn picks_text_by_collation(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let (name, args) = match expr {
+        Expr::AggregateFunction(call) => (call.func.name(), &call.params.args),
+        Expr::WindowFunction(call) => (call.fun.name(), &call.params.args),
+        _ => return false,
+    };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    matches!(name, "min" | "max")
+        && args
+            .iter()
+            .any(|arg| operand_type(arg, scope).is_some_and(|data_type| is_text(&data_type)))
+}
+
+/// Whether `expr` is an `ILIKE`, one of the operators `~`, `~*`, `!~` and `!~*`,
+/// or a grouping set: a syntax error in `MySQL`.
+fn is_missing_from_mysql(expr: &Expr) -> bool {
+    matches!(expr, Expr::Like(like) if like.case_insensitive)
+        || matches!(expr, Expr::GroupingSet(_))
+        || matches_a_regex(expr)
 }
 
 /// Whether `expr` is a string literal that holds a backslash, or a `LIKE`,
@@ -1384,7 +1481,12 @@ mod tests {
             );
             assert!(duckdb_can_evaluate_expression(&expr, Some(&scope)));
             assert!(postgres_can_evaluate_expression(&expr, Some(&scope)));
-            assert!(mysql_can_evaluate_expression(&expr, Some(&scope)));
+            // MySQL writes the float 0.0 as `0`.
+            assert_eq!(
+                mysql_can_evaluate_expression(&expr, Some(&scope)),
+                expr != cast(col("f"), DataType::Utf8),
+                "{expr}"
+            );
         }
     }
 

@@ -1,0 +1,193 @@
+-- MySQL counts a start below 1 from the end, and answers '' for 0.
+-- oracle-sql: SELECT id, left(s, 1) FROM t
+-- keeps federated: substr
+SELECT id, substr(s, 0, 2) FROM t;
+
+-- oracle-sql: SELECT id, left(s, 1) FROM t
+-- keeps federated: substr
+SELECT id, substr(s, -1, 3) FROM t;
+
+-- oracle-sql: SELECT id FROM t WHERE left(s, 1) = 'f' AND id = 2
+-- keeps federated: substr
+SELECT id FROM t WHERE substr(s, -1, 3) = 'f' AND id < 3;
+
+-- oracle-sql: SELECT id, CASE WHEN i > 3 THEN substr(s, 5) ELSE s END FROM t WHERE id IN (1, 2)
+-- keeps federated: substr
+SELECT id, substr(s, i) FROM t WHERE id IN (1, 2);
+
+-- A negative count drops characters from the other end.
+-- oracle-sql: SELECT id, substr(s, 1, char_length(s) - 1) FROM t
+-- keeps federated: left
+SELECT id, left(s, -1) FROM t;
+
+-- oracle-sql: SELECT id, substr(s, 2) FROM t
+-- keeps federated: right
+SELECT id, right(s, -1) FROM t;
+
+-- MySQL answers NULL when any argument is.
+-- oracle-sql: SELECT id, CASE WHEN i > 3 THEN i ELSE 3 END FROM t
+-- keeps federated: greatest
+SELECT id, greatest(i, 3) FROM t;
+
+-- oracle-sql: SELECT id FROM t WHERE i >= 3 OR i IS NULL
+-- keeps federated: least
+SELECT id FROM t WHERE least(i, 3) = 3;
+
+-- One-argument log is base 10, and the natural logarithm in MySQL.
+-- oracle-sql: SELECT id, log10(f) FROM t WHERE f > 0
+-- keeps federated: log
+SELECT id, log(f) FROM t WHERE f > 0;
+
+-- MySQL rounds a tie in a DOUBLE to the even number.
+-- oracle-sql: SELECT id, 3 FROM t WHERE id = 1
+-- keeps federated: round
+SELECT id, round(f) FROM t WHERE id = 1;
+
+-- oracle-sql: SELECT id, CASE WHEN id = 5 THEN 233 ELSE ascii(s) END FROM t
+-- keeps federated: ascii
+SELECT id, ascii(s) FROM t;
+
+-- MySQL matches in the column's collation, which ignores case.
+-- oracle-sql: SELECT id, regexp_like(s, 'fo+', 'c') FROM t
+-- keeps federated: regexp_like
+SELECT id, CAST(regexp_like(s, 'fo+') AS INT) FROM t;
+
+-- oracle-sql: SELECT id FROM t WHERE regexp_like(s, '^fo+[a-z]', 'c')
+-- keeps federated: fo+
+SELECT id FROM t WHERE s ~ '^fo+[a-z]';
+
+-- oracle-sql: SELECT id FROM t WHERE regexp_like(s, '^fo+', 'i')
+-- keeps federated: fo+
+SELECT id FROM t WHERE s ~* '^fo+';
+
+-- oracle-sql: SELECT id FROM t WHERE lower(s) LIKE '%foo%'
+-- keeps federated: %FOO%
+SELECT id FROM t WHERE s ILIKE '%FOO%';
+
+-- oracle-sql: SELECT id, CASE WHEN CAST(s AS BINARY) = 'FOO' THEN NULL ELSE s END FROM t
+-- keeps federated: nullif
+SELECT id, nullif(s, 'FOO') FROM t;
+
+-- MySQL subtracts two timestamps as numbers.
+-- oracle-sql: SELECT id, CAST(truncate(timestampdiff(MICROSECOND, '2000-01-01', ts) / 86400000000, 0) AS SIGNED) FROM t
+-- keeps federated: date_part
+SELECT id, date_part('day', ts - TIMESTAMP '2000-01-01') FROM t;
+
+-- MySQL has no function of these names.
+-- oracle-sql: SELECT id, date_format(ts, '%Y-%m-%d') FROM t
+-- keeps federated: to_char
+SELECT id, to_char(ts, '%Y-%m-%d') FROM t;
+
+-- oracle-sql: SELECT CAST(date_format(ts, '%Y-%m-01') AS DATETIME) AS m, count(*) FROM t GROUP BY m
+-- keeps federated: date_trunc
+SELECT date_trunc('month', ts) AS m, count(*) FROM t GROUP BY date_trunc('month', ts);
+
+-- oracle-sql: SELECT id FROM t WHERE year(ts) = 2024
+-- keeps federated: date_trunc
+SELECT id FROM t WHERE date_trunc('year', ts) = TIMESTAMP '2024-01-01';
+
+-- oracle-sql: SELECT id, dayofweek(ts) - 1, dayofyear(ts), quarter(ts), week(ts, 3) FROM t
+-- keeps federated: date_part
+SELECT id, date_part('dow', ts), date_part('doy', ts), date_part('quarter', ts), date_part('week', ts) FROM t;
+
+-- oracle-sql: SELECT id, floor(unix_timestamp(ts)) FROM t WHERE id <> 2
+-- keeps federated: to_unixtime
+SELECT id, to_unixtime(ts) FROM t WHERE id <> 2;
+
+-- oracle-sql: SELECT id, instr(s, 'oo') FROM t
+-- keeps federated: strpos
+SELECT id, strpos(s, 'oo') FROM t;
+
+-- oracle-sql: SELECT id, CASE WHEN s IS NOT NULL THEN CAST(left(s, 1) AS BINARY) = 'f' END FROM t
+-- keeps federated: starts_with
+SELECT id, CAST(starts_with(s, 'f') AS INT) FROM t;
+
+-- oracle-sql: SELECT id, sha2(s, 256) FROM t
+-- keeps federated: sha256
+SELECT id, encode(sha256(s), 'hex') FROM t;
+
+-- oracle-sql: SELECT id, ifnull(i, 0) FROM t
+-- keeps federated: nvl
+SELECT id, nvl(i, 0) FROM t;
+
+-- oracle-sql: SELECT id, truncate(d, 1) FROM t
+-- keeps federated: trunc
+SELECT id, trunc(d, 1) FROM t;
+
+-- any_value is not an aggregate in MySQL, which answered a row for each row of the table.
+-- oracle-sql: SELECT 1
+SELECT count(*) FROM (SELECT any_value(grp) FROM t);
+
+-- keeps federated: any_value
+-- oracle-sql: SELECT grp, grp FROM t GROUP BY grp
+SELECT grp, any_value(grp) FROM t GROUP BY grp;
+
+-- oracle-sql: SELECT grp, CASE WHEN count(i) = 0 THEN NULL ELSE CAST(bit_or(i) AS SIGNED) END FROM t GROUP BY grp
+-- keeps federated: bit_or
+SELECT grp, bit_or(i) FROM t GROUP BY grp;
+
+-- oracle-sql: SELECT count(CASE WHEN s IS NOT NULL THEN i END) FROM t
+-- keeps federated: count
+SELECT count(i, s) FROM t;
+
+-- oracle-sql: SELECT grp, sum(CASE WHEN id > 1 THEN i END) FROM t GROUP BY grp
+-- keeps federated: sum
+SELECT grp, sum(i) FILTER (WHERE id > 1) FROM t GROUP BY grp;
+
+-- oracle-sql: SELECT grp, sum(i) FROM t GROUP BY grp UNION ALL SELECT NULL, sum(i) FROM t
+-- keeps federated: ROLLUP
+SELECT grp, sum(i) FROM t GROUP BY ROLLUP (grp);
+
+-- oracle-sql: SELECT id, lead(i) OVER (ORDER BY id) FROM t
+-- keeps federated: lag
+SELECT id, lag(i, -1) OVER (ORDER BY id) FROM t;
+
+-- oracle-sql: SELECT id, sum(CASE WHEN id > 1 THEN i END) OVER (ORDER BY id) FROM t
+-- keeps federated: sum
+SELECT id, sum(i) FILTER (WHERE id > 1) OVER (ORDER BY id) FROM t;
+
+-- What both evaluate alike is still sent.
+-- sends federated: substr
+SELECT id, substr(s, 2, 3) FROM t;
+
+-- sends federated: upper
+SELECT id FROM t WHERE upper(s) = 'FOO' AND id = 4;
+
+-- sends federated: EXTRACT
+SELECT date_part('year', ts) AS y, count(*), sum(i) FROM t GROUP BY date_part('year', ts);
+
+-- sends federated: round
+SELECT id, round(d, 2) FROM t;
+
+-- sends federated: concat
+SELECT id, concat(s, '-', i) FROM t;
+
+-- sends federated: stddev_samp
+SELECT grp, stddev(f), avg(i), min(i) FROM t GROUP BY grp;
+
+-- sends federated: lag
+SELECT id, lag(i, 1, 0) OVER (ORDER BY id), row_number() OVER (ORDER BY id) FROM t;
+
+-- MySQL's bitwise operators answer an unsigned number.
+-- oracle-sql: SELECT id, CAST(floor(i / 2) AS SIGNED) FROM t
+-- keeps federated: >> 1
+SELECT id, i >> 1 FROM t;
+
+-- MySQL subtracts two timestamps as numbers.
+-- oracle-sql: SELECT id FROM t WHERE ts > '2021-01-01'
+-- keeps federated: 2000-01-01
+SELECT id FROM t WHERE ts - TIMESTAMP '2000-01-01' > INTERVAL '7671 days';
+
+-- MySQL writes a timestamp and a float as other text.
+-- oracle-sql: SELECT id, date_format(ts, '%Y-%m-%dT%H:%i:%s') FROM t WHERE id IN (3, 5)
+-- keeps federated: CAST
+SELECT id, CAST(ts AS VARCHAR) FROM t WHERE id IN (3, 5);
+
+-- oracle-sql: SELECT id, CASE WHEN f = 0 THEN concat(s, '0.0') ELSE concat(s, f) END FROM t
+-- keeps federated: concat
+SELECT id, concat(s, f) FROM t;
+
+-- MySQL picks the largest text by the column's collation.
+-- oracle-sql: SELECT s FROM t WHERE id = 5
+-- keeps federated: max
+SELECT max(s) FROM t;
