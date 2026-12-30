@@ -211,9 +211,16 @@ class PinnedToolsTest(unittest.TestCase):
     def test_sccache_compile_defaults_preserve_job_settings(self):
         step_name = "Set sccache environment variables"
         job_env = self.tmp / "github_env"
+        # On macOS the action strips the runner's work directory and caches proc macros itself.
+        mac = [
+            f"SCCACHE_BASEDIRS={self.tmp}",
+            "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR,DEBUG_OUTPUT_DIR",
+            "SCCACHE_CACHE_PROC_MACROS=1",
+        ]
         cases = [
             ({}, ["SCCACHE_BASEDIRS_GIT_ROOT=1", "SCCACHE_ALLOW_INCREMENTAL=cache"]),
-            ({"RUNNER_OS": "macOS", "SPICEIO_ENDPOINT": "http://localhost:8333"}, []),
+            ({"RUNNER_OS": "macOS", "SPICEIO_ENDPOINT": "http://localhost:8333"}, mac),
+            ({"RUNNER_OS": "macOS"}, mac + ["SCCACHE_BASEDIRS_GIT_ROOT=1", "SCCACHE_ALLOW_INCREMENTAL=cache"]),
             ({"SCCACHE_BASEDIRS": "/checkout"}, ["SCCACHE_ALLOW_INCREMENTAL=cache"]),
             ({"SCCACHE_ALLOW_INCREMENTAL": "1"}, ["SCCACHE_BASEDIRS_GIT_ROOT=1"]),
             ({"SCCACHE_BASEDIRS_GIT_ROOT": "0", "SCCACHE_ALLOW_INCREMENTAL": ""}, []),
