@@ -275,24 +275,22 @@ fn source_batches() -> anyhow::Result<Vec<RecordBatch>> {
 
 /// Declares the Vortex table `name` over `/name/` with the source's columns.
 async fn create_table(ctx: &TestSessionContext, name: &str) -> anyhow::Result<()> {
-    let columns = COLUMNS
-        .iter()
-        .map(|column| {
-            let not_null = if column.nulls == Nulls::Never {
-                " NOT NULL"
-            } else {
-                ""
-            };
-            format!(
-                ", {} DECIMAL({}, {}){not_null}",
-                column.name, column.precision, column.scale
-            )
-        })
-        .collect::<String>();
+    let mut columns = vec!["id BIGINT NOT NULL".to_string()];
+    columns.extend(COLUMNS.iter().map(|column| {
+        let not_null = if column.nulls == Nulls::Never {
+            " NOT NULL"
+        } else {
+            ""
+        };
+        format!(
+            "{} DECIMAL({}, {}){not_null}",
+            column.name, column.precision, column.scale
+        )
+    }));
     ctx.session
         .sql(&format!(
-            "CREATE EXTERNAL TABLE {name} (id BIGINT NOT NULL{columns}) STORED AS vortex \
-             LOCATION '/{name}/'"
+            "CREATE EXTERNAL TABLE {name} ({}) STORED AS vortex LOCATION '/{name}/'",
+            columns.join(", ")
         ))
         .await?
         .collect()
