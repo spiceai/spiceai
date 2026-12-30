@@ -17,10 +17,10 @@ defaults:
   expect: {}
 steps:
   - source-exec:
-      src:
-        - SET SESSION cte_max_recursion_depth = 100000
-        - CREATE TABLE a (id INT PRIMARY KEY, one INT, d DECIMAL(12, 3), s VARCHAR(20), dt DATE)
-        - INSERT INTO a WITH RECURSIVE q (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM q WHERE n < 50000) SELECT n, n = 1, n / 1000, concat('0', n), DATE '2023-12-31' FROM q
+      src: |
+        SET SESSION cte_max_recursion_depth = 100000;
+        CREATE TABLE a (id INT PRIMARY KEY, one INT, d DECIMAL(12, 3), s VARCHAR(20), dt DATE);
+        INSERT INTO a WITH RECURSIVE q (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM q WHERE n < 50000) SELECT n, n = 1, n / 1000, concat('0', n), DATE '2023-12-31' FROM q;
   - start: {}
   - query: SELECT avg(one) FROM a
   - query: SELECT avg(CAST(one AS DOUBLE)) FROM a
