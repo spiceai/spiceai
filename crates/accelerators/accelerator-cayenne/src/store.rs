@@ -27,8 +27,9 @@ use cayenne::CayenneTransaction;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
-    AcceleratedStore, AccelerationSource, EngineTransaction, PublishOutcome, StageBatchAs,
-    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
+    AcceleratedStore, AccelerationSource, EngineTransaction, MergeCommitOutcome, PublishOutcome,
+    StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound,
+    TransactionCommitError,
 };
 use datafusion::catalog::TableProvider;
 use datafusion::common::Statistics;
@@ -162,6 +163,40 @@ impl AcceleratedStore for CayenneStore {
             return Ok(PublishOutcome::NotPublisher);
         }
         staged_batch_outcome(committed)
+    }
+
+    fn merges_on_other_instances(&self) -> bool {
+        self.0.merges_on_other_instances()
+    }
+
+    async fn hand_out_merge(&self) -> Result<Option<Vec<u8>>, BoxError> {
+        Ok(self.0.hand_out_merge().await?.map(|merge| merge.to_bytes()))
+    }
+
+    async fn run_handed_out_merge(&self, merge: &[u8]) -> Result<Option<Vec<u8>>, BoxError> {
+        let merge = cayenne::HandedOutMerge::from_bytes(self.0.table_name(), merge)?;
+        let merged = self.0.run_handed_out_merge(merge).await?;
+        Ok(merged.map(|merged| merged.to_bytes()))
+    }
+
+    async fn commit_handed_out_merge(&self, merged: &[u8]) -> Result<MergeCommitOutcome, BoxError> {
+        let merged = match cayenne::MergedSnapshot::from_bytes(self.0.table_name(), merged) {
+            Ok(merged) => merged,
+            Err(error) => {
+                return Ok(MergeCommitOutcome::Refused {
+                    reason: error.to_string(),
+                });
+            }
+        };
+        Ok(match self.0.commit_handed_out_merge(&merged).await? {
+            cayenne::MergeCommitOutcome::Committed => MergeCommitOutcome::Committed,
+            cayenne::MergeCommitOutcome::AlreadyCommitted => MergeCommitOutcome::AlreadyCommitted,
+            cayenne::MergeCommitOutcome::Overtaken => MergeCommitOutcome::Overtaken,
+            cayenne::MergeCommitOutcome::Refused { reason } => {
+                MergeCommitOutcome::Refused { reason }
+            }
+            cayenne::MergeCommitOutcome::NotWriter => MergeCommitOutcome::NotWriter,
+        })
     }
 
     fn is_durable_write_back(&self) -> bool {

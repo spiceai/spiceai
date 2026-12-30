@@ -1,28 +1,25 @@
 ---
 name: chDB result-correctness
 
+# Runs after merge: on each push to trunk or a release branch, and twice a day from
+# trunk_tests.yml, where a failure counts toward Trunk Health. Not on pull requests or
+# in the merge queue: dispatch it to check a branch.
 on:
   push:
     branches:
       - trunk
       - release/*
-  pull_request:
-    branches:
-      - trunk
-      - release-*
-      - release/*
-      - feature-*
-  merge_group:
-    branches:
-      - trunk
-      - release-*
-      - release/*
-      - feature-*
-
+  workflow_call:
+    inputs:
+      ref:
+        description: 'The commit to test'
+        required: true
+        type: string
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_name == 'trunk' && github.sha || 'any-sha' }}
+  # A call runs under its caller's workflow name and ref, so it keys on its own run.
+  group: chdb-result-correctness-${{ github.ref }}-${{ inputs.ref && github.run_id || github.sha }}
   cancel-in-progress: true
 
 env:
@@ -42,17 +39,12 @@ permissions:
   contents: read
 
 jobs:
-  # On a pull request both jobs are skipped at the job level, so the check is
-  # published under its name as `skipped` rather than a `success` nothing ran
-  # for (#13841); the merge-group commit is what runs the lane, as the other
-  # engine lanes do.
   check_changes:
     environment: secret-free
-    if: ${{ github.event_name != 'pull_request' }}
     runs-on: spiceai-dev-runners
     timeout-minutes: 45
     outputs:
-      relevant_changes: ${{ steps.check.outputs.relevant_changes }}
+      relevant_changes: ${{ github.event_name != 'push' || steps.check.outputs.relevant_changes == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,6 +53,7 @@ jobs:
 
       - name: Check for code changes
         id: check
+        if: github.event_name == 'push'
         uses: $/.github/actions/check-code-changes
 
   test:
@@ -68,7 +61,6 @@ jobs:
     name: chDB Result Correctness
     needs: check_changes
     timeout-minutes: 90
-    if: ${{ github.event_name != 'pull_request' }}
     runs-on: spiceai-dev-runners
     permissions:
       contents: read
@@ -77,11 +69,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.check_changes.outputs.relevant_changes == 'true'
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 1
 
-      # Saved by the "Save Cargo registry" step at the end of this job, and never
-      # from the merge queue (see there).
       - name: Restore Cargo registry
         id: cargo-registry
         if: needs.check_changes.outputs.relevant_changes == 'true'
@@ -198,12 +189,8 @@ jobs:
           echo "::error::chdb-rust could not download libchdb on 3 attempts, so the chDB result-correctness lane did not run"
           exit 1
 
-      # Not from the merge queue: a cache saved there is scoped to the queue
-      # entry's temporary `gh-readonly-queue/...` ref, which later entries and
-      # trunk cannot restore from, so each save there stored ~3 GiB that was
-      # almost never read. Merge-queue runs restore the cache trunk saves.
       - name: Save Cargo registry
-        if: needs.check_changes.outputs.relevant_changes == 'true' && github.event_name != 'merge_group' && steps.cargo-registry.outputs.cache-hit != 'true'
+        if: needs.check_changes.outputs.relevant_changes == 'true' && steps.cargo-registry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

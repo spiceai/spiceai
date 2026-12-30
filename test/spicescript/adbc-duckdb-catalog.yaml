@@ -41,6 +41,9 @@ steps:
         CREATE SCHEMA other;
         CREATE TABLE other.extra (id INTEGER, note VARCHAR);
         INSERT INTO other.extra VALUES (1, '雪'), (2, NULL);
+        CREATE TABLE other.wide (id INTEGER, uh UHUGEINT);
+        INSERT INTO other.wide VALUES (1, 99999999999999999999999999999999999999),
+          (2, 340282366920938463463374607431768211455);
         CREATE TABLE secret (id INTEGER);
         INSERT INTO secret VALUES (99);
         CREATE SCHEMA ignored;
@@ -95,6 +98,7 @@ steps:
         - [main, items]
         - [main, readings]
         - [other, extra]
+        - [other, wide]
   # A schema `include` cannot reach is still registered, with no tables.
   - query: >
       SELECT schema_name FROM information_schema.schemata
@@ -129,6 +133,11 @@ steps:
     expect: { rows: *joined_totals }
   - query: SELECT avg(amount) AS mean FROM ddb.main.readings
     expect: { rows: *mean }
+  # DuckDB exports the second value to Arrow as -1.
+  - query: SELECT uh FROM ddb.other.wide WHERE id = 1
+    expect: { rows: [['99999999999999999999999999999999999999']] }
+  - query: SELECT uh FROM ddb.other.wide WHERE id = 2
+    expect-error: "Column 'uh' holds an integer of more than 38 digits"
   - explain: SELECT id FROM ddb.main.readings WHERE id > 1
     contains: [VirtualExecutionPlan]
     omits: [FilterExec]

@@ -23,9 +23,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use super::{DuckLakePool, query_strings};
+use crate::adbc_database::AdbcDatabase;
 use crate::catalog_filter::TableSelector;
 use crate::skipped_table::SkippedTable;
-use adbc_driver_manager::ManagedDatabase;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::common::TableReference;
@@ -74,7 +74,7 @@ fn execute_ddl(pool: Arc<DuckLakePool>, sql: String) -> DFResult<()> {
 
 /// A table factory paired with its catalog's SQL dialect.
 pub struct DuckLakeTableFactory {
-    factory: Option<AdbcTableFactory<ManagedDatabase>>,
+    factory: Option<AdbcTableFactory<AdbcDatabase>>,
     dialect: Arc<dyn Dialect + Send + Sync>,
 }
 

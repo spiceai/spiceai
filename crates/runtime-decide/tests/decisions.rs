@@ -654,7 +654,7 @@ async fn named_options_are_never_confused() {
     let jev = Mock::failing_on("technical");
     let ctx = session(vec![("jev", Arc::clone(&jev))], tickets(4, 1));
 
-    // `on_error => 'null'` alone arrives in the same position `model` would.
+    // `on_error => 'null'` alone must not be read as the `model` it skips.
     assert_eq!(
         run(
             &ctx,
@@ -675,6 +675,47 @@ async fn named_options_are_never_confused() {
         run_err(&ctx, "SELECT ai_if(body, model => 'jev') FROM tickets").await,
         "Error during planning: ai_if: missing required argument `condition`. Usage: ai_if(input, condition[, model => 'name'][, on_error => 'fail' | 'null'])"
     );
+    for (call, missing) in [
+        ("ai_if(condition => 'refund')", "input"),
+        ("ai_probability(condition => 'refund')", "input"),
+        ("ai_classify(labels => '[\"a\", \"b\"]')", "input"),
+        (
+            "ai_score(instructions => 'q', levels => '[\"a\", \"b\"]')",
+            "input",
+        ),
+        ("ai_score(body, levels => '[\"a\", \"b\"]')", "instructions"),
+        ("ai_decide(questions => '{}')", "input"),
+        // Neither a list nor a subquery keeps the name it is passed by.
+        ("ai_classify(labels => ['a', 'b'], model => 'jev')", "input"),
+        ("ai_classify(labels => ['a', 'b'])", "input"),
+        ("ai_if(condition => (SELECT 'refund'))", "input"),
+        (
+            "ai_if(condition => (SELECT 'refund'), model => 'jev')",
+            "input",
+        ),
+    ] {
+        let (function, _) = call.split_once('(').expect("a function call");
+        let error = run_err(&ctx, &format!("SELECT {call} FROM tickets")).await;
+        let expected =
+            format!("Error during planning: {function}: missing required argument `{missing}`. ");
+        assert!(error.starts_with(&expected), "{call}: {error}");
+    }
+    // A NULL in the call is an input like any other.
+    for call in [
+        "ai_if(NULL, 'refund', on_error => 'null')",
+        "ai_if(NULL, condition => 'refund')",
+        "ai_if(input => NULL, condition => 'refund')",
+    ] {
+        assert_eq!(
+            run(
+                &ctx,
+                &format!("SELECT {call} AS refund FROM tickets WHERE id = 1"),
+            )
+            .await,
+            "+--------+\n| refund |\n+--------+\n|        |\n+--------+",
+            "{call}"
+        );
+    }
 }
 
 /// A refusal answers one question. Calls that share a request keep their own answers
