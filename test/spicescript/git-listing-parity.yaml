@@ -2,8 +2,8 @@ name: git-listing-parity
 duration: 12s
 description: >
   A Git dataset returns what git itself returns for the same commit: every
-  file's mode, object, size, name, text and dates, read directly and from a
-  Cayenne copy. The repository holds a merge, a rename, a file deleted and added
+  file's mode, object, size, name, text and first date, read directly and from
+  a Cayenne copy. The repository holds a merge, a rename, a file deleted and added
   again, links, a submodule, an executable, empty, binary and CRLF files, a file
   of exactly max_file_bytes and one a byte longer, and names with spaces, quotes,
   wildcards and other scripts. `include` selects the files git's pathspec does.
@@ -122,9 +122,12 @@ steps:
         commit git tag -a -m annotated v1
         git clone -q --bare . /srv/git/${sources.remote.namespace}.git
         # The files of a commit up to a size, as git lists them: mode, object, size, a tab, path.
+        # The oracles below run git outside a pipeline, so a git failure fails the step.
         cat > /tmp/${sources.remote.namespace}.sh <<'EOF'
+        set -e
         cd /srv/git/${sources.remote.namespace}.git
-        git ls-tree -r -l -z "$1" | tr '\0' '\n' |
+        git ls-tree -r -l -z "$1" > /tmp/${sources.remote.namespace}.tree
+        tr '\0' '\n' < /tmp/${sources.remote.namespace}.tree |
           awk -v limit="$2" '$2 == "blob" && $4 <= limit { path = $0; sub(/^[^\t]*\t/, "", path); print $1, $3, $4 "\t" path }'
         EOF
   - start: { ready: false }
@@ -143,7 +146,8 @@ steps:
     eventually: 60s
     oracle-sql: |
       cd /srv/git/${sources.remote.namespace}.git
-      git diff-tree -r -z --name-only --no-renames "$(git hash-object -t tree /dev/null)" 'v1^{tree}' -- '*.md' 'src/**' | tr '\0' '\n'
+      git diff-tree -r -z --name-only --no-renames "$(git hash-object -t tree /dev/null)" 'v1^{tree}' -- '*.md' 'src/**' > /tmp/${sources.remote.namespace}.selected || exit 1
+      tr '\0' '\n' < /tmp/${sources.remote.namespace}.selected
   # What the fixture must hold for the comparisons above to mean something.
   - query: SELECT count(*), count(DISTINCT mode), count(*) - count(content), sum(CASE WHEN size = 524288 THEN 1 ELSE 0 END) FROM files
     expect: { rows: [['326', '3', '2', '1']] }
@@ -157,25 +161,31 @@ steps:
   # The text, by its SHA-256. A file that is not UTF-8 has none.
   - query: SELECT concat_ws(' ', CASE WHEN content IS NULL THEN 'none' ELSE encode(sha256(content), 'hex') END, sha) FROM files
     oracle-sql: |
+      set -e
       cd /srv/git/${sources.remote.namespace}.git
-      sh /tmp/${sources.remote.namespace}.sh v1 524288 | cut -d ' ' -f 2 | while read -r blob; do
-        if git cat-file blob "$blob" | iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1; then
-          echo "$(git cat-file blob "$blob" | sha256sum | cut -d ' ' -f 1) $blob"
-        else
-          echo "none $blob"
+      sh /tmp/${sources.remote.namespace}.sh v1 524288 > /tmp/${sources.remote.namespace}.files
+      while read -r mode blob rest; do
+        git cat-file blob "$blob" > /tmp/${sources.remote.namespace}.blob
+        text=none
+        if iconv -f UTF-8 -t UTF-8 /tmp/${sources.remote.namespace}.blob > /dev/null 2>&1; then
+          text=$(sha256sum < /tmp/${sources.remote.namespace}.blob | cut -d ' ' -f 1)
         fi
-      done
+        echo "$text $blob"
+      done < /tmp/${sources.remote.namespace}.files
 
-  # created_at is the date of the oldest commit that holds the path, updated_at of the newest.
-  - query: SELECT concat_ws(' ', CAST(CAST(created_at AS BIGINT) / 1000 AS VARCHAR), CAST(CAST(updated_at AS BIGINT) / 1000 AS VARCHAR), path) FROM files
+  # created_at is the date of the oldest commit that holds the path. What updated_at should be is
+  # an open question: https://github.com/spiceai/spiceai/issues/17891
+  - query: SELECT concat_ws(' ', CAST(CAST(created_at AS BIGINT) / 1000 AS VARCHAR), path) FROM files
     oracle-sql: |
+      set -e
       cd /srv/git/${sources.remote.namespace}.git
-      git log --topo-order --format='%H %ct' v1 | while read -r commit date; do
-        sh /tmp/${sources.remote.namespace}.sh "$commit" 524288 | awk -F '\t' -v date="$date" '{ print date "\t" $2 }'
-      done | awk -F '\t' '
-        !($2 in newest) { newest[$2] = $1 }
-        { oldest[$2] = $1 }
-        END { for (path in newest) if (newest[path] == newest["README.md"]) print oldest[path], newest[path], path }'
+      sh /tmp/${sources.remote.namespace}.sh v1 524288 > /tmp/${sources.remote.namespace}.files
+      git log --topo-order --format='%H %ct' v1 > /tmp/${sources.remote.namespace}.log
+      while read -r commit date; do
+        sh /tmp/${sources.remote.namespace}.sh "$commit" 524288 > /tmp/${sources.remote.namespace}.then
+        awk -F '\t' -v date="$date" '{ print date "\t" $2 }' /tmp/${sources.remote.namespace}.then
+      done < /tmp/${sources.remote.namespace}.log > /tmp/${sources.remote.namespace}.dates
+      awk -F '\t' 'NR == FNR { oldest[$2] = $1; next } { print oldest[$2], $2 }' /tmp/${sources.remote.namespace}.dates /tmp/${sources.remote.namespace}.files
 
   # Filters: git's listing cut by another tool, then the scan and the accelerated copy against each other.
   - query: SELECT concat_ws(' ', mode, sha, CAST(size AS VARCHAR)) || chr(9) || path FROM files WHERE mode IN ('120000', '100755') OR size BETWEEN 1 AND 3
@@ -189,7 +199,17 @@ steps:
     expect: { rows: [[empty.txt]] }
   - query: SELECT path FROM files WHERE content IS NULL
     expect: { rows: [[binary.dat], [latin.txt]] }
-  - query: SELECT path FROM files WHERE created_at < updated_at AND path IN ('README.md', 'side.txt', 'many/7.txt', 'missing')
+  - query: SELECT path FROM files WHERE created_at < TIMESTAMP '2023-11-14 23:40:00' AND path IN ('README.md', 'side.txt', 'many/7.txt', 'missing')
     expect: { rows: [[README.md], [side.txt]] }
   - query: SELECT f.path, e.path AS earlier_path FROM files f JOIN earlier e ON f.sha = e.sha WHERE f.path LIKE 'src/%'
     expect: { rows: [[src/main.rs, src/main.rs], [src/renamed.rs, src/lib.rs]] }
+
+  # Which engine answered.
+  - explain: &plan SELECT path, content FROM files WHERE size = 0
+    only: federated
+    contains: ['GitExec:', 'filter=size@']
+    omits: [CayenneAccelerationExec]
+  - explain: *plan
+    only: cayenne
+    contains: [CayenneAccelerationExec]
+    omits: ['GitExec:']
