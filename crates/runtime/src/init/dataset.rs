@@ -10811,9 +10811,9 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         }
 
         /// The other instance can write the acceleration for as long as both run, so startup
-        /// ends without the dataset, and without a `localpod` dataset that waits behind a
-        /// parent that loads. Startup still waits for that parent, and for its view. A view
-        /// that reads a waiting dataset registers once it loads.
+        /// ends without the dataset, and without a `localpod` chain that has a waiting
+        /// dataset, but not before the dataset that chain reads. What reads a waiting
+        /// dataset loads after it.
         #[tokio::test]
         async fn startup_does_not_wait_for_a_dataset_another_instance_writes() {
             register_connector_factory("schema_only", Arc::new(SchemaOnlyConnectorFactory)).await;
@@ -10827,11 +10827,12 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 view.sql = Some(format!("SELECT id FROM {table}"));
                 view
             };
-            let mut accelerated_pod = spicepod_dataset("localpod:customers", "customers_pod");
+            let mut accelerated_pod = spicepod_dataset("localpod:customers_pod", "customers_copy");
             accelerated_pod.acceleration = accelerated.acceleration.clone();
             let app = app::AppBuilder::new("writer_change_reload")
                 .with_dataset(accelerated)
                 .with_dataset(spicepod_dataset("schema_only:any", "customers"))
+                .with_dataset(spicepod_dataset("localpod:customers", "customers_pod"))
                 .with_dataset(accelerated_pod)
                 .with_dataset(spicepod_dataset("localpod:orders", "orders_pod"))
                 .with_view(view("orders_view", "orders_pod"))
@@ -10848,10 +10849,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             .await
             .expect("startup ends while the other instance writes orders");
             let exists = |table: &str| runtime.df.table_exists(&TableReference::bare(table));
-            for table in ["customers", "customers_view"] {
-                assert!(exists(table), "startup waits for {table}");
-            }
-            assert!(!exists("customers_pod"));
+            assert!(exists("customers"), "startup waits for customers");
+            assert!(!exists("customers_copy"));
             assert!(!runtime.df.table_exists(&orders()));
             assert!(
                 orders_await_their_writer(&runtime),
@@ -10859,15 +10858,18 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 status_of_orders(&runtime)
             );
 
+            let registered = async |tables: &[&str]| {
+                let registered =
+                    test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                        tables.iter().all(|table| exists(table))
+                    })
+                    .await;
+                assert!(registered, "{tables:?} must load");
+            };
+            registered(&["customers_view", "customers_pod"]).await;
             pass_an_attempt(&accelerator).await;
             writes.send_replace(true);
-            let waited = ["orders", "orders_pod", "orders_view", "customers_pod"];
-            let loaded =
-                test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
-                    waited.iter().all(|table| exists(table))
-                })
-                .await;
-            assert!(loaded, "{waited:?} load once this instance writes them");
+            registered(&["orders", "orders_pod", "orders_view", "customers_copy"]).await;
             runtime.status.mark_shutdown();
         }
 
