@@ -1205,7 +1205,18 @@ impl ObjectNativeCatalog {
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
-        let dropped = domain.drop_table(name).await;
+        let dropped = async {
+            // A drop refused by the registry after this log committed it leaves the
+            // dataset registered without its table, and every query of it fails.
+            if own {
+                if !table_ids.is_empty() {
+                    domain.ensure_accepting().await?;
+                }
+                self.take_registry().await?;
+            }
+            domain.drop_table(name).await
+        }
+        .await;
         if alone {
             // Followed as a replica before the lease is handed back, so a log
             // the registry still names after a failed commit below is
@@ -1244,6 +1255,48 @@ impl ObjectNativeCatalog {
         let tables = domain.tables().await;
         self.routes.write().refresh(&domain, tables);
         Ok(dropped)
+    }
+
+    /// Wait until this instance writes the registry, asking the instance that writes
+    /// it for its lease, which its holder hands over at its next renewal. Bounded by
+    /// two lease durations: the lease of a holder that ended lapses within one.
+    /// # Errors
+    /// Returns [`CatalogError::WrittenByAnotherInstance`] when another instance still
+    /// writes the registry then, or the error of a registry that accepts no change.
+    async fn take_registry(&self) -> CatalogResult<()> {
+        let lease = self.lease_duration();
+        let deadline = tokio::time::Instant::now() + lease * 2;
+        // Withdraws the request when the wait ends, however it ends.
+        let mut requested = None;
+        loop {
+            let refused = match self.registry.ensure_accepting().await {
+                Err(refused @ CatalogError::WrittenByAnotherInstance { .. }) => refused,
+                accepting => return accepting,
+            };
+            let Some(unit) = &self.registry.unit else {
+                return Err(refused);
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(refused);
+            }
+            if requested.is_none() {
+                let request =
+                    requested.insert(super::unit::HandoffRequested::new(Arc::clone(unit)));
+                // Bounded, so a stalled write does not hold the wait past its deadline.
+                let _ = tokio::time::timeout(lease / 6, request.request()).await;
+            }
+            tokio::time::sleep((lease / 6).max(std::time::Duration::from_millis(50))).await;
+        }
+    }
+
+    /// The duration of the writer leases of this location.
+    fn lease_duration(&self) -> std::time::Duration {
+        match self.config.access {
+            super::Access::Leased(settings) => settings.duration,
+            super::Access::Writer | super::Access::Replica => {
+                super::LeaseSettings::default().duration
+            }
+        }
     }
 
     /// Drop the dataset another instance created as `name` after it dropped `domain`,
@@ -2163,12 +2216,7 @@ impl ObjectNativeCatalog {
     /// handoff interrupts on the holder is fenced, and starts again
     /// ([`Self::create_dataset_retrying`]).
     async fn wait_for_registration(&self, name: &str) -> CatalogResult<()> {
-        let lease = match self.config.access {
-            super::Access::Leased(settings) => settings.duration,
-            super::Access::Writer | super::Access::Replica => {
-                super::LeaseSettings::default().duration
-            }
-        };
+        let lease = self.lease_duration();
         let unit = self.registry.unit.clone();
         let started = tokio::time::Instant::now();
         // The registry's progress defers the request only this long, about
@@ -2811,6 +2859,52 @@ mod tests {
             Recreated::create(&restarted, live.clone()).await,
             (third_id, live, third)
         );
+    }
+
+    /// An instance that writes a dataset, but not the registry, drops the dataset
+    /// only once it writes both: the instance that writes the registry hands it over
+    /// when asked, and while it cannot, the refused drop leaves the table as it is.
+    #[tokio::test]
+    async fn a_drop_changes_nothing_until_this_instance_writes_the_registry() {
+        use crate::catalog::MetadataCatalog;
+        for registry_writer_runs in [true, false] {
+            let location = Recreated::new();
+            let grace = std::time::Duration::from_millis(100);
+            let lease = std::time::Duration::from_secs(if registry_writer_runs { 2 } else { 60 });
+            let first = location.open_with("first", lease, grace).await;
+            Recreated::create(&first, Recreated::new_path(&first)).await;
+            let second = location
+                .open_with("second", std::time::Duration::from_secs(2), grace)
+                .await;
+            let orders = |catalog: &super::ObjectNativeCatalog| {
+                let log = catalog.routes.read().datasets.get("orders").cloned();
+                log.expect("the log of orders")
+            };
+            orders(&first).decline_lease().await;
+            let first = registry_writer_runs.then_some(first);
+            Recreated::wait_until(&orders(&second)).await;
+            assert!(
+                second.registry.ensure_accepting().await.is_err(),
+                "precondition: the first instance writes the registry"
+            );
+
+            let dropped = second.drop_table("orders").await;
+            let stored = second.get_table("orders").await;
+            if registry_writer_runs {
+                assert!(matches!(dropped, Ok(true)), "{dropped:?}");
+                assert!(stored.is_err(), "the table is dropped");
+            } else {
+                assert!(
+                    matches!(
+                        dropped,
+                        Err(crate::CatalogError::WrittenByAnotherInstance { .. })
+                    ),
+                    "{dropped:?}"
+                );
+                assert_eq!(stored.expect("the table is kept").table_name, "orders");
+            }
+            drop(first);
+        }
     }
 
     /// The same while the dropped folder waits to be deleted: the create does

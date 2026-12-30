@@ -322,6 +322,11 @@ impl Domain {
         unit.end_alone(self, &prefix).await;
     }
 
+    /// `Err` when this log accepts no change from this instance.
+    pub(super) async fn ensure_accepting(&self) -> CatalogResult<()> {
+        self.inner.take().await.ensure_accepting()
+    }
+
     /// Take this log's unit again when its lease is free: this instance's
     /// Spicepod defines the dataset as its copy records it.
     pub(super) fn accept_lease(&self) {
