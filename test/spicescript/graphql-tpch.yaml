@@ -1,0 +1,125 @@
+name: graphql-tpch
+duration: 60s
+description: >
+  TPC-H (scale 0.01) through a paginated `graphql:` dataset per table answers
+  as PostgreSQL does over the same rows. The endpoint is PostGraphile, a
+  GraphQL server that shares no code with Spice, over that PostgreSQL database.
+  It sends `bigint` and `numeric` values as strings, so a view per table casts
+  them, and no digit passes through a float. A ninth table holds NULLs, the
+  ends of the integer ranges, a 38-digit decimal and text that JSON escapes,
+  on each of its three pages.
+
+sources:
+  pg: { kind: postgres }
+  api:
+    kind: docker
+    image: docker.io/graphile/postgraphile:4.14.1
+    ports: [5000]
+    # The image's entrypoint is the server, and the database it serves exists only once
+    # the steps run. This one keeps the container up; a step starts the one Spice reads.
+    command: [--connection, 'postgres://127.0.0.1:1/none', --port, '5001', --retry-on-init-fail]
+    ready: 'true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: graphql-tpch
+  datasets:
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_region
+      params: { graphql_query: 'query { allRegions(first: 1000) { nodes { r_regionkey: rRegionkey r_name: rName r_comment: rComment } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_nation
+      params: { graphql_query: 'query { allNations(first: 10) { nodes { n_nationkey: nNationkey n_name: nName n_regionkey: nRegionkey n_comment: nComment } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_supplier
+      params: { graphql_query: 'query { allSuppliers(first: 30) { nodes { s_suppkey: sSuppkey s_name: sName s_address: sAddress s_nationkey: sNationkey s_phone: sPhone s_acctbal: sAcctbal s_comment: sComment } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_customer
+      params: { graphql_query: 'query { allCustomers(first: 1000) { nodes { c_custkey: cCustkey c_name: cName c_address: cAddress c_nationkey: cNationkey c_phone: cPhone c_acctbal: cAcctbal c_mktsegment: cMktsegment c_comment: cComment } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_part
+      params: { graphql_query: 'query { allParts(first: 1000) { nodes { p_partkey: pPartkey p_name: pName p_mfgr: pMfgr p_brand: pBrand p_type: pType p_size: pSize p_container: pContainer p_retailprice: pRetailprice p_comment: pComment } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_partsupp
+      params: { graphql_query: 'query { allPartsupps(first: 1000) { nodes { ps_partkey: psPartkey ps_suppkey: psSuppkey ps_availqty: psAvailqty ps_supplycost: psSupplycost ps_comment: psComment } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_orders
+      params: { graphql_query: 'query { allOrders(first: 5000) { nodes { o_orderkey: oOrderkey o_custkey: oCustkey o_orderstatus: oOrderstatus o_totalprice: oTotalprice o_orderdate: oOrderdate o_orderpriority: oOrderpriority o_clerk: oClerk o_shippriority: oShippriority o_comment: oComment } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_lineitem
+      params: { graphql_query: 'query { allLineitems(first: 5000) { nodes { l_orderkey: lOrderkey l_partkey: lPartkey l_suppkey: lSuppkey l_linenumber: lLinenumber l_quantity: lQuantity l_extendedprice: lExtendedprice l_discount: lDiscount l_tax: lTax l_returnflag: lReturnflag l_linestatus: lLinestatus l_shipdate: lShipdate l_commitdate: lCommitdate l_receiptdate: lReceiptdate l_shipinstruct: lShipinstruct l_shipmode: lShipmode l_comment: lComment } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:http://127.0.0.1:${sources.api.port.5000}/graphql'
+      name: raw_facts
+      params: { graphql_query: 'query { allFacts(first: 4) { nodes { id small big amount ratio note flag day seen } pageInfo { hasNextPage endCursor } } }' }
+  views:
+    - name: region
+      sql: SELECT CAST(r_regionkey AS BIGINT) AS r_regionkey, r_name, r_comment FROM raw_region
+    - name: nation
+      sql: SELECT CAST(n_nationkey AS BIGINT) AS n_nationkey, n_name, CAST(n_regionkey AS BIGINT) AS n_regionkey, n_comment FROM raw_nation
+    - name: supplier
+      sql: SELECT CAST(s_suppkey AS BIGINT) AS s_suppkey, s_name, s_address, CAST(s_nationkey AS BIGINT) AS s_nationkey, s_phone, CAST(s_acctbal AS DECIMAL(15, 2)) AS s_acctbal, s_comment FROM raw_supplier
+    - name: customer
+      sql: SELECT CAST(c_custkey AS BIGINT) AS c_custkey, c_name, c_address, CAST(c_nationkey AS BIGINT) AS c_nationkey, c_phone, CAST(c_acctbal AS DECIMAL(15, 2)) AS c_acctbal, c_mktsegment, c_comment FROM raw_customer
+    - name: part
+      sql: SELECT CAST(p_partkey AS BIGINT) AS p_partkey, p_name, p_mfgr, p_brand, p_type, CAST(p_size AS BIGINT) AS p_size, p_container, CAST(p_retailprice AS DECIMAL(15, 2)) AS p_retailprice, p_comment FROM raw_part
+    - name: partsupp
+      sql: SELECT CAST(ps_partkey AS BIGINT) AS ps_partkey, CAST(ps_suppkey AS BIGINT) AS ps_suppkey, CAST(ps_availqty AS BIGINT) AS ps_availqty, CAST(ps_supplycost AS DECIMAL(15, 2)) AS ps_supplycost, ps_comment FROM raw_partsupp
+    - name: orders
+      sql: SELECT CAST(o_orderkey AS BIGINT) AS o_orderkey, CAST(o_custkey AS BIGINT) AS o_custkey, o_orderstatus, CAST(o_totalprice AS DECIMAL(15, 2)) AS o_totalprice, CAST(o_orderdate AS DATE) AS o_orderdate, o_orderpriority, o_clerk, CAST(o_shippriority AS BIGINT) AS o_shippriority, o_comment FROM raw_orders
+    - name: lineitem
+      sql: SELECT CAST(l_orderkey AS BIGINT) AS l_orderkey, CAST(l_partkey AS BIGINT) AS l_partkey, CAST(l_suppkey AS BIGINT) AS l_suppkey, CAST(l_linenumber AS BIGINT) AS l_linenumber, CAST(l_quantity AS DECIMAL(15, 2)) AS l_quantity, CAST(l_extendedprice AS DECIMAL(15, 2)) AS l_extendedprice, CAST(l_discount AS DECIMAL(15, 2)) AS l_discount, CAST(l_tax AS DECIMAL(15, 2)) AS l_tax, l_returnflag, l_linestatus, CAST(l_shipdate AS DATE) AS l_shipdate, CAST(l_commitdate AS DATE) AS l_commitdate, CAST(l_receiptdate AS DATE) AS l_receiptdate, l_shipinstruct, l_shipmode, l_comment FROM raw_lineitem
+    - name: facts
+      sql: SELECT CAST(id AS BIGINT) AS id, small, CAST(big AS BIGINT) AS big, CAST(amount AS DECIMAL(38, 10)) AS amount, ratio, note, flag, CAST(day AS DATE) AS day, CAST(seen AS TIMESTAMP) AS seen FROM raw_facts
+
+defaults:
+  expect: { oracle: pg }
+
+steps:
+  - dbgen: { scale: 0.01, into: [pg] }
+  # PostGraphile pages by primary key.
+  - source-exec:
+      pg:
+        - 'ALTER TABLE region ADD PRIMARY KEY (r_regionkey); ALTER TABLE nation ADD PRIMARY KEY (n_nationkey); ALTER TABLE supplier ADD PRIMARY KEY (s_suppkey); ALTER TABLE customer ADD PRIMARY KEY (c_custkey); ALTER TABLE part ADD PRIMARY KEY (p_partkey); ALTER TABLE partsupp ADD PRIMARY KEY (ps_partkey, ps_suppkey); ALTER TABLE orders ADD PRIMARY KEY (o_orderkey); ALTER TABLE lineitem ADD PRIMARY KEY (l_orderkey, l_linenumber);'
+        - >-
+          CREATE TABLE facts (id bigint PRIMARY KEY, small int, big bigint, amount numeric(38, 10), ratio float8,
+          note text, flag boolean, day date, seen timestamp)
+        - |
+          INSERT INTO facts VALUES
+            (1, 1, 1, 1.5, 0.5, 'first', true, '2024-02-29', '2024-02-29 23:59:59.123456'),
+            (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+            (3, 2147483647, 9223372036854775807, 9999999999999999999999999999.9999999999, 1e300, '', false, '9999-12-31', '2262-01-01 00:00:00'),
+            (4, -2147483648, -9223372036854775808, -9999999999999999999999999999.9999999999, -1e-300, ' "quoted" \ back/slash ', true, '0001-01-01', '1970-01-01 00:00:00'),
+            (5, NULL, 9007199254740993, 0.0000000001, 2, E'line\nbreak\ttab', NULL, '1969-12-31', '1969-12-31 23:59:59.999999'),
+            (6, 0, 0, 0, 0, 'naïve 日本語 🚀', false, NULL, NULL),
+            (7, NULL, NULL, NULL, NULL, 'null', NULL, NULL, NULL),
+            (8, 8, -8, 12345678901234567890.0123456789, 3.141592653589793, '{"a": [1, null]}', true, '2000-01-01', '2000-01-01 12:00:00.000001'),
+            (9, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+        - ANALYZE
+  - source-exec:
+      api: |
+        ./cli.js --connection 'postgres://postgres:${sources.pg.params.pg_pass}@${sources.pg.container_ip}:5432/${sources.pg.namespace}' \
+          --host 0.0.0.0 --port 5000 --disable-graphiql --disable-query-log > /tmp/api.log 2>&1 &
+        for _ in $(seq 60); do
+          wget -qO- --header 'Content-Type: application/json' --post-data '{"query":"{ allFacts { totalCount } }"}' \
+            http://127.0.0.1:5000/graphql 2>&1 | grep '"totalCount":9' && exit 0
+          sleep 1
+        done
+        cat /tmp/api.log >&2; exit 1
+  - start: {}
+
+  - explain: SELECT count(*) FROM raw_lineitem
+    contains: [GraphQLTableProviderExec]
+  # The largest table takes 13 pages. Its keys and sums are exact.
+  - query: >-
+      SELECT count(*) AS n, count(DISTINCT l_orderkey * 10 + l_linenumber) AS keys, sum(l_extendedprice) AS price,
+      min(l_shipdate) AS first_day, max(l_receiptdate) AS last_day FROM lineitem
+    comparison: exact
+  - query: SELECT * FROM facts ORDER BY id
+    comparison: exact
+  - query: SELECT count(small) AS s, count(big) AS b, count(amount) AS a, count(note) AS n, count(flag) AS f, count(day) AS d, count(seen) AS t FROM facts
+  - query: SELECT id FROM facts WHERE note IS NULL OR note = 'null' ORDER BY id
+  - query: SELECT id, amount FROM facts WHERE amount < 0 OR big > 9007199254740992 ORDER BY id
+    comparison: exact
+
+  - corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
