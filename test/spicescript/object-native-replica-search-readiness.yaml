@@ -1,0 +1,95 @@
+name: object-native-replica-search-readiness
+duration: 10s
+description: >
+  SQL text_search cannot answer from an empty local index while the first
+  load is pending. A writer and a joining replica must both report the same
+  readiness error as a table scan, then return every committed hit.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  writer: {}
+  replica: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replica-search-readiness
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false }, search_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      # Two indexed columns exercise the local Tantivy index.
+      columns:
+        - { name: body, full_text_search: { enabled: true, row_id: [id] } }
+        - { name: title, full_text_search: { enabled: true, row_id: [id] } }
+
+defaults:
+  run-variants: side-by-side
+
+steps:
+  # Hold the source query until both instances have been checked.
+  - source-exec:
+      src: |
+        CREATE TABLE gate (opened boolean);
+        CREATE FUNCTION wait_for_gate() RETURNS boolean LANGUAGE plpgsql AS $$
+        BEGIN
+          WHILE NOT EXISTS (SELECT 1 FROM gate) LOOP
+            IF clock_timestamp() - statement_timestamp() > interval '120 seconds' THEN
+              RAISE EXCEPTION 'gate did not open';
+            END IF;
+            PERFORM pg_sleep(0.05);
+          END LOOP;
+          RETURN true;
+        END $$;
+        CREATE TABLE original (id bigint PRIMARY KEY, title text, body text);
+        INSERT INTO original VALUES
+          (1, 'first', 'quartz checkout'), (2, 'quartz', 'plain checkout'),
+          (3, 'third', 'quartz refund');
+        CREATE VIEW items AS SELECT * FROM original WHERE wait_for_gate();
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - query: &scan SELECT count(*) FROM items
+    expect-error: &loading Acceleration not ready; loading initial data for items
+    eventually: 20s
+    only: writer
+  - start: { ready: false }
+    only: replica
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /0/name, equals: items }
+        - { pointer: /0/writer, equals: '${instances.writer.id}' }
+    eventually: 20s
+  - query: *scan
+    expect-error: *loading
+    eventually: 20s
+    only: replica
+  - query: SELECT count(*) AS n FROM text_search(items, 'quartz', body, 10)
+    expect-error: *loading
+  - source-exec: { src: INSERT INTO gate VALUES (true) }
+    only: writer
+  - http: { path: /v1/ready, method: GET }
+    expect: { status: 200 }
+    eventually: 30s
+  - query: SELECT id FROM text_search(items, 'quartz', body, 10) ORDER BY id
+    expect: { rows: [['1'], ['3']] }
+  - query: SELECT id FROM text_search(items, 'quartz', title, 10)
+    expect: { rows: [['2']] }
