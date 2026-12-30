@@ -745,7 +745,7 @@ impl DeleteScanTable {
     pub(crate) async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let Some(files) = &self.committed_files else {
@@ -768,7 +768,7 @@ impl DeleteScanTable {
             FileGroup::new(files.to_vec()).split_files(state.config().target_partitions());
         let config = FileScanConfigBuilder::new(object_store_url, file_source)
             .with_file_groups(file_groups)
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(<[usize]>::to_vec))?
             .build();
         format.create_physical_plan(state, config).await
     }

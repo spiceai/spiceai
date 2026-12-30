@@ -20,6 +20,7 @@ limitations under the License.
 //! This module provides a catalog provider that connects to a `DuckLake` catalog using `DuckDB`
 //! with the `ducklake` extension.
 
+use crate::adbc_database::AdbcDatabase;
 use crate::adbc_helpers::{
     AdbcInitError, DUCKDB_DRIVER, ManagedDuckDbError, check_duckdb_version, driver_entrypoint,
     load_adbc_database, managed_duckdb_options,
@@ -40,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A connector's connections to the installed `DuckDB` database that has its
 /// lake attached.
 pub struct DuckLakePool {
-    resources: Option<(Arc<ADBCPool<ManagedDatabase>>, ManagedDatabase)>,
+    resources: Option<(Arc<ADBCPool<AdbcDatabase>>, ManagedDatabase)>,
     catalog_name: String,
     write_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -252,7 +253,7 @@ impl DuckLakePool {
     /// thread.
     fn new(lake: AttachedLake) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let pool = Arc::new(
-            AdbcConnectionPoolBuilder::new(lake.database.clone())
+            AdbcConnectionPoolBuilder::new(AdbcDatabase::new(lake.database.clone(), DUCKDB_DRIVER))
                 .with_join_push_down(JoinPushDown::AllowedFor(lake.join_context))
                 .build()?,
         );
@@ -281,7 +282,7 @@ impl DuckLakePool {
     ///
     /// # Errors
     /// Returns an error if the connector is closed.
-    pub fn adbc_pool(&self) -> Result<Arc<ADBCPool<ManagedDatabase>>, Error> {
+    pub fn adbc_pool(&self) -> Result<Arc<ADBCPool<AdbcDatabase>>, Error> {
         self.resources
             .as_ref()
             .map(|(pool, _)| Arc::clone(pool))

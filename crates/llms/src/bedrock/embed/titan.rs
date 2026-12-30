@@ -15,11 +15,10 @@ limitations under the License.
 */
 
 use serde::{Deserialize, Serialize};
-use snafu::ensure;
 
 use crate::{
     bedrock::embed::BedrockEmbeddingConfig,
-    embeddings::{FailedToExtractEmbeddingsSnafu, Result as EmbedResult},
+    embeddings::{Error as EmbedError, Result as EmbedResult},
 };
 pub const TITAN_TEXT_EMBED_V2: &str = "amazon.titan-embed-text-v2:0";
 
@@ -56,15 +55,15 @@ impl BedrockEmbeddingConfig<TitanEmbedRequest, TitanEmbedResponse> for TitanConf
             .map(|t| {
                 // For Titan models, we need to be more careful about token limits
                 // This is still an approximation as we don't have access to the actual tokenizer
-                ensure!(
-                    t.split_whitespace().count() <= MAX_TITAN_INPUT_LENGTH,
-                    FailedToExtractEmbeddingsSnafu {
-                        message: format!(
-                        "Input {} is longer than maximum supported length {MAX_TITAN_INPUT_LENGTH}",
-                        t.len(),
-                    )
-                    }
-                );
+                let words = t.split_whitespace().count();
+                if words > MAX_TITAN_INPUT_LENGTH {
+                    return Err(EmbedError::FailedToPrepareInput {
+                        source: format!(
+                            "a text has {words} words, and Titan models take at most {MAX_TITAN_INPUT_LENGTH} tokens. Shorten the text, or split it into chunks."
+                        )
+                        .into(),
+                    });
+                }
 
                 Ok(TitanEmbedRequest {
                     input_text: t,

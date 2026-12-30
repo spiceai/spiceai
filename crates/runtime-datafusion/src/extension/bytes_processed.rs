@@ -29,7 +29,7 @@ use datafusion::physical_expr::OrderingRequirements;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::SortOrderPushdownResult;
 use datafusion::physical_plan::execution_plan::{
-    CardinalityEffect, InvariantLevel, check_default_invariants,
+    CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants,
 };
 use datafusion::physical_plan::expressions::PhysicalSortExpr;
 use datafusion::physical_plan::filter_pushdown::{
@@ -380,9 +380,14 @@ impl ExecutionPlan for BytesProcessedExec {
         })
     }
 
-    // Allow optimizer to push limits through to inputs
+    #[expect(deprecated)]
     fn supports_limit_pushdown(&self) -> bool {
         self.input_exec.supports_limit_pushdown()
+    }
+
+    // Allow optimizer to push limits through to inputs
+    fn limit_behavior(&self) -> LimitBehavior {
+        util::execution_plan::wrapper_limit_behavior(&self.input_exec)
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

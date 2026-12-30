@@ -741,6 +741,56 @@ Findings and limits:
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
 
+## Compactions handed out by the publisher
+
+`compaction-handout` checks a proposal the engine does not implement: the
+publisher hands files of the current snapshot to other instances, claims them in
+its own memory, and commits the swaps they send back under the `ReplaceFiles`
+guards. It has four files at the start, two workers and two hand-outs. `bound` is
+the number of disturbances on one path: at most one append, one full rewrite, one
+expiry, one crash and one takeover, two deletes, and one second send per
+hand-out. It checks safety only: no run shows that a backlog drains. It has no
+merges of protected snapshots (`compaction-handout-protected` does), no bake, and no
+deletion of a replaced file's object.
+
+| Run | Changes | Fails |
+|---|---|---|
+| `compaction-handout` | Nothing: deletes name a file and a row, and commit at once | Nothing |
+| `compaction-handout-keyed` | Deletes name keys and are buffered before they commit | Nothing |
+| `compaction-handout-reached`, `compaction-handout-keyed-reached` | Record what each path went through; every witness must be reached | Nothing |
+| `compaction-handout-no-claims` | No claims | Nothing: the guards alone keep the rows |
+| `compaction-handout-work` | Adds that no swap loses its inputs to another without a fault | Nothing |
+| `compaction-handout-work-no-claims` | The same, without claims | That property: two workers merge the same files |
+| `compaction-handout-no-input-guard` | The commit does not check that every input is live | A row is visible twice, or comes back |
+| `compaction-handout-no-applied-deletes-guard` | The commit does not compare the deletion vectors the output applied | A deleted row comes back |
+| `compaction-handout-sweep-ignores-hold` | The orphan sweep retires a received swap's output | A live file's object is gone |
+| `compaction-handout-holds-retired-output` | The publisher takes a swap whose output the sweep already retired | A live file's object is gone |
+| `compaction-handout-sweep-deletes-directly` | The orphan sweep deletes with no record in the log | A live file's object is gone |
+| `compaction-handout-delete-on-refusal` | A worker deletes its output when a swap is refused | A live file's object is gone |
+| `compaction-handout-keyed-reads-buffered` | A worker applies a delete that is not committed | A row is gone while its delete may still be dropped |
+
+`compaction-handout-protected` checks the merges of protected snapshots the engine
+hands out, whose swaps are buffered and ride on the commit of the publisher's next
+writes. It has three protected snapshots at the start and two hand-outs. `bound` is
+the number of deletes, upserts, and inserts that record no delete because their key
+has no live row. A write waits in the publisher's memory and can
+commit after later ones, everything buffered can be lost once (a failed commit or a
+takeover), and the bake's prune can run at any step. It has no objects, holds, claims
+or answers, which `compaction-handout` has: any two protected snapshots can be handed
+out, and their swap can arrive at any time and any number of times.
+
+| Run | Changes | Fails |
+|---|---|---|
+| `compaction-handout-protected` | Nothing | Nothing |
+| `compaction-handout-protected-reached` | Records what each path went through; every witness must be reached | Nothing |
+| `compaction-handout-protected-no-input-guard` | The publisher does not check that every input is live | A row is visible twice, or comes back |
+| `compaction-handout-protected-checks-committed` | It checks the inputs in the committed state, without the swaps it has buffered | One record carries two swaps of one input: a row is visible twice |
+| `compaction-handout-protected-cutoff-ignores-memory` | The cutoff can be above a delete that is only in the publisher's memory | The deleted row comes back |
+| `compaction-handout-protected-cutoff-at-landing` | The output's watermark is the newest delete when it lands | A row deleted during the merge comes back |
+| `compaction-handout-protected-hands-out-above-cutoff` | An input's watermark can be above the cutoff while a delete is in the publisher's memory | A live row is hidden by its own upsert's tombstone |
+| `compaction-handout-protected-reads-older-head` | The worker reads the deletes of a head older than the hand-out | A deleted row comes back |
+| `compaction-handout-protected-prunes-unchecked` | The bake prunes deletes without checking the live snapshots | A deleted row comes back |
+
 ## Checkpoint packs
 
 The `checkpoint-packs*` runs check how a checkpoint keeps the pages of older
@@ -800,8 +850,9 @@ when the protection is dropped; each departure keeps its delta under a new
 generation, and the sweep times and forgets a snapshot by snapshot and
 generation.
 The sweep forgets a replaced snapshot strictly after T on its own timer, with
-the snapshots that resolve through it, and a forgotten retired file leaves
-every delta. A restart loses the timers.
+the snapshots that resolve through it. A separate file pass, on its own timers,
+forgets a retired file strictly after T, with every kept snapshot whose delta
+names it and those resolving through them. A restart loses the timers.
 
 The oracle is each snapshot's manifest when a record replaced it, recorded by
 that record and never derived from a delta. A query of a snapshot protected
@@ -814,6 +865,7 @@ that one file from what the current snapshot's queries captured.
 |---|---|
 | A query resolves its snapshot's manifest exactly within T | In every state, every query started at most T ago resolves its snapshot: a replaced or protected-again one to exactly its manifest when it was replaced, and every one to every entry it captured that no in-place change has touched since. A query is dropped once T has passed, and the running queries are kept sorted, so the order they started in is not state |
 | Every kept replaced snapshot resolves | No delta's chain reaches a forgotten snapshot |
+| Every kept replaced snapshot resolves to the manifest it had when replaced | In every state, every kept replaced snapshot resolves to exactly the oracle recorded when it was replaced |
 | A live file's range covers its commit sequences | Every file of a live snapshot carries a range that contains its own sequences (an append's `seq`, a merge's inputs' range) |
 
 Bounds: three files, four snapshots, three ticks with T = 2, one in-place
@@ -824,10 +876,15 @@ them: `snapshot-deltas` has two queries and one restart, and
 again. A restart only clears the sweep's timers, which delays a forget; a
 revival keeps the snapshot under a new generation, which restarts its timer;
 neither shortens the other's wait. The controls, which fail fast, have two
-queries, one restart and one revival.
-`snapshot-deltas` holds exhaustively (38,866,638 unique states, about 43
-seconds), and so does `snapshot-deltas-revival` (32,637,771 unique states,
-about 31 seconds). Controls:
+queries, one restart and one revival. With three ticks and T = 2, only what a
+pass observed at tick 0 can be forgotten, so each run has one forget epoch and
+nothing happens after it. `snapshot-deltas-file-forget-keeps-snapshot` fails
+only the kept-manifest property, not the query property: no query within T
+reads the snapshot left without its file. The route by which production read
+one, memory naming a snapshot older than T, is not modeled.
+`snapshot-deltas` holds exhaustively (72,521,203 unique states, about 76
+seconds), and so does `snapshot-deltas-revival` (61,880,401 unique states,
+about 65 seconds). Controls:
 
 | Run | Removes | Fails |
 |---|---|---|
@@ -838,7 +895,8 @@ about 31 seconds). Controls:
 | `snapshot-deltas-no-rebase` | the rebase before an in-place change | resolve: query, append, restat, append to the successor |
 | `snapshot-deltas-carry-no-version-check` | the carry's version check | range: two appends, plan, append, publish |
 | `snapshot-deltas-timer-by-id` | the generation in the sweep's timer key | resolve: append, restat, sweep, protect again, three ticks, query, unprotect, sweep |
-| `snapshot-deltas-no-cascade`, `snapshot-deltas-no-cascade-revival` | the cascade on forget | holds (rule not required): the sweep observes all replaced snapshots in one pass, and one that resolves through S was replaced before S, so it is due no later; a snapshot protected again and replaced again takes the current snapshot as its successor, so it resolves through nothing older |
+| `snapshot-deltas-file-forget-keeps-snapshot` | forgetting the kept snapshots whose deltas name a forgotten retired file | kept: append, restat, remove, file pass, three ticks, file pass |
+| `snapshot-deltas-no-cascade`, `snapshot-deltas-no-cascade-revival` | the cascade on forget | resolves: two appends, two restats, remove, file pass, three ticks, file pass. The snapshot pass alone never needs the cascade (one that resolves through S was replaced before S, so it is due no later), but a file an in-place change retired may be named only by a later snapshot's delta, which earlier snapshots resolve through |
 
 Limits: one table; one compaction plan at a time, which merges the two oldest
 files and stamps one range on the rest; leases and the head CAS are not

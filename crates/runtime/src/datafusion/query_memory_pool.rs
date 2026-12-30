@@ -189,6 +189,8 @@ impl Display for GreedyPoolWithSpillHeadroom {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use datafusion::arrow::array::{AsArray, Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
@@ -226,7 +228,6 @@ mod tests {
     #[test]
     fn memory_that_changes_its_owner_is_counted_once() {
         use std::sync::Barrier;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         const SORTS: usize = 8;
         let memory = pool(100);
@@ -346,6 +347,79 @@ mod tests {
         // The rejected grow leaves both the pool and the reservation unchanged.
         assert_eq!(memory.reserved(), pool_size);
         assert_eq!(scan.size(), pool_size);
+    }
+
+    /// A sort hands its runs to their merge with `transfer`. Another consumer
+    /// that asks for the last free byte meanwhile has to get it.
+    #[test]
+    fn a_transfer_is_never_counted_twice() {
+        let pool_size = 1024;
+        let memory = pool(pool_size);
+        let register = |name: &str| {
+            MemoryConsumer::new(name)
+                .with_can_spill(false)
+                .register(&memory)
+        };
+        let (run, merge, scan) = (register("run"), register("merge"), register("scan"));
+        run.try_grow(pool_size - 1).expect("the run fits the pool");
+
+        let (started, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let refused = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    memory.transfer(&run, &merge, pool_size - 1);
+                    memory.transfer(&merge, &run, pool_size - 1);
+                    started.store(true, Ordering::Release);
+                }
+            });
+            while !started.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let refused = (0..200_000).find_map(|_| {
+                let grown = scan.try_grow(1);
+                if grown.is_ok() {
+                    scan.shrink(1);
+                }
+                grown.err()
+            });
+            done.store(true, Ordering::Release);
+            refused
+        });
+        assert!(
+            refused.is_none(),
+            "the last byte is free during a transfer: {refused:?}"
+        );
+        assert_eq!(memory.reserved(), pool_size - 1);
+    }
+
+    #[test]
+    fn a_transfer_moves_the_spillable_count() {
+        let pool_size = 16 * 1024;
+        let memory = pool(pool_size);
+        let cap = pool_size - spillable_headroom_bytes(pool_size);
+        let sorter = MemoryConsumer::new("ExternalSorter[0]")
+            .with_can_spill(true)
+            .register(&memory);
+        let merge = MemoryConsumer::new("merge")
+            .with_can_spill(false)
+            .register(&memory);
+        sorter.try_grow(cap).expect("the sorter takes the cap");
+
+        memory.transfer(&sorter, &merge, 512);
+        assert_eq!(memory.reserved(), cap, "a transfer keeps the total");
+        sorter
+            .try_grow(512)
+            .expect("the bytes moved no longer count as spillable");
+        sorter
+            .try_grow(1)
+            .expect_err("the spillable cap still holds");
+
+        memory.transfer(&merge, &sorter, 512);
+        sorter.shrink(512);
+        sorter
+            .try_grow(1)
+            .expect_err("the bytes moved back count as spillable again");
+        assert_eq!(memory.reserved(), cap);
     }
 
     #[test]
