@@ -42,6 +42,7 @@ use crate::model::metrics::{handle_metrics, handle_token_metrics};
 
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use super::metrics::request_labels;
 
@@ -235,6 +236,7 @@ impl Chat for ChatWrapper {
                     logged_stream,
                     span.clone(),
                     self.public_name.clone(),
+                    start,
                     labels,
                 )))
             }
@@ -324,6 +326,28 @@ struct TracedChatCompletionStream<S> {
     model_public_name: String,
     started: Instant,
     labels: Vec<KeyValue>,
+    /// When the last choice arrived. A tool loop runs the tools and the next completion before it
+    /// reads the rest of this stream, so the end of the stream can come much later.
+    answered_after: Option<Duration>,
+    usage: Option<CompletionUsage>,
+    metrics_recorded: bool,
+}
+
+impl<S> TracedChatCompletionStream<S> {
+    /// Counts the request once, however its stream ends.
+    fn record_metrics(&mut self, is_failure: bool) {
+        if std::mem::replace(&mut self.metrics_recorded, true) {
+            return;
+        }
+        let duration = self
+            .answered_after
+            .filter(|_| !is_failure)
+            .unwrap_or_else(|| self.started.elapsed());
+        handle_metrics(duration, is_failure, &self.labels);
+        if let Some(usage) = &self.usage {
+            handle_token_metrics(usage.prompt_tokens, usage.completion_tokens, &self.labels);
+        }
+    }
 }
 
 impl<S> TracedChatCompletionStream<S>
@@ -334,6 +358,7 @@ where
         inner: S,
         span: tracing::Span,
         model_public_name: String,
+        started: Instant,
         labels: Vec<KeyValue>,
     ) -> Self {
         Self {
@@ -341,8 +366,11 @@ where
             accumulated_response: Arc::new(Mutex::new(empty_completion_response())),
             span,
             model_public_name,
-            started: Instant::now(),
+            started,
             labels,
+            answered_after: None,
+            usage: None,
+            metrics_recorded: false,
         }
     }
 }
@@ -356,6 +384,10 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(item))) => {
+                if !item.choices.is_empty() {
+                    self.answered_after = Some(self.started.elapsed());
+                }
+
                 // Aggregate the response.
                 if let Ok(mut acc) = self.accumulated_response.lock() {
                     fold_completion_stream(&mut acc, &item);
@@ -372,28 +404,30 @@ where
                         cached_tokens = %cached_tokens(&usage),
                         "labels"
                     );
-
-                    // Usage should be on last message, so we can add latency metrics here.
-                    handle_metrics(self.started.elapsed(), false, &self.labels);
-                    handle_token_metrics(
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
-                        &self.labels,
-                    );
+                    self.usage = Some(usage);
                 }
                 Poll::Ready(Some(Ok(item)))
             }
             Poll::Ready(Some(Err(e))) => {
-                handle_metrics(self.started.elapsed(), true, &self.labels);
+                tracing::error!(target: "task_history", parent: &self.span, "Failed to run chat model: {e}");
+                self.record_metrics(true);
                 Poll::Ready(Some(Err(e)))
             }
-            other => other,
+            Poll::Ready(None) => {
+                self.record_metrics(false);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
 
 impl<S> Drop for TracedChatCompletionStream<S> {
     fn drop(&mut self) {
+        // A reader may stop at the usage chunk, which ends an answer, without polling for the end.
+        if self.usage.is_some() {
+            self.record_metrics(false);
+        }
         if let Ok(output) = self.accumulated_response.lock() {
             let _guard = self.span.enter();
             if let Ok(resp_str) = serde_json::to_string(&*output) {

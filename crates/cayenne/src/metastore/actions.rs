@@ -88,10 +88,17 @@ pub(crate) fn remove_files(table_id: &str, select: Select, snapshot_ids: &[Strin
     }))
 }
 
-pub(crate) fn retire_files(table_id: &str, keys: &[String]) -> Action {
-    Action::new(Kind::RetireFiles(proto::FileKeys {
+/// Retire `files`, each a key with its size in bytes.
+pub(crate) fn retire_files(table_id: &str, files: &[(String, u64)]) -> Action {
+    Action::new(Kind::RetireFiles(proto::RetiredFiles {
         table_id: table_id.to_string(),
-        keys: keys.to_vec(),
+        files: files
+            .iter()
+            .map(|(key, size)| proto::RetiredFile {
+                key: key.clone(),
+                size: *size,
+            })
+            .collect(),
     }))
 }
 

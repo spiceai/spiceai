@@ -151,7 +151,7 @@ use futures::{Stream, StreamExt};
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
 use runtime::datafusion::request_context_extension::attach_results_cache_headers;
-use runtime_datafusion::error::is_partitions_unavailable;
+use runtime_datafusion::error::{is_partitions_unavailable, is_schema_changed_during_planning};
 #[cfg(feature = "openapi")]
 use utoipa::{
     openapi::{
@@ -459,7 +459,8 @@ enum SqlErrorKind {
     /// is and answered with a retriable status.
     ResourcesExhausted,
     /// A cluster scheduler cannot yet reach executors that hold the data the
-    /// query reads; a retry can succeed.
+    /// query reads, or a table the query reads changed its schema while the
+    /// query was planned; a retry can succeed.
     Unavailable,
     /// The request set `Cache-Control: only-if-cached` and no cached result was
     /// servable, so the query was not run.
@@ -489,7 +490,8 @@ impl SqlErrorKind {
             QueryError::UnableToExecuteQuery { source }
             | QueryError::UnableToCreateMemoryStream { source }
             | QueryError::UnableToCollectResults { source }
-                if is_partitions_unavailable(source) =>
+                if is_partitions_unavailable(source)
+                    || is_schema_changed_during_planning(source) =>
             {
                 Self::Unavailable
             }
@@ -508,7 +510,7 @@ impl SqlErrorKind {
             Self::Timeout
         } else if ErrorCode::from(e) == ErrorCode::ResourcesExhausted {
             Self::ResourcesExhausted
-        } else if is_partitions_unavailable(e) {
+        } else if is_partitions_unavailable(e) || is_schema_changed_during_planning(e) {
             Self::Unavailable
         } else {
             Self::General
@@ -1249,6 +1251,63 @@ mod tests {
             SqlErrorKind::of_datafusion_error(&streamed),
         );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A table that changed schema while the query was planned is answered 503 with
+    /// a hint to retry, not 400: the condition clears by itself (#17494).
+    #[test]
+    fn sql_error_response_answers_a_schema_change_during_planning_as_unavailable() {
+        use datafusion::error::DataFusionError;
+        let changed = || {
+            DataFusionError::External(
+                runtime_datafusion::error::SpiceExternalError::schema_changed_during_planning(
+                    "t".to_string(),
+                ),
+            )
+        };
+        let planning = QueryError::UnableToExecuteQuery { source: changed() };
+        let message = planning.to_string();
+        assert_eq!(
+            message,
+            "Failed to execute query: External error: Table 't' changed schema while planning the query, so no result rows were returned. Retry the query to read the table with its new schema."
+        );
+        let response = sql_error_response(message, SqlErrorKind::of_query_error(&planning));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let scan = DataFusionError::Context(
+            "scan".to_string(),
+            Box::new(DataFusionError::External(Box::new(
+                runtime_datafusion::error::ScanSchemaChanged {
+                    table: "t".to_string(),
+                    column: "v".to_string(),
+                    old_type: arrow::datatypes::DataType::Int32,
+                    new_type: arrow::datatypes::DataType::Int64,
+                    old_nullable: true,
+                    new_nullable: true,
+                    planned: Arc::new(arrow::datatypes::Schema::empty()),
+                    captured: Arc::new(arrow::datatypes::Schema::empty()),
+                    origin: None,
+                },
+            ))),
+        );
+        for streamed in [changed(), scan] {
+            let response = sql_error_response(
+                streamed.to_string(),
+                SqlErrorKind::of_datafusion_error(&streamed),
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{streamed}"
+            );
+        }
+
+        // Another planning error stays a client error.
+        let other = QueryError::UnableToExecuteQuery {
+            source: DataFusionError::Plan("Table 't' not found".to_string()),
+        };
+        let response = sql_error_response(other.to_string(), SqlErrorKind::of_query_error(&other));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     /// A compression bomb is data the runtime will not process (422), and a query over

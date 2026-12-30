@@ -74,12 +74,12 @@ experiment is not a checked-in test, so it is not re-run:
 | mem-tier-seal-delete-only.jsonl | mem-tier-seal-delete-only | 8 witnesses + 20 walks (seed 42, 40 steps) |
 | mem-tier-seal-delete-only-sqlite.jsonl | mem-tier-seal-delete-only-sqlite | 8 witnesses + 20 walks (seed 42, 40 steps) |
 | mem-tier-current-3-exhaust.jsonl | mem-tier-current-3-exhaust | seal control witnesses |
-| mem-tier-no-one-call.jsonl | mem-tier-no-one-call | split-commit control witnesses |
+| mem-tier-no-one-call.jsonl | mem-tier-no-one-call | split-commit schedules; not generated, because the run holds and writes no `FAIL` witness |
 | mem-tier-no-capture-reservation.jsonl | mem-tier-no-capture-reservation | late seal reservation control witnesses |
 | mem-tier-no-pruned-floor.jsonl | mem-tier-no-pruned-floor | bake tag without the pruned-delete floor control witnesses |
 | mem-tier-cancel-no-flush.jsonl | mem-tier-cancel-no-flush | reload after a cancelled seal or checkpoint without committing its buffered changes control witnesses |
 
-Generated serially from the repository root, starting with absent output files
+The others are generated serially from the repository root, starting with absent output files
 (`TRACE_JSON` appends). One model thread keeps the minimized witnesses the same
 from run to run:
 
@@ -91,7 +91,6 @@ WALK=42:20:40 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-seal-delete-only.j
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-seal-delete-only-sqlite.jsonl target/release/cayenne-metastore-model run mem-tier-seal-delete-only-sqlite
 WALK=42:20:40 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-seal-delete-only-sqlite.jsonl target/release/cayenne-metastore-model run mem-tier-seal-delete-only-sqlite
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-current-3-exhaust.jsonl target/release/cayenne-metastore-model run mem-tier-current-3-exhaust
-EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-one-call.jsonl target/release/cayenne-metastore-model run mem-tier-no-one-call
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-capture-reservation.jsonl target/release/cayenne-metastore-model run mem-tier-no-capture-reservation
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-pruned-floor.jsonl target/release/cayenne-metastore-model run mem-tier-no-pruned-floor
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-cancel-no-flush.jsonl target/release/cayenne-metastore-model run mem-tier-cancel-no-flush

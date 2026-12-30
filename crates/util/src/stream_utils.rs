@@ -32,7 +32,8 @@ use datafusion::physical_expr::{LexOrdering, OrderingRequirements, PhysicalSortE
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execute_stream;
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, CardinalityEffect, EmissionType, InvariantLevel, check_default_invariants,
+    Boundedness, CardinalityEffect, EmissionType, InvariantLevel, LimitBehavior,
+    check_default_invariants,
 };
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -436,6 +437,16 @@ impl datafusion::execution::memory_pool::MemoryPool for ReservedMemoryPool {
         let mut state = self.state.lock();
         state.used = state.used.saturating_sub(shrink);
         state.release_excess(self.floor);
+    }
+
+    /// The bytes only change their owner, and this pool counts them together. The
+    /// default grows `to` before it shrinks `from`, and can charge the parent twice.
+    fn transfer(
+        &self,
+        _from: &datafusion::execution::memory_pool::MemoryReservation,
+        _to: &datafusion::execution::memory_pool::MemoryReservation,
+        _bytes: usize,
+    ) {
     }
 
     fn try_grow(
@@ -888,6 +899,10 @@ impl ExecutionPlan for StreamingExec {
 
     fn supports_limit_pushdown(&self) -> bool {
         false
+    }
+
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::Stops
     }
 
     fn with_fetch(&self, _limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
@@ -1590,6 +1605,30 @@ mod tests {
         assert_eq!(held, 0, "finishing the sort returns everything");
     }
 
+    /// A sort hands its runs to their merge with `transfer`, which must not charge
+    /// the parent for the same bytes twice.
+    #[test]
+    fn a_transfer_in_a_reserved_pool_takes_nothing_from_the_parent() {
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryConsumer, MemoryPool, PeakRecordingPool,
+        };
+
+        const MIB: usize = 1024 * 1024;
+        let recorded = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            100 * MIB,
+        ))));
+        let parent: Arc<dyn MemoryPool> = Arc::clone(&recorded) as _;
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(ReservedMemoryPool::try_new(&parent, "WriteSort", 32 * MIB).expect("floor"));
+        let run = MemoryConsumer::new("run").register(&pool);
+        let merge = MemoryConsumer::new("merge").register(&pool);
+        run.try_grow(30 * MIB).expect("within the floor");
+
+        pool.transfer(&run, &merge, 8 * MIB);
+        assert_eq!(pool.reserved(), 30 * MIB, "a transfer keeps the total");
+        assert_eq!(recorded.max_reserved(), 32 * MIB, "only the floor is held");
+    }
+
     /// A reserved pool holds its floor in the parent while idle; between the
     /// floor and its ceiling it takes from the parent, past the parent's limit
     /// when the parent is full; past the ceiling it refuses a reservation that
@@ -1668,6 +1707,25 @@ mod tests {
         assert_eq!(parent.reserved(), 72 * MIB, "the live pool keeps its floor");
         drop((pool, reserved));
         assert_eq!(parent.reserved(), 62 * MIB, "dropping returns the floor");
+    }
+
+    /// Memory that a sort hands over to its merge is charged to the parent once.
+    #[test]
+    fn a_reserved_pool_charges_its_parent_once_for_a_transfer() {
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryConsumer, MemoryPool, PeakRecordingPool,
+        };
+
+        let recording = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(100))));
+        let parent: Arc<dyn MemoryPool> = Arc::clone(&recording) as _;
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(ReservedMemoryPool::try_new(&parent, "WriteSort", 40).expect("floor"));
+        let run = MemoryConsumer::new("run").register(&pool);
+        let merge = MemoryConsumer::new("merge").register(&pool);
+        run.try_grow(40).expect("the floor");
+
+        pool.transfer(&run, &merge, 40);
+        assert_eq!((pool.reserved(), recording.peak_reserved()), (40, 40));
     }
 
     /// A reservation the pool cannot grant fails with `ResourcesExhausted`
