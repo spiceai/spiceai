@@ -39,7 +39,7 @@ use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::arrow::ExecuteArrowExt;
 use vortex::dtype::{DType, DecimalDType, NativePType, Nullability, PType};
-use vortex::encodings::decimal_byte_parts::DecimalByteParts;
+use vortex::encodings::decimal_byte_parts::{DecimalByteParts, DecimalBytePartsArraySlotsExt as _};
 use vortex::layout::arrays::shared::Shared;
 use vortex::session::VortexSession;
 
@@ -100,7 +100,6 @@ enum Shape {
 /// `values` as the decimal-byte-parts `DECIMAL(15, 2)` that a file read produces.
 fn byte_parts<T: NativePType>(values: impl IntoIterator<Item = Option<T>>) -> ArrayRef {
     let stored = PrimitiveArray::from_option_iter(values).into_array();
-    assert_eq!(stored.dtype().as_ptype(), T::PTYPE);
     let msp = WidenArray::from_stored_integer(
         stored,
         DType::Primitive(PType::I64, Nullability::Nullable),
@@ -162,6 +161,20 @@ fn a_narrow_decimal_reaches_arrow_in_one_copy<T>(
     let session = VortexSession::default();
     let mut ctx = session.create_execution_ctx();
 
+    // The input still holds the narrow integers, so widening them is part of what is measured.
+    let stored: Vec<_> = batch
+        .depth_first_traversal()
+        .filter_map(|array| {
+            let parts = array.as_opt::<DecimalByteParts>()?;
+            Some(
+                WidenArray::to_stored_integer(parts.msp())
+                    .dtype()
+                    .as_ptype(),
+            )
+        })
+        .collect();
+    assert_eq!(stored, vec![T::PTYPE], "the integers the input stores");
+
     // The call a scan makes for each batch it reads.
     let before = ALLOCATED.get();
     let arrow = batch
@@ -182,7 +195,7 @@ fn a_narrow_decimal_reaches_arrow_in_one_copy<T>(
     );
     assert!(
         bytes < output + intermediate / 2,
-        "the export allocated {bytes} B for a {output} B column: more than the output and its \
-         nulls, so the values went through a {intermediate} B 64-bit buffer"
+        "the export allocated {bytes} B on this thread for a {output} B column; a 64-bit copy of \
+         the values takes {intermediate} B"
     );
 }
