@@ -1251,9 +1251,12 @@ mod tests {
         assert_eq!(read_file(full_file, &batch).await, batch);
     }
 
+    /// The rows and the Tokio task of a search.
+    type StringSearch = (usize, Option<tokio::task::Id>);
+
     /// String-column searches of the array itself (not of a sample) seen by
     /// [`StringSearchCounter`].
-    static STRING_SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STRING_SEARCHES: std::sync::Mutex<Vec<StringSearch>> = std::sync::Mutex::new(Vec::new());
 
     /// A scheme that never wins and counts how often a write searches a string column.
     #[derive(Debug)]
@@ -1274,12 +1277,15 @@ mod tests {
 
         fn expected_compression_ratio(
             &self,
-            _data: &vortex_btrblocks::ArrayAndStats,
+            data: &vortex_btrblocks::ArrayAndStats,
             compress_ctx: vortex_btrblocks::CompressorContext,
             _exec_ctx: &mut ExecutionCtx,
         ) -> vortex_compressor::scheme::CompressionEstimate {
             if !compress_ctx.is_sample() {
-                STRING_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                STRING_SEARCHES
+                    .lock()
+                    .expect("no search panicked")
+                    .push((data.array().len(), tokio::task::try_id()));
             }
             vortex_compressor::scheme::CompressionEstimate::Verdict(
                 vortex_compressor::scheme::EstimateVerdict::Skip,
@@ -1298,12 +1304,12 @@ mod tests {
     }
 
     /// Writes `batch` with the full tier plus [`StringSearchCounter`], with or without plan reuse,
-    /// and returns the file and how many times its string column was searched. The count is shared
-    /// by every write of the process, so one such write runs at a time.
+    /// and returns the file and the searches of its string column. The list is shared by every
+    /// write of the process, so one such write runs at a time.
     async fn write_counting_string_searches(
         batch: &arrow::array::RecordBatch,
         plan_reuse: bool,
-    ) -> (vortex::buffer::ByteBuffer, usize) {
+    ) -> (vortex::buffer::ByteBuffer, Vec<StringSearch>) {
         static ONE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
         let _one_write = ONE_WRITE.lock().await;
@@ -1314,9 +1320,9 @@ mod tests {
         if !plan_reuse {
             strategy = strategy.with_plan_reuse(None);
         }
-        let before = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed);
+        STRING_SEARCHES.lock().expect("no search panicked").clear();
         let (file, _) = write_file(Some(strategy), batch).await;
-        let searches = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let searches = std::mem::take(&mut *STRING_SEARCHES.lock().expect("no search panicked"));
         (file, searches)
     }
 
@@ -1334,6 +1340,7 @@ mod tests {
 
         let (file_without_reuse, searches_without_reuse) =
             write_counting_string_searches(&batch, false).await;
+        let searches_without_reuse = searches_without_reuse.len();
         assert!(
             searches_without_reuse >= blocks,
             "without plan reuse {blocks} data blocks of one string column were searched only \
@@ -1341,6 +1348,7 @@ mod tests {
         );
         let (file_with_reuse, searches_with_reuse) =
             write_counting_string_searches(&batch, true).await;
+        let searches_with_reuse = searches_with_reuse.len();
         assert!(
             searches_with_reuse <= blocks / 2,
             "{blocks} data blocks of one string column searched {searches_with_reuse} times"
@@ -1385,10 +1393,24 @@ mod tests {
             write_counting_string_searches(&batch, false).await;
         let (file_with_reuse, searches_with_reuse) =
             write_counting_string_searches(&batch, true).await;
+        // Each run that is searched is searched in a task of its own on the CPU pool, so the runs
+        // after it do not wait for the task that polls the column. Runs are under 8,192 rows.
+        let searching_tasks: HashSet<_> = searches_with_reuse
+            .iter()
+            .filter(|(rows, _)| *rows < 8192)
+            .map(|(_, task)| *task)
+            .collect();
+        let (searches_without_reuse, searches_with_reuse) =
+            (searches_without_reuse.len(), searches_with_reuse.len());
         let runs = dictionary_runs(file_with_reuse.clone());
         assert!(
             runs >= 18 && dictionary_runs(file_without_reuse.clone()) == runs,
             "{runs} dictionary runs"
+        );
+        assert!(
+            searching_tasks.len() >= runs.div_ceil(9),
+            "every ninth of {runs} dictionary runs is searched, but by only {} tasks",
+            searching_tasks.len()
         );
         assert!(
             searches_without_reuse >= runs,
