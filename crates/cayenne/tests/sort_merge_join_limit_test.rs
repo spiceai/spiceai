@@ -269,8 +269,13 @@ const ORDERED: &[&str] = &[
     "SELECT o_id, o_total FROM orders WHERE NOT EXISTS \
      (SELECT 1 FROM customer WHERE c_id = o_c_id) ORDER BY o_total DESC NULLS LAST, o_id",
     "SELECT o_id, c_name FROM customer JOIN orders ON c_id = o_c_id ORDER BY o_id DESC",
+    // `DataFusion` pushes this limit into the build side, which still has to exceed
+    // the memory gate.
     "SELECT o_id, c_name FROM customer RIGHT JOIN orders ON c_id = o_c_id \
-     ORDER BY o_id DESC LIMIT 25",
+     ORDER BY o_id DESC LIMIT 1000",
+    // The sort below the join picks the rows, so the join-key sort cannot replace it.
+    "SELECT o_id, c_name FROM (SELECT o_id, o_c_id FROM orders ORDER BY o_id DESC LIMIT 1000) \
+     LEFT JOIN customer ON c_id = o_c_id ORDER BY o_id DESC",
 ];
 
 async fn an_order_survives_the_sort_merge_rewrite_impl(fixture: TestFixture) -> TestResult<()> {
@@ -291,10 +296,14 @@ async fn an_order_survives_the_sort_merge_rewrite_impl(fixture: TestFixture) -> 
                 plan.contains("SortMergeJoin"),
                 "precondition: the rewriter must turn this join into a sort-merge join: {sql}\n{plan}"
             );
-            if sql.contains("LIMIT 25") {
+            let limit = sql
+                .rsplit(' ')
+                .next()
+                .and_then(|word| word.parse::<usize>().ok());
+            if let Some(limit) = limit {
                 let above_join = plan.split("SortMergeJoin").next().unwrap_or_default();
                 assert!(
-                    above_join.contains("TopK(fetch=25)"),
+                    above_join.contains(&format!("TopK(fetch={limit})")),
                     "the restored order must stop at the limit: {sql}\n{plan}"
                 );
             }
