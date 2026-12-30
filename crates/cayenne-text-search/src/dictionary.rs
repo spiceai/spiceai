@@ -437,6 +437,16 @@ impl DictionaryPage {
     /// # Errors
     /// Returns an error for a block that is malformed or disagrees with the index.
     pub fn decode_block(&self, block: usize) -> Result<Vec<TermEntry>> {
+        self.decode_block_matching(block, |_, _| true)
+    }
+
+    /// Visit terms in order, passing each one's shared prefix length (in bytes) and suffix.
+    /// Validate skipped entries and advance both posting offsets just as for retained ones.
+    pub(crate) fn decode_block_matching(
+        &self,
+        block: usize,
+        mut keep: impl FnMut(usize, &str) -> bool,
+    ) -> Result<Vec<TermEntry>> {
         let entry = self
             .blocks
             .get(block)
@@ -459,26 +469,32 @@ impl DictionaryPage {
         let mut rows_offset = entry.rows_byte_offset;
         let mut positions_offset = entry.positions_byte_offset;
         let mut terms: Vec<TermEntry> = Vec::new();
-        let mut previous = String::new();
+        let mut term = String::new();
+        let mut count = 0;
         while !input.0.is_empty() {
             let shared = usize::try_from(input.varint()?)
                 .ok()
-                .filter(|&shared| previous.is_char_boundary(shared))
+                .filter(|&shared| term.is_char_boundary(shared))
                 .context(InvalidRunSnafu {
                     reason: "invalid shared term prefix",
                 })?;
-            let mut term = previous[..shared].to_owned();
-            term.push_str(input.string()?);
+            let suffix = input.string()?;
+            // The common prefix cancels in the ordering check. Keep just one scratch
+            // string for the next entry, even when neither term matches.
+            let ordered = &term[shared..] < suffix;
+            term.truncate(shared);
+            term.push_str(suffix);
             ensure!(
-                !term.is_empty()
-                    && terms.len() < DICTIONARY_BLOCK_TERMS
-                    && terms.last().is_none_or(|last| last.term < term)
-                    && (!terms.is_empty() || term == entry.first_term)
+                ordered
+                    && count < DICTIONARY_BLOCK_TERMS
+                    && (count != 0 || term == entry.first_term)
                     && upper.is_none_or(|upper| term.as_str() < upper),
                 InvalidRunSnafu {
                     reason: "empty or out-of-order term"
                 }
             );
+            count += 1;
+            let retain = keep(shared, suffix);
             let list_count = input.varint()?;
             ensure!(
                 list_count > 0,
@@ -486,18 +502,20 @@ impl DictionaryPage {
                     reason: "term without postings"
                 }
             );
-            let mut listings: Vec<PostingList> = Vec::new();
+            let mut listings = Vec::new();
+            let mut last_file: Option<u64> = None;
             for _ in 0..list_count {
                 let delta = input.varint()?;
-                let file_id = match listings.last() {
+                let file_id = match last_file {
                     None => Some(delta),
-                    Some(last) if delta > 0 => last.file_id.checked_add(delta),
+                    Some(last) if delta > 0 => last.checked_add(delta),
                     Some(_) => None,
                 }
                 .filter(|&id| id < self.file_count)
                 .context(InvalidRunSnafu {
                     reason: "unknown or out-of-order posting file ID",
                 })?;
+                last_file = Some(file_id);
                 let posting_count = input.varint()?;
                 let rows_len = input.varint()?;
                 let positions_len = input.varint()?;
@@ -511,15 +529,23 @@ impl DictionaryPage {
                 let positions = add(self.positions_bytes.start, positions_offset)?;
                 rows_offset = add(rows_offset, rows_len)?;
                 positions_offset = add(positions_offset, positions_len)?;
-                listings.push(PostingList {
-                    file_id,
-                    posting_count,
-                    rows_bytes: rows..add(rows, rows_len)?,
-                    positions_bytes: positions..add(positions, positions_len)?,
+                let rows_bytes = rows..add(rows, rows_len)?;
+                let positions_bytes = positions..add(positions, positions_len)?;
+                if retain {
+                    listings.push(PostingList {
+                        file_id,
+                        posting_count,
+                        rows_bytes,
+                        positions_bytes,
+                    });
+                }
+            }
+            if retain {
+                terms.push(TermEntry {
+                    term: term.clone(),
+                    listings,
                 });
             }
-            previous.clone_from(&term);
-            terms.push(TermEntry { term, listings });
         }
         let rows_len = self.rows_bytes.end - self.rows_bytes.start;
         let positions_len = self.positions_bytes.end - self.positions_bytes.start;
@@ -534,9 +560,7 @@ impl DictionaryPage {
             None => rows_offset <= rows_len && positions_offset <= positions_len,
         };
         ensure!(
-            offsets_agree
-                && !terms.is_empty()
-                && (terms.len() == DICTIONARY_BLOCK_TERMS || last_of_run),
+            offsets_agree && count > 0 && (count == DICTIONARY_BLOCK_TERMS || last_of_run),
             InvalidRunSnafu {
                 reason: "dictionary index disagrees with its blocks"
             }

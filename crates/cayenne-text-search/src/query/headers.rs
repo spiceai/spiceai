@@ -27,7 +27,9 @@ use std::sync::Arc;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use snafu::{OptionExt, ResultExt};
+use tantivy_fst::Regex;
 
+use super::plan::{regex_matcher, regex_matches};
 use super::{
     FormatSnafu, OverflowSnafu, Result, RunObject, TextSearchConfig, read_prefix, read_range,
     read_ranges,
@@ -142,7 +144,8 @@ impl RunHeaderCache {
 
     /// The dictionary blocks of `run` that can hold `terms` or terms in `ranges`, from the
     /// cache or the store. The pages that hold them are read first, one range read per run
-    /// of adjacent missing pages.
+    /// of adjacent missing pages. When only a regex selects terms, an uncached scan
+    /// can discard nonmatching entries as it decodes the blocks.
     pub(super) async fn read_blocks(
         &self,
         store: &dyn ObjectStore,
@@ -150,6 +153,7 @@ impl RunHeaderCache {
         index: &RunIndex,
         terms: &[&str],
         ranges: &[TermBounds],
+        regex: Option<&Arc<Regex>>,
     ) -> Result<LoadedBlocks> {
         let dictionary = &index.dictionary;
         let mut sorted = terms.to_vec();
@@ -208,6 +212,9 @@ impl RunHeaderCache {
                 pages.insert(page, decoded);
             }
         }
+        // Only filter scans that bypass the block cache. A shared entry must always
+        // contain the entire block for later queries with different predicates.
+        let mut matcher = regex.filter(|_| scan).map(|re| regex_matcher(re));
         let mut blocks = BTreeMap::new();
         for (&page, decoded) in &pages {
             // Sorted terms map to pages in order, so this page's terms are contiguous.
@@ -232,9 +239,12 @@ impl RunHeaderCache {
                     entry
                 } else {
                     tokio::task::consume_budget().await;
-                    let entry = Arc::new(DecodedBlock::new(
-                        decoded.decode_block(block).context(FormatSnafu)?,
-                    ));
+                    let terms = match &mut matcher {
+                        Some(keep) => decoded.decode_block_matching(block, keep),
+                        None => decoded.decode_block(block),
+                    }
+                    .context(FormatSnafu)?;
+                    let entry = Arc::new(DecodedBlock::new(terms));
                     if !scan {
                         self.blocks.insert(key, Arc::clone(&entry));
                     }
@@ -243,7 +253,11 @@ impl RunHeaderCache {
                 blocks.insert((page, block), entry);
             }
         }
-        Ok(LoadedBlocks { pages, blocks })
+        Ok(LoadedBlocks {
+            pages,
+            blocks,
+            pending_regex: regex.filter(|_| !scan).cloned(),
+        })
     }
 }
 
@@ -353,15 +367,20 @@ impl DecodedBlock {
 pub(super) struct LoadedBlocks {
     pages: BTreeMap<usize, Arc<DictionaryPage>>,
     blocks: BTreeMap<BlockId, Arc<DecodedBlock>>,
+    pending_regex: Option<Arc<Regex>>,
 }
 
 impl LoadedBlocks {
-    /// Every loaded term, in dictionary order.
-    pub(super) fn terms(&self) -> Vec<&RunTerm> {
+    /// Terms in dictionary order. Apply the lookup regex here for full, cached blocks.
+    pub(super) fn terms(&self) -> impl Iterator<Item = &RunTerm> {
         self.blocks
             .values()
             .flat_map(|block| &block.terms)
-            .collect()
+            .filter(move |entry| {
+                self.pending_regex
+                    .as_ref()
+                    .is_none_or(|re| regex_matches(re, &entry.term))
+            })
     }
 
     /// The block that can hold each of `sorted` (ascending), in one merge pass per level:
@@ -511,7 +530,11 @@ mod tests {
             pages.insert(page, Arc::new(decoded));
         }
         assert_eq!(blocks.len(), 4);
-        let loaded = LoadedBlocks { pages, blocks };
+        let loaded = LoadedBlocks {
+            pages,
+            blocks,
+            pending_regex: None,
+        };
 
         // Shuffled, with misses inside and between blocks, terms before the first block and
         // after the last, and a repeated term.
@@ -521,7 +544,7 @@ mod tests {
         ]);
         let many = loaded.get_many(&index, &batch).expect("batch lookup");
         // The reference: a scan of every loaded term.
-        let all = loaded.terms();
+        let all = loaded.terms().collect::<Vec<_>>();
         for (term, entry) in batch.iter().zip(&many) {
             let single = all.iter().find(|entry| &*entry.term == *term);
             assert_eq!(
@@ -538,6 +561,7 @@ mod tests {
         let partial = LoadedBlocks {
             pages: BTreeMap::new(),
             blocks: BTreeMap::new(),
+            pending_regex: None,
         };
         assert!(partial.get_many(&index, &["t100"]).is_err());
         // Every block is loaded; with no page loaded, every term a page can hold is missing.
