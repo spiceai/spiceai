@@ -334,6 +334,11 @@ operational limit, and it needs much less than many writers do. Maintenance reco
 new sequence numbers (decision L4), so with one ingest writer they need no
 key footprints and no answer to decision C6 (model: `remote-maintenance*`).
 
+**Built:** the writer hands merges of protected snapshots to other instances and
+commits what they return in its next commit, so those merges leave its CPU and
+I/O without racing its commits.
+*Details:* [Merges the writer hands out](object-native-metastore-technical.md#merges-the-writer-hands-out).
+
 **Delivers:**
 
 - **Maintenance on any node,** under leases over file sets, racing the writer
@@ -441,6 +446,15 @@ directory each write is flushed before it returns. Committing every CDC burst
 would cost a dataset about 20 head writes per second; a 2 s cadence costs 0.5,
 and 60 s one a minute. The single writer keeps today's local visibility:
 buffered writes are queryable on the writing node once applied.
+
+Local file-backed OpenTelemetry exports have a separate durability
+boundary. The dataset syncs each export to its ingest log before
+acknowledgement and keeps it until the table publishes its files and
+checkpoint together. An export larger than a log record instead waits
+for a single staged commit. A reader on the same directory combines that checkpoint with the
+remaining records, including while the writer is down. This requires no
+external checkpoint service and provides no protection against loss of
+the directory. See the [ingest protocol](object-native-metastore-technical.md#local-ingest-log).
 
 - *Option: publish at commit.* No read sees an uncommitted value, at the cost
   of up to one commit interval plus the CAS of freshness on the ingesting node

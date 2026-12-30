@@ -742,6 +742,50 @@ async fn start_runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
     rt
 }
 
+/// The receiver accepts messages larger than one WAL record. Deny
+/// creation of a second segment and require one intact staged commit.
+/// Spicescript cannot inject a filesystem fault inside the WAL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_export_never_leaves_a_retryable_prefix() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    register_test_connectors().await;
+    let state = tempfile::tempdir()?;
+    let rt = start_runtime_with_ingest_log(state.path()).await;
+    let seed = 0x5eed_1071;
+    eprintln!("seed = {seed}");
+    let mut rng = StdRng::seed_from_u64(seed);
+    let first = seeded_export(&mut rng, 1_700_000_000_000_000_000, 20);
+    let mut expected = expected_rows(&first);
+    export(&rt, first).await?;
+    let logs = ingest_log_dirs(state.path());
+    assert_eq!(logs.len(), 1);
+    let blocked = logs[0].join("000001.seg.tmp");
+    let mut request = seeded_export(&mut rng, 1_800_000_000_000_000_000, 1024);
+    for (i, record) in request
+        .resource_logs
+        .iter_mut()
+        .flat_map(|r| &mut r.scope_logs)
+        .flat_map(|scope| &mut scope.log_records)
+        .enumerate()
+    {
+        record.body = Some(string(&format!("new{i:04}/{}", "x".repeat(70_000))));
+    }
+    expected.extend(expected_rows(&request));
+    let expected = sorted(expected);
+    assert_eq!(expected.len(), 1044);
+    tokio::fs::create_dir(&blocked).await?;
+    let receipt = export(&rt, request).await;
+    tokio::fs::remove_dir(&blocked).await?;
+    receipt?;
+    assert_eq!(stored_rows(&rt).await?, expected);
+    rt.shutdown().await;
+    drop(rt);
+    let reopened = start_runtime_with_ingest_log(state.path()).await;
+    assert_eq!(stored_rows(&reopened).await?, expected);
+    reopened.shutdown().await;
+    Ok(())
+}
+
 /// Opening a second runtime with the same dataset name must leave the first
 /// log open. Closing the first must not stop the second runtime's writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -476,7 +476,10 @@ pub(crate) async fn replay_ingest_log(
     if let Some(home) = staged_ingest::ingest_log(df, &name, store.signal).await?
         && let Some(after) = home.follow_after
     {
-        ingest_log::read_inactive(home, after).await?;
+        if let Some(cache) = df.results_cache_provider() {
+            cache.set_external_writer(table, true);
+        }
+        ingest_log::read_replica(home, after).await?;
         staged_ingest::forget_cached_reads(df, &name).await;
         return Ok(());
     }
@@ -594,7 +597,7 @@ pub(crate) async fn commit_ingest_logs(
 /// SQL, so the text is one that reads back as `table`: the name as it is displayed when
 /// that does, and with what SQL would fold or split in quotes otherwise. `"Mixed"` stays
 /// the table it is, and is never read as `mixed`, another table.
-fn staged_name(table: &TableReference) -> String {
+pub(crate) fn staged_name(table: &TableReference) -> String {
     let shown = table.to_string();
     if TableReference::parse_str(&shown) == *table {
         shown
@@ -868,6 +871,7 @@ pub(crate) async fn store_export(
             "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
         ))
     };
+    let mut batches = batches;
     if let Some(log) = stager.ingest_log(df, signal).await.map_err(not_stored)? {
         if let Some(error) = log.unreadable() {
             return Err(Status::unavailable(error));
@@ -876,9 +880,15 @@ pub(crate) async fn store_export(
         // exports still take the ordinary commit-and-wait path below.
         if df.cluster_config.effective_role().is_none() {
             // Cache invalidation parses its input as SQL, including quoted names.
-            let stored = log.store(df, &stager.name.get(), batches).await;
-            drop(place);
-            return stored.map_err(not_stored);
+            let Some(whole) = log
+                .store(df, &stager.name.get(), batches)
+                .await
+                .map_err(not_stored)?
+            else {
+                return Ok(());
+            };
+            // Keep the admission permit until this whole export commits.
+            batches = whole;
         }
     }
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
@@ -2597,7 +2607,9 @@ mod tests {
         let (late, answer) = awaited_export(&right_queue, 1);
         right_queue.queue(late);
         assert_eq!(right_queue.observe().queue_exports, 0);
-        assert!(answer.await.is_err());
+        answer
+            .await
+            .expect_err("a stopped queue must drop the late export");
     }
 
     /// A batch of `lane` sent and never answered.

@@ -1239,6 +1239,11 @@ it only after sealing admission and establishing that every append completed
 and the dataset committed the entire log. This removes the need for an
 operator to coordinate a separate checkpoint store.
 
+Each export fits in one record or follows the existing staged commit path
+as a whole. An oversized export waits for the dataset commit before its
+acknowledgement. Splitting a single export across independent syncs would
+let a later failure leave a retryable prefix.
+
 The writer syncs a group of numbered records, holds the rows by position
 and invalidates cached reads before acknowledging. A scan captures held
 rows before taking its file view. Under the listing fence the view records
@@ -1255,6 +1260,13 @@ that committed position. On a lost reply or failed stage, read the durable
 position and reassemble the remaining records in sequence order. A delayed
 send and its retry cannot both advance the same prefix.
 
+The staged-batch wire version distinguishes the index runs from the source
+checkpoint. Format 1 uses field 12 for full-text runs. Format 2 uses that
+field for a source checkpoint. Format 3 uses field 12 for full-text runs and
+field 13 for the checkpoint. A reader decodes field 12 according to the
+format and rejects an unsupported format before publishing any rows. A
+format-3 batch advances its source checkpoint with its data and index runs.
+
 On restart, replay records after the committed position. A busy log or a
 failed open must keep the writer from reporting ready. If a checksum
 failure leaves an acknowledged gap, preserve the affected segment, serve
@@ -1264,20 +1276,43 @@ end of the header block. Clear released segment contents before clearing
 the header so a torn cleanup retains the log identity. A recovery copy
 uses the reserved header space even when a partial block remains.
 
-A different instance may start on the same directory after a crash while
-the lease still names the previous writer. Before readiness it takes a
-shared lock on the inactive log and reads the suffix after its table's
-checkpoint. It cannot repair files, change the head feature or admit
-writes to that log. If the writer still owns the exclusive lock, it
-retains responsibility for its pending exports. A takeover that installs
-a new table but fails to acquire the log retries against that table
-while the same dataset definition remains installed.
+A replica pins a table view and reads the suffix after its committed
+checkpoint, both before readiness and when planning a query. A live writer
+publishes a checksummed position in `ingest-wal/SNAPSHOT` after each
+successful group sync and before replying. Each open gets a fresh random
+epoch. The writer keeps an exclusive lock on this file while publishing.
+If a position update fails, the writer drops that lock, acknowledges the
+already synced group and refuses further appends. A replica requires a
+live publisher while the writer owns the directory. Its SQL result cache
+cannot observe a remote invalidation, so it excludes results that depend
+on this table, including search function results.
 
-The two-record model covers writer and follower replay, a delayed original declaration racing
-a retry, and downgrade eligibility. It abstracts a successful local sync as
-one step. It does not model media damage, lease transfer, or query planning.
+A replica reads up to the captured position and checks continuity and
+ownership before installing the rows. It can reuse a contiguous suffix
+held in memory. A paused reader holds no lock needed by the appender.
+A missing segment, unreadable record or ownership change during capture
+fails the read. The replica checks the pinned view against concurrent
+releases before serving rows.
 
-Model: `ingest-log-design-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`.
+The position file is a volatile hint. After a crash a replica takes a
+shared lock on the inactive log and uses the checksummed records and
+table checkpoint alone. It cannot repair files, change the head feature
+or admit writes. A takeover that installs a new table but fails to acquire
+the log retries against that table while the same definition is installed.
+
+Native full-text search uses the same view and uncovered rows as a scan.
+A query builds a temporary run for those rows, applies retention and
+ranks the run together with the published index. No replica writes an
+index file or waits for the writer to publish one.
+
+The two-record model covers writer and follower replay, a delayed
+declaration racing a retry, and downgrade eligibility. It models local
+sync as one step. A replica captures a position and reads the suffix
+while publication, further syncs and restart can interleave. The model
+checks the captured prefix exactly once. Media damage, lease transfer
+and query planning are outside the model.
+
+Model: `ingest-log-design-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`.
 
 ## Data files
 
@@ -2762,7 +2797,9 @@ compaction can change.
 
 ### Maintenance beside the writer
 
-One ingest writer per dataset stays. Compaction, the bake and cold promotion run
+One ingest writer per dataset stays. Today a merge runs on another instance only
+when [the writer hands it out](#merges-the-writer-hands-out). Next, where the
+writer's commits become the limit, compaction, the bake and cold promotion run
 on any node and commit by CAS, racing the writer, under leases over file sets: a
 compaction group in one key range, or a file-group range for the bake. They need
 the lost-race classes below, but not key footprints or the lost-race `seq` rule:
@@ -2788,6 +2825,66 @@ not enough. GC on another node holds a GC lease for its empty commits
 ([Uploads outside the retirement record](#uploads-outside-the-retirement-record)).
 
 Model: `remote-maintenance`, `remote-maintenance-prepare`, `remote-maintenance-minimal-lease-outside-head`, `remote-maintenance-no-retry-lease-check`, `remote-maintenance-no-stable-high-water`, `remote-maintenance-no-committed-cutoff`, `remote-maintenance-no-file-set-lease-no-guard-revalidation`.
+
+### Merges the writer hands out
+
+A merge of protected snapshots runs on any instance that shares the location,
+and the writer commits it. The writer keeps the one place that commits, so a
+merge needs no lease and no CAS of its own, and never makes an ingest commit
+lose the head: its swap rides in the writer's next record.
+
+1. **Ask.** Each replica asks each dataset's writer for a merge every 5 seconds
+   (`TakeMerge` on the internal `PublisherService`), and runs one at a time. It
+   asks every writer again after each merge that commits, and none while it
+   merges.
+2. **Hand out.** The writer chooses inputs as for a merge of its own, claims
+   them in memory, commits what it holds buffered, and then answers with the
+   inputs, their files and deletion thresholds, the id of the merged snapshot,
+   and the merge's *cutoff*: the
+   newest delete it saw, below any delete still only in its memory.
+3. **Merge.** The replica reads the head after the answer arrived, so its state
+   holds every delete up to the cutoff. It merges the inputs only if it holds
+   exactly the files named, uploads the outputs with create-only `PUT`s, and
+   returns their names, sizes and statistics (`Publish` with `replace_files`).
+   When every row was deleted it returns none, and the merge commits empty.
+   It deletes nothing, since a merge whose answer was lost may have committed.
+4. **Commit.** The writer takes only a merge it has on record, with the inputs and
+   the cutoff it handed out. It holds the outputs against its orphan sweep, then
+   checks them: each is in the store with its declared size and is too young for
+   an earlier sweep to have taken, their rows add up to the rows the merge
+   wrote, and the rows written and deleted add up to the rows the inputs'
+   entries record. It swaps the snapshots under its buffered state with the
+   cutoff as the output's threshold, and waits up to a second for a write's
+   commit to carry the swap.
+
+The guard is that every input is still live when the swap is applied; claims
+only avoid duplicate work. Deletes committed after the cutoff stay in the
+index and apply to the output when it is read. An input may have a threshold
+above the cutoff when no delete is only in the writer's memory, since an insert
+of a new key records no delete. Every later delete then has a higher sequence
+than the inputs. The writer checks that again just before the swap, and drops
+the merge if a delete surfaced between the cutoff and an input's threshold, as
+it would hide rows the input was exempt from.
+
+**A merge that does not come back.** A claim lasts one compaction interval, at
+least 30 seconds, and the time to merge its bytes at 16 MiB/s, at most 20
+minutes, well within the orphan sweep's age floor. Past it the writer merges
+those snapshots itself, as it does a merge that no replica takes within one
+interval, and one it refused. A late result still commits if the writer has not
+merged its inputs yet. The record is lost with the writer: its successor hands
+out anew and takes no merge the old writer handed out, whose files the orphan
+sweep removes. A return the writer has no record of, or that comes while an
+earlier one of the same merge commits, gets an error, not a refusal, since the
+merge may have committed or may yet.
+
+Returned merges have places of their own in the writer's queue of commits, so
+merges that wait for storage never keep a staged batch waiting.
+
+Only the merges of protected snapshots of tables that delete by key are handed
+out. The bake, merges of the current snapshot's small files, and tables with a
+lookup or full-text index stay on the writer.
+
+Model: `compaction-handout-protected`, `compaction-handout-protected-reached`, `compaction-handout-protected-no-input-guard`, `compaction-handout-protected-checks-committed`, `compaction-handout-protected-cutoff-ignores-memory`, `compaction-handout-protected-cutoff-at-landing`, `compaction-handout-protected-hands-out-above-cutoff`, `compaction-handout-protected-reads-older-head`; the holds, the sweep and lost answers: `compaction-handout-keyed`, `compaction-handout-sweep-ignores-hold`, `compaction-handout-holds-retired-output`, `compaction-handout-delete-on-refusal`.
 
 ### Lost races
 

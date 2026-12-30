@@ -84,6 +84,22 @@ pub enum PublishOutcome {
     Conflict { reason: String },
 }
 
+/// What the dataset's writer did with files another instance merged for it
+/// ([`AcceleratedStore::commit_handed_out_merge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeCommitOutcome {
+    Committed,
+    AlreadyCommitted,
+    /// Not committed: the dataset changed one of the files it merged since.
+    Overtaken,
+    /// Not committed, for what the merge is.
+    Refused {
+        reason: String,
+    },
+    /// This instance does not write the dataset.
+    NotWriter,
+}
+
 /// The form of a staged batch ([`AcceleratedStore::stage_batch`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagedBatchForm {
@@ -322,6 +338,35 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// Returns an error when the commit failed in a way that may or may not
     /// have committed the batch; sending it again is safe.
     async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError>;
+
+    /// Whether another instance that shares the table's acceleration can merge
+    /// its files. No default, so every implementation answers for itself.
+    fn merges_on_other_instances(&self) -> bool;
+
+    /// On the dataset's writer: files that are due to be merged, encoded for
+    /// [`Self::run_handed_out_merge`] on another instance, which has a bounded
+    /// time to return them. `None` when no merge is due.
+    ///
+    /// # Errors
+    /// Returns an error if the state the merge reads cannot be committed.
+    async fn hand_out_merge(&self) -> Result<Option<Vec<u8>>, BoxError>;
+
+    /// On another instance: merges what [`Self::hand_out_merge`] returned into
+    /// new files nothing reads yet, encoded for
+    /// [`Self::commit_handed_out_merge`]. `None` when the dataset changed so
+    /// that the merge could not commit.
+    ///
+    /// # Errors
+    /// Returns an error if the merge cannot be read, run or uploaded.
+    async fn run_handed_out_merge(&self, merge: &[u8]) -> Result<Option<Vec<u8>>, BoxError>;
+
+    /// On the dataset's writer: makes the dataset read the files
+    /// [`Self::run_handed_out_merge`] returned in place of those it merged.
+    /// Runs to its end once started: call it from a task that is not dropped.
+    ///
+    /// # Errors
+    /// Returns an error if the merge may or may not have committed.
+    async fn commit_handed_out_merge(&self, merged: &[u8]) -> Result<MergeCommitOutcome, BoxError>;
 
     fn is_durable_write_back(&self) -> bool;
 

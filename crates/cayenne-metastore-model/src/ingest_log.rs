@@ -21,6 +21,14 @@ impl Protocol {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+enum Role {
+    #[default]
+    Closed,
+    Writer,
+    Follower,
+}
+
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct State {
     // Durable state. A record's id is its one-based position.
@@ -29,18 +37,41 @@ pub struct State {
     checkpoint: usize,
     marked: bool,
     // Receiver state is lost on restart. A send can outlive its receiver.
-    ready: bool,
+    role: Role,
     visible: usize,
     replayed: bool,
-    follower: bool,
+    // Another process registered while the receiver held the exclusive
+    // lock. Keep its original checkpoint across the receiver's crash.
+    following_from: Option<usize>,
+    // A live reader pins the committed rows, samples the synced cursor and
+    // visits the suffix. Neither a publish nor later syncs modify that view.
+    query: Option<ReplicaRead>,
+    // The inactive follower holds the shared log lock during startup.
+    // A queued publication can still advance the catalog checkpoint.
+    inspecting: Option<usize>,
+    reopened: bool,
     sent: Option<(usize, usize)>,
     retry: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ReplicaRead {
+    through: usize,
+    next: usize,
+    rows: Vec<usize>,
+    complete: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
     Inspect,
+    StartFollowing,
+    CaptureQuery,
+    ReadQuery,
+    ReopenFollower,
+    ReadNext,
+    InstallFollower,
     SyncAndAcknowledge,
     Send,
     Retry,
@@ -63,12 +94,26 @@ impl Model for Protocol {
         if !s.rows.iter().copied().eq(1..=s.checkpoint) {
             return;
         }
-        if s.follower {
+        if s.query.as_ref().is_some_and(|query| !query.complete) {
+            actions.push(Action::ReadQuery);
+        } else if s.following_from.is_some() && s.role == Role::Writer {
+            actions.push(Action::CaptureQuery);
+        }
+        if let Some(cursor) = s.inspecting {
+            if cursor < s.synced && !(s.reopened && self.mode == "stale-follower") {
+                actions.push(Action::ReadNext);
+            } else {
+                actions.push(Action::InstallFollower);
+            }
+        } else if s.role == Role::Follower {
             // Only the writer opens for append. Pending sends from before
             // the crash can still commit while the follower is reading.
             actions.push(Action::Open);
             actions.push(Action::Restart);
-        } else if s.ready {
+        } else if s.role == Role::Writer {
+            if s.marked && s.following_from.is_none() {
+                actions.push(Action::StartFollowing);
+            }
             if s.synced < self.bound {
                 actions.push(Action::SyncAndAcknowledge);
             }
@@ -86,6 +131,9 @@ impl Model for Protocol {
             actions.push(Action::Open);
             if s.marked {
                 actions.push(Action::Inspect);
+                if s.following_from.is_some() {
+                    actions.push(Action::ReopenFollower);
+                }
             }
         }
         if s.sent.is_some() {
@@ -99,17 +147,43 @@ impl Model for Protocol {
     fn next_state(&self, last: &State, action: Action) -> Option<State> {
         let mut s = last.clone();
         match action {
-            Action::Inspect => {
-                s.visible = s.synced;
-                s.follower = true;
-                s.ready = true;
+            Action::CaptureQuery => {
+                s.query = Some(ReplicaRead {
+                    through: s.synced,
+                    next: s.checkpoint + 1,
+                    rows: s.rows.clone(),
+                    complete: false,
+                });
+            }
+            Action::ReadQuery => {
+                let query = s.query.as_mut()?;
+                if query.next <= query.through && self.mode != "miss-live" {
+                    query.rows.push(query.next);
+                    query.next += 1;
+                } else {
+                    query.complete = true;
+                }
+            }
+            Action::StartFollowing => s.following_from = Some(s.checkpoint),
+            Action::ReopenFollower | Action::Inspect => {
+                s.reopened = matches!(action, Action::ReopenFollower);
+                s.inspecting = Some(s.checkpoint);
+            }
+            Action::ReadNext => {
+                let next = s.inspecting? + 1;
+                s.inspecting = Some(next);
+            }
+            Action::InstallFollower => {
+                s.visible = s.inspecting.take()?;
+                s.role = Role::Follower;
             }
             Action::Open => {
-                s.follower = false;
+                s.following_from = None;
+                s.reopened = false;
                 s.replayed = s.synced > s.checkpoint;
                 s.marked = true;
                 s.visible = s.synced;
-                s.ready = true;
+                s.role = Role::Writer;
             }
             Action::SyncAndAcknowledge => {
                 s.synced += 1;
@@ -143,10 +217,17 @@ impl Model for Protocol {
                 }
             }
             Action::Restart | Action::Close => {
+                if s.role == Role::Follower || matches!(action, Action::Close) {
+                    s.following_from = None;
+                }
+                s.reopened = false;
                 s.replayed = false;
-                s.follower = false;
                 s.visible = 0;
-                s.ready = matches!(action, Action::Restart) && self.mode == "early-ready";
+                s.role = if matches!(action, Action::Restart) && self.mode == "early-ready" {
+                    Role::Writer
+                } else {
+                    Role::Closed
+                };
                 if matches!(action, Action::Close) {
                     s.marked = false;
                 }
@@ -162,22 +243,56 @@ impl Model for Protocol {
             }),
             Property::always(
                 "ready reads include acknowledged records",
-                |_, s: &State| !s.ready || s.visible.max(s.checkpoint) == s.synced,
+                |_, s: &State| s.role == Role::Closed || s.visible.max(s.checkpoint) == s.synced,
+            ),
+            Property::always(
+                "a live query covers its captured prefix exactly once",
+                |_, s: &State| {
+                    s.query.as_ref().is_none_or(|query| {
+                        !query.complete || query.rows.iter().copied().eq(1..=query.through)
+                    })
+                },
+            ),
+            Property::sometimes(
+                "a live reader sees an acknowledged suffix before the writer exits",
+                |_, s: &State| {
+                    s.role == Role::Writer
+                        && s.query.as_ref().is_some_and(|query| {
+                            query.complete
+                                && query.through > s.checkpoint
+                                && query.through < s.synced
+                        })
+                },
             ),
             Property::always("downgrade requires a drained log", |_, s: &State| {
                 s.marked || s.checkpoint == s.synced
             }),
+            Property::sometimes(
+                "a running follower is waiting to reopen while the log has uncommitted exports",
+                |_, s: &State| {
+                    s.role == Role::Closed && s.following_from.is_some() && s.checkpoint < s.synced
+                },
+            ),
             Property::sometimes("an unresolved send races a retry", |_, s: &State| {
                 s.sent.is_some() && s.retry.is_some()
             }),
             Property::sometimes(
                 "a follower sees the suffix before takeover",
                 |_, s: &State| {
-                    s.follower && s.ready && s.visible > s.checkpoint && s.sent.is_some()
+                    s.role == Role::Follower && s.visible > s.checkpoint && s.sent.is_some()
+                },
+            ),
+            Property::sometimes(
+                "a running follower reopens after a checkpoint advance and an uncommitted export",
+                |_, s: &State| {
+                    s.reopened
+                        && s.role == Role::Follower
+                        && s.following_from.is_some_and(|p| p < s.checkpoint)
+                        && s.visible > s.checkpoint
                 },
             ),
             Property::sometimes("a restart replays a pending suffix", |_, s: &State| {
-                s.replayed && s.ready && s.visible > s.checkpoint
+                s.replayed && s.role == Role::Writer && s.visible > s.checkpoint
             }),
         ]
     }

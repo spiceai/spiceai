@@ -54,10 +54,10 @@ use crate::otlp_datasets::OtlpSignal;
 use crate::staged_ingest;
 
 /// The size of one segment of a log.
-const SEGMENT_BYTES: usize = 64 << 20;
+const SEGMENT_BYTES: usize = ingest_wal::Options::SEGMENT_BYTES;
 
 /// The most segments of acknowledged, uncommitted exports a log holds: 1 GiB.
-const MAX_SEGMENTS: usize = 16;
+const MAX_SEGMENTS: usize = ingest_wal::Options::MAX_SEGMENTS;
 
 /// The share of its volume's free space, measured when it is opened, that a log may fill.
 const FREE_SPACE_SHARE: u64 = 4;
@@ -260,46 +260,14 @@ fn decode(payload: &[u8]) -> Result<(SchemaRef, Vec<RecordBatch>), ArrowError> {
     Ok((schema, batches))
 }
 
-/// One half of `batches` and the other, each holding rows; `None` for a single row.
-fn halves(mut batches: Vec<RecordBatch>) -> Option<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    if batches.len() > 1 {
-        let right = batches.split_off(batches.len() / 2);
-        return Some((batches, right));
-    }
-    let batch = batches.pop()?;
-    let rows = batch.num_rows();
-    (rows > 1).then(|| {
-        (
-            vec![batch.slice(0, rows / 2)],
-            vec![batch.slice(rows / 2, rows - rows / 2)],
-        )
-    })
-}
-
-/// The payload of a log record and the rows it holds.
-type RecordOf = (Vec<u8>, Vec<RecordBatch>);
-
-/// `batches` as the payloads of log records, in order, each with the rows it holds: one record,
-/// unless that is more than `max` bytes.
-fn records_of(
-    schema: &SchemaRef,
-    batches: Vec<RecordBatch>,
-    max: usize,
-) -> Result<Vec<RecordOf>, String> {
-    let payload = encode(schema, &batches).map_err(|error| error.to_string())?;
-    if payload.len() <= max {
-        return Ok(vec![(payload, batches)]);
-    }
-    let size = payload.len();
-    drop(payload);
-    let (left, right) = halves(batches).ok_or_else(|| {
-        format!(
-            "one row of {size} bytes is more than the {max} bytes a record of its ingest log holds"
-        )
-    })?;
-    let mut records = records_of(schema, left, max)?;
-    records.extend(records_of(schema, right, max)?);
-    Ok(records)
+/// A single request has one durability boundary. If its IPC stream
+/// exceeds a record, return the whole export for an ordinary staged commit.
+/// A failure between separate appends would leave a retryable prefix.
+#[derive(Debug, PartialEq)]
+enum Append {
+    Empty,
+    Synced,
+    Commit(Vec<RecordBatch>),
 }
 
 fn acknowledged(record: u64, schema: SchemaRef, batches: Vec<RecordBatch>) -> Acknowledged {
@@ -323,42 +291,26 @@ fn max_segments(dir: &Path) -> usize {
         .clamp(2, MAX_SEGMENTS)
 }
 
-/// When another instance restarts on the same directory after a crash,
-/// its lease can still name the dead writer. Read that writer's synced
-/// suffix before readiness, without admitting writes or advancing the log.
-/// A live writer retains the exclusive lock and owns its pending exports.
-pub(super) async fn read_inactive(
+/// Validate the follower's initial suffix before readiness. Later reads
+/// capture the current suffix alongside the checkpoint of their own view.
+pub(super) async fn read_replica(
     home: data_accelerator_api::IngestLogHome,
     after: u64,
 ) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let dir = &home.dir;
-        if !dir.try_exists().map_err(|error| error.to_string())? {
-            return Ok(());
-        }
-        let mut records = Vec::new();
-        let options = ingest_wal::Options::new(SEGMENT_BYTES, MAX_SEGMENTS);
-        let observed = ingest_wal::Log::inspect(dir, options, after + 1, &mut |id, payload| {
-            records.push((id, decode(payload)));
-        });
-        match observed {
-            Err(ingest_wal::Error::InUse { .. }) => return Ok(()),
-            Err(error) => return Err(format!("its ingest log could not be opened: {error}")),
-            Ok(Some(found)) => {
-                return Err(format!(
-                    "record {} of its ingest log is unreadable",
-                    found.seq
-                ));
-            }
-            Ok(None) => {}
-        }
+        let options = ingest_wal::Options::default();
+        let from = after.checked_add(1).ok_or("ingest log position overflow")?;
+        let records = ingest_wal::Log::snapshot(&home.dir, options, from)
+            .map_err(|error| format!("its ingest log could not be read: {error}"))?;
         // Install nothing until the entire snapshot has decoded.
         let records = records
             .into_iter()
-            .map(|(id, decoded)| {
-                decoded.map(|(_, batches)| (id, batches)).map_err(|error| {
-                    format!("record {id} of its ingest log does not hold an export: {error}")
-                })
+            .map(|(id, payload)| {
+                decode(&payload)
+                    .map(|(_, batches)| (id, batches))
+                    .map_err(|error| {
+                        format!("record {id} of its ingest log does not hold an export: {error}")
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (id, batches) in records {
@@ -618,20 +570,22 @@ fn open(
 }
 
 impl IngestLog {
-    /// Appends an export to the log and returns once the device holds it and queries read its
-    /// rows: the export is then acknowledged, and committed by the dataset's committer.
+    /// Returns the entire export for a staged commit when it cannot
+    /// fit in the log. Otherwise the export is already durable on return.
     ///
     /// # Errors
     ///
-    /// Returns why the export was not stored; the exporter sends it again.
+    /// Returns why the export was not stored.
     pub(super) async fn store(
         self: &Arc<Self>,
         df: &Arc<DataFusion>,
         dataset: &str,
         batches: Vec<RecordBatch>,
-    ) -> Result<(), String> {
-        if !self.append(df.ingest_runtime(), batches).await? {
-            return Ok(());
+    ) -> Result<Option<Vec<RecordBatch>>, String> {
+        match self.append(df.ingest_runtime(), batches).await? {
+            Append::Empty => return Ok(None),
+            Append::Commit(batches) => return Ok(Some(batches)),
+            Append::Synced => {}
         }
         self.cached_reads
             .forget_with(|| staged_ingest::forget_cached_reads(df, dataset))
@@ -639,28 +593,29 @@ impl IngestLog {
         // Admission checked this writer's gate. The directory lock covers
         // sync and replay handoff. A later lease change cannot undo the sync,
         // and asking for a resend would store the same rows a second time.
-        Ok(())
+        Ok(None)
     }
 
-    /// [`Self::store`], up to the acknowledgement: `false` for an export of no rows, which
-    /// the log does not hold.
     async fn append(
         self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
         batches: Vec<RecordBatch>,
-    ) -> Result<bool, String> {
+    ) -> Result<Append, String> {
         if let Some(cause) = self.refusing.lock().clone() {
             return Err(cause);
         }
         let Some(schema) = batches.first().map(RecordBatch::schema) else {
-            return Ok(false);
+            return Ok(Append::Empty);
         };
-        let records = records_of(&schema, batches, self.log.max_record_bytes())?;
+        let payload = encode(&schema, &batches).map_err(|error| error.to_string())?;
+        if payload.len() > self.log.max_record_bytes() {
+            return Ok(Append::Commit(batches));
+        }
         let log = Arc::clone(self);
         // In a task of its own: an exporter that goes away once its export is on the device
         // must not keep the export from the committer, which takes the records in order.
         let appended = runtime.spawn(async move {
-            let acks: Vec<_> = {
+            let ack = {
                 let mut appends = log.appends.lock();
                 if appends.sealed || log.closing.load(Ordering::Acquire) {
                     return Err(RELEASED.to_string());
@@ -669,26 +624,20 @@ impl IngestLog {
                 // even before the runtime learns of a change of writer.
                 log.held.ensure_writes_allowed()?;
                 appends.open += 1;
-                records
-                    .into_iter()
-                    .map(|(payload, batches)| (log.log.append(payload), batches))
-                    .collect()
+                log.log.append(payload)
             };
-            let mut stored = Ok(true);
-            for (ack, batches) in acks {
-                match ack.wait().await {
-                    Ok(record) => {
-                        log.held.hold(record, batches.clone());
-                        log.queue(acknowledged(record, Arc::clone(&schema), batches));
-                    }
-                    Err(error) => {
-                        let cause = format!("its ingest log could not be written: {error}");
-                        log.refuse(&cause);
-                        stored = Err(cause);
-                        break;
-                    }
+            let stored = match ack.wait().await {
+                Ok(record) => {
+                    log.held.hold(record, batches.clone());
+                    log.queue(acknowledged(record, schema, batches));
+                    Ok(Append::Synced)
                 }
-            }
+                Err(error) => {
+                    let cause = format!("its ingest log could not be written: {error}");
+                    log.refuse(&cause);
+                    Err(cause)
+                }
+            };
             log.appends.lock().open -= 1;
             stored
         });
@@ -1470,7 +1419,7 @@ mod tests {
             rows: Arc::clone(&held),
             expired: AtomicBool::new(false),
         });
-        log.held = lease.clone();
+        log.held = Arc::<LeaseEndsAtSync>::clone(&lease);
         let log = Arc::new(log);
         let df = Arc::new(
             DataFusion::builder(
@@ -1483,9 +1432,12 @@ mod tests {
         let schema = schema();
         let rows = batch(&schema, 0..20);
 
-        log.store(&df, "otel_logs", vec![rows])
-            .await
-            .expect("the synced export is acknowledged");
+        assert_eq!(
+            log.store(&df, "otel_logs", vec![rows])
+                .await
+                .expect("the synced export is acknowledged"),
+            None
+        );
         assert!(lease.expired.load(Ordering::Acquire));
         assert_eq!(*held.0.lock(), vec![(1, (0..20).collect())]);
         assert_eq!(
@@ -1526,16 +1478,18 @@ mod tests {
         let schema = schema();
         let runtime = tokio::runtime::Handle::current();
 
-        assert!(
+        assert_eq!(
             log.append(&runtime, vec![batch(&schema, 0..3)])
                 .await
-                .expect("append an export")
+                .expect("append an export"),
+            Append::Synced
         );
         assert!(!log.seal_if_committed(), "its export is not committed");
-        assert!(
+        assert_eq!(
             log.append(&runtime, vec![batch(&schema, 3..6)])
                 .await
-                .expect("a log that is not sealed takes an export")
+                .expect("a log that is not sealed takes an export"),
+            Append::Synced
         );
 
         log.committed.send_replace(2);
@@ -1730,38 +1684,38 @@ mod tests {
         assert!(matches!(cut, ArrowError::IoError(..)), "{cut:?}");
     }
 
-    #[test]
-    fn an_export_larger_than_a_record_is_split_into_records_in_row_order() {
+    #[tokio::test]
+    async fn an_oversized_export_reaches_the_commit_path_intact_without_a_logged_prefix() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let options = ingest_wal::Options::new(8192, 2);
+        let wal = ingest_wal::Log::open(dir.path(), options, 1, &mut |_, _| {}).expect("writer");
+        let (log, held) = ingest_log(wal);
+        let log = Arc::new(log);
         let schema = schema();
+        let runtime = tokio::runtime::Handle::current();
         let batches = vec![batch(&schema, 0..400), batch(&schema, 400..1000)];
-        let whole = encode(&schema, &batches).expect("encode").len();
-        let records = records_of(&schema, batches.clone(), whole).expect("one record");
-        assert_eq!(records.len(), 1, "an export that fits is one record");
-
-        let max = whole / 5;
-        let records = records_of(&schema, batches, max).expect("records");
-        assert!(records.len() >= 5, "{} records", records.len());
-        let mut read_back = Vec::new();
-        for (payload, held) in &records {
-            assert!(payload.len() <= max, "{} of {max} bytes", payload.len());
-            let (_, read) = decode(payload).expect("decode");
-            assert_eq!(&read, held, "a record holds the rows queued with it");
-            read_back.extend(ids(&read));
-        }
         assert_eq!(
-            read_back,
-            (0..1000).collect::<Vec<_>>(),
-            "every row once, in order"
+            log.append(&runtime, batches.clone())
+                .await
+                .expect("stage the export"),
+            Append::Commit(batches)
         );
-
-        let one_row = vec![batch(&schema, 0..1)];
-        let size = encode(&schema, &one_row).expect("encode").len();
+        assert_eq!(*held.0.lock(), Vec::<(u64, Vec<i64>)>::new());
         assert_eq!(
-            records_of(&schema, one_row, 16).expect_err("a row that fits no record"),
-            format!(
-                "one row of {size} bytes is more than the 16 bytes a record of its ingest log holds"
-            )
+            log.append(&runtime, vec![batch(&schema, 1000..1001)])
+                .await
+                .expect("sync"),
+            Append::Synced
         );
+        assert_eq!(*held.0.lock(), vec![(1, vec![1000])]);
+        drop(log);
+        let mut replayed = Vec::new();
+        let _writer = ingest_wal::Log::open(dir.path(), options, 1, &mut |id, bytes| {
+            let (_, rows) = decode(bytes).expect("decode");
+            replayed.push((id, ids(&rows)));
+        })
+        .expect("reopen");
+        assert_eq!(replayed, vec![(1, vec![1000])]);
     }
 
     #[test]
@@ -1931,16 +1885,18 @@ mod tests {
             let (log, held) = ingest_log(log);
             let log = Arc::new(log);
             for start in [0, 10, 20] {
-                assert!(
+                assert_eq!(
                     log.append(&runtime, vec![batch(&schema, start..start + 10)])
                         .await
-                        .expect("acknowledged")
+                        .expect("acknowledged"),
+                    Append::Synced
                 );
             }
-            assert!(
-                !log.append(&runtime, Vec::new())
+            assert_eq!(
+                log.append(&runtime, Vec::new())
                     .await
-                    .expect("an export of no rows")
+                    .expect("an export of no rows"),
+                Append::Empty
             );
             assert_eq!(
                 *held.0.lock(),

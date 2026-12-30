@@ -87,6 +87,8 @@ struct State {
 /// The rows a dataset's stager acknowledged and its tables have not published.
 #[derive(Debug)]
 pub struct HeldRows {
+    /// One capture per directory even when several scans start together.
+    capture: Arc<tokio::sync::Mutex<()>>,
     state: parking_lot::RwLock<State>,
     released: tokio::sync::watch::Sender<u64>,
     /// Set once the dataset's stager acknowledges writes at the ingest log.
@@ -98,6 +100,7 @@ pub struct HeldRows {
 impl HeldRows {
     fn new(memory: MemoryReservation) -> Self {
         Self {
+            capture: Arc::default(),
             state: parking_lot::RwLock::new(State::default()),
             released: tokio::sync::watch::Sender::new(0),
             logged: AtomicBool::new(false),
@@ -116,6 +119,24 @@ impl HeldRows {
         let rows = Arc::new(Self::new(memory()));
         held.insert(dir.to_path_buf(), Arc::downgrade(&rows));
         rows
+    }
+
+    pub(super) async fn capture_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.capture).lock_owned().await
+    }
+
+    /// An in-process writer can deliver groups out of order. Only skip the
+    /// contiguous prefix already in memory or covered by a publication.
+    pub(super) fn captured_through(&self, checkpoint: u64) -> u64 {
+        let state = self.state.read();
+        let mut through = checkpoint.max(state.released);
+        while let Some(next) = through.checked_add(1) {
+            if !state.writes.contains_key(&next) {
+                break;
+            }
+            through = next;
+        }
+        through
     }
 
     /// Holds the rows of the write at `position`, acknowledged and not committed. A write at
@@ -178,6 +199,19 @@ impl HeldRows {
         position <= self.state.read().released
     }
 
+    /// The released and acknowledged prefixes, captured together so a
+    /// concurrent publish cannot hide the last held write.
+    pub(crate) fn prefixes(&self) -> (u64, u64) {
+        let state = self.state.read();
+        let required = state
+            .writes
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(state.released);
+        (state.released, required)
+    }
+
     /// Releases every write through `position`: each is committed, and every table that
     /// serves queries reads it from its own rows.
     pub fn release_through(&self, position: u64) {
@@ -200,12 +234,18 @@ impl HeldRows {
     /// Returns once every write held when this is called is released: the table then holds
     /// each of them.
     pub(crate) async fn released_what_is_held(&self) {
-        let Some(last) = self.state.read().writes.keys().next_back().copied() else {
+        let (_, required) = self.prefixes();
+        self.wait_for_release(required).await;
+    }
+
+    /// Wait only for the captured prefix, even if later writes keep arriving.
+    pub(crate) async fn wait_for_release(&self, position: u64) {
+        if self.has_released(position) {
             return;
-        };
+        }
         let mut released = self.released.subscribe();
-        // The sender lives as long as `self`.
-        let _ = released.wait_for(|through| *through >= last).await;
+        // Releases may notify out of order. The state holds the monotone prefix.
+        let _ = released.wait_for(|_| self.has_released(position)).await;
     }
 
     /// The position every write is released through, and the held writes in position order.
@@ -253,6 +293,10 @@ pub(crate) struct HeldCovered {
 }
 
 impl HeldCovered {
+    pub(crate) fn position(&self) -> u64 {
+        self.through
+    }
+
     /// A follower reads one committed catalog version. The corresponding
     /// checkpoint covers exactly its prefix, without any local in-flight files.
     pub(crate) fn committed(through: u64) -> Self {

@@ -1144,7 +1144,7 @@ fn closing_a_full_log_wakes_the_append_that_holds_it_open() {
     drop(log);
     let mut replay = Vec::new();
     let _log = Log::open(dir.path(), opts, 1, &mut |seq, bytes| {
-        replay.push((seq, bytes.to_vec()))
+        replay.push((seq, bytes.to_vec()));
     })
     .expect("reopen");
     assert_eq!(replay, vec![(1, payload(1, 100)), (2, payload(2, 100))]);
@@ -1163,7 +1163,7 @@ fn restarting_past_the_log_can_be_interrupted_while_clearing_a_segment() {
             drop(engine);
             disk.fail_after(operation);
             let (restart, rows) = open(&disk, opts, 20);
-            assert!(rows.is_empty());
+            assert_eq!(rows, [] as [(u64, std::vec::Vec<u8>); 0]);
             assert!(
                 matches!(restart, Err(Error::Io { .. })),
                 "fault {operation}"
@@ -1174,7 +1174,7 @@ fn restarting_past_the_log_can_be_interrupted_while_clearing_a_segment() {
             let mut engine =
                 reopened.unwrap_or_else(|e| panic!("seed {seed}, operation {operation}: {e}"));
             assert_eq!(engine.next_seq(), 20);
-            assert!(rows.is_empty());
+            assert_eq!(rows, [] as [(u64, std::vec::Vec<u8>); 0]);
             assert_eq!(engine.append(&[b"twenty"]).expect("reuse"), 1);
             drop(engine);
             let (reopened, rows) = open(&disk, opts, 20);
@@ -1293,7 +1293,7 @@ fn a_failed_full_log_witness_answers_the_waiting_append() {
     commands
         .send(crate::Command::Append(payload(3, 100), reply))
         .expect("queue");
-    let writer = std::thread::spawn(move || crate::write(engine, &receiver));
+    let writer = std::thread::spawn(move || crate::write(engine, &receiver, test_cursor()));
     let (send, result) = std::sync::mpsc::channel();
     let listener = std::thread::spawn(move || send.send(ack.blocking_recv()).expect("result"));
     let outcome = result.recv_timeout(std::time::Duration::from_secs(3));
@@ -1321,7 +1321,7 @@ fn shutdown_reports_a_failed_final_witness() {
     let (commands, receiver) = std::sync::mpsc::channel();
     let (reply, ack) = tokio::sync::oneshot::channel();
     commands.send(crate::Command::Stop(reply)).expect("stop");
-    crate::write(engine, &receiver);
+    crate::write(engine, &receiver, test_cursor());
     let result = ack.blocking_recv();
     assert!(
         matches!(
@@ -1371,7 +1371,7 @@ fn followers_read_an_inactive_log_without_taking_over_or_repairing_it() {
         ));
         let mut other = Vec::new();
         let result = Log::inspect(dir, options, 1, &mut |id, bytes| {
-            other.push((id, bytes.to_vec()))
+            other.push((id, bytes.to_vec()));
         });
         assert!(matches!(result, Ok(None)));
         assert_eq!(other, vec![(1, payload(1, 70)), (2, payload(2, 70))]);
@@ -1405,7 +1405,7 @@ fn adopting_two_damaged_segments_leaves_room_to_continue() {
     }
     for slot in 0..=1 {
         let (opened, rows) = open(&disk, opts, 1);
-        assert!(rows.is_empty());
+        assert_eq!(rows, [] as [(u64, std::vec::Vec<u8>); 0]);
         let engine = opened.expect("open with damaged segment");
         assert_eq!(
             engine.unreadable().map(|u| u.seq),
@@ -1415,7 +1415,7 @@ fn adopting_two_damaged_segments_leaves_room_to_continue() {
         disk.remove(slot).expect("move damaged segment out");
     }
     let (opened, rows) = open(&disk, opts, 1);
-    assert!(rows.is_empty());
+    assert_eq!(rows, [] as [(u64, std::vec::Vec<u8>); 0]);
     let mut engine = opened.expect("recover copies");
     assert_eq!(engine.next_seq(), 3);
     assert_eq!(engine.append(&[&payload(3, 100)]).expect("continue"), 1);
@@ -1423,4 +1423,151 @@ fn adopting_two_damaged_segments_leaves_room_to_continue() {
     let (opened, rows) = open(&disk, opts, 1);
     assert_eq!(opened.expect("reopen").next_seq(), 4);
     assert_eq!(rows, vec![(3, payload(3, 100))]);
+}
+
+fn test_cursor() -> crate::Cursor {
+    crate::Cursor {
+        epoch: [7; 16],
+        file: tempfile::tempfile().expect("create test cursor"),
+        path: "test snapshot".into(),
+    }
+}
+
+#[test]
+fn snapshot_reads_the_synced_suffix_without_taking_writer_ownership() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = dir.path();
+    let options = Options::new(16 * BLOCK, 4);
+    assert_eq!(
+        Log::snapshot(dir, options, 1).expect("no writer yet"),
+        vec![]
+    );
+    assert_eq!(std::fs::read_dir(dir).expect("list").count(), 0);
+    let log = Log::open(dir, options, 1, &mut |_, _| {}).expect("writer");
+    for id in 1..=3 {
+        assert_eq!(
+            log.append(payload(id, 70)).wait_blocking().expect("sync"),
+            id
+        );
+        let expected = (2..=id).map(|n| (n, payload(n, 70))).collect::<Vec<_>>();
+        assert_eq!(
+            Log::snapshot(dir, options, 2).expect("live suffix"),
+            expected
+        );
+        assert!(matches!(
+            Log::open(dir, options, 1, &mut |_, _| {}),
+            Err(Error::InUse { .. })
+        ));
+    }
+    drop(log);
+    assert_eq!(
+        Log::snapshot(dir, options, 3).expect("inactive suffix"),
+        vec![(3, payload(3, 70))]
+    );
+}
+
+#[test]
+fn a_replica_refuses_a_torn_cursor_but_recovers_without_it_after_close() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = dir.path();
+    let opts = options(2, 2);
+    let log = Log::open(dir, opts, 1, &mut |_, _| {}).expect("writer");
+    assert_eq!(
+        log.append(payload(1, 100)).wait_blocking().expect("sync"),
+        1
+    );
+    let cursor = dir.join(crate::CURSOR);
+    let mut bytes = std::fs::read(&cursor).expect("synced position");
+    bytes[16] ^= 1;
+    std::fs::write(cursor, bytes).expect("damage the cursor");
+    assert!(matches!(
+        Log::snapshot(dir, opts, 1),
+        Err(Error::Inconsistent { .. })
+    ));
+    drop(log);
+    assert_eq!(
+        Log::snapshot(dir, opts, 1).expect("read inactive log"),
+        vec![(1, payload(1, 100))]
+    );
+    std::fs::remove_file(dir.join(crate::LOCK_FILE)).expect("remove lock");
+    assert!(matches!(
+        Log::snapshot(dir, opts, 1),
+        Err(Error::Inconsistent { .. })
+    ));
+}
+
+#[test]
+fn snapshots_during_segment_reuse_include_the_last_acknowledged_record() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = dir.path();
+    let opts = options(2, 3);
+    let log = Log::open(dir, opts, 1, &mut |_, _| {}).expect("writer");
+    assert_eq!(
+        log.append(payload(1, 3000)).wait_blocking().expect("sync"),
+        1
+    );
+    for id in 2..=32 {
+        log.release_through(id - 2);
+        let ack = log.append(payload(id, 3000));
+        let captured = Log::snapshot(dir, opts, id - 1).expect("concurrent read");
+        let mut expected = vec![(id - 1, payload(id - 1, 3000))];
+        if captured.len() == 2 {
+            expected.push((id, payload(id, 3000)));
+        }
+        assert_eq!(captured, expected);
+        assert_eq!(ack.wait_blocking().expect("sync"), id);
+        assert_eq!(
+            Log::snapshot(dir, opts, id).expect("read after sync"),
+            vec![(id, payload(id, 3000))]
+        );
+    }
+    assert!(matches!(
+        Log::snapshot(dir, opts, 1),
+        Err(Error::MissingRecords { .. })
+    ));
+}
+
+#[test]
+fn a_stale_position_from_an_old_writer_cannot_hide_an_acknowledged_record() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = dir.path();
+    let opts = options(2, 2);
+    let log = Log::open(dir, opts, 1, &mut |_, _| {}).expect("writer");
+    let stale = std::fs::read(dir.join(crate::CURSOR)).expect("before append");
+    assert_eq!(
+        log.append(payload(1, 100)).wait_blocking().expect("sync"),
+        1
+    );
+    drop(log);
+    // An incompatible appender holds LOCK but never claims the cursor.
+    let _owner = crate::lock(dir).expect("legacy owner");
+    std::fs::write(dir.join(crate::CURSOR), stale).expect("restore an old hint");
+    assert!(matches!(
+        Log::snapshot(dir, opts, 1),
+        Err(Error::Inconsistent { .. })
+    ));
+}
+
+#[test]
+fn a_failed_position_update_does_not_refuse_a_synced_append() {
+    let disk = SimDisk::default();
+    let opts = options(2, 2);
+    let engine = open(&disk, opts, 1).0.expect("open");
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    let file = tempfile::NamedTempFile::new().expect("test cursor");
+    let mut cursor = test_cursor();
+    cursor.file = std::fs::File::open(file.path()).expect("read-only cursor");
+    commands
+        .send(crate::Command::Append(payload(1, 100), reply))
+        .expect("queue");
+    drop(commands);
+    crate::write(engine, &receiver, cursor);
+    assert_eq!(open(&disk, opts, 1).1, vec![(1, payload(1, 100))]);
+    assert_eq!(
+        ack.blocking_recv()
+            .expect("answer")
+            .expect("durable record"),
+        1
+    );
 }

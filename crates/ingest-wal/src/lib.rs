@@ -109,11 +109,16 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self::new(64 << 20, 16)
+        Self::new(Self::SEGMENT_BYTES, Self::MAX_SEGMENTS)
     }
 }
 
 impl Options {
+    /// Segment geometry shared by local ingest writers and replicas.
+    pub const SEGMENT_BYTES: usize = 64 << 20;
+    /// A writer may lower this limit to respect available space.
+    pub const MAX_SEGMENTS: usize = 16;
+
     /// `segment_bytes` is a multiple of 4096; the log holds at most `max_segments` segments of
     /// records that are not released.
     #[must_use]
@@ -171,6 +176,93 @@ pub struct Log {
 
 /// The file in a log's directory that the open log holds a lock on.
 const LOCK_FILE: &str = "LOCK";
+const CURSOR: &str = "SNAPSHOT";
+
+/// Only the active writer publishes this volatile hint. Recovery ignores it.
+/// Readers never take a lock the appender needs. The epoch changes at every
+/// open, including after replay of a partially written last group.
+struct Cursor {
+    file: std::fs::File,
+    path: PathBuf,
+    epoch: format::LogId,
+}
+
+impl Cursor {
+    fn open(dir: &Path) -> Result<Self> {
+        let path = dir.join(CURSOR);
+        let file = std::fs::File::create(&path).context(IoSnafu {
+            action: "open",
+            path: &path,
+        })?;
+        // The owner claim distinguishes a live position from bytes left
+        // by a crashed writer or an appender that predates this protocol.
+        file.try_lock()
+            .map_err(std::io::Error::from)
+            .context(IoSnafu {
+                action: "claim",
+                path: &path,
+            })?;
+        Ok(Self {
+            file,
+            path,
+            epoch: *uuid::Uuid::new_v4().as_bytes(),
+        })
+    }
+
+    fn publish(&mut self, through: u64) -> Result<()> {
+        use std::io::{Seek, Write};
+        let mut bytes = [0_u8; 32];
+        let position = through.to_le_bytes();
+        bytes[..16].copy_from_slice(&self.epoch);
+        bytes[16..24].copy_from_slice(&position);
+        bytes[24..].copy_from_slice(&format::checksum(&self.epoch, &position, &[]).to_le_bytes());
+        let io = |action| IoSnafu {
+            action,
+            path: &self.path,
+        };
+        self.file.rewind().context(io("seek in"))?;
+        self.file
+            .write_all(&bytes)
+            .context(io("publish a synced position in"))
+    }
+
+    fn read(dir: &Path) -> Result<(format::LogId, u64)> {
+        use std::io::Read;
+        let path = dir.join(CURSOR);
+        let io = |action| IoSnafu {
+            action,
+            path: &path,
+        };
+        let mut file = std::fs::File::open(&path).context(io("open"))?;
+        let mut bytes = [0_u8; 32];
+        file.read_exact(&mut bytes).context(io("read"))?;
+        match file.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Ok(()) => {
+                return InconsistentSnafu {
+                    path: &path,
+                    reason: "has no active publisher",
+                }
+                .fail();
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context(io("check ownership of"));
+            }
+        }
+        let mut epoch = [0; 16];
+        epoch.copy_from_slice(&bytes[..16]);
+        let mut position = [0; 8];
+        position.copy_from_slice(&bytes[16..24]);
+        ensure!(
+            bytes[24..] == format::checksum(&epoch, &position, &[]).to_le_bytes(),
+            InconsistentSnafu {
+                path: &path,
+                reason: "does not hold a complete synced position"
+            }
+        );
+        Ok((epoch, u64::from_le_bytes(position)))
+    }
+}
 
 fn lock(dir: &Path) -> Result<std::fs::File> {
     let path = dir.join(LOCK_FILE);
@@ -191,6 +283,26 @@ fn lock(dir: &Path) -> Result<std::fs::File> {
             path,
         }),
     }
+}
+
+/// The shared lock excludes an appender while inspecting its files.
+fn inspection_lock(dir: &Path) -> Result<std::fs::File> {
+    let path = dir.join(LOCK_FILE);
+    let guard = std::fs::File::open(&path).context(IoSnafu {
+        action: "open",
+        path: &path,
+    })?;
+    match guard.try_lock_shared() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return InUseSnafu { path: dir }.fail(),
+        Err(std::fs::TryLockError::Error(source)) => {
+            return Err(source).context(IoSnafu {
+                action: "lock",
+                path,
+            });
+        }
+    }
+    Ok(guard)
 }
 
 /// The pending acknowledgement of one appended record.
@@ -217,6 +329,86 @@ impl Ack {
 }
 
 impl Log {
+    /// Capture a synced suffix without blocking an appender. An inactive
+    /// writer leaves no authoritative cursor: only the record checksums and
+    /// the committed checkpoint determine recovery.
+    ///
+    /// # Errors
+    ///
+    /// A concurrent restart, recycling a required segment, or an unreadable
+    /// record fails the capture. Never return an incomplete prefix.
+    pub fn snapshot(dir: &Path, options: Options, from_seq: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        ensure!(
+            from_seq > 0,
+            InvalidOptionsSnafu {
+                reason: "record numbers start at 1"
+            }
+        );
+        let mut records = Vec::new();
+        let (guard, cursor) = match inspection_lock(dir) {
+            Ok(guard) => (Some(guard), None),
+            Err(Error::InUse { .. }) => (None, Some(Cursor::read(dir)?)),
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                match Directory::<true>(dir.to_path_buf()).slots() {
+                    Ok(slots) if slots.is_empty() => return Ok(records),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+                    Err(e) => {
+                        return Err(e).context(IoSnafu {
+                            action: "list",
+                            path: dir,
+                        });
+                    }
+                    Ok(_) => {
+                        return InconsistentSnafu {
+                            path: dir,
+                            reason: "has segments without an ownership lock",
+                        }
+                        .fail();
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        if cursor.is_some_and(|(_, through)| through < from_seq) {
+            return Ok(records);
+        }
+        let engine = Engine::open(
+            Directory::<true>(dir.to_path_buf()),
+            options,
+            from_seq,
+            &mut |id, bytes| {
+                if cursor.is_none_or(|(_, through)| id <= through) {
+                    records.push((id, bytes.to_vec()));
+                }
+            },
+        )?;
+        drop(guard);
+        if let Some(found) = engine.unreadable() {
+            return Err(Error::Unreadable {
+                path: found.path.clone(),
+                seq: found.seq,
+            });
+        }
+        if let Some((epoch, through)) = cursor {
+            let (now, end) = Cursor::read(dir)?;
+            ensure!(
+                epoch == now && through <= end,
+                InconsistentSnafu {
+                    path: dir,
+                    reason: "changed owners during a snapshot"
+                }
+            );
+            ensure!(
+                records.iter().map(|(id, _)| *id).eq(from_seq..=through),
+                InconsistentSnafu {
+                    path: dir,
+                    reason: "no longer holds the requested synced prefix"
+                }
+            );
+        }
+        Ok(records)
+    }
+
     /// Read an inactive log without creating or repairing anything. Multiple
     /// followers may inspect the same directory. A live writer excludes them.
     /// The caller must discard the collected records if inspection fails.
@@ -231,21 +423,7 @@ impl Log {
         from_seq: u64,
         on_record: &mut dyn FnMut(u64, &[u8]),
     ) -> Result<Option<Unreadable>> {
-        let path = dir.join(LOCK_FILE);
-        let guard = std::fs::File::open(&path).context(IoSnafu {
-            action: "open",
-            path: &path,
-        })?;
-        match guard.try_lock_shared() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return InUseSnafu { path: dir }.fail(),
-            Err(std::fs::TryLockError::Error(source)) => {
-                return Err(source).context(IoSnafu {
-                    action: "lock",
-                    path,
-                });
-            }
-        }
+        let _guard = inspection_lock(dir)?;
         let engine = Engine::open(
             Directory::<true>(dir.to_path_buf()),
             options,
@@ -279,6 +457,7 @@ impl Log {
         let io = |action| IoSnafu { action, path: dir };
         std::fs::create_dir_all(dir).context(io("create"))?;
         let lock = lock(dir)?;
+        let mut cursor = Cursor::open(dir)?;
         let engine = Engine::open(
             Directory::<false>(dir.to_path_buf()),
             options,
@@ -298,10 +477,11 @@ impl Log {
                 _lock: lock,
             });
         }
+        cursor.publish(first_new - 1)?;
         let (commands, receiver) = mpsc::channel();
         let writer = std::thread::Builder::new()
             .name("ingest-wal".to_string())
-            .spawn(move || write(engine, &receiver))
+            .spawn(move || write(engine, &receiver, cursor))
             .context(io("start the writer of"))?;
         Ok(Self {
             commands: Some(commands),
@@ -401,7 +581,8 @@ impl Drop for Log {
     }
 }
 
-fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>) {
+fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, cursor: Cursor) {
+    let mut publisher = Some(cursor);
     let mut waiting: VecDeque<(Vec<u8>, oneshot::Sender<Result<u64>>)> = VecDeque::new();
     let mut failed: Option<Error> = None;
     let mut full = false;
@@ -460,6 +641,18 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>) 
         match engine.append(&payloads) {
             Ok(0) => full = true,
             Ok(taken) => {
+                // The device has this group. A failed hint cannot turn it
+                // into a refusal. Relinquish the claim before the ack so
+                // readers reject a stale position and fail future writes.
+                if let Some(cursor) = &mut publisher
+                    && let Err(error) = cursor.publish(engine.next_seq() - 1)
+                {
+                    publisher = None;
+                    for (_, reply) in waiting.drain(taken..) {
+                        let _ = reply.send(Err(error.clone()));
+                    }
+                    failed = Some(error);
+                }
                 for (seq, (_, reply)) in (first..).zip(waiting.drain(..taken)) {
                     let _ = reply.send(Ok(seq));
                 }
