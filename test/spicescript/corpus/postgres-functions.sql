@@ -143,6 +143,11 @@ SELECT id, date_trunc('quarters', ts) FROM t;
 -- keeps federated: date_bin
 SELECT id, date_bin(INTERVAL '1 month', ts, TIMESTAMP '1970-01-01') FROM t;
 
+-- PostgreSQL drops the fraction of a microsecond from a stride. A bin of 2400 ns starts before the row's time.
+-- oracle-sql: SELECT true
+-- keeps federated: date_bin
+SELECT date_bin(INTERVAL '0.0000024 seconds', ts, TIMESTAMP '1970-01-01') < ts FROM t WHERE id = 5;
+
 -- PostgreSQL has none of these aggregates.
 -- oracle-sql: SELECT "Grp", count(DISTINCT i) FROM t GROUP BY "Grp"
 -- keeps federated: approx_distinct
@@ -206,3 +211,6 @@ SELECT id, nth_value(i, 2) OVER (ORDER BY id) FROM t;
 
 -- sends federated: date_bin
 SELECT id, date_bin(INTERVAL '15 minutes', ts, TIMESTAMP '1970-01-01') FROM t;
+
+-- sends federated: date_trunc
+SELECT id, date_trunc('hours', ts) FROM t;

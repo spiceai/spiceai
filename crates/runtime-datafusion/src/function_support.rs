@@ -769,22 +769,36 @@ const POSTGRES_DATE_PART_FIELDS: &[&str] = &[
     "epoch",
 ];
 
+/// `PostgreSQL` has no `quarters`.
 const POSTGRES_DATE_TRUNC_UNITS: &[&str] = &[
     "year",
+    "years",
     "quarter",
+    "qtr",
     "month",
+    "months",
     "week",
+    "weeks",
     "day",
+    "days",
     "hour",
+    "hours",
     "minute",
+    "minutes",
     "second",
+    "seconds",
     "millisecond",
+    "milliseconds",
     "microsecond",
+    "microseconds",
 ];
 
-fn is_a_stride_without_months(stride: &Expr) -> bool {
+/// `PostgreSQL` bins neither by months nor by a fraction of a microsecond.
+fn is_a_stride_postgres_bins_by(stride: &Expr) -> bool {
     match stride {
-        Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(stride)), _) => stride.months == 0,
+        Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(stride)), _) => {
+            stride.months == 0 && stride.nanoseconds % 1_000 == 0
+        }
         Expr::Literal(ScalarValue::IntervalDayTime(Some(_)), _) => true,
         _ => false,
     }
@@ -794,8 +808,7 @@ fn is_a_stride_without_months(stride: &Expr) -> bool {
 /// [`POSTGRES_SCALAR_FUNCTIONS`] or [`POSTGRES_PUSHABLE_ARRAY_FUNCTIONS`], with
 /// arguments it evaluates alike.
 ///
-/// * `date_bin` needs an origin there, and a stride without months.
-/// * `date_trunc` knows fewer spellings there, such as no `quarters`.
+/// * `date_bin` needs an origin and a timestamp there, not a time.
 /// * Two-argument `log` and `trunc` have no `double precision` form.
 /// * `round` takes a float as a decimal of 15 digits: `round(0.285, 2)` is
 ///   `0.29`, and `0.28` in `DataFusion`. The number of digits has to be an
@@ -819,7 +832,12 @@ fn postgres_can_translate(
             .is_ok_and(|data_type| accepts(&data_type))
     };
     match (call.func.name(), call.args.as_slice()) {
-        ("date_bin", args) => matches!(args, [stride, _, _] if is_a_stride_without_months(stride)),
+        ("date_bin", [stride, source, _]) => {
+            is_a_stride_postgres_bins_by(stride)
+                && operand_is(source, |data_type| {
+                    matches!(data_type, DataType::Timestamp(..))
+                })
+        }
         ("date_trunc", args) => {
             matches!(args, [Expr::Literal(unit, _), _] if unit.try_as_str().flatten()
                 .is_some_and(|unit| names_one_of(unit, POSTGRES_DATE_TRUNC_UNITS)))
@@ -841,7 +859,7 @@ fn postgres_can_translate(
             data_type.is_decimal() || data_type.is_integer()
         }),
         ("trunc", [value, Expr::Literal(..)]) => operand_is(value, DataType::is_decimal),
-        ("round" | "trunc", [_, _]) => false,
+        ("date_bin", _) | ("round" | "trunc", [_, _]) => false,
         ("to_hex", [value]) => {
             matches!(value, Expr::Column(_) | Expr::Cast(_))
                 && operand_is(value, |data_type| *data_type == DataType::Int64)
@@ -894,7 +912,7 @@ const POSTGRES_AGGREGATES: &[&str] = &[
 ];
 
 /// The window functions `PostgreSQL` evaluates the way `DataFusion` does.
-/// `nth_value` is absent: `PostgreSQL` takes only a positive position.
+/// `nth_value` is absent: `PostgreSQL` takes only a positive `integer` position.
 const POSTGRES_WINDOW_FUNCTIONS: &[&str] = &[
     "cume_dist",
     "dense_rank",
@@ -907,6 +925,8 @@ const POSTGRES_WINDOW_FUNCTIONS: &[&str] = &[
     "rank",
     "row_number",
 ];
+
+const POSTGRES_MAX_INTEGER: i64 = i32::MAX as i64;
 
 /// Whether `PostgreSQL` has this aggregate: one of [`POSTGRES_AGGREGATES`], and
 /// not `count(a, b)`.
@@ -932,7 +952,10 @@ fn postgres_can_translate_window(call: &datafusion::logical_expr::expr::WindowFu
     if name == "nth_value" {
         return matches!(
             call.params.args.as_slice(),
-            [_, Expr::Literal(ScalarValue::Int64(Some(1..)), _)]
+            [
+                _,
+                Expr::Literal(ScalarValue::Int64(Some(1..=POSTGRES_MAX_INTEGER)), _)
+            ]
         );
     }
     names_one_of(name, POSTGRES_WINDOW_FUNCTIONS)
@@ -2096,6 +2119,11 @@ mod tests {
                 stamp(),
                 stamp(),
             ),
+            date_bin(
+                lit(ScalarValue::new_interval_mdn(0, 0, 2_400)),
+                stamp(),
+                stamp(),
+            ),
             date_trunc(lit("quarters"), stamp()),
             regexp_like(col("s"), lit(r"\bfoo\b"), None),
             regexp_replace(col("s"), lit("(l+)"), lit("<$1>"), None),
@@ -2124,6 +2152,7 @@ mod tests {
             to_hex(col("start")),
             date_bin(quarter_hour(), stamp(), stamp()),
             date_trunc(lit("quarter"), stamp()),
+            date_trunc(lit("HOURS"), stamp()),
             round(vec![decimal, lit(2)]),
             round(vec![col("start"), lit(2)]),
             to_timestamp(vec![col("start")]),
@@ -2184,7 +2213,18 @@ mod tests {
             ),
             ("SELECT nth_value(i, -1) OVER (ORDER BY id) FROM t", false),
             ("SELECT nth_value(i, 0) OVER (ORDER BY id) FROM t", false),
-            ("SELECT nth_value(i, 2) OVER (ORDER BY id) FROM t", true),
+            (
+                "SELECT nth_value(i, 2147483648) OVER (ORDER BY id) FROM t",
+                false,
+            ),
+            (
+                "SELECT nth_value(i, 2147483647) OVER (ORDER BY id) FROM t",
+                true,
+            ),
+            (
+                "SELECT date_bin(INTERVAL '15 minutes', CAST(ts AS TIME), TIME '00:00:00') FROM t",
+                false,
+            ),
             ("SELECT row_number() OVER (ORDER BY id) FROM t", true),
             ("SELECT lag(i) OVER (ORDER BY id) FROM t", true),
         ] {
