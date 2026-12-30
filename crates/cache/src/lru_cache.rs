@@ -443,10 +443,6 @@ impl<
     fn add_table_read_lag(&self, table_ref: &TableReference, lag: crate::ReadLag) {
         self.table_changes.add_read_lag(table_ref, lag);
     }
-
-    fn record_change_of_every_table(&self, at: Instant) {
-        self.table_changes.record_change_everywhere(at);
-    }
 }
 
 #[cfg(test)]

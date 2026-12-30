@@ -394,15 +394,6 @@ pub trait TabledCacheProvider<V: AsTableRefs + Clone + Send + Sync + 'static>:
     /// [`Self::tables_changed_since`] has none: a no-op here serves a result read
     /// from before a change as if it had been read after it.
     fn add_table_read_lag(&self, table_ref: &TableReference, lag: ReadLag);
-
-    /// Records a change of every table at `at`: no result whose read began at or
-    /// before `at` is served or stored afterwards, whatever it read. For a change
-    /// no table of a cached result names, such as a change of the set of tables a
-    /// search of every dataset discovers.
-    ///
-    /// Deliberately has no default, for the reason
-    /// [`Self::tables_changed_since`] has none.
-    fn record_change_of_every_table(&self, at: std::time::Instant);
 }
 
 /// How long after a change of a table is published a read of the table can still
@@ -811,23 +802,6 @@ impl Caching {
         }
         if let Some(results) = &self.results {
             results.add_search_function_read_lag(table, lag);
-        }
-    }
-
-    /// Records that the set of tables in the catalog changed: a table became
-    /// visible in it or left it. A search that names no dataset searches every
-    /// searchable table it discovers, and its cached result lists only the tables
-    /// that answered, so no change of one of those ends it when another table
-    /// arrives. Every search result read up to now is therefore left behind.
-    ///
-    /// Call it once the catalog shows the change: a search samples when its read
-    /// began before it discovers its tables, so one that discovered the old set
-    /// began before this instant and is not kept, and one that begins after it
-    /// discovers the new set. SQL results are not marked: a statement names its
-    /// tables.
-    pub fn record_table_set_change(&self) {
-        if let Some(search) = &self.search {
-            search.record_change_of_every_table(std::time::Instant::now());
         }
     }
 
@@ -3894,7 +3868,6 @@ mod tests {
         fn begin_table_change(&self, _table_ref: &TableReference) {}
         fn end_table_change(&self, _table_ref: &TableReference, _changed_at: Option<Instant>) {}
         fn add_table_read_lag(&self, _table_ref: &TableReference, _lag: ReadLag) {}
-        fn record_change_of_every_table(&self, _at: Instant) {}
     }
 
     /// spiceai/spiceai#14251 review: the caches invalidated for one table each keep
