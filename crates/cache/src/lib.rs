@@ -399,9 +399,50 @@ pub trait TabledCacheProvider<V: AsTableRefs + Clone + Send + Sync + 'static>:
 /// How long after a change of a table is published a read of the table can still
 /// be answered from before it: the age up to which the table's engine reuses a
 /// view of the table across writes. Asked each time a change is recorded, so it
-/// is the engine's value at that moment. Zero when a published change is in every
-/// read that starts after it, and `None` once the table it answers for is gone.
-pub type ReadLag = Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>;
+/// is the engine's value at that moment, and zero when a published change is in
+/// every read that starts after it.
+///
+/// The table is held weakly. Whether it is gone is read from its reference
+/// count, which never calls into the table.
+#[derive(Clone)]
+pub struct ReadLag(Arc<dyn TableLag>);
+
+impl ReadLag {
+    /// The lag `lag` reads from `table`, for as long as the table is alive.
+    pub fn of<T>(
+        table: std::sync::Weak<T>,
+        lag: impl Fn(&T) -> std::time::Duration + Send + Sync + 'static,
+    ) -> Self
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        Self(Arc::new(LagOf { table, lag }))
+    }
+}
+
+trait TableLag: Send + Sync {
+    fn table_is_alive(&self) -> bool;
+    fn lag(&self) -> Option<std::time::Duration>;
+}
+
+struct LagOf<T: ?Sized, F> {
+    table: std::sync::Weak<T>,
+    lag: F,
+}
+
+impl<T, F> TableLag for LagOf<T, F>
+where
+    T: ?Sized + Send + Sync,
+    F: Fn(&T) -> std::time::Duration + Send + Sync,
+{
+    fn table_is_alive(&self) -> bool {
+        self.table.strong_count() > 0
+    }
+
+    fn lag(&self) -> Option<std::time::Duration> {
+        self.table.upgrade().map(|table| (self.lag)(&table))
+    }
+}
 
 #[derive(Clone)]
 pub enum HashBuilder {
@@ -798,7 +839,7 @@ impl Caching {
     /// gone answers nothing.
     pub fn add_table_read_lag(&self, table: &TableReference, lag: ReadLag) {
         if let Some(search) = &self.search {
-            search.add_table_read_lag(table, Arc::clone(&lag));
+            search.add_table_read_lag(table, lag.clone());
         }
         if let Some(results) = &self.results {
             results.add_search_function_read_lag(table, lag);
@@ -894,11 +935,23 @@ impl Caching {
 #[derive(Default)]
 pub(crate) struct TableChangeClock {
     state: parking_lot::RwLock<TableChangeState>,
-    /// What answers for the read lag of each table, by [`Self::resolved_key`]:
-    /// one for every table built under that name whose table is not known gone.
     /// Kept apart from `state`: a lag is asked of the table's engine, and never
     /// under the lock every cache lookup takes.
-    read_lags: parking_lot::RwLock<std::collections::HashMap<u64, Vec<ReadLag>>>,
+    read_lags: parking_lot::RwLock<ReadLags>,
+}
+
+/// What answers for the read lag of each table, by
+/// [`TableChangeClock::resolved_key`]: one for every table built under that name.
+/// Holds at most twice the registrations whose table was alive when the gone
+/// ones were last dropped.
+#[derive(Default)]
+struct ReadLags {
+    of_table: std::collections::HashMap<u64, Vec<ReadLag>>,
+    held: usize,
+    /// The `held` at which the registrations whose table is gone are dropped next.
+    sweep_at: usize,
+    #[cfg(test)]
+    liveness_reads: usize,
 }
 
 /// Upper bound on individually-tracked tables. Each entry is a `u64` hash of
@@ -958,29 +1011,46 @@ impl TableChangeClock {
 
     /// Adds what answers how long after a change of `table_ref` a read of it can
     /// still be answered from before the change. It is kept beside the ones added
-    /// before for the same table, less those whose table is gone: a dataset whose
-    /// table is being replaced has two tables for a time, and the one that is
-    /// dropped, whichever it is, must not take the other's lag with it.
+    /// before for the same table: a dataset whose table is being replaced has two
+    /// tables for a time, and the one that is dropped, whichever it is, must not
+    /// take the other's lag with it.
     ///
-    /// Every registration whose table is gone is dropped here, under whatever name
-    /// it was added, and a name left with none is dropped with it: the registry
-    /// holds an entry for each table alive, not for each name ever registered.
-    /// Tables are asked under this registry's own lock, never under `state`'s.
+    /// Registrations whose table is gone are dropped, under whatever name they
+    /// were added, each time the registry has doubled since they were last
+    /// dropped. No table is asked for its lag here.
     pub(crate) fn add_read_lag(&self, table_ref: &TableReference, lag: ReadLag) {
         let mut read_lags = self.read_lags.write();
-        read_lags.retain(|_, of_table| {
-            of_table.retain(|known| known().is_some());
-            !of_table.is_empty()
-        });
+        let read_lags = &mut *read_lags;
         read_lags
+            .of_table
             .entry(Self::resolved_key(table_ref))
             .or_default()
             .push(lag);
+        read_lags.held += 1;
+        if read_lags.held >= read_lags.sweep_at {
+            let mut alive = 0;
+            #[cfg(test)]
+            {
+                read_lags.liveness_reads += read_lags.held;
+            }
+            read_lags.of_table.retain(|_, of_table| {
+                of_table.retain(|known| known.0.table_is_alive());
+                alive += of_table.len();
+                !of_table.is_empty()
+            });
+            read_lags.held = alive;
+            read_lags.sweep_at = alive.saturating_mul(2).max(1);
+        }
     }
 
     #[cfg(test)]
     fn read_lag_registrations(&self) -> usize {
-        self.read_lags.read().values().map(Vec::len).sum()
+        self.read_lags.read().held
+    }
+
+    #[cfg(test)]
+    fn read_lag_liveness_reads(&self) -> usize {
+        self.read_lags.read().liveness_reads
     }
 
     /// The instant from which every read of the table sees a change published at
@@ -992,8 +1062,12 @@ impl TableChangeClock {
         // A lag too long to add to an instant counts as the longest that can be:
         // falling back to `at` would count it as no lag at all.
         const LONGEST: std::time::Duration = std::time::Duration::from_hours(876_000);
-        let of_table = self.read_lags.read().get(&key).cloned();
-        let lag = of_table.into_iter().flatten().filter_map(|lag| lag()).max();
+        let of_table = self.read_lags.read().of_table.get(&key).cloned();
+        let lag = of_table
+            .into_iter()
+            .flatten()
+            .filter_map(|lag| lag.0.lag())
+            .max();
         lag.and_then(|lag| at.checked_add(lag).or_else(|| at.checked_add(LONGEST)))
             .unwrap_or(at)
     }
@@ -2229,14 +2303,12 @@ mod tests {
         let read_docs: HashSet<TableReference> = [TableReference::partial("public", "docs")].into();
         let read_other: HashSet<TableReference> = [TableReference::bare("other")].into();
         let lag_ms = Arc::new(std::sync::atomic::AtomicU64::new(5_000));
-        clock.add_read_lag(&docs, {
-            let lag_ms = Arc::clone(&lag_ms);
-            Arc::new(move || {
-                Some(Duration::from_millis(
-                    lag_ms.load(std::sync::atomic::Ordering::Relaxed),
-                ))
-            })
-        });
+        clock.add_read_lag(
+            &docs,
+            ReadLag::of(Arc::downgrade(&lag_ms), |ms| {
+                Duration::from_millis(ms.load(std::sync::atomic::Ordering::Relaxed))
+            }),
+        );
 
         let published = std::time::Instant::now();
         clock.begin_change(&docs);
@@ -2273,7 +2345,8 @@ mod tests {
         let clock = TableChangeClock::default();
         let docs = TableReference::bare("docs");
         let read_docs: HashSet<TableReference> = [docs.clone()].into();
-        clock.add_read_lag(&docs, Arc::new(|| Some(Duration::MAX)));
+        let table = Arc::new(Duration::MAX);
+        clock.add_read_lag(&docs, lag_of(&table));
         let published = std::time::Instant::now();
         clock.record_change(&docs, published);
         assert!(clock.changed_since(&read_docs, published + Duration::from_hours(8760)));
@@ -2284,35 +2357,27 @@ mod tests {
     /// registered again. A table that stays keeps its lag.
     #[test]
     fn read_lag_registrations_of_tables_that_are_gone_are_reclaimed() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
         let clock = TableChangeClock::default();
-        let lives = |live: &Arc<AtomicBool>, lag: Duration| -> ReadLag {
-            let live = Arc::clone(live);
-            Arc::new(move || live.load(Ordering::Relaxed).then_some(lag))
-        };
-        let stays = Arc::new(AtomicBool::new(true));
+        let lagged = Arc::new(Duration::from_secs(5));
+        let plain = Arc::new(Duration::ZERO);
         let kept = TableReference::bare("kept_lagged");
-        clock.add_read_lag(&kept, lives(&stays, Duration::from_secs(5)));
-        clock.add_read_lag(
-            &TableReference::bare("kept_plain"),
-            lives(&stays, Duration::ZERO),
-        );
+        clock.add_read_lag(&kept, lag_of(&lagged));
+        clock.add_read_lag(&TableReference::bare("kept_plain"), lag_of(&plain));
         for i in 0..8_200 {
-            let transient = Arc::new(AtomicBool::new(true));
-            let lag = Duration::from_secs(if i % 2 == 0 { 5 } else { 0 });
+            let transient = Arc::new(Duration::from_secs(if i % 2 == 0 { 5 } else { 0 }));
             clock.add_read_lag(
                 &TableReference::bare(format!("transient_{i}")),
-                lives(&transient, lag),
+                lag_of(&transient),
             );
-            transient.store(false, Ordering::Relaxed);
         }
-        clock.add_read_lag(&TableReference::bare("last"), lives(&stays, Duration::ZERO));
-        assert_eq!(
-            clock.read_lag_registrations(),
-            3,
-            "8,200 tables registered and dropped under names never used again must leave nothing"
+        let last = Arc::new(Duration::ZERO);
+        clock.add_read_lag(&TableReference::bare("last"), lag_of(&last));
+        assert!(
+            clock.read_lag_registrations() <= 2 * 3,
+            "8,200 tables registered and dropped under names never used again leave {} registrations where three tables are alive",
+            clock.read_lag_registrations()
         );
 
         let read_kept: HashSet<TableReference> = [kept.clone()].into();
@@ -2333,7 +2398,8 @@ mod tests {
 
         let clock = TableChangeClock::default();
         let lagged = TableReference::bare("lagged");
-        clock.add_read_lag(&lagged, Arc::new(|| Some(Duration::from_secs(3_600))));
+        let table = Arc::new(Duration::from_secs(3_600));
+        clock.add_read_lag(&lagged, lag_of(&table));
         let published = std::time::Instant::now();
         clock.record_change(&lagged, published);
         for i in 0..MAX_TRACKED_TABLES {
@@ -2421,28 +2487,71 @@ mod tests {
         check(&clock, &newest);
     }
 
+    /// The read lag of a table that is the lag itself: gone once dropped.
+    fn lag_of(table: &Arc<std::time::Duration>) -> ReadLag {
+        ReadLag::of(Arc::downgrade(table), |lag| *lag)
+    }
+
+    /// Registering a table asks no table for its lag, however many are alive.
+    #[test]
+    fn registering_live_tables_asks_no_table_for_its_lag() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let mut asked = Vec::new();
+        for live in [1_024_usize, 2_048, 4_096] {
+            let clock = TableChangeClock::default();
+            let evaluations = Arc::new(AtomicUsize::new(0));
+            let tables: Vec<Arc<()>> = (0..live).map(|_| Arc::new(())).collect();
+            for (i, table) in tables.iter().enumerate() {
+                let evaluations = Arc::clone(&evaluations);
+                clock.add_read_lag(
+                    &TableReference::bare(format!("live_{i}")),
+                    ReadLag::of(Arc::downgrade(table), move |()| {
+                        evaluations.fetch_add(1, Ordering::Relaxed);
+                        Duration::from_secs(1)
+                    }),
+                );
+            }
+            assert_eq!(clock.read_lag_registrations(), live);
+            let evaluated = evaluations.load(Ordering::Relaxed);
+            println!(
+                "{live} live registrations: {evaluated} lag closure evaluations, {} liveness reads",
+                clock.read_lag_liveness_reads()
+            );
+            assert!(
+                clock.read_lag_liveness_reads() <= 2 * live,
+                "the registrations are read for liveness a bounded number of times each"
+            );
+            asked.push(evaluated);
+
+            // The lag is still asked of the one table a change is recorded for.
+            let published = std::time::Instant::now();
+            clock.record_change(&TableReference::bare("live_7"), published);
+            assert_eq!(evaluations.load(Ordering::Relaxed), evaluated + 1);
+            let read: HashSet<TableReference> = [TableReference::bare("live_7")].into();
+            assert!(clock.changed_since(&read, published + Duration::from_secs(1)));
+        }
+        assert_eq!(asked, [0, 0, 0]);
+    }
+
     /// A dataset whose table is being replaced has two tables under one name. Each
     /// answers for its own lag while it lives, and the longest counts: a table built
     /// and then dropped takes no lag away from the one still serving.
     #[test]
     fn a_dropped_table_takes_no_read_lag_from_the_one_still_serving() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
         let clock = TableChangeClock::default();
         let docs = TableReference::bare("docs");
         let read_docs: HashSet<TableReference> = [docs.clone()].into();
-        let lives = |live: &Arc<AtomicBool>, lag: Duration| -> ReadLag {
-            let live = Arc::clone(live);
-            Arc::new(move || live.load(Ordering::Relaxed).then_some(lag))
-        };
-        let serving = Arc::new(AtomicBool::new(true));
-        let replacement = Arc::new(AtomicBool::new(true));
-        clock.add_read_lag(&docs, lives(&serving, Duration::from_secs(5)));
-        clock.add_read_lag(&docs, lives(&replacement, Duration::ZERO));
+        let serving = Arc::new(Duration::from_secs(5));
+        let replacement = Arc::new(Duration::ZERO);
+        clock.add_read_lag(&docs, lag_of(&serving));
+        clock.add_read_lag(&docs, lag_of(&replacement));
 
         // The replacement is dropped before it serves; the first table still does.
-        replacement.store(false, Ordering::Relaxed);
+        drop(replacement);
         let published = std::time::Instant::now();
         clock.record_change(&docs, published);
         assert!(
@@ -2452,19 +2561,19 @@ mod tests {
         assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(5_001)));
 
         // A replacement with a longer lag counts while both live, and alone after.
-        let longer = Arc::new(AtomicBool::new(true));
-        clock.add_read_lag(&docs, lives(&longer, Duration::from_secs(9)));
+        let longer = Arc::new(Duration::from_secs(9));
+        clock.add_read_lag(&docs, lag_of(&longer));
         let second = published + Duration::from_secs(20);
         clock.record_change(&docs, second);
         assert!(clock.changed_since(&read_docs, second + Duration::from_secs(9)));
         assert!(!clock.changed_since(&read_docs, second + Duration::from_millis(9_001)));
-        serving.store(false, Ordering::Relaxed);
+        drop(serving);
         let third = second + Duration::from_secs(20);
         clock.record_change(&docs, third);
         assert!(clock.changed_since(&read_docs, third + Duration::from_secs(9)));
 
         // With no table left, a change counts from when it was recorded.
-        longer.store(false, Ordering::Relaxed);
+        drop(longer);
         let last = third + Duration::from_secs(20);
         clock.record_change(&docs, last);
         assert!(clock.changed_since(&read_docs, last));

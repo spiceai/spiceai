@@ -1129,16 +1129,10 @@ impl Refresher {
         // for as long as this table lives: a table built to replace it answers
         // beside it, not in its place.
         if let Some(caching) = caching {
-            let table = Arc::downgrade(&self.accelerator);
             caching.add_table_read_lag(
                 &self.dataset_name,
-                Arc::new(move || {
-                    table.upgrade().map(|table| {
-                        data_accelerator_api::read_lag(
-                            table.as_ref(),
-                            spice_table::LayerWalk::Write,
-                        )
-                    })
+                cache::ReadLag::of(Arc::downgrade(&self.accelerator), |table| {
+                    data_accelerator_api::read_lag(table, spice_table::LayerWalk::Write)
                 }),
             );
         }
