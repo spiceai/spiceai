@@ -274,7 +274,7 @@ impl Table {
         let ctx = SessionContext::new();
         let plan = self
             .provider
-            .scan(&ctx.state(), Some(&vec![0, 1]), &[], None)
+            .scan(&ctx.state(), Some(&[0, 1]), &[], None)
             .await
             .expect("plan the scan");
         let mut rows: Vec<(i64, i64)> = Vec::new();
