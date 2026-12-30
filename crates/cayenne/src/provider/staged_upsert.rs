@@ -22,6 +22,16 @@ limitations under the License.
 //! against a token captured before its gate read. Conflicting writes fail with
 //! [`Error::WriteConflict`].
 //!
+//! A table without a primary key has no write-set to validate, and on the `SQLite`
+//! metastore its staged files join its current snapshot at COMMIT, as an append's do.
+//!
+//! Commit also holds the mem-tier checkpoint lock from before that check until
+//! publication. A checkpoint reads the inline corpus and its tombstones, writes
+//! the visible inline rows to a file, then removes every inline row and
+//! tombstone. A commit that wrote an inline tombstone inside that window would
+//! lose it, and the row it hid would stay live in the file beside its
+//! replacement (#16903).
+//!
 //! Snapshot visibility and deletion metadata commit in one catalog transaction.
 //! The protected snapshot's sequence exceeds its deletion sequence so replacement
 //! rows survive their own tombstones. The listing fence covers publication of
@@ -36,25 +46,30 @@ use super::Result;
 use super::append_stage::{StagedAppend, ValidationScope};
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
+use super::left_keys::Began;
 use super::on_conflict::{OnConflictDeletions, PostValidationState, TombstoneActivation};
 use super::pk_index::PkDigestSet;
-use super::table::CayenneTableProvider;
+use super::table::{CayenneTableProvider, ManifestCommitStaging};
 
 /// Optimistic-concurrency token for an off-lock transaction write.
 ///
 /// Captured at transaction **begin** (before the gate read) under a brief
 /// `write_lock` hold, and re-checked at commit under `write_lock`. It is the
-/// per-table sequence high-water plus a "no staging append in flight" bit —
-/// together, everything that changes key liveness on the table either advances
-/// the sequence or sets the staging bit, so an unchanged token at commit proves
+/// per-table sequence high-water, the point from which deletes are noted for it, and
+/// a "no write in flight" bit — together, everything that changes key
+/// liveness on the table moves one of them, so an unchanged token at commit proves
 /// no intervening commit touched the table (see the module docs).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TransactionWriteToken {
     /// The table's sequence high-water at capture (`allocator.next - 1`).
     stage_seq: i64,
-    /// Whether no pipelined staging append was in flight at capture. A staging
-    /// append's Stage-B finalize publishes without drawing a sequence, so it is
-    /// covered by this bit rather than by `stage_seq`.
+    /// From when on [`LeftKeys`](super::left_keys::LeftKeys) keeps what leaves
+    /// the table for this transaction.
+    began: Began,
+    /// Whether no pipelined staging append was in flight at capture, and every
+    /// write captured was visible soon after it. A staging append's Stage-B
+    /// finalize publishes without drawing a sequence, so it is covered by this bit
+    /// rather than by `stage_seq`.
     staging_clean: bool,
 }
 
@@ -66,7 +81,12 @@ impl TransactionWriteToken {
         self.stage_seq
     }
 
-    /// Whether no staging append was in flight at capture.
+    pub(crate) fn began(&self) -> &Began {
+        &self.began
+    }
+
+    /// Whether no staging append was in flight at capture and every write captured
+    /// was visible soon after it.
     #[must_use]
     pub fn staging_clean(&self) -> bool {
         self.staging_clean
@@ -81,7 +101,12 @@ pub struct CayenneStagedUpsert {
     /// Optimistic-concurrency token captured at transaction begin, re-checked at
     /// commit against the table's live sequence high-water.
     token: TransactionWriteToken,
+    /// Where the rows are staged: a snapshot of their own, or with `staging` a
+    /// directory under `_staging/`.
     new_snapshot_id: String,
+    /// Held while the rows are staged for the table's current snapshot, which
+    /// they join at commit ([`CayenneTableProvider::transaction_joins_current_snapshot`]).
+    staging: Option<ManifestCommitStaging>,
     /// The prior versions this upsert supersedes, captured at validation time
     /// and applied under the fence at commit. Taken (`mem::take`) on commit.
     on_conflict_deletions: OnConflictDeletions,
@@ -107,11 +132,13 @@ impl CayenneStagedUpsert {
         table: CayenneTableProvider,
         token: TransactionWriteToken,
         staged: StagedAppend,
+        staging: Option<ManifestCommitStaging>,
     ) -> Self {
         Self {
             table,
             token,
             new_snapshot_id: staged.new_snapshot_id,
+            staging,
             on_conflict_deletions: staged.on_conflict_deletions,
             validated_keys: staged.validated_keys,
             stats: staged.stats,
@@ -143,9 +170,9 @@ impl CayenneStagedUpsert {
 
     /// Prepare this staged upsert's durable payload for an atomic multi-table
     /// commit: reserve sequences + write deletion-vector files (no metastore
-    /// commit). The caller holds the table `write_lock`; it applies the payload
-    /// via [`PreparedTxnCommit::apply_in_txn`] inside a shared transaction that
-    /// fuses all written tables, then publishes with [`PreparedTxnCommit::finish`].
+    /// commit). The caller holds the table `write_lock`; it commits every written
+    /// table's [`PreparedTxnCommit::catalog_publication`] in one metastore
+    /// transaction, then publishes with [`PreparedTxnCommit::finish`].
     ///
     /// # Errors
     ///
@@ -154,6 +181,9 @@ impl CayenneStagedUpsert {
     /// snapshot directory cannot be synced, or if reserving sequences / writing
     /// deletion vectors fails.
     pub async fn prepare_commit(mut self) -> Result<PreparedTxnCommit> {
+        if self.staging.is_some() {
+            return self.prepare_commit_into_current_snapshot().await;
+        }
         let prepared = async {
             // Directory barrier for the staged rows, before the shared transaction
             // makes them visible. The non-transactional publish takes this barrier
@@ -244,9 +274,62 @@ impl CayenneStagedUpsert {
         Ok(PreparedTxnCommit {
             table: self.table,
             new_snapshot_id: self.new_snapshot_id,
+            staging: None,
             manifest,
             full_text_runs,
             lookup_runs,
+            validated_keys: self.validated_keys,
+            stats: self.stats,
+            row_count: self.row_count,
+            superseded: self.superseded,
+            publish,
+        })
+    }
+
+    /// [`Self::prepare_commit`] for rows that join the current snapshot. The
+    /// staging WAL is written before the shared commit names the files in that
+    /// snapshot's manifest, so recovery finishes their move when the commit landed
+    /// and discards them when it did not.
+    async fn prepare_commit_into_current_snapshot(mut self) -> Result<PreparedTxnCommit> {
+        let deletions = std::mem::take(&mut self.on_conflict_deletions);
+        let prepared = async {
+            let target = self.table.get_current_snapshot_id();
+            let files = self.table.staged_data_files(&self.new_snapshot_id).await?;
+            let names: Vec<String> = files.iter().map(|(name, _)| name.clone()).collect();
+            self.table
+                .write_manifest_commit_staging_wal(&self.new_snapshot_id, &target, &[], &names)
+                .await?;
+            let digests = self
+                .table
+                .hash_staged_plain_append(&self.new_snapshot_id)
+                .await;
+            let manifest = self
+                .table
+                .staged_manifest_rows(&target, &files, &digests)
+                .await?;
+            // Without a key nothing is superseded: this only draws the write's
+            // sequence, which a transaction that began earlier conflicts on.
+            let publish = self
+                .table
+                .prepare_on_conflict_deletions_for_staged_snapshot(deletions, target, true)
+                .await?;
+            Ok((publish, manifest))
+        }
+        .await;
+        let (publish, manifest) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
+                return Err(error);
+            }
+        };
+        Ok(PreparedTxnCommit {
+            table: self.table,
+            new_snapshot_id: self.new_snapshot_id,
+            staging: self.staging,
+            manifest,
+            full_text_runs: Vec::new(),
+            lookup_runs: Vec::new(),
             validated_keys: self.validated_keys,
             stats: self.stats,
             row_count: self.row_count,
@@ -274,17 +357,31 @@ impl CayenneStagedUpsert {
         footprint: std::collections::HashSet<u128>,
         footprint_complete: bool,
     ) -> Result<u64> {
+        if self.staging.is_some() {
+            cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
+            return Err(Error::Unsupported {
+                operation: "commit of a staged write to a table without a primary key outside a transaction",
+            });
+        }
         // Acquire the write lock now (staging ran off-lock), then re-check the
         // transaction's read footprint + write-set per-key before touching
         // anything visible: if any of those keys was committed after this
         // transaction began, it must abort and retry. Keys not in the footprint
         // are unaffected, so disjoint-key transactions commit concurrently.
         let write_guard = self.table.write_lock_arc().lock_owned().await;
+        // Taken before the conflict check below, so that a checkpoint either
+        // completed before it (and the check sees the rows it moved) or starts
+        // after this publication.
+        let checkpoint_guard = self
+            .table
+            .lock_mem_tier_checkpoint_for_durable_write()
+            .await;
         // The commit runs until this drops (`super::hand_over`); refused, the
         // staged files go as on a conflict.
         let permit = match self.table.admit_write() {
             Ok(permit) => permit,
             Err(error) => {
+                drop(checkpoint_guard);
                 drop(write_guard);
                 cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
                 return Err(error);
@@ -295,12 +392,14 @@ impl CayenneStagedUpsert {
         if !self.token.staging_clean
             || self.table.transaction_has_conflict(
                 self.token.stage_seq,
+                &self.token.began,
                 &footprint,
                 footprint_complete,
                 &self.validated_keys,
                 current_high_water,
             )
         {
+            drop(checkpoint_guard);
             drop(write_guard);
             cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
             return Err(Error::WriteConflict {
@@ -313,7 +412,7 @@ impl CayenneStagedUpsert {
             table: self.table,
             _write_guard: write_guard,
             _held_write_lock: super::write_lock_held::held_guard(),
-            _checkpoint_guard: None,
+            _checkpoint_guard: checkpoint_guard,
             snapshot_id: self.new_snapshot_id,
             rows: self.row_count,
             stats: self.stats,
@@ -349,11 +448,15 @@ impl CayenneStagedUpsert {
 /// A staged upsert prepared for atomic commit inside a caller-owned
 /// `MetastoreTransaction` (multi-table fusion). Sequences are reserved and
 /// deletion-vector files written at [`CayenneStagedUpsert::prepare_commit`]; the
-/// durable catalog write happens in [`Self::apply_in_txn`] and the in-memory
-/// visibility flip in [`Self::finish`], after the shared transaction commits.
+/// durable catalog write is [`Self::catalog_publication`], and the in-memory
+/// visibility flip happens in [`Self::finish`], after the shared transaction
+/// commits.
 pub struct PreparedTxnCommit {
     table: CayenneTableProvider,
+    /// See [`CayenneStagedUpsert::new_snapshot_id`].
     new_snapshot_id: String,
+    /// See [`CayenneStagedUpsert::staging`].
+    staging: Option<ManifestCommitStaging>,
     validated_keys: PkDigestSet,
     stats: Arc<ColumnStatsAccumulator>,
     row_count: u64,
@@ -361,12 +464,12 @@ pub struct PreparedTxnCommit {
     /// The deferred on-conflict publish (trunk's `durable_payload` model): its
     /// `durable_payload` carries the delete-vector files, protected-snapshot
     /// sequence, inline tombstone, and deferred flips, applied in the shared
-    /// transaction by [`Self::apply_in_txn`]. Its `Drop` cleans up the staged
+    /// transaction as [`Self::catalog_publication`]. Its `Drop` cleans up the staged
     /// deletion-vector files unless [`Self::mark_committed`] disarms it.
     publish: super::on_conflict::PreparedOnConflictDeletionPublish,
-    /// The staged snapshot's manifest, named in the shared commit that makes
-    /// the snapshot live, so no crash leaves its files named but never live.
-    /// Empty for a table outside the object-native location.
+    /// The staged files' manifest rows, named in the shared commit that makes
+    /// them live, so no crash leaves files named but never live. Empty for a
+    /// protected snapshot of a table outside the object-native location.
     manifest: Vec<crate::metadata::SnapshotFile>,
     full_text_runs: Vec<crate::metadata::IndexRunRecord>,
     lookup_runs: Vec<crate::metadata::IndexRunRecord>,
@@ -376,6 +479,7 @@ impl PreparedTxnCommit {
     pub(crate) fn catalog_publication(&self) -> Option<crate::catalog::CatalogPublication<'_>> {
         self.publish.catalog_publication().map(|mut publication| {
             publication.files = &self.manifest;
+            publication.joins_current_snapshot = self.staging.is_some();
             publication.full_text_runs = &self.full_text_runs;
             publication.lookup_runs = &self.lookup_runs;
             if self.table.is_durable_write_back() {
@@ -412,54 +516,35 @@ impl PreparedTxnCommit {
         self.row_count
     }
 
-    /// Append this table's deferred on-conflict payload (delete files + snapshot
-    /// sequence + inline tombstone + deferred flips) to the caller-owned
-    /// transaction, plus the durable write-back markers. No `begin`/`commit`.
+    /// Whether the shared commit made this table's staged rows live, read back
+    /// from `catalog` after the commit reported a failure.
     ///
     /// # Errors
     ///
-    /// Returns the first statement failure; the caller rolls back the shared
-    /// transaction and aborts the whole multi-table commit.
-    pub async fn apply_in_txn(
-        &mut self,
-        catalog: &crate::CayenneCatalog,
-        txn: &mut dyn crate::metastore::MetastoreTransaction,
-    ) -> crate::catalog::CatalogResult<()> {
-        catalog
-            .apply_prepared_on_conflict_in_txn(txn, &mut self.publish)
-            .await?;
-        // Durable federated write-back (#11838): on a durable-write-back table,
-        // durably mark the written PKs (their `OwnedRow` encodings) in the SAME
-        // commit transaction so the delivery worker reconciles them to the
-        // source. A non-write-back table never marks.
-        if self.table.is_durable_write_back() {
-            let dirty_pk_bytes: Vec<Vec<u8>> = self
-                .validated_keys
-                .iter()
-                .map(|row| row.as_ref().to_vec())
-                .collect();
-            if !dirty_pk_bytes.is_empty() {
-                catalog
-                    .mark_dirty_keys_in_txn(
-                        txn,
-                        self.table.table_id(),
-                        &dirty_pk_bytes,
-                        self.publish.snapshot_sequence,
-                    )
-                    .await?;
-            }
+    /// Returns the catalog's error when its state cannot be read.
+    pub(crate) async fn landed(
+        &self,
+        catalog: &dyn crate::catalog::MetadataCatalog,
+    ) -> crate::catalog::CatalogResult<bool> {
+        if self.staging.is_some() {
+            return self
+                .table
+                .manifest_names_every_file(
+                    &self.publish.target_snapshot_id,
+                    self.manifest.iter().map(|file| file.file_path.as_str()),
+                )
+                .await;
         }
-        Ok(())
-    }
-
-    /// The staged snapshot this commit publishes.
-    pub(crate) fn snapshot_id(&self) -> &str {
-        &self.new_snapshot_id
-    }
-
-    /// The sequence the staged snapshot commits under.
-    pub(crate) fn snapshot_sequence(&self) -> i64 {
-        self.publish.snapshot_sequence
+        let (table_id, snapshot_id) = (self.table_id(), self.new_snapshot_id.as_str());
+        // A table in the object-native location reads its state back in the
+        // background after a commit whose outcome is unknown: wait for that.
+        let sequence = if self.data_in_object_native_location() {
+            super::append_commit::snapshot_sequence_once_readable(catalog, table_id, snapshot_id)
+                .await?
+        } else {
+            super::append_commit::snapshot_sequence(catalog, table_id, snapshot_id).await?
+        };
+        Ok(sequence == Some(self.publish.snapshot_sequence))
     }
 
     /// Keep this table's staged files and refuse its writes until it is
@@ -484,8 +569,9 @@ impl PreparedTxnCommit {
     ///
     /// # Errors
     ///
-    /// Returns an error only if swapping the in-memory deletion caches fails.
-    pub fn finish(self) -> Result<u64> {
+    /// Returns an error only if the staged files cannot be moved into the current
+    /// snapshot, for a table whose transactions join it.
+    pub async fn finish(self) -> Result<u64> {
         let sequence = self.publish.snapshot_sequence;
         // The shared transaction has committed, so this commit's write-back
         // markers (if any) are durable. Tell the backlog gauge now: it is the
@@ -498,6 +584,14 @@ impl PreparedTxnCommit {
         // rows visible while the `num_rows` delta describing them only reaches
         // the maintenance queue afterwards.
         let reserved_live_rows_delta = self.table.reserve_live_rows_delta();
+        if self.staging.is_some() {
+            self.table
+                .publish_transaction_into_current_snapshot(
+                    &self.new_snapshot_id,
+                    &self.publish.target_snapshot_id,
+                )
+                .await?;
+        }
         self.table
             .publish_prepared_on_conflict_deletions(self.publish);
         // The fused transaction publish just made this transaction's staged rows
@@ -551,15 +645,24 @@ impl CayenneTableProvider {
     /// Must be called at transaction **begin**, before the gate read — a commit
     /// landing between the gate read and staging would otherwise be invisible to
     /// the staged validation while making the gate verdict stale (a lost update).
-    /// Holds `write_lock` only long enough to read the sequence high-water and
-    /// the staging-append flag (the documented soundness condition on
-    /// `sequence_high_water`).
+    /// Holds `write_lock` only long enough to read the sequence high-water, note
+    /// where it began and read the in-flight flags (the documented soundness
+    /// condition on `sequence_high_water`), then waits until the writes it captured
+    /// are visible.
     pub async fn transaction_write_token(&self) -> TransactionWriteToken {
-        let _guard = self.write_lock_arc().lock_owned().await;
+        let guard = self.write_lock_arc().lock_owned().await;
         let stage_seq = self.sequence_high_water().await;
+        let began = self.left_keys().begin();
         let staging_clean = !self.has_inflight_staging_appends();
+        let earlier_writes = self.writes_so_far_published();
+        drop(guard);
+        // A write that waits for its record's commit is from before this token. The
+        // transaction reads once that write is visible, or it would take the rows
+        // from before the write for the ones after it.
+        let staging_clean = staging_clean && earlier_writes.await;
         TransactionWriteToken {
             stage_seq,
+            began,
             staging_clean,
         }
     }
@@ -572,28 +675,49 @@ impl CayenneTableProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table is partitioned (unsupported for the MVP) or
-    /// if writing the staged data fails.
+    /// Returns an error if the table is partitioned (unsupported for the MVP), if
+    /// it has no primary key and keeps its files in an object store beside a
+    /// `SQLite` metastore, or if writing the staged data fails.
     pub async fn begin_staged_upsert_occ(
         &self,
         token: TransactionWriteToken,
         data: SendableRecordBatchStream,
         target_partitions: usize,
     ) -> Result<CayenneStagedUpsert> {
-        let staged = self.stage_upsert_data(data, target_partitions).await?;
+        let staging = if self.transaction_joins_current_snapshot() {
+            if self.data_in_store() {
+                return Err(Error::TransactionNeedsPrimaryKey {
+                    dataset: self.dataset_name().to_string(),
+                });
+            }
+            let staging = ManifestCommitStaging::register(self, &Self::new_staging_snapshot_id());
+            self.mark_staging_may_have_files(staging.snapshot_id());
+            Some(staging)
+        } else {
+            None
+        };
+        let staged = self
+            .stage_upsert_data(
+                data,
+                staging.as_ref().map(ManifestCommitStaging::snapshot_id),
+                target_partitions,
+            )
+            .await?;
         Ok(CayenneStagedUpsert::new(
             self.clone_for_write(),
             token,
             staged,
+            staging,
         ))
     }
 
     /// Validate the incoming rows for PK conflicts (off-lock: private keyset, no
     /// shared-cache take/store) and encode them into a fresh, unreferenced
-    /// snapshot directory.
+    /// snapshot directory, or into `staging_snapshot_id` when given.
     async fn stage_upsert_data(
         &self,
         data: SendableRecordBatchStream,
+        staging_snapshot_id: Option<&str>,
         target_partitions: usize,
     ) -> Result<StagedAppend> {
         // Partitioned tables publish across partitions; their visibility flip
@@ -622,7 +746,8 @@ impl CayenneTableProvider {
         let prepared = self.prepare_stream_for_insert_offlock(data).await?;
         let post_validation = prepared.post_validation();
 
-        let new_snapshot_id = uuid::Uuid::now_v7().to_string();
+        let new_snapshot_id =
+            staging_snapshot_id.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_string);
         let target_size_bytes = self.target_file_size_bytes();
 
         let (row_count, _writer_ops, stats) = match self
@@ -648,7 +773,7 @@ impl CayenneTableProvider {
         // On-conflict deletions are computed by the validation stream as it is
         // consumed by `write_to_snapshot` above, so take them only now. A table
         // without a primary key (or with conflict detection disabled) yields the
-        // default (empty) state — a plain insert published as a protected snapshot.
+        // default (empty) state — a plain insert.
         let PostValidationState {
             on_conflict_deletions,
             validated_keys,

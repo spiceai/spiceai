@@ -122,13 +122,26 @@ fn default_compressor() -> BtrBlocksCompressorBuilder {
 /// reuse). At 4 MiB a ~3 KB/row column reads ~7.5x fewer bytes per lookup for ~7% more bytes on
 /// disk; a column whose blocks are under the cap (rows under 512 bytes) is written exactly as
 /// without it.
-const DATA_BLOCK_MAX_BYTES: u64 = 4 << 20;
+const DATA_BLOCK_MAX_BYTES: usize = 4 << 20;
+
+/// About the most uncompressed bytes a data block of a string or binary column holds,
+/// from the average size of its rows: the writer adds 8,192 rows at a time until a block
+/// has 1 MiB, then splits one over [`DATA_BLOCK_MAX_BYTES`], down to a single row.
+pub(super) fn text_data_block_bytes(row_bytes: Option<usize>) -> usize {
+    row_bytes.map_or(DATA_BLOCK_MAX_BYTES, |row_bytes| {
+        row_bytes
+            .saturating_mul(8192)
+            .saturating_add(1 << 20)
+            .min(DATA_BLOCK_MAX_BYTES)
+            .max(row_bytes)
+    })
+}
 
 /// A write strategy that compresses with `compressor`.
 fn write_strategy(compressor: BtrBlocksCompressorBuilder) -> WriteStrategyBuilder {
     WriteStrategyBuilder::from_session(&WRITE_SESSION)
         .with_btrblocks_builder(compressor)
-        .with_data_block_max_bytes(Some(DATA_BLOCK_MAX_BYTES))
+        .with_data_block_max_bytes(Some(DATA_BLOCK_MAX_BYTES as u64))
 }
 
 /// Build a [`BtrBlocksCompressorBuilder`] restricted to the schemes `ids` name.
@@ -485,8 +498,9 @@ pub(crate) enum WriteClass {
 pub(crate) enum EncodeBudgetUse {
     /// Takes its shards' permits, capped by its class.
     Shared,
-    /// Takes none: the whole-table reclaim of an `auto` table, at any size and on
-    /// either kind of delete (see
+    /// Takes none: a refresh's append ([`WritePolicy::REFRESH_APPEND`]), and the
+    /// whole-table reclaim of an `auto` table, at any size and on either kind of
+    /// delete (see
     /// `CayenneTableProvider::rewrite_current_snapshot_holding_bounded`).
     Exempt,
 }
@@ -565,6 +579,21 @@ impl WritePolicy {
         sort_input_bytes: None,
         marks_unsketched: true,
         side_by_side_writes: 1,
+    };
+
+    /// The append of a refresh, written as one, into a table that holds rows. It
+    /// encodes at the pace of the refresh's source, for as long as that sends,
+    /// and permits held for that time would keep every other table from writing:
+    /// it takes none, and is limited to one encoder instead, whatever the table is
+    /// partitioned by.
+    ///
+    /// A first load, into an empty table, is a [`Self::DELTA`] and takes permits:
+    /// after a start every table loads at once, and the permits bound the memory
+    /// of that.
+    pub(crate) const REFRESH_APPEND: Self = Self {
+        encode_budget: EncodeBudgetUse::Exempt,
+        max_shards: Some(1),
+        ..Self::DELTA
     };
 
     /// A load into an empty table, routed in whole batches. It writes the

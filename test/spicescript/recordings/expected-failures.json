@@ -291,40 +291,6 @@
       "group": "cayenne"
     }
   ],
-  "cayenne-native-fts-staged-batches": [
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "a",
-      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "b",
-      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "a",
-      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "b",
-      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    }
-  ],
   "clickhouse-literals": [
     {
       "run": "clickhouse-literals",
@@ -1251,39 +1217,6 @@
     }
   ],
   "object-native-replicas-takeover": [
-    {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "b",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
-    {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "b",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
-    {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #3",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
     {
       "run": "object-native-replicas-takeover[src=postgres]",
       "who": "b",

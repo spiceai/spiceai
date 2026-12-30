@@ -1,0 +1,66 @@
+name: retention-null-time
+duration: 115s
+description: >
+  Time retention keeps a row whose time is NULL when every other row of its
+  file expires. Cayenne removes a file whole once the file's statistics show
+  that its greatest time is past `retention_period`, and that statistic
+  leaves NULLs out, so the file is removed only when it holds no row with a
+  NULL time (regression test for #15542). The rows load before they expire,
+  so that they share a file: a row is 20 seconds ahead of now when it loads,
+  and expires 2 seconds after its time. This is a script of its own because
+  each run waits for that; time-columns-retention.yaml holds the formats.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  format: [timestamptz, unix_seconds]
+
+# The spicepod as written, and the same with the prototype object-native
+# Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite.
+variants:
+  as-written: federated
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: retention-null-time
+  datasets:
+    - from: postgres:public.t
+      name: ret
+      params: ${sources.src.params}
+      time_column: t_${matrix.format}
+      time_format: ${matrix.format}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 1h
+        retention_check_enabled: true
+        retention_period: 2s
+        retention_check_interval: 1s
+
+defaults:
+  cluster-partition-by: { '*': id }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, t_timestamptz timestamptz, t_unix_seconds bigint);
+        INSERT INTO t SELECT 1, s, floor(extract(epoch FROM s))::bigint
+          FROM (SELECT now() + INTERVAL '20 seconds') AS x(s);
+        INSERT INTO t VALUES (2, NULL, NULL);
+  - start: {}
+  # Both rows load into one file: row 1 has not expired yet.
+  - query: SELECT id FROM ret ORDER BY id
+    expect: { rows: [['1'], ['2']] }
+  # Row 1 expires, and retention removes it and nothing else: across several
+  # retention checks, row 2 is still there.
+  - query: SELECT id FROM ret ORDER BY id
+    expect: { rows: [['2']] }
+    eventually: 60s
+  - query: SELECT id FROM ret ORDER BY id
+    expect: { rows: [['2']] }
+    consistently: 5s

@@ -26,17 +26,25 @@ use std::{path::Path, sync::Arc};
 use url::Url;
 
 use arrow::{
-    array::{ArrayRef, Int64Builder, RecordBatch, StringBuilder, TimestampMillisecondBuilder},
+    array::{
+        Array, ArrayRef, AsArray, BooleanBufferBuilder, Int64Builder, RecordBatch, StringBuilder,
+        TimestampMillisecondBuilder,
+    },
+    buffer::BooleanBuffer,
     datatypes::{DataType, Field, Schema, SchemaRef},
+    error::ArrowError,
 };
 use data_components::{arrow::write::MemTable, rate_limit::RateLimiter};
 use datafusion::{
     catalog::Session,
-    common::{Statistics, stats::Precision, tree_node::TreeNodeRecursion},
+    common::{DFSchema, Statistics, stats::Precision, tree_node::TreeNodeRecursion},
     datasource::{TableProvider, TableType},
     error::DataFusionError,
     execution::TaskContext,
-    logical_expr::{Expr, TableProviderFilterPushDown},
+    logical_expr::{
+        Between, BinaryExpr, Expr, Like, Operator, TableProviderFilterPushDown, expr::InList,
+        utils::conjunction,
+    },
     physical_expr::EquivalenceProperties,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
@@ -468,22 +476,15 @@ impl TableProvider for GitTableProvider {
         &self,
         filters: &[&Expr],
     ) -> std::result::Result<Vec<TableProviderFilterPushDown>, DataFusionError> {
-        // Path and name filters could in principle be pushed down to the tree
-        // walk. For now we report them as `Inexact` so DataFusion continues to
-        // apply them after the scan — this keeps results correct while still
-        // signalling partial filter awareness for RC criteria.
+        // `Inexact`, because a scan with Git LFS enabled returns every file.
         Ok(filters
             .iter()
-            .map(|expr| match expr {
-                Expr::BinaryExpr(binary) => match (&*binary.left, &*binary.right) {
-                    (Expr::Column(col), _) | (_, Expr::Column(col))
-                        if matches!(col.name.as_str(), "path" | "name" | "sha" | "version") =>
-                    {
-                        TableProviderFilterPushDown::Inexact
-                    }
-                    _ => TableProviderFilterPushDown::Unsupported,
-                },
-                _ => TableProviderFilterPushDown::Unsupported,
+            .map(|filter| {
+                if selects_files(filter, &self.schema) {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
             })
             .collect())
     }
@@ -522,7 +523,7 @@ impl TableProvider for GitTableProvider {
                     .any(|&index| self.schema.field(index).name() == column)
             })
         };
-        let options = ReadOptions {
+        let mut options = ReadOptions {
             limit: Some(effective_limit),
             include: self.include.clone(),
             fetch_content: self.fetch_content && reads("content"),
@@ -531,17 +532,40 @@ impl TableProvider for GitTableProvider {
             lfs_content_root: None,
             batch_rows: state.config().batch_size(),
             blob_load_lock: blob_load_lock_for(&self.client.cache_path),
+            selected: None,
         };
-        let (commit, rows) = self
+        let filter = conjunction(
+            filters
+                .iter()
+                .filter(|filter| selects_files(filter, &self.schema))
+                .cloned(),
+        )
+        .map(|filter| {
+            state.create_physical_expr(filter, &DFSchema::try_from(Arc::clone(&self.schema))?)
+        })
+        .transpose()?;
+        if filter.is_some() {
+            // `max_files` bounds the files the walk visits, whether or not the filter selects them.
+            // The query's limit counts selected files, so it does not bound the walk.
+            options.limit = Some(self.max_files);
+        }
+        let (commit, mut rows, selected) = self
             .client
-            .resolve_commit(&options, &self.schema)
+            .resolve_commit(&options, &self.schema, filter.clone())
             .await
             .boxed()
             .map_err(DataFusionError::External)?;
+        if let Some(selected) = selected {
+            // The walk ends at the last selected file.
+            options.limit = Some(selected.set_indices().last().map_or(0, |last| last + 1));
+            rows = selected.count_set_bits();
+            options.selected = Some(selected);
+        }
         Ok(Arc::new(GitExec::try_new(
             &self.client,
             commit,
             rows,
+            filter.map(|filter| filter.to_string()),
             options,
             Arc::clone(&self.schema),
             projection.cloned(),
@@ -565,6 +589,63 @@ struct ReadOptions {
     batch_rows: usize,
     /// See [`BLOB_LOAD_LOCKS`].
     blob_load_lock: Arc<parking_lot::Mutex<()>>,
+    /// Which of the files the walk would otherwise return to read, in the order it visits them.
+    selected: Option<BooleanBuffer>,
+}
+
+/// Whether `filter` compares only what a commit's tree says about a file with constants, so that it
+/// can be evaluated before the scan reads the file's text or history.
+///
+/// It accepts only expressions that cannot fail, because the scan evaluates them for files that
+/// another part of the query's filter might leave out.
+fn selects_files(filter: &Expr, schema: &Schema) -> bool {
+    let column_type = |expr: &Expr| match expr {
+        Expr::Column(column)
+            if !matches!(
+                column.name.as_str(),
+                "content" | "created_at" | "updated_at"
+            ) =>
+        {
+            schema
+                .field_with_name(&column.name)
+                .ok()
+                .map(|field| field.data_type().clone())
+        }
+        _ => None,
+    };
+    let compares = |column: &Expr, constant: &Expr| {
+        column_type(column).is_some_and(
+            |data_type| matches!(constant, Expr::Literal(value, _) if value.data_type() == data_type),
+        )
+    };
+    match filter {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::And | Operator::Or => {
+                selects_files(left, schema) && selects_files(right, schema)
+            }
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq => compares(left, right) || compares(right, left),
+            _ => false,
+        },
+        Expr::Not(inner) => selects_files(inner, schema),
+        Expr::Like(Like {
+            expr,
+            pattern,
+            escape_char: None,
+            ..
+        }) => compares(expr, pattern),
+        Expr::InList(InList { expr, list, .. }) => {
+            !list.is_empty() && list.iter().all(|value| compares(expr, value))
+        }
+        Expr::Between(Between {
+            expr, low, high, ..
+        }) => compares(expr, low) && compares(expr, high),
+        _ => false,
+    }
 }
 
 /// Streams the files of one commit from the local clone.
@@ -583,6 +664,8 @@ struct GitExec {
     /// gathers rows until it has a full batch of them however large they are, so it would hold the
     /// content of every file.
     rows: usize,
+    /// The filter that chose `options.selected`, as `EXPLAIN` shows it.
+    filter: Option<String>,
     options: ReadOptions,
     schema: SchemaRef,
     projection: Option<Vec<usize>>,
@@ -595,6 +678,7 @@ impl GitExec {
         client: &GitClient,
         commit: Oid,
         rows: usize,
+        filter: Option<String>,
         options: ReadOptions,
         schema: SchemaRef,
         projection: Option<Vec<usize>>,
@@ -608,6 +692,7 @@ impl GitExec {
             cache_path: client.cache_path.clone(),
             commit,
             rows,
+            filter,
             options,
             schema,
             projection,
@@ -631,6 +716,9 @@ impl DisplayAs for GitExec {
         )?;
         if let Some(limit) = self.options.limit {
             write!(f, ", limit={limit}")?;
+        }
+        if let Some(filter) = &self.filter {
+            write!(f, ", filter={filter}")?;
         }
         Ok(())
     }
@@ -846,9 +934,8 @@ impl GitClient {
 
     /// Fetch options for the configured remote. While the connector has an HTTP(S) user name
     /// and password or token, libgit2 follows no redirect to another host: it would answer that
-    /// host's authentication challenge with the remote's credentials, and its credentials
-    /// callback is not told the request moved. A redirect within the remote's host, such as a
-    /// renamed repository, is still followed.
+    /// host's authentication challenge with the remote's credentials. A redirect within the
+    /// remote's host, such as a renamed repository, is still followed.
     fn fetch_options<'cb>(
         callbacks: RemoteCallbacks<'cb>,
         credentials: &GitCredentials,
@@ -1043,8 +1130,15 @@ impl GitClient {
             let make_callbacks = || {
                 let mut callbacks = RemoteCallbacks::new();
                 let creds = credentials.clone();
-                callbacks.credentials(move |_url, username_from_url, allowed_types| {
-                    Self::resolve_credentials(&creds, username_from_url, allowed_types)
+                let mut offered_to = None;
+                callbacks.credentials(move |url, username_from_url, allowed_types| {
+                    let cred = Self::resolve_credentials(&creds, username_from_url, allowed_types)?;
+                    if let Some(server) = http_server(url)
+                        && offered_to.replace(server.to_string()).as_deref() == Some(server)
+                    {
+                        return Err(rejected_credentials());
+                    }
+                    Ok(cred)
                 });
                 // Intentionally no `certificate_check` override: libgit2's
                 // default verification is used, which validates TLS
@@ -1130,12 +1224,14 @@ impl GitClient {
     }
 
     /// Fetches from the remote, and returns the commit the dataset's reference names and the number
-    /// of rows a scan of it with `options` returns.
+    /// of rows a scan of it with `options` returns. With a `filter`, also returns which of those rows
+    /// it selects.
     async fn resolve_commit(
         &self,
         options: &ReadOptions,
         schema: &SchemaRef,
-    ) -> Result<(Oid, usize)> {
+        filter: Option<Arc<dyn PhysicalExpr>>,
+    ) -> Result<(Oid, usize, Option<BooleanBuffer>)> {
         self.rate_limiter.check_rate_limit().await.ok();
         let cache_guard = cache_mutex_for(&self.cache_path).lock_owned().await;
         let repo = self.get_repository().await?;
@@ -1150,11 +1246,25 @@ impl GitClient {
             let _cache_guard = cache_guard;
             let commit = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
             let mut rows = 0;
+            let mut selected = filter.as_ref().map(|_| BooleanBufferBuilder::new(0));
             Self::read_commit(&repo, commit, &count_only, &schema, &|| false, |batch| {
                 rows += batch.num_rows();
+                if let Some((filter, selected)) = filter.as_ref().zip(selected.as_mut()) {
+                    let matches = filter
+                        .evaluate(&batch)
+                        .and_then(|matches| matches.into_array(batch.num_rows()))
+                        .map_err(ArrowError::from)
+                        .context(UnableToConstructRecordBatchSnafu)?;
+                    let matches = matches.as_boolean();
+                    // A filter that is NULL for a file does not select it.
+                    match matches.nulls() {
+                        Some(nulls) => selected.append_buffer(&(matches.values() & nulls.inner())),
+                        None => selected.append_buffer(matches.values()),
+                    }
+                }
                 Ok(true)
             })?;
-            Ok((commit, rows))
+            Ok((commit, rows, selected.map(|mut selected| selected.finish())))
         })
         .await
         .context(SpawnBlockingSnafu)?
@@ -1192,6 +1302,7 @@ impl GitClient {
             lfs_content_root: self.enable_lfs.then(|| self.cache_path.clone()),
             batch_rows: DEFAULT_BATCH_ROWS,
             blob_load_lock: blob_load_lock_for(&self.cache_path),
+            selected: None,
         };
 
         task::spawn_blocking(move || {
@@ -1331,6 +1442,15 @@ impl GitClient {
                 return TreeWalkResult::Ok;
             }
 
+            let position = count;
+            count += 1;
+            if let Some(selected) = &options.selected
+                && position < selected.len()
+                && !selected.value(position)
+            {
+                return TreeWalkResult::Ok;
+            }
+
             let sha = entry.id().to_string();
             let mode = format!("{:o}", entry.filemode());
 
@@ -1415,7 +1535,6 @@ impl GitClient {
                 content,
             });
 
-            count += 1;
             if entries.len() < options.batch_rows && content_bytes < MAX_BATCH_CONTENT_BYTES {
                 return TreeWalkResult::Ok;
             }
@@ -1758,6 +1877,31 @@ fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
         Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => Ok(true),
         Err(err) => Err(err),
     }
+}
+
+/// The part of an HTTP(S) URL before its path, as written. `None` for any other URL.
+///
+/// Compared as text because libgit2 does so when it decides whether a server has the credentials
+/// already: to it, `LOCALHOST` and `localhost` are two servers. It also writes an IPv6 address
+/// without brackets, which a URL parser refuses.
+fn http_server(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host_len = rest.find('/').unwrap_or(rest.len());
+    matches!(scheme, "http" | "https").then(|| &url[..scheme.len() + "://".len() + host_len])
+}
+
+/// The error for an HTTP server that asks for credentials twice in a row in one clone or fetch.
+/// libgit2 sends the credentials it was given with every later request to the same scheme, host and
+/// port, so a second challenge from there means the server refused them. After a redirect to another
+/// port, or to HTTPS, that server's first challenge is not a refusal; libgit2 1.9.8 and later name
+/// the server that asks. Left to itself, libgit2 offers refused credentials until its replay limit,
+/// and then reports an error that does not say authentication failed.
+fn rejected_credentials() -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::Auth,
+        git2::ErrorClass::Http,
+        "the server rejected the credentials",
+    )
 }
 
 fn classify_remote_error(err: git2::Error, repo_url: &str) -> Error {
@@ -2387,6 +2531,165 @@ mod tests {
         i64::from(kind.bits())
     }
 
+    /// Reads one request's head from `stream`. `None` when the client goes away.
+    fn read_request_head(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+
+        let mut request_bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !request_bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+            let received = stream.read(&mut chunk).ok()?;
+            if received == 0 {
+                return None;
+            }
+            request_bytes.extend_from_slice(&chunk[..received]);
+        }
+        Some(String::from_utf8_lossy(&request_bytes).to_ascii_lowercase())
+    }
+
+    const BASIC_CHALLENGE: &str = concat!(
+        "HTTP/1.1 401 Unauthorized\r\n",
+        "WWW-Authenticate: Basic realm=\"spice-test\"\r\n",
+        "Content-Length: 0\r\n\r\n",
+    );
+
+    /// Answers a request without credentials with a `401` Basic challenge, and one that carries them
+    /// with `response`. Returns the URL of a repository on it, and the number of requests received
+    /// that carried credentials. The thread serves until the test process ends.
+    fn start_auth_server(response: String) -> (String, Arc<AtomicU64>) {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let addr = listener.local_addr().expect("the server's address");
+        let offers = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&offers);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                while let Some(head) = read_request_head(&mut stream) {
+                    let answer = if head.contains("\r\nauthorization:") {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        response.as_str()
+                    } else {
+                        BASIC_CHALLENGE
+                    };
+                    if stream.write_all(answer.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}/owner/repo.git"), offers)
+    }
+
+    fn client_with_token(
+        repo_url: &str,
+        cache: &Path,
+        disable_on_permanent_error: bool,
+    ) -> GitClient {
+        GitClient::new(
+            repo_url,
+            None,
+            Arc::new(TestRateLimiter),
+            Some(cache.to_path_buf()),
+            DEFAULT_MAX_FILE_BYTES,
+            GitCredentials {
+                token: Some("wrong".to_string()),
+                ..GitCredentials::default()
+            },
+            false,
+            GitResilienceConfig {
+                disable_on_permanent_error,
+                ..GitResilienceConfig::default()
+            },
+        )
+        .expect("a client")
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_disables_the_connector() {
+        let (repo_url, offers) = start_auth_server(BASIC_CHALLENGE.to_string());
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let client = client_with_token(&repo_url, &cache.path().join("cache"), true);
+
+        let Err(error) = client.get_repository().await else {
+            panic!("the server rejects every token");
+        };
+        assert!(
+            matches!(&error, Error::AuthenticationFailed { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Authentication failed for Git repository {repo_url}: the server rejected the credentials; class=Http (34); code=Auth (-16). Verify the credentials and ensure the host is reachable."
+            )
+        );
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(
+            client.get_repository().await,
+            Err(Error::ConnectorDisabled)
+        ));
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_offered_again_by_the_next_scan_when_disabling_is_off() {
+        let (repo_url, offers) = start_auth_server(BASIC_CHALLENGE.to_string());
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let client = client_with_token(&repo_url, &cache.path().join("cache"), false);
+
+        for scan in 1..=2 {
+            assert!(matches!(
+                client.get_repository().await,
+                Err(Error::AuthenticationFailed { .. })
+            ));
+            assert_eq!(offers.load(Ordering::SeqCst), scan);
+        }
+    }
+
+    #[test]
+    fn http_server_is_the_url_before_its_path_as_written() {
+        for (url, server) in [
+            ("http://LOCALHOST:9418/r.git", Some("http://LOCALHOST:9418")),
+            ("http://localhost:9418/r.git", Some("http://localhost:9418")),
+            ("https://localhost/r.git", Some("https://localhost")),
+            ("http://::1:9418/r.git", Some("http://::1:9418")),
+            ("https://host", Some("https://host")),
+            ("ssh://git@host/r.git", None),
+            ("git@host:r.git", None),
+        ] {
+            assert_eq!(http_server(url), server, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_server_of_a_redirect_chain_is_offered_the_credentials() {
+        let redirect_to = |target: &str| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+            )
+        };
+        let (last, last_offers) =
+            start_auth_server("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
+        let (middle, middle_offers) = start_auth_server(redirect_to(&last));
+        let (repo_url, offers) = start_auth_server(redirect_to(&middle));
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let mut client = client_with_token(&repo_url, &cache.path().join("cache"), true);
+        client.resilience.max_retries = 0;
+
+        let Err(error) = client.get_repository().await else {
+            panic!("the last server has no repository");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Failed to access Git repository: unexpected http status code: 404; class=Http (34)"
+        );
+        for offers in [offers, middle_offers, last_offers] {
+            assert_eq!(offers.load(Ordering::SeqCst), 1);
+        }
+    }
+
     /// A local HTTP server that answers every request with a `401` Basic
     /// challenge until one arrives carrying an `Authorization` header, answers
     /// that one with `404`, and hands back the header. libgit2 only sends
@@ -2898,10 +3201,11 @@ mod tests {
             lfs_content_root: None,
             batch_rows: DEFAULT_BATCH_ROWS,
             blob_load_lock: Arc::default(),
+            selected: None,
         };
-        let (commit, rows) = provider
+        let (commit, rows, _) = provider
             .client
-            .resolve_commit(&options, &provider.schema)
+            .resolve_commit(&options, &provider.schema, None)
             .await
             .expect("resolve the commit");
         assert_eq!(rows, 12);
@@ -2969,6 +3273,145 @@ mod tests {
                 .await
                 .expect("read the scan");
             assert_eq!(read.iter().map(RecordBatch::num_rows).sum::<usize>(), rows);
+        }
+    }
+
+    /// A filter on what the tree says about a file returns the rows `DataFusion` keeps when it
+    /// filters every row, and the scan reads only those files.
+    #[tokio::test]
+    async fn a_filter_reads_only_the_files_it_selects() {
+        let mut files = numbered_files(10);
+        files.push(("Mixed.TXT".to_string(), "upper".to_string()));
+        let (provider, _directories) = provider_of(&files).await;
+        let provider = Arc::new(provider);
+        // One row per batch, so the positions of the selected files span batches.
+        let ctx = one_row_batches();
+        let state = ctx.state();
+        let every_row = provider
+            .scan(&state, None, &[], None)
+            .await
+            .expect("plan the full scan");
+        let every_row = datafusion::physical_plan::collect(every_row, ctx.task_ctx())
+            .await
+            .expect("read the full scan");
+        let sha = every_row
+            .iter()
+            .flat_map(|batch| {
+                strings(batch, "path")
+                    .into_iter()
+                    .zip(strings(batch, "sha"))
+            })
+            .find_map(|(path, sha)| (path == "f03.txt").then(|| sha.to_string()))
+            .expect("the full scan has f03.txt");
+        let copy = datafusion::datasource::MemTable::try_new(provider.schema(), vec![every_row])
+            .expect("copy the full scan");
+        ctx.register_table("files", Arc::<GitTableProvider>::clone(&provider))
+            .expect("register the dataset");
+        ctx.register_table("copy", Arc::new(copy))
+            .expect("register the copy");
+
+        // (filter, files the scan reads, rows of the query). `README.md`, `src/lib.rs`,
+        // `Mixed.TXT` and the 10 numbered files make 13.
+        let cases = [
+            ("path = 'f03.txt'".to_string(), 1, 1),
+            ("'f03.txt' = path".to_string(), 1, 1),
+            (format!("sha = '{sha}'"), 1, 1),
+            ("name = 'lib.rs'".to_string(), 1, 1),
+            ("path = 'missing'".to_string(), 0, 0),
+            ("path <> 'f03.txt'".to_string(), 12, 12),
+            ("path LIKE 'f0%'".to_string(), 10, 10),
+            ("path NOT LIKE 'f0%'".to_string(), 3, 3),
+            ("path ILIKE '%.txt'".to_string(), 11, 11),
+            ("path IN ('f01.txt', 'f09.txt', 'no')".to_string(), 2, 2),
+            ("path BETWEEN 'f02.txt' AND 'f04.txt'".to_string(), 3, 3),
+            ("size = 5".to_string(), 1, 1),
+            ("path = 'f01.txt' OR name = 'lib.rs'".to_string(), 2, 2),
+            ("path > 'f05.txt' AND size > 10".to_string(), 4, 4),
+            // Only the part on the path chooses files. The rest needs their text or history.
+            (
+                "path LIKE 'f0%' AND content = 'content of file 3'".to_string(),
+                10,
+                1,
+            ),
+            (
+                "path = 'f03.txt' OR content = 'content of file 4'".to_string(),
+                13,
+                2,
+            ),
+            ("content = 'content of file 3'".to_string(), 13, 1),
+            ("updated_at IS NOT NULL".to_string(), 13, 13),
+        ];
+        for (filter, read, rows) in cases {
+            let query = async |table: &str| {
+                let plan = ctx
+                    .sql(&format!(
+                        "SELECT * FROM {table} WHERE {filter} ORDER BY path"
+                    ))
+                    .await
+                    .expect("plan the query")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan the query's execution");
+                let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+                    .await
+                    .expect("run the query");
+                let batch = arrow::compute::concat_batches(&plan.schema(), &batches)
+                    .expect("one schema for every batch");
+                (plan, batch)
+            };
+            let (plan, answer) = query("files").await;
+            let (_, expected) = query("copy").await;
+            assert_eq!(answer, expected, "{filter}");
+            assert_eq!(answer.num_rows(), rows, "{filter}");
+            assert_eq!(rows_scanned(&plan), Some(read), "{filter}");
+        }
+    }
+
+    /// The rows the `GitExec` of an executed plan returned.
+    fn rows_scanned(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        if plan.name() == "GitExec" {
+            return plan.metrics().and_then(|metrics| metrics.output_rows());
+        }
+        plan.children().into_iter().find_map(rows_scanned)
+    }
+
+    /// `max_files` bounds the files a scan visits and a query's limit the rows it returns, so a
+    /// filter does not reach a file past `max_files`, and a limit does not hide one that matches.
+    #[tokio::test]
+    async fn a_filter_keeps_max_files_and_the_limit() {
+        use datafusion::prelude::{col, lit};
+        let (mut provider, _directories) = provider_of(&numbered_files(10)).await;
+        let ctx = one_row_batches();
+        let state = ctx.state();
+        // (max_files, file, limit, rows). The walk visits `README.md`, then `f00.txt` and on.
+        let cases = [
+            (100, "f03.txt", None, 1),
+            (100, "f03.txt", Some(1), 1),
+            (5, "f03.txt", None, 1),
+            (4, "f03.txt", None, 0),
+        ];
+        for (max_files, file, limit, rows) in cases {
+            provider.max_files = max_files;
+            let plan = provider
+                .scan(&state, None, &[col("path").eq(lit(file))], limit)
+                .await
+                .expect("plan the scan");
+            let statistics = datafusion::physical_plan::statistics::StatisticsContext::new()
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+                .expect("compute the statistics");
+            assert_eq!(statistics.num_rows, Precision::Exact(rows));
+            let read = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .expect("read the scan");
+            let paths: Vec<_> = read
+                .iter()
+                .flat_map(|batch| strings(batch, "path"))
+                .collect();
+            assert_eq!(
+                paths,
+                vec![file; rows],
+                "max_files {max_files}, limit {limit:?}"
+            );
         }
     }
 

@@ -579,6 +579,16 @@ pub fn track_hash_index_lookup_rows(rows: u64, dimensions: &[KeyValue]) {
 ///
 /// Takes plain scalars rather than the budget itself: `telemetry` is a
 /// foundation crate and does not depend on `cpu-budget`.
+/// `data_retention_info{mode}`, always 1: the effective retention mode (`zero` or `standard`), so a
+/// host can confirm the mode instead of trusting the configuration.
+pub fn register_data_retention_metric(mode: &'static str) {
+    let _ = global::meter("data_retention")
+        .u64_observable_gauge("data_retention_info")
+        .with_description("The effective request retention mode (zero or standard).")
+        .with_callback(move |obs| obs.observe(1, &[KeyValue::new("mode", mode)]))
+        .build();
+}
+
 pub fn register_cpu_budget_metrics(
     cores: u64,
     millicores: u64,
@@ -2207,7 +2217,7 @@ pub mod cayenne {
                 operational_meter()
                     .u64_counter("cayenne_compaction_outcome_total")
                     .with_description(
-                        "Cayenne compaction passes by kind and outcome. `outcome` is `committed`, `no_op` (ran, nothing to merge), `aborted_concurrent_change` (merged, then a concurrent change invalidated the inputs at commit — work paid and discarded), `failed`, or a `declined_<reason>` naming why the pass never ran.",
+                        "Cayenne compaction passes by kind and outcome. `outcome` is `committed`, `no_op` (ran, nothing to merge), `aborted_concurrent_change` (merged, then a concurrent change invalidated the inputs at commit — work paid and discarded), `failed`, `expired` (another instance took the merge and did not return it in time; it is also counted as `committed` if it commits late), or a `declined_<reason>` naming why the pass never ran. `ran_on` is the instance that merged the files, `writer` or `replica`; the writer counts both.",
                     )
                     .with_unit("passes")
                     .build()

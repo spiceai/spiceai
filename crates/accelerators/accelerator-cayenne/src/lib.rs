@@ -632,9 +632,9 @@ pub struct CayenneAccelerator {
     /// PARTITIONED BY`, which belong to no accelerator.
     compaction_semaphore: Arc<tokio::sync::Semaphore>,
     /// Pins a snapshot reload hands from the replaced provider to the one the
-    /// factory creates, keyed by dataset. An entry lives only for that one
-    /// create: inserted before the factory runs, removed when the reload
-    /// completes or is dropped (`InheritedPinsEntry`).
+    /// factory creates, keyed by dataset. An entry lives only for that reload:
+    /// inserted before the factory runs, removed when the reload completes or
+    /// is dropped (`InheritedPinsEntry`).
     inherited_snapshot_dir_pins: Arc<
         parking_lot::Mutex<HashMap<datafusion::common::TableReference, cayenne::SnapshotDirPins>>,
     >,
@@ -663,9 +663,10 @@ impl CayenneAccelerator {
     /// the next table created for `source` to open over: that table takes the
     /// table over from `previous` (`cayenne`'s hand-over), which stops writing
     /// it once its running writes have ended, and keeps the snapshot
-    /// directories queries planned on `previous` still read. The entry is
-    /// removed when the create takes it or the returned guard drops. `None`
-    /// when `previous` is not a single Cayenne table.
+    /// directories queries planned on `previous` still read. The entry stays
+    /// until the returned guard drops, so a table opened again meanwhile takes
+    /// over from the one opened before it. `None` when `previous` is not a
+    /// single Cayenne table.
     fn inherit_pins_on_next_create(
         &self,
         source: &dyn AccelerationSource,
@@ -1855,6 +1856,22 @@ fn uses_small_write_refresh_profile(
     acceleration: &Acceleration,
 ) -> bool {
     refresh_write_profile(source, acceleration).uses_cdc_tier()
+}
+
+/// Whether gated SQL transactions stage writes on `source`: its writes go to
+/// the acceleration alone (`write_mode: acceleration`, or a sink source), or
+/// through durable write-back. Only those datasets take Cayenne's automatic
+/// primary-key index, through which their writes validate keys, so no other
+/// dataset pays for one.
+fn stages_transactional_writes(source: &dyn AccelerationSource, durable_write_back: bool) -> bool {
+    durable_write_back
+        || (source.allows_write()
+            && (source
+                .connector_name()
+                .is_some_and(runtime_acceleration::acceleration::is_sink_connector)
+                || source.acceleration().is_some_and(|acceleration| {
+                    acceleration.write_mode == spicepod_acceleration::WriteMode::Acceleration
+                })))
 }
 
 /// Whether the resolved `on_conflict` performs an upsert (replace existing rows
@@ -3773,10 +3790,14 @@ impl CayenneAccelerator {
 
         let retention_seconds = retention_duration.as_secs();
 
-        let builder =
-            cayenne::TimeRetentionFilterBuilder::try_new(time_column, retention_seconds, schema)
-                .boxed()
-                .context(AccelerationCreationFailedSnafu)?;
+        let builder = cayenne::TimeRetentionFilterBuilder::try_new_with_unix_scale(
+            time_column,
+            retention_seconds,
+            schema,
+            source.unix_timestamp_scale(),
+        )
+        .boxed()
+        .context(AccelerationCreationFailedSnafu)?;
 
         tracing::debug!(
             dataset = %source.name(),
@@ -4107,6 +4128,9 @@ impl CayenneAccelerator {
             .with_replica_view_lag(changes_scan_view_lag(freshness_goal_secs))
             .with_secondary_indexes(secondary_index_columns(source))
             .with_schema_indexes(&schema);
+        if stages_transactional_writes(source, durable_write_back) {
+            builder = builder.with_automatic_primary_key_index();
+        }
         if let Some(index) = native_text {
             builder = builder.with_full_text_write(index);
         }
@@ -4227,7 +4251,8 @@ impl CayenneAccelerator {
         if let Some(pins) = self
             .inherited_snapshot_dir_pins
             .lock()
-            .remove(source.name())
+            .get(source.name())
+            .cloned()
         {
             builder = builder.with_snapshot_dir_pins(pins);
         }
@@ -4567,8 +4592,8 @@ fn retention_period_never_reclaimed_warning(table_name: &str) -> String {
 const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
     ParameterSpec,
     S3_PARAMS_LEN,
-    65,
-    { S3_PARAMS_LEN + 65 },
+    66,
+    { S3_PARAMS_LEN + 66 },
 >(
     S3_PARAMETERS,
     [
@@ -4602,6 +4627,8 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
             .description("When 'true' (default), Cayenne advertises and decodes string and binary columns as Arrow view types (Utf8View/BinaryView) on the query/scan path so DataFusion plans joins and aggregates on view arrays, avoiding the i32 2 GiB offset overflow in hash-join build-side batch concatenation at scale. The stored schema keeps Utf8/Binary for writes, CDC, and stats. Set 'false' to opt out.")
             .one_of(&["true", "false"])
             .default("true"),
+        ParameterSpec::component("integrity_checksums")
+            .description("By default, Cayenne checks recorded data file ETags on the original state location and verifies local data file digests. Set 'true' to also verify WAL and data file checksums, or 'false' to disable integrity checks."),
         ParameterSpec::component("datalake_location")
             .description("Object-store URL prefix for the datalake tier, e.g. 's3://bucket/prefix' — the storage-cascade bottom tier. When set, a background tiering loop moves warm local-disk data to read-optimized, Hilbert-clustered Vortex files on this store, and queries span warm + datalake with per-tier pushdown. Unset (default) disables the tier. Requires key-based deletes and a primary key (auto-resolved). Partitioned and position-delete tables are not supported."),
         ParameterSpec::component("cluster_by")
@@ -7641,8 +7668,8 @@ struct ObjectNativeDataPlacement {
     /// The location's store, routed for every dataset folder.
     store: cayenne::metadata::ObjectStoreConfig,
     /// The dataset was not stored, and `base_path` names a folder minted for it:
-    /// a proposal, since another instance may register the dataset first, and the
-    /// table then opens in that instance's folder.
+    /// a proposal, since the create puts the dataset in a folder of its own, or
+    /// opens it in the folder of the instance that registered it first.
     new: bool,
     /// The node disk cache `store` reads through, if any.
     disk_cache: Option<cayenne::disk_cache::DiskCacheBinding>,
@@ -9252,15 +9279,34 @@ mod tests {
             !replaced.is_handed_over(),
             "precondition: the registered table writes until its replacement is created"
         );
+        // Opened twice, as when this instance takes the dataset over while the
+        // first of them opens.
+        let opened_first = create("opened_first").await;
         let replacement = create("replacement").await;
         drop(hand_over);
         assert!(
             replaced.is_handed_over(),
             "the table created next took the registered table over"
         );
+        let opened_first =
+            find_concrete::<cayenne::CayenneTableProvider>(opened_first.as_ref(), LayerWalk::Write)
+                .expect("the table opened first is a Cayenne table");
+        assert!(
+            opened_first.is_handed_over(),
+            "a table opened again took over from the one opened before it"
+        );
+        let latest =
+            find_concrete::<cayenne::CayenneTableProvider>(replacement.as_ref(), LayerWalk::Write)
+                .expect("the replacement is a Cayenne table");
+        assert!(
+            latest
+                .snapshot_dir_pins()
+                .is_shared_with(&replaced.snapshot_dir_pins()),
+            "it keeps the files queries on the registered table still read"
+        );
         assert!(
             accelerator.inherited_snapshot_dir_pins.lock().is_empty(),
-            "the create took the pins, leaving none for a later create"
+            "the dropped hand-over leaves no pins for a later create"
         );
 
         let refused = insert("registered", 10..=11)
@@ -12786,6 +12832,31 @@ mod tests {
         assert!(
             !config.dynamic_tuning,
             "only `runtime.adaptive_tuning` enables the closed loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn integrity_checksums_is_a_dataset_parameter() {
+        use secrecy::{ExposeSecret, SecretString};
+
+        let params = runtime_parameters::Parameters::try_new(
+            "orders",
+            vec![(
+                "cayenne_integrity_checksums".to_string(),
+                SecretString::from("false"),
+            )],
+            "cayenne",
+            Arc::new(tokio::sync::RwLock::new(runtime_secrets::Secrets::new())),
+            PARAMETERS,
+        )
+        .await
+        .expect("resolve dataset parameters");
+        let resolved = params.get_component_params();
+        assert_eq!(
+            resolved
+                .get("integrity_checksums")
+                .map(ExposeSecret::expose_secret),
+            Some("false")
         );
     }
 

@@ -5,8 +5,9 @@ description: >
   or tag named with hex digits (a date) is not read as a commit, a tag moved on
   the remote and a rewritten branch are read at their new commit, and a file
   whose name is not UTF-8 keeps its row, content and history. A name Spice
-  cannot resolve says so. While the Git server is down, an accelerated dataset
-  keeps its rows, and it refreshes once the server is back.
+  cannot resolve says so. A filter on a file's name reads only that file. While
+  the Git server is down, an accelerated dataset keeps its rows, and it refreshes
+  once the server is back.
 
 sources:
   # A Git server over git://. The image is Debian with git, whose package
@@ -97,6 +98,12 @@ steps:
         - ["d\uFFFDp/in.txt", in.txt, "one\n", 'false']
   - assert-log:
       contains: "Could not resolve reference '20991231' to a commit"
+
+  # The scan itself applies a filter on a file's name, before it reads any file.
+  - query: SELECT path, content FROM latin WHERE name = 'in.txt'
+    expect: { rows: [["d\uFFFDp/in.txt", "one\n"]] }
+  - explain: SELECT path, content FROM latin WHERE name = 'in.txt'
+    contains: ['GitExec:', 'filter=name@0 = in.txt']
 
   # Rewrite `dev` and move `stable` to a commit that does not descend from the old one.
   - source-exec:

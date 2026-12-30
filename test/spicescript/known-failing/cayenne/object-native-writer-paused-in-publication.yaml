@@ -108,10 +108,16 @@ steps:
     only: b
   # The lock is what stops the takeover: the ledger expects the first check to
   # fail only for lines the second one names too, so an attempt that fails for
-  # any other cause is a different failure from the recorded one.
+  # any other cause, or on any other object, is a different failure from the
+  # recorded one. The head's lock stops only writes of the head; the timestamp
+  # lock stops every write in the dataset's directory.
   - assert-log: { lacks: ['holds its writer lease but could not take the dataset over'] }
     only: b
-  - assert-log: { lacks: ['could not take the dataset over.*local writes remained busy'] }
+  - assert-log: { lacks: ["could not take the dataset over.*/orders-[^/]*/head': local writes remained busy"] }
+    when: { paused: holding_head }
+    only: b
+  - assert-log: { lacks: ["could not take the dataset over.*/orders-[^/]*/[^/]*': local writes remained busy"] }
+    when: { paused: holding_timestamps }
     only: b
 
   # A runs again, fenced, and no change is lost or applied twice.

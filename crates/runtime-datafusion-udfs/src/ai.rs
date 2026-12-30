@@ -20,6 +20,7 @@ use arrow::array::{Array, ArrayRef, StringArray};
 use arrow_schema::DataType;
 #[cfg(test)]
 use async_openai::error::ApiError;
+use async_openai::error::OpenAIError;
 #[cfg(test)]
 use async_openai::types::chat::{
     ChatChoice, ChatCompletionResponseMessage, CompletionUsage, CreateChatCompletionResponse,
@@ -45,7 +46,7 @@ use runtime_status::{RuntimeStatus, unavailable_model_message};
 use tracing::{Instrument, Level};
 
 use async_trait::async_trait;
-use llms::chat::Chat;
+use llms::chat::{Chat, endpoint_failure_message};
 use model_capabilities::{Capability, CapabilityStore, require};
 use runtime_rate_control::RateController;
 
@@ -102,6 +103,9 @@ pub struct Ai {
     /// load, or has not finished loading, is never inserted there, so without its status a lookup
     /// miss reads as "no such model".
     model_status: Arc<RuntimeStatus>,
+    /// Under zero retention a model error's text, which can quote the prompt, is returned to the
+    /// caller and not logged.
+    zero_data_retention: bool,
     // store a pointer to use for Hash/Eq since UDTF impls require this trait bound but we cannot feasibly make `RwLock<ChatModelStore>` implement them.
     ptr: u64,
 }
@@ -142,8 +146,16 @@ impl Ai {
             capabilities,
             rate_controllers,
             model_status,
+            zero_data_retention: false,
             ptr,
         }
+    }
+
+    /// Log no model error's text, as `runtime.zero_data_retention: enabled` requires.
+    #[must_use]
+    pub fn with_zero_data_retention(mut self, zero_data_retention: bool) -> Self {
+        self.zero_data_retention = zero_data_retention;
+        self
     }
 
     /// Why each configured model that cannot serve is absent from the model store, ordered by
@@ -501,6 +513,7 @@ impl Ai {
 
         // Clone model_name once outside the iterator to avoid repeated allocations
         let model_name_str = model_name.to_string();
+        let zero_data_retention = self.zero_data_retention;
 
         let ctx = RequestContext::current(AsyncMarker::new().await);
         let results: Result<Vec<(usize, Option<String>)>, DataFusionError> = stream::iter(messages)
@@ -539,8 +552,19 @@ impl Ai {
                                 Ok(None)
                             }
                             Err(e) => {
-                                tracing::error!("AI model error for row {}: {}", row_index, e);
-                                Err(DataFusionError::External(e))
+                                if zero_data_retention {
+                                    tracing::error!(
+                                        "AI model error for row {row_index}. runtime.zero_data_retention is enabled, so the error is returned to the caller and not logged."
+                                    );
+                                } else {
+                                    tracing::error!("AI model error for row {}: {}", row_index, e);
+                                }
+                                let endpoint_failure = e
+                                    .downcast_ref::<OpenAIError>()
+                                    .and_then(|e| endpoint_failure_message(&model_name_str, e));
+                                Err(DataFusionError::External(
+                                    endpoint_failure.map_or(e, Into::into),
+                                ))
                             }
                         }
                     } else {

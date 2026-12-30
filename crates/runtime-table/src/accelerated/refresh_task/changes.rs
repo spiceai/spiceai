@@ -18,7 +18,7 @@ mod policy;
 mod snapshot;
 
 use super::DatasetMetricLabels;
-use super::RefreshTask;
+use super::{RefreshOutcome, RefreshTask};
 use crate::accelerated::refresh::Refresh;
 use crate::accelerated::refresh_completion::RefreshCompletion;
 use arrow::array::RecordBatch;
@@ -1230,7 +1230,11 @@ impl RefreshTask {
             context.dataset_name,
         );
 
-        if let Err(e) = self.run(refresh).await {
+        let outcome = self.run(refresh).await;
+        if matches!(outcome, Ok(RefreshOutcome::Interrupted)) {
+            return false;
+        }
+        if let Err(e) = outcome {
             let error_message = format!(
                 "Failed to rebuild the acceleration for {} from the source after its change history became unavailable: {e}",
                 context.dataset_name,
@@ -1266,7 +1270,9 @@ impl RefreshTask {
         }
         let mut refresh = context.refresh.read().await.clone();
         refresh.mode = RefreshMode::Full;
-        if let Err(e) = self.run(refresh).await {
+        let outcome = self.run(refresh).await;
+        let interrupted = matches!(outcome, Ok(RefreshOutcome::Interrupted));
+        if let Err(e) = outcome {
             tracing::warn!(
                 "Failed to reload the partitions this executor serves for dataset {}, so it does not report them loaded and keeps streaming changes: {e}",
                 context.dataset_name,
@@ -1283,6 +1289,9 @@ impl RefreshTask {
                 "Failed to invalidate cached query plans and search results for dataset {} after reloading its partitions, so they may reflect the previous partitions until they expire: {e}",
                 context.dataset_name
             );
+        }
+        if interrupted {
+            return Some(false);
         }
         tracing::info!(
             "Dataset {}: reloaded the partitions this executor serves; resuming change streaming.",
@@ -2353,6 +2362,20 @@ fn handle_stream_error(err: &cdc::StreamError, dataset_name: &TableReference) ->
 
     tracing::error!("Changes stream error for {dataset_name}: {err}");
     StreamErrorType::Fatal
+}
+
+/// `DynamoDB` Streams advances its in-memory shard iterator when `GetRecords`
+/// returns. A conversion failure arrives as [`cdc::StreamError::Connector`];
+/// reading on would apply a later batch and persist a checkpoint past the
+/// failed record. Other connectors keep the existing continue-on-error path.
+fn is_unrecoverable_dynamodb_stream_error(err: &cdc::StreamError) -> bool {
+    matches!(
+        err,
+        cdc::StreamError::Connector {
+            connector: "DynamoDB",
+            ..
+        }
+    )
 }
 
 #[cfg(test)]
@@ -5707,6 +5730,106 @@ mod tests {
         );
     }
 
+    fn dynamodb_conversion_stream_error() -> CdcStreamError {
+        CdcStreamError::Connector {
+            connector: "DynamoDB",
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "DynamoDB attribute 'qty' has the number 12.345, which does not fit its column type Int64",
+            )),
+        }
+    }
+
+    #[test]
+    fn dynamodb_connector_errors_are_unrecoverable_stream_errors() {
+        assert!(is_unrecoverable_dynamodb_stream_error(
+            &dynamodb_conversion_stream_error()
+        ));
+        assert!(!is_unrecoverable_dynamodb_stream_error(
+            &CdcStreamError::Connector {
+                connector: "MongoDB",
+                source: Box::new(std::io::Error::other(
+                    "synthetic mongodb conversion failure"
+                )),
+            }
+        ));
+        assert!(!is_unrecoverable_dynamodb_stream_error(
+            &CdcStreamError::Arrow("synthetic test failure".into())
+        ));
+        assert!(!is_unrecoverable_dynamodb_stream_error(
+            &CdcStreamError::Index("synthetic index failure".into())
+        ));
+    }
+
+    /// A `DynamoDB` Streams conversion failure must not be read past: the next
+    /// poll (even empty) carries a checkpoint beyond the failed record.
+    #[tokio::test]
+    async fn a_dynamodb_connector_error_stops_the_changes_stream_before_later_checkpoints() {
+        let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
+        let log = CommitLog::new();
+        let stream = make_changes_stream(vec![
+            Ok(make_tracked_envelope(1, Arc::clone(&log), false)),
+            Err(dynamodb_conversion_stream_error()),
+            // `is_ready: true` would mark the dataset Ready and clear
+            // `error_message` if the consumer kept reading.
+            Ok(make_tracked_envelope(2, Arc::clone(&log), true)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("the consumer stops without failing the refresh task");
+
+        assert_eq!(
+            log.ids().await,
+            vec![1],
+            "nothing after the DynamoDB conversion failure may commit"
+        );
+        let status = task
+            .runtime_status
+            .get_dataset_status(&TableReference::bare("test"))
+            .expect("conversion failure should set dataset status");
+        assert!(
+            status.is_error(),
+            "dataset must remain Error, not Ready, got {status:?}"
+        );
+        let message = status.error_message().unwrap_or_default();
+        assert!(
+            message.contains("'qty'") && message.contains("12.345") && message.contains("Int64"),
+            "Error status must keep the conversion message naming the attribute, value, and column type, got {message:?}"
+        );
+        assert!(
+            !message.is_empty(),
+            "error_message must not be cleared to null"
+        );
+    }
+
+    /// Other connectors keep the existing continue-on-error path.
+    #[tokio::test]
+    async fn a_non_dynamodb_connector_error_still_continues_the_changes_stream() {
+        let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
+        let log = CommitLog::new();
+        let stream = make_changes_stream(vec![
+            Ok(make_tracked_envelope(1, Arc::clone(&log), false)),
+            Err(CdcStreamError::Connector {
+                connector: "MongoDB",
+                source: Box::new(std::io::Error::other(
+                    "synthetic mongodb conversion failure",
+                )),
+            }),
+            Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("start_changes_stream should not propagate stream errors");
+
+        assert_eq!(
+            log.ids().await,
+            vec![1, 2],
+            "non-DynamoDB connector errors keep the existing continue-on-error path"
+        );
+    }
+
     /// Succeeds for the first `allow` writes, then fails. Used to let a listing
     /// rebuild overwrite land and then fail a later CDC upsert in the same run.
     #[derive(Debug)]
@@ -6794,6 +6917,58 @@ mod tests {
             "a rebuild must be timed as one full refresh of '{dataset}', or a changes-mode \
              dataset re-reads its whole source with nothing to show for it"
         );
+    }
+
+    /// A source whose plan builds, and which fails as its row is read.
+    fn unreadable_source() -> Arc<dyn TableProvider> {
+        use datafusion::prelude::{col, lit};
+        let row = MemTable::try_new(
+            Arc::new(create_test_data_schema()),
+            vec![vec![id_name_batch(&[1], &["a"])]],
+        )
+        .expect("source mem table");
+        let plan = SessionContext::new()
+            .read_table(Arc::new(row))
+            .expect("source reads")
+            .select(vec![
+                (lit(1) / (col("id") - lit(1))).alias("id"),
+                col("name"),
+            ])
+            .expect("source projects")
+            .into_unoptimized_plan();
+        Arc::new(datafusion::datasource::ViewTable::new(plan, None))
+    }
+
+    /// The changes after a lost history are acknowledged only once the acceleration
+    /// was rebuilt, or the rows the source can no longer supply are lost.
+    #[tokio::test]
+    async fn a_rebuild_that_fails_during_shutdown_acknowledges_nothing() {
+        for shutdown in [true, false] {
+            let task = make_refresh_task_with_source(
+                "rebuild_during_shutdown",
+                unreadable_source(),
+                make_mem_table() as Arc<dyn TableProvider>,
+            );
+            if shutdown {
+                task.runtime_status.mark_shutdown();
+            }
+            let log = CommitLog::new();
+            let schema = Arc::new(create_test_data_schema());
+            let lost =
+                cdc::build_history_unavailable_envelope(&schema).expect("rebuild signal builds");
+            let next = make_tracked_envelope(1, Arc::clone(&log), true);
+            let loaded = Arc::new(AtomicBool::new(false));
+            run_changes_stream(
+                &task,
+                make_changes_stream(vec![Ok(lost), Ok(next)]),
+                None,
+                Arc::clone(&loaded),
+            )
+            .await
+            .expect("the consumer stops without failing the refresh task");
+            assert_eq!(log.ids().await, Vec::<i32>::new(), "shutdown: {shutdown}");
+            assert!(!loaded.load(AtomicOrdering::SeqCst), "shutdown: {shutdown}");
+        }
     }
 
     /// Coverage for a `refresh_sql` dataset, whose accelerator is created with
@@ -8464,6 +8639,51 @@ mod tests {
             "each envelope builds once"
         );
         assert_eq!(log.ids().await, vec![1, 2, 3, 4]);
+    }
+
+    /// An executor whose reload fails as it shuts down must not report its partitions
+    /// loaded: the scheduler would route queries to rows it does not have.
+    #[tokio::test]
+    async fn a_reload_that_fails_during_shutdown_does_not_report_its_partitions_loaded() {
+        for shutdown in [true, false] {
+            let task = make_refresh_task_with_source(
+                "reload_during_shutdown",
+                unreadable_source(),
+                make_mem_table() as Arc<dyn TableProvider>,
+            );
+            if shutdown {
+                task.runtime_status.mark_shutdown();
+            }
+            let (trigger, requests) = tokio::sync::mpsc::channel(8);
+            *task.reload_requests.lock() = Some(requests);
+            let completion = RefreshCompletion::new();
+            let id = completion.issue();
+            let waiter = completion.waiter_for(id);
+            trigger.send(id).await.expect("the reload is requested");
+            let (_changes, source) =
+                tokio::sync::mpsc::channel::<Result<ChangeEnvelope, cdc::StreamError>>(1);
+            let running = tokio::spawn(async move {
+                task.start_changes_stream(
+                    Arc::new(RwLock::new(Refresh {
+                        mode: RefreshMode::Changes,
+                        ..Refresh::default().with_retry(false, None)
+                    })),
+                    tokio_stream::wrappers::ReceiverStream::new(source).boxed(),
+                    None,
+                    Some(completion),
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .await
+            });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+                    .await
+                    .expect("the reload is answered"),
+                crate::accelerated::refresh_completion::RefreshCompletionOutcome::TerminalFailure,
+                "shutdown: {shutdown}"
+            );
+            running.abort();
+        }
     }
 
     /// A partition update on a cluster executor reloads the partitions a change

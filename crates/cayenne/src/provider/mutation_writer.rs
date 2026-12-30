@@ -1437,7 +1437,7 @@ impl<'a> AppendMutationWriter<'a> {
             context: Arc::clone(self.context),
             _write_guard: write_guard,
             _held_write_lock: super::write_lock_held::held_guard(),
-            _checkpoint_guard: Some(checkpoint_guard),
+            _checkpoint_guard: checkpoint_guard,
             snapshot_id,
             rows,
             stats,
@@ -1958,6 +1958,8 @@ impl<'a> AppendMutationWriter<'a> {
                 )
                 .await?
             {
+                #[cfg(test)]
+                self.table.run_test_post_inline_commit_hook().await;
                 let stats_acc = pending_stats.finish(buffer.batches()).await?;
 
                 // Net live-row delta: inlined inserts minus rows superseded by
@@ -2117,6 +2119,14 @@ impl<'a> AppendMutationWriter<'a> {
             self.table.mark_staging_may_have_files(&staging_snapshot_id);
         }
 
+        // The caller holds the write lock, so the table stays empty or not.
+        let policy = if super::sink::appends_a_refresh(self.task_context)
+            && matches!(self.table.holds_rows().await, Ok(true))
+        {
+            crate::provider::delta_encoding::WritePolicy::REFRESH_APPEND
+        } else {
+            crate::provider::delta_encoding::WritePolicy::DELTA
+        };
         let write_start = Instant::now();
         let (rows, writer_ops, stats_acc) = match self
             .table
@@ -2126,7 +2136,7 @@ impl<'a> AppendMutationWriter<'a> {
                 &staging_snapshot_id,
                 self.task_context.session_config().target_partitions(),
                 estimated_bytes,
-                crate::provider::delta_encoding::WritePolicy::DELTA,
+                policy,
             )
             .await
         {

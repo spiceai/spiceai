@@ -540,7 +540,8 @@ impl RuntimeBuilder {
             query_footer_cache_mb,
         );
 
-        let caching = Runtime::init_caching(Some(&spicepod_rt.caching));
+        let caching =
+            Runtime::init_caching(Some(&spicepod_rt.caching), spicepod_rt.zero_data_retention);
         // Invalid `warmup` + `cache_key_type: sql` is rejected when the spicepod
         // deserializes (`validate_sql_results_warmup_config`), so `spiced` never
         // reaches build with that combination. Programmatic `AppBuilder::with_sql_cache`
@@ -867,6 +868,7 @@ impl RuntimeBuilder {
                 .params
                 .get(CAYENNE_VNEXT_PARAM)
                 .is_some_and(|value| value == "enabled"),
+            zero_data_retention: spicepod_rt.zero_data_retention,
         };
 
         if let (Some(state), Some(check)) = (spicepod_rt.state.clone(), state_location_check) {
@@ -1316,9 +1318,10 @@ pub fn streams_cdc_changes(app: Option<&Arc<app::App>>) -> bool {
     })
 }
 
-/// Whether any dataset in `app` ingests OpenTelemetry logs or traces (`from: otlp:logs` or
-/// `from: otlp:traces`): many small concurrent appends, whose writes must keep running
-/// promptly while analytical queries take the CPU they leave.
+/// Whether any dataset in `app` ingests OpenTelemetry logs, traces or profiles
+/// (`from: otlp:logs`, `from: otlp:traces` or `from: otlp:profiles`): many small concurrent
+/// appends, whose writes must keep running promptly while analytical queries take the CPU
+/// they leave.
 #[must_use]
 pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
     use crate::otlp_datasets::{OtlpSignal, dataset_signal};
@@ -1326,7 +1329,7 @@ pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
         app.datasets.iter().any(|dataset| {
             matches!(
                 dataset_signal(dataset),
-                Some(OtlpSignal::Logs | OtlpSignal::Traces)
+                Some(OtlpSignal::Logs | OtlpSignal::Traces | OtlpSignal::Profiles)
             )
         })
     })
@@ -2573,7 +2576,7 @@ mod test {
             cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
         };
 
-        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces", "otlp:profiles"] {
             let unset = workload_for(from, None);
             assert!(
                 !unset.uses_cdc_tier() && unset.needs_compaction(),
@@ -2680,7 +2683,7 @@ mod test {
     }
 
     #[test]
-    fn ingests_otlp_records_detects_logs_and_traces_datasets() {
+    fn ingests_otlp_records_detects_logs_traces_and_profiles_datasets() {
         use spicepod::param::Params;
 
         assert!(!ingests_otlp_records(None));
@@ -2707,7 +2710,7 @@ mod test {
             vec![retired],
             vec![]
         ))));
-        for from in ["otlp:logs", "otlp:traces"] {
+        for from in ["otlp:logs", "otlp:traces", "otlp:profiles"] {
             assert!(
                 ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
                 "{from}"

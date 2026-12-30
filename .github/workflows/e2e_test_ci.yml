@@ -104,7 +104,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # paths-filter needs the entire merge base and trees, but no file contents.
           fetch-depth: 0
+          sparse-checkout: .github/actions/check-code-changes
       - name: Check for code changes
         id: check
         uses: $/.github/actions/check-code-changes
@@ -130,7 +132,7 @@ jobs:
       # branch is normally a commit a `merge_group` run of this workflow already built and
       # passed, with the same workflow file. Running the merge-queue jobs on it again
       # repeats their answer and holds a second set of runners for it. A push is spared
-      # them only when such a run is found and both of its builds succeeded, so a run
+      # them only when such a run is found and all three builds succeeded, so a run
       # that skipped its tests for want of code changes does not count; a commit that
       # reached the branch another way (an administrator merge, a direct push) runs them
       # all. The push-only jobs and the build, which saves trunk's Rust cache and serves
@@ -162,8 +164,10 @@ jobs:
                 filter: 'latest',
                 per_page: 100,
               });
-              const builds = jobs.filter((job) => /^Build .* binaries$/.test(job.name));
-              if (builds.length > 0 && builds.every((job) => job.conclusion === 'success')) {
+              // A queue run has skipped push-only builds as well. Require all three
+              // producers, including on runs from before the two Linux jobs split.
+              const builds = jobs.filter((job) => /^Build .* binaries$/.test(job.name) && job.conclusion !== 'skipped');
+              if (builds.length === 3 && builds.every((job) => job.conclusion === 'success')) {
                 core.notice(`Merge-queue run ${run.html_url} already built and passed ${context.sha}, so the jobs that run in the merge queue are skipped on this push.`);
                 return 'true';
               }
@@ -217,25 +221,28 @@ jobs:
   #
   # On Linux the spice CLI is built in its own job, beside spiced rather than after it:
   # its dependencies compile with features of their own, which took 4-5 minutes after
-  # spiced finished, and every Linux test job waited for them. The two jobs upload
+  # spiced finished, and every Linux test job waited for them. Push and dispatch runs upload
   # `build_linux_x86_64` (spiced) and `build_linux_x86_64_cli` (spice); a test job
   # downloads both with the pattern `build_linux_x86_64*`.
+  # The queue passes binaries through RustFS. Only the queue copies of the Linux
+  # build jobs need OIDC. Sharing the steps keeps the same builds on pushes and
+  # dispatches without giving those builds a token on trunk.
   build_linux:
     name: Build Linux x64 binaries
     runs-on: spiceai-dev-runners
     environment: ci
     needs: check_changes
-    if: ${{ needs.check_changes.outputs.relevant_changes == 'true' }}
+    if: github.event_name != 'merge_group' && needs.check_changes.outputs.relevant_changes == 'true'
     # A backstop above the compile step's own bound below, leaving room for the artifact
     # upload and the post steps, including rust-cache's save on a trunk push.
     timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 260 || 200 }}
-    env:
+    env: &linux_build_env
       # `http-functions` for test/spicescript/secret-redaction.yaml, which registers
       # remote functions. `snapshots` for test/spicescript/snapshots-disabled.yaml, so
       # it covers the build that carries acceleration snapshots (the `-data` release).
       E2E_SPICED_FEATURES: 'tpc-extension,models,http-functions,snapshots'
 
-    steps:
+    steps: &build_linux
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -270,8 +277,8 @@ jobs:
       # the workspace crates a commit changes and everything built on them, which no cache
       # can serve: in a `merge_group` run with sccache, 98.6% of cacheable compiles hit and
       # `spiced` still took 57 min, against 54 min the same day with rust-cache alone. The
-      # cache needs RustFS credentials, so an OIDC token (`id-token: write`) in the job
-      # that runs every dependency's build script, and it bought no time for that.
+      # queue job exchanges OIDC for RustFS credentials only after compilation.
+      # Keep the request credentials out of the build scripts and installed tools.
       - name: Build spiced and spice CLI
         # 65 minutes was the slowest this build had taken across ten successful `merge_group`
         # runs when the bound was set; on 2026-08-28 that worst case moved. Four consecutive
@@ -307,10 +314,10 @@ jobs:
           features: ${{ env.E2E_SPICED_FEATURES }}
           # Built in `build_linux_cli`, beside this job (see above).
           build_cli: 'false'
-          upload_artifact: 'true'
+          upload_artifact: ${{ github.event_name != 'merge_group' }}
           artifact_name: build_linux_x86_64
           # This run's test jobs use the binaries, and so does trunk_tests.yml,
-          # which runs every 12 hours and tests the merge queue's build of trunk
+          # which runs every 12 hours and tests the push build of trunk
           # HEAD rather than building it again. Three days covers a missed or
           # late run; at the repository's 30-day default each run kept its two
           # builds (~600 MiB) stored for a month.
@@ -342,6 +349,7 @@ jobs:
           MISTRALRS_METAL_PRECOMPILE: 0
         run: |
           set -euo pipefail
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export HOME="${RUNNER_TEMP:?}/make-install-home"
@@ -355,16 +363,39 @@ jobs:
           fi
           "$HOME/.spice/bin/spiced" --version
 
+      - name: Pass spiced to the Linux tests
+        if: github.event_name == 'merge_group'
+        id: publish
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: put
+          binaries: spiced
+          minio-endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+
+  queue_linux:
+    name: Build Linux x64 (queue) binaries
+    runs-on: spiceai-dev-runners
+    environment: secret-free
+    needs: check_changes
+    if: github.event_name == 'merge_group' && needs.check_changes.outputs.relevant_changes == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 200
+    outputs:
+      spiced: ${{ steps.publish.outputs.spiced }}
+    env: *linux_build_env
+    steps: *build_linux
+
   # The spice CLI for the Linux test jobs, built beside `build_linux` (see the note
   # above it). Its own rust-cache entry, saved by trunk pushes like the spiced one, holds
-  # the dependencies the CLI compiles with its own features. No `permissions:` block, so
-  # no OIDC token: this job runs every dependency's build script too.
+  # the dependencies the CLI compiles with its own features.
   build_linux_cli:
     name: Build Linux x64 CLI binaries
     runs-on: spiceai-dev-runners
     environment: ci
     needs: check_changes
-    if: ${{ needs.check_changes.outputs.relevant_changes == 'true' }}
+    if: github.event_name != 'merge_group' && needs.check_changes.outputs.relevant_changes == 'true'
     # It stays off the critical path while it finishes before `build_linux`, which
     # takes 45 minutes or more. The bounds are `build_linux`'s: this job runs beside it,
     # so they add no time a wedge could hold the queue, and a tighter one could fail a
@@ -372,7 +403,7 @@ jobs:
     # trunk push gets the longer bound for the reason `build_linux` gives: it is the only
     # run that saves this job's rust-cache entry, and only when it finishes.
     timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 260 || 200 }}
-    steps:
+    steps: &build_linux_cli
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -420,6 +451,7 @@ jobs:
           CARGO_NET_GIT_FETCH_WITH_CLI: true
         run: |
           set -euo pipefail
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export HOME="${RUNNER_TEMP:?}/make-install-home"
@@ -431,6 +463,7 @@ jobs:
           "$RUNNER_TEMP/cli/spice" version
 
       - name: Upload the spice CLI
+        if: github.event_name != 'merge_group'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build_linux_x86_64_cli
@@ -438,6 +471,29 @@ jobs:
           if-no-files-found: error
           # As `build_linux_x86_64`, which trunk_tests.yml reads with it.
           retention-days: 3
+
+      - name: Pass spice to the Linux tests
+        if: github.event_name == 'merge_group'
+        id: publish
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: put
+          binaries: spice
+          minio-endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+
+  queue_linux_cli:
+    name: Build Linux x64 CLI (queue) binaries
+    runs-on: spiceai-dev-runners
+    environment: secret-free
+    needs: check_changes
+    if: github.event_name == 'merge_group' && needs.check_changes.outputs.relevant_changes == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 200
+    outputs:
+      spice: ${{ steps.publish.outputs.spice }}
+    steps: *build_linux_cli
 
   build_macos:
     name: Build macOS aarch64 (Apple Silicon) binaries
@@ -456,11 +512,19 @@ jobs:
     # No `permissions:` block, so the workflow's `contents: read`: this job runs every
     # dependency's build script, so it holds no OIDC token (`id-token: write`). The macOS
     # model tests, which exchange one for OpenAI access, run in `test_macos`.
+    outputs:
+      spiced: ${{ steps.publish.outputs.spiced }}
+      spice: ${{ steps.publish.outputs.spice }}
+      testoperator: ${{ steps.publish.outputs.testoperator }}
     env:
       HAS_SPICEIO_SECRET: ${{ secrets.SMB_PASSWORD != '' }}
       E2E_SPICED_FEATURES: 'tpc-extension,models,http-functions,metal'
 
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -477,18 +541,18 @@ jobs:
       # `~/.cargo/bin` when it restored — the rustup proxies (`cargo`, `rustc`,
       # `rustup`) included. A trunk push saving the cache therefore pulls `cargo` out
       # from under whatever job a sibling instance on the same Mac is running, which
-      # then fails `cargo: command not found` (exit 127) mid-build. Nothing is lost by
-      # skipping it: `~/.cargo` and `target/` persist on those hosts and sccache serves
-      # the compile, while the restore of this multi-GB cache spends up to ten minutes
-      # before it lands or gives up.
+      # then fails `cargo: command not found` (exit 127) mid-build. setup-rust now gives
+      # each job there its own CARGO_HOME, so that race is gone, but the restore of this
+      # multi-GB cache spends up to ten minutes before it lands or gives up, while
+      # sccache serves the compile.
 
       - name: Install Protoc
         uses: $/.github/actions/install-protoc
 
       - name: Set up spiceio
-        if: env.HAS_SPICEIO_SECRET == 'true'
+        if: env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -496,9 +560,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -514,7 +576,7 @@ jobs:
         with:
           features: ${{ env.E2E_SPICED_FEATURES }}
           build_cli: 'true'
-          upload_artifact: 'true'
+          upload_artifact: ${{ github.event_name != 'merge_group' }}
           artifact_name: build_darwin_aarch64
           artifact_retention_days: '1'
           spiceio_endpoint: ${{ steps.setup-spiceio.outputs.endpoint }}
@@ -567,6 +629,7 @@ jobs:
       # this job holds no OIDC token, while `test_macos` holds OpenAI's, and a build runs
       # every dependency's build script. The same profile and target directory as spiced,
       # so it reuses the dependencies that build just compiled.
+      # This also supplies the merge queue's all-features link check for testoperator.
       - name: Build testoperator (macOS)
         id: build-testoperator
         timeout-minutes: 30
@@ -575,11 +638,12 @@ jobs:
           CARGO_INCREMENTAL: 0
           CARGO_NET_GIT_FETCH_WITH_CLI: true
         run: |
-          cargo build --locked --release -p testoperator
+          cargo build --locked --release -p testoperator --all-features
           mkdir -p "$RUNNER_TEMP/spicescript-bin"
           cp "$CARGO_TARGET_DIR/release/testoperator" "$RUNNER_TEMP/spicescript-bin/testoperator"
 
       - name: Upload testoperator
+        if: github.event_name != 'merge_group'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: testoperator_darwin_aarch64
@@ -607,6 +671,44 @@ jobs:
           name: spiceio-e2e-build-logs
           path: ${{ runner.temp }}/spiceio.log
           if-no-files-found: ignore
+
+      # The pinned setup action always downloads into spiceio-bin. Keep the
+      # cache proxy's files separate since gh refuses to overwrite its assets.
+      - name: Move the stopped cache proxy aside
+        if: github.event_name == 'merge_group' && steps.setup-spiceio.outputs.pid != ''
+        run: mv "$RUNNER_TEMP/spiceio-bin" "$RUNNER_TEMP/spiceio-cache-bin"
+
+      # Separate from sccache. A second host must see the data as soon as PUT succeeds.
+      - &transfer-proxy
+        name: Start SpiceIO with synchronous writes
+        id: transfer-proxy
+        if: github.event_name == 'merge_group' && github.ref != 'refs/heads/trunk'
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
+        with:
+          smb-url: smb://runner@192.168.3.148/ai_platform_dev
+          smb-pass: ${{ secrets.SMB_PASSWORD }}
+          token: ${{ github.token }}
+          bucket: artifacts
+          write-back: 'false'
+          spill-dir: 'off'
+          instance-id: e2e-${{ github.run_id }}-${{ github.job }}
+          machine: ${{ runner.name }}
+
+      - name: Pass the macOS binaries to the smoke tests
+        id: publish
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: put
+          binaries: spiced spice testoperator
+          spiceio-endpoint: ${{ steps.transfer-proxy.outputs.endpoint }}
+
+      - &stop-transfer-proxy
+        name: Stop the transfer proxy
+        if: always() && steps.transfer-proxy.outputs.pid != ''
+        env:
+          PROXY_PID: ${{ steps.transfer-proxy.outputs.pid }}
+        run: kill "$PROXY_PID" || echo "::warning::The SpiceIO transfer process was already gone"
 
   test-bigquery:
     # Holds the BigQuery workload identity federation settings (`BIGQUERY_*` secrets).
@@ -673,7 +775,8 @@ jobs:
         run: |
           set -euo pipefail
           python -m venv "$BIGQUERY_GATE_VENV"
-          "$BIGQUERY_GATE_VENV/bin/python" -m pip install google-cloud-bigquery==3.38.0
+          # Every package at the version and hashes .github/requirements/bigquery_gate.txt pins.
+          "$BIGQUERY_GATE_VENV/bin/python" -m pip install --require-hashes --only-binary=:all: -r .github/requirements/bigquery_gate.txt
 
       - name: Validate the BigQuery corpus harness
         run: '"$BIGQUERY_GATE_VENV/bin/python" test/scripts/bigquery_corpus.py --self-test'
@@ -694,7 +797,7 @@ jobs:
           exit "$failed"
 
       - name: Upload BigQuery test evidence
-        if: ${{ always() && steps.test_env.outcome == 'success' }}
+        if: ${{ github.event_name != 'merge_group' && always() && steps.test_env.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bigquery-regression-evidence
@@ -747,9 +850,15 @@ jobs:
     needs:
       - build_linux
       - build_linux_cli
+      - queue_linux
+      - queue_linux_cli
       - setup-model-matrix
       - check_changes
-    if: ${{ needs.setup-model-matrix.outputs.matrix != '[]' && needs.check_changes.outputs.merge_queue_passed != 'true' }}
+    if: >-
+      ${{ !cancelled() && !failure() &&
+      ((needs.build_linux.result == 'success' && needs.build_linux_cli.result == 'success') ||
+       (needs.queue_linux.result == 'success' && needs.queue_linux_cli.result == 'success')) &&
+      (needs.setup-model-matrix.outputs.matrix != '[]' && needs.check_changes.outputs.merge_queue_passed != 'true') }}
     # Holds the OpenAI workload identity federation IDs (`OPENAI_*` secrets).
     environment: ci
     permissions:
@@ -770,12 +879,27 @@ jobs:
       matrix:
         target: ${{ fromJson(needs.setup-model-matrix.outputs.matrix) }}
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
 
+      - name: Get the Linux build from RustFS
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: get
+          binaries: spiced spice
+          minio-endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          spiced: ${{ needs.queue_linux.outputs.spiced }}
+          spice: ${{ needs.queue_linux_cli.outputs.spice }}
+
       - name: download artifacts - build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
+        if: github.event_name != 'merge_group'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}*
@@ -877,12 +1001,31 @@ jobs:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
 
+      - *transfer-proxy
+
+      - name: Get the macOS binaries from SpiceIO
+        id: queue-binaries
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: get
+          binaries: spiced spice testoperator
+          spiceio-endpoint: ${{ steps.transfer-proxy.outputs.endpoint }}
+          spiced: ${{ needs.build_macos.outputs.spiced }}
+          spice: ${{ needs.build_macos.outputs.spice }}
+          testoperator: ${{ needs.build_macos.outputs.testoperator }}
+
       - name: download artifacts - build_darwin_aarch64
+        if: github.event_name != 'merge_group'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build_darwin_aarch64
@@ -932,6 +1075,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          unset AWS_ENDPOINT_URL
           spice run --http-endpoint "${SPICE_HTTP_ENDPOINT}" --flight-endpoint "${SPICE_FLIGHT_ENDPOINT}" &> spice.log &
 
       - name: 'openai model: wait for Spice runtime to be ready'
@@ -1071,6 +1215,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          unset AWS_ENDPOINT_URL
           spice run --http-endpoint "${SPICE_HTTP_ENDPOINT}" --flight-endpoint "${SPICE_FLIGHT_ENDPOINT}" &> spice.log &
 
       - name: 'huggingface model: wait for Spice runtime to be ready'
@@ -1109,12 +1254,17 @@ jobs:
       # runs on Linux, in `test_spicescript`. They run whatever the model tests did.
       # Built by `build_macos`, which holds no credentials (see its build step).
       - name: 'spicescript: download'
-        id: spicescript
-        if: ${{ !cancelled() && steps.install-spice.outcome == 'success' }}
+        id: download-testoperator
+        if: ${{ !cancelled() && github.event_name != 'merge_group' && steps.install-spice.outcome == 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: testoperator_darwin_aarch64
           path: ${{ runner.temp }}/spicescript-bin
+
+      - name: Check the macOS script runner
+        id: spicescript
+        if: ${{ !cancelled() && steps.install-spice.outcome == 'success' && (steps.queue-binaries.outcome == 'success' || steps.download-testoperator.outcome == 'success') }}
+        run: test -s "$RUNNER_TEMP/spicescript-bin/testoperator"
 
       # Several runner instances share each host; spicescript binds free ports and keeps
       # its work under this job's temporary directory.
@@ -1155,7 +1305,7 @@ jobs:
       # Not `spicescript-results-*`: update_durations.py reads those for the Linux
       # shards' durations.
       - name: 'spicescript: upload script results'
-        if: ${{ !cancelled() && steps.spicescript.outcome == 'success' }}
+        if: ${{ github.event_name != 'merge_group' && !cancelled() && steps.spicescript.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spicescript-macos-results
@@ -1164,13 +1314,26 @@ jobs:
           retention-days: 30
 
       - name: 'spicescript: upload captured logs'
-        if: failure()
+        if: ${{ github.event_name != 'merge_group' && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spicescript-macos-logs
           path: ${{ runner.temp }}/spicescript-logs
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Remove the macOS binaries after a successful test
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: delete
+          binaries: spiced spice testoperator
+          spiceio-endpoint: ${{ steps.transfer-proxy.outputs.endpoint }}
+          spiced: ${{ needs.build_macos.outputs.spiced }}
+          spice: ${{ needs.build_macos.outputs.spice }}
+          testoperator: ${{ needs.build_macos.outputs.testoperator }}
+
+      - *stop-transfer-proxy
 
   test_quickstart_dremio:
     environment: secret-free
@@ -1190,6 +1353,10 @@ jobs:
         target: ${{ fromJson(needs.setup-matrix.outputs.matrix) }}
 
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: download artifacts - build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
@@ -1276,6 +1443,10 @@ jobs:
         target: ${{ fromJson(needs.setup-matrix.outputs.matrix) }}
 
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: download artifacts - build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
@@ -1342,21 +1513,32 @@ jobs:
     # owned by other uids and to start `spiced` as them, so they run here against the
     # Linux build rather than in `bin/spiced/tests`. See test/cloud-connect/README.md.
     runs-on: spiceai-dev-runners
+    if: github.event_name != 'merge_group'
     needs:
       - build_linux
-    # Reads the repository and the build artifact; no credentials.
+    # The queue copy below also needs OIDC for the RustFS download.
     permissions:
       contents: read
     # Ten `spiced` starts, each stopped as soon as it shows the outcome; a start that
     # never shows one is cut by the script after two minutes.
     timeout-minutes: 30
-    steps:
+    steps: &test_cloud_connect_state_dir
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 1
 
+      - name: Get the Linux build from RustFS
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: get
+          binaries: spiced
+          minio-endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          spiced: ${{ env.QUEUE_SPICED }}
+
       - name: download artifacts - build_linux_x86_64
+        if: github.event_name != 'merge_group'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build_linux_x86_64
@@ -1365,7 +1547,22 @@ jobs:
       - name: Run the state-directory cases as root
         # The script works in its own temporary directory, binds `spiced` to ephemeral
         # ports, and removes everything it created when it exits.
-        run: sudo bash test/cloud-connect/state-dir.sh "$GITHUB_WORKSPACE/build/spiced"
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+          sudo bash test/cloud-connect/state-dir.sh "$GITHUB_WORKSPACE/build/spiced"
+
+  queue_cloud_connect:
+    name: 'Cloud Connect: state directory (queue)'
+    runs-on: spiceai-dev-runners
+    environment: secret-free
+    needs: queue_linux
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 30
+    env:
+      QUEUE_SPICED: ${{ needs.queue_linux.outputs.spiced }}
+    steps: *test_cloud_connect_state_dir
 
   test_cold_start_unkeyed_append:
     environment: ci
@@ -1373,7 +1570,11 @@ jobs:
     # The nightly `testoperator run cold-start` workflow times every acceleration shape
     # against the previous release; this is its timing-free bound, cheap enough for the
     # merge queue. A load into an empty table must not trigger a full compaction.
-    if: github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
+    if: >-
+      ${{ !cancelled() && !failure() &&
+      ((needs.build_linux.result == 'success' && needs.build_linux_cli.result == 'success') ||
+       (needs.queue_linux.result == 'success' && needs.queue_linux_cli.result == 'success')) &&
+      (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') }}
     runs-on: spiceai-dev-runners
     permissions:
       contents: read
@@ -1381,11 +1582,24 @@ jobs:
     needs:
       - build_linux
       - build_linux_cli
+      - queue_linux
+      - queue_linux_cli
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Get the Linux build from RustFS
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: get
+          binaries: spiced spice
+          minio-endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          spiced: ${{ needs.queue_linux.outputs.spiced }}
+          spice: ${{ needs.queue_linux_cli.outputs.spice }}
+
       - name: download artifacts - build_linux_x86_64
+        if: github.event_name != 'merge_group'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: build_linux_x86_64*
@@ -1414,17 +1628,23 @@ jobs:
           minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
+      # This job only reads the fixture (the Delta source; the acceleration is local), so it reads
+      # trunk's copy, which only trunk writes: a merge-queue ref is new for every entry, and no
+      # run seeds a copy of its own for it.
+      - name: Prepare the spicepod
+        run: |
+          mkdir -p cold_start_app
+          cp 'test/spicepods/cold_start/delta_lake-cayenne[file]-append_unkeyed_sorted.yaml' cold_start_app/spicepod.yaml
+
       - name: Check for the fixture
         run: |
           if ! mc stat spice-minio/benchmarks/cold_start/audit_events_3m/_SEEDED >/dev/null 2>&1; then
-            echo "The cold-start fixture is missing from MinIO; run the 'testoperator run cold-start' workflow once to seed it."
+            echo "The cold-start fixture is missing from MinIO; run the 'testoperator run cold-start' workflow on trunk once to seed trunk's copy, which this job reads."
             exit 1
           fi
 
       - name: Start spiced
         run: |
-          mkdir -p cold_start_app
-          cp 'test/spicepods/cold_start/delta_lake-cayenne[file]-append_unkeyed_sorted.yaml' cold_start_app/spicepod.yaml
           cd cold_start_app
           spiced --cpu-cores 2 --metrics 127.0.0.1:9095 &> spice.log &
         env:
@@ -1467,7 +1687,7 @@ jobs:
       - build_linux_cli
       - setup-matrix
       - check_changes
-    if: ${{ needs.check_changes.outputs.merge_queue_passed != 'true' }}
+    if: github.event_name != 'merge_group' && needs.check_changes.outputs.merge_queue_passed != 'true'
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1480,15 +1700,30 @@ jobs:
           - target:
               target_os: 'darwin'
 
-    steps:
+    steps: &gh_connector_quickstart
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: download artifacts - build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
+      - name: Get the Linux build from RustFS
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: get
+          binaries: spiced spice
+          minio-endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          spiced: ${{ env.QUEUE_SPICED }}
+          spice: ${{ env.QUEUE_SPICE }}
+
+      - name: download artifacts - build_linux_x86_64
+        if: github.event_name != 'merge_group'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}*
+          pattern: build_linux_x86_64*
           merge-multiple: true
           path: ./build
 
@@ -1500,6 +1735,7 @@ jobs:
 
       - name: Test GitHub against a local API fixture
         run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           python3 test/github/test_connector.py --spiced "$(command -v spiced)" \
             --artifacts github-fixture-results --repeat 3
 
@@ -1508,22 +1744,44 @@ jobs:
         if: always() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: github-connector-results-${{ matrix.target.target_os }}-${{ matrix.target.target_arch }}
+          name: github-connector-results-linux-x86_64
           path: github-fixture-results/
 
+  queue_gh_connector:
+    name: Test GitHub connector on Linux x64 (queue)
+    runs-on: spiceai-dev-runners
+    environment: secret-free
+    needs: [queue_linux, queue_linux_cli]
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 15
+    env:
+      QUEUE_SPICED: ${{ needs.queue_linux.outputs.spiced }}
+      QUEUE_SPICE: ${{ needs.queue_linux_cli.outputs.spice }}
+    steps: *gh_connector_quickstart
+
   # The live smoke test calls the GitHub API, so it runs here only for a change to the
-  # GitHub connector or its tests; trunk_tests.yml runs it on every run.
+  # GitHub connector or its tests. trunk_tests.yml runs it on every run.
   gh_connector_live:
     name: GitHub connector live
     needs:
       - build_linux
       - build_linux_cli
+      - queue_linux
+      - queue_linux_cli
       - check_changes
-    if: ${{ needs.check_changes.outputs.github_changes == 'true' && needs.check_changes.outputs.merge_queue_passed != 'true' }}
+    if: >-
+      ${{ !cancelled() && !failure() &&
+      ((needs.build_linux.result == 'success' && needs.build_linux_cli.result == 'success') ||
+       (needs.queue_linux.result == 'success' && needs.queue_linux_cli.result == 'success')) &&
+      (needs.check_changes.outputs.github_changes == 'true' && needs.check_changes.outputs.merge_queue_passed != 'true') }}
     uses: ./.github/workflows/integration_github.yml
     with:
       integration: skip
       live_smoke: true
+      spiced: ${{ needs.queue_linux.outputs.spiced }}
+      spice: ${{ needs.queue_linux_cli.outputs.spice }}
     # The most the called jobs may take: GitHub checks every called job against this,
     # including the skipped `build` and `integration`, which take `id-token: write`.
     permissions:
@@ -1590,7 +1848,12 @@ jobs:
   # beside them in `build_spicescript`.
   test_spicescript:
     name: ${{ matrix.name }}
-    needs: [build_linux, build_linux_cli, build_spicescript]
+    needs: [build_linux, build_linux_cli, queue_linux, queue_linux_cli, build_spicescript]
+    if: >-
+      ${{ !cancelled() && !failure() &&
+      ((needs.build_linux.result == 'success' && needs.build_linux_cli.result == 'success') ||
+       (needs.queue_linux.result == 'success' && needs.queue_linux_cli.result == 'success')) &&
+      (needs.build_spicescript.result == 'success') }}
     runs-on: spiceai-dev-runners
     environment: ci
     permissions:
@@ -1687,7 +1950,18 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # spiced from `build_linux`, the spice CLI from `build_linux_cli`.
+      - name: Get the Linux build from RustFS
+        if: github.event_name == 'merge_group'
+        uses: $/.github/actions/queue-binaries
+        with:
+          operation: get
+          binaries: spiced spice
+          minio-endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
+          spiced: ${{ needs.queue_linux.outputs.spiced }}
+          spice: ${{ needs.queue_linux_cli.outputs.spice }}
+
       - name: download artifacts - build_linux_x86_64
+        if: github.event_name != 'merge_group'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: build_linux_x86_64*
@@ -1719,8 +1993,10 @@ jobs:
 
       # Upgrade scripts start on the release their `from:` names and upgrade
       # to this build: spicescript resolves `X.Y.x` against the GitHub releases
-      # and downloads each release it needs into ~/.cache/spicescript, so no
-      # `--from` is passed here. The token is for the releases API's rate limit.
+      # and downloads each release it needs into ~/.cache/spicescript, running it
+      # only once it is verified (tools/spicescript/README.md), so no `--from` is
+      # passed here. The token is for the releases API's rate limit and the
+      # attestation check.
       - name: Run scenario scripts
         if: ${{ !matrix.changed }}
         env:
@@ -1770,10 +2046,9 @@ jobs:
             --log-capture "$RUNNER_TEMP/spicescript-logs" \
             $SCRIPTS
 
-      # Every script's outcome, passes included, from every run: a script's
-      # failure rate across runs is read off these rather than off job logs.
+      # Push and dispatch results supply update_durations.py with script timings.
       - name: Upload script results
-        if: ${{ !cancelled() }}
+        if: ${{ github.event_name != 'merge_group' && !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spicescript-results-${{ strategy.job-index }}
@@ -1784,7 +2059,7 @@ jobs:
       # A directory per script with a failure: the script, what the run
       # printed for it, its source containers' output and its instances' logs.
       - name: Upload captured logs
-        if: failure()
+        if: ${{ github.event_name != 'merge_group' && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spicescript-logs-${{ strategy.job-index }}
@@ -1813,6 +2088,10 @@ jobs:
       - setup-matrix
       - build_linux
       - build_linux_cli
+      - queue_linux
+      - queue_linux_cli
+      - queue_cloud_connect
+      - queue_gh_connector
       - build_macos
       - setup-model-matrix
       - test-bigquery

@@ -169,7 +169,11 @@ fn rewrite_sql_with_type_casts(sql: &str, schema: &SchemaRef) -> String {
     let mut ast = match Parser::parse_sql(&dialect, sql) {
         Ok(ast) => ast,
         Err(e) => {
-            tracing::warn!("Failed to parse SQL for type cast rewriting: {e}");
+            // The parser's error quotes the statement's text, so it is only written below INFO.
+            tracing::warn!(
+                "Failed to parse a prepared statement to cast its parameters; it runs without the casts"
+            );
+            tracing::debug!("The prepared statement did not parse: {e}");
             return sql.to_string();
         }
     };

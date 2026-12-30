@@ -27,8 +27,9 @@ use axum::{
 };
 use csv::Writer;
 use http::StatusCode;
-use runtime_api_types::v1::ModelMetadata;
+use runtime_api_types::v1::{ComponentStatus, ModelMetadata, ModelRouteInfo, ModelRouteTarget};
 use serde::{Deserialize, Serialize};
+use spicepod::component::route::{ModelRoute, RouteStrategy};
 use tokio::sync::RwLock;
 
 use runtime::Runtime;
@@ -192,7 +193,8 @@ pub(crate) async fn get(
     } else {
         HashMap::default()
     };
-    let mut models = match app.read().await.as_ref() {
+    let app = app.read().await.clone();
+    let models = match app.as_ref() {
         Some(a) => a
             .models
             .iter()
@@ -221,7 +223,11 @@ pub(crate) async fn get(
                 OpenAIModel {
                     id: m.name.clone(),
                     object: "model".to_string(),
-                    owned_by: super::redact_source_credentials(&m.from),
+                    owned_by: if m.route.is_some() {
+                        "spiceai".to_string()
+                    } else {
+                        super::redact_source_credentials(&m.from)
+                    },
                     datasets: d,
                     status,
                     error,
@@ -235,6 +241,7 @@ pub(crate) async fn get(
                         .get(&m.name)
                         .and_then(|&rank| u64::try_from(rank).ok()),
                     placement: placements.remove(&m.name),
+                    route: m.route.as_ref().map(|route| route_info(route, &statuses)),
                 }
             })
             .collect::<Vec<OpenAIModel>>(),
@@ -246,50 +253,6 @@ pub(crate) async fn get(
                 .into_response();
         }
     };
-
-    let worker_statuses = if params.status {
-        rt.status().get_worker_statuses()
-    } else {
-        HashMap::default()
-    };
-    let routers: Vec<(String, Arc<dyn llms::chat::Chat>)> = {
-        let workers = rt.workers();
-        let worker_registry = workers.read().await;
-        worker_registry
-            .iter()
-            .filter_map(|(name, worker)| Some((name.clone(), Arc::clone(worker).as_model()?)))
-            .collect()
-    };
-    models.extend(token_limits_of(routers).await.iter().map(|(name, limits)| {
-        let status = worker_statuses.get(name).cloned();
-        let error = status.as_ref().and_then(|s| {
-            if s.is_error() {
-                Some(runtime_api_types::v1::ComponentError::from_status_message(
-                    runtime_api_types::v1::ComponentErrorCategory::Worker,
-                    s.error_message(),
-                ))
-            } else {
-                None
-            }
-        });
-        let error_message = status
-            .as_ref()
-            .and_then(|s| s.error_message().map(String::from));
-        OpenAIModel {
-            id: name.clone(),
-            object: "model".to_string(),
-            owned_by: "spiceai".to_string(),
-            datasets: None,
-            status,
-            error,
-            error_message,
-            metadata: generate_metadata(name, &metadata_keys, &responses_models),
-            context_window: limits.context_window,
-            max_output_tokens: limits.max_output_tokens,
-            node_rank: None,
-            placement: None,
-        }
-    }));
 
     match params.format {
         Format::Json => (
@@ -334,16 +297,34 @@ pub(crate) async fn token_limits_of(
     .await
 }
 
+/// What `/v1/models` reports of `route`: its strategy, and its targets, each with its status
+/// when `statuses` has one.
+fn route_info(route: &ModelRoute, statuses: &HashMap<String, ComponentStatus>) -> ModelRouteInfo {
+    ModelRouteInfo {
+        strategy: route.strategy.as_str().to_string(),
+        targets: route
+            .targets
+            .iter()
+            .map(|target| ModelRouteTarget {
+                model: target.model.clone(),
+                weight: (route.strategy == RouteStrategy::Weighted).then(|| target.weight()),
+                status: statuses.get(&target.model).cloned(),
+            })
+            .collect(),
+    }
+}
+
 fn convert_details_to_csv(models: &[OpenAIModel]) -> Result<String, Box<dyn std::error::Error>> {
     let mut w = Writer::from_writer(vec![]);
     for d in models {
-        // The token limits and the node rank are reported in JSON only: CSV takes its columns
-        // from the first row, so a field some models have and others lack would misalign the
-        // rest.
+        // The token limits, the node rank and the route are reported in JSON only: CSV takes
+        // its columns from the first row, so a field some models have and others lack would
+        // misalign the rest.
         let mut row = d.clone();
         row.context_window = None;
         row.max_output_tokens = None;
         row.node_rank = None;
+        row.route = None;
         let _ = w.serialize(row);
     }
     w.flush()?;
