@@ -1,5 +1,5 @@
 name: iceberg-catalog-unanswered-refresh
-duration: 190s
+duration: 305s
 description: >
   An Iceberg catalog service that accepts one request of a refresh and never
   answers it does not stop the refreshes after it: a table added later appears
@@ -83,5 +83,5 @@ steps:
           body: '{"namespaces":[["sales"]]}'
   - query: *tables
     expect: { rows: [[added], [later], [orders]] }
-    eventually: 210s
-  - assert-log: { contains: ["Failed to refresh catalog 'ice'.*/v1/namespaces"] }
+    eventually: 330s
+  - assert-log: { contains: ["Failed to refresh catalog 'ice'.*did not answer a request to list the namespaces within 120s"] }

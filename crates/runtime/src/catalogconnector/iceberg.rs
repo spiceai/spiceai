@@ -63,7 +63,10 @@ use iceberg::{
         S3_ENDPOINT, Storage, StorageConfig, StorageFactory,
     },
 };
-use iceberg_catalog_rest::{EndpointOverrideCheck, REST_CATALOG_PROP_URI, RestCatalogBuilder};
+use iceberg_catalog_rest::{
+    EndpointOverrideCheck, REST_CATALOG_PROP_URI, RestCatalog as IcebergRestCatalog,
+    RestCatalogBuilder,
+};
 use iceberg_storage_opendal::{CustomAwsCredentialLoader, OpenDalStorageFactory};
 use ns_lookup::verify_ns_lookup_and_tcp_connect;
 use opendal::Operator;
@@ -132,6 +135,9 @@ impl Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// How long the catalog service may take over one request when the catalog loads or refreshes.
+const REST_CATALOG_REQUEST_LIMIT: std::time::Duration = std::time::Duration::from_mins(2);
 
 #[derive(Clone)]
 pub struct IcebergCatalog {
@@ -451,19 +457,21 @@ impl CatalogConnector for IcebergCatalog {
         };
 
         props.extend(new_props);
-        let catalog_client = get_rest_catalog(
+        let catalog_config = get_rest_catalog(
             base_uri,
             props,
             storage_factory.clone(),
             format!("catalog '{}'", catalog.name),
         )
         .await?;
+        let catalog_client = RestCatalog::new(catalog_config);
 
-        let catalog_provider = IcebergCatalogProvider::try_new(
+        let catalog_provider = IcebergCatalogProvider::try_new_with_request_limit(
             Arc::new(catalog_client),
             namespace.map(|n| n.name().clone()),
             &table_selector(catalog),
             table_wrapper,
+            Some(REST_CATALOG_REQUEST_LIMIT),
         )
         .await
         .map_err(|e| super::Error::UnableToGetCatalogProvider {
@@ -1317,14 +1325,7 @@ fn config_endpoint_refused_message(
     )
 }
 
-/// How long a catalog service may send nothing while Spice waits for the answer to a read.
-/// Every part of an answer that arrives starts the time again, so a long answer is not cut off.
-const REST_CATALOG_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Builds a [`RestCatalog`] from a base URI and properties.
-///
-/// Only its reads are limited by [`REST_CATALOG_READ_TIMEOUT`]. The service may still apply a
-/// write that Spice gave up on, so giving up would report rows as not written that are.
+/// Builds an `IcebergRestCatalog` from a base URI and properties.
 ///
 /// `component` names the dataset or catalog (e.g. `dataset 'orders'`) in errors.
 pub async fn get_rest_catalog(
@@ -1332,32 +1333,18 @@ pub async fn get_rest_catalog(
     mut props: HashMap<String, String, std::hash::RandomState>,
     storage_factory: Option<Arc<dyn StorageFactory>>,
     component: String,
-) -> Result<RestCatalog> {
+) -> Result<IcebergRestCatalog> {
     props.insert(REST_CATALOG_PROP_URI.to_string(), base_uri);
     let inner = storage_factory.unwrap_or_else(|| default_storage_factory_from_props(&props));
-    let endpoint_check: Arc<dyn EndpointOverrideCheck> =
-        Arc::new(ConfigEndpointGuard::new(&props, component.clone()));
+    let endpoint_check = Arc::new(ConfigEndpointGuard::new(&props, component.clone()));
     let factory: Arc<dyn StorageFactory> =
         Arc::new(VendedEndpointGuard::new(inner, &props, component));
-    let builder = || {
-        RestCatalogBuilder::default()
-            .with_storage_factory(Arc::clone(&factory))
-            .with_endpoint_override_check(Arc::clone(&endpoint_check))
-    };
-    let read_client = reqwest::Client::builder()
-        .read_timeout(REST_CATALOG_READ_TIMEOUT)
-        .build()
-        .context(UnableToBuildCatalogClientSnafu)?;
-    let reads = builder()
-        .with_client(read_client)
-        .load("rest", props.clone())
-        .await
-        .context(UnableToBuildCatalogSnafu)?;
-    let writes = builder()
+    RestCatalogBuilder::default()
+        .with_storage_factory(factory)
+        .with_endpoint_override_check(endpoint_check)
         .load("rest", props)
         .await
-        .context(UnableToBuildCatalogSnafu)?;
-    Ok(RestCatalog::new(reads).with_writes_through(writes))
+        .context(UnableToBuildCatalogSnafu)
 }
 
 // Parse out the catalog id from the Glue URL if it exists, i.e.
