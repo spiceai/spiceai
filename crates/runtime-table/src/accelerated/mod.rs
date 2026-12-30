@@ -3583,11 +3583,17 @@ impl TableLayer for AcceleratedTable {
             WriteMode::AcceleratorOnly => {
                 // Planning an INSERT (including EXPLAIN) must leave readiness to the
                 // initial refresh. Sources with no data to load start ready at registration.
-                // The accelerator counts the rows the statement does not keep into
-                // the session it runs on; they are recorded once the write completes.
+                // Attaching a counter clones the session and its function registries.
+                // A keyless append cannot supersede any rows.
                 let counting = state
                     .as_any()
                     .downcast_ref::<datafusion::execution::SessionState>()
+                    .filter(|_| {
+                        overwrite != InsertOp::Append
+                            || !data_accelerator_api::hooks::append_keeps_duplicates(
+                                self.accelerator.as_ref(),
+                            )
+                    })
                     .map(|state| {
                         let rows = Arc::new(util::session_state::SupersededRows::default());
                         superseded = Some(Arc::clone(&rows));
