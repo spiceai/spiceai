@@ -252,7 +252,7 @@ impl SearchQueryProvider {
 
     fn join_with_base(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         search_index_table: LogicalPlanBuilder,
         filters: &[Expr],
     ) -> Result<LogicalPlanBuilder, DataFusionError> {
@@ -338,7 +338,7 @@ impl SearchQueryProvider {
 
     pub fn add_match_column(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         input: LogicalPlanBuilder,
         match_required_by_filter: bool,
     ) -> Result<LogicalPlanBuilder, DataFusionError> {
@@ -398,7 +398,7 @@ impl SearchQueryProvider {
     fn search_index_table_is_sufficient(
         &self,
         search_index_schema: &DFSchemaRef,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
     ) -> Result<bool, DataFusionError> {
         let search_index_columns: HashSet<String> = search_index_schema
@@ -519,7 +519,7 @@ impl TableProvider for SearchQueryProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -548,7 +548,7 @@ impl TableProvider for SearchQueryProvider {
         };
 
         // Inner projection to ensure that if we need `match`, we get underlying search column.
-        let inner_proj: Option<Vec<_>> = projection.cloned().map(|proj| {
+        let inner_proj: Option<Vec<_>> = projection.map(<[usize]>::to_vec).map(|proj| {
             let Some(match_idx) = self.match_column_index() else {
                 return proj;
             };
@@ -577,7 +577,7 @@ impl TableProvider for SearchQueryProvider {
 
         let just_use_index = self.search_index_table_is_sufficient(
             &Arc::clone(self.search_index_query.schema()),
-            inner_proj.as_ref(),
+            inner_proj.as_deref(),
             &input_filters,
         )?;
         let mut search_lp = match (
@@ -603,12 +603,12 @@ impl TableProvider for SearchQueryProvider {
                     search_base.limit(0, self.pre_limit)?
                 };
 
-                self.join_with_base(inner_proj.as_ref(), search_index, &input_filters)?
+                self.join_with_base(inner_proj.as_deref(), search_index, &input_filters)?
             }
         };
 
         search_lp =
-            self.add_match_column(inner_proj.as_ref(), search_lp, match_required_by_filter)?;
+            self.add_match_column(inner_proj.as_deref(), search_lp, match_required_by_filter)?;
         if let Some(filter) = match_filters.into_iter().reduce(Expr::and) {
             search_lp = search_lp.filter(filter)?;
         }

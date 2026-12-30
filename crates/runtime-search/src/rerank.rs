@@ -654,6 +654,11 @@ impl RerankTableFunc {
 }
 
 impl TableFunctionImpl for RerankTableFunc {
+    /// A model scores the rows, so two calls can order them differently.
+    fn volatility(&self) -> Volatility {
+        Volatility::Volatile
+    }
+
     /// Reranks once for each row of a `LATERAL` input whose arguments read its columns, as in
     /// `rerank(docs, query => q.term, ...)`. A nested search call takes literal arguments only.
     /// A row with a NULL argument gives no rows.
@@ -883,6 +888,11 @@ impl TableProvider for RerankUDTFProvider {
         TableType::Temporary
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -912,7 +922,7 @@ impl TableProvider for RerankUDTFProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -1028,11 +1038,9 @@ impl TableProvider for RerankUDTFProvider {
         args: datafusion::catalog::ScanArgs<'a>,
     ) -> DataFusionResult<datafusion::catalog::ScanResult> {
         let filters = args.filters().unwrap_or(&[]);
-        let projection = args.projection().map(<[usize]>::to_vec);
+        let projection = args.projection();
         let limit = args.limit();
-        let plan = self
-            .scan(state, projection.as_ref(), filters, limit)
-            .await?;
+        let plan = self.scan(state, projection, filters, limit).await?;
         Ok(datafusion::catalog::ScanResult::new(plan))
     }
 

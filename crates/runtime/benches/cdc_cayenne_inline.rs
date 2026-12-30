@@ -49,6 +49,7 @@ use runtime::accelerated::refresh::Refresh;
 use runtime::accelerated::refresh_task::{RefreshTask, RefreshTaskBuilder};
 use runtime::federated::FederatedTable;
 use runtime::status::RuntimeStatus;
+use runtime_acceleration::write_lock::AcceleratorWriteLock;
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime as TokioRuntime};
 use tokio::sync::RwLock;
@@ -167,7 +168,7 @@ fn make_refresh_task(fixture: &CayenneFixture) -> RefreshTask {
         None,
         accelerator,
         Handle::current(),
-        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(AcceleratorWriteLock::new()),
     )
     .build()
 }

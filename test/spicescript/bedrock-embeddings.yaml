@@ -1,0 +1,128 @@
+name: bedrock-embeddings
+duration: 5s
+description: >
+  A Bedrock embedding model answers `/v1/embeddings` with its vectors, as floats
+  and as base64, and with the tokens it used. Requests and failures are counted
+  in the metrics, and an `embed()` call in a query is a task of that query.
+  Cohere's limit of 2,048 counts characters, not bytes, and a longer text is
+  refused with HTTP 400 before it reaches Bedrock. A refusal by AWS says what to
+  change. A mock server stands in for Bedrock Runtime, reached through the AWS
+  SDK's `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`.
+
+# The requests and limits are AWS's:
+# https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html
+# https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html
+
+sources:
+  api: { kind: mock-http }
+
+variants:
+  mock:
+    env:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: '${sources.api.url}'
+      AWS_REGION: us-east-1
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: bedrock-embeddings
+  embeddings:
+    - from: bedrock:amazon.titan-embed-text-v2:0
+      name: titan_v2
+      params: { aws_access_key_id: AKIDEXAMPLETEST, aws_secret_access_key: test-secret, aws_region: us-east-1, dimensions: 256 }
+    - from: bedrock:cohere.embed-english-v3
+      name: cohere
+      params: { aws_access_key_id: AKIDEXAMPLETEST, aws_secret_access_key: test-secret, aws_region: us-east-1, input_type: search_query, truncate: NONE }
+    - from: bedrock:cohere.embed-multilingual-v3
+      name: multilingual
+      params: { aws_access_key_id: AKIDEXAMPLETEST, aws_secret_access_key: test-secret, aws_region: us-east-1 }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /model/amazon.titan-embed-text-v2%3A0/invoke
+          headers: { content-type: application/json }
+          body: '{"embedding":[3.0,4.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"inputTextTokenCount":3}'
+        - |
+          path: /model/cohere.embed-english-v3/invoke
+          headers: { content-type: application/json }
+          body: '{"id":"1","response_type":"embeddings_by_type","embeddings":{"float":[[1.0,2.0],[3.0,4.0]]},"texts":["one","two"]}'
+        - |
+          path: /model/cohere.embed-multilingual-v3/invoke
+          headers: { content-type: application/json }
+          body: '{"id":"1","response_type":"embeddings_by_type","embeddings":{"float":[[1.0,2.0]]},"texts":["one"]}'
+  - start: {}
+  - mark-metrics: before
+
+  # Titan embeds one text per request.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "titan_v2", "input": ["one", "two"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data, length: 2 }
+        - { pointer: /data/1/index, equals: 1 }
+        - { pointer: /data/1/embedding, length: 256 }
+        - { pointer: /data/1/embedding/1, equals: 4.0 }
+        - { pointer: /usage/prompt_tokens, equals: 6 }
+  - source-query: { api: json /model/amazon.titan-embed-text-v2%3A0/invoke /dimensions }
+    expect: { rows: [['[256]'], ['[256]'], ['[256]']] }
+  - source-query: { api: json /model/amazon.titan-embed-text-v2%3A0/invoke /normalize }
+    expect: { rows: [['[true]'], ['[true]'], ['[true]']] }
+
+  # Base64 of the little-endian 32-bit floats 1.0 and 2.0.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "multilingual", "input": "hello", "encoding_format": "base64"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding, equals: 'AACAPwAAAEA=' }
+
+  # Cohere takes several texts per request, each of up to 2,048 characters.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "cohere", "input": ["one", "two"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding, equals: [1.0, 2.0] }
+        - { pointer: /data/1/embedding, equals: [3.0, 4.0] }
+        - { pointer: /usage/prompt_tokens, matches: '^[1-9]' }
+  - source-query: { api: log /model/cohere.embed-english-v3/invoke }
+    expect:
+      rows:
+        - [POST, /model/cohere.embed-english-v3/invoke, '{"texts":["health"],"input_type":"search_query","truncate":"NONE","embedding_types":["float"]}']
+        - [POST, /model/cohere.embed-english-v3/invoke, '{"texts":["one","two"],"input_type":"search_query","truncate":"NONE","embedding_types":["float"]}']
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "cohere", "input": ["éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé", "two"]}' }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "cohere", "input": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"}' }
+    expect: { status: 400, body-contains: 'a text has 2049 characters, and Cohere models take at most 2048. Shorten the text' }
+  - source-query: { api: count /model/cohere.embed-english-v3/invoke }
+    expect: { rows: [['3']] }
+
+  - wait-metric: { name: embeddings_requests, labels: { model: multilingual, encoding_format: base64 }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_requests, labels: { model: titan_v2 }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_failures, labels: { model: cohere }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_failures, labels: { model: titan_v2 }, increased-at-most: 0, since: before }
+
+  # embed() in a query is a task under the query.
+  - query: SELECT array_element(embed('from a query', 'titan_v2'), 2) AS e1
+    expect: { rows: [['4.0']] }
+  - query: >-
+      SELECT DISTINCT p.task AS parent, c.labels['outputs_produced'] AS vectors, c.error_message IS NULL AS ok
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE c.task = 'text_embed' AND c.input LIKE '%from a query%'
+    eventually: 30s
+    expect: { rows: [['sql_query', '1', 'true']] }
+
+  # The role may not use the model any more: one request, and the answer names the permission.
+  - source-exec:
+      api:
+        - |
+          path: /model/cohere.embed-multilingual-v3/invoke
+          status: 403
+          headers: { content-type: application/json, x-amzn-errortype: AccessDeniedException }
+          body: '{"message":"User is not authorized to perform: bedrock:InvokeModel"}'
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "multilingual", "input": "hello"}' }
+    expect:
+      body-contains: 'this call needs at least `bedrock:InvokeModel`'
+      body-lacks: 'Failed to create embedding: Failed to create embedding'
+  - source-query: { api: count /model/cohere.embed-multilingual-v3/invoke }
+    expect: { rows: [['3']] }

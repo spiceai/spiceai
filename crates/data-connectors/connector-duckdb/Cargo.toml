@@ -35,7 +35,6 @@ runtime-component = { path = "../../runtime-component" }
 runtime-datafusion = { path = "../../runtime-datafusion" }
 runtime-parameters = { path = "../../runtime-parameters" }
 snafu.workspace = true
-adbc_driver_manager.workspace = true
 tokio.workspace = true
 
 [features]

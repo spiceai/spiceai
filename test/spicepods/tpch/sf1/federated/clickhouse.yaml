@@ -1,0 +1,47 @@
+version: v1
+kind: Spicepod
+name: clickhouse-federated
+
+# Define common anchors
+definitions:
+  # Common ClickHouse parameters
+  - &clickhouse_params
+    clickhouse_host: ${env:CLICKHOUSE_HOST}
+    clickhouse_tcp_port: ${env:CLICKHOUSE_TCP_PORT}
+    clickhouse_db: ${env:CLICKHOUSE_TPCH_DB}
+    clickhouse_user: ${env:CLICKHOUSE_USER}
+    clickhouse_pass: ${env:CLICKHOUSE_PASSWORD}
+    clickhouse_secure: false
+
+datasets:
+  - from: clickhouse:customer
+    name: customer
+    params: *clickhouse_params
+
+  - from: clickhouse:lineitem
+    name: lineitem
+    params: *clickhouse_params
+
+  - from: clickhouse:nation
+    name: nation
+    params: *clickhouse_params
+
+  - from: clickhouse:orders
+    name: orders
+    params: *clickhouse_params
+
+  - from: clickhouse:part
+    name: part
+    params: *clickhouse_params
+
+  - from: clickhouse:partsupp
+    name: partsupp
+    params: *clickhouse_params
+
+  - from: clickhouse:region
+    name: region
+    params: *clickhouse_params
+
+  - from: clickhouse:supplier
+    name: supplier
+    params: *clickhouse_params
