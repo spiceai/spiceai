@@ -67,8 +67,6 @@ For all forked dependencies, we use a two-branch strategy. Both branches are cut
 1. **Version branch** (`spiceai-<version>`): created from the previous version branch (`spiceai-<X-1>`), so it starts out carrying every Spice patch already on that line, with history intact. Nothing is committed here directly; it only ever moves by merging its `-patches` branch. This is the canonical branch `Cargo.toml` pins once the upgrade lands.
 2. **Patch branch** (`spiceai-<version>-patches`): created from the version branch. The upstream release is merged into it (`git merge <upstream-tag>`) and **every conflict is resolved here**.
 
-`spiceai-*` branches in the forks are protected: they cannot be deleted, renamed or force-pushed. So during the upgrade both branches carry a personal prefix (`<user>/spiceai-<version>` and `<user>/spiceai-<version>-patches`), and `spiceai-<version>` is created from the reviewed state only at finalization, right before the Spice PR is re-pinned. Until then, read `spiceai-X` and `spiceai-X-patches` in this checklist as the prefixed working branches.
-
 ### What `<version>` is
 
 `<version>` is whichever upstream forces the re-cut, which is **not always DataFusion**:
@@ -97,31 +95,27 @@ git fetch origin
 git fetch upstream --tags
 
 # 1. Version branch, cut from OUR previous line
-git checkout -b <user>/spiceai-55 origin/spiceai-54
-git push origin <user>/spiceai-55
+git checkout -b spiceai-55 origin/spiceai-54
+git push origin spiceai-55
 
 # 2. Patch branch, cut from the version branch
-git checkout -b <user>/spiceai-55-patches <user>/spiceai-55
+git checkout -b spiceai-55-patches spiceai-55
 
 # 3. Merge the upstream release in, resolving conflicts here
 git merge 55.1.0
 # resolve, then: git add -A && git commit
-git push origin <user>/spiceai-55-patches
+git push origin spiceai-55-patches
 
 # 4. Open the PR
-gh pr create --repo spiceai/datafusion --base <user>/spiceai-55 --head <user>/spiceai-55-patches \
+gh pr create --repo spiceai/datafusion --base spiceai-55 --head spiceai-55-patches \
   --title "Merge upstream DataFusion 55.1.0 into spiceai-55"
-
-# 5. At finalization, after that PR merges: create the protected version branch
-git fetch origin
-git push origin origin/<user>/spiceai-55:refs/heads/spiceai-55
 ```
 
 Enable `git config rerere.enabled true` before starting: a long upgrade re-resolves the same conflicts when a merge is redone or an upstream patch release is taken, and `rerere` replays those resolutions for you.
 
 **Never rebase or force-push a version or patch branch once it is pushed** — other forks and the Spice PR pin commits on it. Move it forward with follow-up commits or another merge.
 
-**Do not merge `-patches` into the version branch until the Spice PR is ready** (see *Merge Order* below). The PR exists from the start so the work is reviewable; it just stays open.
+**Do not merge `-patches` into `spiceai-<version>` until the Spice PR is ready** (see *Merge Order* below). The PR exists from the start so the work is reviewable; it just stays open.
 
 ## Merge Order
 
@@ -129,7 +123,7 @@ The fork PRs and the Spice PR land in one sequence. Getting it wrong either stra
 ahead of a Spice branch that cannot yet build, or leaves the Spice PR pinned to commits that
 move under it.
 
-1. **Cut the working branches and open every fork PR** (`<user>/spiceai-X` ← `<user>/spiceai-X-patches`). They stay
+1. **Cut the branches and open every fork PR** (`spiceai-X` ← `spiceai-X-patches`). They stay
    open — opening early is what makes the work reviewable while it is still changing.
 2. **Pin the Spice `Cargo.toml` at the `-patches` heads** and get the Spice PR green: build,
    unit tests, integration tests, lint, benchmarks. Every pin here is a `-patches` commit, and
@@ -138,8 +132,7 @@ move under it.
 3. **Finalize the Spice PR** — all checks green, no further fork changes expected. The Arrow bumps
    of `spice-rs` and `spicebench` merge before this, so trunk never pins a working branch.
 4. **Merge the fork PRs**, in dependency order (see the graph above): `arrow-rs` first, then
-   `datafusion`, then everything that pins through them. After each merges, create its `spiceai-X`
-   from the merged `<user>/spiceai-X`.
+   `datafusion`, then everything that pins through them.
 5. **Re-pin the Spice PR to the merged `spiceai-X` commits.** Never ship a pin to a `-patches`
    or personal branch — those are working refs and may be deleted or rewritten. Update
    `docs/dev/fork_patches.md` in the same push, sign off, then request the final approval: every
@@ -150,8 +143,8 @@ move under it.
 
 Two failure modes this ordering exists to prevent:
 
-- **Creating `spiceai-X` early** publishes a protected branch while review is still changing the
-  code, and it cannot be deleted or force-pushed afterwards.
+- **Merging a fork PR early** moves `spiceai-X` while other forks still pin `-patches`, and can
+  block unrelated PRs on that fork's line.
 - **Shipping a `-patches` pin** leaves `Cargo.toml` referencing a branch nobody maintains once
   the upgrade closes. `docs/dev/fork_patches.md` records the canonical `spiceai-X` revision, so
   a `-patches` pin also makes `scripts/check_fork_patches.py` disagree with reality.
@@ -185,20 +178,20 @@ line and never ported is indistinguishable, later, from a patch that was never w
   git log --oneline <upstream-base-of-X-1>..origin/spiceai-<X-1>
   ```
 
-- [ ] Create the version branch `<user>/spiceai-X` **from the previous version branch**, not from the upstream tag:
+- [ ] Create the version branch `spiceai-X` **from the previous version branch**, not from the upstream tag:
 
   ```bash
-  git checkout -b <user>/spiceai-X origin/spiceai-<X-1>
-  git push origin <user>/spiceai-X
+  git checkout -b spiceai-X origin/spiceai-<X-1>
+  git push origin spiceai-X
   ```
 
-- [ ] Create the patch branch `<user>/spiceai-X-patches` from `<user>/spiceai-X`:
+- [ ] Create the patch branch `spiceai-X-patches` from `spiceai-X`:
 
   ```bash
-  git checkout -b <user>/spiceai-X-patches <user>/spiceai-X
+  git checkout -b spiceai-X-patches spiceai-X
   ```
 
-- [ ] Merge the upstream release into `<user>/spiceai-X-patches` and resolve conflicts there:
+- [ ] Merge the upstream release into `spiceai-X-patches` and resolve conflicts there:
 
   ```bash
   git merge X.Y.Z
@@ -208,8 +201,8 @@ line and never ported is indistinguishable, later, from a patch that was never w
 
 - [ ] Run `cargo test`. Note any upstream tests that already failed before the merge so they are not mistaken for regressions.
 - [ ] Update the fork's rows in this repository's `docs/dev/fork_patches.md`: every patch confirmed **present**, or its row removed as **upstreamed** (cite the upstream code) or **consciously dropped** (with the rationale). A fork may keep a one-line `SPICE_PATCHES.md` that points there.
-- [ ] Push `<user>/spiceai-X-patches` and record the commit hash for `Cargo.toml`.
-- [ ] Open the `<user>/spiceai-X` ← `<user>/spiceai-X-patches` PR and add it to the *Current Upgrade PRs* table. The PR body carries a table of every patch of the previous line and what became of it (present, upstreamed, dropped), plus the test that proves each surviving patch still works. **Leave it open** — see *Merge Order*.
+- [ ] Push `spiceai-X-patches` and record the commit hash for `Cargo.toml`.
+- [ ] Open the `spiceai-X` ← `spiceai-X-patches` PR and add it to the *Current Upgrade PRs* table. The PR body carries a table of every patch of the previous line and what became of it (present, upstreamed, dropped), plus the test that proves each surviving patch still works. **Leave it open** — see *Merge Order*.
 - [ ] If upstream now contains every patch this line carried, the fork is no longer needed: depend on the crates.io release directly and remove the stale `[patch.crates-io]` entry.
 
 ## Forked Dependency Upgrades
@@ -302,7 +295,7 @@ These forks may not require changes for every DataFusion upgrade but should be v
 - [ ] Ensure all CI checks pass.
 - [ ] Build the branch version and test with test operator, updating snapshots if needed.
 - [ ] Finalize the Spice PR — green, no further fork changes expected (*Merge Order* step 3).
-- [ ] Merge the fork PRs in dependency order and create each `spiceai-X` (*Merge Order* step 4).
+- [ ] Merge the fork PRs in dependency order (*Merge Order* step 4).
 - [ ] **Re-pin `Cargo.toml` to the merged `spiceai-X` commits**, never a `-patches` or personal branch, and re-resolve `Cargo.lock`.
 - [ ] Update `docs/dev/fork_patches.md` with the merged revisions and confirm `python3 scripts/check_fork_patches.py` exits 0 — it fails the build when a pin moves without the ledger following it, which is what catches a patch dropped in the merge.
 - [ ] Sign off the pushed head and request the final approval; every later push dismisses it.
@@ -316,7 +309,7 @@ After each fork's version-branch PR merges, double-check that no Spice patch was
 
   ```bash
   # enumerate the previous line's Spice patches
-  git log --oneline <upstream-base>..origin/spiceai-<prev>
+  git log --oneline <upstream-base>..spiceai-<prev>-patches
   # verify each patch in the new branch by key symbol
   git log -S<key-symbol> spiceai-<new>   # and/or grep the code
   ```
