@@ -90,6 +90,10 @@
     "url": "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.40.1.zip",
     "sha256": "fddb097a8ea197dc9beed9e4426ef99aded612a52df64581e079b6e8817e1d24"
   },
+  "awscli-macos": {
+    "url": "https://awscli.amazonaws.com/AWSCLIV2-2.40.1.pkg",
+    "sha256": "a7baafb7fbb1c395a738906cfe49ea15f6b0e13e22c2b4cd2bc51d8f4aaf5fc7"
+  },
   "duckdb-cli": {
     "url": "https://github.com/duckdb/duckdb/releases/download/v1.5.5/duckdb_cli-linux-amd64.zip",
     "sha256": "08c0ca117111fcede14239d0093792352befdc174218c344d232c13279643d05"
