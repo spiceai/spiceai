@@ -135,6 +135,7 @@ pub(crate) mod selective_branch;
 mod seq_shift_bench;
 pub(crate) mod sink;
 pub(crate) mod sorted_runs;
+pub mod split_scan;
 pub(crate) mod staged_files;
 pub(crate) mod staged_upsert;
 pub(crate) mod staging_wal;
@@ -188,7 +189,7 @@ pub use pk_keyset_budget::{
 };
 pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
-pub use scan::CayenneAccelerationExec;
+pub use scan::{CayenneAccelerationExec, SharedTable};
 pub use scan_file_statistics::ScanFileStatisticsCounters;
 pub use staged_files::merged_snapshot::{HandedOutMerge, MergedSnapshot};
 pub use staged_files::{
