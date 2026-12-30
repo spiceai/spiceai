@@ -134,20 +134,16 @@ steps:
         tr '\0' '\n' < /tmp/${sources.remote.namespace}.tree |
           awk -v limit="$2" '$2 == "blob" && $4 <= limit { path = $0; sub(/^[^\t]*\t/, "", path); print $1, $3, $4 "\t" path }'
         EOF
-  - start: { ready: false }
+  - start: {}
 
   # Files over the default limit of 512 KiB are left out, as documented.
   - query: SELECT concat_ws(' ', mode, sha, CAST(size AS VARCHAR)) || chr(9) || path FROM files
-    eventually: 60s
     oracle-sql: sh /tmp/${sources.remote.namespace}.sh v1 524288
   - query: SELECT concat_ws(' ', mode, sha, CAST(size AS VARCHAR)) || chr(9) || path FROM earlier
-    eventually: 60s
     oracle-sql: sh /tmp/${sources.remote.namespace}.sh before 524288
   - query: SELECT concat_ws(' ', mode, sha, CAST(size AS VARCHAR)) || chr(9) || path FROM up_to_six_bytes
-    eventually: 60s
     oracle-sql: sh /tmp/${sources.remote.namespace}.sh v1 6
   - query: SELECT path FROM selected
-    eventually: 60s
     oracle-sql: |
       cd /srv/git/${sources.remote.namespace}.git
       git diff-tree -r -z --name-only --no-renames "$(git hash-object -t tree /dev/null)" 'v1^{tree}' -- '*.md' 'src/**' > /tmp/${sources.remote.namespace}.selected || exit 1
