@@ -1049,6 +1049,10 @@ pub struct CatalogPublication<'a> {
     /// The protected snapshot's data files, named in the same commit that makes
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
+    /// Whether `snapshot_id` is the table's current snapshot, which `files` join
+    /// at the commit; no protected snapshot is recorded then, and the
+    /// publication carries nothing but its files.
+    pub joins_current_snapshot: bool,
     /// Full-text runs covering the newly published data files.
     pub full_text_runs: &'a [crate::full_text_index::FullTextRun],
     /// Lookup runs uploaded for the manifest files in this commit.

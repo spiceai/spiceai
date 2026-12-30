@@ -900,6 +900,20 @@ impl ObjectNativeCatalog {
             .any(|(_, footprint)| footprint.iter().any(|table| table == table_id))
     }
 
+    /// Names of files committed state allows background lookup runs to cover.
+    /// Returns `None` while the log is stopped.
+    ///
+    /// # Errors
+    /// Returns an error if the table cannot be read.
+    pub(crate) async fn committed_lookup_files(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<std::collections::HashSet<String>>> {
+        self.for_table(table_id)
+            .committed_lookup_files(table_id)
+            .await
+    }
+
     /// Test-only: commit a `Prepare` of transaction `txn` on `table_id`'s log,
     /// with no intent and nothing published, so the table is reserved until
     /// [`Self::resolve_for_test`]. Returns the footprint.
@@ -926,6 +940,7 @@ impl ObjectNativeCatalog {
                     pending_durable_flips: &[],
                     dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                     files: &[],
+                    joins_current_snapshot: false,
                     full_text_runs: &[],
                     lookup_runs: &[],
                 }],

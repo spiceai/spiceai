@@ -1704,6 +1704,13 @@ pub struct TableInstance {
     provider: Option<Weak<dyn TableProvider>>,
 }
 
+impl TableInstance {
+    /// Whether a table was registered under the name when it was captured.
+    pub(crate) fn was_registered(&self) -> bool {
+        self.provider.is_some()
+    }
+}
+
 /// The identity of a registered accelerated view and when it can run its cron.
 pub(crate) struct ViewRegistration {
     pub(crate) instance: TableInstance,
@@ -2089,6 +2096,14 @@ impl DataFusion {
         &self,
     ) -> Option<tokio::sync::mpsc::UnboundedReceiver<WriterRoleChange>> {
         self.writer_role_changes_rx.lock().take()
+    }
+
+    /// What the tables ask for their reload with.
+    #[cfg(test)]
+    pub(crate) fn writer_role_changes(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedSender<WriterRoleChange> {
+        self.writer_role_changes.clone()
     }
 
     pub fn accelerator_engine_registry(&self) -> Arc<AcceleratorEngineRegistry> {
@@ -2629,9 +2644,6 @@ impl DataFusion {
     }
 
     pub fn mark_catalog_writable(&self, catalog_name: &str) -> Result<()> {
-        tracing::warn!(
-            "Access mode 'read_write' is enabled for catalog {catalog_name}. This feature is currently in preview."
-        );
         self.writable_catalogs
             .write()
             .map_err(|_| Error::UnableToLockWritableCatalogs {})?
@@ -2726,9 +2738,6 @@ impl DataFusion {
     }
 
     pub fn mark_dataset_writable(&self, dataset_name: &TableReference) -> Result<()> {
-        tracing::warn!(
-            "Access mode 'read_write' is enabled for dataset {dataset_name}. This feature is currently in preview."
-        );
         self.data_writers
             .write()
             .map_err(|_| Error::UnableToLockDataWriters {})?
@@ -7433,10 +7442,6 @@ impl DataFusion {
         }
         if let Some(writers) = &mut writers {
             if takes_writes {
-                tracing::warn!(
-                    "Access mode 'read_write' is enabled for dataset {}. This feature is currently in preview.",
-                    dataset.name,
-                );
                 writers.insert(dataset.name.clone());
             } else {
                 withdraw_write_access(writers, &dataset.name);
@@ -7831,9 +7836,19 @@ impl DataFusion {
         &self,
         dataset_name: &str,
     ) -> Result<Arc<dyn TableProvider>> {
+        self.get_accelerated_table_provider_of(&TableReference::from(dataset_name))
+            .await
+    }
+
+    /// [`Self::get_accelerated_table_provider`] for a table a plan names, which
+    /// keeps the catalog and schema the plan resolved it in.
+    pub async fn get_accelerated_table_provider_of(
+        &self,
+        dataset_name: &TableReference,
+    ) -> Result<Arc<dyn TableProvider>> {
         let mut table = self
             .ctx
-            .table_provider(dataset_name)
+            .table_provider(dataset_name.clone())
             .await
             .map_err(find_datafusion_root)
             .context(UnableToGetTableSnafu)?;
@@ -7886,10 +7901,52 @@ impl DataFusion {
             return TableAlreadyExistsSnafu.fail();
         }
 
-        let federated_table_provider = federated_read_table.table_provider().await;
+        let read_provider = federated_read_table.table_provider().await;
+        let source_table_provider =
+            Self::federated_provider(dataset, &source, read_provider).await?;
 
+        self.register_metadata_table(dataset, Arc::clone(&source))
+            .await?;
+
+        self.ctx
+            .register_table(dataset.name.clone(), source_table_provider)
+            .map_err(find_datafusion_root)
+            .context(UnableToRegisterTableToDataFusionSnafu)?;
+
+        Ok(())
+    }
+
+    /// Register `read_provider` for `dataset` in place of `instance`, so that no
+    /// query finds the dataset missing. Returns `false`, and changes nothing, once
+    /// `instance` is no longer the table registered for it.
+    pub(crate) async fn replace_federated_table(
+        &self,
+        instance: &TableInstance,
+        dataset: &Dataset,
+        source: &Arc<dyn DataConnector>,
+        read_provider: Arc<dyn TableProvider>,
+    ) -> Result<bool> {
+        let provider = Self::federated_provider(dataset, source, read_provider).await?;
+        let _permit = self.change_generations.lock(&dataset.name).await.context(
+            UnableToDrainChangesSnafu {
+                dataset_name: dataset.name.to_string(),
+            },
+        )?;
+        if !instance.was_registered() || !self.table_instance_is_current(instance).await {
+            return Ok(false);
+        }
+        self.replace_table(&dataset.name, provider)?;
+        Ok(true)
+    }
+
+    /// The table a dataset without an acceleration is served from.
+    async fn federated_provider(
+        dataset: &Dataset,
+        source: &Arc<dyn DataConnector>,
+        read_provider: Arc<dyn TableProvider>,
+    ) -> Result<Arc<dyn TableProvider>> {
         let source_table_provider: Arc<dyn TableProvider> = match dataset.access() {
-            AccessMode::Read => federated_table_provider,
+            AccessMode::Read => read_provider,
             AccessMode::ReadWrite | AccessMode::ReadWriteCreate => source
                 .read_write_provider(&RuntimeConnectorContext::for_dataset(dataset), dataset)
                 .await
@@ -7902,21 +7959,11 @@ impl DataFusion {
                 .context(UnableToResolveTableProviderSnafu)?,
         };
 
-        self.register_metadata_table(dataset, Arc::clone(&source))
-            .await?;
-
-        let source_table_provider = table_provider_with_spicepod_metadata(
+        Ok(table_provider_with_spicepod_metadata(
             source_table_provider,
             &dataset.metadata,
             &dataset.columns,
-        );
-
-        self.ctx
-            .register_table(dataset.name.clone(), source_table_provider)
-            .map_err(find_datafusion_root)
-            .context(UnableToRegisterTableToDataFusionSnafu)?;
-
-        Ok(())
+        ))
     }
 
     /// Register a metadata table to the `DataFusion` context if supported by the underlying data connector.
@@ -9272,6 +9319,7 @@ async fn measure_append_with(
         Ok(Ok(measured)) => measured,
         Ok(Err(_)) | Err(_) => append_coalescer::MeasuredAppend {
             keys: append_coalescer::RowKeys::Alone,
+            partition: None,
             bytes: usize::MAX,
         },
     }
@@ -12538,7 +12586,7 @@ mod tests {
             async fn scan(
                 &self,
                 state: &dyn datafusion::catalog::Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[Expr],
                 limit: Option<usize>,
             ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>
