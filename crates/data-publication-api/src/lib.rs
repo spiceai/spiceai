@@ -46,13 +46,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-/// The error a participant reports.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// State a write fills outside the table, published with the table's rows.
 #[async_trait]
 pub trait PublicationParticipant: Send + Sync + Debug {
-    /// The participant's name, for diagnostics.
     fn name(&self) -> &'static str;
 
     /// Makes everything this write gave the participant ready to become
@@ -79,7 +77,6 @@ pub trait PublicationParticipant: Send + Sync + Debug {
 /// which its write tasks borrow across `.await`s.
 #[async_trait]
 pub trait PreparedPublication: Send + Sync {
-    /// The participant's name, for diagnostics.
     fn name(&self) -> &'static str;
 
     /// Makes the prepared state visible.
@@ -153,7 +150,6 @@ struct SlotState {
     /// Identifies each attachment, so a guard only ever detaches its own.
     last_attachment: u64,
     attached: Option<Attachment>,
-    /// How many [`Suspended`] guards are alive.
     suspended: usize,
     /// The table's followers, by the name each was registered under.
     followers: Vec<(&'static str, Arc<dyn VersionFollower>)>,
@@ -315,7 +311,6 @@ impl PublicationSlot {
     }
 }
 
-/// Keeps a write's participants attached to a table's [`PublicationSlot`].
 #[derive(Debug)]
 pub struct Attached {
     slot: Arc<PublicationSlot>,
@@ -328,7 +323,6 @@ impl Drop for Attached {
     }
 }
 
-/// Keeps a table's [`PublicationSlot`] from preparing anything.
 #[derive(Debug)]
 pub struct Suspended {
     slot: Arc<PublicationSlot>,
@@ -358,7 +352,6 @@ impl Debug for PreparedSet {
 }
 
 impl PreparedSet {
-    /// Whether no participant has anything to publish.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.prepared.is_empty()
@@ -420,7 +413,6 @@ mod tests {
 
     use super::*;
 
-    /// What every recording participant did, in order.
     #[derive(Debug, Default)]
     struct Log(parking_lot::Mutex<Vec<String>>);
 
@@ -545,7 +537,6 @@ mod tests {
         let failures = prepared.publish().await;
         assert!(failures.is_empty(), "no participant fails: {failures:?}");
 
-        // A second commit in the same write finds the participants taken.
         let again = slot.prepare().await.expect("nothing left to prepare");
         assert!(again.is_empty());
 
@@ -731,7 +722,6 @@ mod tests {
         );
     }
 
-    /// A follower that records when a switch begins and when its answer is dropped.
     #[derive(Debug)]
     struct Following {
         name: &'static str,

@@ -7968,7 +7968,6 @@ mod tests {
             self.search.tables_changed_since(&self.tables, read_at)
         }
 
-        /// Release the held write and wait until its row is readable.
         async fn publish(&self) {
             self.release.notify_one();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -8128,7 +8127,6 @@ mod tests {
         let tables =
             std::collections::HashSet::from([datafusion::common::TableReference::bare(dataset)]);
 
-        // Hold the snapshot's commit once its rows are written, before they publish.
         let paused = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         cayenne::test_support::pause_before_commit(table.table_id(), {
@@ -8142,8 +8140,6 @@ mod tests {
             })
         });
 
-        // A snapshot too large to inline (see `ROWS`), its boundary, then a source
-        // that stays open.
         let log = CommitLog::new();
         let names: Vec<String> = (1..=ROWS).map(|id| format!("row {id}")).collect();
         let snapshot = ChangeEnvelope::new(

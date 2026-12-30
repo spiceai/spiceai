@@ -1178,7 +1178,6 @@ mod tests {
         assert!(changes.is_empty(), "{changes:?}");
     }
 
-    /// The ids a table answers, sorted.
     async fn table_ids(table: &Arc<dyn TableProvider>) -> Vec<i64> {
         use arrow::array::{Array, Int64Array};
         let ctx = util::session_state::session_context();
@@ -1205,13 +1204,10 @@ mod tests {
         ids
     }
 
-    /// How long a test waits for something that must happen.
     const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-    /// How long a test watches for something that must not happen.
     const WATCH: std::time::Duration = std::time::Duration::from_millis(250);
 
-    /// What `wait` resolves to, or a panic naming `what` once [`WAIT`] has passed.
     async fn within<T>(what: &str, wait: impl Future<Output = T>) -> T {
         tokio::time::timeout(WAIT, wait)
             .await

@@ -570,8 +570,6 @@ impl TableFunctionImpl for VectorSearchTableFunc {
 }
 
 impl VectorSearchTableFunc {
-    /// The provider that answers one `vector_search` call, from the index or the
-    /// embeddings the table has.
     fn search(&self, args: VectorSearchTableFuncArgs) -> DataFusionResult<Arc<dyn TableProvider>> {
         let df = self.df.upgrade().ok_or_else(|| {
             DataFusionError::Plan(format!(

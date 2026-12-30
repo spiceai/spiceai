@@ -1089,8 +1089,6 @@ pub(crate) mod tests {
 
         let tables = with_search_function_dependencies(&plan, &input_tables, search_provider_table);
 
-        // Recorded under its full name, the one spelling a table has however the call
-        // wrote it, so a query's datasets name it once.
         let docs = TableReference::full("spice", "public", "docs");
         assert!(tables.contains(&docs), "sql={sql}");
         assert!(

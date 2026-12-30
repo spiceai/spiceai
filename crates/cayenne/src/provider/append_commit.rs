@@ -501,7 +501,6 @@ pub mod commit_pause {
 
     use parking_lot::Mutex;
 
-    /// What a paused commit runs before it goes on.
     pub type Pause = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
     static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> =

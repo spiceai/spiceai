@@ -217,7 +217,6 @@ impl SegmentRun {
         })
     }
 
-    /// The segment's id.
     #[must_use]
     pub fn segment_id(&self) -> SegmentId {
         self.segment_id
@@ -230,7 +229,6 @@ impl SegmentRun {
     }
 }
 
-/// A run to open, and which of its documents to show.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenRun<'a> {
     pub run: &'a SegmentRun,

@@ -2386,7 +2386,6 @@ mod tests {
         assert_eq!(visible_rows(&ctx, &provider).await, 1);
     }
 
-    /// What a write's participant observed while the table published it.
     #[derive(Debug, Default)]
     struct Seen {
         rows_at_prepare: Option<usize>,
@@ -2394,7 +2393,6 @@ mod tests {
         rows_at_publish: Option<usize>,
     }
 
-    /// A participant that records what the table shows at each step of its publication.
     #[derive(Debug)]
     struct Watching {
         table: CayenneTableProvider,
@@ -2456,7 +2454,6 @@ mod tests {
         }
     }
 
-    /// A keyless table seeded with two rows.
     async fn seeded_publication_table(
         memory_mode: bool,
         temp: &tempfile::TempDir,
@@ -2655,7 +2652,6 @@ mod tests {
         }
     }
 
-    /// A participant whose publication says that it has started and never ends.
     #[derive(Debug)]
     struct NeverPublishes {
         entered: Arc<Notify>,
@@ -2708,7 +2704,6 @@ mod tests {
             memory_mode: true,
             ..VortexConfig::default()
         };
-        // Seeded by an append, which records the keys 1 and 2.
         let (provider, context, schema) =
             seeded_publication_table_keyed(config, Some(on_conflict), &temp, &ctx).await;
         let entered = Arc::new(Notify::new());

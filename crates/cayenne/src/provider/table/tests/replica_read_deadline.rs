@@ -113,7 +113,6 @@ async fn writer_with_offset(
     writer_reusing_views(offset, config, ScanViewReuse::default()).await
 }
 
-/// [`writer_with_offset`], with how the writer's scans reuse a cached view.
 async fn writer_reusing_views(
     offset: i64,
     config: VortexConfig,
@@ -365,8 +364,6 @@ async fn a_writer_whose_gate_lapsed_reports_the_read_lag_it_applies_once_it_reop
         "a change recorded while the gate is lapsed is read through the writer's lag once it reopens"
     );
 
-    // A continuous renewal reopens the gate: the view cached before the lapse is
-    // served again, within the writer's lag.
     table.table_writes.hold_until_boot_ns(u64::MAX);
     let _reopened = plan_scan(&writer).await;
     assert!(

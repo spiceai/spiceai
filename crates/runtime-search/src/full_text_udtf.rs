@@ -470,7 +470,6 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
 }
 
 impl<E: TableProviderExplorer + Clone + 'static> TextSearchTableFunc<E> {
-    /// The provider that answers one `text_search` call, from the index the table has.
     fn search(&self, args: &TextSearchTableFuncArgs) -> DataFusionResult<Arc<dyn TableProvider>> {
         let df = self.df.upgrade().ok_or_else(|| {
             DataFusionError::Plan("An unexpected error occurred when calling text_search(). Report an issue on GitHub: https://github.com/spiceai/spiceai/issues.\nDetails: DataFusion instance has been dropped.".to_string())

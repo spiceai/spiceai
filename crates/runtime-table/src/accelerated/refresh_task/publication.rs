@@ -123,7 +123,6 @@ impl spice_table::data_publication_api::VersionFollower for FollowedVersions {
     }
 }
 
-/// Begins a publication of `table` in `caching`, if it is still there.
 fn begin(caching: Option<&Weak<Caching>>, table: &TableReference) -> Option<RefreshPublication> {
     caching
         .and_then(Weak::upgrade)
@@ -201,13 +200,11 @@ impl OutsideWrites {
         running
     }
 
-    /// The writes registered so far, to wait for.
     pub(super) fn take(&self) -> Vec<tokio::sync::oneshot::Receiver<()>> {
         std::mem::take(&mut *self.0.lock())
     }
 }
 
-/// Waits until each write in `writes` has ended.
 pub(super) async fn outside_writes_ended(writes: Vec<tokio::sync::oneshot::Receiver<()>>) {
     for ended in writes {
         // The token is only ever dropped, so the wait always ends in an error.

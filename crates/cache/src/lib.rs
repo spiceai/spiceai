@@ -694,7 +694,6 @@ pub struct RefreshPublication {
 }
 
 impl RefreshPublication {
-    /// The tables this publication covers.
     #[must_use]
     pub fn tables(&self) -> &[TableReference] {
         &self.tables
@@ -1674,8 +1673,6 @@ impl QueryResultsCacheProvider {
             .begin_change(&search_function_dependency(table));
     }
 
-    /// Ends one [`Self::begin_search_function_change`] of `table`, and records the
-    /// change at `changed_at`, if any, so a result read before it is not served.
     fn end_search_function_change(
         &self,
         table: &TableReference,
@@ -1685,8 +1682,6 @@ impl QueryResultsCacheProvider {
             .end_change(&search_function_dependency(table), changed_at);
     }
 
-    /// Adds what answers for the read lag of `table`, for the results read through
-    /// a search table function over it (see [`ReadLag`]).
     fn add_search_function_read_lag(&self, table: &TableReference, lag: ReadLag) {
         self.table_changes
             .add_read_lag(&search_function_dependency(table), lag);
@@ -2366,13 +2361,11 @@ mod tests {
         assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(5_001)));
         assert!(!clock.changed_since(&read_other, published + Duration::from_millis(1)));
 
-        // An invalidation is delayed as a publication is, by the lag the table has then.
         lag_ms.store(20_000, std::sync::atomic::Ordering::Relaxed);
         clock.record_change(&docs, published + Duration::from_secs(10));
         assert!(clock.changed_since(&read_docs, published + Duration::from_secs(30)));
         assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(30_001)));
 
-        // With no lag left, a change counts from when it was published.
         lag_ms.store(0, std::sync::atomic::Ordering::Relaxed);
         let later = published + Duration::from_secs(60);
         clock.record_change(&docs, later);
@@ -2663,7 +2656,6 @@ mod tests {
             );
             asked.push(evaluated);
 
-            // The lag is still asked of the one table a change is recorded for.
             let published = std::time::Instant::now();
             clock.record_change(&TableReference::bare("live_7"), published);
             assert_eq!(evaluations.load(Ordering::Relaxed), evaluated + 1);
@@ -2767,7 +2759,6 @@ mod tests {
         clock.add_read_lag(&docs, lag_of(&serving));
         clock.add_read_lag(&docs, lag_of(&replacement));
 
-        // The replacement is dropped before it serves; the first table still does.
         drop(replacement);
         let published = std::time::Instant::now();
         clock.record_change(&docs, published);
@@ -2777,7 +2768,6 @@ mod tests {
         );
         assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(5_001)));
 
-        // A replacement with a longer lag counts while both live, and alone after.
         let longer = Arc::new(Duration::from_secs(9));
         clock.add_read_lag(&docs, lag_of(&longer));
         let second = published + Duration::from_secs(20);
@@ -2789,7 +2779,6 @@ mod tests {
         clock.record_change(&docs, third);
         assert!(clock.changed_since(&read_docs, third + Duration::from_secs(9)));
 
-        // With no table left, a change counts from when it was recorded.
         drop(longer);
         let last = third + Duration::from_secs(20);
         clock.record_change(&docs, last);

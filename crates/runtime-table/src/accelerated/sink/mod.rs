@@ -181,7 +181,6 @@ pub(crate) fn attach_publication<'a>(
     store.publication_slot().attach(participants)
 }
 
-/// An index as a participant in the table's publication.
 #[derive(Debug)]
 struct IndexParticipant(Arc<dyn Index + Send + Sync>);
 

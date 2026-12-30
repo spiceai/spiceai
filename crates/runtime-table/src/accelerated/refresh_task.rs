@@ -9083,17 +9083,14 @@ mod publication_tests {
         }
     }
 
-    /// How long a test waits for something that must happen.
     const WAIT: Duration = Duration::from_secs(30);
 
-    /// What `wait` resolves to, or a panic naming `what` once [`WAIT`] has passed.
     async fn within<T>(what: &str, wait: impl Future<Output = T>) -> T {
         tokio::time::timeout(WAIT, wait)
             .await
             .unwrap_or_else(|_| panic!("timed out after {WAIT:?} waiting for {what}"))
     }
 
-    /// What became of a write's input.
     #[derive(Default)]
     struct InputFate {
         /// The input ended: the write read it to its end.
@@ -9479,7 +9476,6 @@ mod publication_tests {
         refused_while_input_open_from(accelerator, source, update_type).await
     }
 
-    /// [`refused_while_input_open`] for a dataset whose source side is `source`.
     async fn refused_while_input_open_from(
         accelerator: Arc<dyn TableProvider>,
         source: Arc<dyn TableProvider>,
@@ -9632,7 +9628,6 @@ mod publication_tests {
         let cached_before = std::time::Instant::now();
         let later = || std::time::Instant::now() + Duration::from_millis(1);
 
-        // A heartbeat: handed over, published, changed nothing.
         f.task.change_submitted(Some(&caching));
         assert!(f.search.tables_changed_since(&docs, later()));
         f.task.change_published(Some(&caching), false, false);
@@ -9641,7 +9636,6 @@ mod publication_tests {
             "a group that changed nothing leaves the cache as it was"
         );
 
-        // Two batches in flight; the first group changes rows.
         f.task.change_submitted(Some(&caching));
         f.task.change_submitted(Some(&caching));
         f.task.change_published(Some(&caching), true, true);
@@ -9655,7 +9649,6 @@ mod publication_tests {
             "a batch still in flight keeps the dataset out of the cache"
         );
 
-        // The second group, which also changed rows, publishes last.
         f.task.change_published(Some(&caching), true, false);
         let after = later();
         assert!(

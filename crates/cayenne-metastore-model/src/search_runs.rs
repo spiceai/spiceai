@@ -50,11 +50,8 @@ pub(crate) enum Cover {
 enum Status {
     #[default]
     Pending,
-    /// The file's run is loaded.
     Loaded,
-    /// The file's run failed to load.
     Failed,
-    /// The replica indexed the file from the data.
     Indexed,
     /// Treated as done without being searchable (a control only).
     Skipped,
@@ -62,9 +59,7 @@ enum Status {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Query {
-    /// The version the scan reads.
     scan: u8,
-    /// The version search answers.
     search: u8,
     /// A file the scan reads that search cannot find.
     missing: bool,
@@ -81,7 +76,6 @@ pub(crate) struct State {
     /// The newest head the replica confirmed.
     confirmed: u8,
     status: [Status; COMMITS],
-    /// The version the scan view reads.
     view: u8,
     /// The version the searcher answers, and the files it can find.
     search: u8,

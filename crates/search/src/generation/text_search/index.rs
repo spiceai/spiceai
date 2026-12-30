@@ -391,7 +391,6 @@ thread_local! {
     static PUBLISH_THREAD_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Starts the thread that holds a window's prepared commit.
 fn start_publish_thread(hold: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     #[cfg(test)]
     if PUBLISH_THREAD_REFUSED.with(std::cell::Cell::get) {
@@ -2803,7 +2802,6 @@ mod tests {
         }
     }
 
-    /// An index with one open `Append` window holding three staged documents.
     async fn index_with_a_staged_window() -> FullTextDatabaseIndex {
         let index = FullTextDatabaseIndex::try_new(
             create_test_table(),

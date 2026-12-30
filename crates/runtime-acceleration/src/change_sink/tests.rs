@@ -1306,10 +1306,8 @@ async fn coalesced_burst_keeps_arrival_order_outcomes() {
     }
 }
 
-/// How long a test watches for a wait that must not end yet.
 const STILL_WAITING: Duration = Duration::from_millis(200);
 
-/// Another append like the one [`gated_sink`] returns.
 fn another_append() -> ChangeBatch {
     let schema = scope_schema();
     ChangeBatch::append(Arc::clone(&schema), vec![scope_row(&schema, "A", "B", 7)])
