@@ -2883,8 +2883,10 @@ impl Inner {
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {
-        CatalogError::InvalidOperationNoSource {
-            message: self.stop_message(stop),
+        let message = self.stop_message(stop);
+        match stop {
+            Stop::Replica | Stop::Fenced => CatalogError::WrittenByAnotherInstance { message },
+            Stop::Unresolved | Stop::Refused => CatalogError::InvalidOperationNoSource { message },
         }
     }
     /// What [`Self::stopped`] says.
@@ -3383,7 +3385,7 @@ fn lent_error(dataset: &str) -> CatalogError {
 }
 
 fn replica_error(dataset: &str) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
+    CatalogError::WrittenByAnotherInstance {
         message: replica_change_message(dataset),
     }
 }
@@ -6045,7 +6047,7 @@ mod tests {
         );
         assert!(matches!(
             fenced,
-            crate::CatalogError::InvalidOperationNoSource { .. }
+            crate::CatalogError::WrittenByAnotherInstance { .. }
         ));
     }
 

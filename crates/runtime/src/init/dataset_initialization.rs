@@ -935,6 +935,8 @@ pub(super) mod tests {
         remaining_init_failures: AtomicUsize,
         init_calls: AtomicUsize,
         takeover: Option<Arc<Takeover>>,
+        /// Whether this instance writes the accelerations another one wrote.
+        writes: parking_lot::Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     }
 
     /// Where a [`Takeover`] comes, relative to the open of the first table.
@@ -1024,7 +1026,26 @@ pub(super) mod tests {
                 remaining_init_failures: AtomicUsize::new(0),
                 init_calls: AtomicUsize::new(0),
                 takeover: None,
+                writes: parking_lot::Mutex::default(),
             }
+        }
+
+        /// Refuses every `init`, as a `mode: file_create` while another instance writes
+        /// the acceleration, until the returned sender says that this one does.
+        pub(in crate::init) fn written_by_another_instance(
+            &self,
+        ) -> tokio::sync::watch::Sender<bool> {
+            let (sender, writes) = tokio::sync::watch::channel(false);
+            *self.writes.lock() = Some(writes);
+            sender
+        }
+
+        /// Set while another instance writes the accelerations.
+        fn awaited_writer(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+            self.writes
+                .lock()
+                .clone()
+                .filter(|writes| !*writes.borrow())
         }
 
         pub(in crate::init) fn with_takeover(mut self, takeover: Arc<Takeover>) -> Self {
@@ -1307,6 +1328,12 @@ pub(super) mod tests {
             if consume_one(&self.remaining_init_failures) {
                 return Err("accelerator unavailable".into());
             }
+            if self.awaited_writer().is_some() {
+                return Err(Box::new(data_accelerator_api::RecreateAwaitsWriter {
+                    dataset: source.name().to_string(),
+                    engine: self.name(),
+                }));
+            }
             self.inner.init(source).await
         }
 
@@ -1316,6 +1343,14 @@ pub(super) mod tests {
         ) -> Option<data_accelerator_api::WriterRole> {
             if let Some(takeover) = &self.takeover {
                 takeover.reached(TakeoverAt::BeforeRoleIsRead);
+            }
+            if let Some(writes) = self.awaited_writer() {
+                return Some(data_accelerator_api::WriterRole {
+                    read_replica_of: None,
+                    writes,
+                    writer: tokio::sync::watch::channel(None).1,
+                    reopens: tokio::sync::watch::channel(0).1,
+                });
             }
             let role = self.inner.writer_role(source).await;
             if let Some(takeover) = &self.takeover

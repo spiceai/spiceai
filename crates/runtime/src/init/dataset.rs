@@ -1293,7 +1293,14 @@ impl Runtime {
         let replacement_pending =
             bootstrap_status.needs_reinitialization() && self.df.table_exists(&ds.name);
         let bootstrap_status = tokio::sync::Mutex::new((bootstrap_status, replacement_pending));
+        // Set while the load waits for this instance to write the acceleration.
+        let awaited_writer = parking_lot::Mutex::new(None);
+        let writer_backoff = parking_lot::Mutex::new(retry_strategy.clone());
         let outcome = retry(retry_strategy, || async {
+            let awaited = awaited_writer.lock().take();
+            if let Some((writes, at_most)) = awaited {
+                writes_or_elapsed(writes, at_most).await;
+            }
             if self.status.is_shutdown() {
                 return Err(RetryError::permanent(
                     crate::Error::UnableToInitializeDataConnector {
@@ -1352,7 +1359,8 @@ impl Runtime {
                     }
                     Err(err) => {
                         // An initialization failure is retried as at startup: only while
-                        // the store cannot be reached. One the store's recovery reveals,
+                        // the store cannot be reached or another instance writes the
+                        // acceleration. One the store's recovery reveals,
                         // such as a configuration error or refused credentials, is final.
                         if matches!(err, Error::AcceleratorInitializationFailed { .. })
                             && !retries_initialization(&err)
@@ -1365,6 +1373,17 @@ impl Runtime {
                         // revoked bootstrap.
                         if !bootstrap.needs_reinitialization() {
                             *bootstrap = self.df.awaiting_accelerator_reinitialization(&ds.name);
+                        }
+                        if awaits_writer(&err)
+                            && let Some(writes) = self.awaited_writer(&ds).await
+                            && let Some(at_most) = writer_backoff.lock().next_duration()
+                        {
+                            // The next attempt does its own waiting, which a takeover ends.
+                            *awaited_writer.lock() = Some((writes, at_most));
+                            return Err(RetryError::Transient {
+                                err,
+                                retry_after: Some(Duration::ZERO),
+                            });
                         }
                         return Err(RetryError::transient(err));
                     }
@@ -2840,6 +2859,19 @@ impl Runtime {
                 .await
                 .is_some_and(|role| *role.writes.borrow()))
         .then_some(engine)
+    }
+
+    /// Turns `true` once this instance writes `ds`'s shared acceleration. `None`
+    /// when it already does, or no other instance can.
+    async fn awaited_writer(&self, ds: &Dataset) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let engine = self
+            .df
+            .accelerator_engine_registry()
+            .get_accelerator_engine(ds.acceleration.as_ref()?.engine)
+            .await?;
+        let writes = engine.writer_role(ds).await?.writes;
+        let writing = *writes.borrow();
+        (!writing).then_some(writes)
     }
 
     /// Returns how to load the dataset, retrying, when the full reload unregistered
@@ -4805,13 +4837,35 @@ fn retrying_state_location(err: &Error) -> bool {
     )
 }
 
+/// Waits until `writes` turns `true`, but no longer than `at_most`: the instance that
+/// writes an acceleration can also drop it, which hands nothing over.
+async fn writes_or_elapsed(mut writes: tokio::sync::watch::Receiver<bool>, at_most: Duration) {
+    tokio::select! {
+        Ok(_) = writes.wait_for(|writes| *writes) => {}
+        () = tokio::time::sleep(at_most) => {}
+    }
+}
+
+/// Whether `err` is a `mode: file_create` that waits for this instance to write the
+/// acceleration, because another instance writes it.
+fn awaits_writer(err: &Error) -> bool {
+    std::iter::successors(Some(err as &dyn std::error::Error), |error| error.source()).any(
+        |error| {
+            error
+                .downcast_ref::<data_accelerator_api::RecreateAwaitsWriter>()
+                .is_some()
+        },
+    )
+}
+
 /// Whether a dataset whose accelerator failed to initialize with `err` retries the
 /// initialization: the failure is an object store request a retry can clear, such
-/// as `runtime.state.location` being unreachable at startup, or a read waiting
+/// as `runtime.state.location` being unreachable at startup, a `mode: file_create`
+/// while another instance writes the acceleration, or a read waiting
 /// for reconciliation of a write whose outcome is unknown. The latter retries
 /// initialization, never the original write.
 pub(super) fn retries_initialization(err: &Error) -> bool {
-    if retrying_state_location(err) {
+    if retrying_state_location(err) || awaits_writer(err) {
         return true;
     }
     matches!(err, Error::AcceleratorInitializationFailed { .. })
@@ -5615,6 +5669,30 @@ mod tests {
             source: "The outcome of this change is unknown; check before retrying".into(),
         };
         assert!(!retries_initialization(&ambiguous));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_the_writer_ends_with_the_takeover_or_after_its_limit() {
+        const LIMIT: Duration = Duration::from_mins(5);
+        let waited = |writes: tokio::sync::watch::Receiver<bool>| async move {
+            let started = tokio::time::Instant::now();
+            writes_or_elapsed(writes, LIMIT).await;
+            started.elapsed()
+        };
+
+        let (writer, writes) = tokio::sync::watch::channel(false);
+        let takeover = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            writer.send_replace(true);
+        };
+        let (until_takeover, ()) = tokio::join!(waited(writes), takeover);
+        assert_eq!(until_takeover.as_secs(), 10);
+
+        let (writer, writes) = tokio::sync::watch::channel(false);
+        assert_eq!(waited(writes).await.as_secs(), LIMIT.as_secs());
+        let writes = writer.subscribe();
+        drop(writer);
+        assert_eq!(waited(writes).await.as_secs(), LIMIT.as_secs());
     }
 
     mod key_rule {
@@ -10634,6 +10712,36 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await;
             assert!(loaded, "{:?}", status_of_orders(&runtime));
             assert_eq!(accelerator.init_calls(), 1);
+            runtime.status.mark_shutdown();
+        }
+
+        /// A `mode: file_create` is refused while another instance writes the acceleration.
+        /// The dataset says so for as long as that lasts, and loads once this one writes it.
+        #[tokio::test]
+        async fn a_dataset_another_instance_writes_loads_once_this_instance_writes_it() {
+            let (runtime, reopening) = serving_orders().await;
+            unregister_orders(&runtime).await;
+            let accelerator = count_initializations(&runtime).await;
+            let writes = accelerator.written_by_another_instance();
+            let edit = app_with_orders(&reopening.source_at("other"), None);
+            assert!(Arc::clone(&runtime).apply_app(edit).await);
+
+            let tried_again =
+                test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+                    accelerator.init_calls() >= 3
+                })
+                .await;
+            assert!(tried_again, "{:?}", status_of_orders(&runtime));
+            assert!(!runtime.df.table_exists(&orders()));
+            let status = status_of_orders(&runtime);
+            assert!(
+                matches!(&status, Some(status::ComponentStatus::Error(Some(message)))
+                    if message.contains("is written by another Spice instance, so `mode: file_create`")),
+                "{status:?}"
+            );
+
+            writes.send_replace(true);
+            expect_orders(&runtime).await;
             runtime.status.mark_shutdown();
         }
 

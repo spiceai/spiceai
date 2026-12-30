@@ -802,7 +802,8 @@ impl Inner {
 /// error's own, as its caller read it.
 fn refusal_message(error: &CatalogError) -> String {
     match error {
-        CatalogError::InvalidOperationNoSource { message } => message.clone(),
+        CatalogError::InvalidOperationNoSource { message }
+        | CatalogError::WrittenByAnotherInstance { message } => message.clone(),
         other => other.to_string(),
     }
 }
