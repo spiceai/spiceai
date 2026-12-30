@@ -5721,18 +5721,18 @@ mod tests {
             started.elapsed()
         };
 
-        let (writer, writes) = tokio::sync::watch::channel(false);
+        let (lease, writes) = tokio::sync::watch::channel(false);
         let takeover = async {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            writer.send_replace(true);
+            lease.send_replace(true);
         };
         let (until_takeover, ()) = tokio::join!(waited(writes), takeover);
         assert_eq!(until_takeover.as_secs(), 10);
 
-        let (writer, writes) = tokio::sync::watch::channel(false);
+        let (lease, writes) = tokio::sync::watch::channel(false);
         assert_eq!(waited(writes).await.as_secs(), LIMIT.as_secs());
-        let writes = writer.subscribe();
-        drop(writer);
+        let writes = lease.subscribe();
+        drop(lease);
         assert_eq!(waited(writes).await.as_secs(), LIMIT.as_secs());
     }
 
