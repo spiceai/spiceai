@@ -4938,15 +4938,19 @@ dependencies = [
  "data_components",
  "datafusion",
  "imap",
+ "imap-proto",
  "linkme",
  "mailparse",
+ "native-tls",
  "paste",
+ "rcgen",
  "regex",
  "runtime",
  "runtime-component",
  "runtime-parameters",
  "secrecy",
  "snafu",
+ "tokio",
 ]
 
 [[package]]
