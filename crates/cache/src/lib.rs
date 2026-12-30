@@ -410,13 +410,16 @@ pub struct ReadLag(Arc<dyn TableLag>);
 impl ReadLag {
     /// The lag `lag` reads from `table`, for as long as the table is alive.
     pub fn of<T>(
-        table: std::sync::Weak<T>,
+        table: &Arc<T>,
         lag: impl Fn(&T) -> std::time::Duration + Send + Sync + 'static,
     ) -> Self
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        Self(Arc::new(LagOf { table, lag }))
+        Self(Arc::new(LagOf {
+            table: Arc::downgrade(table),
+            lag,
+        }))
     }
 }
 
@@ -931,7 +934,8 @@ impl Caching {
 /// read began before that point. That is sound (it can only over-reject) and
 /// self-healing (later changes repopulate per-table entries), at the cost
 /// of some lost cache entries in the moments after a collapse. A stamp still
-/// ahead of now, the end of one table's read lag, stays with its table.
+/// ahead of now, the end of one table's read lag, stays with its table while
+/// [`MAX_TRACKED_TABLES`] more fit beside the ones kept.
 #[derive(Default)]
 pub(crate) struct TableChangeClock {
     state: parking_lot::RwLock<TableChangeState>,
@@ -961,8 +965,8 @@ const MAX_TRACKED_TABLES: usize = 4096;
 
 /// The most stamps the clock holds: those a collapse kept because they were
 /// ahead of now, and [`MAX_TRACKED_TABLES`] added since. Each entry is a `u64`
-/// hash of the resolved table name plus an `Instant`, so the clock stays under
-/// half a megabyte.
+/// hash of the resolved table name plus an `Instant`, so the map of stamps stays
+/// under half a megabyte.
 const MOST_TRACKED_TABLES: usize = 2 * MAX_TRACKED_TABLES;
 
 #[derive(Default)]
@@ -1045,9 +1049,15 @@ impl TableChangeClock {
             }
             read_lags.of_table.retain(|_, of_table| {
                 of_table.retain(|known| known.0.table_is_alive());
+                if of_table.capacity() > 4 * of_table.len() {
+                    of_table.shrink_to_fit();
+                }
                 alive += of_table.len();
                 !of_table.is_empty()
             });
+            if read_lags.of_table.capacity() > 4 * read_lags.of_table.len() {
+                read_lags.of_table.shrink_to_fit();
+            }
             read_lags.held = alive;
             read_lags.sweep_at = alive.saturating_mul(2).max(1);
         }
@@ -1061,6 +1071,18 @@ impl TableChangeClock {
     #[cfg(test)]
     fn read_lag_liveness_reads(&self) -> usize {
         self.read_lags.read().liveness_reads
+    }
+
+    /// The names the registry holds, the slots its map has for names, and the
+    /// slots the names' vectors have for registrations.
+    #[cfg(test)]
+    fn read_lag_slots(&self) -> (usize, usize, usize) {
+        let read_lags = self.read_lags.read();
+        (
+            read_lags.of_table.len(),
+            read_lags.of_table.capacity(),
+            read_lags.of_table.values().map(Vec::capacity).sum(),
+        )
     }
 
     /// The instant from which every read of the table sees a change published at
@@ -2327,7 +2349,7 @@ mod tests {
         let lag_ms = Arc::new(std::sync::atomic::AtomicU64::new(5_000));
         clock.add_read_lag(
             &docs,
-            ReadLag::of(Arc::downgrade(&lag_ms), |ms| {
+            ReadLag::of(&lag_ms, |ms| {
                 Duration::from_millis(ms.load(std::sync::atomic::Ordering::Relaxed))
             }),
         );
@@ -2511,13 +2533,14 @@ mod tests {
 
     /// The read lag of a table that is the lag itself: gone once dropped.
     fn lag_of(table: &Arc<std::time::Duration>) -> ReadLag {
-        ReadLag::of(Arc::downgrade(table), |lag| *lag)
+        ReadLag::of(table, |lag| *lag)
     }
 
     /// The clock never holds more than `MOST_TRACKED_TABLES` stamps. Stamps still
     /// ahead are kept at a collapse for as long as `MAX_TRACKED_TABLES` more fit
-    /// beside them; past that every stamp folds into the floor, which still covers
-    /// each of them.
+    /// beside them; past that every stamp folds into the floor, which covers the
+    /// latest of them. The collapse after that comes `MAX_TRACKED_TABLES` tables
+    /// later, as from an empty clock.
     #[test]
     fn stamps_ahead_fold_into_the_floor_at_the_most_the_clock_holds() {
         use std::time::Duration;
@@ -2525,9 +2548,11 @@ mod tests {
         let clock = TableChangeClock::default();
         let now = std::time::Instant::now();
         let ahead = now + Duration::from_secs(3_600);
+        let latest = ahead + Duration::from_secs(60);
         let unrelated: HashSet<TableReference> = [TableReference::bare("unrelated")].into();
         for i in 0..MOST_TRACKED_TABLES {
-            clock.record_change(&TableReference::bare(format!("lagged_{i}")), ahead);
+            let stamp = if i == 7 { latest } else { ahead };
+            clock.record_change(&TableReference::bare(format!("lagged_{i}")), stamp);
             assert!(clock.tracked_tables() <= MOST_TRACKED_TABLES);
         }
         assert_eq!(clock.tracked_tables(), MOST_TRACKED_TABLES);
@@ -2538,10 +2563,71 @@ mod tests {
 
         clock.record_change(&TableReference::bare("one_more"), ahead);
         assert_eq!(clock.tracked_tables(), 1);
-        assert!(clock.changed_since(&unrelated, ahead));
-        assert!(!clock.changed_since(&unrelated, ahead + Duration::from_millis(1)));
+        assert!(clock.changed_since(&unrelated, latest));
+        assert!(!clock.changed_since(&unrelated, latest + Duration::from_millis(1)));
         let first: HashSet<TableReference> = [TableReference::bare("lagged_0")].into();
-        assert!(clock.changed_since(&first, ahead));
+        assert!(clock.changed_since(&first, latest));
+
+        let folded = clock.overflows();
+        for i in 0..MAX_TRACKED_TABLES - 1 {
+            clock.record_change(&TableReference::bare(format!("after_{i}")), now);
+        }
+        clock.record_change(&TableReference::bare("after_0"), now);
+        assert_eq!(clock.overflows(), folded);
+        clock.record_change(&TableReference::bare("the_next"), now);
+        assert_eq!(clock.overflows(), folded + 1);
+    }
+
+    /// The registry's allocations follow the registrations it holds: tables
+    /// replaced over and over under a few names leave no room behind for the
+    /// replacements that are gone, and a registry that held many names and holds
+    /// one keeps no room for the many.
+    #[test]
+    fn the_read_lag_registry_gives_back_the_room_of_registrations_that_are_gone() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let permanent: Vec<Arc<Duration>> =
+            (0..256).map(|_| Arc::new(Duration::from_secs(1))).collect();
+        for (i, table) in permanent.iter().enumerate() {
+            clock.add_read_lag(&TableReference::bare(format!("name_{i}")), lag_of(table));
+        }
+        for name in 0..8 {
+            for _ in 0..600 {
+                let replacement = Arc::new(Duration::ZERO);
+                clock.add_read_lag(
+                    &TableReference::bare(format!("name_{name}")),
+                    lag_of(&replacement),
+                );
+            }
+        }
+        let (_, _, registration_slots) = clock.read_lag_slots();
+        let held = clock.read_lag_registrations();
+        println!(
+            "same-name churn: {registration_slots} registration slots for {held} registrations held"
+        );
+
+        let clock = TableChangeClock::default();
+        let mut many: Vec<Arc<Duration>> = (0..4_096).map(|_| Arc::new(Duration::ZERO)).collect();
+        for (i, table) in many.iter().enumerate() {
+            clock.add_read_lag(&TableReference::bare(format!("many_{i}")), lag_of(table));
+        }
+        many.truncate(1);
+        let mut transient = 0;
+        while clock.read_lag_registrations() > 2 {
+            let gone = Arc::new(Duration::ZERO);
+            clock.add_read_lag(
+                &TableReference::bare(format!("gone_{transient}")),
+                lag_of(&gone),
+            );
+            transient += 1;
+        }
+        let (names, name_slots, _) = clock.read_lag_slots();
+        println!(
+            "4,096 live names dropped to one: {name_slots} name slots for {names} names, after {transient} more registrations"
+        );
+        assert!(registration_slots <= 4 * held);
+        assert!(name_slots <= 4 * names);
     }
 
     /// Registering a table asks no table for its lag, however many are alive.
@@ -2559,7 +2645,7 @@ mod tests {
                 let evaluations = Arc::clone(&evaluations);
                 clock.add_read_lag(
                     &TableReference::bare(format!("live_{i}")),
-                    ReadLag::of(Arc::downgrade(table), move |()| {
+                    ReadLag::of(table, move |()| {
                         evaluations.fetch_add(1, Ordering::Relaxed);
                         Duration::from_secs(1)
                     }),
@@ -2634,6 +2720,35 @@ mod tests {
             let read: HashSet<TableReference> = [changed].into();
             assert!(clock.changed_since(&read, last));
             assert!(!clock.changed_since(&read, last + Duration::from_millis(1)));
+        }
+    }
+
+    /// While two tables answer for one name, a change counts from the end of the
+    /// longer lag, whichever of them was registered last.
+    #[test]
+    fn the_longer_lag_counts_while_two_tables_answer_whichever_registered_last() {
+        use std::time::Duration;
+
+        for longer_first in [true, false] {
+            let clock = TableChangeClock::default();
+            let docs = TableReference::bare("docs");
+            let read_docs: HashSet<TableReference> = [docs.clone()].into();
+            let longer = Arc::new(Duration::from_secs(5));
+            let shorter = Arc::new(Duration::ZERO);
+            let (first, second) = if longer_first {
+                (&longer, &shorter)
+            } else {
+                (&shorter, &longer)
+            };
+            clock.add_read_lag(&docs, lag_of(first));
+            clock.add_read_lag(&docs, lag_of(second));
+            let published = std::time::Instant::now();
+            clock.record_change(&docs, published);
+            assert!(
+                clock.changed_since(&read_docs, published + Duration::from_secs(5)),
+                "longer registered first: {longer_first}"
+            );
+            assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(5_001)));
         }
     }
 

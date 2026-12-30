@@ -1131,7 +1131,7 @@ impl Refresher {
         if let Some(caching) = caching {
             caching.add_table_read_lag(
                 &self.dataset_name,
-                cache::ReadLag::of(Arc::downgrade(&self.accelerator), |table| {
+                cache::ReadLag::of(&self.accelerator, |table| {
                     data_accelerator_api::read_lag(table, spice_table::LayerWalk::Write)
                 }),
             );
