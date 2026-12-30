@@ -118,12 +118,12 @@ impl Domain {
         let mut inner = self.inner.take().await;
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
-        if let Some(from) = inner.serving_replica_head() {
+        if inner.serving_replica_head().is_some() {
             let open = inner.writer_open();
             drop(inner);
             let (writer, carried_landed) = open.run(Some(generation), None).await?;
             inner = self.inner.take().await;
-            inner.ensure_not_overtaken(&from, &writer)?;
+            inner.ensure_not_overtaken(&writer)?;
             inner.install_writer(writer, carried_landed);
             inner.resolve_decided_transactions().await?;
         } else {
@@ -2894,7 +2894,7 @@ impl Inner {
 
     /// The head this log has followed as a replica that serves reads and has
     /// nothing of its own to settle; `None` for any other log.
-    fn serving_replica_head(&self) -> Option<object_store_occ::headlog::Head> {
+    fn serving_replica_head(&self) -> Option<&object_store_occ::headlog::Head> {
         let Head::Replica(reader) = &self.head else {
             return None;
         };
@@ -2904,31 +2904,22 @@ impl Inner {
             && self.unconfirmed.is_none()
             && self.in_flight.is_none()
             && self.pending.is_empty();
-        settled.then(|| reader.state().head.clone())
+        settled.then(|| &reader.state().head)
     }
 
-    /// Refuse `writer`, which opened while this log went on serving reads as
-    /// the replica that had followed `from`, when the log has moved past it:
-    /// another instance took the log over since, and its commits may be in
-    /// answers this log already gave, so installing `writer` would take them
-    /// back.
-    fn ensure_not_overtaken(
-        &self,
-        from: &object_store_occ::headlog::Head,
-        writer: &Self,
-    ) -> CatalogResult<()> {
+    /// Refuse `writer`, which opened while this log went on serving reads as a
+    /// replica, when the log has moved past it: another instance took the log
+    /// over since, and its commits may be in answers this log already gave, so
+    /// installing `writer` would take them back. Refuse it too on a log of
+    /// another incarnation, whose generations and commits do not compare: a
+    /// folder holds one log ever, so its state was replaced under this instance.
+    fn ensure_not_overtaken(&self, writer: &Self) -> CatalogResult<()> {
         let current = match (self.serving_replica_head(), &writer.head) {
             (Some(followed), Head::Writer(opened)) => {
                 let opened = &opened.state().head;
-                if followed.incarnation == opened.incarnation {
-                    followed.lease <= opened.lease && followed.commit <= opened.commit
-                } else {
-                    // The log was created again, and its generations and
-                    // commits started over, so neither compares with the
-                    // dropped log's. A replica that has not read the new one
-                    // is behind the writer, not past it.
-                    followed.incarnation == from.incarnation
-                }
+                followed.incarnation == opened.incarnation
+                    && followed.lease <= opened.lease
+                    && followed.commit <= opened.commit
             }
             _ => false,
         };
@@ -6149,36 +6140,31 @@ mod tests {
         assert_eq!(replica.writer_generation().await, None);
     }
 
-    /// A log created again at the same prefix is another log. A replica that
-    /// has read only the old one is behind it, so its takeover goes ahead
-    /// rather than being refused at every attempt.
+    /// While a takeover waits for its head write's answer, another instance
+    /// takes the log over and commits nothing yet, and the replica follows its
+    /// generation. The takeover ends as fenced on the generation alone.
     #[tokio::test]
-    async fn a_replica_takes_over_a_log_created_again_since_it_last_read() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
-        create_log_again(&store).await;
+    async fn a_takeover_is_fenced_by_a_later_writer_that_committed_nothing() {
+        use object_store_sim::Op;
+        use object_store_sim::fault::{Fault, FaultStore};
 
-        instances
-            .replica
-            .take_over_at(10)
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
+        let replica = Arc::clone(&instances.replica);
+        faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
+        let taking = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move { replica.take_over_at(10).await }
+        });
+        let write = soon("the takeover raises the head", faults.wait_held(None)).await;
+        faults.deliver(write).await.expect("apply the head write");
+        let (opened, _) = Reader::open(Arc::clone(&store), Path::from("catalog"))
             .await
-            .expect("take the new log over");
-        assert_eq!(
-            read_promptly(&instances.replica, "after the takeover").await,
-            Some(AGAIN_VALUE.to_vec())
-        );
-    }
+            .expect("read the head the takeover raised");
 
-    /// The generations of a log created again start over: its writer lease went
-    /// with the dropped log. A replica that followed the dropped one at a higher
-    /// generation is still behind the new one, so its first takeover goes ahead.
-    #[tokio::test]
-    async fn a_replica_takes_over_a_log_created_again_at_a_lower_generation() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
-        let replica = &instances.replica;
-        let old = Domain::open_with_config(
-            Arc::clone(&store),
+        let later = Domain::open_with_config(
+            store,
             Path::from("catalog"),
             NativeCatalogConfig::default(),
             true,
@@ -6187,35 +6173,92 @@ mod tests {
             None,
         )
         .await
-        .expect("open the old log");
-        old.take_over_at(20).await.expect("raise its generation");
-        old.set_sidecar_value(KEY, Some(b"generation-20".to_vec()))
-            .await
-            .expect("commit to the old log");
+        .expect("another instance takes the log over");
+        assert_eq!(later.writer_generation().await, Some(11));
         assert_eq!(
-            read_promptly(replica, "for the old log").await,
-            Some(b"generation-20".to_vec()),
-            "precondition: the replica followed the old log at generation 20"
+            read_promptly(&replica, "for the takeover").await,
+            Some(LATEST_VALUE.to_vec())
+        );
+        let followed = soon(
+            "the replica is free while the takeover waits",
+            replica.inner.take(),
+        )
+        .await
+        .serving_replica_head()
+        .cloned()
+        .expect("the replica serves reads");
+        assert_eq!(
+            (followed.lease, followed.commit),
+            (11, opened.state().head.commit),
+            "precondition: only the generation moved past the takeover's"
         );
 
-        create_log_again(&store).await;
-        let generation =
-            object_store_occ::headlog::head_generation(store.as_ref(), &Path::from("catalog"))
-                .await
-                .expect("read the new head")
-                .expect("the new log has a head")
-                + 1;
-        assert!(generation < 20, "precondition: generations started over");
-        assert!(
-            replica
-                .take_over_at(generation)
-                .await
-                .expect("take the new log over"),
-            "this instance did not write the log before"
-        );
-        assert_eq!(replica.writer_generation().await, Some(generation));
+        faults.answer(write).expect("answer the head write");
+        let taken = soon("the takeover ends", taking)
+            .await
+            .expect("join the takeover");
         assert_eq!(
-            read_promptly(replica, "after the takeover").await,
+            taken.expect_err("the takeover is fenced").to_string(),
+            format!("Invalid operation: {}", super::fenced_message("orders"))
+        );
+        assert_eq!(replica.writer_generation().await, None);
+    }
+
+    /// A log created again at the same prefix is another log, which only
+    /// deleting state under running instances leaves there. A replica of the
+    /// old one refuses to take it over and answers nothing from it, and the
+    /// refused attempt loses none of its commits: opening it afresh, as a
+    /// restart does, writes it.
+    #[tokio::test]
+    async fn a_replica_refuses_to_take_over_a_log_created_again() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let instances = replica_ready_to_take_over_on(Arc::clone(&store)).await;
+        let replica = &instances.replica;
+        let followed = replica
+            .inner
+            .take()
+            .await
+            .serving_replica_head()
+            .cloned()
+            .expect("the replica serves reads");
+        create_log_again(&store).await;
+        let (created, _) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+            .await
+            .expect("read the new log");
+        assert!(
+            followed.lease <= 10 && followed.commit <= created.state().head.commit,
+            "precondition: only the incarnation refuses the takeover"
+        );
+
+        assert_eq!(
+            replica
+                .take_over_at(10)
+                .await
+                .expect_err("the log is another one")
+                .to_string(),
+            format!("Invalid operation: {}", super::fenced_message("orders"))
+        );
+        assert_eq!(replica.writer_generation().await, None);
+        let read = soon("the read ends", replica.sidecar_value(KEY))
+            .await
+            .expect_err("the replica's log is gone")
+            .to_string();
+        assert!(read.contains("replaced or regressing log"), "{read}");
+
+        let restarted = Domain::open_with_config(
+            store,
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the new log afresh");
+        assert_eq!(restarted.writer_generation().await, Some(11));
+        assert_eq!(
+            read_promptly(&restarted, "after a restart").await,
             Some(AGAIN_VALUE.to_vec())
         );
     }
@@ -6246,6 +6289,7 @@ mod tests {
             .take()
             .await
             .serving_replica_head()
+            .cloned()
             .expect("the replica serves reads");
         let checkpointing = Domain::open_with_config(
             Arc::clone(&storage),
@@ -6335,6 +6379,7 @@ mod tests {
         )
         .await
         .serving_replica_head()
+        .cloned()
         .expect("the replica serves reads");
         assert_ne!(
             served.incarnation, followed.incarnation,

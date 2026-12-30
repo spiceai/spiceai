@@ -525,28 +525,22 @@ step. An attempt that waits for the store to open the log, or fails to, therefor
 holds up no query that the store can answer. Only once the writer is installed
 may queries wait, while it applies transactions across datasets that were decided
 before it took over. At the install it compares the head the replica has
-followed with the head the writer opened. In the same incarnation of the log,
-it installs the writer only if the writer's generation and commit are no lower:
-a replica that has meanwhile followed a later writer has served commits the
-writer it opened lacks, so it discards that writer, reports the takeover as
-fenced, and stays a replica. If the log was dropped and created again during
-the attempt, the two heads are in different incarnations. Neither their commits
-nor their generations can be compared: a dataset's own lease goes with its log,
-so the new log's generations start over. A replica still on the incarnation it
-followed when the attempt began has not read the new log, so it is behind the
-writer, not past it, and the writer is installed. A replica that
-has moved to another incarnation since may have served the new log, so the
-writer is discarded. Refusing on any change of incarnation instead would
-refuse every attempt of a replica that never reads the new log. Model:
-`standby-reads-install`, `standby-reads-install-recreate` and
-`standby-reads-install-recreate-lease` (the lease dropped with the log), and their
-controls `standby-reads-install-unchecked` (installing without the comparison,
-so the instance's state goes back), `standby-reads-install-recreate-any-incarnation`
-(installing whenever the incarnations differ: the same),
-`standby-reads-install-recreate-refuse-incarnation` (refusing whenever they
-differ: a needless refusal) and
-`standby-reads-install-recreate-lease-compare-generation` (comparing generations
-across incarnations: a needless refusal).
+followed with the head the writer opened, and installs the writer only on the
+same incarnation of the log, at a generation and commit that are no lower. A
+replica that has meanwhile followed a later writer has served commits the writer
+it opened lacks, so it discards that writer, reports the takeover as fenced, and
+stays a replica; it takes the log over again once it holds the lease. Model:
+`standby-reads-install`, and its control `standby-reads-install-unchecked`
+(installing without the comparison, so the instance's state goes back).
+
+Another incarnation means that the log was deleted and an independent one
+created at its path. A new writer never causes that, and neither do drop and
+create, since [a folder holds one log ever](#data-files-retirement-and-orphans).
+It takes deleting state while instances run, which is not supported: stop every
+instance on the location before deleting or replacing its state. An instance
+left running may refuse to take such a log over for as long as it runs, while it
+holds the writer lease of the dataset and of every dataset on the same consumer,
+so none of them ingests until it is restarted.
 
 The name registry is a unit of its own, never balanced, and only its holder
 registers a dataset. Instances started together with one Spicepod all load
