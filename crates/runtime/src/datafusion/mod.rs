@@ -3708,9 +3708,8 @@ impl DataFusion {
             );
         }
 
-        let sink_connector =
-            Arc::new(SinkConnector::from_first_write(schema).storing(stores))
-                as Arc<dyn DataConnector>;
+        let sink_connector = Arc::new(SinkConnector::from_first_write(schema).storing(stores))
+            as Arc<dyn DataConnector>;
         let context = RuntimeConnectorContext::for_dataset(&dataset);
         let read_provider = sink_connector
             .read_provider(&context, &dataset)
