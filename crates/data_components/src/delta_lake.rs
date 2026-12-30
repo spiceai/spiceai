@@ -4489,6 +4489,35 @@ mod table_read_tests {
         );
     }
 
+    /// When the hinted checkpoint is gone and the log no longer starts at version 0, the
+    /// table cannot be read, and the error names the first version that is missing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_hinted_checkpoint_over_a_truncated_log_names_the_missing_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path();
+        for (version, id) in [(1, 2), (2, 3)] {
+            let name = format!("part-{id}.parquet");
+            let size = write_i32_file(&table.join(&name), &[("OrderId", vec![Some(id)])]);
+            write_commit(table, version, &[add_file(&name, size)]);
+        }
+        std::fs::write(
+            table.join("_delta_log/_last_checkpoint"),
+            r#"{"version":1,"size":1}"#,
+        )
+        .expect("checkpoint hint");
+        let error = DeltaTable::open(
+            table.to_str().expect("utf-8 path").to_owned(),
+            HashMap::new(),
+            &Handle::current(),
+        )
+        .await
+        .expect_err("no checkpoint and no commit 0");
+        assert_eq!(
+            error.to_string(),
+            "Failed to connect to the Delta Lake Table. Verify the Delta Lake Table configuration is valid, and try again. Received the following error while connecting: Table version 0 is missing or unavailable for this log operation."
+        );
+    }
+
     /// A column with collation metadata is refused when the table does not declare the
     /// table feature for it.
     #[tokio::test(flavor = "multi_thread")]
@@ -4516,6 +4545,8 @@ mod table_read_tests {
         );
     }
 
+    /// Spice compares strings byte by byte whatever collation a column declares, and a
+    /// table that declares the collation feature still loads.
     #[tokio::test(flavor = "multi_thread")]
     async fn collated_strings_keep_binary_sql_comparisons() {
         use arrow::array::StringArray;
