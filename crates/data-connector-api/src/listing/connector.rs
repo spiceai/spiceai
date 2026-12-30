@@ -26,6 +26,7 @@ use std::fmt::Display;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_tools::schema::expand_views_schema;
@@ -33,7 +34,9 @@ use async_trait::async_trait;
 use dataformat_json::{Format, SpiceJsonFormat};
 use dataformat_orc::OrcFormat;
 use datafusion::catalog::Session;
-use datafusion::common::{Constraints, DFSchema, GetExt, Result as DFResult, ScalarValue};
+use datafusion::common::{
+    Constraints, DFSchema, GetExt, Result as DFResult, ScalarValue, TableReference,
+};
 use datafusion::config::{ConfigField, TableParquetOptions};
 use datafusion::datasource::TableProvider;
 #[cfg(test)]
@@ -210,12 +213,22 @@ pub struct ListingTableTemplate {
     object_store: Arc<dyn ObjectStore>,
     /// Listing extension from [`ListingTableConnector::get_file_format_and_extension`].
     extension: String,
-    /// The dataset name, for schema-drift messages.
+    /// Name used in diagnostics.
     dataset_name: String,
+    /// Unique for this provider generation, including when a catalog or a
+    /// reload uses the same dataset name for a different object store.
+    listing_cache_ref: TableReference,
     /// Whether scans are checked for registered columns missing from every scanned file
     /// (see [`data_components::file_schema_drift`]). Off when `schema_source_path` names the
     /// schema: its columns need not appear in the data files.
     check_schema_drift: bool,
+}
+
+static NEXT_LISTING_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_listing_cache_ref() -> TableReference {
+    let id = NEXT_LISTING_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+    TableReference::bare(format!("__spice_listing_cache_{id}"))
 }
 
 impl ListingTableTemplate {
@@ -236,13 +249,19 @@ impl ListingTableTemplate {
     /// Returns an error if the listing options do not fit the file schema, such as a metadata
     /// column whose name a file column already uses.
     pub fn build(&self, table_path: ListingTableUrl) -> DFResult<Arc<dyn TableProvider>> {
+        let table_path = table_path.with_table_ref(next_listing_cache_ref());
         let table = Arc::new(self.listing_table(table_path.clone())?);
         Ok(self.wrap(table, table_path))
     }
 
     fn listing_table(&self, table_path: ListingTableUrl) -> DFResult<ListingTable> {
-        let options =
-            with_format_selected_file_filter(self.options.clone(), &table_path, &self.extension);
+        let options = with_format_selected_file_filter(
+            self.options
+                .clone()
+                .with_fresh_file_listing(table_path.is_collection()),
+            &table_path,
+            &self.extension,
+        );
         let config = ListingTableConfig::new(table_path)
             .with_listing_options(options)
             .with_schema(Arc::clone(&self.schema));
@@ -1851,14 +1870,14 @@ pub trait ListingTableConnector: DataConnector {
             .await?;
 
         // This shouldn't error because `listing_table_template` already parsed the same URL.
-        let table_path =
-            ListingTableUrl::parse(url.clone())
-                .boxed()
-                .context(crate::InternalSnafu {
-                    dataconnector: format!("{self}"),
-                    connector_component: ConnectorComponent::from(dataset),
-                    code: "LTC-RP-LTUP".to_string(), // ListingTableConnector-ReadProvider-ListingTableUrlParse
-                })?;
+        let table_path = ListingTableUrl::parse(url.clone())
+            .boxed()
+            .context(crate::InternalSnafu {
+                dataconnector: format!("{self}"),
+                connector_component: ConnectorComponent::from(dataset),
+                code: "LTC-RP-LTUP".to_string(), // ListingTableConnector-ReadProvider-ListingTableUrlParse
+            })?
+            .with_table_ref(template.listing_cache_ref.clone());
 
         // This shouldn't error because we're passing the schema and options correctly.
         let table_arc = Arc::new(template.listing_table(table_path.clone()).boxed().context(
@@ -1921,15 +1940,16 @@ pub trait ListingTableConnector: DataConnector {
     where
         Self: Display,
     {
+        let listing_cache_ref = next_listing_cache_ref();
         // This shouldn't error because we've already validated the URL in `get_object_store_url`.
-        let table_path =
-            ListingTableUrl::parse(url.clone())
-                .boxed()
-                .context(crate::InternalSnafu {
-                    dataconnector: format!("{self}"),
-                    connector_component: ConnectorComponent::from(dataset),
-                    code: "LTC-RP-LTUP".to_string(), // ListingTableConnector-ReadProvider-ListingTableUrlParse
-                })?;
+        let table_path = ListingTableUrl::parse(url.clone())
+            .boxed()
+            .context(crate::InternalSnafu {
+                dataconnector: format!("{self}"),
+                connector_component: ConnectorComponent::from(dataset),
+                code: "LTC-RP-LTUP".to_string(), // ListingTableConnector-ReadProvider-ListingTableUrlParse
+            })?
+            .with_table_ref(listing_cache_ref.clone());
 
         let object_store = self.get_object_store(dataset)?;
 
@@ -1975,12 +1995,13 @@ pub trait ListingTableConnector: DataConnector {
             } else if let Some(url) = dataset.params.get("schema_source_path") {
                 let url = self.get_object_store_url(dataset, Some(url))?;
                 let schema_infer_url = SensitiveListingTableUrl::new(
-                    ListingTableUrl::parse(&url).boxed().context(
-                        crate::UnableToGetSchemaInternalSnafu {
+                    ListingTableUrl::parse(&url)
+                        .boxed()
+                        .context(crate::UnableToGetSchemaInternalSnafu {
                             dataconnector: format!("{self}"),
                             connector_component: ConnectorComponent::from(dataset),
-                        },
-                    )?,
+                        })?
+                        .with_table_ref(next_listing_cache_ref()),
                     url,
                 );
                 let schema_infer_meta = verify_schema_source_path(
@@ -2014,6 +2035,7 @@ pub trait ListingTableConnector: DataConnector {
                         &last_modified_or_added.location,
                         dataset,
                         &format!("{self}"),
+                        &listing_cache_ref,
                     )?,
                     None,
                 )
@@ -2166,6 +2188,7 @@ pub trait ListingTableConnector: DataConnector {
             object_store,
             extension: extension.to_string(),
             dataset_name: dataset.name.to_string(),
+            listing_cache_ref,
             // An `ORC` collection infers from the scan path and ignores `schema_source_path`.
             check_schema_drift: (table_path.is_collection() && listing_extension_is_orc(extension))
                 || !dataset.params.contains_key("schema_source_path"),
@@ -3249,6 +3272,7 @@ fn to_listing_table_url(
     path: &Path,
     dataset: &DatasetSpec,
     dataconnector: &str,
+    listing_cache_ref: &TableReference,
 ) -> DataConnectorResult<SensitiveListingTableUrl> {
     let mut new_url = original_url.clone();
     // `set_path` keeps a `%` as written, so a name that holds one (`Region=50%25`, as a
@@ -3259,12 +3283,13 @@ fn to_listing_table_url(
         new_url.set_path(&format!("/{path}"));
     }
 
-    let sensitive_url = ListingTableUrl::parse(&new_url).boxed().context(
-        crate::UnableToGetSchemaInternalSnafu {
+    let sensitive_url = ListingTableUrl::parse(&new_url)
+        .boxed()
+        .context(crate::UnableToGetSchemaInternalSnafu {
             dataconnector: dataconnector.to_string(),
             connector_component: ConnectorComponent::from(dataset),
-        },
-    )?;
+        })?
+        .with_table_ref(listing_cache_ref.clone());
 
     Ok(SensitiveListingTableUrl::new(sensitive_url, new_url))
 }
@@ -3394,7 +3419,6 @@ fn connector_docs_page(connector: &str) -> String {
 mod tests {
     use arrow::array::{Array, RecordBatch};
     use chrono::{TimeZone, Utc};
-    use datafusion::common::TableReference;
     use datafusion_table_providers::util::secrets::to_secret_map;
     use futures::StreamExt;
     use futures::stream::{self, BoxStream};
@@ -3426,8 +3450,14 @@ mod tests {
                 "back\\slash/é日本.parquet",
             ] {
                 let path = Path::parse(format!("data/t/{name}")).expect("a valid object path");
-                let url = to_listing_table_url(&original, &path, &dataset, "test")
-                    .expect("a listing table URL");
+                let url = to_listing_table_url(
+                    &original,
+                    &path,
+                    &dataset,
+                    "test",
+                    &TableReference::bare("listing-test"),
+                )
+                .expect("a listing table URL");
                 assert_eq!(
                     url.expose_sensitive_url().prefix(),
                     &path,
@@ -3518,6 +3548,7 @@ mod tests {
     /// exercise `list_all_files` without writing thousands of files to disk.
     #[derive(Debug)]
     struct ListingStoreConnector {
+        runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         params: Parameters,
         store: Arc<dyn ObjectStore>,
     }
@@ -3535,6 +3566,17 @@ mod tests {
 
         fn get_params(&self) -> &Parameters {
             &self.params
+        }
+
+        fn get_session_context(&self) -> SessionContext {
+            // Inference and the SQL session must resolve the same in-memory stores.
+            SessionContext::new_with_config_rt(
+                get_df_default_config().set_bool(
+                    "datafusion.execution.listing_table_ignore_subdirectory",
+                    false,
+                ),
+                Arc::clone(&self.runtime_env),
+            )
         }
 
         fn get_tokio_io_runtime(&self) -> Handle {
@@ -3908,6 +3950,7 @@ mod tests {
             .collect();
         let store = Arc::new(TestObjectStore::new(meta_files));
         let connector = ListingStoreConnector {
+            runtime_env: SessionContext::new().runtime_env(),
             params: Parameters::new(
                 to_secret_map(HashMap::from([(
                     "file_format".to_string(),
@@ -6248,6 +6291,106 @@ mod tests {
             .schema()
             .field_with_name("extra")
             .expect("scan-path merge must keep extra from table/data/id_extra.orc");
+    }
+
+    /// Two same-named provider generations on different stores use distinct
+    /// cache references through the production creation path (#18503).
+    #[tokio::test]
+    async fn hive_listings_have_distinct_scopes_and_see_appends() {
+        let ctx = SessionContext::new();
+        let objects = [
+            ("one", "facts/p=a%2Bb/a.csv"),
+            ("two", "facts/p=other/b.csv"),
+        ];
+        let mut cache_refs = Vec::new();
+        let mut stores = Vec::new();
+        for (name, key) in objects {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            store
+                .put(&Path::parse(key).expect("object path"), "id\n7\n".into())
+                .await
+                .expect("write CSV");
+            let url = Url::parse(&format!("memory://{name}/facts/")).expect("listing URL");
+            ctx.runtime_env()
+                .register_object_store(&url, Arc::clone(&store) as Arc<dyn ObjectStore>);
+            stores.push(Arc::clone(&store));
+            let connector = ListingStoreConnector {
+                runtime_env: ctx.runtime_env(),
+                params: Parameters::new(
+                    to_secret_map(HashMap::from([(
+                        "file_format".to_string(),
+                        "csv".to_string(),
+                    )]))
+                    .into_iter()
+                    .collect(),
+                    "test",
+                    TEST_PARAMETERS,
+                )
+                .with_tracked_origins(),
+                store,
+            };
+            let mut dataset = DatasetSpec::new(url.to_string(), TableReference::bare("orders"));
+            dataset
+                .params
+                .insert("hive_partitioning_enabled".to_string(), "true".to_string());
+            let (Some(file_format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("CSV file format")
+            else {
+                panic!("expected a CSV file format");
+            };
+            let table = connector
+                .create_listing_table(
+                    &dataset,
+                    &url,
+                    &extension,
+                    file_format,
+                    &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                        as Arc<dyn MemoryPool>),
+                )
+                .await
+                .expect("create_listing_table production path");
+            let listing = spice_table::find_concrete::<ListingTable>(
+                table.as_ref(),
+                spice_table::LayerWalk::Read,
+            )
+            .expect("listing provider beneath the guard");
+            let cache_ref = listing.table_paths()[0]
+                .get_table_ref()
+                .clone()
+                .expect("scoped listing reference");
+            assert!(listing.options().fresh_file_listing);
+            cache_refs.push(cache_ref);
+            ctx.register_table(name, table).expect("register table");
+        }
+        let rows = pretty_rows(
+            &ctx,
+            "SELECT p FROM one UNION ALL SELECT p FROM two ORDER BY p",
+        )
+        .await;
+        assert_eq!(cells(&rows), ["a+b", "other"]);
+
+        assert_ne!(cache_refs[0], cache_refs[1]);
+        stores[0]
+            .put(
+                &Path::parse("facts/p=a%2Bb/new.csv").expect("object path"),
+                "id\n8\n".into(),
+            )
+            .await
+            .expect("write later CSV");
+        let (one, two) = tokio::join!(
+            pretty_rows(
+                &ctx,
+                "SELECT id AS i, p FROM one WHERE p = 'a+b' ORDER BY id"
+            ),
+            pretty_rows(
+                &ctx,
+                "SELECT id AS i, p FROM two WHERE p = 'other' ORDER BY id"
+            )
+        );
+        assert_eq!(cells(&one), ["7 | a+b", "8 | a+b"]);
+        assert_eq!(cells(&two), ["7 | other"]);
     }
 
     /// `schema_source_path` replaces only the file schema. The hive partition

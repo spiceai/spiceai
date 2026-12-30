@@ -566,12 +566,13 @@ mod tests {
     }
 
     impl CountingStore {
-        fn record_list(&self, prefix: Option<&ObjectPath>) {
+        fn record_list(&self, prefix: Option<&ObjectPath>, operation: &str) {
             self.counts.list.fetch_add(1, Ordering::SeqCst);
+            let prefix = prefix.map_or_default(ObjectPath::as_ref);
             self.counts
                 .list_prefixes
                 .lock()
-                .push(prefix.map_or_default(ToString::to_string));
+                .push(format!("{operation} {prefix}"));
         }
     }
 
@@ -587,7 +588,7 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.record_list(prefix);
+            self.record_list(prefix, "files");
             self.inner.list(prefix)
         }
 
@@ -595,7 +596,7 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> object_store::Result<ListResult> {
-            self.record_list(prefix);
+            self.record_list(prefix, "directories");
             self.inner.list_with_delimiter(prefix).await
         }
 
@@ -658,8 +659,8 @@ mod tests {
         PutPayload::from(buffer)
     }
 
-    /// The `ListingTable` over `url` the way a file dataset builds it, with the empty-listing
-    /// check (`guarded`) or without it.
+    /// Isolate the cost of the empty-listing check with the same cache key and
+    /// listing options on both sides.
     fn listing_over(url: &str, guarded: bool) -> Arc<dyn TableProvider> {
         let url = ListingTableUrl::parse(url).expect("listing url");
         let config = ListingTableConfig::new(url.clone())
@@ -795,14 +796,18 @@ mod tests {
         std::mem::take(&mut *store.counts.list_prefixes.lock())
     }
 
-    /// A `ListingTable` over `url` partitioned by `day`, the way a file dataset builds it,
-    /// with the empty-listing check (`guarded`) or without the layer at all.
-    fn day_partitioned(url: &str, guarded: bool) -> Arc<dyn TableProvider> {
-        let url = ListingTableUrl::parse(url).expect("listing url");
+    /// With a provider name, use the file connector's scoped, fresh listing.
+    /// Without one, exercise the layer with `DataFusion`'s shared cache entry.
+    fn day_partitioned(url: &str, guarded: bool, provider: Option<&str>) -> Arc<dyn TableProvider> {
+        let mut url = ListingTableUrl::parse(url).expect("listing url");
+        if let Some(name) = provider {
+            url = url.with_table_ref(datafusion::common::TableReference::bare(name));
+        }
         let config = ListingTableConfig::new(url.clone())
             .with_listing_options(
                 ListingOptions::new(Arc::new(ParquetFormat::default()))
                     .with_file_extension(".parquet")
+                    .with_fresh_file_listing(provider.is_some())
                     .with_table_partition_cols(vec![("day".to_string(), DataType::Utf8)]),
             )
             .with_schema(Arc::new(Schema::new(vec![Field::new(
@@ -824,11 +829,9 @@ mod tests {
         }
     }
 
-    /// The layer drops the cached listing before every scan, so every scan misses the
-    /// list-files cache. A scan whose partition filter names one partition lists only
-    /// that partition, every time, not the whole dataset. A scan that finds no file in
-    /// its partition then lists the dataset once to check that the source still has a
-    /// data file.
+    /// Directory discovery finds every spelling of the selected day. Only
+    /// those directories receive recursive file listings. A missing day
+    /// still needs one source-wide check for an empty dataset.
     #[tokio::test]
     async fn a_partition_filtered_scan_lists_only_its_partition() {
         let ctx = SessionContext::new();
@@ -850,27 +853,56 @@ mod tests {
             &url::Url::parse("memory://probe").expect("store url"),
             Arc::clone(&store) as Arc<dyn ObjectStore>,
         );
-        ctx.register_table("t", day_partitioned("memory://probe/facts/", true))
-            .expect("register");
+        ctx.register_table(
+            "t",
+            day_partitioned("memory://probe/facts/", true, Some("t")),
+        )
+        .expect("register");
 
         let in_partition = "SELECT count(*) FROM t WHERE day = '2'";
         for _ in 0..2 {
             assert_eq!(
                 lists_per_query(&ctx, &store, in_partition, 20).await,
-                ["facts/day=2"]
+                ["directories facts", "files facts/day=2"]
             );
         }
         assert_eq!(
             lists_per_query(&ctx, &store, "SELECT count(*) FROM t", 30).await,
-            ["facts"]
+            ["files facts"]
         );
         assert_eq!(
             lists_per_query(&ctx, &store, in_partition, 20).await,
-            ["facts/day=2"]
+            ["directories facts", "files facts/day=2"]
         );
         assert_eq!(
             lists_per_query(&ctx, &store, "SELECT count(*) FROM t WHERE day = '9'", 0).await,
-            ["facts/day=9", "facts"]
+            ["directories facts", "files facts"]
+        );
+        // A bare provider has no layer to evict a stale listing for it.
+        ctx.register_table(
+            "bare",
+            day_partitioned("memory://probe/facts/", false, Some("bare")),
+        )
+        .expect("register bare provider");
+        assert_eq!(count(&ctx, "SELECT count(*) FROM bare").await, 30);
+        // An added partition with the same decoded value must appear on the
+        // next scan. Neither spelling permits listing the files for day 1.
+        store
+            .inner
+            .put(
+                &ObjectPath::parse("facts/day=%32/part-1.parquet").expect("encoded day"),
+                parquet_payload(31..=33),
+            )
+            .await
+            .expect("put second spelling");
+        assert_eq!(count(&ctx, "SELECT count(*) FROM bare").await, 33);
+        assert_eq!(
+            lists_per_query(&ctx, &store, in_partition, 23).await,
+            [
+                "directories facts",
+                "files facts/day=%32",
+                "files facts/day=2"
+            ]
         );
     }
 
@@ -903,11 +935,11 @@ mod tests {
             &url::Url::parse("memory://probe").expect("store url"),
             Arc::clone(&store) as Arc<dyn ObjectStore>,
         );
-        ctx.register_table("t", day_partitioned("memory://probe/facts/", true))
+        ctx.register_table("t", day_partitioned("memory://probe/facts/", true, None))
             .expect("register t");
-        ctx.register_table("p", day_partitioned("memory://probe/facts/", false))
+        ctx.register_table("p", day_partitioned("memory://probe/facts/", false, None))
             .expect("register p");
-        ctx.register_table("o", day_partitioned("memory://probe/other/", true))
+        ctx.register_table("o", day_partitioned("memory://probe/other/", true, None))
             .expect("register o");
 
         // The guarded table's partition scan misses the cache and lists one partition;

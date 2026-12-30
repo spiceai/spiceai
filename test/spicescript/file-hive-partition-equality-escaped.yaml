@@ -1,0 +1,150 @@
+# Writers can disagree about which characters to escape. Read every directory
+# for the decoded partition value, even below another partition (#18503).
+name: file-hive-partition-equality-escaped
+duration: 5s
+description: >
+  Compare Hive partition equalities on a Parquet tree with DuckDB reading
+  the same files, both in place and accelerated into Cayenne. Include a
+  partition split across a literal and a percent-encoded directory name.
+
+sources:
+  src: { kind: duckdb }
+
+variants:
+  federated: {}
+  cayenne:
+    datasets:
+      h: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+      selected:
+        acceleration:
+          enabled: true
+          engine: cayenne
+          mode: file
+          refresh_mode: full
+          refresh_check_interval: 1h
+          refresh_sql: SELECT * FROM selected WHERE "Region" = 'mix+b'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: file-hive-partition-equality-escaped
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: 'file:${instance.dir}/lake/'
+      name: h
+      params: &params { file_format: parquet, hive_partitioning_enabled: true }
+    - from: 'file:${instance.dir}/lake/'
+      name: selected
+      params: *params
+
+defaults:
+  expect: { oracle: src }
+  # A cluster buckets the acceleration on this column (--cluster).
+  cluster-partition-by: { '*': Id }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE staged AS SELECT * FROM (VALUES
+          (1, 'plain', '2024'), (2, 'x=y', '2024'), (3, 'a+b', '2024'), (4, 'it''s', '2024'), (5, 'a:b', '2024'),
+          (6, 'a"b', '2024'), (7, 'a*b', '2024'), (8, 'a&b', '2024'), (9, 'a,b', '2024'), (10, 'a;b', '2024'),
+          (11, 'a@b', '2024'), (12, 'a$b', '2024'), (13, 'a[b]', '2024'), (14, 'a{b}', '2024'), (15, 'a^b', '2024'),
+          (16, 'a|b', '2024'), (17, 'a<b>', '2024'), (18, 'a(b)', '2024'), (19, 'a!b', '2024'), (20, 'a~b', '2024'),
+          (21, 'plain', 'x=y'), (22, 'mix+b', '2024'), (23, 'mix+b2', '2024'), (24, 'mix%2Bb', '2024'),
+          (25, 'north west', '2024-01'), (26, NULL, '2024'), (29, 'plain', '2024-01')
+        ) AS v("Id", "Region", yr);
+        COPY staged TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr));
+        INSERT INTO staged VALUES (27, 'mix+b', '2024'), (28, 'north west', '2024-01'), (30, 'plain', '2024-01'), (32, 'plain', 'x=y');
+        COPY (SELECT "Id", yr FROM staged WHERE "Id" = 27) TO '${instance.dir}/lake/Region=mix+b' (FORMAT parquet, PARTITION_BY (yr));
+        COPY (SELECT "Id" FROM staged WHERE "Id" = 28) TO '${instance.dir}/lake/Region=north%20west/yr=2024%2D01' (FORMAT parquet, PER_THREAD_OUTPUT);
+        COPY (SELECT "Id" FROM staged WHERE "Id" = 30) TO '${instance.dir}/lake/Region=plain/yr=2024%2D01' (FORMAT parquet, PER_THREAD_OUTPUT);
+        COPY (SELECT "Id", yr FROM staged WHERE "Id" = 32) TO '${instance.dir}/lake/Region=%70lain' (FORMAT parquet, PARTITION_BY(yr));
+        CREATE VIEW h AS SELECT * FROM read_parquet('${instance.dir}/lake/**/*.parquet', hive_partitioning = true, hive_types_autocast = false);
+  - source-query:
+      src: >-
+        SELECT (SELECT count(*) FROM (SELECT "Id", "Region", yr FROM h EXCEPT ALL SELECT "Id", "Region", yr FROM staged))
+        + (SELECT count(*) FROM (SELECT "Id", "Region", yr FROM staged EXCEPT ALL SELECT "Id", "Region", yr FROM h))
+    expect: { rows: [[0]] }
+  # Ensure the writer actually produced two different spellings.
+  - source-query:
+      src: >-
+        SELECT count(*) FILTER (WHERE filename LIKE '%/Region=mix+b/%'),
+               count(*) FILTER (WHERE contains(filename, '/Region=mix%2Bb/'))
+        FROM read_parquet('${instance.dir}/lake/**/*.parquet', filename = true)
+    expect: { rows: [[1, 1]] }
+  - source-query:
+      src: >-
+        SELECT count(*) FROM read_parquet('${instance.dir}/lake/**/*.parquet', filename = true)
+        WHERE contains(filename, '/Region=%70lain/yr=x%3Dy/')
+    expect: { rows: [[1]] }
+  - start: {}
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'mix+b' ORDER BY "Id"
+  # Without a filter every row is read, under its unescaped value.
+  - query: SELECT "Id", "Region", yr FROM h ORDER BY "Id"
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'plain' AND yr = '2024'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'x=y'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a+b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'it''s'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a:b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a"b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a*b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a&b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a,b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a;b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a@b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a$b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a[b]'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a{b}'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a^b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a|b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a<b>'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a(b)'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a!b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'a~b'
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'plain' AND yr = 'x=y'
+  - query: SELECT count(*) AS n FROM h WHERE "Region" = 'x=y'
+  # The literal percent escape is a different key. Constrain both levels
+  # and reverse the equality so the same two files must still be found.
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'mix%2Bb'
+  - query: SELECT "Id", "Region", yr FROM h WHERE 'mix+b' = "Region" AND yr = '2024' ORDER BY "Id"
+  - query: SELECT count(*) AS n FROM h WHERE "Region" = 'mix+b' AND yr = '202'
+  - query: SELECT count(*) AS n FROM h WHERE "Region" = 'absent+key'
+  # A parent with multiple spellings must not force a single spelling below it.
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'north west' AND yr = '2024-01' ORDER BY "Id"
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'plain' AND yr = '2024-01' ORDER BY "Id"
+  - query: SELECT "Id", "Region", yr FROM h WHERE "Region" IS NULL
+  # The scan reads the partition's file instead of nothing.
+  - explain: SELECT "Id" FROM h WHERE "Region" = 'x=y'
+    analyze: true
+    only: federated
+    contains: ['file_type=parquet']
+  - explain: SELECT "Id" FROM h WHERE "Region" = 'mix+b' AND yr = '2024'
+    analyze: true
+    only: federated
+    contains:
+      - 'lake/Region=mix+b/yr=2024/'
+      - 'lake/Region=mix%2Bb/yr=2024/'
+      - 'files_opened=2'
+    omits: ['Region=mix%2Bb2', 'Region=mix%252Bb']
+
+  # Check the contents of the copy filtered by refresh_sql at startup
+  # and after another matching file arrives.
+  - explain: SELECT "Id" FROM selected
+    only: cayenne
+    contains: [CayenneAccelerationExec]
+    omits: ['file_type=parquet']
+  - query: SELECT "Id", "Region", yr FROM selected ORDER BY "Id"
+    only: cayenne
+    expect: { rows: [[22, 'mix+b', '2024'], [27, 'mix+b', '2024']] }
+  - source-exec:
+      src: |
+        COPY (SELECT 31 AS "Id", 'mix+b' AS "Region", '2025' AS yr)
+        TO '${instance.dir}/lake' (FORMAT parquet, PARTITION_BY ("Region", yr), APPEND);
+    only: cayenne
+  - refresh: selected
+    only: cayenne
+  - query: SELECT "Id", "Region", yr FROM selected ORDER BY "Id"
+    only: cayenne
+    eventually: 15s
+    expect: { rows: [[22, 'mix+b', '2024'], [27, 'mix+b', '2024'], [31, 'mix+b', '2025']] }
