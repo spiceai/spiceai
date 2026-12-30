@@ -1,5 +1,5 @@
 name: kafka-tpch
-duration: 60s
+duration: 38s
 tags: [long]
 description: >
   TPC-H (scale 0.01) read from a Kafka topic per table answers as PostgreSQL
