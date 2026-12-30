@@ -830,7 +830,7 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.match(bench, /^ {4}outputs:\n {6}snapshot_commit: \$\{\{ steps\.snapshot_commit\.outputs\.committed \}\}$/m);
   assert.match(bench, /^ {8}id: snapshot_commit$/m);
   assert.match(bench, /^ {10}echo "committed=true" >> "\$\{GITHUB_OUTPUT\}"$/m);
-  assert.match(benchPush, /^ {4}needs: run-bench\n {4}if: needs\.run-bench\.outputs\.snapshot_commit == 'true'$/m);
+  assert.match(benchPush, /^ {4}needs: run-bench\n(?: {4}#.*\n)* {4}if: \$\{\{ !cancelled\(\) && needs\.run-bench\.outputs\.snapshot_commit == 'true' \}\}$/m);
   const uploaded = /uses: actions\/upload-artifact@.*\n {8}with:\n {10}name: (\S+)\n {10}path: \$\{\{ runner\.temp \}\}\/snapshots\/(\S+)$/m.exec(bench);
   assert.ok(uploaded, 'the benchmark job uploads its snapshot bundle');
   // A caller on another ref runs its own push-snapshots job against trunk's called

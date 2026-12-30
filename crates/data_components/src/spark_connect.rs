@@ -503,7 +503,7 @@ impl TableProvider for SparkConnectTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -533,7 +533,7 @@ impl SparkConnectExecutionPlan {
         spark_connect: SparkConnect,
         spark_table_reference: Arc<str>,
         schema: &SchemaRef,
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Self> {
@@ -1127,10 +1127,8 @@ mod tests {
     /// `DatabricksSparkConnect::new_with_rate_controller` formats
     /// `user_agent={user_agent}` into the connection string, `from_connection`
     /// keeps it in `base_options` (only `token` and `session_id` are dropped), and
-    /// `render_connection` puts it back for `SparkSessionBuilder::remote`. Fork
-    /// PRs #9 and #10 are what make the builder read the option and send it as the
-    /// whole `client_type`; without them Databricks attributes Spice's traffic to
-    /// the connect library, and nothing fails while it does.
+    /// `render_connection` puts it back for `SparkSessionBuilder::remote`. If the
+    /// library's own string follows the value, Databricks attributes the traffic to that.
     ///
     /// Read out of `Debug` because the value's only other appearance is the
     /// `client_type` field of an outgoing Spark Connect request, which needs a
@@ -1142,19 +1140,25 @@ mod tests {
     fn a_connection_string_user_agent_replaces_the_client_default() {
         const DEFAULT_MARKER: &str = "_SPARK_CONNECT_RUST";
 
-        let configured = SparkSessionBuilder::remote(TEST_CONNECTION)
-            .expect("the Databricks connection string should parse");
-        let configured = format!("{:?}", configured.channel_builder);
-        assert!(
-            configured.contains("SpiceAI_OSS/1.0"),
-            "the connection string's user agent never reached the client, so Databricks \
-             attributes Spice's traffic to the connect library instead: {configured}"
-        );
-        assert!(
-            !configured.contains(DEFAULT_MARKER),
-            "the user agent extends the library default rather than replacing it, which is \
-             not the attribution Databricks is given: {configured}"
-        );
+        // The option as Spice writes it, and as a URL query.
+        for connection in [
+            TEST_CONNECTION,
+            "sc://127.0.0.1:15002/?user_agent=SpiceAI_OSS/1.0",
+        ] {
+            let configured = SparkSessionBuilder::remote(connection)
+                .expect("a connection string with a user agent should parse");
+            let configured = format!("{:?}", configured.channel_builder);
+            assert!(
+                configured.contains(r#"user_agent: Some("SpiceAI_OSS/1.0")"#),
+                "the client has to send exactly the connection string's user agent: Databricks \
+                 attributes traffic by the whole value: {configured}"
+            );
+            assert!(
+                !configured.contains(DEFAULT_MARKER),
+                "the user agent extends the library default rather than replacing it, which is \
+                 not the attribution Databricks is given: {configured}"
+            );
+        }
 
         let defaulted = SparkSessionBuilder::remote("sc://127.0.0.1:15002/;user_id=spice.ai")
             .expect("a connection string without a user agent should parse");

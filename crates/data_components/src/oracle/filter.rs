@@ -21,7 +21,10 @@ use datafusion::{
     common::ScalarValue,
     logical_expr::{Operator, TableProviderFilterPushDown},
     prelude::Expr,
+    sql::unparser::Unparser,
 };
+
+use crate::oracle::execution_plan::OracleExecPlan;
 
 /// Only a comparison of columns and literals is pushed. Anything computed stays in `DataFusion`:
 /// Oracle has no integer division (`3 / 2` is 1.5), reads `''` as NULL, and lacks or names
@@ -35,11 +38,19 @@ pub(super) fn classify_filter(filter: &Expr, schema: &Schema) -> TableProviderFi
         Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
     ) && is_pushable_operand(&comparison.left, schema)
         && is_pushable_operand(&comparison.right, schema)
+        && has_oracle_sql(filter)
     {
         TableProviderFilterPushDown::Exact
     } else {
         TableProviderFilterPushDown::Unsupported
     }
+}
+
+/// `scan` writes the filter with this dialect.
+fn has_oracle_sql(filter: &Expr) -> bool {
+    Unparser::new(&OracleExecPlan::dialect())
+        .expr_to_sql(filter)
+        .is_ok()
 }
 
 fn is_pushable_operand(expr: &Expr, schema: &Schema) -> bool {
@@ -161,5 +172,26 @@ mod tests {
         ] {
             assert!(!is_pushed(&filter), "{filter}");
         }
+    }
+
+    /// Oracle has no `= ANY` over an array, so a filter with one inside is not promised.
+    #[test]
+    fn a_filter_without_oracle_sql_is_not_pushed() {
+        use crate::sql_expr::test_plans;
+        use datafusion::logical_expr::when;
+
+        let schema = test_plans::schema();
+        assert_eq!(
+            classify_filter(&test_plans::plain(), &schema),
+            TableProviderFilterPushDown::Exact
+        );
+        let nested = when(test_plans::eq_any(), lit(1_i64))
+            .otherwise(lit(0_i64))
+            .expect("case")
+            .eq(lit(1_i64));
+        assert_eq!(
+            classify_filter(&nested, &schema),
+            TableProviderFilterPushDown::Unsupported
+        );
     }
 }

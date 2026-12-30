@@ -130,9 +130,8 @@ steps:
       SELECT count(*) AS n, count("Region") AS regions, count(DISTINCT "Region") AS distinct_regions, count(yr) AS years,
       min("Region") AS lo, max("Region") AS hi, min(yr) AS first_year, max(yr) AS last_year FROM h
     expect: { oracle: src }
-  # Each escaped value, by equality. Read in place, an equality on a value that
-  # holds `=`, `+` or `'` returns no rows
-  # (#18503, known-failing/files-and-lakes/file-hive-partition-equality-escaped.yaml).
+  # Each escaped value, by equality. The values that the writer and the listing
+  # spell differently are in file-hive-partition-equality-escaped.yaml.
   - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'east'
     expect: { oracle: src }
   - query: SELECT "Id", "Region", yr FROM h WHERE "Region" = 'north west'

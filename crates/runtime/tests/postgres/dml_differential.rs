@@ -42,6 +42,8 @@ limitations under the License.
 //! holds quotes. The tables live in a database whose sessions default to a
 //! time zone west of UTC, so a literal rendered as a `timestamptz` changes the
 //! rows a statement writes.
+//!
+//! It also names instants by their hour in a time zone.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -80,7 +82,7 @@ const ORACLE: &str = "dml_oracle";
 
 /// The columns of the fixture, as `CREATE TABLE` declares them.
 const COLUMNS: &str = "id integer PRIMARY KEY, grp integer, qty bigint, name text, \
-     price numeric(10, 2), flag boolean, d date, ts timestamp";
+     price numeric(10, 2), flag boolean, d date, ts timestamp, at_utc timestamptz, mark integer";
 
 /// The rows every table starts from.
 const SEED_ROWS: &str = r"
@@ -101,21 +103,22 @@ const SEED_ROWS: &str = r"
    (15, NULL, 15, 'back\slash', 15.15, NULL, '2024-12-31', '2024-12-31 23:59:59'),
    (16, 6, -2147483649, 'a\%b', -99999999.99, false, '2024-07-04', '2024-07-04 12:00:00')";
 
+/// Gives every row the instant its `ts` names in UTC.
+const SEED_INSTANTS: &str = "SET at_utc = ts AT TIME ZONE 'UTC'";
+
 /// One statement of the history, with `{t}` standing for the table.
 struct Step {
     sql: &'static str,
+    /// The statement for `PostgreSQL` where `sql` means another thing there: Spice reads a
+    /// `timestamptz` in UTC, and `PostgreSQL` in the zone of the session.
+    in_postgres: Option<&'static str>,
     /// Whether changing no row is the right answer. Every other step must
     /// change rows in the oracle table, so a statement that matched nothing on
     /// every side cannot pass for agreement.
     none: bool,
-    /// Whether Spice refuses the statement today, because its `PostgreSQL`
-    /// writer cannot render one of the expressions in it. A refusal is an
-    /// error, not a wrong answer: the error must be that one
-    /// ([`UNSUPPORTED_EXPRESSION`]), the table must be left as it was, and the
-    /// statement then runs on the table directly so the next step starts from
-    /// the oracle's rows. A step marked here that Spice starts to run fails
-    /// too, so the mark comes off and the step is compared in full.
-    refused: bool,
+    /// Text of the error with which Spice refuses the statement. The table must stay as it
+    /// was, and the statement then runs on it directly, so the next step starts equal.
+    refused: Option<&'static str>,
 }
 
 /// The error of the `datafusion-table-providers` SQL writer for an expression
@@ -123,26 +126,42 @@ struct Step {
 /// connection error cannot pass for a known refusal.
 const UNSUPPORTED_EXPRESSION: &str = "Expression not supported";
 
+/// The error for a time in a named zone that a statement cannot carry exactly.
+const ZONE_NOT_CARRIED: &str = "converts a timestamp to the time zone 'Asia/Seoul' in a way the statement cannot carry exactly";
+
 const fn changes(sql: &'static str) -> Step {
     Step {
         sql,
+        in_postgres: None,
         none: false,
-        refused: false,
+        refused: None,
     }
 }
 
 const fn no_change(sql: &'static str) -> Step {
     Step {
         sql,
+        in_postgres: None,
         none: true,
-        refused: false,
+        refused: None,
     }
 }
 
 impl Step {
-    const fn refused(self) -> Self {
+    const fn in_postgres(self, sql: &'static str) -> Self {
         Self {
-            refused: true,
+            in_postgres: Some(sql),
+            ..self
+        }
+    }
+
+    const fn refused(self) -> Self {
+        self.refused_with(UNSUPPORTED_EXPRESSION)
+    }
+
+    const fn refused_with(self, error: &'static str) -> Self {
+        Self {
+            refused: Some(error),
             ..self
         }
     }
@@ -151,8 +170,32 @@ impl Step {
 /// The statements, applied in order to every table. Each one is valid, and
 /// means the same, in `PostgreSQL` and in Spice's SQL dialect.
 const HISTORY: &[Step] = &[
+    // Instants: an hour in UTC, an hour in a zone given by its offset, whose sign
+    // `PostgreSQL` reads the other way round, and text with an offset.
+    changes("UPDATE {t} SET mark = 1 WHERE extract(hour FROM at_utc) = 12").in_postgres(
+        "UPDATE {t} SET mark = 1 WHERE extract(hour FROM at_utc AT TIME ZONE 'UTC') = 12",
+    ),
+    changes("UPDATE {t} SET mark = 2 WHERE extract(hour FROM at_utc AT TIME ZONE '+09:00') = 9")
+        .in_postgres(
+            "UPDATE {t} SET mark = 2 \
+         WHERE extract(hour FROM at_utc AT TIME ZONE INTERVAL '09:00') = 9",
+        ),
+    changes(
+        "UPDATE {t} SET mark = 3 WHERE at_utc >= TIMESTAMPTZ '2024-02-29T21:30:00+09:00' \
+         AND at_utc < TIMESTAMPTZ '2024-02-29T21:31:00+09:00'",
+    ),
+    // `PostgreSQL` would read the format of `to_char` another way, and has its own time zones.
+    changes(
+        "UPDATE {t} SET mark = 4 WHERE to_char(at_utc AT TIME ZONE 'Asia/Seoul', '%H') = '21'",
+    )
+    .in_postgres(
+        "UPDATE {t} SET mark = 4 WHERE to_char(at_utc AT TIME ZONE 'Asia/Seoul', 'HH24') = '21'",
+    )
+    .refused_with(ZONE_NOT_CARRIED),
+    changes("UPDATE {t} SET ts = at_utc AT TIME ZONE 'Asia/Seoul' WHERE id = 13")
+        .refused_with(ZONE_NOT_CARRIED),
     // Predicates whose NULL semantics a translation can lose.
-    no_change("DELETE FROM {t} WHERE grp NOT IN (1, NULL)").refused(),
+    no_change("DELETE FROM {t} WHERE grp NOT IN (1, NULL)"),
     no_change("UPDATE {t} SET qty = 0 WHERE NOT (grp = 1 OR grp IS NULL) AND grp IS NULL")
         .refused(),
     changes("DELETE FROM {t} WHERE grp IS NULL AND qty IS NULL").refused(),
@@ -184,7 +227,7 @@ const HISTORY: &[Step] = &[
         "UPDATE {t} SET qty = 1 WHERE ts > TIMESTAMP '1999-12-31 23:59:59.999998' AND ts < TIMESTAMP '2000-01-01 00:00:00'",
     ),
     // Inserts: NULLs, boundaries, a quote, an empty string, an explicit column list.
-    changes("INSERT INTO {t} VALUES (17, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
+    changes("INSERT INTO {t} VALUES (17, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
     changes(
         "INSERT INTO {t} (id, name, price, qty) VALUES \
          (18, 'x''y', 12.34, -9223372036854775808), (19, '', -0.01, 9223372036854775807)",
@@ -196,6 +239,21 @@ const HISTORY: &[Step] = &[
     changes("UPDATE {t} SET d = DATE '2150-12-31' WHERE d = DATE '2100-06-15'"),
     changes("DELETE FROM {t} WHERE d < DATE '1900-01-01'"),
     changes("DELETE FROM {t} WHERE d > DATE '2100-01-01'"),
+    // An instant whose hour is 16 in UTC and 1 in the zone the filter casts to.
+    changes(
+        "INSERT INTO {t} (id, at_utc) VALUES (22, TIMESTAMPTZ '2024-06-15T16:00:00Z'), \
+         (23, TIMESTAMPTZ '2024-06-15T17:00:00Z')",
+    ),
+    changes("DELETE FROM {t} WHERE to_char(at_utc AT TIME ZONE 'Asia/Seoul', '%H') = '02'")
+        .in_postgres(
+            "DELETE FROM {t} WHERE to_char(at_utc AT TIME ZONE 'Asia/Seoul', 'HH24') = '02'",
+        )
+        .refused_with(ZONE_NOT_CARRIED),
+    changes(
+        "DELETE FROM {t} WHERE extract(hour FROM \
+         arrow_cast(at_utc, 'Timestamp(Nanosecond, Some(\"Asia/Seoul\"))')) = 1",
+    )
+    .in_postgres("DELETE FROM {t} WHERE extract(hour FROM at_utc AT TIME ZONE 'Asia/Seoul') = 1"),
     // Text shaped like SQL is a value that no row holds.
     no_change("UPDATE {t} SET qty = 0 WHERE name = 'x'' OR ''1''=''1'"),
     no_change("DELETE FROM {t} WHERE name = 'x'' OR ''1''=''1'"),
@@ -281,10 +339,13 @@ fn source_rows_sql(table: &str) -> String {
 /// text as they are, `numeric` and `date` cast to text, `boolean` as an
 /// integer. The `timestamp` column, which the two render differently, is
 /// compared on the `PostgreSQL` side by [`source_rows_sql`].
+///
+/// An instant is read as its hour in a named zone.
 fn shared_rows_sql(table: &str) -> String {
     format!(
         "SELECT id, grp, qty, name, CAST(price AS VARCHAR), \
-         CASE WHEN flag THEN 1 WHEN NOT flag THEN 0 END, CAST(d AS VARCHAR) \
+         CASE WHEN flag THEN 1 WHEN NOT flag THEN 0 END, CAST(d AS VARCHAR), \
+         CAST(EXTRACT(HOUR FROM at_utc AT TIME ZONE 'Asia/Seoul') AS INTEGER), mark \
          FROM {table} ORDER BY id"
     )
 }
@@ -432,7 +493,8 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                 client
                     .batch_execute(&format!(
                         "DROP TABLE IF EXISTS {table}; CREATE TABLE {table} ({COLUMNS}); \
-                         INSERT INTO {table} VALUES {SEED_ROWS}"
+                         INSERT INTO {table} VALUES {SEED_ROWS}; \
+                         UPDATE {table} {SEED_INSTANTS}"
                     ))
                     .await?;
             }
@@ -471,7 +533,8 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
             let mut refused = Vec::new();
             for (i, step) in HISTORY.iter().enumerate() {
                 let label = format!("step {}: {}", i + 1, step.sql);
-                let oracle_sql = step.sql.replace("{t}", ORACLE);
+                let in_postgres = step.in_postgres.unwrap_or(step.sql);
+                let oracle_sql = in_postgres.replace("{t}", ORACLE);
                 let expected = postgres_changed(&client, &oracle_sql)
                     .await
                     .map_err(|e| anyhow::anyhow!("PostgreSQL rejected `{oracle_sql}`: {e}"))?;
@@ -488,7 +551,7 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                         .await
                         .map_err(|e| anyhow::anyhow!(e))?;
                     match spice_changed(&rt, &sql).await {
-                        Ok(_) if step.refused => failures.push(format!(
+                        Ok(_) if step.refused.is_some() => failures.push(format!(
                             "{} after {label}\n    Spice now runs this statement: remove its `.refused()` mark so it is compared",
                             subject.name
                         )),
@@ -510,19 +573,19 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                                     subject.name
                                 ));
                             }
-                            if !step.refused {
-                                failures.push(format!(
+                            match step.refused {
+                                None => failures.push(format!(
                                     "{} after {label}\n    failed: {e}",
                                     subject.name
-                                ));
-                            } else if !e.contains(UNSUPPORTED_EXPRESSION) {
-                                failures.push(format!(
-                                    "{} after {label}\n    failed with an error that is not `{UNSUPPORTED_EXPRESSION}`: {e}",
+                                )),
+                                Some(error) if !e.contains(error) => failures.push(format!(
+                                    "{} after {label}\n    failed with an error that is not `{error}`: {e}",
                                     subject.name
-                                ));
+                                )),
+                                Some(_) => {}
                             }
                             refused.push(format!("{} step {}: {e}", subject.name, i + 1));
-                            postgres_changed(&client, &sql)
+                            postgres_changed(&client, &in_postgres.replace("{t}", subject.table))
                                 .await
                                 .map_err(|e| anyhow::anyhow!("PostgreSQL rejected `{sql}`: {e}"))?;
                         }
