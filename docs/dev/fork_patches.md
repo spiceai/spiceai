@@ -113,7 +113,7 @@ own section below — a count here would be one more thing to keep true by hand.
 
 | Fork | Pinned revision | Branch |
 |---|---|---|
-| [arrow-rs](#arrow-rs) | `73fe42c6b9eff8c933dcba2f6be6020ad077ae32` | `sgrebnov/spiceai-60.3-patches` (TEMPORARY: spiceai/arrow-rs#45) |
+| [arrow-rs](#arrow-rs) | `5e0dcb1f21044950fa66aa05a448bd76403bc962` | `spiceai-60` |
 | [async-openai](#async-openai) | `652040f216286ae8dff15c128fdcc58388a83ed3` | `spiceai` |
 | [candle](#candle-and-its-kernel-crates) | `829b57522e601ea169b04e2d4a375c3abe3ed58c` | `spiceai` |
 | [candle-cublaslt](#candle-and-its-kernel-crates) | `c41bf9c6e87195749c2262d16ca320af2bbebbfe` | `main` |

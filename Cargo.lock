@@ -610,7 +610,7 @@ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 [[package]]
 name = "arrow"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -630,7 +630,7 @@ dependencies = [
 [[package]]
 name = "arrow-arith"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -643,7 +643,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "ahash 0.8.12",
  "arrow-buffer",
@@ -662,12 +662,12 @@ dependencies = [
 [[package]]
 name = "arrow-bit-utils"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 
 [[package]]
 name = "arrow-buffer"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-bit-utils",
  "bytes",
@@ -679,7 +679,7 @@ dependencies = [
 [[package]]
 name = "arrow-cast"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -700,7 +700,7 @@ dependencies = [
 [[package]]
 name = "arrow-cmp"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -710,7 +710,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -724,7 +724,7 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -736,7 +736,7 @@ dependencies = [
 [[package]]
 name = "arrow-flight"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -761,7 +761,7 @@ dependencies = [
 [[package]]
 name = "arrow-ipc"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -776,7 +776,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -816,7 +816,7 @@ dependencies = [
 [[package]]
 name = "arrow-ord"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -829,7 +829,7 @@ dependencies = [
 [[package]]
 name = "arrow-row"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -841,7 +841,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "bitflags 2.13.0",
  "serde",
@@ -852,7 +852,7 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array",
@@ -866,7 +866,7 @@ dependencies = [
 [[package]]
 name = "arrow-string"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -15643,7 +15643,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "60.3.0"
-source = "git+https://github.com/spiceai/arrow-rs.git?rev=73fe42c6b9eff8c933dcba2f6be6020ad077ae32#73fe42c6b9eff8c933dcba2f6be6020ad077ae32"
+source = "git+https://github.com/spiceai/arrow-rs.git?rev=5e0dcb1f21044950fa66aa05a448bd76403bc962#5e0dcb1f21044950fa66aa05a448bd76403bc962"
 dependencies = [
  "aes-gcm 0.11.1",
  "ahash 0.8.12",
