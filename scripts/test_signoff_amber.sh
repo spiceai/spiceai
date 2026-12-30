@@ -287,7 +287,7 @@ for home in "$W/home" "$W/box"; do
 done
 git clone -q "$url" "$W/repo" 2>/dev/null
 mkdir -p "$W/repo/scripts" "$W/repo/.github/ci-cache" "$W/repo/.github/actions/setup-cc"
-cp "$subject" "$signoff" "$W/repo/scripts/"
+cp "$subject" "$signoff" "${subject%/*}/target_upkeep.py" "$W/repo/scripts/"
 printf '{\n  "cargo-nextest": {\n    "version": "%s"\n  }\n}\n' "$nextest_version" >"$W/repo/.github/ci-cache/pins.json"
 # setup-cc: a package every Debian system has installed, so none is unpacked.
 printf '      run: |\n        sudo apt-get install -y bash\n' >"$W/repo/.github/actions/setup-cc/action.yml"
