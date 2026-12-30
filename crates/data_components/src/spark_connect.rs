@@ -1388,11 +1388,12 @@ mod tests {
     }
 
     /// A TLS endpoint is checked against the operating system's certificate authorities, or those
-    /// of the file `SSL_CERT_FILE` names in their place. A file that holds none leaves nothing to
-    /// trust, which only a client that reads that store reports.
+    /// of the file `SSL_CERT_FILE` and the directories `SSL_CERT_DIR` name in their place. A file
+    /// that holds none, and no directory, leave nothing to trust, which only a client that reads
+    /// that store reports.
     #[tokio::test]
     async fn a_tls_spark_endpoint_is_checked_against_the_systems_authorities() {
-        require_process_per_test("This test sets `SSL_CERT_FILE` for its process");
+        require_process_per_test("This test sets `SSL_CERT_FILE` and unsets `SSL_CERT_DIR`");
         // SAFETY: nextest runs this test in a process of its own (checked above), and nothing has
         // spawned a thread that reads the environment yet.
         unsafe {
@@ -1400,6 +1401,7 @@ mod tests {
                 "SSL_CERT_FILE",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/tls/spiced_key.pem"),
             );
+            std::env::remove_var("SSL_CERT_DIR");
         }
 
         // Port 1 has no listener: a client that trusts another store fails to connect to it.
