@@ -896,3 +896,45 @@ async fn a_write_that_waited_for_an_abandoned_change_batch_is_refused() {
     }
     wrong.none();
 }
+
+/// A bake dropped while it commits the inline entries without their deleted rows
+/// leaves the table taking writes, with each row as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_dropped_after_it_settled_the_inline_rows_leaves_the_table_writable() {
+    let mut wrong = Wrong::default();
+    for metastore in METASTORES {
+        let case = format!("{metastore:?}");
+        let storage = Storage::new(metastore).await;
+        let table = storage.table("t").await;
+        write(&table.provider, &keys(0..5, 1))
+            .await
+            .expect("store the rows");
+        let deleted = table
+            .provider
+            .delete_from_cdc_fast(&[datafusion_expr::col("id").in_list(vec![lit(0_i64)], false)])
+            .await
+            .expect("delete a row");
+        assert!(deleted.is_some(), "premise: a key delete");
+
+        let baking = table.provider.clone_for_write();
+        let settle = Box::pin(async move { baking.drop_hidden_inline_rows().await });
+        drop_at(&table.provider, settle, Dropped::AfterCommit)
+            .await
+            .notify_one();
+        writes_ended(&table.provider).await;
+
+        if let Err(error) = write(&table.provider, &keys(5..10, 2)).await {
+            wrong
+                .0
+                .push(format!("{case}: the next write failed: {error}"));
+        }
+        let expected: Rows = keys(1..5, 1).into_iter().chain(keys(5..10, 2)).collect();
+        wrong.check(&case, &rows(&table.provider).await, &expected);
+        wrong.check(
+            &format!("{case}, reopened"),
+            &storage.reopened_rows(&table).await,
+            &expected,
+        );
+    }
+    wrong.none();
+}

@@ -230,6 +230,13 @@ pub(super) const OBJECT_STORE_MOVE_CONCURRENCY: usize = 16;
 /// milliseconds; the timeout only guards against a wedged background task.
 const STAGED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a bake waits, with writes running, for a moment at which no change to
+/// the inline rows is unpublished ([`CayenneTableProvider::settle_inline_rows`]).
+const INLINE_SETTLE_WAIT: Duration = Duration::from_secs(4);
+/// How long it then keeps new appends out for one, before it keeps the tombstones
+/// that may hide an inline row.
+const INLINE_SETTLE_ADMISSION_WAIT: Duration = Duration::from_secs(1);
+
 /// How many times a seq-prefix bake splices its off-fence deletion-index prune
 /// over the live index and tries to swap it in, before splicing under the fence
 /// instead ([`CayenneTableProvider::prune_deletion_index_after_bake`]). A lost
@@ -4543,6 +4550,9 @@ pub struct CayenneTableProvider {
     /// Highest delete sequence a prune has dropped from the in-memory deletion
     /// index, or 0. See [`Self::protected_merge_delete_fence`].
     pruned_delete_sequence: Arc<AtomicI64>,
+    /// No key tombstone at or below this sequence hides an inline row
+    /// ([`Self::settle_inline_rows`]). Not durable: a reload starts from the floor.
+    inline_rows_settled_through: Arc<AtomicI64>,
     /// This table's own inputs to its reclaims' yield, which its context's
     /// shared yield cannot hold for sibling partitions (see
     /// [`super::deletion_yield`]).
@@ -19282,6 +19292,7 @@ impl CayenneTableProvider {
             )),
             protected_snapshots: Arc::new(ArcSwap::from_pointee(protected_snapshots)),
             pruned_delete_sequence: Arc::new(AtomicI64::new(0)),
+            inline_rows_settled_through: Arc::new(AtomicI64::new(i64::MIN)),
             reclaim_yield_inputs,
             protected_snapshot_age_warning_keys: Arc::new(ParkingMutex::new(
                 BoundedFifoSet::with_capacity(PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT),
@@ -22460,6 +22471,7 @@ impl CayenneTableProvider {
             test_rewrite_post_capture_hook: Arc::clone(&self.test_rewrite_post_capture_hook),
             protected_snapshots: Arc::clone(&self.protected_snapshots),
             pruned_delete_sequence: Arc::clone(&self.pruned_delete_sequence),
+            inline_rows_settled_through: Arc::clone(&self.inline_rows_settled_through),
             reclaim_yield_inputs: Arc::clone(&self.reclaim_yield_inputs),
             protected_snapshot_age_warning_keys: Arc::clone(
                 &self.protected_snapshot_age_warning_keys,
@@ -36936,6 +36948,252 @@ impl CayenneTableProvider {
             .map_or(i64::MAX, |sequence| sequence.saturating_sub(1)))
     }
 
+    /// [`Self::inline_rows_floor`] for this table's own passes: at least the
+    /// sequence its inline rows are settled through ([`Self::settle_inline_rows`]).
+    async fn settled_inline_rows_floor(&self) -> CatalogResult<i64> {
+        let settled = self.inline_rows_settled_through.load(Ordering::Acquire);
+        Self::inline_rows_floor(self.catalog.as_ref(), &self.table_metadata.table_id)
+            .await
+            .map(|floor| floor.max(settled))
+    }
+
+    /// Drop from the inline entries the rows key tombstones hide, so no tombstone
+    /// at or below `cutoff` is needed to hide an inline row, and return the highest
+    /// sequence at or below `cutoff` a prune may use. The other rows stay inline.
+    ///
+    /// Without this, one small write followed only by writes too large to be inline
+    /// would hold every later prune below its sequence.
+    ///
+    /// `cutoff` must not exceed the newest published key delete. The caller must
+    /// not hold `write_lock`.
+    async fn settle_inline_rows(&self, cutoff: i64) -> i64 {
+        let floor = match self.settled_inline_rows_floor().await {
+            Ok(floor) if floor >= cutoff => return cutoff,
+            Ok(floor) => floor,
+            Err(error) => {
+                self.log_inline_rows_not_settled(&error);
+                return i64::MIN;
+            }
+        };
+        match self.drop_hidden_inline_rows().await {
+            Ok(true) => {
+                self.inline_rows_settled_through
+                    .fetch_max(cutoff, Ordering::AcqRel);
+                cutoff
+            }
+            Ok(false) => floor,
+            Err(error) => {
+                self.log_inline_rows_not_settled(&error);
+                floor
+            }
+        }
+    }
+
+    fn log_inline_rows_not_settled(&self, error: &dyn std::error::Error) {
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            %error,
+            "Could not settle the inline rows; keeping the tombstones that may hide one"
+        );
+    }
+
+    /// Commit the inline entries without the rows key tombstones hide. `false` when
+    /// the tombstones that may hide one must stay: the mem tier's deletes are not
+    /// all in the deletion index, a change to the inline rows stays unpublished, the
+    /// rows are too many to read without a memory reservation (a flush of them is
+    /// due then), or this instance no longer maintains the table.
+    async fn drop_hidden_inline_rows(&self) -> Result<bool> {
+        let cannot_settle = || {
+            self.is_cdc_mem_tier_armed()
+                || !self.mem_tier.is_empty()
+                || self.mem_tier_shadow_present.load(Ordering::Acquire)
+                || self.only_follows()
+                || !self.maintenance_still_admitted()
+                // The prune that follows must not precede the record's commit.
+                || crate::catalog::commits_deferred()
+        };
+        if cannot_settle() {
+            return Ok(false);
+        }
+        let mut closed = self.maintenance_close.subscribe();
+        let write = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            write = self.lock_write_to_settle_inline_rows() => write,
+        };
+        let Some(write) = write else {
+            return Ok(false);
+        };
+        let Ok(checkpoint) = self.mem_checkpoint_lock_for_writer().try_lock_owned() else {
+            return Ok(false);
+        };
+        self.ensure_publication_outcome_known()?;
+        if cannot_settle() {
+            return Ok(false);
+        }
+        let table = self.clone_for_write();
+        super::finish_when_dropped::run(async move {
+            let _locks = (write, checkpoint);
+            table.drop_hidden_inline_rows_locked().await
+        })
+        .await
+    }
+
+    /// [`Self::drop_hidden_inline_rows`], under `write_lock` and the checkpoint lock.
+    async fn drop_hidden_inline_rows_locked(&self) -> Result<bool> {
+        let started = Instant::now();
+        let stored = self
+            .catalog
+            .get_inlined_data_stats(&self.table_metadata.table_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        if self.inline_view_over_admitted_caps(stored) {
+            return Ok(false);
+        }
+        let entries = self
+            .catalog
+            .get_inlined_data(&self.table_metadata.table_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        let table = self.shared_handle();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let rewrite = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                table.rewrite_without_hidden_rows(entries)
+            }));
+            let _ = tx.send(rewrite);
+        });
+        let Ok(Ok(rewrite)) = rx.await else {
+            return Err(Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: "Dropping deleted recent rows stopped before it finished".to_string(),
+            });
+        };
+        let rewrite = rewrite?;
+        let removed_rows = rewrite.removed_rows;
+        if !rewrite.is_empty() {
+            self.admit_write()?
+                .within(self.commit_hidden_row_removal(rewrite))
+                .await?;
+        }
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            removed_rows,
+            write_lock_ms = started.elapsed().as_millis(),
+            "Dropped the inline rows key tombstones hide"
+        );
+        Ok(true)
+    }
+
+    /// `write_lock` for [`Self::drop_hidden_inline_rows`], or `None` after a bounded
+    /// wait, because the bake holds the process's bake slot. Updates that overlap can
+    /// leave no moment without an unpublished change, so the last of the wait keeps new
+    /// appends out.
+    async fn lock_write_to_settle_inline_rows(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let with_writes_running = tokio::time::timeout(INLINE_SETTLE_WAIT, async {
+            // An inline flush holds the checkpoint lock while it writes its file:
+            // waiting for it first keeps that wait out of the `write_lock` hold.
+            drop(self.mem_checkpoint_lock_for_writer().lock_owned().await);
+            self.lock_write_once_inline_changes_publish().await
+        });
+        if let Ok(locked) = with_writes_running.await {
+            return locked;
+        }
+        tokio::time::timeout(INLINE_SETTLE_ADMISSION_WAIT, async {
+            let _admission = self.append_admission.write().await;
+            self.lock_write_once_inline_changes_publish().await
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// `write_lock`, taken while no change to the inline rows is unpublished
+    /// ([`Self::inline_changes_unpublished`]); `None` when an update ended
+    /// unpublished ([`StagedInlineTombstones::abandoned`]), which only a reload
+    /// clears.
+    async fn lock_write_once_inline_changes_publish(
+        &self,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        loop {
+            if !self.inline_changes_unpublished() {
+                let guard = self.write_lock_arc().lock_owned().await;
+                if !self.inline_changes_unpublished() {
+                    return Some(guard);
+                }
+            }
+            let abandoned = &self.staged_inline_tombstones.load_full().abandoned;
+            if abandoned.load(Ordering::Acquire) > 0 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The rewrite that drops from `entries` the rows key tombstones hide. A row
+    /// only an inline tombstone hides stays: that tombstone lives as long as the
+    /// inline rows do.
+    fn rewrite_without_hidden_rows(&self, entries: Vec<InlinedData>) -> Result<InlinedDataRewrite> {
+        let no_inline_tombstones = InlinedDeletionMaps::default();
+        let mut rewrite = InlinedDataRewrite::default();
+        for entry in entries {
+            let mut rows = 0_usize;
+            let mut kept_rows = 0_usize;
+            let mut kept = Vec::new();
+            for batch in deserialize_inlined_entry(&entry)? {
+                rows += batch.num_rows();
+                for batch in self.adapt_inlined_batches_to_live_schema(vec![batch])? {
+                    if let Some(batch) = self.filter_inlined_batch_for_deletions(
+                        batch,
+                        entry.sequence_number,
+                        &no_inline_tombstones,
+                    )? {
+                        kept_rows += batch.num_rows();
+                        kept.push(batch);
+                    }
+                }
+            }
+            if kept_rows == rows {
+                continue;
+            }
+            rewrite.removed_rows += rows.saturating_sub(kept_rows);
+            if kept_rows == 0 {
+                rewrite.deleted_inlined_ids.push(entry.inlined_id.clone());
+            } else {
+                rewrite
+                    .updated_data
+                    .push(Self::rewritten_inlined_data_entry(
+                        &entry, &kept, kept_rows,
+                    )?);
+            }
+            rewrite.replaced.push(Arc::new(entry));
+        }
+        Ok(rewrite)
+    }
+
+    async fn commit_hidden_row_removal(&self, rewrite: InlinedDataRewrite) -> Result<()> {
+        super::finish_when_dropped::commit_may_start();
+        let outcome = InlineCommitOutcome::begin(self);
+        let awaiting_publish = self.hold_replaced_inlined_entries(&rewrite.replaced);
+        let committed = self
+            .commit_inlined_data_durable(rewrite, Vec::new(), None, Vec::new())
+            .await;
+        #[cfg(test)]
+        self.run_test_post_inline_commit_hook().await;
+        self.release_replaced_inlined_entries(&awaiting_publish);
+        let committed = committed.map_err(|source| {
+            outcome.settle();
+            Error::Catalog { source }
+        })?;
+        if let Some(commit) = committed {
+            self.publish_inlined_mutation(0, commit.removed_rows, None, commit.stored);
+        }
+        outcome.settle();
+        Ok(())
+    }
+
     /// Lowest commit sequence any live COLD-tier row holds; `i64::MAX` when the
     /// tier is disabled or its manifest is empty.
     ///
@@ -37596,7 +37854,7 @@ impl CayenneTableProvider {
                 return None;
             }
         };
-        let inline_floor = match Self::inline_rows_floor(self.catalog.as_ref(), table_id).await {
+        let inline_floor = match self.settled_inline_rows_floor().await {
             Ok(floor) => floor,
             Err(e) => {
                 maintenance_metrics::track_maintenance(
@@ -43683,7 +43941,7 @@ impl CayenneTableProvider {
         let _write_guard = self.write_lock_arc().lock_owned().await;
         // Keep every vector that may hide an inline row (`inline_rows_floor`).
         // Read under the write lock, so no delete adds an entry below it.
-        let cutoff = match Self::inline_rows_floor(self.catalog.as_ref(), table_id).await {
+        let cutoff = match self.settled_inline_rows_floor().await {
             Ok(floor) => cutoff.min(floor),
             Err(error) => {
                 tracing::debug!(
@@ -45933,24 +46191,6 @@ impl CayenneTableProvider {
         // are gone, so a retained tombstone just probe-misses them.
         let cold_cap = self.cold_tombstone_prune_cap().await;
         let prune_cutoff = cold_cap.map_or(prefix_cutoff, |cap| prefix_cutoff.min(cap));
-        // Likewise a tombstone may hide an inline row a key-list delete left in
-        // place, so the prune stays below the oldest inline row
-        // (`inline_rows_floor`). Without the floor, the prune is withheld.
-        let (clean_prefix_holds, prune_cutoff) =
-            match Self::inline_rows_floor(self.catalog.as_ref(), &self.table_metadata.table_id)
-                .await
-            {
-                Ok(floor) => (clean_prefix_holds, prune_cutoff.min(floor)),
-                Err(error) => {
-                    tracing::debug!(
-                        target: "cayenne::compaction",
-                        table = self.table_metadata.table_name.as_str(),
-                        %error,
-                        "Could not read the inline rows; keeping every tombstone this pass"
-                    );
-                    (false, prune_cutoff)
-                }
-            };
 
         // Publish the protected-set swap under the write fence, then (when the
         // clean-prefix invariant holds) prune the deletion index after releasing
@@ -46001,6 +46241,8 @@ impl CayenneTableProvider {
             // the fence and the prefix cutoff may still hide one (the output applies
             // deletions above the fence).
             let off_fence_cutoff = prune_cutoff.min(fence_max_delete_seq);
+            // Boxed as the prune below is.
+            let off_fence_cutoff = Box::pin(self.settle_inline_rows(off_fence_cutoff)).await;
             // A writer recording a tombstone meanwhile only shrinks the difference,
             // which overstates the yield: the error is toward baking as before.
             let held_before_prune = self.pk_deletion_snapshot().delete_len();
@@ -46025,6 +46267,7 @@ impl CayenneTableProvider {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
+                prune_cutoff = off_fence_cutoff,
                 held_before_prune,
                 tombstones_reclaimed = reclaimed,
                 rows_removed = bake_plans.iter().map(rows_deleted_by).sum::<u64>(),

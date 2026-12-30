@@ -895,7 +895,7 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `RemoveDeleteFiles` removes either by id or at and below a `seq` cutoff.
   A cutoff clear is safe only under **coverage**: every live file, cold files
   included, that could hold a row the deletes hide has applied them, and no
-  inline row with a `seq` at or below the cutoff remains. `apply` does not
+  inline row they hide remains. `apply` does not
   check coverage; the maintenance that writes the clear must hold it.
   - *Coverage includes inline rows.* A seal's shadow is an inline record, not a
     file, and a later seal's delete is what hides a superseded shadow row. If a
@@ -914,7 +914,8 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     cut the bytes a commit uploads from 239 KB to 125 KB and change lag P99.9
     from about 436 ms to about 337 ms. So the orphaned-vector sweep, the bake
     and the cold tier's clear each cap their cutoff one below the lowest `seq`
-    of an inline row (`inline_rows_floor`), and a flush writes only the rows
+    of an inline row (`inline_rows_floor`) or at the `seq` the inline rows are
+    settled through, whichever is higher, and a flush writes only the rows
     the vectors leave visible. Inside a same-record scope the delete publishes
     only after the scope's record commits, so the scope's later writes read its
     unpublished key deletes as applied at their sequence, as readers will: a
@@ -925,6 +926,28 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     set must stay exact. Model:
     `delete-coverage-inline` holds; `delete-coverage-inline-no-inline-floor`
     finds a cleared delete bringing an inline row back.
+  - *A bake settles the inline rows before it prunes.* The inline tier flushes
+    by its size, so one small write followed only by writes too large to be
+    inline would hold every later prune below its `seq`. Once its merge is
+    published, a bake whose cutoff is above the floor takes the table's write
+    lock while no change to the inline rows is unpublished. If the deletion index
+    hides any inline row, one record drops those rows from the inline entries. The
+    visible rows stay inline at their `seq`. The cutoff is at most the newest published
+    delete, and an inline write takes its `seq` under the same lock, so an inline
+    row written after the settle is above the cutoff. No vector at or below it then
+    hides an inline row, and the prune, the sweep and the cold tier's clear may
+    pass the rows left. The writer keeps the settled `seq` in memory only: a
+    reopened table starts again from the floor. A bake does not advance
+    it while the mem tier or a seal's shadow is in use (their
+    deletes are not all in the deletion index), after a write whose outcome is
+    unknown, or when the inline rows need a memory reservation to read. The
+    model checks this rule, not the engine's locks, and assumes that deletes
+    publish in `seq` order:
+    `delete-coverage-inline-settle` holds;
+    `delete-coverage-inline-settle-keeps-rows`, which records the sequence
+    without dropping the rows, and `delete-coverage-inline-settle-unpublished`,
+    which settles past a durable delete the index does not hold yet, each find a
+    cleared delete bringing an inline row back.
   - *A merge's cutoff counts deletes it no longer holds in memory.* A bake
     drops the deletes it applied from the in-memory index, while their vectors
     stay until a clear or the deletion-vector sweep removes them. A later merge

@@ -238,6 +238,7 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `naming` | Retained state and checkpoint names versus files, tombstones and schema; naming by sequence versus a dense commit number | Exhaustive 3 mutation/maintenance/metadata records; arbitrary checkpoint writes |
 | `table-seq` | Two per-table allocators under one head, upserts/deletes, a two-table record and an atomic partition key move; refusal safety predicate, I9 values versus serial oracle, per-table ranges | Exhaustive 3 accepted records, 2 keys, initial high-water marks [4, 0] |
 | `delete-coverage` | Arbitrary nonempty warm-file subsets, one cold file rewritten only by promotion, fresh upserts, coverage-aware later tombstone clearing; I9 existence versus serial oracle, including a separate cold-file predicate | Exhaustive 4 records, 2 keys, 2 initial files in each of 2 tier placements; samples 6 records, seeds 7, 42, 20261024 |
+| `delete-coverage-inline-settle` | `delete-coverage` with inline rows, and a settle that drops the inline rows published tombstones hide so that a clear may pass the inline rows left, deletes durable before they publish, and a reopen; a required witness clears a tombstone above a row still inline | Exhaustive 5 records |
 | `pk-index` | PK-existence index, checkpoint collection, record collection and reopen; recovered keys equal full state (I8) | Exhaustive 3 mutations, 2 keys; checkpoint-aligned index |
 
 `commit-guards` and its three controls use one writer, one attempt, an original/retry
@@ -475,6 +476,8 @@ properties below are `stronger-property` runs. `standby-partition-current` is a
 | `naming-no-commit-number` | Name distinct retained states/checkpoints by mutation `seq`: state identity and I8 |
 | `table-seq-no-table-scope` | Compare independently allocated table sequences dataset-wide: valid record refused; accepted records still satisfy I9 |
 | `delete-coverage-no-cold` | Omit cold files from coverage: I9 resurrection |
+| `delete-coverage-inline-settle-keeps-rows` | Record the inline rows as settled without dropping the hidden ones: I9 resurrection |
+| `delete-coverage-inline-settle-unpublished` | Settle past a durable delete the writer's deletion index does not hold yet: I9 resurrection |
 | `pk-index-checkpoint-no-refresh` | Retain an older PK-index reference after checkpoint/record GC: I8 recovered keys disagree |
 
 `txn-no-owner-resolve` is a safety-preserving restriction: its required outcome is
