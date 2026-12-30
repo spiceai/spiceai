@@ -104,9 +104,8 @@ struct TermUses {
 }
 
 impl TermUses {
-    fn new(plan: &Plan, scoring: Scoring) -> Self {
+    fn new(plan: &Plan, scoring: Scoring, positions: &BTreeSet<usize>) -> Self {
         let leaves = plan.leaf_terms();
-        let positions = phrase_terms(plan);
         let uses = (0..plan.terms.len())
             .map(|term| {
                 if positions.contains(&term) || (scoring == Scoring::Scored && leaves[term]) {
@@ -413,7 +412,8 @@ pub(super) async fn plan_reads(
 
     // Terms with phrases read positions. A listing whose POSITIONS slice is small is read
     // whole with its ROWS slice; others read only the blocks that hold candidates.
-    let uses = TermUses::new(plan, scoring);
+    let phrase_terms = phrase_terms(plan);
+    let uses = TermUses::new(plan, scoring, &phrase_terms);
     let eager_positions_bytes = config.eager_positions_bytes.get() as u64;
     // An unscored search uses the terms that every match has to skip files and blocks. A
     // scored search reads every listing whole, because BM25 needs each term's full count.
@@ -444,7 +444,7 @@ pub(super) async fn plan_reads(
                     let lists = &entry.as_ref()?.listings;
                     let list = &lists[lists.binary_search_by_key(&id, |list| list.file_id).ok()?];
                     let positions = &list.positions_bytes;
-                    let eager = uses.uses[term] == TermUse::Postings
+                    let eager = phrase_terms.contains(&term)
                         && positions.end - positions.start <= eager_positions_bytes;
                     Some(ListingRead {
                         term,
