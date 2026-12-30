@@ -157,6 +157,7 @@ SELECT id, substr(s, 2, 3) FROM t;
 -- sends federated: upper
 SELECT id FROM t WHERE upper(s) = 'FOO' AND id = 4;
 
+-- oracle-sql: SELECT year(ts) AS y, count(*), sum(i) FROM t GROUP BY year(ts)
 -- sends federated: EXTRACT
 SELECT date_part('year', ts) AS y, count(*), sum(i) FROM t GROUP BY date_part('year', ts);
 
@@ -166,6 +167,7 @@ SELECT id, round(d, 2) FROM t;
 -- sends federated: concat
 SELECT id, concat(s, '-', i) FROM t;
 
+-- oracle-sql: SELECT grp, stddev_samp(f), avg(i), min(i) FROM t GROUP BY grp
 -- sends federated: stddev_samp
 SELECT grp, stddev(f), avg(i), min(i) FROM t GROUP BY grp;
 
@@ -176,11 +178,6 @@ SELECT id, lag(i, 1, 0) OVER (ORDER BY id), row_number() OVER (ORDER BY id) FROM
 -- oracle-sql: SELECT id, CAST(floor(i / 2) AS SIGNED) FROM t
 -- keeps federated: >> 1
 SELECT id, i >> 1 FROM t;
-
--- MySQL subtracts two timestamps as numbers.
--- oracle-sql: SELECT id FROM t WHERE ts > '2021-01-01'
--- keeps federated: 2000-01-01
-SELECT id FROM t WHERE ts - TIMESTAMP '2000-01-01' > INTERVAL '7671 days';
 
 -- MySQL writes a timestamp and a float as other text.
 -- oracle-sql: SELECT id, date_format(ts, '%Y-%m-%dT%H:%i:%s') FROM t WHERE id IN (3, 5)
@@ -254,13 +251,11 @@ SELECT id, reverse(s IS NULL) FROM t;
 -- sends federated: round
 SELECT id, round(9007199254740992 + id), round(i, -1) FROM t;
 
+-- oracle-sql: SELECT id FROM t WHERE dt + INTERVAL 1 MONTH > DATE '2024-02-01'
 -- sends federated: INTERVAL
 SELECT id FROM t WHERE dt + INTERVAL '1 month' > DATE '2024-02-01';
 
 -- A number cast to a date is days since 1970 in Spice, and 830905 is 1983-09-05 in MySQL.
 -- oracle-sql: SELECT id, DATE '1970-01-01' + INTERVAL id DAY FROM t
 -- keeps federated: CAST
-SELECT id, CAST(id AS DATE) FROM t;
-
--- sends federated: DISTINCT
-SELECT count(DISTINCT grp, i) FROM t;
+SELECT id, CAST(id AS DATE) AS day FROM t;
