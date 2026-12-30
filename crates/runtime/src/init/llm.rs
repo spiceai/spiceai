@@ -32,7 +32,18 @@ use spicepod::component::model::{Model as SpicepodModel, ModelSource};
 pub(crate) struct LoadedLlm {
     pub(crate) chat: LoadedChatModel,
     pub(crate) responses: Option<Arc<dyn Responses>>,
+    /// The Responses API endpoint when its health check failed, for the caller to check again.
+    pub(crate) refused_responses: Option<RefusedResponses>,
     pub(crate) messages: Option<Arc<dyn Messages>>,
+}
+
+/// A Responses API endpoint whose health check failed, so it is not registered.
+pub(crate) struct RefusedResponses(pub(crate) Arc<dyn Responses>);
+
+impl std::fmt::Debug for RefusedResponses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefusedResponses")
+    }
 }
 
 impl Runtime {
@@ -86,6 +97,7 @@ impl Runtime {
             return Ok(LoadedLlm {
                 chat: completions_model,
                 responses: None,
+                refused_responses: None,
                 messages,
             });
         }
@@ -117,17 +129,19 @@ impl Runtime {
             m.get_source(),
             Some(ModelSource::OpenAi | ModelSource::Azure)
         );
+        let mut refused_responses = None;
         if !already_probed
             && let Some(model) = &responses_model
             && let Err(e) = model.health().await
         {
             tracing::warn!("{}", responses_unavailable_warning(&m.name, &e));
-            responses_model = None;
+            refused_responses = responses_model.take().map(RefusedResponses);
         }
 
         Ok(LoadedLlm {
             chat: completions_model,
             responses: responses_model,
+            refused_responses,
             messages,
         })
     }

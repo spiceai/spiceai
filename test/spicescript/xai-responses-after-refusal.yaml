@@ -1,0 +1,168 @@
+name: xai-responses-after-refusal
+duration: 30s
+description: >
+  An `xai:` model whose provider refuses the check of its Responses API at load
+  (HTTP 429) serves chat completions, and answers 503 on `/v1/responses` until
+  xAI accepts a later check, with no restart. The checks stop once one is
+  accepted, so xAI bills no more of them. Of two models, one whose checks xAI
+  goes on refusing stays unavailable on `/v1/responses` alone, is not listed as
+  supporting it, and is not registered or checked after it leaves the Spicepod.
+  The server stands in for `api.x.ai` behind an HTTPS proxy; `spiced` trusts its
+  certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
+  script on Linux.
+
+sources:
+  xai:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [8080]
+    # A test certificate for api.x.ai, issued by test/tls/xai_root_cert.pem.
+    env:
+      XAI_CERT: |
+        -----BEGIN CERTIFICATE-----
+        MIIBfjCCASOgAwIBAgIUGfnuzSsNxRwjidCFMbmxz/ZmaS4wCgYIKoZIzj0EAwIw
+        HDEaMBgGA1UEAwwRc3BpY2UgdGVzdCB4QUkgQ0EwIBcNMjYxMjMwMjIwOTA5WhgP
+        MjEyNjEyMDYyMjA5MDlaMBMxETAPBgNVBAMMCGFwaS54LmFpMFkwEwYHKoZIzj0C
+        AQYIKoZIzj0DAQcDQgAE2TA0pcigJjcQlS4maqgsrD4rX1yAJMPYFhxYx9cS03MY
+        5I3F9RPMM+iXoLs0xdjSPMSXQ3dmp6hVGWQKQg72EKNKMEgwEwYDVR0RBAwwCoII
+        YXBpLnguYWkwEwYDVR0lBAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAOBgNV
+        HQ8BAf8EBAMCB4AwCgYIKoZIzj0EAwIDSQAwRgIhANKW2dnqiUaoO06mmPNrLwwV
+        /2/v/i5TWMT8v2mJZM6EAiEAnXxQi2MSDLMjZEAWEbpXUZB3AF+5J1iO2ctmnFGS
+        U/4=
+        -----END CERTIFICATE-----
+      XAI_KEY: |
+        -----BEGIN PRIVATE KEY-----
+        MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAXn0EmFhgtkg3jyL
+        yG2Ep0zrZ2Qrx+x/fIC6x2ewzqChRANCAATZMDSlyKAmNxCVLiZqqCysPitfXIAk
+        w9gWHFjH1xLTcxjkjcX1E8wz6JeguzTF2NI8xJdDd2anqFUZZApCDvYQ
+        -----END PRIVATE KEY-----
+    command:
+      - python
+      - -c
+      - |
+        import http.server, json, os, ssl
+        with open('/tmp/xai.pem', 'w') as f: f.write(os.environ['XAI_CERT'] + os.environ['XAI_KEY'])
+        TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        TLS.load_cert_chain('/tmp/xai.pem')
+        # While /tmp/refuse-<model> exists, the Responses API refuses that model.
+        for model in ('grok-first', 'grok-second'): open(f'/tmp/refuse-{model}', 'w').close()
+        open('/tmp/checks', 'w').close()
+        USAGE = {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args): pass
+            def answer(self, status, body):
+                body = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_CONNECT(self):
+                if self.path != 'api.x.ai:443': return self.send_error(403)
+                self.send_response(200)
+                self.end_headers()
+                self.connection = TLS.wrap_socket(self.connection, server_side=True)
+                self.rfile, self.wfile = self.connection.makefile('rb'), self.connection.makefile('wb', 0)
+                self.close_connection = False
+            def do_GET(self):
+                name = self.path.removeprefix('/v1/models/')
+                if name not in ('grok-first', 'grok-second'): return self.answer(404, {'code': 'not-found', 'error': self.path})
+                self.answer(200, {'id': name, 'object': 'model', 'created': 1, 'owned_by': 'xai'})
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                name = req['model']
+                if self.path == '/v1/chat/completions':
+                    return self.answer(200, {'id': 'c', 'object': 'chat.completion', 'created': 1, 'model': name, 'usage': USAGE, 'choices': [
+                        {'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': f'chat of {name}'}}]})
+                refused = os.path.exists(f'/tmp/refuse-{name}')
+                if req['input'] == 'ping':
+                    with open('/tmp/checks', 'a') as f: f.write(f"{name} {'refused' if refused else 'accepted'}\n")
+                if refused: return self.answer(429, {'code': 'resource-exhausted', 'error': 'Too many requests for team PROBE'})
+                self.answer(200, {'id': 'r', 'object': 'response', 'created_at': 1, 'status': 'completed', 'model': name, 'output': [
+                    {'type': 'message', 'id': 'm', 'status': 'completed', 'role': 'assistant',
+                     'content': [{'type': 'output_text', 'text': f'response of {name}', 'annotations': []}]}],
+                    'usage': {'input_tokens': 1, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens': 1,
+                              'output_tokens_details': {'reasoning_tokens': 0}, 'total_tokens': 2}})
+        http.server.ThreadingHTTPServer(('0.0.0.0', 8080), Handler).serve_forever()
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+variants:
+  xai:
+    env:
+      HTTPS_PROXY: http://127.0.0.1:${sources.xai.port.8080}
+      https_proxy: http://127.0.0.1:${sources.xai.port.8080}
+      SSL_CERT_FILE: ${script.dir}/../tls/xai_root_cert.pem
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: xai-responses-after-refusal
+  models:
+    - { from: 'xai:grok-first', name: first, params: { xai_api_key: test-key } }
+    - { from: 'xai:grok-second', name: second, params: { xai_api_key: test-key } }
+
+steps:
+  # Refused on the Responses API alone, the models are ready and serve chat.
+  - start: {}
+  - http: &chat
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "first", "messages": [{"role": "user", "content": "Hello?"}]}'
+    expect: { status: 200, json: [{ pointer: /choices/0/message/content, equals: chat of grok-first }] }
+  - http: &respond
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "first", "input": "Hello?"}'
+    expect: { status: 503, body-contains: "model 'first' is unavailable via /v1/responses" }
+  - assert-log:
+      contains:
+        - "Failed to load the Responses API endpoint for model 'first', so the model is not available on `/v1/responses`\\. Cause: .*Too many requests for team PROBE"
+
+  # xAI accepts the first model's next check: it answers, without a restart.
+  - source-exec: { xai: rm /tmp/refuse-grok-first }
+  - http: *respond
+    expect: { status: 200, json: [{ pointer: /output/0/content/0/text, equals: response of grok-first }] }
+    eventually: 60s
+  - http: { path: /v1/models, query: { metadata_fields: supports_responses_api } }
+    expect:
+      status: 200
+      body-matches: '"id":"first"[^{]*"metadata":\{"supports_responses_api":true'
+  - http: { path: /v1/models, query: { metadata_fields: supports_responses_api } }
+    expect:
+      status: 200
+      body-matches: '"id":"second"[^{]*"metadata":\{"supports_responses_api":false'
+
+  # The second model is still refused, still checked, and still serves chat.
+  - source-query: { xai: "[ $(grep -c '^grok-second refused$' /tmp/checks) -ge 4 ] && echo checked again" }
+    expect: { rows: [[checked again]] }
+    eventually: 60s
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "second", "input": "Hello?"}'
+    expect: { status: 503, body-contains: "model 'second' is unavailable via /v1/responses" }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "second", "messages": [{"role": "user", "content": "Hello?"}]}'
+    expect: { status: 200, json: [{ pointer: /choices/0/message/content, equals: chat of grok-second }] }
+
+  # Removed from the Spicepod, it is not checked again, though xAI would now accept it. The
+  # accepted check of the first model was its last.
+  - edit-spicepod: { spicepod: { models: { second: null } } }
+  - http: *chat
+    expect: { status: 200 }
+  - assert-log: { contains: ['Model \[second\] has been unloaded'] }
+    eventually: 30s
+  - source-exec: { xai: rm /tmp/refuse-grok-second }
+  - source-query: { xai: grep accepted /tmp/checks }
+    expect: { rows: [[grok-first accepted]] }
+    consistently: 20s

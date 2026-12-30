@@ -21,6 +21,7 @@ use std::{
 };
 
 use crate::cluster::model_placement::{ModelPlacement, Taken, forwarded_status, held_model};
+use crate::init::llm::RefusedResponses;
 use crate::model::{try_to_evaluate_model, try_to_route_chat_model};
 use crate::{
     Runtime, model::ENABLE_MODEL_SUPPORT_MESSAGE,
@@ -371,7 +372,8 @@ impl Runtime {
 
     /// Loads `m`. A load that fails for a reason other than its Spicepod configuration is
     /// retried in the background with backoff until it succeeds, so the model, and the
-    /// runtime's readiness, recover once the provider accepts it.
+    /// runtime's readiness, recover once the provider accepts it. A loaded model whose provider
+    /// refused only its Responses API endpoint gets that endpoint the same way.
     ///
     /// The caller sets the model's status first; each attempt sets it to error or ready.
     /// Returns after the first attempt, or when a Spicepod change stops the load.
@@ -393,19 +395,51 @@ impl Runtime {
     ) {
         let shutdown = self.status.shutdown_token();
         let attempts = async {
-            let mut retry = needs_retry(&self.try_load_model(&m).await);
+            let mut attempt = self.try_load_model(&m).await;
             self.report_held_models().await;
             let _ = first_attempt_done.send(());
             let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
-            while retry && let Some(delay) = backoff.next_duration() {
+            while needs_retry(&attempt)
+                && let Some(delay) = backoff.next_duration()
+            {
                 tokio::time::sleep(delay).await;
-                retry = needs_retry(&self.try_load_model(&m).await);
+                attempt = self.try_load_model(&m).await;
                 self.report_held_models().await;
+            }
+            if let Ok(Some(refused)) = attempt {
+                self.serve_responses_once_accepted(&m.name, refused).await;
             }
         };
         tokio::select! {
             () = attempts => {}
             () = shutdown.cancelled() => {}
+        }
+    }
+
+    /// Checks the refused Responses API endpoint of loaded model `name` with backoff until its
+    /// provider accepts it, then registers it.
+    async fn serve_responses_once_accepted(
+        &self,
+        name: &str,
+        RefusedResponses(responses): RefusedResponses,
+    ) {
+        let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
+        while let Some(delay) = backoff.next_duration() {
+            tokio::time::sleep(delay).await;
+            match responses.health().await {
+                Ok(()) => {
+                    self.responses_llms()
+                        .write()
+                        .await
+                        .insert(name.to_string(), responses);
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "Model '{name}' is still not available on `/v1/responses`: {e}"
+                    );
+                }
+            }
         }
     }
 
@@ -420,10 +454,11 @@ impl Runtime {
         get_params_with_secrets(self.secrets(), &params).await
     }
 
-    /// One attempt to load `m`, reported in its status, metrics and logs.
-    async fn try_load_model(&self, m: &SpicepodModel) -> Result<(), Error> {
+    /// One attempt to load `m`, reported in its status, metrics and logs. Returns the
+    /// Responses API endpoint of a loaded model whose provider refused it.
+    async fn try_load_model(&self, m: &SpicepodModel) -> Result<Option<RefusedResponses>, Error> {
         if let Some(route) = &m.route {
-            return self.try_load_route(m, route).await;
+            return self.try_load_route(m, route).await.map(|()| None);
         }
         let source = m.get_source();
         let source_str = source.clone().map_or_default(|s| s.to_string());
@@ -495,7 +530,7 @@ impl Runtime {
             }),
         };
         match result {
-            Ok(()) => {
+            Ok(refused_responses) => {
                 metrics::models::COUNT.add(
                     1,
                     &[
@@ -522,7 +557,7 @@ impl Runtime {
                     self.status
                         .update_model(&model.name, status::ComponentStatus::Ready);
                 }
-                Ok(())
+                Ok(refused_responses)
             }
             Err(e) => {
                 let e =
@@ -647,13 +682,14 @@ impl Runtime {
     }
 
     /// Builds a handler for each capability the model has and registers them, then the
-    /// capabilities themselves.
+    /// capabilities themselves. Returns the Responses API endpoint that the provider refused,
+    /// which is not registered.
     async fn load_model_handlers(
         &self,
         m: &SpicepodModel,
         params: &HashMap<String, SecretString>,
         capabilities: ModelCapabilities,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<RefusedResponses>, Error> {
         let failed = |source: Box<dyn std::error::Error + Send + Sync>| Error::FailedToLoadLLM {
             name: m.name.clone(),
             source,
@@ -661,14 +697,19 @@ impl Runtime {
         // Every request the model serves, chat or decisions, takes a permit from it.
         let rate_controller = crate::model::rate_limit::build_model_rate_controller(m, params);
 
-        let (chat, responses, messages) = if capabilities.has(Capability::Chat) {
+        let (chat, responses, refused_responses, messages) = if capabilities.has(Capability::Chat) {
             let loaded = self
                 .load_llm(m.clone(), params.clone(), &capabilities)
                 .await
                 .map_err(|e| failed(Box::new(e)))?;
-            (Some(loaded.chat), loaded.responses, loaded.messages)
+            (
+                Some(loaded.chat),
+                loaded.responses,
+                loaded.refused_responses,
+                loaded.messages,
+            )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         let evaluator = match capabilities.decisions() {
@@ -750,7 +791,7 @@ impl Runtime {
             .write()
             .await
             .insert(m.name.clone(), capabilities);
-        Ok(())
+        Ok(refused_responses)
     }
 
     async fn remove_model(&self, m: &SpicepodModel) {
@@ -1401,7 +1442,7 @@ fn route_loop(start: &str, entries: &[(&str, Option<&ModelRoute>)]) -> Option<Ve
     None
 }
 
-fn needs_retry(attempt: &Result<(), Error>) -> bool {
+fn needs_retry<T>(attempt: &Result<T, Error>) -> bool {
     attempt
         .as_ref()
         .is_err_and(|err| !is_permanent_model_failure(err))
