@@ -1387,6 +1387,34 @@ mod tests {
         );
     }
 
+    /// A TLS endpoint is checked against the operating system's certificate authorities, or those
+    /// of the file `SSL_CERT_FILE` names in their place. A file that holds none leaves nothing to
+    /// trust, which only a client that reads that store reports.
+    #[tokio::test]
+    async fn a_tls_spark_endpoint_is_checked_against_the_systems_authorities() {
+        require_process_per_test("This test sets `SSL_CERT_FILE` for its process");
+        // SAFETY: nextest runs this test in a process of its own (checked above), and nothing has
+        // spawned a thread that reads the environment yet.
+        unsafe {
+            std::env::set_var(
+                "SSL_CERT_FILE",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/tls/spiced_key.pem"),
+            );
+        }
+
+        // Port 1 has no listener: a client that trusts another store fails to connect to it.
+        let error = SparkSessionBuilder::remote("sc://127.0.0.1:1/;use_ssl=true;user_id=spice.ai")
+            .expect("a connection string with use_ssl=true should parse")
+            .build()
+            .await
+            .map(drop)
+            .expect_err("a client without certificate authorities must not connect");
+        assert!(
+            format!("{error:?}").contains("NativeCertsNotFound"),
+            "the operating system's certificate authorities were not read: {error:?}"
+        );
+    }
+
     /// Require nextest's process isolation before changing process-global state.
     fn require_process_per_test(why: &str) {
         assert!(
