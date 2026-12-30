@@ -1,0 +1,67 @@
+name: localpod-reload-stored-rows
+duration: 7s
+description: >
+  If the new connector cannot be built, the parent keeps serving the
+  original table. Its localpod child must keep its accelerator-only row.
+  A successful parent edit then recreates the file_create copy.
+sources:
+  src: { kind: postgres }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: localpod-reload-stored-rows
+  runtime: { caching: { sql_results: { enabled: false } } }
+  datasets:
+    - &parent
+      from: postgres:public.one
+      name: one
+      params: ${sources.src.params}
+      acceleration: &full { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+    - &child
+      from: localpod:one
+      name: reader
+      access: read_write
+      acceleration: { <<: *full, mode: file_create, write_mode: acceleration, primary_key: id }
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+steps:
+  - source-exec: { src: "CREATE TABLE one AS SELECT i AS id FROM generate_series(1, 2) i" }
+  - start: {}
+  - query: SELECT id FROM reader ORDER BY id
+    expect: { rows: [['1'], ['2']] }
+    eventually: 15s
+  - query: INSERT INTO reader (id) VALUES (77)
+  - query: SELECT id FROM reader ORDER BY id
+    expect: { rows: [['1'], ['2'], ['77']] }
+    eventually: 10s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - <<: *parent
+            from: unknownconnector:one
+          - *child
+          - { from: 'localpod:one', name: applied }
+  - assert-log: { contains: "Unknown data connector 'unknownconnector'" }
+    eventually: 15s
+  # An added dataset starts after this apply has processed the child.
+  - query: SELECT id FROM applied ORDER BY id
+    expect: { rows: [['1'], ['2']] }
+    eventually: 15s
+  - query: SELECT id FROM one ORDER BY id
+    expect: { rows: [['1'], ['2']] }
+  - query: SELECT id FROM reader ORDER BY id
+    expect: { rows: [['1'], ['2'], ['77']] }
+    consistently: 3s
+  - assert-log: { count: { 'Unloaded dataset reader': 0 } }
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - <<: *parent
+            acceleration: { <<: *full, refresh_sql: SELECT * FROM one WHERE id = 2 }
+          - *child
+  - query: SELECT id FROM one ORDER BY id
+    expect: { rows: [['2']] }
+    eventually: 15s
+  - query: SELECT id FROM reader ORDER BY id
+    expect: { rows: [['2']] }
+    eventually: 15s

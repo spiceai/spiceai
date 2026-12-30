@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 use crate::odbcconn::ODBCConnection;
-use crate::odbcconn::{ODBCDbConnection, ODBCParameter, SqlCheck};
+use crate::odbcconn::{BlockingDisconnect, ODBCDbConnection, ODBCParameter, SqlCheck};
 use async_trait::async_trait;
 use datafusion_table_providers::sql::db_connection_pool::{DbConnectionPool, JoinPushDown};
 use odbc_api::{Connection, ConnectionOptions, Environment, sys::AttrConnectionPooling};
@@ -118,10 +118,13 @@ where
     async fn connect(
         &self,
     ) -> Result<Box<ODBCDbConnection<'a>>, Box<dyn std::error::Error + Send + Sync>> {
-        let cxn = self.pool.connect_with_connection_string(
-            &self.connection_string,
-            ConnectionOptions::default(),
-        )?;
+        let pool = self.pool;
+        let connection_string = self.connection_string.clone();
+        let cxn = tokio::task::spawn_blocking(move || {
+            pool.connect_with_connection_string(&connection_string, ConnectionOptions::default())
+                .map(BlockingDisconnect::new)
+        })
+        .await??;
 
         let odbc_cxn = ODBCConnection {
             conn: Arc::new(cxn.into()),

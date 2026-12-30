@@ -1,0 +1,60 @@
+name: restart-after-failed-first-load
+duration: 20s
+description: >
+  The first load of a dataset fails while the runtime shuts down. After a restart
+  the dataset must load, not serve the empty table as if it had.
+
+matrix:
+  # An open query keeps the runtime up long enough to see the load fail.
+  open-query: ['yes', 'no']
+
+sources:
+  src: { kind: postgres, shared: true }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: restart-after-failed-first-load
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: postgres:public.held
+      name: held
+      params: ${sources.src.params}
+
+defaults: { query-timeout: 20s }
+
+steps:
+  # Reading `items` fails after about 5 s, and reading `held` takes about 9 s.
+  - source-exec:
+      src: |
+        CREATE SEQUENCE failures;
+        CREATE VIEW items AS SELECT CASE WHEN pg_sleep(0.01) IS NULL THEN 0 WHEN i = 400 THEN nextval('failures')::int / (400 - i) ELSE i END AS id FROM generate_series(1, 1000) i;
+        CREATE VIEW held AS SELECT CASE WHEN pg_sleep(0.009) IS NULL THEN 0 ELSE i END AS id FROM generate_series(1, 800) i;
+  - start: { ready: false }
+  - http: { path: /v1/sql, method: POST, body: SELECT count(*) AS n FROM held, background: held }
+    expect: { status: 200, json: [{ pointer: /0/n, equals: 800 }] }
+    when: { open-query: 'yes' }
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%\"items\"%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['1']] }
+    eventually: 4s
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%\"held\"%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['1']] }
+    eventually: 4s
+    when: { open-query: 'yes' }
+  - stop: {}
+  - stop-background: held
+    when: { open-query: 'yes' }
+  # The load failed, and not before the shutdown, or it would have been reported.
+  - source-query: { src: SELECT is_called FROM failures }
+    expect: { rows: [[t]] }
+    when: { open-query: 'yes' }
+  - assert-log: { count: { 'Failed to load data for dataset items': 0 } }
+  - source-exec: { src: 'CREATE OR REPLACE VIEW items AS SELECT i AS id FROM generate_series(1, 1000) i' }
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+    expect: { rows: [['1000']] }

@@ -5,7 +5,7 @@ expression: normalize_embeddings_response(response)
 {
   "data": [
     {
-      "embedding": "array_1024_items",
+      "embedding": "str_len_5464",
       "index": 0,
       "object": "embedding"
     }
