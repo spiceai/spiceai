@@ -2912,6 +2912,92 @@ class RepositoryTest(unittest.TestCase):
             command, ["cargo", "build", "--locked", "--release", "-p", "testoperator", "--all-features"]
         )
 
+    def test_queue_transfer_requires_the_build_jobs_digest(self):
+        import gzip
+        import hashlib
+
+        transfer = Path(__file__).resolve().parents[1] / "actions/queue-binaries/transfer.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = b"queue runtime"
+            digest = hashlib.sha256(data).hexdigest()
+            prefix = "untrusted/42/refs/heads/gh-readonly-queue/trunk/pr-1/"
+            obj = root / "artifacts" / prefix / "e2e/123/macOS" / digest / "spiced.gz"
+            obj.parent.mkdir(parents=True)
+            obj.write_bytes(gzip.compress(data))
+
+            def fetch(**overrides):
+                env = dict(os.environ, RUNNER_OS="macOS", GITHUB_EVENT_NAME="merge_group", GITHUB_RUN_ID="123",
+                           CI_STORE_PREFIX=prefix, ENDPOINT=root.as_uri(), GITHUB_ACTION_PATH=str(transfer.parent),
+                           RUNNER_TEMP=tmp, BINARIES="spiced", OPERATION="get", SPICED_SHA=digest)
+                return subprocess.run(["/bin/bash", str(transfer)], cwd=root, env={**env, **overrides},
+                                      text=True, capture_output=True, timeout=15)
+
+            for override in ({"GITHUB_EVENT_NAME": "push"}, {"CI_STORE_PREFIX": ""},
+                             {"OPERATION": "unknown"}, {"ENDPOINT": ""}, {"SPICED_SHA": ""}):
+                result = fetch(**override)
+                self.assertNotEqual(result.returncode, 0, override)
+                self.assertIn("::error::", result.stdout)
+                self.assertFalse((root / "build/spiced").exists())
+            result = fetch()
+            self.assertEqual((result.returncode, (root / "build/spiced").read_bytes()), (0, data))
+            obj.write_bytes(gzip.compress(b"replacement"))
+            result = fetch()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SHA-256 mismatch for spiced", result.stdout)
+            self.assertEqual((root / "build/spiced").read_bytes(), data)
+
+    def test_merge_queue_binary_handoffs(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        jobs = yaml.safe_load((workflows / "e2e_test_ci.yml").read_text())["jobs"]
+        live = yaml.safe_load((workflows / "integration_github.yml").read_text())["jobs"]
+        for job in jobs.values():
+            for step in job.get("steps", []):
+                if step.get("uses") == "$/.github/actions/build-spiced":
+                    self.assertEqual(step["with"]["upload_artifact"], "${{ github.event_name != 'merge_group' }}")
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    self.assertIn("github.event_name != 'merge_group'", step.get("if", ""), step["name"])
+
+        def transfers(job):
+            return [s for s in job["steps"] if s.get("uses") == "$/.github/actions/queue-binaries"]
+
+        for build in ("linux", "linux_cli"):
+            self.assertNotIn("id-token", jobs["build_" + build].get("permissions", {}))
+            queue = jobs["queue_" + build]
+            self.assertEqual(queue["permissions"], {"contents": "read", "id-token": "write"})
+            self.assertIn("github.event_name == 'merge_group'", queue["if"])
+            self.assertEqual(queue["needs"], "check_changes")
+            self.assertIn("queue_" + build, jobs["e2e-gate"]["needs"])
+            self.assertEqual(queue["steps"], jobs["build_" + build]["steps"])
+            [publish] = transfers(queue)
+            self.assertEqual(publish["with"]["operation"], "put")
+            self.assertIn("github.event_name == 'merge_group'", publish["if"])
+        for name in ("test_openai_model", "test_cold_start_unkeyed_append", "test_spicescript",
+                     "queue_gh_connector", "queue_cloud_connect", "gh_connector_live"):
+            job = jobs[name]
+            self.assertIn("queue_linux", job["needs"])
+            self.assertIn(name, jobs["e2e-gate"]["needs"])
+            if name != "queue_cloud_connect":
+                self.assertIn("queue_linux_cli", job["needs"])
+            src = job["with"] if name == "gh_connector_live" else transfers(job)[0]["with"]
+            if name.startswith("queue_"):
+                self.assertEqual(src["spiced"], "${{ env.QUEUE_SPICED }}")
+                if name == "queue_gh_connector":
+                    self.assertEqual(src["spice"], "${{ env.QUEUE_SPICE }}")
+                src = {key.removeprefix("QUEUE_").lower(): value for key, value in job["env"].items()}
+            self.assertEqual(src["spiced"], "${{ needs.queue_linux.outputs.spiced }}")
+            if name != "queue_cloud_connect":
+                self.assertEqual(src["spice"], "${{ needs.queue_linux_cli.outputs.spice }}")
+        [smoke] = transfers(live["queue_live"])
+        self.assertEqual(smoke["with"]["spiced"], "${{ inputs.spiced }}")
+        self.assertEqual(smoke["with"]["spice"], "${{ inputs.spice }}")
+        [put] = transfers(jobs["build_macos"])
+        [get, cleanup] = transfers(jobs["test_macos"])
+        self.assertEqual(cleanup["with"], {**get["with"], "operation": "delete"})
+        self.assertEqual((put["with"]["operation"], get["with"]["operation"]), ("put", "get"))
+        for binary in ("spiced", "spice", "testoperator"):
+            self.assertEqual(get["with"][binary], "${{ needs.build_macos.outputs." + binary + " }}")
+
     def test_gemma_smoke_covers_both_model_endpoints(self):
         """A valid workflow can still drop a model or run only the offline suite."""
         root = Path(__file__).resolve().parents[2]
