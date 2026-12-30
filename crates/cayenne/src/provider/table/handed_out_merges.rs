@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Merges of protected snapshots, and seq-prefix bakes, that other instances run
-//! for the dataset's writer ([#16250](https://github.com/spiceai/spiceai/issues/16250)). The
-//! writer chooses the inputs, claims them and commits the result; the other
-//! instance reads, merges and uploads. The protocol and its checks are in
+//! Merges of protected snapshots, seq-prefix bakes, and merges of the current
+//! snapshot's small files, that other instances run for the dataset's writer
+//! ([#16250](https://github.com/spiceai/spiceai/issues/16250)). The writer
+//! chooses the inputs, claims them and commits the result; the other instance
+//! reads, merges and uploads. The protocol and its checks are in
 //! `docs/design/object-native-metastore-technical.md` (*Maintenance beside the
 //! writer*).
 
@@ -28,6 +29,7 @@ use std::time::Duration;
 use snafu::ensure;
 use tokio::time::Instant;
 
+use self::small_files::{HeldFiles, PickedFiles, SmallFileMerges};
 use super::{
     BakeOutput, BakePlan, CayenneTableProvider, CommitOutcomeGuard, MaintenanceTickRunning,
     MergePlanPurpose, PkDeletionSnapshot, ProtectedMergePlan, ProtectedRewrite, file_name_of,
@@ -73,16 +75,25 @@ pub enum MergeCommitOutcome {
     NotWriter,
 }
 
+/// What keeps other merges off a merge's inputs until it is dropped.
+#[expect(dead_code, reason = "held for their drop")]
+enum Claim {
+    Snapshots(ProtectedMergeClaimGuard),
+    Files(HeldFiles),
+}
+
 /// A merge the writer handed out, by the id its output snapshot gets, kept until it was answered or lost an input.
 struct Assigned {
     /// Gone once the merge ran out of time, when its inputs are the writer's to
     /// merge and a late return commits only if the writer has not merged them yet,
     /// or once an input left the dataset.
-    claim: Option<ProtectedMergeClaimGuard>,
+    claim: Option<Claim>,
     input_ids: Vec<String>,
     cutoff: i64,
     /// For a bake, the highest sequence of a row in its inputs.
     bake_prefix: Option<i64>,
+    /// For a merge of small files, those of the current snapshot, the one input.
+    files: Option<PickedFiles>,
     expires_at: Instant,
     /// Whether how it ended is counted, so that a late return is not.
     counted: bool,
@@ -135,11 +146,19 @@ impl From<BakePlan> for ChosenMerge {
 }
 
 impl Assigned {
+    fn kind(&self) -> CompactionKind {
+        if self.files.is_some() {
+            CompactionKind::SubsetCurrent
+        } else {
+            kind_of(self.bake_prefix)
+        }
+    }
+
     /// Releases the claim, so that the writer merges the inputs.
     fn leave_to_writer(&mut self, writers: &mut WritersOwn) {
         self.claim = None;
         self.counted = true;
-        writers.take(self.bake_prefix, &self.input_ids);
+        writers.take(self.bake_prefix, &self.input_ids, self.files.as_ref());
     }
 }
 
@@ -150,6 +169,8 @@ pub(super) struct WritersOwn {
     /// The inputs of a lost bake: the next bake is the writer's to try, until it
     /// tried, put it off for its writes, or an input left the dataset.
     bake: HashSet<String>,
+    /// Small files of the current snapshot.
+    files: HashSet<String>,
 }
 
 impl WritersOwn {
@@ -157,8 +178,15 @@ impl WritersOwn {
         self.snapshots.iter().chain(&self.bake)
     }
 
-    fn take(&mut self, bake_prefix: Option<i64>, input_ids: &[String]) {
-        if bake_prefix.is_some() {
+    fn take(
+        &mut self,
+        bake_prefix: Option<i64>,
+        input_ids: &[String],
+        files: Option<&PickedFiles>,
+    ) {
+        if let Some(files) = files {
+            self.files.extend(files.names.iter().cloned());
+        } else if bake_prefix.is_some() {
             self.bake.extend(input_ids.iter().cloned());
         } else {
             self.snapshots.extend(input_ids.iter().cloned());
@@ -171,6 +199,7 @@ impl WritersOwn {
 pub(crate) struct HandedOutMerges {
     assigned: HashMap<String, Assigned>,
     pub(super) writers: WritersOwn,
+    small_files: SmallFileMerges,
     last_asked: Option<Instant>,
     /// Since when a merge is due that no instance took.
     due_since: Option<Instant>,
@@ -196,7 +225,7 @@ impl HandedOutMerges {
             if assigned.committing || assigned.counted || assigned.expires_at > now {
                 continue;
             }
-            expired.push(kind_of(assigned.bake_prefix));
+            expired.push(assigned.kind());
             if assigned.claim.is_some() {
                 assigned.leave_to_writer(&mut self.writers);
             } else {
@@ -219,7 +248,8 @@ impl HandedOutMerges {
             if assigned.committing {
                 return true;
             }
-            if assigned.input_ids.iter().all(|id| live.contains_key(id)) {
+            if assigned.files.is_some() || assigned.input_ids.iter().all(|id| live.contains_key(id))
+            {
                 // The inputs can stay for good, and be handed out again and again.
                 return assigned.expires_at + LONGEST_CLAIM > now;
             }
@@ -254,14 +284,17 @@ impl CayenneTableProvider {
             })
     }
 
-    /// Whether another instance can merge this table's protected snapshots: its
-    /// files and deletes are in the object-native location, its deletes name
-    /// keys, and it keeps no index of row positions that a merge must rebuild.
+    /// Whether another instance can merge this table's files: they and their
+    /// deletes are in the object-native location, and it keeps no index of row
+    /// positions that a merge must rebuild. Of a table whose deletes name keys,
+    /// it merges the protected snapshots; of one without a primary key, the
+    /// current snapshot's small files.
     #[must_use]
     pub fn merges_on_other_instances(&self) -> bool {
         self.data_in_object_native_location()
             && self.data_in_store()
-            && !self.pk_deletion_strategy.is_position_based()
+            && (!self.pk_deletion_strategy.is_position_based()
+                || self.small_files_merge_on_other_instances())
             && !self.should_capture_positions()
             && self.lookup_index.is_none()
             && self.full_text_write.is_none()
@@ -404,31 +437,36 @@ impl CayenneTableProvider {
         true
     }
 
+    /// How long ago another instance last asked for a merge. `None` when none
+    /// asks.
+    fn other_instances_silent_for(&self) -> Option<Duration> {
+        let mut handed_out = self.handed_out_merges.lock();
+        let silent_for = Instant::now().duration_since(handed_out.last_asked?);
+        // An instance asks for nothing while it merges, for no longer than a claim.
+        if silent_for <= LONGEST_CLAIM {
+            return Some(silent_for);
+        }
+        handed_out.last_asked = None;
+        handed_out.due_since = None;
+        handed_out.bake_due_since = None;
+        drop(handed_out);
+        tracing::info!(
+            "Dataset '{}' (cayenne) has its files merged by this instance again, because no other instance is asking to merge them.",
+            self.table_name()
+        );
+        None
+    }
+
     fn leaves_to_other_instances(&self, kind: CompactionKind) -> bool {
         let bake = kind == CompactionKind::Bake;
         self.expire_handed_out_merges();
         let interval = self.merge_hand_out_interval();
+        let silent_for = self.other_instances_silent_for();
+        if silent_for.is_none_or(|silent_for| silent_for > interval * 2) {
+            return false;
+        }
         let now = Instant::now();
         let mut handed_out = self.handed_out_merges.lock();
-        let Some(last_asked) = handed_out.last_asked else {
-            return false;
-        };
-        let silent_for = now.duration_since(last_asked);
-        // An instance asks for nothing while it merges, for no longer than a claim.
-        if silent_for > LONGEST_CLAIM {
-            handed_out.last_asked = None;
-            handed_out.due_since = None;
-            handed_out.bake_due_since = None;
-            drop(handed_out);
-            tracing::info!(
-                "Dataset '{}' (cayenne) has its files merged by this instance again, because no other instance is asking to merge them.",
-                self.table_name()
-            );
-            return false;
-        }
-        if silent_for > interval * 2 {
-            return false;
-        }
         // It hands out no merge of these either.
         let writers = &handed_out.writers;
         let held_for_writer = !writers.snapshots.is_empty() || !writers.bake.is_empty();
@@ -582,9 +620,10 @@ impl CayenneTableProvider {
         self.protected_merge_input_budget_bytes()
     }
 
-    /// Chooses and claims protected snapshots for an instance that asks for a
-    /// merge and can read `max_bytes` for it. `None` when no merge that fits is due
-    /// or this instance cannot hand one out.
+    /// Chooses and claims files for an instance that asks for a merge and can read
+    /// `max_bytes` for it: protected snapshots, or, when it merges
+    /// `current_files`, small files of the current snapshot. `None` when no merge
+    /// that fits is due or this instance cannot hand one out.
     ///
     /// # Errors
     ///
@@ -593,10 +632,13 @@ impl CayenneTableProvider {
         &self,
         max_bytes: Option<u64>,
         can_bake: bool,
+        current_files: bool,
     ) -> Result<Option<HandedOutMerge>> {
         let _running = MaintenanceTickRunning::enter(&self.maintenance_ticks_running);
+        let small_files = self.pk_deletion_strategy.is_position_based();
         if !self.maintenance_still_admitted()
             || !self.table_writes.allows()
+            || (small_files && !current_files)
             || !self.merges_on_other_instances()
             || self.ensure_publication_outcome_known().is_err()
         {
@@ -615,6 +657,9 @@ impl CayenneTableProvider {
             );
         }
         self.expire_handed_out_merges();
+        if small_files {
+            return self.hand_out_small_files(max_bytes).await;
+        }
         let Some((chosen, claim)) = self.choose_merge(max_bytes, can_bake).await else {
             return Ok(None);
         };
@@ -665,10 +710,11 @@ impl CayenneTableProvider {
             handed_out.assigned.insert(
                 id.clone(),
                 Assigned {
-                    claim: Some(claim),
+                    claim: Some(Claim::Snapshots(claim)),
                     input_ids,
                     cutoff,
                     bake_prefix,
+                    files: None,
                     expires_at,
                     counted: false,
                     committing: false,
@@ -729,11 +775,11 @@ impl CayenneTableProvider {
         Ok(Some(handed_inputs))
     }
 
-    /// Merges the protected snapshots the dataset's writer handed out, into
-    /// files no commit names yet, or into none when every row was deleted. `None`
-    /// when the dataset changed so that the merge could not commit. Nothing uploaded
-    /// is deleted here: a merge that is sent may commit at any time later, and the
-    /// writer's orphan sweep takes the rest.
+    /// Merges the files the dataset's writer handed out, into files no commit
+    /// names yet, or into none when every row was deleted. `None` when the dataset
+    /// changed so that the merge could not commit. Nothing uploaded is deleted here:
+    /// a merge that is sent may commit at any time later, and the writer's orphan
+    /// sweep takes the rest.
     ///
     /// # Errors
     ///
@@ -788,6 +834,13 @@ impl CayenneTableProvider {
         // Reads the head after the hand-out arrived, so the state it adopts holds
         // every commit the writer made before it answered.
         self.follow_committed_revision().await?;
+        if merge.current_files {
+            let merged = self.merge_small_files(merge, RanOn::Replica).await?;
+            // Returned empty, so that the writer hands out the files that are left.
+            let merged = merged.or_else(|| Some(MergedSnapshot::of_changed_files(merge)));
+            // This instance became the writer: its table reopens, and merges itself.
+            return Ok(merged.filter(|_| self.serves_from_writer()));
+        }
         let Some((captures, deletion_snapshot)) = self.capture_handed_out_merge(merge).await?
         else {
             return Ok(None);
@@ -834,25 +887,7 @@ impl CayenneTableProvider {
                  }| (rows, rows_deleted),
             )
         };
-        let outputs: Vec<StagedFile> = self
-            .uncommitted_files
-            .files(snapshot_id)
-            .into_iter()
-            .map(|(name, size)| {
-                let record = self
-                    .uncommitted_files
-                    .written_record(&name)
-                    .unwrap_or_default();
-                StagedFile {
-                    name,
-                    size,
-                    e_tag: record.e_tag,
-                    statistics: record.statistics,
-                    partition_values: record.partition_values,
-                }
-            })
-            .collect();
-        self.uncommitted_files.forget(snapshot_id);
+        let outputs = self.take_merged_files(snapshot_id);
         maintenance_metrics::track_compaction_duration(
             self.table_name(),
             kind,
@@ -881,7 +916,33 @@ impl CayenneTableProvider {
             partition_spec: self
                 .partition_key()
                 .map_or_default(crate::provider::partition_key::PartitionKey::spec),
+            current_files: None,
         }))
+    }
+
+    /// The files a merge wrote into `snapshot_id`, which this instance no longer
+    /// keeps from its orphan sweep.
+    fn take_merged_files(&self, snapshot_id: &str) -> Vec<StagedFile> {
+        let files = self
+            .uncommitted_files
+            .files(snapshot_id)
+            .into_iter()
+            .map(|(name, size)| {
+                let record = self
+                    .uncommitted_files
+                    .written_record(&name)
+                    .unwrap_or_default();
+                StagedFile {
+                    name,
+                    size,
+                    e_tag: record.e_tag,
+                    statistics: record.statistics,
+                    partition_values: record.partition_values,
+                }
+            })
+            .collect();
+        self.uncommitted_files.forget(snapshot_id);
+        files
     }
 
     /// The inputs' files and the deletes on them, from one adopted version of
@@ -972,9 +1033,13 @@ impl CayenneTableProvider {
         }
         // Before the wait for the lock, so that its time does not run out there.
         let Some(committing) = self.begin_committing(merged)? else {
+            let committed = match &merged.current_files {
+                Some(files) => self.committed_small_files(merged, files).await?,
+                None => self.committed_merged_snapshot(merged),
+            };
             // The record goes after the merge is published.
             ensure!(
-                self.committed_merged_snapshot(merged),
+                committed,
                 HandedOutMergeSnafu {
                     table: self.table_name(),
                     reason: "its writer has no record of it, so whether it committed is not known",
@@ -992,7 +1057,13 @@ impl CayenneTableProvider {
         };
         // Bound after the lock, so that the claim is released before it.
         let committing = committing;
-        let outcome = self.commit_merged_snapshot(merged, &committing).await;
+        let outcome = match &committing.files {
+            Some(picked) => {
+                self.commit_merged_small_files(merged, picked, RanOn::Replica)
+                    .await
+            }
+            None => self.commit_merged_snapshot(merged, &committing).await,
+        };
         let recorded = match &outcome {
             Ok(MergeCommitOutcome::Committed) => Some(CompactionOutcome::Committed),
             // Counted as expired already.
@@ -1004,7 +1075,7 @@ impl CayenneTableProvider {
         if let Some(recorded) = recorded {
             maintenance_metrics::track_compaction_on(
                 self.table_name(),
-                kind_of(committing.bake_prefix),
+                committing.kind,
                 recorded,
                 RanOn::Replica,
             );
@@ -1043,7 +1114,9 @@ impl CayenneTableProvider {
             id: &merged.id,
             input_ids: assigned.input_ids.clone(),
             cutoff: assigned.cutoff,
+            kind: assigned.kind(),
             bake_prefix: assigned.bake_prefix,
+            files: assigned.files.clone(),
             late: assigned.counted,
         }))
     }
@@ -1315,8 +1388,11 @@ struct Committing<'a> {
     id: &'a str,
     input_ids: Vec<String>,
     cutoff: i64,
+    kind: CompactionKind,
     /// [`Assigned::bake_prefix`].
     bake_prefix: Option<i64>,
+    /// [`Assigned::files`].
+    files: Option<PickedFiles>,
     /// Whether its claim had run out.
     late: bool,
 }
@@ -1327,7 +1403,9 @@ impl Committing<'_> {
         let mut handed_out = self.handed_out.lock();
         handed_out.assigned.remove(self.id);
         if refused {
-            handed_out.writers.take(self.bake_prefix, &self.input_ids);
+            handed_out
+                .writers
+                .take(self.bake_prefix, &self.input_ids, self.files.as_ref());
         }
     }
 }
@@ -1344,6 +1422,10 @@ impl Drop for Committing<'_> {
         }
     }
 }
+
+mod small_files;
+
+pub(super) use small_files::Picker;
 
 #[cfg(test)]
 mod tests;
