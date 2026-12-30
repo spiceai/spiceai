@@ -88,7 +88,7 @@ pub enum Error {
     #[snafu(display(
         "Failed to connect to the Delta Lake Table. Verify the Delta Lake Table configuration is valid, and try again. Received the following error while connecting: {source}"
     ))]
-    DeltaTableError { source: delta_kernel::KernelError },
+    DeltaTableError { source: delta_kernel::Error },
 
     #[snafu(display(
         "Delta Lake Table checkpoint files are missing or incorrect. Recreate the checkpoint for the Delta Lake Table and try again. {source}"
@@ -394,15 +394,15 @@ impl DeltaTable {
             .fail();
         }
 
-        let arrow_schema = Self::get_logical_schema(&snapshot);
+        let arrow_schema = Self::get_logical_schema(&snapshot).map_err(handle_delta_error)?;
 
         let physical_schema_mapping = if column_mapping_mode == ColumnMappingMode::None {
             None
         } else {
-            Some(build_physical_schema_mapping(
-                &delta_schema,
-                column_mapping_mode,
-            ))
+            Some(
+                build_physical_schema_mapping(&delta_schema, column_mapping_mode)
+                    .map_err(handle_delta_error)?,
+            )
         };
 
         Ok(Self {
@@ -447,7 +447,7 @@ impl DeltaTable {
     }
 
     /// Builds the logical (user-facing) Arrow schema from the snapshot's delta schema.
-    fn get_logical_schema(snapshot: &Snapshot) -> Schema {
+    fn get_logical_schema(snapshot: &Snapshot) -> KernelResult<Schema> {
         let schema = snapshot.schema();
 
         let mut fields: Vec<Field> = vec![];
@@ -455,12 +455,12 @@ impl DeltaTable {
             fields.push(Field::new(
                 field.name(),
                 // `ColumnMappingMode::None` to always return logical names
-                map_delta_data_type_to_arrow_data_type(&field.data_type, ColumnMappingMode::None),
+                map_delta_data_type_to_arrow_data_type(&field.data_type, ColumnMappingMode::None)?,
                 field.nullable,
             ));
         }
 
-        Schema::new(fields)
+        Ok(Schema::new(fields))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -559,7 +559,7 @@ fn ensure_folder_location(table_location: String) -> String {
 fn build_physical_schema_mapping(
     delta_schema: &delta_kernel::schema::Schema,
     column_mapping_mode: ColumnMappingMode,
-) -> PhysicalSchemaMapping {
+) -> KernelResult<PhysicalSchemaMapping> {
     let mut fields = vec![];
     let mut physical_to_logical = HashMap::new();
     let mut logical_to_physical = HashMap::new();
@@ -571,17 +571,17 @@ fn build_physical_schema_mapping(
         logical_to_physical.insert(logical_name, physical_name.clone());
         fields.push(Field::new(
             physical_name,
-            map_delta_data_type_to_arrow_data_type(field.data_type(), column_mapping_mode),
+            map_delta_data_type_to_arrow_data_type(field.data_type(), column_mapping_mode)?,
             field.nullable,
         ));
     }
 
-    PhysicalSchemaMapping {
+    Ok(PhysicalSchemaMapping {
         schema: Schema::new(fields),
         column_mapping_mode,
         physical_to_logical,
         logical_to_physical,
-    }
+    })
 }
 
 /// Result of [`build_physical_schema_mapping`]: contains the physical Arrow schema and
@@ -675,7 +675,10 @@ fn physical_access_path<'a>(
                         )?);
                         data_type = map_type.value_type();
                     }
-                    _ => return Ok(None),
+                    DeltaType::File(_)
+                    | DeltaType::Array(_)
+                    | DeltaType::Primitive(_)
+                    | DeltaType::Variant(_) => return Ok(None),
                 }
             }
             Ok(Some((
@@ -1189,13 +1192,13 @@ fn dropped_not_null_path(
     if latest.nullable {
         return Some(loaded.name().clone());
     }
-    match (loaded.data_type(), latest.data_type()) {
-        (D::Struct(loaded_fields), D::Struct(latest_fields)) => {
-            first_dropped_not_null(loaded_fields, latest_fields)
-                .map(|path| format!("{}.{path}", loaded.name()))
-        }
-        _ => None,
-    }
+    let (D::Struct(loaded_fields), D::Struct(latest_fields)) =
+        (loaded.data_type(), latest.data_type())
+    else {
+        return None;
+    };
+    first_dropped_not_null(loaded_fields, latest_fields)
+        .map(|path| format!("{}.{path}", loaded.name()))
 }
 
 /// Whether values of the `latest` type read into the `loaded` one: every loaded struct field is
@@ -1245,14 +1248,15 @@ fn type_reads_the_same(
                     latest_mode,
                 )
         }
+        (D::File(_), _) | (_, D::File(_)) => false,
         (loaded, latest) => loaded == latest,
     }
 }
 
 /// Finds the first column (by dotted path) whose Delta type Spice does not map to an
-/// Arrow type yet: `void`, and the year-month and day-time interval types.
+/// Arrow type yet: `void`, `file`, and the year-month and day-time interval types.
 ///
-/// The Delta kernel reads these as `Null`, `Int32` months and `Int64` microseconds.
+/// The Delta kernel represents intervals as `Int32` months and `Int64` microseconds.
 /// Exposing an interval column as a plain integer would be a silent change of meaning,
 /// so a table carrying one is refused with a named error instead, as it was before the
 /// kernel understood these types.
@@ -1260,7 +1264,8 @@ fn first_unsupported_column(schema: &delta_kernel::schema::StructType) -> Option
     fn walk(path: &str, data_type: &delta_kernel::schema::DataType) -> Option<(String, String)> {
         use delta_kernel::schema::{DataType as D, PrimitiveType as P};
         match data_type {
-            D::Primitive(P::Void | P::IntervalYearMonth | P::IntervalDayTime) => {
+            D::File(_)
+            | D::Primitive(P::Void | P::IntervalYearMonth(_) | P::IntervalDayTime(_)) => {
                 Some((path.to_string(), data_type.to_string()))
             }
             D::Primitive(_) | D::Variant(_) => None,
@@ -1279,17 +1284,15 @@ fn first_unsupported_column(schema: &delta_kernel::schema::StructType) -> Option
 fn map_delta_data_type_to_arrow_data_type(
     delta_data_type: &delta_kernel::schema::DataType,
     column_mapping_mode: ColumnMappingMode,
-) -> DataType {
-    match delta_data_type {
+) -> KernelResult<DataType> {
+    Ok(match delta_data_type {
+        delta_kernel::schema::DataType::File(_) => {
+            return Err(delta_kernel::KernelError::unsupported(delta_data_type));
+        }
         delta_kernel::schema::DataType::Primitive(primitive_type) => match primitive_type {
             delta_kernel::schema::PrimitiveType::String => DataType::Utf8,
-            // The interval types are refused up front by `first_unsupported_column`;
-            // they appear here, as the Arrow types the Delta kernel reads them into,
-            // only so this match stays exhaustive.
-            delta_kernel::schema::PrimitiveType::Long
-            | delta_kernel::schema::PrimitiveType::IntervalDayTime => DataType::Int64,
-            delta_kernel::schema::PrimitiveType::Integer
-            | delta_kernel::schema::PrimitiveType::IntervalYearMonth => DataType::Int32,
+            delta_kernel::schema::PrimitiveType::Long => DataType::Int64,
+            delta_kernel::schema::PrimitiveType::Integer => DataType::Int32,
             delta_kernel::schema::PrimitiveType::Short => DataType::Int16,
             delta_kernel::schema::PrimitiveType::Byte => DataType::Int8,
             delta_kernel::schema::PrimitiveType::Float => DataType::Float32,
@@ -1306,12 +1309,15 @@ fn map_delta_data_type_to_arrow_data_type(
             delta_kernel::schema::PrimitiveType::Decimal(d) => {
                 DataType::Decimal128(d.precision(), d.scale() as i8)
             }
-            // Refused up front by `first_unsupported_column` (see above).
-            delta_kernel::schema::PrimitiveType::Void => DataType::Null,
+            PrimitiveType::Void
+            | PrimitiveType::IntervalDayTime(_)
+            | PrimitiveType::IntervalYearMonth(_) => {
+                return Err(delta_kernel::KernelError::unsupported(delta_data_type));
+            }
         },
         delta_kernel::schema::DataType::Array(array_type) => DataType::List(Arc::new(Field::new(
             "item",
-            map_delta_data_type_to_arrow_data_type(array_type.element_type(), column_mapping_mode),
+            map_delta_data_type_to_arrow_data_type(array_type.element_type(), column_mapping_mode)?,
             array_type.contains_null(),
         ))),
         delta_kernel::schema::DataType::Struct(struct_type)
@@ -1320,7 +1326,7 @@ fn map_delta_data_type_to_arrow_data_type(
             for field in struct_type.fields() {
                 fields.push(Field::new(
                     field.physical_name(column_mapping_mode),
-                    map_delta_data_type_to_arrow_data_type(field.data_type(), column_mapping_mode),
+                    map_delta_data_type_to_arrow_data_type(field.data_type(), column_mapping_mode)?,
                     field.nullable,
                 ));
             }
@@ -1328,9 +1334,9 @@ fn map_delta_data_type_to_arrow_data_type(
         }
         delta_kernel::schema::DataType::Map(map_type) => {
             let key_type =
-                map_delta_data_type_to_arrow_data_type(map_type.key_type(), column_mapping_mode);
+                map_delta_data_type_to_arrow_data_type(map_type.key_type(), column_mapping_mode)?;
             let value_type =
-                map_delta_data_type_to_arrow_data_type(map_type.value_type(), column_mapping_mode);
+                map_delta_data_type_to_arrow_data_type(map_type.value_type(), column_mapping_mode)?;
             DataType::Map(
                 Arc::new(Field::new_struct(
                     map_type.type_name.clone(),
@@ -1347,7 +1353,7 @@ fn map_delta_data_type_to_arrow_data_type(
                 false,
             )
         }
-    }
+    })
 }
 
 #[async_trait]
@@ -1863,6 +1869,7 @@ fn handle_scan_file(scan_context: &mut ScanContext, scan_file: ScanFile) {
                     )
                 })?
                 .read(scan_context.engine.storage_handler(), root_url)
+                .map_err(delta_read_error)
         })
         .transpose();
     let deleted_rows = match deleted_rows {
@@ -1935,9 +1942,9 @@ fn data_file_location(
 }
 
 fn map_delta_error_to_datafusion_err(
-    e: delta_kernel::KernelError,
+    e: impl Into<delta_kernel::Error>,
 ) -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::External(Box::new(e))
+    datafusion::error::DataFusionError::External(Box::new(delta_read_error(e.into())))
 }
 
 /// Plans how to read each row group of a data file, given the row indexes its deletion vector
@@ -2120,7 +2127,20 @@ fn to_delta_kernel_expr(expr: &Expr) -> Option<Expression> {
 fn into_predicate(expr: Expression) -> Option<Predicate> {
     match expr {
         Expression::Predicate(predicate) => Some(*predicate),
-        _ => None,
+        Expression::Literal(_)
+        | Expression::Column(_)
+        | Expression::Struct(..)
+        | Expression::StructPatch(_)
+        | Expression::Unary(_)
+        | Expression::Binary(_)
+        | Expression::Variadic(_)
+        | Expression::Map(_)
+        | Expression::CaseWhen(_)
+        | Expression::Opaque(_)
+        | Expression::Unknown(_)
+        | Expression::ParseJson(_)
+        | Expression::MapToStruct(_)
+        | Expression::Cast(_) => None,
     }
 }
 
@@ -2411,14 +2431,24 @@ fn filters_to_delta_kernel_predicate(filters: &[Expr]) -> Option<Predicate> {
     }
 }
 
-fn handle_delta_error(delta_error: delta_kernel::KernelError) -> Error {
-    match delta_error {
-        delta_kernel::KernelError::InvalidCheckpoint(_) => Error::DeltaCheckpointError {
-            source: delta_error,
-        },
-        _ => Error::DeltaTableError {
-            source: delta_error,
-        },
+// Keep the kernel diagnostic (including file names and sizes) when a Delta condition
+// wraps it. Conditions without a kernel cause retain their own message and source.
+fn delta_read_error(error: delta_kernel::Error) -> delta_kernel::Error {
+    if let delta_kernel::Error::Delta(condition) = error {
+        condition
+            .try_into_kernel_error()
+            .map_or_else(delta_kernel::Error::Delta, delta_kernel::Error::Kernel)
+    } else {
+        error
+    }
+}
+
+fn handle_delta_error(error: impl Into<delta_kernel::Error>) -> Error {
+    match delta_read_error(error.into()) {
+        delta_kernel::Error::Kernel(source @ delta_kernel::KernelError::InvalidCheckpoint(_)) => {
+            Error::DeltaCheckpointError { source }
+        }
+        source => Error::DeltaTableError { source },
     }
 }
 
@@ -2447,16 +2477,31 @@ mod tests {
         fn an_interval_column_is_named_with_its_type() {
             let s = schema(vec![
                 StructField::new("id", DeltaType::INTEGER, false),
-                StructField::new(
-                    "span",
-                    DeltaType::Primitive(PrimitiveType::IntervalYearMonth),
-                    true,
-                ),
+                StructField::new("span", DeltaType::INTERVAL_YEAR_MONTH, true),
             ]);
             assert_eq!(
                 first_unsupported_column(&s),
                 Some(("span".to_string(), "interval year to month".to_string()))
             );
+        }
+
+        #[test]
+        fn a_nested_file_or_qualified_interval_is_refused_by_path() {
+            for (ty, name) in [
+                (DeltaType::file_type(), "file"),
+                (DeltaType::INTERVAL_DAY_HOUR, "interval day to hour"),
+                (DeltaType::INTERVAL_MONTH, "interval month"),
+            ] {
+                let s = schema(vec![StructField::new(
+                    "Events",
+                    ArrayType::new(ty, true),
+                    true,
+                )]);
+                assert_eq!(
+                    first_unsupported_column(&s),
+                    Some(("Events.element".to_string(), name.to_string()))
+                );
+            }
         }
 
         #[test]
@@ -2922,6 +2967,30 @@ mod tests {
             "the rendering reserved {} bytes for a name it truncates to {MAX_RENDERED_CHARS} chars",
             rendered.capacity()
         );
+    }
+
+    #[test]
+    fn kernel_value_expressions_are_not_pruning_predicates() {
+        use delta_kernel::schema::{DataType as DeltaType, MapType, StructField, StructType};
+
+        let schema = StructType::try_new([StructField::new("Key", DeltaType::STRING, true)])
+            .expect("JSON schema");
+        let text = Expression::literal(Scalar::String("7".into()));
+        for value in [
+            Expression::case_when([(Predicate::literal(true), text.clone())], text.clone()),
+            Expression::map_from_entries(
+                MapType::new(DeltaType::STRING, DeltaType::STRING, true),
+                [(text.clone(), text.clone())],
+            ),
+            Expression::cast(text.clone(), DeltaType::INTEGER),
+            Expression::cast_strict(text, DeltaType::INTEGER),
+            Expression::parse_json(
+                Expression::literal(Scalar::Null(DeltaType::STRING)),
+                Arc::new(schema),
+            ),
+        ] {
+            assert_eq!(into_predicate(value), None);
+        }
     }
 
     #[test]
@@ -3865,7 +3934,8 @@ mod column_mapping_filter_tests {
 
     /// Plans `expr` against the physical parquet schema, as the scan does.
     fn plans_physically(expr: Expr, mode: ColumnMappingMode) -> Result<(), DataFusionError> {
-        let mapping = build_physical_schema_mapping(&table_schema(), mode);
+        let mapping =
+            build_physical_schema_mapping(&table_schema(), mode).expect("supported schema");
         let schema = DFSchema::try_from(Arc::new(mapping.schema))?;
         SessionContext::new()
             .state()
@@ -3993,7 +4063,8 @@ mod column_mapping_filter_tests {
     #[test]
     fn a_conjunct_that_does_not_plan_is_dropped_and_the_rest_is_kept() {
         let mode = ColumnMappingMode::Name;
-        let mapping = build_physical_schema_mapping(&table_schema(), mode);
+        let mapping =
+            build_physical_schema_mapping(&table_schema(), mode).expect("supported schema");
         let schema = DFSchema::try_from(Arc::new(mapping.schema)).expect("schema");
         let state = SessionContext::new().state();
         let filters = vec![
@@ -4015,7 +4086,8 @@ mod column_mapping_filter_tests {
     #[test]
     fn no_plannable_conjunct_leaves_a_true_predicate() {
         let mode = ColumnMappingMode::Id;
-        let mapping = build_physical_schema_mapping(&table_schema(), mode);
+        let mapping =
+            build_physical_schema_mapping(&table_schema(), mode).expect("supported schema");
         let schema = DFSchema::try_from(Arc::new(mapping.schema)).expect("schema");
         let state = SessionContext::new().state();
         let filters = vec![get_field(vec![col("st"), lit("missing")]).eq(lit(1))];
@@ -4383,6 +4455,197 @@ mod table_read_tests {
             .collect()
             .await
             .expect("execute")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_log_versions_keep_the_table_open_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path();
+        let location = table.to_str().expect("utf-8 path");
+        let runtime = Handle::current();
+        let open = || DeltaTable::open(location.to_owned(), HashMap::new(), &runtime);
+        let prefix = "Failed to connect to the Delta Lake Table. Verify the Delta Lake Table configuration is valid, and try again. Received the following error while connecting: ";
+        let error = open().await.expect_err("empty directory");
+        assert_eq!(
+            error.to_string(),
+            format!("{prefix}No table version found.")
+        );
+
+        let metadata = table_metadata(&[int_column("OrderId", None, true)], false);
+        write_commit(table, 0, &[protocol(1, 2), metadata.clone()]);
+        write_commit(table, 2, &[metadata]);
+        let error = open().await.expect_err("missing commit 1");
+        assert_eq!(
+            error.to_string(),
+            format!("{prefix}Table version 1 is missing or unavailable for this log operation.")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_checkpoint_without_history_keeps_the_checkpoint_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("_delta_log");
+        std::fs::create_dir(&log).expect("log directory");
+        std::fs::write(log.join("_last_checkpoint"), r#"{"version":1,"size":1}"#)
+            .expect("checkpoint hint");
+        let error = DeltaTable::open(
+            dir.path().to_str().expect("utf-8 path").to_owned(),
+            HashMap::new(),
+            &Handle::current(),
+        )
+        .await
+        .expect_err("no checkpoint or commits");
+        assert_eq!(
+            error.to_string(),
+            "Delta Lake Table checkpoint files are missing or incorrect. Recreate the checkpoint for the Delta Lake Table and try again. Invalid Checkpoint: Had a _last_checkpoint hint but didn't find any checkpoints"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn collated_strings_keep_binary_sql_comparisons() {
+        use arrow::array::StringArray;
+        use parquet::arrow::ArrowWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part.parquet");
+        let batch = RecordBatch::try_from_iter([(
+            "City",
+            Arc::new(StringArray::from(vec!["Oslo", "oslo"])) as arrow::array::ArrayRef,
+        )])
+        .expect("batch");
+        let out = std::fs::File::create(&path).expect("create parquet file");
+        let mut writer = ArrowWriter::try_new(out, batch.schema(), None).expect("writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close parquet file");
+        let mut protocol = protocol(1, 7);
+        protocol["protocol"]["writerFeatures"] = serde_json::json!(["collations"]);
+        let city = serde_json::json!({
+            "name": "City", "type": "string", "nullable": true,
+            "metadata": {"__COLLATIONS": {"City": "SPARK.UTF8_LCASE"}}
+        });
+        let add = add_file(
+            "part.parquet",
+            std::fs::metadata(path).expect("parquet file").len(),
+        );
+        write_commit(
+            dir.path(),
+            0,
+            &[protocol, table_metadata(&[city], false), add],
+        );
+        let sql = r#"SELECT "City" AS city FROM t WHERE "City" = 'Oslo'"#;
+        assert_batches_eq!(
+            ["+------+", "| city |", "+------+", "| Oslo |", "+------+"],
+            &query(dir.path(), sql).await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_statistics_keep_a_matching_file_during_pruning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let metadata = table_metadata(&[int_column("OrderId", None, true)], false);
+        let mut actions = vec![protocol(1, 2), metadata];
+        for id in [1, 2] {
+            let name = format!("part-{id}.parquet");
+            let size = write_i32_file(&dir.path().join(&name), &[("OrderId", vec![Some(id)])]);
+            let mut add = add_file(&name, size);
+            if id == 1 {
+                add["add"]["stats"] = serde_json::json!({
+                    "numRecords": 1, "minValues": {"OrderId": 1},
+                    "maxValues": {"OrderId": 1}, "nullCount": {"OrderId": 0}
+                })
+                .to_string()
+                .into();
+            }
+            actions.push(add);
+        }
+        write_commit(dir.path(), 0, &actions);
+        let ctx = registered(dir.path());
+        let sql = r#"SELECT "OrderId" AS k FROM t WHERE "OrderId" > 1"#;
+        assert_eq!(files_read(&ctx, sql).await, ["part-2.parquet"]);
+        assert_batches_eq!(
+            ["+---+", "| k |", "+---+", "| 2 |", "+---+"],
+            &rows(&ctx, sql).await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mapped_partitions_keep_nulls_and_prune_by_logical_name() {
+        use arrow::array::Int32Array;
+        use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+
+        for mode in ["name", "id"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let columns = [
+                int_column("OrderId", Some(("col-id", 1)), true),
+                int_column("Region", Some(("col-region", 2)), true),
+            ];
+            let mut metadata = table_metadata(&columns, true);
+            metadata["metaData"]["configuration"]["delta.columnMapping.mode"] = mode.into();
+            metadata["metaData"]["partitionColumns"] = serde_json::json!(["Region"]);
+            let mut actions = vec![protocol(2, 5), metadata];
+            for (id, region) in [(1, None), (2, Some("7"))] {
+                let name = format!("part-{id}.parquet");
+                let path = dir.path().join(&name);
+                let field = Field::new("col-id", DataType::Int32, true).with_metadata(
+                    HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
+                );
+                let batch = RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![field])),
+                    vec![Arc::new(Int32Array::from(vec![id]))],
+                )
+                .expect("batch");
+                let out = std::fs::File::create(&path).expect("create parquet file");
+                let mut writer = ArrowWriter::try_new(out, batch.schema(), None).expect("writer");
+                writer.write(&batch).expect("write batch");
+                writer.close().expect("close parquet file");
+                let mut add = add_file(&name, std::fs::metadata(path).expect("parquet file").len());
+                add["add"]["partitionValues"] = serde_json::json!({"col-region": region});
+                actions.push(add);
+            }
+            write_commit(dir.path(), 0, &actions);
+            let ctx = registered(dir.path());
+            assert_batches_eq!(
+                [
+                    "+---+---+",
+                    "| k | p |",
+                    "+---+---+",
+                    "| 1 |   |",
+                    "| 2 | 7 |",
+                    "+---+---+"
+                ],
+                &rows(
+                    &ctx,
+                    r#"SELECT "OrderId" AS k, "Region" AS p FROM t ORDER BY k"#
+                )
+                .await
+            );
+            let sql = r#"SELECT "OrderId" AS k FROM t WHERE "Region" = 7"#;
+            assert_eq!(files_read(&ctx, sql).await, ["part-2.parquet"], "{mode}");
+            assert_batches_eq!(
+                ["+---+", "| k |", "+---+", "| 2 |", "+---+"],
+                &rows(&ctx, sql).await
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_corrupt_deletion_vector_reports_the_file_and_both_sizes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_table_with_deletion_vector(dir.path(), &[1]);
+        let file = dir.path().join("deletion_vector-0.bin");
+        let mut bytes = std::fs::read(&file).expect("deletion vector");
+        // Delta stores the first vector's big-endian size just after the version byte.
+        let size = u32::from_be_bytes(bytes[1..5].try_into().expect("size prefix"));
+        bytes[1..5].fill(0);
+        std::fs::write(&file, bytes).expect("overwrite size prefix");
+        let url = Url::from_file_path(file).expect("file URL");
+        let error = refusal(&registered(dir.path()), "SELECT id FROM t").await;
+        assert!(
+            error.contains(&format!(
+                "Error reading the deletion vector of Delta Lake data file 'part-0.parquet': Deletion Vector error: DV size mismatch for {url}. Log indicates {size}, file says: 0"
+            )),
+            "{error}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

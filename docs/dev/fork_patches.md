@@ -160,7 +160,7 @@ takes from crates.io. Their tests stay where they were, in
 `crates/runtime-udfs-api/tests/json_semantics.rs`, and now guard the release rather
 than a pin.
 
-`delta-kernel-rs` is no longer a fork either: its patches are upstream, and the workspace takes `0.30.1` from crates.io.
+`delta-kernel-rs` is no longer a fork either: its patches are upstream, and the workspace takes `0.32.0` from crates.io.
 
 ---
 
