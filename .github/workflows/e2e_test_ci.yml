@@ -544,7 +544,7 @@ jobs:
       # then fails `cargo: command not found` (exit 127) mid-build. setup-rust now gives
       # each job there its own CARGO_HOME, so that race is gone, but the restore of this
       # multi-GB cache spends up to ten minutes before it lands or gives up, while
-      # `target/` persists on those hosts and sccache serves the compile.
+      # sccache serves the compile.
 
       - name: Install Protoc
         uses: $/.github/actions/install-protoc

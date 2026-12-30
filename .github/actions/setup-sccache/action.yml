@@ -26,14 +26,14 @@ inputs:
       step sets.
     required: false
 
-# Only a run on trunk reads and writes the cache's shared keys. Any other run keeps its cache
-# under `sccache/untrusted/<repository id>/<ref>/` (.github/actions/ci-store-prefix), the only
-# keys the CI object store lets it write. The macOS spiceio endpoint is an SMB share that store
-# policy does not cover: any `ci` job can write any key there, so the prefix only separates
-# refs. A job with the full CI roles does not mount it (the `Set up spiceio` steps of the
-# `*_aws.yml` workflows); trunk's own share, writable from trunk alone, is planned. sccache 0.9.1 has no
-# read-only mode for S3 (`rw_mode` is for its disk and GCS caches), so such a run starts from
-# its own keys rather than reading trunk's.
+# In the CI object store, only a run on trunk reads and writes the cache's shared keys. Any other
+# run keeps its cache under `sccache/untrusted/<repository id>/<ref>/`
+# (.github/actions/ci-store-prefix), the only keys that store lets it write. The macOS spiceio
+# endpoint is an SMB share that store policy does not cover: any `ci` job can write any key there,
+# so its prefixes are not a security boundary. Runs of trunk's merge queue share one,
+# `merge-queue-v1/<repository id>/`, so each entry starts from what earlier entries compiled; every
+# other run keeps its own. Trunk builds and jobs with the full CI roles do not mount the share (the
+# `Set up spiceio` steps); trunk's own share, writable from trunk alone, is planned.
 runs:
   using: 'composite'
   steps:
@@ -51,6 +51,28 @@ runs:
         MINIO_SESSION_TOKEN: ${{ inputs.minio_session_token }}
         SPICEIO_ENDPOINT: ${{ inputs.spiceio_endpoint }}
       run: |
+        if [[ "${RUNNER_OS}" == "macOS" ]]; then
+          cache_prefix="${CI_STORE_PREFIX}"
+          if [[ -n "${SPICEIO_ENDPOINT}" && "${GITHUB_EVENT_NAME}" == merge_group && "${GITHUB_REF}" == refs/heads/gh-readonly-queue/trunk/* ]]; then
+            if ! [[ "${GITHUB_REPOSITORY_ID:-}" =~ ^[0-9]+$ ]]; then
+              echo "::error::GITHUB_REPOSITORY_ID is '${GITHUB_REPOSITORY_ID:-}', not a repository id; cannot choose the merge queue's cache prefix."
+              exit 1
+            fi
+            cache_prefix="merge-queue-v1/${GITHUB_REPOSITORY_ID}/"
+          fi
+          echo "CI_SCCACHE_PREFIX=${cache_prefix}" >> "$GITHUB_ENV"
+          # Each runner instance has its own work directory, which holds the workspace and the
+          # job's CARGO_HOME, and sccache keys hold absolute paths. A crate that embeds a path with
+          # `env!` must stay cached per path, so each such variable is listed here. OUT_DIR is only
+          # used to `include!` files, whose contents are hashed.
+          # C and C++ objects have no such list, so `__FILE__` may name another runner's path.
+          echo "SCCACHE_BASEDIRS=$(dirname "${RUNNER_TEMP}")" >> "$GITHUB_ENV"
+          echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,LLAMA_CPP_VOCABULARIES,PDFIUM_LIB_DIR,DEBUG_OUTPUT_DIR" >> "$GITHUB_ENV"
+          # Each work directory links a proc macro to different bytes, which are part of the keys of
+          # every crate that uses it.
+          echo "SCCACHE_CACHE_PROC_MACROS=1" >> "$GITHUB_ENV"
+        fi
+
         echo "SCCACHE_DIRECT=true" >> $GITHUB_ENV
         echo "SCCACHE_SETUP=true" >> $GITHUB_ENV
         echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
@@ -61,7 +83,7 @@ runs:
         # onto the next port, overwrites that file, and this job's sccache then
         # probes a Connection-refused endpoint (see run 32895059022).
         #
-        # A hashed TCP port is not job-unique (20k values) and sccache v0.9.1
+        # A hashed TCP port is not job-unique (20k values) and sccache
         # attaches to whatever daemon already holds that port — `--zero-stats`
         # then succeeds against the stale job's config. Unix gets a socket
         # under RUNNER_TEMP instead; Windows (no UDS) gets an ephemeral TCP
@@ -239,7 +261,7 @@ runs:
 
         : "${SCCACHE_CONF:=${RUNNER_TEMP}/sccache/config}"
         mkdir -p "$(dirname "${SCCACHE_CONF}")"
-        printf '[cache.s3]\nbucket = "sccache"\nkey_prefix = "%ssccache"\nendpoint = "%s"\nuse_ssl = false\nserver_side_encryption = false\nno_credentials = %s\nregion = "%s"\n' "${CI_STORE_PREFIX}" "$SCCACHE_ENDPOINT" "$SCCACHE_NO_CREDS" "$SCCACHE_REGION" > "${SCCACHE_CONF}"
+        printf '[cache.s3]\nbucket = "sccache"\nkey_prefix = "%ssccache"\nendpoint = "%s"\nuse_ssl = false\nserver_side_encryption = false\nno_credentials = %s\nregion = "%s"\n' "${CI_SCCACHE_PREFIX}" "$SCCACHE_ENDPOINT" "$SCCACHE_NO_CREDS" "$SCCACHE_REGION" > "${SCCACHE_CONF}"
 
     - name: Set up sccache (Windows)
       if: runner.os == 'Windows' && inputs.minio_endpoint != ''
