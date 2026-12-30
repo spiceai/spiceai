@@ -22,7 +22,7 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, Cast, ScalarFunction, WindowFunction};
 use datafusion::logical_expr::{Expr, ExprSchemable, Operator, WindowFunctionDefinition};
@@ -145,16 +145,29 @@ fn averages_a_decimal(name: &str, args: &[Expr], scope: &DFSchema) -> bool {
 /// other forms, and reads text with spaces around it as a number. It counts a
 /// timestamp in seconds when it casts one to a number, and Spice in the column's unit.
 fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
-    if matches!(cast.expr.as_ref(), Expr::Literal(..)) {
-        return true;
-    }
     let Ok(from) = cast.expr.get_type(scope) else {
         return false;
     };
-    match (is_string(&from), is_string(cast.field.data_type())) {
+    let to = cast.field.data_type();
+    // Spark's timestamps hold microseconds, and the cast it is sent names no other unit.
+    let drops_digits = matches!(
+        to,
+        DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, _)
+    );
+    let number_and_time = !is_string(&from)
+        && !is_string(to)
+        && !from.is_null()
+        && from.is_temporal() != to.is_temporal();
+    if drops_digits || number_and_time {
+        return false;
+    }
+    if matches!(cast.expr.as_ref(), Expr::Literal(..)) {
+        return true;
+    }
+    match (is_string(&from), is_string(to)) {
         (true, to_string) => to_string,
         (false, true) => from.is_integer() || matches!(from, DataType::Boolean | DataType::Date32),
-        (false, false) => from.is_temporal() == cast.field.data_type().is_temporal(),
+        (false, false) => true,
     }
 }
 
@@ -212,7 +225,7 @@ fn string_literal(expr: &Expr) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::{Field, Schema, TimeUnit};
+    use arrow::datatypes::{Field, Schema};
     use datafusion::prelude::SessionContext;
 
     use super::super::expr_to_sql;
@@ -273,6 +286,9 @@ mod tests {
             "CAST(s AS INT)",
             "CAST(ts AS BIGINT)",
             "CAST(k AS TIMESTAMP)",
+            "ts > CAST(1800000000 AS TIMESTAMP)",
+            "ts > CAST(ts AS TIMESTAMP(0))",
+            "ts > CAST(ts AS TIMESTAMP(3))",
             "avg(d)",
             "avg(d) OVER (ORDER BY k)",
             "upper(initcap(s)) = 'X'",
@@ -293,6 +309,10 @@ mod tests {
             ("concat(s, 'x')", "concat(`s`, 'x')"),
             ("CAST(k AS VARCHAR)", "CAST(`k` AS STRING)"),
             ("CAST(ts AS DATE)", "CAST(`ts` AS DATE)"),
+            (
+                "dt = CAST('2024-01-07' AS DATE)",
+                "(`dt` = CAST('2024-01-07' AS DATE))",
+            ),
             ("date_trunc('Quarter', ts)", "date_trunc('Quarter', `ts`)"),
             ("avg(k)", "avg(`k`)"),
             ("sum(d)", "sum(`d`)"),
