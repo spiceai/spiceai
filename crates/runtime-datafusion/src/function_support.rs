@@ -35,6 +35,8 @@ use datafusion::{
 use datafusion_table_providers::util::supported_functions::{ExpressionSupport, FunctionSupport};
 use runtime_udfs_api::{FunctionSupportBuilder, datafusion_nested_function_names};
 
+use crate::dialect::is_text;
+
 /// The [`FunctionSupport`] for `DuckDB` connectors and accelerators: allows
 /// every function the `DuckDB` dialect can rewrite into native SQL (e.g.
 /// `cosine_distance` → `array_cosine_distance`, `rand` → `random()`), derived
@@ -608,10 +610,10 @@ fn sqlite_cast_is_faithful(from: &DataType, to: &DataType) -> bool {
     *from == DataType::Float32 && *to == DataType::Float64
 }
 
-/// The scalar functions `MySQL` evaluates the way `DataFusion` does, whatever
-/// their arguments; [`mysql_can_translate`] adds the ones that depend on them. It
-/// is an allow-list, so a function nobody has checked against `MySQL` stays
-/// local. Checked on `MySQL` 9.7.
+/// The functions of numbers `MySQL` evaluates the way `DataFusion` does.
+/// [`mysql_can_translate`] adds the functions that depend on their arguments. It is
+/// an allow-list, so a function nobody has checked against `MySQL` stays local.
+/// Checked on `MySQL` 9.7.
 ///
 /// Notable absences, each with a function of that name in `MySQL`:
 ///
@@ -627,24 +629,14 @@ fn sqlite_cast_is_faithful(from: &DataType, to: &DataType) -> bool {
 /// * `regexp_like`: `MySQL` matches in the column's collation.
 /// * `from_unixtime`: NULL before 1970.
 /// * `version`: `MySQL` answers with its own version.
-const MYSQL_SCALAR_FUNCTIONS: &[&str] = &[
-    "abs",
-    "atan",
-    "atan2",
-    "character_length",
-    "cos",
-    "degrees",
-    "length",
-    "lower",
-    "pi",
-    "radians",
-    "random",
-    "replace",
-    "reverse",
-    "sin",
-    "tan",
-    "upper",
+const MYSQL_NUMERIC_FUNCTIONS: &[&str] = &[
+    "abs", "atan", "atan2", "cos", "degrees", "radians", "sin", "tan",
 ];
+
+/// The functions of text `MySQL` evaluates the way `DataFusion` does. An argument
+/// of another type is not text yet when a query is federated, and `MySQL` writes
+/// it differently: `reverse(true)` is `1` there.
+const MYSQL_TEXT_FUNCTIONS: &[&str] = &["character_length", "lower", "replace", "reverse", "upper"];
 
 /// The `date_part` fields the unparser writes as an `EXTRACT` that `MySQL`
 /// reads alike.
@@ -663,8 +655,8 @@ fn is_an_integer_from(expr: &Expr, least: i64) -> bool {
 ///   drops that many characters from the other end.
 /// * `ltrim` and `rtrim` take no second argument.
 /// * `round` takes a tie in a `DOUBLE` to the nearest even number.
-/// * `ceil`, `floor` and `round` keep every digit of an integer, where `DataFusion`
-///   reads it as a float, which holds 53 bits.
+/// * `ceil` and `floor` keep every digit of an integer, where `DataFusion` reads it
+///   as a float, which holds 53 bits.
 /// * `octet_length` and `bit_length` count the bytes of the column's character set,
 ///   and Spice reads text as UTF-8.
 /// * `concat` and `concat_ws` write a float or a timestamp as other text, for the
@@ -683,14 +675,17 @@ fn mysql_can_translate(
             .get_type(scope)
             .is_ok_and(|data_type| accepts(&data_type))
     };
+    let text = |operand: &Expr| operand_is(operand, is_text);
     match (call.func.name(), call.args.as_slice()) {
-        ("substr", [_, start]) => is_an_integer_from(start, 1),
-        ("substr", [_, start, length]) => {
-            is_an_integer_from(start, 1) && is_an_integer_from(length, 0)
+        ("substr", [value, start]) => text(value) && is_an_integer_from(start, 1),
+        ("substr", [value, start, length]) => {
+            text(value) && is_an_integer_from(start, 1) && is_an_integer_from(length, 0)
         }
-        ("left" | "right", [_, count]) => is_an_integer_from(count, 0),
-        ("ltrim" | "rtrim", args) => args.len() == 1,
-        ("round", [value] | [value, Expr::Literal(..)]) => operand_is(value, DataType::is_decimal),
+        ("left" | "right", [value, count]) => text(value) && is_an_integer_from(count, 0),
+        ("ltrim" | "rtrim", [value]) => text(value),
+        ("round", [value] | [value, Expr::Literal(..)]) => operand_is(value, |data_type| {
+            data_type.is_decimal() || data_type.is_signed_integer()
+        }),
         ("ceil" | "floor", [value]) => operand_is(value, |data_type| {
             data_type.is_decimal() || data_type.is_floating()
         }),
@@ -728,7 +723,14 @@ fn mysql_can_translate(
                     )
                 })
         }
-        (name, _) => names_one_of(name, MYSQL_SCALAR_FUNCTIONS),
+        ("pi" | "random", _) => true,
+        ("length", [value]) => operand_is(value, |data_type| {
+            is_text(data_type) || data_type.is_binary()
+        }),
+        (name, args) if names_one_of(name, MYSQL_NUMERIC_FUNCTIONS) => {
+            args.iter().all(|arg| operand_is(arg, DataType::is_numeric))
+        }
+        (name, args) => names_one_of(name, MYSQL_TEXT_FUNCTIONS) && args.iter().all(text),
     }
 }
 
@@ -2464,7 +2466,12 @@ mod tests {
             ("ascii(s)", false),
             ("round(f)", false),
             ("round(d, 1)", true),
-            ("round(i)", false),
+            ("round(i)", true),
+            ("round(i, -1)", true),
+            ("reverse(s)", true),
+            ("replace(s, 'a', 'b')", true),
+            ("abs(f)", true),
+            ("abs(i)", true),
             ("ceil(d)", true),
             ("ceil(f)", true),
             ("octet_length(s)", false),
@@ -2495,6 +2502,9 @@ mod tests {
             ("i | 8", false),
             ("i >> 1", false),
             ("ts - INTERVAL '1 day'", true),
+            ("ts - INTERVAL '1 second'", true),
+            ("CAST(ts AS DATE) - INTERVAL '1 day'", true),
+            ("CAST(ts AS DATE) + INTERVAL '1 month'", true),
             ("ts - TIMESTAMP '2000-01-01'", false),
             ("u", true),
             ("u / 2", false),
@@ -2543,6 +2553,8 @@ mod tests {
             "nullif(d, f)",
             "ceil(i)",
             "floor(i)",
+            "reverse(s IS NULL)",
+            "CAST(ts AS DATE) - INTERVAL '1 second'",
             "CAST(ts AS DATE) + 1",
             "coalesce(i, s)",
         ] {
@@ -2573,7 +2585,10 @@ mod tests {
     #[test]
     fn every_function_mysql_is_given_is_a_datafusion_function() {
         let state = datafusion::prelude::SessionContext::new().state();
-        for name in super::MYSQL_SCALAR_FUNCTIONS {
+        for name in super::MYSQL_NUMERIC_FUNCTIONS
+            .iter()
+            .chain(super::MYSQL_TEXT_FUNCTIONS)
+        {
             assert!(state.scalar_functions().contains_key(*name), "{name}");
         }
         for name in super::MYSQL_AGGREGATES {

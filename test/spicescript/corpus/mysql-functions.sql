@@ -238,7 +238,7 @@ SELECT grp, id, grouping(grp, id), count(*) FROM t GROUP BY ROLLUP (grp, id);
 -- keeps federated: octet_length
 SELECT id, octet_length(l) FROM t;
 
--- ceil, floor and round of an integer are floats in Spice, which has no 2^53 + 1.
+-- ceil and floor of an integer are floats in Spice, which has no 2^53 + 1.
 -- oracle-sql: SELECT id FROM t WHERE id = 1 AND 1 = 0
 -- expect-empty
 -- keeps federated: ceil
@@ -248,3 +248,19 @@ SELECT id FROM t WHERE ceil(9007199254740992 + id) > 9007199254740992 AND id = 1
 -- oracle-sql: SELECT id, datediff(dt, '1970-01-01') FROM t
 -- keeps federated: CAST
 SELECT id, CAST(dt AS INT) FROM t;
+
+-- A DATE holds whole days in Spice, and becomes the day before at 23:59:59 in MySQL.
+-- oracle-sql: SELECT id FROM t WHERE year(dt) = 2024
+-- keeps federated: SECOND
+SELECT id FROM t WHERE date_part('year', dt - INTERVAL '1 second') = 2024;
+
+-- MySQL writes a boolean as 1.
+-- oracle-sql: SELECT id, CASE WHEN s IS NULL THEN 'eurt' ELSE 'eslaf' END FROM t
+-- keeps federated: reverse
+SELECT id, reverse(s IS NULL) FROM t;
+
+-- sends federated: round
+SELECT id, round(9007199254740992 + id), round(i, -1) FROM t;
+
+-- sends federated: INTERVAL
+SELECT id FROM t WHERE dt + INTERVAL '1 month' > DATE '2024-02-01';

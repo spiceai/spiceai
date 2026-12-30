@@ -581,7 +581,7 @@ pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> b
         && !picks_text_by_collation(expr, scope)
 }
 
-fn is_text(data_type: &DataType) -> bool {
+pub(crate) fn is_text(data_type: &DataType) -> bool {
     data_type.is_string()
         || matches!(data_type, DataType::Dictionary(_, value) if value.is_string())
 }
@@ -618,7 +618,8 @@ fn writes_a_value_as_other_text(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 /// * a bitwise operator, which answers `-7 >> 1` with `9223372036854775804`. A `&`
 ///   with a literal that is not negative answers alike;
 /// * a `-` between two dates or times, or a number added to one, which read a date
-///   as a number such as `20240315`;
+///   as a number such as `20240315`, or a time of day taken from a `DATE`, which
+///   stays a whole day in `DataFusion`;
 /// * arithmetic on an unsigned integer, whose result is unsigned too: `u - 100`
 ///   fails for a `u` of 7. `DataFusion` divides a `BIGINT UNSIGNED` by a signed
 ///   integer as a decimal, so `u / 2` is `3.5000`.
@@ -645,6 +646,10 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
             operand_types.iter().any(DataType::is_unsigned_integer)
                 || (operand_types.iter().any(is_a_point_in_time)
                     && !operand_types.iter().any(is_a_span))
+                || (operand_types.contains(&DataType::Date32)
+                    && ![&binary.left, &binary.right]
+                        .into_iter()
+                        .any(|operand| is_a_span_of_whole_days(operand)))
         }
         _ => false,
     }
@@ -652,6 +657,15 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 
 fn is_a_span(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Interval(_) | DataType::Duration(_))
+}
+
+fn is_a_span_of_whole_days(expr: &Expr) -> bool {
+    match literal_value(expr) {
+        Some(ScalarValue::IntervalMonthDayNano(Some(span))) => span.nanoseconds == 0,
+        Some(ScalarValue::IntervalDayTime(Some(span))) => span.milliseconds == 0,
+        Some(ScalarValue::IntervalYearMonth(Some(_))) => true,
+        _ => false,
+    }
 }
 
 fn is_a_point_in_time(data_type: &DataType) -> bool {
