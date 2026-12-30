@@ -741,6 +741,56 @@ Findings and limits:
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
 
+## Compactions handed out by the publisher
+
+`compaction-handout` checks a proposal the engine does not implement: the
+publisher hands files of the current snapshot to other instances, claims them in
+its own memory, and commits the swaps they send back under the `ReplaceFiles`
+guards. It has four files at the start, two workers and two hand-outs. `bound` is
+the number of disturbances on one path: at most one append, one full rewrite, one
+expiry, one crash and one takeover, two deletes, and one second send per
+hand-out. It checks safety only: no run shows that a backlog drains. It has no
+merges of protected snapshots (`compaction-handout-protected` does), no bake, and no
+deletion of a replaced file's object.
+
+| Run | Changes | Fails |
+|---|---|---|
+| `compaction-handout` | Nothing: deletes name a file and a row, and commit at once | Nothing |
+| `compaction-handout-keyed` | Deletes name keys and are buffered before they commit | Nothing |
+| `compaction-handout-reached`, `compaction-handout-keyed-reached` | Record what each path went through; every witness must be reached | Nothing |
+| `compaction-handout-no-claims` | No claims | Nothing: the guards alone keep the rows |
+| `compaction-handout-work` | Adds that no swap loses its inputs to another without a fault | Nothing |
+| `compaction-handout-work-no-claims` | The same, without claims | That property: two workers merge the same files |
+| `compaction-handout-no-input-guard` | The commit does not check that every input is live | A row is visible twice, or comes back |
+| `compaction-handout-no-applied-deletes-guard` | The commit does not compare the deletion vectors the output applied | A deleted row comes back |
+| `compaction-handout-sweep-ignores-hold` | The orphan sweep retires a received swap's output | A live file's object is gone |
+| `compaction-handout-holds-retired-output` | The publisher takes a swap whose output the sweep already retired | A live file's object is gone |
+| `compaction-handout-sweep-deletes-directly` | The orphan sweep deletes with no record in the log | A live file's object is gone |
+| `compaction-handout-delete-on-refusal` | A worker deletes its output when a swap is refused | A live file's object is gone |
+| `compaction-handout-keyed-reads-buffered` | A worker applies a delete that is not committed | A row is gone while its delete may still be dropped |
+
+`compaction-handout-protected` checks the merges of protected snapshots the engine
+hands out, whose swaps are buffered and ride on the commit of the publisher's next
+writes. It has three protected snapshots at the start and two hand-outs. `bound` is
+the number of deletes, upserts, and inserts that record no delete because their key
+has no live row. A write waits in the publisher's memory and can
+commit after later ones, everything buffered can be lost once (a failed commit or a
+takeover), and the bake's prune can run at any step. It has no objects, holds, claims
+or answers, which `compaction-handout` has: any two protected snapshots can be handed
+out, and their swap can arrive at any time and any number of times.
+
+| Run | Changes | Fails |
+|---|---|---|
+| `compaction-handout-protected` | Nothing | Nothing |
+| `compaction-handout-protected-reached` | Records what each path went through; every witness must be reached | Nothing |
+| `compaction-handout-protected-no-input-guard` | The publisher does not check that every input is live | A row is visible twice, or comes back |
+| `compaction-handout-protected-checks-committed` | It checks the inputs in the committed state, without the swaps it has buffered | One record carries two swaps of one input: a row is visible twice |
+| `compaction-handout-protected-cutoff-ignores-memory` | The cutoff can be above a delete that is only in the publisher's memory | The deleted row comes back |
+| `compaction-handout-protected-cutoff-at-landing` | The output's watermark is the newest delete when it lands | A row deleted during the merge comes back |
+| `compaction-handout-protected-hands-out-above-cutoff` | An input's watermark can be above the cutoff while a delete is in the publisher's memory | A live row is hidden by its own upsert's tombstone |
+| `compaction-handout-protected-reads-older-head` | The worker reads the deletes of a head older than the hand-out | A deleted row comes back |
+| `compaction-handout-protected-prunes-unchecked` | The bake prunes deletes without checking the live snapshots | A deleted row comes back |
+
 ## Checkpoint packs
 
 The `checkpoint-packs*` runs check how a checkpoint keeps the pages of older

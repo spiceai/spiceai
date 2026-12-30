@@ -1,0 +1,123 @@
+name: localpod-refused-edit-takeover
+duration: 41s
+description: >
+  Two sidecars share one state location. On the one that does not write it, an
+  edit that points a `localpod` dataset at another parent is refused, so the
+  dataset keeps answering with the rows of the parent it was loaded over. It
+  still does after that instance takes over the writing, which replaces both
+  parents' tables.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: localpod-refused-edit-takeover
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - &one
+      from: postgres:public.one
+      name: one
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1s }
+    - &two
+      from: postgres:public.two
+      name: two
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1s }
+    - { from: 'localpod:one', name: reader }
+    - &unedited { from: 'localpod:two', name: unedited }
+
+defaults:
+  spiced-args: [-v, --role, sidecar, --pods-watcher-enabled]
+  run-variants: side-by-side
+  compare-variants: false
+  query-timeout: 5s
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE one AS SELECT i AS id, 'one' AS parent FROM generate_series(1, 10) i;
+        CREATE TABLE two AS SELECT i AS id, 'two' AS parent FROM generate_series(1, 20) i;
+    only: a
+  - start: {}
+    only: a
+  - start: {}
+    only: b
+  - query: &reader SELECT parent, count(*) AS n FROM reader GROUP BY parent
+    expect: { rows: [[one, '10']] }
+    eventually: 20s
+    only: b
+  - query: &unedited_rows SELECT parent, count(*) AS n FROM unedited GROUP BY parent
+    expect: { rows: [[two, '20']] }
+    eventually: 20s
+    only: b
+
+  # A sidecar holds no object-storage tier, so it refuses the new definition.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *one
+          - *two
+          - from: localpod:two
+            name: reader
+            vectors: { enabled: true, engine: s3_vectors }
+          - *unedited
+    only: b
+  - assert-log: { contains: 'Refusing to load dataset reader\..*vectors\.engine: s3_vectors' }
+    eventually: 15s
+    only: b
+  - query: *reader
+    expect: { rows: [[one, '10']] }
+    consistently: 2s
+    only: b
+
+  - kill-spiced: {}
+    only: a
+  - assert-log: { contains: "Dataset 'one' \\(cayenne\\) is now written by this instance" }
+    eventually: 60s
+    only: b
+  - assert-log: { contains: "Dataset 'two' \\(cayenne\\) is now written by this instance" }
+    eventually: 60s
+    only: b
+  # The readers of `two` have been moved to the table that replaced it.
+  - assert-log: { contains: 'Dataset unedited reads the table that replaced the one of its parent .*two' }
+    eventually: 30s
+    only: b
+  # Rows only the new writer loads.
+  - source-exec:
+      src: |
+        INSERT INTO one VALUES (11, 'one');
+        INSERT INTO two VALUES (21, 'two');
+    only: b
+  - query: *unedited_rows
+    expect: { rows: [[two, '21']] }
+    eventually: 30s
+    only: b
+  - query: *reader
+    expect: { rows: [[one, '11']] }
+    eventually: 15s
+    only: b
+  - query: *reader
+    expect: { rows: [[one, '11']] }
+    consistently: 3s
+    only: b
+  - assert-log: { contains: 'Dataset reader reads the table that replaced the one of its parent .*one' }
+    only: b

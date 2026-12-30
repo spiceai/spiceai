@@ -207,6 +207,16 @@ impl DatasetsHealthMonitor {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn monitored_table(
+        &self,
+        dataset_name: &str,
+    ) -> Option<Arc<dyn TableProvider>> {
+        let monitored_datasets = self.monitored_datasets.lock().await;
+        let dataset = monitored_datasets.get(dataset_name)?;
+        Some(Arc::clone(&dataset.table_provider))
+    }
+
     pub async fn deregister_dataset(&self, dataset_name: &String) {
         tracing::debug!("Removing dataset {dataset_name} from periodic availability check");
         let mut monitored_datasets = self.monitored_datasets.lock().await;

@@ -35,7 +35,7 @@ use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
-use datafusion::logical_expr::{Expr, SortExpr};
+use datafusion::logical_expr::{Expr, Operator, SortExpr};
 use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
     self, BinaryOperator, CaseWhen, Function, FunctionArg, FunctionArgExpr, ObjectName,
@@ -732,7 +732,6 @@ fn json_get_is_null_to_sql(unparser: &Unparser, args: &[Expr]) -> Result<Option<
         kind: ast::CastKind::SafeCast,
         expr: Box::new(token.clone()),
         data_type: ast::DataType::Int64,
-        array: false,
         format: None,
     }));
     let token_is_null = call_function(
@@ -1186,7 +1185,6 @@ fn json_get_number_to_sql(
                 ],
             )),
             data_type: cast_to,
-            array: false,
             format: None,
         },
     )
@@ -1494,7 +1492,6 @@ fn cast_null_to(data_type: ast::DataType) -> ast::Expr {
         kind: ast::CastKind::Cast,
         expr: Box::new(ast::Expr::Value(ast::Value::Null.into())),
         data_type,
-        array: false,
         format: None,
     }
 }
@@ -1725,6 +1722,25 @@ impl Dialect for SpiceBigQueryDialect {
 
     fn string_concat_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
         self.inner.string_concat_to_sql(lhs, rhs)
+    }
+
+    fn is_datafusion(&self) -> bool {
+        self.inner.is_datafusion()
+    }
+
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        self.inner.array_function_is_equivalent(func_name, args)
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        self.inner.supports_any_over_nested_arrays()
+    }
+
+    fn binary_operator_to_sql(
+        &self,
+        op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        self.inner.binary_operator_to_sql(op)
     }
 
     fn requires_explicit_comparison_coercion(&self) -> bool {
@@ -2214,11 +2230,8 @@ mod tests {
         let column = |name: &str, bigquery_type: Option<&str>| {
             let mut field = datafusion::arrow::datatypes::Field::new(name, DataType::Utf8, true);
             if let Some(bigquery_type) = bigquery_type {
-                field = field.with_metadata(
-                    [("BIGQUERY:type".to_string(), bigquery_type.to_string())]
-                        .into_iter()
-                        .collect(),
-                );
+                field =
+                    field.with_metadata([("BIGQUERY:type".to_string(), bigquery_type.to_string())]);
             }
             field
         };
@@ -2303,7 +2316,7 @@ mod tests {
 
         let field = |name: &str, kind: &str| {
             Field::new(name, DataType::Utf8, true)
-                .with_metadata([("BIGQUERY:type".to_string(), kind.to_string())].into())
+                .with_metadata([("BIGQUERY:type".to_string(), kind.to_string())])
         };
         let scope = Arc::new(
             DFSchema::try_from(Schema::new(vec![
@@ -2953,11 +2966,7 @@ mod tests {
             datafusion::common::DFSchema::try_from(datafusion::arrow::datatypes::Schema::new(
                 vec![
                     datafusion::arrow::datatypes::Field::new("doc", DataType::Utf8, true)
-                        .with_metadata(
-                            [("BIGQUERY:type".to_string(), "STRING".to_string())]
-                                .into_iter()
-                                .collect(),
-                        ),
+                        .with_metadata([("BIGQUERY:type".to_string(), "STRING".to_string())]),
                 ],
             ))
             .expect("scope"),
@@ -3834,6 +3843,17 @@ mod tests {
             .build()
             .expect("build");
 
+        let [day_of_year, quarter] = ["doy", "quarter"].map(|field| {
+            date_scan()
+                .project(vec![datafusion::functions::expr_fn::date_part(
+                    lit(field),
+                    col("d.d"),
+                )])
+                .expect("date field projection")
+                .build()
+                .expect("build")
+        });
+
         // Text narrowed to a date. BigQuery's DATE cast takes only a bare
         // `YYYY-MM-DD`, so an ISO instant held as text has to be parsed to an
         // instant first and then narrowed.
@@ -4252,6 +4272,18 @@ mod tests {
                 &iso_week,
                 "EXTRACT(ISOWEEK FROM",
                 "EXTRACT(WEEK FROM",
+            ),
+            (
+                "a day-of-year extraction is spelled DAYOFYEAR (fork PR #219)",
+                &day_of_year,
+                "EXTRACT(DAYOFYEAR FROM",
+                "date_part",
+            ),
+            (
+                "a quarter extraction is spelled QUARTER (fork PR #219)",
+                &quarter,
+                "EXTRACT(QUARTER FROM",
+                "date_part",
             ),
             (
                 // The plain cast is refused for every form carrying a time or a

@@ -65,6 +65,24 @@
       "group": "other"
     }
   ],
+  "bedrock-titan-g1": [
+    {
+      "run": "bedrock-titan-g1",
+      "who": "mock",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"g1\\\", \\\"input\\\": \\\"hello\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "body matches /2.0/ at '2.0'",
+      "group": "other"
+    },
+    {
+      "run": "bedrock-titan-g1",
+      "who": "mock",
+      "key": "source-query: {\"api\":\"count /model/amazon.titan-embed-text-v2%3A0/invoke\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"2\")]], expected [[Some(\"0\")]]",
+      "group": "other"
+    }
+  ],
   "embeddings-added-to-acceleration": [
     {
       "run": "embeddings-added-to-acceleration",
@@ -204,6 +222,16 @@
       "key": "query: SELECT id, v FROM grandchild #4",
       "kind": "wrong-answer",
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 5 }",
+      "group": "other"
+    }
+  ],
+  "localpod-refused-edit-parent-edit": [
+    {
+      "run": "localpod-refused-edit-parent-edit[refused=invalid]",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM reader #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"4\\\"\", actual: \"\\\"10\\\"\" }",
       "group": "other"
     }
   ],

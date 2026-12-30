@@ -11,7 +11,7 @@ version.workspace = true
 [dependencies]
 ansi_colors = { path = "../ansi_colors" }
 arrow = { workspace = true, features = ["chrono-tz"] }
-arrow-flight = { workspace = true, features = ["flight-sql-experimental"] }
+arrow-flight = { workspace = true, features = ["flight-sql"] }
 arrow-json.workspace = true
 clap.workspace = true
 dialoguer = "0.12"

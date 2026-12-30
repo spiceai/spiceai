@@ -1,0 +1,197 @@
+name: newest-by-time-file
+duration: 12s
+description: >
+  A keyed append can commit data before the file-backed text index commits.
+  Reopen a nonempty index at the previous version to model this split, then
+  retry the overlap. Restore missing terms without indexing an older row
+  or appending a second copy. In a partitioned copy, resolve the key within
+  each physical partition.
+
+sources:
+  src: { kind: files }
+  duck: { kind: duckdb }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: newest-by-time-file
+  runtime:
+    caching: { sql_results: { enabled: false }, search_results: { enabled: false } }
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      params: { file_format: csv }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_append_overlap: 1h
+        primary_key: id
+      columns: &first_index
+        - name: body
+          full_text_search: { enabled: true, row_id: [id, region], index_store: file, index_directory: '${sources.src.path}/first' }
+
+    - from: file:${sources.src.path}/docs.csv
+      name: parts
+      params: { file_format: csv }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        refresh_append_overlap: 1h
+        primary_key: id
+        partition_by: [lower(region)]
+
+    # The second version moves a NULL inside a struct at equal time.
+    - from: file:${sources.src.path}/nested.json
+      name: nested
+      params: { file_format: json }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+
+    - from: file:${instance.dir}/legacy.parquet
+      name: legacy
+      params: { file_format: parquet }
+      time_column: ts
+      time_format: unix_seconds
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_on_startup: always, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [doc_id] }
+
+steps:
+  # Create a table with the microsecond key representation used by older stores.
+  - source-exec:
+      duck: |
+        COPY (SELECT TIMESTAMP '2030-01-01' AS id, 1 AS doc_id, 1900000000::bigint AS ts, 'pear' AS body)
+          TO '${instance.dir}/legacy.parquet' (FORMAT parquet);
+  - source-exec:
+      src: |
+        nested.json: |
+          {"id":1,"ts":1900000000,"body":"apple","payload":{"a":1,"b":2,"c":null}}
+          {"id":1,"ts":1900000000,"body":"apple","payload":{"a":1,"b":null,"c":2}}
+          {"id":2,"ts":1900000000,"body":"pear","payload":{"a":1,"b":3,"c":4}}
+        first/seed: init
+        second/seed: init
+        docs.csv: |
+          id,ts,body,region
+          1,1900000000,apple,EU
+  - start: {}
+  - query: SELECT id, payload['a'], payload['b'], payload['c'] FROM nested ORDER BY id
+    expect: { rows: [['1', '1', null, '2'], ['2', '1', '3', '4']] }
+  - &apple
+    query: SELECT id, body FROM text_search(docs, 'apple')
+    expect: { rows: [['1', 'apple']] }
+  - query: SELECT arrow_typeof(id), ts, body FROM legacy
+    expect: { rows: [['Timestamp(µs)', '1900000000', 'pear']] }
+  # The two incoming keys become the same stored key. The older row arrives last.
+  - source-exec:
+      duck: |
+        COPY (
+          SELECT TIMESTAMP_NS '2030-01-01 00:00:00.000000001' AS id, 1 AS doc_id, 1900000100::bigint AS ts, 'apple' AS body
+          UNION ALL SELECT TIMESTAMP_NS '2030-01-01 00:00:00.000000002', 1, 1900000000::bigint, 'plum'
+          ORDER BY ts DESC
+        ) TO '${instance.dir}/legacy.parquet' (FORMAT parquet);
+  - restart:
+      patch:
+        datasets:
+          docs:
+            columns:
+              - name: body
+                full_text_search: { enabled: true, row_id: [id, region], index_store: file, index_directory: '${sources.src.path}/second' }
+  - assert-log: { count: { 'Loaded [0-9]+ rows .* for dataset legacy in': 2 } }
+    eventually: 30s
+  - query: SELECT arrow_typeof(id), ts, body FROM legacy
+    expect: { rows: [['Timestamp(µs)', '1900000100', 'apple']] }
+  - query: SELECT ts, body FROM text_search(legacy, 'apple')
+    expect: { rows: [['1900000100','apple']] }
+  - query: SELECT ts, body FROM text_search(legacy, 'plum')
+    expect: { rows: [] }
+    expect-empty: true
+  - source-exec:
+      src: |
+        docs.csv: |
+          id,ts,body,region
+          2,1900000100,peach,us
+  - refresh: docs
+  - &data
+    query: SELECT id, ts, body FROM docs ORDER BY id
+    expect: { rows: [['1', '1900000000', 'apple'], ['2', '1900000100', 'peach']] }
+  - &peach
+    query: SELECT id, body FROM text_search(docs, 'peach')
+    expect: { rows: [['2', 'peach']] }
+
+  # A startup scan sees only apple. The persisted table still contains both rows.
+  - source-exec:
+      src: |
+        docs.csv: |
+          id,ts,body,region
+          1,1900000000,apple,EU
+  # The older index can still answer for apple but has never seen peach.
+  - restart:
+      patch:
+        datasets:
+          docs:
+            columns: *first_index
+  - *data
+  - *apple
+  - query: SELECT id, body FROM text_search(docs, 'peach')
+    expect: { rows: [] }
+    expect-empty: true
+  - source-exec:
+      src: |
+        docs.csv: |
+          id,ts,body,region
+          2,1900000100,peach,us
+          1,1899999999,plum,EU
+  - mark-metrics: before-replay
+  - refresh: docs
+  - *data
+  - *apple
+  - *peach
+  - query: SELECT id, body FROM text_search(docs, 'plum')
+    expect: { rows: [] }
+    expect-empty: true
+
+  # Both source rows count as read. Neither is a new table write.
+  - wait-metric: { name: dataset_acceleration_refresh_rows_written, labels: { dataset: docs }, increased-by: 2, since: before-replay, timeout: 10s }
+  - wait-metric: { name: dataset_acceleration_refresh_processed_rows, labels: { dataset: docs }, increased-by: 0, since: before-replay, timeout: 10s }
+
+  # The partition expression sends eu and EU to the same table. A separate
+  # region may already have its own version of this id (#14802).
+  - source-exec:
+      src: |
+        docs.csv: |
+          id,ts,body,region
+          1,1899999999,plum,eu
+          1,1899999998,pear,us
+          2,1900000100,peach,us
+  - refresh: parts
+  - query: SELECT id, ts, body, region FROM parts ORDER BY id, region
+    expect:
+      rows:
+        - ['1', '1900000000', 'apple', 'EU']
+        - ['1', '1899999998', 'pear', 'us']
+        - ['2', '1900000100', 'peach', 'us']
+
+  # A one-off projection cannot recreate the terms it omits. It must leave
+  # the stored rows and both of their searchable bodies in place.
+  - refresh: { dataset: docs, refresh-sql: "SELECT id, ts FROM docs" }
+  - *data
+  - *apple
+  - *peach
+  # All row-ID fields are present, but the text is still absent.
+  - refresh: { dataset: docs, refresh-sql: "SELECT id, ts, region FROM docs" }
+  - *data
+  - *apple
+  - *peach
