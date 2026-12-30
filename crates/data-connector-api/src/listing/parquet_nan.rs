@@ -49,6 +49,7 @@ use datafusion::datasource::physical_plan::{
 };
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::schema::types::ColumnDescPtr;
@@ -518,6 +519,15 @@ impl FileSource for NanSafeParquetSource {
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.inner.filter()
+    }
+
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        self.inner.exact_filter()
+    }
+
+    fn with_memory_pool(&self, memory_pool: &Arc<dyn MemoryPool>) -> Option<Arc<dyn FileSource>> {
+        let inner = self.inner.with_memory_pool(memory_pool)?;
+        Some(Arc::new(Self::new(inner)))
     }
 
     fn projection(&self) -> Option<&ProjectionExprs> {

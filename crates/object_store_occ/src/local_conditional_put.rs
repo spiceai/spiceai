@@ -519,7 +519,7 @@ fn inode(_metadata: &std::fs::Metadata) -> u64 {
 /// together.
 fn local_etag(metadata: &std::fs::Metadata, modified: SystemTime) -> String {
     format!(
-        "{:x}-{:x}-{:x}",
+        "\"{:x}-{:x}-{:x}\"",
         inode(metadata),
         micros(modified),
         metadata.len()
@@ -1038,6 +1038,7 @@ fn publish_once(
     Ok(PutResult {
         e_tag: Some(local_etag(&prepared.metadata, modified)),
         version: None,
+        extensions: object_store::Extensions::default(),
     })
 }
 
@@ -1107,6 +1108,7 @@ fn publish_immutable(
     Ok(PutResult {
         e_tag: None,
         version: None,
+        extensions: object_store::Extensions::default(),
     })
 }
 
