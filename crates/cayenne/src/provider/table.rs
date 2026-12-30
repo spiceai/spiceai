@@ -4485,7 +4485,7 @@ pub struct CayenneTableProvider {
     /// them in that window. Consumed on first fire.
     #[cfg(test)]
     test_subset_rewrite_pre_scan_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
-    /// Test-only seam fired after a small-file pass has listed the current
+    /// Test-only seam fired after a small-file or tiered pass has listed the current
     /// snapshot and before it picks, so a test can land a file the listing did
     /// not see. Consumed on first fire.
     #[cfg(test)]
@@ -32274,7 +32274,7 @@ impl CayenneTableProvider {
         // on S3), so a publish can land mid-walk and be missed by it. Sampled
         // first, that publish is always visible to the subset rewrite's commit
         // guard, which then aborts instead of dropping the appended file.
-        let (snapshot_id, generation_before, _source_pin) =
+        let (snapshot_id, generation_before, source_pin) =
             self.pin_current_snapshot_for_compaction();
         let credits_seen = self.new_files_since_last_compaction.load(Ordering::Acquire);
         let listed_decline_key =
@@ -32287,7 +32287,10 @@ impl CayenneTableProvider {
         // a listing failure would be the one exit that leaves no outcome — and
         // "the counter says nothing happened" would be indistinguishable from
         // "the counter is missing a path".
-        let files = match self.list_snapshot_files_with_sizes(&snapshot_id).await {
+        let files = match self
+            .list_files_with_pin(&snapshot_id, Some(&source_pin))
+            .await
+        {
             Ok(files) => files,
             Err(e) => {
                 maintenance_metrics::track_compaction(
@@ -38425,7 +38428,7 @@ impl CayenneTableProvider {
         // Snapshot pointer and append fence are sampled BEFORE the listing so a
         // publish that lands mid-walk stays visible to the subset rewrite's
         // commit guard — see `compact_current_snapshot_small_files`.
-        let (snapshot_id, generation_before, _source_pin) =
+        let (snapshot_id, generation_before, source_pin) =
             self.pin_current_snapshot_for_compaction();
         let credits_seen = self.new_files_since_last_compaction.load(Ordering::Acquire);
         let listed_decline_key =
@@ -38441,7 +38444,10 @@ impl CayenneTableProvider {
         // `compact_current_snapshot_small_files` documents at the same call: this
         // pass has no wrapper to catch its errors, so a listing failure would be
         // an exit that leaves no outcome.
-        let files = match self.list_snapshot_files_with_sizes(&snapshot_id).await {
+        let files = match self
+            .list_files_with_pin(&snapshot_id, Some(&source_pin))
+            .await
+        {
             Ok(files) => files,
             Err(e) => {
                 maintenance_metrics::track_compaction(
@@ -38453,6 +38459,8 @@ impl CayenneTableProvider {
             }
         };
 
+        #[cfg(test)]
+        self.run_test_after_small_file_list_hook().await;
         if files.len() < 2 {
             maintenance_metrics::track_compaction(
                 table_name,
@@ -38610,8 +38618,18 @@ impl CayenneTableProvider {
         &self,
         snapshot_id: &str,
     ) -> Result<Vec<(String, u64)>> {
+        self.list_files_with_pin(snapshot_id, None).await
+    }
+
+    /// [`Self::list_snapshot_files_with_sizes`] for a compaction that holds
+    /// `pin` (see [`Self::snapshot_files_from_state`]).
+    async fn list_files_with_pin(
+        &self,
+        snapshot_id: &str,
+        pin: Option<&SnapshotScanRef>,
+    ) -> Result<Vec<(String, u64)>> {
         if self.data_in_object_native_location() {
-            return self.snapshot_files_from_state(snapshot_id).await;
+            return self.snapshot_files_from_state(snapshot_id, pin).await;
         }
         self.list_snapshot_dir_files_with_sizes(snapshot_id).await
     }
@@ -38633,15 +38651,38 @@ impl CayenneTableProvider {
     /// `snapshot_id`'s files from the table's state: the files its manifest
     /// names, plus the files this process's writers put there that no commit
     /// names yet, sorted by name. Never a listing.
-    pub(crate) async fn snapshot_files_from_state(
+    ///
+    /// `pin`, the guard of the compaction that lists, is stamped with the commit
+    /// the files were read at, so it holds back the cache release only of files
+    /// retired after it. It stays unstamped, and holds every release, when no
+    /// commit covers all the files: an unpublished file is among them, or a
+    /// commit replaced the snapshot, whose kept manifest can name retired files.
+    async fn snapshot_files_from_state(
         &self,
         snapshot_id: &str,
+        pin: Option<&SnapshotScanRef>,
     ) -> Result<Vec<(String, u64)>> {
-        let mut files: std::collections::BTreeMap<String, u64> = self
-            .catalog
-            .get_snapshot_files(&self.table_metadata.table_id, snapshot_id)
-            .await
-            .map_err(|source| Error::Catalog { source })?
+        let table_id = &self.table_metadata.table_id;
+        let (rows, listed_at) = if pin.is_some()
+            && let Some(native) =
+                self.catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        {
+            let (rows, _, commit) = native
+                .snapshot_files_and_index_runs(table_id, snapshot_id, false)
+                .await
+                .map_err(|source| Error::Catalog { source })?;
+            (rows.unwrap_or_default(), commit)
+        } else {
+            let rows = self
+                .catalog
+                .get_snapshot_files(table_id, snapshot_id)
+                .await
+                .map_err(|source| Error::Catalog { source })?;
+            (rows, None)
+        };
+        let mut files: std::collections::BTreeMap<String, u64> = rows
             .into_iter()
             .map(|file| {
                 (
@@ -38650,7 +38691,13 @@ impl CayenneTableProvider {
                 )
             })
             .collect();
-        files.extend(self.uncommitted_files.files(snapshot_id));
+        let pending = self.uncommitted_files.files(snapshot_id);
+        if pending.is_empty()
+            && let (Some(pin), Some(commit)) = (pin, listed_at)
+        {
+            pin.record_compaction_listing(commit);
+        }
+        files.extend(pending);
         Ok(files.into_iter().collect())
     }
 

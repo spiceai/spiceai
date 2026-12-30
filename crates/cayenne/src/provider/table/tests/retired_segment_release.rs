@@ -969,6 +969,222 @@ async fn a_scan_planned_before_an_in_place_compaction_holds_the_release_of_its_i
     );
 }
 
+/// The passes that merge the current snapshot's files.
+#[derive(Clone, Copy, Debug)]
+enum MergePass {
+    SmallFiles,
+    Tiered,
+}
+
+/// A merge that lists its files after an in-place compaction replaced two of
+/// them never reads those two, so it does not hold their release, though it
+/// pinned the snapshot, which stays current, before they were released.
+async fn a_later_merge_does_not_hold_the_release(name: &'static str, pass: MergePass) {
+    let fixture = in_place_fixture(name).await;
+    let provider = &fixture.provider;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    // Holds the release until the later merge has listed its files.
+    let (_, _, earlier) = provider.pin_current_snapshot_for_compaction();
+    fixture.compact().await;
+    provider.adopt_durable_retirements().await;
+    let retired = fixture.input_locations();
+    assert_eq!(
+        fixture.retired().await,
+        retired,
+        "premise: the compaction retired its two inputs"
+    );
+    wait_until_pins_fixed(provider).await;
+
+    // The three files left are enough for the pass to merge, which takes a
+    // quarter of the target file size.
+    let left: u64 = provider
+        .list_snapshot_files_with_sizes(&fixture.snapshot)
+        .await
+        .expect("list the files left")
+        .iter()
+        .map(|(_, size)| *size)
+        .sum();
+    provider
+        .context
+        .set_compaction_picker(2, i64::try_from(left * 4).expect("size fits i64"));
+    let (listed, has_listed) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_after_small_file_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            listed.send(()).expect("the test waits for the listing");
+            resumed.await.expect("the test resumes the merge");
+        })
+    }));
+    let table = Arc::clone(provider);
+    let merge = tokio::spawn(async move {
+        match pass {
+            MergePass::SmallFiles => table.merge_current_small_files(None).await,
+            MergePass::Tiered => table.run_one_compaction_pass().await,
+        }
+    });
+    has_listed.await.expect("the merge lists its files");
+    assert!(
+        cached_for(&retired).await > 0,
+        "premise: the retired inputs have cached segments"
+    );
+
+    drop(earlier);
+    wait_for_release(
+        &retired,
+        "while only a merge that listed its files after the retirement runs",
+    )
+    .await;
+    resume.send(()).expect("the merge still runs");
+    assert!(
+        merge.await.expect("join the merge").expect("run the merge"),
+        "the later merge commits"
+    );
+    assert_eq!(
+        scan_sum(provider).await,
+        fixture.expected.1,
+        "rows after the later merge"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_pass_does_not_hold_the_release_of_files_it_did_not_list() {
+    a_later_merge_does_not_hold_the_release("later_small_file_pass", MergePass::SmallFiles).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tiered_pass_does_not_hold_the_release_of_files_it_did_not_list() {
+    a_later_merge_does_not_hold_the_release("later_tiered_pass", MergePass::Tiered).await;
+}
+
+/// A merge that listed files an in-place compaction then replaced holds their
+/// release until it ends. The hold only saves it reads: with their segments
+/// released under it, it reads every row from the store, where only the
+/// data-file retention decides when a retired file is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_reads_files_replaced_after_it_listed_them() {
+    let fixture = in_place_fixture("delayed_merge").await;
+    let provider = &fixture.provider;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let (snapshot, _, pin) = provider.pin_current_snapshot_for_compaction();
+    let files = provider
+        .list_files_with_pin(&snapshot, Some(&pin))
+        .await
+        .expect("list the merge's files");
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    let (picked, _, _) = provider
+        .committed_rows_named(&snapshot, &names, &[])
+        .await
+        .expect("read the picked files' rows")
+        .expect("the snapshot names every listed file");
+
+    fixture.compact().await;
+    provider.adopt_durable_retirements().await;
+    let retired = fixture.input_locations();
+    assert_eq!(
+        fixture.retired().await,
+        retired,
+        "premise: the compaction retired two of the merge's files"
+    );
+    wait_until_pins_fixed(provider).await;
+    let cached = cached_for(&retired).await;
+    assert!(
+        cached > 0,
+        "premise: the retired files have cached segments"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        cached,
+        "the segments stay cached while a merge that listed the files runs"
+    );
+
+    provider.invalidate_retired_paths(retired.clone()).await;
+    provider.sweep_retired_files_now().await;
+    assert_eq!(cached_for(&retired).await, 0, "premise: nothing is cached");
+    let ctx = provider.create_compaction_session_context();
+    let (mut plans, _, _) = provider
+        .plan_subset_merge_groups(
+            &ctx.state(),
+            &snapshot,
+            &SortedScanOrdering::None,
+            &provider.subset_rewrite_order(),
+            &[picked],
+        )
+        .await
+        .expect("plan the merge");
+    assert_eq!(plans.len(), 1, "premise: one group, one plan");
+    assert_eq!(
+        rows_and_sum(&ctx, plans.remove(0)).await,
+        fixture.expected,
+        "the merge reads every row once"
+    );
+
+    drop(pin);
+    wait_for_release(&retired, "after the merge ended").await;
+}
+
+/// No commit covers a merge's files when one of them is unpublished, or when
+/// their snapshot was replaced, whose kept manifest can name retired files.
+/// Such a merge holds every release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_whose_files_no_commit_covers_holds_every_release() {
+    let fixture = in_place_fixture("merge_without_commit").await;
+    let provider = &fixture.provider;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let holds_every_release = || provider.snapshot_scan_refs.lock().oldest_listed_at() == Some(0);
+
+    let (snapshot, _, pin) = provider.pin_current_snapshot_for_compaction();
+    provider.uncommitted_files.note(
+        &snapshot,
+        "unpublished.vortex",
+        1,
+        crate::provider::uncommitted_files::WrittenFileRecord::default(),
+    );
+    let files = provider
+        .list_files_with_pin(&snapshot, Some(&pin))
+        .await
+        .expect("list with an unpublished file");
+    provider.uncommitted_files.forget(&snapshot);
+    assert_eq!(
+        files.len(),
+        fixture.files.len() + 1,
+        "premise: the listing has the unpublished file"
+    );
+    assert!(holds_every_release(), "a list with an unpublished file");
+    drop(pin);
+
+    let (_, _, pin) = provider.pin_current_snapshot_for_compaction();
+    provider
+        .list_files_with_pin(&snapshot, Some(&pin))
+        .await
+        .expect("list the live snapshot");
+    assert!(
+        !holds_every_release(),
+        "premise: a list of committed files of the live snapshot has a commit"
+    );
+    drop(pin);
+
+    let (_, _, pin) = provider.pin_current_snapshot_for_compaction();
+    assert!(
+        provider
+            .rewrite_current_snapshot_for_compaction_tracked(None)
+            .await
+            .expect("rewrite the snapshot"),
+        "premise: the rewrite commits"
+    );
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    assert_ne!(provider.get_current_snapshot_id(), snapshot);
+    let files = provider
+        .list_files_with_pin(&snapshot, Some(&pin))
+        .await
+        .expect("list the replaced snapshot");
+    assert_eq!(
+        files, fixture.files,
+        "premise: the replaced snapshot's manifest is kept"
+    );
+    assert!(holds_every_release(), "a list of a replaced snapshot");
+}
+
 /// The writer commits a compaction in place, then publishes it in memory
 /// under the listing fence. A scan planned between the two still reuses the
 /// listing cached before the commit, which names the inputs, so it holds their
