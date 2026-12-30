@@ -13186,13 +13186,46 @@ async fn the_dataset_head_lists_the_ingest_log_while_it_may_hold_writes() {
     insert_batch(provider, id_value_batch(schema(), &[2], &[20])).await;
     assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
 
+    let dir = provider.ingest_log_place().expect("ingest log directory");
+    drop(
+        ingest_wal::Log::open(&dir, ingest_wal::Options::default(), 1, &mut |_, _| {})
+            .expect("create the empty ingest log before reopening"),
+    );
+
     let reopened = disk.reopen(&ctx).await;
     assert_eq!(
         listed_head_features(&disk).await,
         vec!["ingest-log"],
         "a table opened again keeps what the dataset recorded"
     );
-    insert_batch(&reopened, id_value_batch(schema(), &[3], &[30])).await;
+    let held = reopened.held_rows().expect("reopened table tracks the log");
+    let refusal = held.rows().read_error().expect("recovery gates reads");
+    assert!(refusal.contains("has not been recovered"), "{refusal}");
+    let third = id_value_batch(schema(), &[3], &[30]);
+    let plan = MemorySourceConfig::try_new_exec(&[vec![third.clone()]], third.schema(), None)
+        .expect("plan the third batch");
+    let error = reopened
+        .insert_into(&ctx.state(), plan, InsertOp::Append)
+        .await
+        .expect_err("an unrecovered log refuses a new insert");
+    let expected_refusal = runtime_datafusion::error::unrecovered_ingest_log_message(NAME);
+    assert_eq!(
+        runtime_datafusion::error::get_spice_df_error(&error).and_then(|error| match error {
+            runtime_datafusion::error::SpiceExternalError::IngestLogUnreadable { message } => {
+                Some(message.as_str())
+            }
+            _ => None,
+        }),
+        Some(expected_refusal.as_str())
+    );
+    assert!(
+        ingest_wal::Log::snapshot_required(&dir, ingest_wal::Options::default(), 1)
+            .expect("inspect the recorded log")
+            .is_empty(),
+        "the recorded log holds no acknowledged exports"
+    );
+    held.rows().set_read_error(None);
+    insert_batch(&reopened, third).await;
     assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
     assert!(reopened.ingest_log_open().await.expect("read the head"));
 

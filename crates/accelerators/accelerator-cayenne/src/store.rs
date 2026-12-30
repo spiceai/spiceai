@@ -151,23 +151,26 @@ impl AcceleratedStore for CayenneStore {
         })
     }
 
-    fn ingest_log(&self) -> Option<IngestLogHome> {
+    async fn ingest_log(&self) -> Result<Option<IngestLogHome>, BoxError> {
         let (dir, held, follow_after) = if let Some((dir, held)) = self.0.ingest_log() {
             (dir, held, None)
         } else {
-            let (dir, held, position) = self.0.followed_ingest_log()?;
+            let Some((dir, held, position)) = self.0.followed_ingest_log() else {
+                return Ok(None);
+            };
             (dir, held, Some(position))
         };
-        Some(IngestLogHome {
+        Ok(Some(IngestLogHome {
             dir,
             follow_after,
+            recovery_required: self.0.ingest_log_open().await?,
             checkpoint: cayenne::provider::INGEST_LOG_CHECKPOINT.to_string(),
             held: Arc::new(Held {
                 rows: held,
                 writes: self.0.write_gate().clone(),
                 name: self.0.table_name().to_owned(),
             }),
-        })
+        }))
     }
 
     async fn set_ingest_log_open(&self, open: bool) -> Result<(), BoxError> {
@@ -417,6 +420,10 @@ impl HeldRows for Held {
 
     fn log_attached(&self) {
         self.rows.log_attached();
+    }
+
+    fn set_read_error(&self, error: Option<String>) {
+        self.rows.set_read_error(error);
     }
 }
 

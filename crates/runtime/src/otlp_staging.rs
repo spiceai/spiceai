@@ -479,14 +479,22 @@ pub(crate) async fn replay_ingest_log(
         if let Some(cache) = df.results_cache_provider() {
             cache.set_external_writer(table, true);
         }
-        ingest_log::read_replica(home, after).await?;
+        if let Some(cache) = df.search_cache_provider() {
+            cache.set_external_writer(table, true);
+        }
+        let held = Arc::clone(&home.held);
+        ingest_log::read_replica(home, after, name.clone()).await?;
         staged_ingest::forget_cached_reads(df, &name).await;
+        held.set_read_error(None);
         return Ok(());
     }
-    stager(df, table, store.signal)
+    let attached = stager(df, table, store.signal)
         .ingest_log(df, store.signal)
-        .await
-        .map(|_| ())
+        .await?;
+    if let Some(error) = attached.as_ref().and_then(|log| log.unreadable()) {
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 /// The ingest logs that `df` has open for `table`, each with its dataset's stager.

@@ -11975,7 +11975,24 @@ impl CayenneTableProvider {
             .into_iter()
             .find(|(name, _)| name == super::held_rows::INGEST_LOG_CHECKPOINT)
             .map_or(0, |(_, position)| u64::try_from(position).unwrap_or(0));
+        let may_hold_exports = native
+            .head_features(&format!(
+                "{}/{}",
+                super::staged_files::HEAD_FEATURES_KEY,
+                self.table_name()
+            ))
+            .await?
+            .iter()
+            .any(|feature| feature == object_store_occ::headlog::INGEST_LOG);
         let rows = super::held_rows::HeldRows::of(&dir, || self.inline_cache_memory.new_empty());
+        // Registration exposes the table before the runtime can replay its
+        // ingest log. Keep every query closed until that replay has either
+        // installed all acknowledged rows or proved there are none.
+        if may_hold_exports {
+            rows.arm_recovery(runtime_datafusion::error::unrecovered_ingest_log_message(
+                self.table_name(),
+            ));
+        }
         // Set once: a table opens once.
         let _ = self
             .held_rows
@@ -49962,6 +49979,11 @@ impl CayenneTableProvider {
     ///
     /// The refusal, as an execution error, when this table may not write now.
     pub fn ensure_writes_allowed(&self) -> datafusion_common::Result<()> {
+        if let Some(error) = self.held_rows().and_then(|held| held.rows().read_error()) {
+            return Err(DataFusionError::External(
+                runtime_datafusion::error::SpiceExternalError::ingest_log_unreadable(error),
+            ));
+        }
         if self.table_writes.allows() {
             Ok(())
         } else {
@@ -68819,6 +68841,24 @@ impl CayenneTableProvider {
             return Ok(());
         };
         let rows = Arc::clone(held.rows());
+        let Some(native) = self
+            .catalog()
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(());
+        };
+        let required = native
+            .head_features(&format!(
+                "{}/{}",
+                super::staged_files::HEAD_FEATURES_KEY,
+                self.table_name()
+            ))
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+            .iter()
+            .any(|feature| feature == object_store_occ::headlog::INGEST_LOG);
+        let dataset = self.table_metadata.table_name.clone();
         let checkpoint = view.raw.held_covered.position();
         let guard = rows.capture_guard().await;
         tokio::task::spawn_blocking(move || {
@@ -68827,8 +68867,28 @@ impl CayenneTableProvider {
                 .captured_through(checkpoint)
                 .checked_add(1)
                 .ok_or_else(|| DataFusionError::Execution("Ingest log position overflow".into()))?;
-            let records = ingest_wal::Log::snapshot(&dir, ingest_wal::Options::default(), from)
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let read = if required {
+                ingest_wal::Log::snapshot_required
+            } else {
+                ingest_wal::Log::snapshot
+            };
+            let records =
+                read(&dir, ingest_wal::Options::default(), from).map_err(|error| match error {
+                    ingest_wal::Error::Unreadable { path, seq } => DataFusionError::External(
+                        runtime_datafusion::error::SpiceExternalError::ingest_log_unreadable(
+                            runtime_datafusion::error::unreadable_ingest_log_message(
+                                &dataset, seq, &path,
+                            ),
+                        ),
+                    ),
+                    error => DataFusionError::External(
+                        runtime_datafusion::error::SpiceExternalError::ingest_log_unreadable(
+                            format!(
+                                "Failed to query dataset '{dataset}' (cayenne): its acknowledged ingest log cannot be read ({error}), so a complete result cannot be returned. Retry the query; if it remains unavailable, inspect `/v1/datasets?status=true` and restore the named ingest log directory from backup. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                            ),
+                        ),
+                    ),
+                })?;
             let exports = records
                 .into_iter()
                 .map(|(id, bytes)| {
@@ -68869,6 +68929,11 @@ impl CayenneTableProvider {
         state: &dyn Session,
         filters: &[Expr],
     ) -> datafusion_common::Result<QueryInput> {
+        if let Some(error) = self.held_rows().and_then(|held| held.rows().read_error()) {
+            return Err(DataFusionError::External(
+                runtime_datafusion::error::SpiceExternalError::ingest_log_unreadable(error),
+            ));
+        }
         // A table in the object-native location whose write could not learn
         // whether it committed may hold in memory a view its state no longer
         // has, so it answers no query until it is reloaded rather than return

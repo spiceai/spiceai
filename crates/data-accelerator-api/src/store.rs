@@ -152,6 +152,8 @@ pub struct StagedRowsBound {
 /// with a [`StagedCheckpoint`] named `checkpoint` that covers that position.
 #[derive(Debug, Clone)]
 pub struct IngestLogHome {
+    /// The committed head names a log whose segment must be present.
+    pub recovery_required: bool,
     /// On a follower only, the position already in its committed listing.
     /// It may inspect later records at registration, never open a writer.
     pub follow_after: Option<u64>,
@@ -185,6 +187,10 @@ pub trait HeldRows: std::fmt::Debug + Send + Sync {
     /// The dataset's ingest log is open, and its writes are acknowledged there from now on:
     /// the dataset reports how long the oldest held write has waited for its commit.
     fn log_attached(&self);
+
+    /// Refuse reads while an acknowledged ingest-log record is unreadable.
+    /// Clearing this after repair lets all tables sharing the dataset read again.
+    fn set_read_error(&self, error: Option<String>);
 }
 
 /// The part of a source that a staged batch holds
@@ -309,7 +315,7 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// local directory or it takes no staged batches). Followers only inspect
     /// an inactive log and acknowledge at the dataset commit. No default,
     /// so every implementation answers for itself.
-    fn ingest_log(&self) -> Option<IngestLogHome>;
+    async fn ingest_log(&self) -> Result<Option<IngestLogHome>, BoxError>;
 
     /// Records in the table's location whether its ingest log may hold writes the table has
     /// not committed, durably before this returns. While it may, a build that keeps no ingest

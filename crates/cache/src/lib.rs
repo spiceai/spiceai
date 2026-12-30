@@ -329,6 +329,10 @@ pub trait CacheProvider<V: Clone + Send + Sync + 'static>:
 pub trait TabledCacheProvider<V: AsTableRefs + Clone + Send + Sync + 'static>:
     CacheProvider<V>
 {
+    /// Fence cached results for a table whose writes are acknowledged on another instance.
+    /// Clearing the fence also rejects results read during the transition.
+    fn set_external_writer(&self, table: &TableReference, external: bool);
+
     /// Invalidates all cache entries for the specified table.
     ///
     /// Awaiting this is what lets an implementation take its work off the calling runtime
@@ -774,6 +778,20 @@ impl TableChangeState {
 }
 
 impl TableChangeClock {
+    fn set_external_writer(&self, table: &TableReference, external: bool) {
+        let table = TableReference::full(
+            table.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
+            table.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+            table.table(),
+        );
+        let mut state = self.state.write();
+        if external {
+            state.external.insert(table);
+        } else if state.external.remove(&table) {
+            state.record_change(&table, std::time::Instant::now());
+        }
+    }
+
     /// Key a table by a hash of its fully-resolved `catalog.schema.table`
     /// form, so that differently-qualified references to the same physical
     /// table collide — matching [`resolved_table_match`].
@@ -1488,8 +1506,10 @@ impl QueryResultsCacheProvider {
     /// `Temporary` table, anywhere including in a subquery, is never cached
     /// either: that is how a table function whose rows can change between
     /// executions is planned (remote and search table functions, and SQL and
-    /// WASM table functions not declared `immutable`). Such queries report no
-    /// results-cache status.
+    /// WASM table functions not declared `immutable`). A bound LATERAL table
+    /// function also cannot be cached: its data dependency is hidden in the
+    /// binding rather than a table scan. Such queries report no results-cache
+    /// status.
     #[must_use]
     pub fn cache_is_enabled_for_plan(&self, plan: &LogicalPlan) -> bool {
         use datafusion::common::tree_node::TreeNodeRecursion;
@@ -1514,6 +1534,9 @@ impl QueryResultsCacheProvider {
 
     /// Checks one plan node, not its inputs or subqueries.
     fn plan_node_is_cacheable(&self, node: &LogicalPlan) -> bool {
+        if datafusion::logical_expr::table_function::TableFunctionApply::from_plan(node).is_some() {
+            return false;
+        }
         match node {
             LogicalPlan::TableScan(source, ..) => {
                 // Table-function providers whose rows can change between
@@ -1649,6 +1672,27 @@ mod tests {
     use utils::tests::parse_sql_to_logical_plan;
 
     use super::*;
+
+    #[test]
+    fn external_writer_fences_only_its_table_and_stamps_the_transition() {
+        let clock = TableChangeClock::default();
+        let remote = TableReference::bare("remote");
+        let local = TableReference::bare("local");
+        let remote_only = HashSet::from([remote.clone()]);
+        let local_only = HashSet::from([local]);
+        let before = Instant::now();
+
+        clock.set_external_writer(&remote, true);
+        assert!(clock.changed_since(&remote_only, before));
+        assert!(!clock.changed_since(&local_only, before));
+
+        clock.set_external_writer(&remote, false);
+        assert!(clock.changed_since(&remote_only, before));
+        assert!(!clock.changed_since(&local_only, before));
+
+        let after = Instant::now();
+        assert!(!clock.changed_since(&remote_only, after));
+    }
 
     #[test]
     fn resolved_table_match_bare_vs_fully_qualified() {
@@ -3038,6 +3082,7 @@ mod tests {
     struct RecordingCache<V> {
         fails: bool,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        external: parking_lot::Mutex<HashSet<TableReference>>,
         _marker: std::marker::PhantomData<fn() -> V>,
     }
 
@@ -3048,6 +3093,7 @@ mod tests {
                 Arc::new(Self {
                     fails,
                     calls: Arc::clone(&calls),
+                    external: parking_lot::Mutex::new(HashSet::new()),
                     _marker: std::marker::PhantomData,
                 }),
                 calls,
@@ -3121,6 +3167,15 @@ mod tests {
 
     #[async_trait]
     impl<V: AsTableRefs + Clone + Send + Sync + 'static> TabledCacheProvider<V> for RecordingCache<V> {
+        fn set_external_writer(&self, table: &TableReference, external: bool) {
+            let mut writers = self.external.lock();
+            if external {
+                writers.insert(table.clone());
+            } else {
+                writers.remove(table);
+            }
+        }
+
         async fn invalidate_for_table(&self, _table_ref: TableReference) -> Result<()> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fails {
@@ -3131,8 +3186,10 @@ mod tests {
                 Ok(())
             }
         }
-        fn tables_changed_since(&self, _tables: &HashSet<TableReference>, _since: Instant) -> bool {
-            false
+        fn tables_changed_since(&self, tables: &HashSet<TableReference>, _since: Instant) -> bool {
+            tables
+                .iter()
+                .any(|table| self.external.lock().contains(table))
         }
     }
 

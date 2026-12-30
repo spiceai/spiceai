@@ -480,7 +480,14 @@ impl Domain {
     /// The features the dataset's committed head lists, as this instance last read or wrote it.
     pub(super) async fn head_features(&self) -> CatalogResult<Vec<String>> {
         let inner = self.inner.take().await;
-        Ok(inner.writer()?.state().head.features.clone())
+        match &inner.head {
+            Head::Writer(writer) => Ok(writer.state().head.features.clone()),
+            Head::Replica(reader) => Ok(reader.state().head.features.clone()),
+            // A replicated copy follows committed files at another location;
+            // the source's local ingest log is not present in this location.
+            Head::ReplicatedCopy => Ok(Vec::new()),
+            Head::Lent => Err(lent_error(&inner.dataset)),
+        }
     }
 
     /// Commit `actions` as a change made by a catalog method.

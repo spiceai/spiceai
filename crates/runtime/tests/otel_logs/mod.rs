@@ -742,6 +742,22 @@ async fn start_runtime_with_ingest_log(state: &Path) -> Arc<Runtime> {
     rt
 }
 
+async fn start_runtime_with_unreadable_ingest_log(
+    state: &Path,
+) -> Result<Arc<Runtime>, anyhow::Error> {
+    let rt = runtime_with_ingest_log(state).await;
+    tokio::time::timeout(Duration::from_secs(30), Arc::clone(&rt).load_components()).await?;
+    let dataset = datafusion::common::TableReference::bare(TABLE);
+    anyhow::ensure!(
+        rt.status()
+            .get_dataset_status(&dataset)
+            .is_some_and(|status| matches!(status, runtime::status::ComponentStatus::Error(_))),
+        "the damaged ingest log did not mark {TABLE} unhealthy"
+    );
+    anyhow::ensure!(!rt.status().is_ready(), "the damaged log reported ready");
+    Ok(rt)
+}
+
 /// The receiver accepts messages larger than one WAL record. Deny
 /// creation of a second segment and require one intact staged commit.
 /// Spicescript cannot inject a filesystem fault inside the WAL.
@@ -929,7 +945,14 @@ impl UnreadableLog {
     /// What an exporter is answered with while the log's file cannot be read.
     fn error(&self) -> String {
         format!(
-            "Failed to replay the ingest log of dataset '{TABLE}' (cayenne), so 1 acknowledged export is not readable and new exports to it are refused; rows already stored are served. Cause: record 3 of '{}' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without that export. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            "Failed to replay the ingest log of dataset '{TABLE}' (cayenne), so 1 acknowledged export is not readable and queries and new exports to it are refused. Cause: record 3 of '{}' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without that export. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+            self.segment.display()
+        )
+    }
+
+    fn query_error(&self) -> String {
+        format!(
+            "Failed to query dataset '{TABLE}' (cayenne): acknowledged ingest log record 3 of '{}' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
             self.segment.display()
         )
     }
@@ -1155,10 +1178,9 @@ async fn export_until_stored(
     }
 }
 
-/// With a file of its ingest log unreadable, the dataset serves its committed rows and every
-/// export of the log that can be read, and refuses new exports with the file to act on. Once
-/// that file is moved out of the log, the dataset takes exports again without a restart, and
-/// keeps every export but the unreadable one.
+/// An unreadable acknowledged export blocks queries and new exports. Moving
+/// its file out of the log explicitly discards that export and lets the dataset
+/// take new exports without a restart.
 #[tokio::test]
 async fn an_unreadable_ingest_log_file_is_reported_and_left_behind_once_moved_out()
 -> Result<(), anyhow::Error> {
@@ -1166,14 +1188,20 @@ async fn an_unreadable_ingest_log_file_is_reported_and_left_behind_once_moved_ou
     let mut log = unreadable_log(0x5eed_3001).await?;
     let more = seeded_export(&mut log.rng, 1_800_000_000_000_000_000, 10);
 
-    let rt = start_runtime_with_ingest_log(&log.state).await;
-    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 3]));
+    let rt = start_runtime_with_unreadable_ingest_log(&log.state).await?;
+    let query_error = run_query(&rt, SELECT_ALL)
+        .await
+        .expect_err("the query must refuse incomplete rows");
+    assert!(query_error.to_string().contains(&log.query_error()));
     let refused = try_export(&rt, more.clone())
         .await
         .expect_err("the export is refused");
     assert_eq!(refused.code(), tonic::Code::Unavailable);
     assert_eq!(refused.message(), log.error());
-    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 3]));
+    let query_error = run_query(&rt, SELECT_ALL)
+        .await
+        .expect_err("the unreadable log still blocks the query");
+    assert!(query_error.to_string().contains(&log.query_error()));
 
     let moved = log.state.join("000000.seg.unreadable");
     std::fs::rename(&log.segment, &moved)?;
@@ -1240,8 +1268,11 @@ async fn an_unreadable_ingest_log_file_that_is_put_right_loses_no_export()
     let mut log = unreadable_log(0x5eed_3002).await?;
     let more = seeded_export(&mut log.rng, 1_800_000_000_000_000_000, 10);
 
-    let rt = start_runtime_with_ingest_log(&log.state).await;
-    assert_eq!(stored_rows(&rt).await?, log.rows(&[0, 1, 3]));
+    let rt = start_runtime_with_unreadable_ingest_log(&log.state).await?;
+    let query_error = run_query(&rt, SELECT_ALL)
+        .await
+        .expect_err("the query must refuse incomplete rows");
+    assert!(query_error.to_string().contains(&log.query_error()));
     let refused = try_export(&rt, more.clone())
         .await
         .expect_err("the export is refused");

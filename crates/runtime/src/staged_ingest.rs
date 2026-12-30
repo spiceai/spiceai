@@ -976,7 +976,7 @@ pub(crate) async fn ingest_log(
     signal: OtlpSignal,
 ) -> std::result::Result<Option<IngestLogHome>, String> {
     match staging_store(df, dataset, Some(signal)).await {
-        Ok(store) => Ok(store.ingest_log()),
+        Ok(store) => store.ingest_log().await.map_err(|error| error.to_string()),
         Err(StoreLookup::Unsupported(_)) => Ok(None),
         Err(StoreLookup::NotLoaded(cause) | StoreLookup::Replaced(cause)) => Err(cause),
     }

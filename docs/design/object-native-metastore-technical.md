@@ -1232,7 +1232,9 @@ Model: `source-positions`, `source-ack-before-acceptance`, `source-position-befo
 
 For a local directory, the writer of an eligible append-only OpenTelemetry
 dataset takes an exclusive lock on its `ingest-wal/` directory. Before
-accepting writes it publishes the `ingest-log` head feature. A reader that
+accepting writes it creates and syncs an empty segment, then publishes the
+`ingest-log` head feature. The segment distinguishes an empty log from a
+missing log after a crash. A reader that
 does not support the feature must refuse the head. Keep the feature across
 a crash, an ambiguous commit, or a shutdown with outstanding records. Remove
 it only after sealing admission and establishing that every append completed
@@ -1267,22 +1269,50 @@ field 13 for the checkpoint. A reader decodes field 12 according to the
 format and rejects an unsupported format before publishing any rows. A
 format-3 batch advances its source checkpoint with its data and index runs.
 
-On restart, replay records after the committed position. A busy log or a
-failed open must keep the writer from reporting ready. If a checksum
-failure leaves an acknowledged gap, preserve the affected segment, serve
-the readable records and refuse new writes pending repair. When the log
-fills, the last group can store its checksummed witness in the reserved
-end of the header block. Clear released segment contents before clearing
-the header so a torn cleanup retains the log identity. A recovery copy
-uses the reserved header space even when a partial block remains.
+On restart, replay records after the committed position. The writer claims
+both the directory and the position file before delivering replay records
+to its caller. A failed owner claim cannot leave rows in a retry's replay
+buffer. A read-only walk checks the synced position before a writer repairs or
+reclaims any segment; a refused open leaves the files available for repair. A
+busy log or a failed open must keep the writer from reporting ready.
+Each group first syncs
+its records, then writes and syncs a checksummed witness stating its final
+sequence number, before acknowledging the group. One copy follows the
+records in the same group area, with space reserved even in a full segment.
+A second copy occupies a known position in the segment header, so recovery
+can find it when a damaged record header loses its length. This ordering
+prevents a torn, unacknowledged group from leaving a durable
+claim about records that were not synced. Recovery follows the stated frame
+lengths past a damaged record to find its witness, including when a previous
+group's padding precedes the damaged record. If a damaged header no longer
+states its length, recovery searches aligned frame positions for the
+checksummed witness. If a checksum failure leaves an acknowledged gap,
+preserve the affected segment and refuse queries and new exports for that
+dataset until repair. The recovery reader may identify intact rows on either
+side of the gap for replay, but no query may present that incomplete set as a
+full answer. A table whose committed head says its log may hold acknowledged
+exports refuses queries from registration until the log has been inspected
+and every readable export has been installed. The read gate records its
+recovery check and error under one lock, so a replacement table cannot
+observe an unchecked state between updates. An open failure leaves that
+refusal in place. The live read-only owner publishes a cursor so replicas name the
+same unreadable record instead of treating the absent writer as a torn cursor.
+If a record header has lost its length, later bytes in that group cannot be
+trusted as record boundaries and remain on disk for repair. The
+idle witness may use the reserved end of the header block when the log
+fills. Clear released segment
+contents before clearing the header so a torn cleanup retains the log
+identity. A recovery copy uses the reserved header space even when a
+partial block remains.
 
 A replica pins a table view and reads the suffix after its committed
 checkpoint, both before readiness and when planning a query. A live writer
 publishes a checksummed position in `ingest-wal/SNAPSHOT` after each
 successful group sync and before replying. Each open gets a fresh random
 epoch. The writer keeps an exclusive lock on this file while publishing.
-If a position update fails, the writer drops that lock, acknowledges the
-already synced group and refuses further appends. A replica requires a
+If a position update fails, the writer refuses that group's acknowledgements
+and further appends. The synced group may still be adopted during recovery,
+so a failed export has an ambiguous outcome. A replica requires a
 live publisher while the writer owns the directory. Its SQL result cache
 cannot observe a remote invalidation, so it excludes results that depend
 on this table, including search function results.
@@ -1293,10 +1323,30 @@ held in memory. A paused reader holds no lock needed by the appender.
 A missing segment, unreadable record or ownership change during capture
 fails the read. The replica checks the pinned view against concurrent
 releases before serving rows.
+When the dataset head names an ingest log, every query requires evidence of
+its segment, even if the requested suffix is empty. A writer checks the WAL's
+numbered segment list under the directory lock before replay or admission;
+an unrelated file ending in `.seg` is not evidence. This also applies to a
+replica that was already running when the head first named the log. A follower
+uses the current head's feature so a cluster takeover that drains and clears
+the feature can serve committed rows without the retired log.
 
-The position file is a volatile hint. After a crash a replica takes a
-shared lock on the inactive log and uses the checksummed records and
-table checkpoint alone. It cannot repair files, change the head feature
+The position file is a synced high-water mark, published before an
+acknowledgement. Opening a writer preserves the old position until it has
+checked the log and publishes the next position before creating an empty
+segment. An empty, invalid position with no segment can be reinitialized. Its
+file is resized to the encoded position before the new position is synced, so
+trailing bytes cannot make a later open reject an acknowledged export; one
+with segments refuses recovery. An inactive replica reads every intact record
+and uses the position as a required floor, so a stale position cannot hide
+readable rows. A kept copy adopted after an explicit discard records the exact
+sequence ranges it skipped. An inactive reader accepts those ranges as
+coverage, but refuses any other gap through the published position. An invalid
+cursor or missing newest acknowledged segment
+refuses a partial result. A power loss while rewriting this single position
+can leave it invalid; recovery then refuses a partial result until the file
+is restored. A
+replica cannot repair files, change the head feature
 or admit writes. A takeover that installs a new table but fails to acquire
 the log retries against that table while the same definition is installed.
 
@@ -1306,13 +1356,26 @@ ranks the run together with the published index. No replica writes an
 index file or waits for the writer to publish one.
 
 The two-record model covers writer and follower replay, a delayed
-declaration racing a retry, and downgrade eligibility. It models local
-sync as one step. A replica captures a position and reads the suffix
+declaration racing a retry, and downgrade eligibility. It models the
+record sync before the witness sync and acknowledgement. The engine can adopt
+a readable unwitnessed tail on restart. Retrying a failed export can therefore
+duplicate its rows without an idempotency key; the exactly-once guarantee is
+for acknowledged exports. The model does not explore tail adoption. Its
+cursor-lock case holds a reader's shared position-file lock across a writer's
+failed reopen and retry. No replay callback may escape the failed owner claim.
+Delivering callbacks before the claim duplicates a record in the
+`replay-before-claim` control. Segment filename parsing, media damage, and
+explicit adoption of a kept copy are checked by real-file and engine tests.
+Acknowledging before either sync violates the durable
+acknowledgement invariants. A replica captures a position and reads the suffix
 while publication, further syncs and restart can interleave. The model
 checks the captured prefix exactly once. Media damage, lease transfer
-and query planning are outside the model.
+and query planning are outside the model. The missing-tail case removes the
+last record's segment after a crash and checks that the preserved cursor
+refuses the shortened log; controls show that ignoring the cursor or
+acknowledging before publishing it violates this requirement.
 
-Model: `ingest-log-design-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`.
+Model: `ingest-log-design-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`.
 
 ## Data files
 

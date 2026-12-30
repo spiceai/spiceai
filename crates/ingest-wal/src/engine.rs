@@ -66,6 +66,8 @@ pub(crate) struct Engine<S: Storage> {
     buf: Vec<u8>,
     unreadable: Option<Unreadable>,
     skipped: u64,
+    /// Half-open record ranges backed by an explicitly adopted kept copy.
+    skipped_ranges: Vec<(u64, u64)>,
 }
 
 fn at<S: Storage, T>(
@@ -123,6 +125,20 @@ fn after_unreadable(
     expected: u64,
     log_id: &LogId,
 ) -> Option<(u64, usize, Spans)> {
+    after_unreadable_at(image, pos, expected, log_id).or_else(|| {
+        let boundary = pos.next_multiple_of(BLOCK);
+        (boundary != pos)
+            .then(|| after_unreadable_at(image, boundary, expected, log_id))
+            .flatten()
+    })
+}
+
+fn after_unreadable_at(
+    image: &[u8],
+    pos: usize,
+    expected: u64,
+    log_id: &LogId,
+) -> Option<(u64, usize, Spans)> {
     let (mut at, mut seq) = (pos, expected);
     let mut headers = Vec::new();
     loop {
@@ -144,10 +160,37 @@ fn claims(image: &[u8], pos: usize, log_id: &LogId, expected: u64) -> u64 {
     let terminal = decode_frame(image, FULL_WITNESS, log_id)
         .filter(|frame| frame.witness && frame.end == BLOCK)
         .map(|frame| (FULL_WITNESS, frame));
-    frames_from(image, pos, log_id)
+    let known = frames_from(image, pos, log_id)
         .chain(terminal)
         .filter(|(_, frame)| frame.seq > expected && frame.durable >= expected)
         .map(|(_, frame)| frame.durable)
+        .chain(
+            after_unreadable(image, pos, expected, log_id)
+                .and_then(|(_, at, _)| decode_frame(image, at, log_id))
+                .filter(|frame| frame.witness && frame.durable >= expected)
+                .map(|frame| frame.durable),
+        )
+        .max()
+        .unwrap_or(0);
+    if known >= expected {
+        return known;
+    }
+    // A zeroed first sector can erase the damaged record's entire header
+    // while leaving an inline witness farther on. A clean end has no bytes
+    // after `pos` and needs no recovery scan.
+    if image[pos..].iter().all(|byte| *byte == 0) {
+        return 0;
+    }
+    (pos..=image.len().saturating_sub(FRAME_HEADER))
+        .step_by(8)
+        .filter_map(|at| {
+            let header = image.get(at..at + FRAME_HEADER)?;
+            (header[16..24] == [0, 0, 0, 0, 1, 0, 0, 0])
+                .then(|| decode_frame(image, at, log_id))
+                .flatten()
+        })
+        .filter(|frame| frame.witness && frame.seq > expected && frame.durable >= expected)
+        .map(|frame| frame.durable)
         .max()
         .unwrap_or(0)
 }
@@ -224,10 +267,10 @@ fn number_by_first_record(
     given
 }
 
-/// Whether a file with an unreadable header provably holds only released records. A record is
-/// written to a file only under a header that is already on the device, so a torn header has no
-/// record of its own behind it; a damaged one may. The file's own copy of the log id is tried too,
-/// for when no other file gives it.
+/// Whether a file with an unreadable header provably holds only released records. The segment
+/// header is synced before records, but a later witness update can damage its sector, so an
+/// unreadable header may still precede acknowledged records. The file's own copy of the log id
+/// is tried too, for when no other file gives it.
 fn only_released(image: &[u8], expected: u64, log_id: &LogId) -> bool {
     let mut own = *log_id;
     own.copy_from_slice(&image[16..32]);
@@ -439,6 +482,7 @@ impl<S: Storage> Engine<S> {
         let mut acknowledged = 0;
         let mut unreadable: Option<(u64, Unreadable)> = None;
         let mut skipped = 0u64;
+        let mut skipped_ranges = Vec::new();
         if let Some(start) = start
             && let Some(&found) = valid.get(&start)
         {
@@ -541,6 +585,7 @@ impl<S: Storage> Engine<S> {
                         let missing = found_next.saturating_sub(expected.max(from_seq));
                         if missing > 0 && segment.adopted {
                             skipped += missing;
+                            skipped_ranges.push((expected.max(from_seq), found_next));
                         } else if missing > 0 {
                             let (broken, report) = unreadable.get_or_insert_with(|| {
                                 (
@@ -651,6 +696,7 @@ impl<S: Storage> Engine<S> {
                 buf: Vec::new(),
                 unreadable: unreadable.map(|(_, record)| record),
                 skipped,
+                skipped_ranges,
             });
         }
 
@@ -712,6 +758,7 @@ impl<S: Storage> Engine<S> {
             buf: Vec::new(),
             unreadable: None,
             skipped,
+            skipped_ranges,
         };
         if expected < from_seq {
             // The log restarts at `from_seq`. No file may keep a header from before the records
@@ -743,6 +790,40 @@ impl<S: Storage> Engine<S> {
     /// a segment whose file is gone, which the copy kept of it lacks.
     pub(crate) fn skipped(&self) -> u64 {
         self.skipped
+    }
+
+    /// Verify that each position through a published cursor is backed by one
+    /// replayed record or by an explicitly adopted kept-copy gap.
+    pub(crate) fn covers_prefix(
+        &self,
+        from_seq: u64,
+        through: u64,
+        records: impl IntoIterator<Item = u64>,
+    ) -> bool {
+        let end = u128::from(through) + 1;
+        let mut next = u128::from(from_seq);
+        let mut records = records.into_iter().filter(|id| *id <= through).peekable();
+        let mut skipped = self
+            .skipped_ranges
+            .iter()
+            .copied()
+            .filter(|(start, _)| *start <= through)
+            .peekable();
+        while next < end {
+            if records.peek().is_some_and(|id| u128::from(*id) == next) {
+                records.next();
+                next += 1;
+            } else if let Some(&(start, stop)) = skipped.peek() {
+                if u128::from(start) != next || stop <= start {
+                    return false;
+                }
+                next = u128::from(stop).min(end);
+                skipped.next();
+            } else {
+                return false;
+            }
+        }
+        records.next().is_none() && skipped.next().is_none()
     }
 
     pub(crate) fn next_seq(&self) -> u64 {
@@ -837,7 +918,9 @@ impl<S: Storage> Engine<S> {
 
     fn write_group(&mut self, first: usize, payloads: &[&[u8]]) -> Result<usize> {
         let size = self.options.segment_bytes;
-        if (self.file.is_none() || self.offset + frame_len(first) > size) && !self.roll()? {
+        if (self.file.is_none() || self.offset + frame_len(first) + FRAME_HEADER > size)
+            && !self.roll()?
+        {
             return Ok(0);
         }
         self.buf.clear();
@@ -848,7 +931,7 @@ impl<S: Storage> Engine<S> {
             let Ok(payload_len) = u32::try_from(payload.len()) else {
                 break;
             };
-            if self.offset + self.buf.len() + len > size
+            if self.offset + self.buf.len() + len + FRAME_HEADER > size
                 || (taken > 0 && self.buf.len() + len > self.options.max_group_bytes)
             {
                 break;
@@ -865,7 +948,9 @@ impl<S: Storage> Engine<S> {
             taken += 1;
             seq += 1;
         }
-        self.buf.resize(self.buf.len().next_multiple_of(BLOCK), 0);
+        let witness_offset = self.buf.len();
+        self.buf
+            .resize((witness_offset + FRAME_HEADER).next_multiple_of(BLOCK), 0);
         let (Some(file), Some(segment)) = (self.file.as_mut(), self.active.back()) else {
             return ClosedSnafu.fail();
         };
@@ -876,11 +961,46 @@ impl<S: Storage> Engine<S> {
             file.write_at(self.offset, &self.buf),
         )?;
         at(&self.storage, "sync", segment.slot, file.sync())?;
+        // Publish the acknowledgement witness only after the group's data
+        // is durable. A torn group can never leave a sound witness for data
+        // that was not synced, while every acknowledged group has its own.
+        let mut evidence = Vec::with_capacity(FRAME_HEADER);
+        encode_frame(&mut evidence, &self.log_id, seq, seq - 1, true, 0, &[]);
+        at(
+            &self.storage,
+            "write",
+            segment.slot,
+            file.write_at(self.offset + witness_offset, &evidence),
+        )?;
+        // The header copy has a known location even when a damaged record
+        // header no longer states how far to skip to the inline witness.
+        at(
+            &self.storage,
+            "write",
+            segment.slot,
+            file.write_at(FULL_WITNESS, &evidence),
+        )?;
+        at(&self.storage, "sync", segment.slot, file.sync())?;
         self.offset += self.buf.len();
         self.next_seq = seq;
         self.durable = seq - 1;
         self.unwitnessed = true;
         Ok(taken)
+    }
+
+    /// Makes an empty writer log distinguishable from a missing log after a crash.
+    pub(crate) fn ensure_segment(&mut self) -> Result<()> {
+        if self.file.is_none() {
+            let started = self.roll()?;
+            ensure!(
+                started,
+                InconsistentSnafu {
+                    path: self.storage.root(),
+                    reason: "cannot start an empty log"
+                }
+            );
+        }
+        Ok(())
     }
 
     /// Starts the next segment in a free file. Its header is on the device before a record is

@@ -247,7 +247,7 @@ const STAGED_SLICE_ACTIVITY_KEY: &str = "spice_sys_staged_slice_activity";
 /// for each name, one counter per name.
 const STAGED_CHECKPOINTS_KEY: &str = "spice_sys_staged_checkpoints";
 /// The bookkeeping key whose counter a change of the features the dataset's head lists moves.
-const HEAD_FEATURES_KEY: &str = "spice_sys_head_features";
+pub(super) const HEAD_FEATURES_KEY: &str = "spice_sys_head_features";
 
 /// The directory of a dataset's ingest write-ahead log, in the dataset's
 /// folder ([`CayenneTableProvider::ingest_log_dir`]).

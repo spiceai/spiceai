@@ -1,0 +1,90 @@
+name: otlp-ingest-wal-missing-directory
+duration: 2s
+description: >
+  A follower opened before the first export refuses a query when a later
+  acknowledged ingest log disappears after the writer crashes. Restoring the
+  log makes the exact acknowledged rows available.
+sources:
+  state: { kind: files, shared: true }
+  disk: { kind: sqlite }
+variants:
+  writer:
+    env:
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:1:90'
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
+  replica: {}
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-missing-directory
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - start: {}
+    only: writer
+  - start: {}
+    only: replica
+  - query: SELECT count(*) FROM otel_logs
+    expect: { rows: [['0']] }
+    only: replica
+  - background: { id: held, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: held
+    only: writer
+  - assert-log: { contains: "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    eventually: 5s
+    only: writer
+  - kill-spiced: {}
+    only: writer
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/move-otlp-ingest-log.py '${sources.state.path}' out"
+    only: writer
+  - source-query:
+      disk: >
+        SELECT count(*) FROM fsdir('${sources.state.path}/saved-ingest-wal')
+        WHERE name LIKE '%.seg'
+    expect: { rows: [['1']] }
+    only: writer
+  - query: SELECT count(*) FROM otel_logs
+    expect-error: 'required ingest log has no segment'
+    only: replica
+  - http: { path: /v1/sql, body: SELECT count(*) FROM otel_logs }
+    expect: { status: 503, body-contains: 'required ingest log has no segment' }
+    only: replica
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/move-otlp-ingest-log.py '${sources.state.path}' decoy"
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - query: SELECT count(*) FROM otel_logs
+    expect-error: 'required ingest log has no segment'
+    only: writer
+  - http: { path: /v1/sql, body: SELECT count(*) FROM otel_logs }
+    expect: { status: 503, body-contains: 'required ingest log has no segment' }
+    only: writer
+  - stop: {}
+    only: writer
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/move-otlp-ingest-log.py '${sources.state.path}' in"
+    only: writer
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1']] }
+    only: replica
+  - start: {}
+    only: writer
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1']] }
+    only: writer

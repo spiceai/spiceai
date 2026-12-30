@@ -1343,7 +1343,7 @@ impl ObjectNativeCatalog {
 
     /// The features that the head of the dataset `key` names lists.
     /// # Errors
-    /// Returns an error on an instance that does not write the dataset.
+    /// Returns an error if the dataset's log cannot be read.
     pub async fn head_features(&self, key: &str) -> CatalogResult<Vec<String>> {
         self.for_key(key).head_features().await
     }

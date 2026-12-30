@@ -133,7 +133,7 @@ impl Options {
     #[must_use]
     pub fn max_record_bytes(&self) -> usize {
         self.segment_bytes
-            .saturating_sub(BLOCK + FRAME_HEADER)
+            .saturating_sub(BLOCK + 2 * FRAME_HEADER)
             .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX))
     }
 
@@ -170,6 +170,9 @@ pub struct Log {
     first_new: u64,
     unreadable: Option<Unreadable>,
     skipped: u64,
+    /// Keeps the live synced-position cursor owned while a damaged log is
+    /// open for inspection but cannot start a writer.
+    _read_only_cursor: Option<Cursor>,
     /// Locked while the log is open: one log writes the directory at a time.
     _lock: std::fs::File,
 }
@@ -178,9 +181,12 @@ pub struct Log {
 const LOCK_FILE: &str = "LOCK";
 const CURSOR: &str = "SNAPSHOT";
 
-/// Only the active writer publishes this volatile hint. Recovery ignores it.
-/// Readers never take a lock the appender needs. The epoch changes at every
-/// open, including after replay of a partially written last group.
+/// The writer publishes its acknowledged high-water mark before replying. A
+/// process restart checks the old mark against the segments before replacing
+/// it, so losing the newest segment cannot silently shorten the log. This
+/// position is synced, but a power loss can tear its in-place rewrite. A
+/// reader's ownership check does not block the appender. The epoch changes at
+/// every open.
 struct Cursor {
     file: std::fs::File,
     path: PathBuf,
@@ -188,20 +194,80 @@ struct Cursor {
 }
 
 impl Cursor {
+    fn decode(path: &Path, bytes: &[u8]) -> Result<(format::LogId, u64)> {
+        ensure!(
+            bytes.len() == 32,
+            InconsistentSnafu {
+                path,
+                reason: "does not hold a complete synced position"
+            }
+        );
+        let mut epoch = [0; 16];
+        epoch.copy_from_slice(&bytes[..16]);
+        let mut position = [0; 8];
+        position.copy_from_slice(&bytes[16..24]);
+        ensure!(
+            bytes[24..] == format::checksum(&epoch, &position, &[]).to_le_bytes(),
+            InconsistentSnafu {
+                path,
+                reason: "does not hold a complete synced position"
+            }
+        );
+        Ok((epoch, u64::from_le_bytes(position)))
+    }
+
+    fn previous(dir: &Path) -> Result<Option<(format::LogId, u64)>> {
+        let path = dir.join(CURSOR);
+        match std::fs::read(&path) {
+            Ok(bytes) => Self::decode(&path, &bytes).map(Some),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(source).context(IoSnafu {
+                action: "read",
+                path,
+            }),
+        }
+    }
+
     fn open(dir: &Path) -> Result<Self> {
         let path = dir.join(CURSOR);
-        let file = std::fs::File::create(&path).context(IoSnafu {
-            action: "open",
-            path: &path,
-        })?;
-        // The owner claim distinguishes a live position from bytes left
-        // by a crashed writer or an appender that predates this protocol.
-        file.try_lock()
-            .map_err(std::io::Error::from)
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
             .context(IoSnafu {
-                action: "claim",
+                action: "open",
                 path: &path,
             })?;
+        // The owner claim distinguishes a live position from bytes left
+        // by a crashed writer or an appender that predates this protocol.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return InUseSnafu { path: dir }.fail(),
+            Err(std::fs::TryLockError::Error(source)) => {
+                return Err(source).context(IoSnafu {
+                    action: "claim",
+                    path: &path,
+                });
+            }
+        }
+        // A failed initialization with no segments may have left trailing
+        // bytes. Trim them once on open, before the first new publication.
+        if file
+            .metadata()
+            .context(IoSnafu {
+                action: "read the size of",
+                path: &path,
+            })?
+            .len()
+            > 32
+        {
+            file.set_len(32).context(IoSnafu {
+                action: "size",
+                path: &path,
+            })?;
+        }
         Ok(Self {
             file,
             path,
@@ -223,7 +289,10 @@ impl Cursor {
         self.file.rewind().context(io("seek in"))?;
         self.file
             .write_all(&bytes)
-            .context(io("publish a synced position in"))
+            .context(io("publish a synced position in"))?;
+        self.file
+            .sync_all()
+            .context(io("sync the acknowledged position in"))
     }
 
     fn read(dir: &Path) -> Result<(format::LogId, u64)> {
@@ -249,19 +318,60 @@ impl Cursor {
                 return Err(error).context(io("check ownership of"));
             }
         }
-        let mut epoch = [0; 16];
-        epoch.copy_from_slice(&bytes[..16]);
-        let mut position = [0; 8];
-        position.copy_from_slice(&bytes[16..24]);
+        Self::decode(&path, &bytes)
+    }
+}
+
+fn previous_position(dir: &Path) -> Result<Option<(format::LogId, u64)>> {
+    let slots = || {
+        Directory::<true>(dir.to_path_buf())
+            .slots()
+            .context(IoSnafu {
+                action: "list",
+                path: dir,
+            })
+    };
+    match Cursor::previous(dir) {
+        Ok(Some(prior)) => Ok(Some(prior)),
+        Ok(None) => {
+            ensure!(
+                slots()?.is_empty(),
+                InconsistentSnafu {
+                    path: dir,
+                    reason: "has segments but no acknowledged-position cursor"
+                }
+            );
+            Ok(None)
+        }
+        Err(error @ Error::Inconsistent { .. }) => {
+            if slots()?.is_empty() {
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn check_previous_position(
+    dir: &Path,
+    prior: Option<(format::LogId, u64)>,
+    from_seq: u64,
+    next_seq: u64,
+    unreadable: Option<&Unreadable>,
+) -> Result<()> {
+    if unreadable.is_none() {
+        let recovered = next_seq.saturating_sub(1).max(from_seq.saturating_sub(1));
         ensure!(
-            bytes[24..] == format::checksum(&epoch, &position, &[]).to_le_bytes(),
+            prior.is_none_or(|(_, through)| through <= recovered),
             InconsistentSnafu {
-                path: &path,
-                reason: "does not hold a complete synced position"
+                path: dir,
+                reason: "is missing an acknowledged ingest log position; restore the log from backup"
             }
         );
-        Ok((epoch, u64::from_le_bytes(position)))
     }
+    Ok(())
 }
 
 fn lock(dir: &Path) -> Result<std::fs::File> {
@@ -329,15 +439,37 @@ impl Ack {
 }
 
 impl Log {
-    /// Capture a synced suffix without blocking an appender. An inactive
-    /// writer leaves no authoritative cursor: only the record checksums and
-    /// the committed checkpoint determine recovery.
+    /// Capture an acknowledged suffix without blocking an appender. The
+    /// inactive writer's last position also bounds process-crash recovery.
     ///
     /// # Errors
     ///
     /// A concurrent restart, recycling a required segment, or an unreadable
     /// record fails the capture. Never return an incomplete prefix.
     pub fn snapshot(dir: &Path, options: Options, from_seq: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        Self::snapshot_inner(dir, options, from_seq, false)
+    }
+
+    /// Capture a suffix for a dataset whose published head requires an ingest log.
+    /// Even an empty suffix needs a segment as evidence that the log still exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the required log has no segment or cannot be read.
+    pub fn snapshot_required(
+        dir: &Path,
+        options: Options,
+        from_seq: u64,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
+        Self::snapshot_inner(dir, options, from_seq, true)
+    }
+
+    fn snapshot_inner(
+        dir: &Path,
+        options: Options,
+        from_seq: u64,
+        required: bool,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
         ensure!(
             from_seq > 0,
             InvalidOptionsSnafu {
@@ -346,12 +478,28 @@ impl Log {
         );
         let mut records = Vec::new();
         let (guard, cursor) = match inspection_lock(dir) {
-            Ok(guard) => (Some(guard), None),
+            Ok(guard) => (Some(guard), previous_position(dir)?),
             Err(Error::InUse { .. }) => (None, Some(Cursor::read(dir)?)),
             Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
                 match Directory::<true>(dir.to_path_buf()).slots() {
-                    Ok(slots) if slots.is_empty() => return Ok(records),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+                    Ok(slots) if slots.is_empty() && !required => return Ok(records),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
+                        return Ok(records);
+                    }
+                    Ok(slots) if slots.is_empty() => {
+                        return InconsistentSnafu {
+                            path: dir,
+                            reason: "required ingest log has no segment; restore it from backup",
+                        }
+                        .fail();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return InconsistentSnafu {
+                            path: dir,
+                            reason: "required ingest log has no segment; restore it from backup",
+                        }
+                        .fail();
+                    }
                     Err(e) => {
                         return Err(e).context(IoSnafu {
                             action: "list",
@@ -369,7 +517,23 @@ impl Log {
             }
             Err(error) => return Err(error),
         };
-        if cursor.is_some_and(|(_, through)| through < from_seq) {
+        if required
+            && Directory::<true>(dir.to_path_buf())
+                .slots()
+                .context(IoSnafu {
+                    action: "list",
+                    path: dir,
+                })?
+                .is_empty()
+        {
+            return InconsistentSnafu {
+                path: dir,
+                reason: "required ingest log has no segment; restore it from backup",
+            }
+            .fail();
+        }
+        let live = guard.is_none();
+        if live && cursor.is_some_and(|(_, through)| through < from_seq) {
             return Ok(records);
         }
         let engine = Engine::open(
@@ -377,29 +541,33 @@ impl Log {
             options,
             from_seq,
             &mut |id, bytes| {
-                if cursor.is_none_or(|(_, through)| id <= through) {
+                if !live || cursor.is_none_or(|(_, through)| id <= through) {
                     records.push((id, bytes.to_vec()));
                 }
             },
         )?;
         drop(guard);
-        if let Some(found) = engine.unreadable() {
+        if let Some(found) = engine.unreadable()
+            && (!live || cursor.is_none_or(|(_, through)| found.seq <= through))
+        {
             return Err(Error::Unreadable {
                 path: found.path.clone(),
                 seq: found.seq,
             });
         }
         if let Some((epoch, through)) = cursor {
-            let (now, end) = Cursor::read(dir)?;
+            if live {
+                let (now, end) = Cursor::read(dir)?;
+                ensure!(
+                    epoch == now && through <= end,
+                    InconsistentSnafu {
+                        path: dir,
+                        reason: "changed owners during a snapshot"
+                    }
+                );
+            }
             ensure!(
-                epoch == now && through <= end,
-                InconsistentSnafu {
-                    path: dir,
-                    reason: "changed owners during a snapshot"
-                }
-            );
-            ensure!(
-                records.iter().map(|(id, _)| *id).eq(from_seq..=through),
+                engine.covers_prefix(from_seq, through, records.iter().map(|(id, _)| *id)),
                 InconsistentSnafu {
                     path: dir,
                     reason: "no longer holds the requested synced prefix"
@@ -424,12 +592,14 @@ impl Log {
         on_record: &mut dyn FnMut(u64, &[u8]),
     ) -> Result<Option<Unreadable>> {
         let _guard = inspection_lock(dir)?;
+        let prior = previous_position(dir)?;
         let engine = Engine::open(
             Directory::<true>(dir.to_path_buf()),
             options,
             from_seq,
             on_record,
         )?;
+        check_previous_position(dir, prior, from_seq, engine.next_seq(), engine.unreadable())?;
         Ok(engine.unreadable().cloned())
     }
 
@@ -437,8 +607,9 @@ impl Log {
     /// `from_seq` or later that can be read to `on_record`, in order. Blocks on file I/O.
     ///
     /// When an acknowledged record cannot be read, the log opens to be read only
-    /// ([`Log::unreadable`]): `on_record` receives the records before it and after it, an
-    /// append fails with [`Error::Unreadable`], and no file of the log is changed, so that the
+    /// ([`Log::unreadable`]): `on_record` receives records before and after it only when
+    /// their boundaries and checksums can be established. An append fails with
+    /// [`Error::Unreadable`], and no file of the log is changed, so that the
     /// file can be put right. A copy of the file's readable records is kept beside it. Once the
     /// file is taken out of `dir`, an open goes on from that copy, without the records it lacks
     /// ([`Log::skipped`]).
@@ -454,11 +625,69 @@ impl Log {
         from_seq: u64,
         on_record: &mut dyn FnMut(u64, &[u8]),
     ) -> Result<Self> {
+        Self::open_inner(dir, options, from_seq, on_record, false)
+    }
+
+    /// Open a log named by a committed dataset head. A missing segment is an error even when
+    /// the caller has already committed every export it has seen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Inconsistent`] when no log segment remains, or any error from
+    /// [`Self::open`].
+    pub fn open_required(
+        dir: &Path,
+        options: Options,
+        from_seq: u64,
+        on_record: &mut dyn FnMut(u64, &[u8]),
+    ) -> Result<Self> {
+        Self::open_inner(dir, options, from_seq, on_record, true)
+    }
+
+    fn open_inner(
+        dir: &Path,
+        options: Options,
+        from_seq: u64,
+        on_record: &mut dyn FnMut(u64, &[u8]),
+        required: bool,
+    ) -> Result<Self> {
         let io = |action| IoSnafu { action, path: dir };
         std::fs::create_dir_all(dir).context(io("create"))?;
         let lock = lock(dir)?;
+        let prior = previous_position(dir)?;
+        if required
+            && Directory::<true>(dir.to_path_buf())
+                .slots()
+                .context(io("list"))?
+                .is_empty()
+        {
+            return InconsistentSnafu {
+                path: dir,
+                reason: "required ingest log has no segment; restore it from backup",
+            }
+            .fail();
+        }
+        // An unsuccessful owner claim must not deliver any replay callback.
         let mut cursor = Cursor::open(dir)?;
-        let engine = Engine::open(
+        if prior.is_some() {
+            // A writer's open can repair or reclaim segment bytes. Check the
+            // acknowledged floor against a read-only walk first, so a
+            // refused open leaves every original file available for repair.
+            let observed = Engine::open(
+                Directory::<true>(dir.to_path_buf()),
+                options,
+                from_seq,
+                &mut |_, _| {},
+            )?;
+            check_previous_position(
+                dir,
+                prior,
+                from_seq,
+                observed.next_seq(),
+                observed.unreadable(),
+            )?;
+        }
+        let mut engine = Engine::open(
             Directory::<false>(dir.to_path_buf()),
             options,
             from_seq,
@@ -466,7 +695,10 @@ impl Log {
         )?;
         let first_new = engine.next_seq();
         let skipped = engine.skipped();
+        check_previous_position(dir, prior, from_seq, first_new, engine.unreadable())?;
         if let Some(unreadable) = engine.unreadable().cloned() {
+            cursor
+                .publish(prior.map_or(first_new - 1, |(_, through)| through.max(first_new - 1)))?;
             return Ok(Self {
                 commands: None,
                 writer: None,
@@ -474,10 +706,15 @@ impl Log {
                 first_new,
                 unreadable: Some(unreadable),
                 skipped,
+                _read_only_cursor: Some(cursor),
                 _lock: lock,
             });
         }
+        // The dataset can name this log in its committed head before its first
+        // export. A durable empty segment lets recovery tell that state from
+        // an operator deleting every segment after acknowledged exports.
         cursor.publish(first_new - 1)?;
+        engine.ensure_segment()?;
         let (commands, receiver) = mpsc::channel();
         let writer = std::thread::Builder::new()
             .name("ingest-wal".to_string())
@@ -490,6 +727,7 @@ impl Log {
             first_new,
             unreadable: None,
             skipped,
+            _read_only_cursor: None,
             _lock: lock,
         })
     }
@@ -641,17 +879,18 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
         match engine.append(&payloads) {
             Ok(0) => full = true,
             Ok(taken) => {
-                // The device has this group. A failed hint cannot turn it
-                // into a refusal. Relinquish the claim before the ack so
-                // readers reject a stale position and fail future writes.
+                // Do not acknowledge a group whose high-water mark cannot
+                // be published. A process restart would otherwise have no
+                // evidence if this group's segment disappeared.
                 if let Some(cursor) = &mut publisher
                     && let Err(error) = cursor.publish(engine.next_seq() - 1)
                 {
                     publisher = None;
-                    for (_, reply) in waiting.drain(taken..) {
+                    for (_, reply) in waiting.drain(..) {
                         let _ = reply.send(Err(error.clone()));
                     }
                     failed = Some(error);
+                    continue;
                 }
                 for (seq, (_, reply)) in (first..).zip(waiting.drain(..taken)) {
                     let _ = reply.send(Ok(seq));

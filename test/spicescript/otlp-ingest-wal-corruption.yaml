@@ -1,0 +1,223 @@
+name: otlp-ingest-wal-corruption
+duration: 30s
+description: >
+  After a crash, damage an acknowledged OTLP export that still exists only in
+  Cayenne's ingest log. The former writer and a new replica refuse SQL and
+  search instead of returning a subset. A healthy dataset stays available.
+  A truncated segment also refuses queries. Restoring the original segment
+  recovers every acknowledged row on both instances.
+sources:
+  state: { kind: files, shared: true }
+  disk: { kind: sqlite }
+variants:
+  writer:
+    env:
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:2:90'
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
+  replica: {}
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-corruption
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching: { sql_results: { enabled: true, item_ttl: 10m } }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      full_text_search: { enabled: true }
+      columns:
+        - { name: timestamp }
+        - { name: service_name }
+        - { name: severity_text }
+        - name: body
+          full_text_search: { enabled: true }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: file://${sources.state.path}/healthy.csv
+      name: healthy
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+steps:
+  - source-exec:
+      disk: >
+        SELECT writefile('${sources.state.path}/healthy.csv',
+          'id,label' || char(10) || '1,alpha' || char(10) || '2,beta' || char(10))
+    only: writer
+  # A crash before the first export must recover the synced empty segment.
+  - start: {}
+    only: writer
+  - kill-spiced: {}
+    only: writer
+  - start: { ready-timeout: 10s }
+    only: writer
+  - query: SELECT count(*) FROM otel_logs
+    expect: { rows: [['0']] }
+    only: writer
+  - stop: {}
+    only: writer
+  - start: {}
+    only: writer
+  - background: { id: seed, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: seed
+    only: writer
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/seed/1/0'], ['writer/seed/1/1']] }
+    only: writer
+  - background: { id: held, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: held
+    only: writer
+  - assert-log: { contains: "Holding the commit of batch 2 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    eventually: 5s
+    only: writer
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1'], ['writer/seed/1/0'], ['writer/seed/1/1']] }
+    protocols: [flight, http]
+    only: writer
+  - kill-spiced: {}
+    only: writer
+  - source-query:
+      disk: >
+        SELECT count(*) FROM fsdir('${sources.state.path}')
+        WHERE name LIKE '%.seg' AND instr(data, CAST('writer/held/1/0' AS BLOB)) > 0
+    expect: { rows: [['1']] }
+    only: writer
+  - source-exec:
+      disk: |
+        CREATE TABLE saved_segment(path TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+        INSERT INTO saved_segment
+        SELECT name, data FROM fsdir('${sources.state.path}')
+        WHERE name LIKE '%.seg' AND instr(data, CAST('writer/held/1/0' AS BLOB)) > 0;
+    only: writer
+  - source-exec:
+      disk: |
+        SELECT writefile(name, unhex(
+          hex(substr(data, 1, instr(data, CAST('writer/held/1/0' AS BLOB)) - 1)) ||
+          '76' ||
+          hex(substr(data, instr(data, CAST('writer/held/1/0' AS BLOB)) + 1))))
+        FROM (SELECT name, data FROM fsdir('${sources.state.path}')
+          WHERE name LIKE '%.seg' AND instr(data, CAST('writer/held/1/0' AS BLOB)) > 0);
+    only: writer
+  - source-query:
+      disk: >
+        SELECT count(*) FROM fsdir('${sources.state.path}')
+        WHERE name LIKE '%.seg' AND instr(data, CAST('vriter/held/1/0' AS BLOB)) > 0
+    expect: { rows: [['1']] }
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - start: { ready: false }
+    only: replica
+  - assert-status:
+      dataset: otel_logs
+      status: Error
+      ready: false
+      message-contains: 'record 2 of'
+    eventually: 10s
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect-error: 'acknowledged ingest log record 2'
+    protocols: [flight, http]
+  - query: SELECT body FROM text_search(otel_logs, 'held') ORDER BY body
+    expect-error: 'acknowledged ingest log record 2'
+    protocols: [flight, http]
+  - http: { path: /v1/sql, body: SELECT body FROM otel_logs }
+    expect: { status: 503, body-contains: 'acknowledged ingest log record 2' }
+  - http:
+      path: /v1/search
+      method: POST
+      headers: { Content-Type: application/json }
+      body: '{"datasets":["otel_logs"],"text":"held"}'
+    expect: { status: 503, body-contains: 'acknowledged ingest log record 2' }
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { Content-Type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"canary"}}]}]}]}'
+    expect: { status: 503, body-contains: 'record 2 of' }
+    only: writer
+  - http: { path: /v1/ready, method: GET }
+    expect: { status: 503 }
+  - assert-status:
+      dataset: otel_logs
+      status: Error
+      ready: false
+      message-contains: 'record 2 of'
+  - query: SELECT id, label FROM healthy ORDER BY id
+    expect: { rows: [['1', 'alpha'], ['2', 'beta']] }
+  - source-exec: { disk: 'SELECT writefile(path, bytes) FROM saved_segment' }
+    only: writer
+  - source-query:
+      disk: >
+        SELECT count(*) FROM saved_segment AS saved
+        JOIN fsdir('${sources.state.path}') AS file ON file.name = saved.path
+        WHERE file.data = saved.bytes
+    expect: { rows: [['1']] }
+    only: writer
+  - assert-status:
+      dataset: otel_logs
+      status: Ready
+      ready: true
+    eventually: 30s
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1'], ['writer/seed/1/0'], ['writer/seed/1/1']] }
+    protocols: [flight, http]
+  - kill-spiced: {}
+    only: writer
+  - kill-spiced: {}
+    only: replica
+  - source-exec: { disk: 'SELECT writefile(path, substr(bytes, 1, length(bytes) - 1)) FROM saved_segment' }
+    only: writer
+  - source-query:
+      disk: >
+        SELECT count(*) FROM saved_segment AS saved
+        JOIN fsdir('${sources.state.path}') AS file ON file.name = saved.path
+        WHERE length(file.data) = length(saved.bytes) - 1
+    expect: { rows: [['1']] }
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - start: { ready: false }
+    only: replica
+  - assert-status:
+      dataset: otel_logs
+      status: Error
+      ready: false
+      message-contains: 'ingest log'
+    eventually: 10s
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect-error: 'acknowledged ingest log has not been recovered'
+    protocols: [flight, http]
+  - http: { path: /v1/sql, body: SELECT body FROM otel_logs }
+    expect: { status: 503, body-contains: 'acknowledged ingest log has not been recovered' }
+  - http: { path: /v1/ready, method: GET }
+    expect: { status: 503 }
+  - query: SELECT id, label FROM healthy ORDER BY id
+    expect: { rows: [['1', 'alpha'], ['2', 'beta']] }
+  - stop: {}
+    only: writer
+  - stop: {}
+    only: replica
+  - source-exec: { disk: 'SELECT writefile(path, bytes) FROM saved_segment' }
+    only: writer
+  - source-query:
+      disk: >
+        SELECT count(*) FROM fsdir('${sources.state.path}')
+        WHERE name LIKE '%.seg' AND instr(data, CAST('writer/held/1/0' AS BLOB)) > 0
+    expect: { rows: [['1']] }
+    only: writer
+  - start: { ready-timeout: 30s }
+    only: writer
+  - start: { ready-timeout: 30s }
+    only: replica
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1'], ['writer/seed/1/0'], ['writer/seed/1/1']] }
+    protocols: [flight, http]

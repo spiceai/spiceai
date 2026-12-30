@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::engine::Engine;
-use crate::format::{BLOCK, checksum};
+use crate::format::{BLOCK, FRAME_HEADER, checksum};
 use crate::sim::{Rng, SimDisk};
 use crate::storage::{SegmentFile, Storage};
 use crate::{Error, Log, Options, Unreadable};
@@ -437,7 +437,7 @@ fn a_power_loss_while_the_copy_is_kept_changes_nothing() {
 }
 
 #[test]
-fn a_torn_last_record_ends_the_log_without_an_error() {
+fn a_corrupted_acknowledged_tail_is_preserved_and_refuses_writes() {
     let disk = SimDisk::default();
     let mut engine = open(&disk, options(8, 2), 1).0.expect("open");
     let sent: Vec<Vec<u8>> = (1..=2).map(|seq| payload(seq, 100)).collect();
@@ -449,13 +449,227 @@ fn a_torn_last_record_ends_the_log_without_an_error() {
     disk.flip(0, 2 * BLOCK + 40);
     let (engine, records) = open(&disk, options(8, 2), 1);
     assert_eq!(records, vec![(1, sent[0].clone())]);
+    let mut engine = engine.expect("keep the damaged segment");
+    assert_eq!(engine.unreadable().map(|record| record.seq), Some(2));
     assert_eq!(
         engine
-            .expect("a torn last record is not an error")
-            .next_seq(),
+            .append(&[&payload(3, 100)])
+            .expect_err("refuse after damage")
+            .to_string(),
+        format!(
+            "record 2 of '{}' failed its checksum",
+            first_segment().display()
+        )
+    );
+    assert_ne!(disk.durable(0)[2 * BLOCK + 40], 0);
+    drop(engine);
+    let (reopened, replayed) = open(&disk, options(8, 2), 1);
+    assert_eq!(replayed, vec![(1, sent[0].clone())]);
+    assert_eq!(
+        reopened
+            .expect("reopen")
+            .unreadable()
+            .map(|record| record.seq),
+        Some(2)
+    );
+}
+
+#[test]
+fn a_damaged_record_after_group_padding_keeps_later_group_records() {
+    let disk = SimDisk::default();
+    let opts = options(8, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=3).map(|seq| payload(seq, 100)).collect();
+    assert_eq!(engine.append(&[&sent[0]]).expect("first group"), 1);
+    assert_eq!(
+        engine
+            .append(&[sent[1].as_slice(), sent[2].as_slice()])
+            .expect("second group"),
         2
     );
-    assert!(disk.durable(0)[2 * BLOCK..].iter().all(|byte| *byte == 0));
+    drop(engine);
+
+    disk.flip(0, 2 * BLOCK + 40);
+    let (engine, rows) = open(&disk, opts, 1);
+    assert_eq!(rows, vec![(1, sent[0].clone()), (3, sent[2].clone())]);
+    let engine = engine.expect("replay around damaged record");
+    assert_eq!(
+        engine
+            .unreadable()
+            .map(|record| (record.seq, record.records)),
+        Some((2, 1))
+    );
+}
+
+#[test]
+fn a_torn_unacknowledged_tail_does_not_claim_a_lost_record() {
+    let opts = options(8, 2);
+    let first = payload(1, 100);
+    let second = payload(2, 3000);
+    let mut saw_torn_tail = false;
+    for seed in 1..=32 {
+        let disk = SimDisk::default();
+        let mut engine = open(&disk, opts, 1).0.expect("open");
+        assert_eq!(engine.append(&[&first]).expect("acknowledge first"), 1);
+        disk.fail_after(1);
+        assert!(matches!(
+            engine.append(&[&second]),
+            Err(Error::Io { action: "sync", .. })
+        ));
+        drop(engine);
+        disk.power_loss(&mut Rng(seed));
+        let image = disk.durable(0);
+        let had_partial_header = image[2 * BLOCK..2 * BLOCK + FRAME_HEADER]
+            .iter()
+            .any(|byte| *byte != 0);
+        let (engine, records) = open(&disk, opts, 1);
+        assert!(
+            records == vec![(1, first.clone())]
+                || records == vec![(1, first.clone()), (2, second.clone())],
+            "seed {seed}: {records:?}"
+        );
+        saw_torn_tail |= had_partial_header && records.len() == 1;
+        let mut engine = engine.expect("reopen torn, unacknowledged tail");
+        assert!(engine.unreadable().is_none(), "seed {seed}");
+        assert_eq!(engine.next_seq(), records.len() as u64 + 1, "seed {seed}");
+        assert_eq!(engine.append(&[b"later"]).expect("continue"), 1);
+    }
+    assert!(
+        saw_torn_tail,
+        "a seeded power loss must tear the second record"
+    );
+}
+
+#[test]
+fn an_acknowledged_tail_with_a_damaged_header_is_not_erased() {
+    let disk = SimDisk::default();
+    let opts = options(8, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    for seq in 1..=2 {
+        assert_eq!(engine.append(&[&payload(seq, 100)]).expect("append"), 1);
+    }
+    drop(engine);
+
+    disk.flip(0, 2 * BLOCK);
+    let before = disk.durable(0);
+    let (engine, records) = open(&disk, opts, 1);
+    assert_eq!(records, vec![(1, payload(1, 100))]);
+    let mut engine = engine.expect("preserve damaged tail");
+    assert_eq!(engine.unreadable().map(|record| record.seq), Some(2));
+    assert!(matches!(
+        engine.append(&[b"later"]),
+        Err(Error::Unreadable { seq: 2, .. })
+    ));
+    assert_eq!(disk.durable(0), before);
+}
+
+#[test]
+fn an_acknowledged_tail_with_a_zeroed_sector_is_not_erased() {
+    let disk = SimDisk::default();
+    let opts = options(8, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    for seq in 1..=2 {
+        assert_eq!(engine.append(&[&payload(seq, 100)]).expect("append"), 1);
+    }
+    drop(engine);
+
+    let mut segment = disk.remove(0).expect("segment");
+    segment[2 * BLOCK..2 * BLOCK + 512].fill(0);
+    disk.put(0, segment);
+    let before = disk.durable(0);
+    let (engine, records) = open(&disk, opts, 1);
+    assert_eq!(records, vec![(1, payload(1, 100))]);
+    let mut engine = engine.expect("preserve zeroed tail");
+    assert_eq!(engine.unreadable().map(|record| record.seq), Some(2));
+    assert!(matches!(
+        engine.append(&[b"later"]),
+        Err(Error::Unreadable { seq: 2, .. })
+    ));
+    assert_eq!(disk.durable(0), before);
+}
+
+#[test]
+fn a_first_acknowledged_record_with_a_zeroed_sector_is_not_reused() {
+    let disk = SimDisk::default();
+    let opts = options(8, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    assert_eq!(engine.append(&[&payload(1, 3000)]).expect("append"), 1);
+    drop(engine);
+
+    let mut segment = disk.remove(0).expect("segment");
+    segment[BLOCK..BLOCK + 512].fill(0);
+    disk.put(0, segment);
+    let before = disk.durable(0);
+    let (engine, records) = open(&disk, opts, 1);
+    assert_eq!(records, [] as [(u64, std::vec::Vec<u8>); 0]);
+    let mut engine = engine.expect("preserve zeroed first record");
+    assert_eq!(engine.unreadable().map(|record| record.seq), Some(1));
+    assert!(matches!(
+        engine.append(&[b"later"]),
+        Err(Error::Unreadable { seq: 1, .. })
+    ));
+    assert_eq!(disk.durable(0), before);
+}
+
+#[test]
+fn a_zeroed_header_with_a_damaged_header_witness_keeps_the_inline_evidence() {
+    let disk = SimDisk::default();
+    let opts = options(8, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    assert_eq!(engine.append(&[&payload(1, 3000)]).expect("append"), 1);
+    drop(engine);
+
+    let mut segment = disk.remove(0).expect("segment");
+    segment[BLOCK..BLOCK + 512].fill(0);
+    segment[BLOCK - FRAME_HEADER + 24] ^= 1;
+    disk.put(0, segment);
+    let before = disk.durable(0);
+    let (engine, records) = open(&disk, opts, 1);
+    assert_eq!(records, [] as [(u64, std::vec::Vec<u8>); 0]);
+    let mut engine = engine.expect("preserve damaged record");
+    assert_eq!(engine.unreadable().map(|record| record.seq), Some(1));
+    assert!(matches!(
+        engine.append(&[b"later"]),
+        Err(Error::Unreadable { seq: 1, .. })
+    ));
+    assert_eq!(disk.durable(0), before);
+}
+
+#[test]
+fn unknown_record_boundaries_after_a_zeroed_header_are_preserved() {
+    let disk = SimDisk::default();
+    let opts = options(8, 2);
+    let mut engine = open(&disk, opts, 1).0.expect("open");
+    let sent: Vec<Vec<u8>> = (1..=3).map(|seq| payload(seq, 100)).collect();
+    assert_eq!(
+        engine
+            .append(&sent.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            .expect("group"),
+        3
+    );
+    drop(engine);
+
+    let mut segment = disk.remove(0).expect("segment");
+    segment[BLOCK..BLOCK + FRAME_HEADER].fill(0);
+    disk.put(0, segment);
+    let before = disk.durable(0);
+    let (engine, records) = open(&disk, opts, 1);
+    // The first length is gone, so scanning payload bytes for a frame-shaped
+    // value could serve arbitrary input as a row. Keep the complete group for
+    // repair and refuse new writes instead.
+    assert_eq!(records, [] as [(u64, std::vec::Vec<u8>); 0]);
+    let mut engine = engine.expect("preserve the group");
+    assert_eq!(
+        engine
+            .unreadable()
+            .map(|record| (record.seq, record.records)),
+        Some((1, 3))
+    );
+    assert!(matches!(
+        engine.append(&[b"later"]),
+        Err(Error::Unreadable { seq: 1, .. })
+    ));
+    assert_eq!(disk.durable(0), before);
 }
 
 fn rewrite_header(disk: &SimDisk, slot: u32, change: impl FnOnce(&mut [u8])) {
@@ -859,7 +1073,7 @@ fn lose_power_at_random(seed: u64, skip_syncs: bool) -> Result<(), String> {
                     tag += 1;
                     let len = match rng.below(4) {
                         0 => 0,
-                        1 => 4064,
+                        1 => 4032,
                         _ => rng.pick(options.max_record_bytes() + 1),
                     };
                     in_flight.push(payload(tag, len));
@@ -1206,9 +1420,9 @@ fn restoring_a_header_preserves_the_last_witness() {
 
 #[test]
 fn the_copy_of_a_full_segment_replays_the_last_readable_record() {
-    // The end of the group leaves no room, exactly one frame header,
+    // The group witness leaves no room, exactly one frame header,
     // or more than one frame header before the next block.
-    for length in [2016, 1984, 1952] {
+    for length in [1984, 1952, 1920] {
         check_last_readable_record(length);
     }
 }
@@ -1467,7 +1681,89 @@ fn snapshot_reads_the_synced_suffix_without_taking_writer_ownership() {
 }
 
 #[test]
-fn a_replica_refuses_a_torn_cursor_but_recovers_without_it_after_close() {
+fn snapshot_of_a_prefix_ignores_damage_after_its_captured_position() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = dir.path();
+    let opts = Options::new(8 * BLOCK, 2);
+    let log = Log::open(dir, opts, 1, &mut |_, _| {}).expect("writer");
+    let first = payload(1, 100);
+    assert_eq!(log.append(first.clone()).wait_blocking().expect("first"), 1);
+    let prior_position = std::fs::read(dir.join(crate::CURSOR)).expect("first position");
+    let second = payload(2, 100);
+    assert_eq!(
+        log.append(second.clone()).wait_blocking().expect("second"),
+        2
+    );
+    let latest_position = std::fs::read(dir.join(crate::CURSOR)).expect("second position");
+    std::fs::write(dir.join(crate::CURSOR), prior_position).expect("capture prior position");
+    let segment = dir.join("000000.seg");
+    let mut image = std::fs::read(&segment).expect("segment");
+    let offsets = image
+        .windows(second.len())
+        .enumerate()
+        .filter_map(|(at, bytes)| (bytes == second).then_some(at))
+        .collect::<Vec<_>>();
+    assert_eq!(offsets.len(), 1, "find the second record's payload");
+    image[offsets[0]] ^= 1;
+    std::fs::write(&segment, image).expect("damage later record");
+
+    assert_eq!(
+        Log::snapshot(dir, opts, 1).expect("prefix is intact"),
+        vec![(1, first)]
+    );
+    std::fs::write(dir.join(crate::CURSOR), latest_position).expect("restore second position");
+    assert!(matches!(
+        Log::snapshot(dir, opts, 1),
+        Err(Error::Unreadable { seq: 2, .. })
+    ));
+    drop(log);
+}
+
+#[test]
+fn a_replica_names_an_unreadable_record_while_the_writer_holds_the_damaged_log() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let dir = dir.path();
+    let opts = Options::new(8 * BLOCK, 2);
+    let sent = (1..=3).map(|id| payload(id, 100)).collect::<Vec<_>>();
+    {
+        let writer = Log::open(dir, opts, 1, &mut |_, _| {}).expect("writer");
+        for (at, bytes) in sent.iter().enumerate() {
+            assert_eq!(
+                writer.append(bytes.clone()).wait_blocking().expect("sync"),
+                at as u64 + 1
+            );
+        }
+    }
+    let segment = dir.join("000000.seg");
+    let original = std::fs::read(&segment).expect("segment");
+    let mut damaged = original.clone();
+    let offsets = damaged
+        .windows(sent[1].len())
+        .enumerate()
+        .filter_map(|(at, bytes)| (bytes == sent[1]).then_some(at))
+        .collect::<Vec<_>>();
+    assert_eq!(offsets.len(), 1, "find the second record's payload");
+    damaged[offsets[0]] ^= 1;
+    std::fs::write(&segment, damaged).expect("damage second record");
+
+    let owner = Log::open(dir, opts, 1, &mut |_, _| {}).expect("open damaged log");
+    assert_eq!(owner.unreadable().map(|found| found.seq), Some(2));
+    assert!(matches!(
+        Log::snapshot(dir, opts, 1),
+        Err(Error::Unreadable { seq: 2, .. })
+    ));
+    std::fs::write(&segment, original).expect("restore segment");
+    assert_eq!(
+        Log::snapshot(dir, opts, 1).expect("read repaired segment"),
+        sent.into_iter()
+            .enumerate()
+            .map(|(at, bytes)| (at as u64 + 1, bytes))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_replica_refuses_a_torn_cursor_until_it_is_restored() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let dir = dir.path();
     let opts = options(2, 2);
@@ -1477,14 +1773,20 @@ fn a_replica_refuses_a_torn_cursor_but_recovers_without_it_after_close() {
         1
     );
     let cursor = dir.join(crate::CURSOR);
-    let mut bytes = std::fs::read(&cursor).expect("synced position");
+    let original = std::fs::read(&cursor).expect("synced position");
+    let mut bytes = original.clone();
     bytes[16] ^= 1;
-    std::fs::write(cursor, bytes).expect("damage the cursor");
+    std::fs::write(&cursor, bytes).expect("damage the cursor");
     assert!(matches!(
         Log::snapshot(dir, opts, 1),
         Err(Error::Inconsistent { .. })
     ));
     drop(log);
+    assert!(matches!(
+        Log::snapshot(dir, opts, 1),
+        Err(Error::Inconsistent { .. })
+    ));
+    std::fs::write(&cursor, original).expect("restore the acknowledged position");
     assert_eq!(
         Log::snapshot(dir, opts, 1).expect("read inactive log"),
         vec![(1, payload(1, 100))]
@@ -1549,7 +1851,7 @@ fn a_stale_position_from_an_old_writer_cannot_hide_an_acknowledged_record() {
 }
 
 #[test]
-fn a_failed_position_update_does_not_refuse_a_synced_append() {
+fn a_failed_position_update_refuses_an_acknowledgement() {
     let disk = SimDisk::default();
     let opts = options(2, 2);
     let engine = open(&disk, opts, 1).0.expect("open");
@@ -1564,10 +1866,8 @@ fn a_failed_position_update_does_not_refuse_a_synced_append() {
     drop(commands);
     crate::write(engine, &receiver, cursor);
     assert_eq!(open(&disk, opts, 1).1, vec![(1, payload(1, 100))]);
-    assert_eq!(
-        ack.blocking_recv()
-            .expect("answer")
-            .expect("durable record"),
-        1
-    );
+    assert!(matches!(
+        ack.blocking_recv().expect("answer"),
+        Err(Error::Io { .. })
+    ));
 }

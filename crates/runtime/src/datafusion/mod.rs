@@ -4505,6 +4505,9 @@ impl DataFusion {
         if let Some(cache) = self.results_cache_provider() {
             cache.set_external_writer(dataset_name, false);
         }
+        if let Some(cache) = self.search_cache_provider() {
+            cache.set_external_writer(dataset_name, false);
+        }
 
         let resolved = resolve_table_reference(dataset_name.clone());
         withdraw_write_access(

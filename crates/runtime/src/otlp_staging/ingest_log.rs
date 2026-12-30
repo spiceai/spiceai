@@ -149,11 +149,15 @@ fn unreadable_log_error(dataset: &str, found: &ingest_wal::Unreadable) -> String
         ("exports", "are", "those exports")
     };
     format!(
-        "Failed to replay the ingest log of dataset '{dataset}' (cayenne), so {} acknowledged {exports} {are} not readable and new exports to it are refused; rows already stored are served. Cause: record {} of '{}' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without {those}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        "Failed to replay the ingest log of dataset '{dataset}' (cayenne), so {} acknowledged {exports} {are} not readable and queries and new exports to it are refused. Cause: record {} of '{}' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without {those}. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         found.records,
         found.seq,
         found.path.display()
     )
+}
+
+fn unreadable_query_error(dataset: &str, found: &ingest_wal::Unreadable) -> String {
+    runtime_datafusion::error::unreadable_ingest_log_message(dataset, found.seq, &found.path)
 }
 
 /// The line for a log opened without the exports of a file that was moved out of it: the
@@ -293,23 +297,55 @@ fn max_segments(dir: &Path) -> usize {
 
 /// Validate the follower's initial suffix before readiness. Later reads
 /// capture the current suffix alongside the checkpoint of their own view.
+struct ReplicaReadError {
+    status: String,
+    /// A damaged acknowledged record can name its file in the query error.
+    query: Option<String>,
+}
+
 pub(super) async fn read_replica(
     home: data_accelerator_api::IngestLogHome,
     after: u64,
+    dataset: String,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    let held = Arc::clone(&home.held);
+    let query_dataset = dataset.clone();
+    let result: Result<(), ReplicaReadError> = tokio::task::spawn_blocking(move || {
         let options = ingest_wal::Options::default();
-        let from = after.checked_add(1).ok_or("ingest log position overflow")?;
-        let records = ingest_wal::Log::snapshot(&home.dir, options, from)
-            .map_err(|error| format!("its ingest log could not be read: {error}"))?;
+        let from = after.checked_add(1).ok_or_else(|| ReplicaReadError {
+            status: "ingest log position overflow".to_string(),
+            query: None,
+        })?;
+        let read = if home.recovery_required {
+            ingest_wal::Log::snapshot_required
+        } else {
+            ingest_wal::Log::snapshot
+        };
+        let records = read(&home.dir, options, from).map_err(|error| match error {
+            ingest_wal::Error::Unreadable { path, seq } => {
+                let message =
+                    runtime_datafusion::error::unreadable_ingest_log_message(&dataset, seq, &path);
+                ReplicaReadError {
+                    status: message.clone(),
+                    query: Some(message),
+                }
+            }
+            error => ReplicaReadError {
+                status: format!("its ingest log could not be read: {error}"),
+                query: None,
+            },
+        })?;
         // Install nothing until the entire snapshot has decoded.
         let records = records
             .into_iter()
             .map(|(id, payload)| {
                 decode(&payload)
                     .map(|(_, batches)| (id, batches))
-                    .map_err(|error| {
-                        format!("record {id} of its ingest log does not hold an export: {error}")
+                    .map_err(|error| ReplicaReadError {
+                        status: format!(
+                            "record {id} of its ingest log does not hold an export: {error}"
+                        ),
+                        query: None,
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -319,7 +355,14 @@ pub(super) async fn read_replica(
         Ok(())
     })
     .await
-    .map_err(|error| format!("opening its ingest log stopped: {error}"))?
+    .map_err(|error| format!("opening its ingest log stopped: {error}"))?;
+    if let Err(error) = result {
+        held.set_read_error(Some(error.query.unwrap_or_else(|| {
+            runtime_datafusion::error::unrecovered_ingest_log_message(&query_dataset)
+        })));
+        return Err(error.status);
+    }
+    Ok(())
 }
 
 /// The log of `stager`'s dataset, opened and replayed, with the task that commits it started;
@@ -346,13 +389,21 @@ pub(super) async fn attach(
     }
     let clustered = df.cluster_config.effective_role().is_some();
     if clustered && !tokio::fs::try_exists(&home.dir).await.unwrap_or(true) {
+        if home.recovery_required {
+            return Err(format!(
+                "its acknowledged ingest log directory '{}' is missing; restore it from backup before querying",
+                home.dir.display()
+            ));
+        }
         return Ok(None);
     }
     let position = staged_ingest::staged_checkpoint(df, &dataset, signal, &home.checkpoint).await?;
     let dir = home.dir;
-    let (log, replayed, seen) = tokio::task::spawn_blocking(move || open(&dir, position))
-        .await
-        .map_err(|error| format!("opening its ingest log stopped: {error}"))??;
+    let required = home.recovery_required;
+    let (log, replayed, seen) =
+        tokio::task::spawn_blocking(move || open_with_requirement(&dir, position, required))
+            .await
+            .map_err(|error| format!("opening its ingest log stopped: {error}"))??;
     let found = log.unreadable().cloned();
     let readable = replayed.len();
     // Change the compatibility marker only while holding the directory.
@@ -364,6 +415,7 @@ pub(super) async fn attach(
                 "Dataset '{dataset}' still records that its ingest log may hold exports, though it holds none: {cause}"
             );
         }
+        home.held.set_read_error(None);
         let _ = tokio::task::spawn_blocking(move || drop(log)).await;
         return Ok(None);
     }
@@ -382,6 +434,16 @@ pub(super) async fn attach(
         return Err(format!(
             "its ingest log checkpoint changed from {position} to {current} while opening"
         ));
+    }
+    let query_error = found
+        .as_ref()
+        .map(|found| unreadable_query_error(&stager.name.to_string(), found));
+    if let Some(error) = query_error {
+        home.held.set_read_error(Some(error.clone()));
+        df.runtime_status().update_dataset(
+            &datafusion::common::TableReference::parse_str(&dataset),
+            crate::status::ComponentStatus::error_with_message(error),
+        );
     }
     let mut queue = VecDeque::new();
     for (record, schema, batches) in replayed {
@@ -431,8 +493,11 @@ pub(super) async fn attach(
         committed: watch::Sender::new(position),
     });
     log.held.log_attached();
-    if readable > 0 {
+    if readable > 0 || found.is_some() || log.log.skipped() > 0 {
         staged_ingest::forget_cached_reads(df, &dataset).await;
+    }
+    if found.is_none() {
+        log.held.set_read_error(None);
     }
     let committer = Committer {
         df: Arc::clone(df),
@@ -538,6 +603,14 @@ fn open(
     dir: &Path,
     position: u64,
 ) -> Result<(ingest_wal::Log, Replayed, Option<FileState>), String> {
+    open_with_requirement(dir, position, false)
+}
+
+fn open_with_requirement(
+    dir: &Path,
+    position: u64,
+    required: bool,
+) -> Result<(ingest_wal::Log, Replayed, Option<FileState>), String> {
     let mut replayed = Replayed::new();
     let mut undecoded: Option<String> = None;
     let options = ingest_wal::Options::new(SEGMENT_BYTES, max_segments(dir));
@@ -552,7 +625,12 @@ fn open(
     };
     let started = std::time::Instant::now();
     let log = loop {
-        match ingest_wal::Log::open(dir, options, position + 1, &mut read) {
+        let opened = if required {
+            ingest_wal::Log::open_required(dir, options, position + 1, &mut read)
+        } else {
+            ingest_wal::Log::open(dir, options, position + 1, &mut read)
+        };
+        match opened {
             Err(ingest_wal::Error::InUse { .. }) if started.elapsed() < IN_USE_WAIT => {
                 std::thread::sleep(IN_USE_RECHECK);
             }
@@ -1357,6 +1435,8 @@ mod tests {
         }
 
         fn log_attached(&self) {}
+
+        fn set_read_error(&self, _error: Option<String>) {}
     }
 
     fn ingest_log(log: ingest_wal::Log) -> (IngestLog, Arc<Held>) {
@@ -1408,6 +1488,8 @@ mod tests {
         }
 
         fn log_attached(&self) {}
+
+        fn set_read_error(&self, _error: Option<String>) {}
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1573,11 +1655,15 @@ mod tests {
         };
         assert_eq!(
             unreadable_log_error("logs", &found(3)),
-            "Failed to replay the ingest log of dataset 'logs' (cayenne), so 3 acknowledged exports are not readable and new exports to it are refused; rows already stored are served. Cause: record 1841 of '/data/logs/ingest-wal/000007.seg' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without those exports. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Failed to replay the ingest log of dataset 'logs' (cayenne), so 3 acknowledged exports are not readable and queries and new exports to it are refused. Cause: record 1841 of '/data/logs/ingest-wal/000007.seg' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without those exports. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
             unreadable_log_error("logs", &found(1)),
-            "Failed to replay the ingest log of dataset 'logs' (cayenne), so 1 acknowledged export is not readable and new exports to it are refused; rows already stored are served. Cause: record 1841 of '/data/logs/ingest-wal/000007.seg' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without that export. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Failed to replay the ingest log of dataset 'logs' (cayenne), so 1 acknowledged export is not readable and queries and new exports to it are refused. Cause: record 1841 of '/data/logs/ingest-wal/000007.seg' failed its checksum. Restore that file from a backup, or move it out of `ingest-wal` to continue without that export. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
+            unreadable_query_error("logs", &found(1)),
+            "Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 1841 of '/data/logs/ingest-wal/000007.seg' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 

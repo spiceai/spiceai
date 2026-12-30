@@ -2416,6 +2416,62 @@ pub fn runs() -> Vec<Run> {
             failure: "a live query covers its captured prefix exactly once",
         },
         Run {
+            name: "ingest-log-cursor-lock-2-exhaust",
+            family: "ingest-log",
+            mode: "cursor-lock",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-replay-before-claim-2-exhaust",
+            family: "ingest-log",
+            mode: "replay-before-claim",
+            bound: 2,
+            seed: None,
+            failure: "an open delivers each replay record once",
+        },
+        Run {
+            name: "ingest-log-ack-before-witness-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-witness",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have durable witnesses",
+        },
+        Run {
+            name: "ingest-log-ack-before-data-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-data",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have durable records",
+        },
+        Run {
+            name: "ingest-log-missing-tail-2-exhaust",
+            family: "ingest-log",
+            mode: "missing-tail",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-ignore-cursor-2-exhaust",
+            family: "ingest-log",
+            mode: "ignore-cursor",
+            bound: 2,
+            seed: None,
+            failure: "a missing acknowledged tail never readies",
+        },
+        Run {
+            name: "ingest-log-ack-before-cursor-2-exhaust",
+            family: "ingest-log",
+            mode: "ack-before-cursor",
+            bound: 2,
+            seed: None,
+            failure: "acknowledgements have a published cursor",
+        },
+        Run {
             name: "ingest-log-stale-follower-2-exhaust",
             family: "ingest-log",
             mode: "stale-follower",
@@ -5023,6 +5079,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "source-positions"
                 | "source-positions-idle"
                 | "ingest-log-design-2-exhaust"
+                | "ingest-log-missing-tail-2-exhaust"
                 | "retention"
                 | "replicas"
                 | "replicated-copy"

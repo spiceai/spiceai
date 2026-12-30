@@ -23,7 +23,9 @@ spicepod:
   runtime:
     params: { cayenne_vnext: enabled }
     state: { location: 'file://${sources.state.path}/' }
-    caching: { sql_results: { enabled: true, item_ttl: 10m } }
+    caching:
+      sql_results: { enabled: true, item_ttl: 10m }
+      search_results: { enabled: true, item_ttl: 10m }
   datasets:
     - from: otlp:logs
       name: otel_logs
@@ -53,6 +55,36 @@ steps:
     expect: { rows: [['writer/seed/1/0'], ['writer/seed/1/1']] }
     only: live
     eventually: 5s
+  - &search
+    query: SELECT body FROM text_search(otel_logs, 'seed OR held OR last') ORDER BY body
+    expect: { rows: [['writer/seed/1/0'], ['writer/seed/1/1']] }
+    only: live
+    eventually: 5s
+  - http: { path: /v1/search, method: POST, headers: { Content-Type: application/json }, body: '{"datasets":["otel_logs"],"text":"writer","limit":10}' }
+    expect:
+      status: 200
+      headers: { search-results-cache-status: MISS }
+      json:
+        - { pointer: /results, type: array, length: 2 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/seed/1/0', count: 1 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/seed/1/1', count: 1 }
+    only: live
+  - mark-metrics: before-search-cache
+    only: live
+  - *search
+  - wait-metric: { name: results_cache_hits, increased-at-most: 0, since: before-search-cache }
+    only: live
+  - &lateral
+    http: { method: POST, path: /v1/sql, body: "SELECT s.body FROM (VALUES ('seed OR held')) AS q(term) CROSS JOIN LATERAL text_search(otel_logs, q.term) s ORDER BY s.body" }
+    expect:
+      status: 200
+      lacks-headers: [results-cache-status]
+      json:
+        - { pointer: '', type: array, length: 2 }
+        - { pointer: /0/body, equals: 'writer/seed/1/0' }
+        - { pointer: /1/body, equals: 'writer/seed/1/1' }
+    only: live
+  - *lateral
   - background: { id: held, otlp-logs: { exports: 1, records: 2 } }
     only: writer
   - stop-background: held
@@ -70,9 +102,31 @@ steps:
     only: live
   - <<: *all
     only: live
-  - <<: *all
-    query: SELECT body FROM text_search(otel_logs, 'seed OR held OR last') ORDER BY body
+  - query: SELECT body FROM text_search(otel_logs, 'seed OR held OR last') ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1'], ['writer/seed/1/0'], ['writer/seed/1/1']] }
+    protocols: [flight, http]
     only: live
+  - http: { path: /v1/search, method: POST, headers: { Content-Type: application/json }, body: '{"datasets":["otel_logs"],"text":"writer","limit":10}' }
+    expect:
+      status: 200
+      headers: { search-results-cache-status: MISS }
+      json:
+        - { pointer: /results, type: array, length: 4 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/seed/1/0', count: 1 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/seed/1/1', count: 1 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/held/1/0', count: 1 }
+        - { pointer: /results/*/matches/body/*, equals: 'writer/held/1/1', count: 1 }
+    only: live
+  - <<: *lateral
+    expect:
+      status: 200
+      lacks-headers: [results-cache-status]
+      json:
+        - { pointer: '', type: array, length: 4 }
+        - { pointer: /0/body, equals: 'writer/held/1/0' }
+        - { pointer: /1/body, equals: 'writer/held/1/1' }
+        - { pointer: /2/body, equals: 'writer/seed/1/0' }
+        - { pointer: /3/body, equals: 'writer/seed/1/1' }
   # No follower reads this third export until after the crash.
   - background: { id: last, otlp-logs: { exports: 1, records: 2 } }
     only: writer

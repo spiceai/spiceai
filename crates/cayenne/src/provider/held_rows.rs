@@ -84,6 +84,12 @@ struct State {
     rows: usize,
 }
 
+#[derive(Debug, Default)]
+struct ReadState {
+    checked: bool,
+    error: Option<String>,
+}
+
 /// The rows a dataset's stager acknowledged and its tables have not published.
 #[derive(Debug)]
 pub struct HeldRows {
@@ -93,6 +99,9 @@ pub struct HeldRows {
     released: tokio::sync::watch::Sender<u64>,
     /// Set once the dataset's stager acknowledges writes at the ingest log.
     logged: AtomicBool,
+    /// A damaged acknowledged record makes every table of this dataset
+    /// refuse a query until the log is repaired or explicitly discarded.
+    read_state: parking_lot::RwLock<ReadState>,
     /// Counted with the table's rows in memory, in the pool that counts them.
     memory: MemoryReservation,
 }
@@ -104,6 +113,7 @@ impl HeldRows {
             state: parking_lot::RwLock::new(State::default()),
             released: tokio::sync::watch::Sender::new(0),
             logged: AtomicBool::new(false),
+            read_state: parking_lot::RwLock::new(ReadState::default()),
             memory,
         }
     }
@@ -171,6 +181,32 @@ impl HeldRows {
     /// The dataset's ingest log is open: its stager acknowledges writes there from now on.
     pub fn log_attached(&self) {
         self.logged.store(true, Ordering::Release);
+    }
+
+    /// Set or clear the query refusal shared by every table of this dataset.
+    pub fn set_read_error(&self, error: Option<String>) {
+        let mut state = self.read_state.write();
+        state.checked = error.is_none();
+        state.error = error;
+    }
+
+    /// Close reads until replay checks the log. A replacement provider cannot
+    /// re-arm a log whose rows this process already installed.
+    pub(crate) fn arm_recovery(&self, error: String) {
+        let mut state = self.read_state.write();
+        if !state.checked && state.error.is_none() {
+            state.error = Some(error);
+        }
+    }
+
+    /// The query refusal while an acknowledged ingest-log record is unreadable.
+    pub(crate) fn read_error(&self) -> Option<String> {
+        self.read_state.read().error.clone()
+    }
+
+    /// Whether a recorded log must be checked before this instance serves rows.
+    pub fn recovery_required(&self) -> bool {
+        self.read_state.read().error.is_some()
     }
 
     /// How long the oldest held write has waited for its commit: zero while none is held, and

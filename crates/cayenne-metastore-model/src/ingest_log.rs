@@ -30,9 +30,18 @@ enum Role {
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent durable and receiver states are explored in every interleaving"
+)]
 pub struct State {
     // Durable state. A record's id is its one-based position.
+    records_synced: usize,
+    witnessed: usize,
     synced: usize,
+    cursor: usize,
+    lost_segment: bool,
+    refused: bool,
     rows: Vec<usize>,
     checkpoint: usize,
     marked: bool,
@@ -50,6 +59,10 @@ pub struct State {
     // A queued publication can still advance the catalog checkpoint.
     inspecting: Option<usize>,
     reopened: bool,
+    // A separate reader can hold the position file while a writer tries to
+    // reopen. Callback state survives retries inside that one open call.
+    cursor_held: bool,
+    replay_callbacks: Vec<usize>,
     sent: Option<(usize, usize)>,
     retry: Option<(usize, usize)>,
 }
@@ -72,12 +85,16 @@ pub enum Action {
     ReopenFollower,
     ReadNext,
     InstallFollower,
+    SyncRecords,
     SyncAndAcknowledge,
     Send,
     Retry,
     DeliverOriginal,
     DeliverRetry,
     Restart,
+    LoseNewestSegment,
+    HoldCursor,
+    ReleaseCursor,
     Close,
 }
 
@@ -114,7 +131,13 @@ impl Model for Protocol {
             if s.marked && s.following_from.is_none() {
                 actions.push(Action::StartFollowing);
             }
-            if s.synced < self.bound {
+            if s.records_synced == s.synced && s.synced < self.bound {
+                actions.push(Action::SyncRecords);
+            }
+            if s.records_synced > s.synced {
+                actions.push(Action::SyncAndAcknowledge);
+            }
+            if self.mode == "ack-before-data" && s.synced < self.bound {
                 actions.push(Action::SyncAndAcknowledge);
             }
             if s.checkpoint < s.synced && s.sent.is_none() {
@@ -129,6 +152,23 @@ impl Model for Protocol {
             }
         } else {
             actions.push(Action::Open);
+            if matches!(self.mode, "cursor-lock" | "replay-before-claim")
+                && s.marked
+                && s.synced > s.checkpoint
+            {
+                actions.push(if s.cursor_held {
+                    Action::ReleaseCursor
+                } else {
+                    Action::HoldCursor
+                });
+            }
+            if matches!(self.mode, "missing-tail" | "ignore-cursor")
+                && s.marked
+                && s.synced > s.checkpoint
+                && !s.lost_segment
+            {
+                actions.push(Action::LoseNewestSegment);
+            }
             if s.marked {
                 actions.push(Action::Inspect);
                 if s.following_from.is_some() {
@@ -166,6 +206,10 @@ impl Model for Protocol {
             }
             Action::StartFollowing => s.following_from = Some(s.checkpoint),
             Action::ReopenFollower | Action::Inspect => {
+                if s.cursor > s.records_synced && self.mode != "ignore-cursor" {
+                    s.refused = true;
+                    return Some(s);
+                }
                 s.reopened = matches!(action, Action::ReopenFollower);
                 s.inspecting = Some(s.checkpoint);
             }
@@ -178,6 +222,19 @@ impl Model for Protocol {
                 s.role = Role::Follower;
             }
             Action::Open => {
+                if matches!(self.mode, "cursor-lock" | "replay-before-claim") {
+                    if s.cursor_held {
+                        if self.mode == "replay-before-claim" {
+                            s.replay_callbacks.extend(s.checkpoint + 1..=s.synced);
+                        }
+                        return Some(s);
+                    }
+                    s.replay_callbacks.extend(s.checkpoint + 1..=s.synced);
+                }
+                if s.cursor > s.records_synced && self.mode != "ignore-cursor" {
+                    s.refused = true;
+                    return Some(s);
+                }
                 s.following_from = None;
                 s.reopened = false;
                 s.replayed = s.synced > s.checkpoint;
@@ -185,10 +242,31 @@ impl Model for Protocol {
                 s.visible = s.synced;
                 s.role = Role::Writer;
             }
+            Action::SyncRecords => s.records_synced += 1,
             Action::SyncAndAcknowledge => {
-                s.synced += 1;
+                if self.mode == "ack-before-data" {
+                    s.synced += 1;
+                    s.witnessed = s.synced;
+                    s.cursor = s.synced;
+                    s.visible = s.synced;
+                    return Some(s);
+                }
+                if self.mode != "ack-before-witness" {
+                    s.witnessed = s.records_synced;
+                }
+                s.synced = s.records_synced;
+                if self.mode != "ack-before-cursor" {
+                    s.cursor = s.synced;
+                }
                 s.visible = s.synced;
             }
+            Action::LoseNewestSegment => {
+                s.records_synced = s.synced.saturating_sub(1);
+                s.witnessed = s.witnessed.min(s.records_synced);
+                s.lost_segment = true;
+            }
+            Action::HoldCursor => s.cursor_held = true,
+            Action::ReleaseCursor => s.cursor_held = false,
             Action::Send => s.sent = Some((s.checkpoint, s.checkpoint + 1)),
             Action::Retry => {
                 // A later stage failed with an earlier send still unresolved.
@@ -217,11 +295,16 @@ impl Model for Protocol {
                 }
             }
             Action::Restart | Action::Close => {
+                // A synced but unwitnessed tail has no acknowledgement and
+                // can be discarded on open. The negative control has already
+                // violated the acknowledgement invariant before reaching here.
+                s.records_synced = s.witnessed;
                 if s.role == Role::Follower || matches!(action, Action::Close) {
                     s.following_from = None;
                 }
                 s.reopened = false;
                 s.replayed = false;
+                s.replay_callbacks.clear();
                 s.visible = 0;
                 s.role = if matches!(action, Action::Restart) && self.mode == "early-ready" {
                     Role::Writer
@@ -238,9 +321,41 @@ impl Model for Protocol {
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
+            Property::always("acknowledgements have durable records", |_, s: &State| {
+                s.lost_segment || s.synced <= s.records_synced
+            }),
+            Property::always("acknowledgements have durable witnesses", |_, s: &State| {
+                s.lost_segment || s.synced <= s.witnessed
+            }),
+            Property::always(
+                "acknowledgements have a published cursor",
+                |_, s: &State| s.synced <= s.cursor,
+            ),
+            Property::always(
+                "a missing acknowledged tail never readies",
+                |_, s: &State| {
+                    !s.lost_segment
+                        || s.cursor <= s.records_synced
+                        || (s.role == Role::Closed && s.visible == 0)
+                },
+            ),
+            Property::sometimes(
+                "a missing acknowledged tail is refused",
+                |model, s: &State| {
+                    !matches!(model.mode, "missing-tail" | "ignore-cursor")
+                        || (s.lost_segment && s.refused)
+                },
+            ),
+            Property::sometimes("data sync precedes witness sync", |_, s: &State| {
+                s.records_synced > s.witnessed
+            }),
             Property::always("checkpoint covers the exact log prefix", |_, s: &State| {
                 s.rows.iter().copied().eq(1..=s.checkpoint)
             }),
+            Property::always(
+                "an open delivers each replay record once",
+                |_, s: &State| s.replay_callbacks.windows(2).all(|pair| pair[0] < pair[1]),
+            ),
             Property::always(
                 "ready reads include acknowledged records",
                 |_, s: &State| s.role == Role::Closed || s.visible.max(s.checkpoint) == s.synced,

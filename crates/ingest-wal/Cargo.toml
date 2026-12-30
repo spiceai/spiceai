@@ -1,4 +1,5 @@
 [package]
+autotests = false
 description = "A write-ahead log on a local directory with group commit: checksummed, numbered records in preallocated, reused segment files"
 edition.workspace = true
 homepage.workspace = true
@@ -19,3 +20,7 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
