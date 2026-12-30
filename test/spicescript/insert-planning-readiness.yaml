@@ -95,10 +95,11 @@ steps:
     expect: { oracle: src }
     oracle-sql: SELECT * FROM original
     eventually: 30s
-  - spice-exec: "INSERT INTO items VALUES (4, 'written')"
+  # No key is declared. Both copies of the same row must survive.
+  - spice-exec: "INSERT INTO items VALUES (4, 'written'), (4, 'written')"
     only: writer
   - query: SELECT * FROM items
-    expect: { rows: [['1', one], ['2', null], ['4', written]] }
+    expect: { rows: [['1', one], ['2', null], ['4', written], ['4', written]] }
     eventually: 15s
   - source-query: { src: 'SELECT * FROM original' }
     expect: { rows: [['1', one], ['2', null]] }
