@@ -303,11 +303,18 @@ class CheckCiCachePinsTest(unittest.TestCase):
         self.assertIn(".github/actions/setup-odbc/action.yml does not download athena-odbc", result.stdout)
         self.assertNotIn("does not download simba-spark-odbc", result.stdout)
 
+    def test_the_mac_aws_cli_has_its_own_required_pin(self):
+        path = self.tmp / ".github/actions/install-aws-cli/action.yml"
+        path.write_text(path.read_text().replace('fetch_pinned.sh" awscli-macos', 'curl" -o'))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("does not download awscli-macos through", result.stdout)
+        self.assertNotIn("does not download awscli through", result.stdout)
 
     def test_the_spicescript_tools_are_fetched_through_their_pins(self):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("awscli, duckdb-cli", result.stdout)
+        self.assertIn("awscli, awscli-macos, duckdb-cli", result.stdout)
         for user in FETCHED_PINS["awscli"]:
             with self.subTest(user=user):
                 self.setUp()
