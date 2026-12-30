@@ -4,12 +4,13 @@ tags: []
 description: >
   Three instances share one state location (`runtime.params.cayenne_vnext:
   enabled`) and one OTLP logs dataset, which has no primary key: A writes it,
-  and B and C stage the exports they take for A and merge the dataset's small
-  files for it. B is killed while it holds a merge: A takes the files back.
-  Then all three take exports, and A merges files of its own beside those B and
-  C merge. Rows deleted while files are merged stay deleted. Every instance
-  reads exactly the records acknowledged and not deleted: none lost, none
-  twice.
+  and B and C merge the dataset's small files for it. A gathers files without
+  merging them, and starts again with files that wait for an instance to ask.
+  B is killed while it holds a merge: A merges files of its own beside it, and
+  takes B's files back. C merges the files that wait next, then B. Then all
+  three take exports. Rows deleted while an instance holds their files, or while
+  files are merged, stay deleted. Every instance reads exactly the records
+  acknowledged and not deleted: none lost, none twice.
 
 sources:
   lake: { kind: rustfs, latency: 1ms }
@@ -50,11 +51,14 @@ spicepod:
         mode: file
         refresh_mode: append
         params:
-          # Every export is a data file rather than a row in the dataset's log.
-          cayenne_inline_flush_max_segments: '1'
-          # Four files are worth a merge, so some wait whenever the writer is busy.
+          # Exports go to data files at once. Rows in the dataset's log would
+          # become a file when A starts again, and A would merge after it.
+          cayenne_inline_max_rows: '0'
+          # Four files are worth a merge. With no timer the writer merges only
+          # after a write, so files it starts with wait for an instance to ask.
           cayenne_compaction_trigger_files: '4'
           cayenne_compaction_max_files_per_pick: '4'
+          cayenne_compaction_background_interval_ms: '0'
 
 defaults:
   # `PublisherService` without mTLS, for a test, on a loopback internal port
@@ -64,64 +68,112 @@ defaults:
   compare-variants: false
 
 steps:
-  # A starts first and its first export opens the dataset, so A writes it.
-  - start: {}
+  # A starts first and its first export opens the dataset, so A writes it. It
+  # merges nothing yet: every export's file waits.
+  - start: &merges_nothing { patch: { datasets: { otel_logs: { acceleration: { params: { cayenne_compaction_trigger_files: '1000000' } } } } } }
     only: a
-  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+  - background: { id: held, otlp-logs: { exports: 40, records: 20 }, concurrency: 4 }
     only: a
-  - stop-background: first
+  - stop-background: held
     only: a
   - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
-    eventually: 30s
+    eventually: 60s
     only: a
   - start: {}
     only: b
   - query: SELECT count(*) AS n FROM otel_logs
-    expect: { rows: [['10']] }
+    expect: { rows: [['800']] }
     eventually: 60s
     only: b
 
-  # B loses the location, so a merge A hands it stays with B while B tries to
+  # B loses the location, so the merge A hands it stays with B while B tries to
   # read the head, and B is killed holding it. A takes the files back.
   - source-exec: { lake: proxy-disable }
     only: b
-  - background: { id: cut, otlp-logs: { exports: 4000, records: 20 }, concurrency: 4 }
+  - restart: &merges { patch: { datasets: { otel_logs: { acceleration: { params: { cayenne_compaction_trigger_files: '4' } } } } } }
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 60s
     only: a
   - assert-log: { contains: "Handed out a small-file merge to another instance" }
-    eventually: 60s
+    eventually: 90s
+    only: a
+  - mark-metrics: handed
+    only: a
+  - spice-exec: DELETE FROM otel_logs WHERE body LIKE 'a/held/1%'
+    only: a
+  - background: { id: beside, otlp-logs: { exports: 40, records: 20 }, concurrency: 4 }
+    only: a
+  - stop-background: beside
+    only: a
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: otel_logs, kind: subset_current, outcome: committed, ran_on: writer }, increases: true, since: handed, timeout: 60s }
     only: a
   - kill-spiced: {}
     only: b
-  - mark-metrics: killed
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: otel_logs, kind: subset_current, outcome: expired, ran_on: replica }, increases: true, since: handed, timeout: 90s }
     only: a
-  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: otel_logs, kind: subset_current, outcome: expired, ran_on: replica }, increases: true, since: killed, timeout: 90s }
+
+  # C, then B, merges files that wait for it.
+  - restart: *merges_nothing
     only: a
-  - stop-background: cut
+  - background: { id: for_c, otlp-logs: { exports: 40, records: 20 }, concurrency: 4 }
     only: a
+  - stop-background: for_c
+    only: a
+  - restart: *merges
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 60s
+    only: a
+  - mark-metrics: for_c
+    only: a
+  - start: {}
+    only: c
+  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: otel_logs, kind: subset_current, ran_on: replica }, above: 0, timeout: 60s }
+    only: c
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: otel_logs, kind: subset_current, outcome: committed, ran_on: replica }, increases: true, since: for_c, timeout: 60s }
+    only: a
+  - stop: {}
+    only: c
   - source-exec: { lake: proxy-enable }
     only: b
+  - restart: *merges_nothing
+    only: a
+  - background: { id: for_b, otlp-logs: { exports: 40, records: 20 }, concurrency: 4 }
+    only: a
+  - stop-background: for_b
+    only: a
+  - restart: *merges
+    only: a
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 60s
+    only: a
+  - mark-metrics: for_b
+    only: a
   - start: {}
-    only: [b, c]
-  - query: SELECT count(*) AS n FROM otel_logs WHERE body LIKE 'a/cut/%'
-    expect: { rows: [['80000']] }
+    only: b
+  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: otel_logs, kind: subset_current, ran_on: replica }, above: 0, timeout: 60s }
+    only: b
+  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: otel_logs, kind: subset_current, outcome: committed, ran_on: replica }, increases: true, since: for_b, timeout: 60s }
+    only: a
+  - start: {}
+    only: c
+  - query: SELECT split_part(body, '/', 2) AS load, count(*) AS n FROM otel_logs GROUP BY 1 ORDER BY 1
+    expect: { rows: [['beside', '800'], ['for_b', '800'], ['for_c', '800'], ['held', '580']] }
     eventually: 60s
 
-  # All three take exports, and all three merge.
+  # All three take exports while files are merged and rows deleted.
   - mark-metrics: load
     only: a
   - background: { id: load, otlp-logs: { exports: 2000, records: 20 }, concurrency: 4 }
-  - wait-metric: { name: cayenne_compaction_merged_bytes_count, labels: { table: otel_logs, kind: subset_current, ran_on: replica }, above: 0, timeout: 60s }
-    only: [b, c]
-  - spice-exec: DELETE FROM otel_logs WHERE body LIKE 'a/cut/1%'
-    only: a
-  - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: otel_logs, kind: subset_current, outcome: committed, ran_on: replica }, increases: true, since: load, timeout: 60s }
+  - spice-exec: DELETE FROM otel_logs WHERE body LIKE 'a/for_c/1%'
     only: a
   - wait-metric: { name: cayenne_compaction_outcome_total, labels: { table: otel_logs, kind: subset_current, outcome: committed, ran_on: writer }, increases: true, since: load, timeout: 60s }
     only: a
   - stop-background: load
 
   # Exactly the acknowledged records less the deleted, each once.
-  - query: SELECT count(*) AS n FROM otel_logs WHERE body LIKE 'a/cut/1%'
+  - query: SELECT count(*) AS n FROM otel_logs WHERE body LIKE 'a/held/1%' OR body LIKE 'a/for_c/1%'
     expect: { rows: [['0']] }
     eventually: 30s
   - query: >
