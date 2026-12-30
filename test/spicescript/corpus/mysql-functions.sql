@@ -264,3 +264,11 @@ SELECT id, round(9007199254740992 + id), round(i, -1) FROM t;
 
 -- sends federated: INTERVAL
 SELECT id FROM t WHERE dt + INTERVAL '1 month' > DATE '2024-02-01';
+
+-- A number cast to a date is days since 1970 in Spice, and 830905 is 1983-09-05 in MySQL.
+-- oracle-sql: SELECT id, DATE '1970-01-01' + INTERVAL id DAY FROM t
+-- keeps federated: CAST
+SELECT id, CAST(id AS DATE) FROM t;
+
+-- sends federated: DISTINCT
+SELECT count(DISTINCT grp, i) FROM t;

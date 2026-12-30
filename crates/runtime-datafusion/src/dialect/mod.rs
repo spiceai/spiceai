@@ -588,7 +588,8 @@ pub(crate) fn is_text(data_type: &DataType) -> bool {
 
 /// Whether `expr` turns a value into text that `MySQL` spells differently: `0.0`
 /// is `0` there, `true` is `1`, and `2024-03-15T13:45:56.789` is
-/// `2024-03-15 13:45:56.789000`. A type that cannot be read is refused.
+/// `2024-03-15 13:45:56.789000`. A `UInt64` may be a `BIT` column, whose text is its
+/// bytes. A type that cannot be read is refused.
 fn writes_a_value_as_other_text(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     let operands = match expr {
         Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })
@@ -603,14 +604,16 @@ fn writes_a_value_as_other_text(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     };
     let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
     operands.into_iter().any(|operand| {
-        operand_type(operand, scope).is_none_or(|data_type| {
-            !(is_text(&data_type)
-                || data_type.is_integer()
-                || data_type.is_decimal()
-                || data_type.is_null()
-                || matches!(data_type, DataType::Date32))
-        })
+        operand_type(operand, scope).is_none_or(|data_type| !is_written_alike_in_mysql(&data_type))
     })
+}
+
+pub(crate) fn is_written_alike_in_mysql(data_type: &DataType) -> bool {
+    is_text(data_type)
+        || (data_type.is_integer() && *data_type != DataType::UInt64)
+        || data_type.is_decimal()
+        || data_type.is_null()
+        || *data_type == DataType::Date32
 }
 
 /// Whether `expr` is an operator whose result has another type in `MySQL`:
@@ -672,17 +675,19 @@ fn is_a_point_in_time(data_type: &DataType) -> bool {
     data_type.is_temporal() && !is_a_span(data_type)
 }
 
-/// Whether `expr` casts text, a date or a time to a number, or compares text with
-/// a number. `MySQL` reads text that is not a number as 0, so `'abc' = 0` holds
-/// there, where `DataFusion` fails the query, and a date as a number such as
-/// `20240315`, where `DataFusion` counts the days since 1970.
+/// Whether `expr` casts text to a number, or between a number and a date or time, or
+/// compares text with a number. `MySQL` reads text that is not a number as 0, so
+/// `'abc' = 0` holds there, where `DataFusion` fails the query, and a date as a
+/// number such as `20240315`, where `DataFusion` counts the days since 1970.
 fn reads_another_type_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = expr {
         let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
-        return field.data_type().is_numeric()
-            && !matches!(expr.as_ref(), Expr::Literal(..))
-            && operand_type(expr, scope)
-                .is_some_and(|data_type| is_text(&data_type) || data_type.is_temporal());
+        let target = field.data_type();
+        return !matches!(expr.as_ref(), Expr::Literal(..))
+            && operand_type(expr, scope).is_some_and(|data_type| {
+                (target.is_numeric() && (is_text(&data_type) || data_type.is_temporal()))
+                    || (target.is_temporal() && data_type.is_numeric())
+            });
     }
     let Some(types) = compared_types(expr, scope) else {
         return false;

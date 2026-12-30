@@ -35,7 +35,7 @@ use datafusion::{
 use datafusion_table_providers::util::supported_functions::{ExpressionSupport, FunctionSupport};
 use runtime_udfs_api::{FunctionSupportBuilder, datafusion_nested_function_names};
 
-use crate::dialect::is_text;
+use crate::dialect::{is_text, is_written_alike_in_mysql};
 
 /// The [`FunctionSupport`] for `DuckDB` connectors and accelerators: allows
 /// every function the `DuckDB` dialect can rewrite into native SQL (e.g.
@@ -692,11 +692,9 @@ fn mysql_can_translate(
         ("octet_length" | "bit_length", [value]) => operand_is(value, DataType::is_binary),
         ("concat" | "concat_ws", args) => {
             !args.is_empty()
-                && args.iter().all(|arg| {
-                    operand_is(arg, |data_type| {
-                        data_type.is_string() || data_type.is_integer()
-                    })
-                })
+                && args
+                    .iter()
+                    .all(|arg| operand_is(arg, is_written_alike_in_mysql))
         }
         ("nullif", [value, other]) => {
             let (Ok(value), Ok(other)) = (value.get_type(scope), other.get_type(scope)) else {
@@ -767,13 +765,14 @@ const MYSQL_WINDOW_FUNCTIONS: &[&str] = &[
 
 /// Whether `MySQL` has this aggregate: one of [`MYSQL_AGGREGATES`], and not
 /// `count(a, b)`, which it takes only with `DISTINCT`.
-fn mysql_has_aggregate(name: &str, args: &[Expr]) -> bool {
-    names_one_of(name, MYSQL_AGGREGATES) && (name != "count" || args.len() <= 1)
+fn mysql_has_aggregate(name: &str, args: &[Expr], distinct: bool) -> bool {
+    names_one_of(name, MYSQL_AGGREGATES) && (name != "count" || distinct || args.len() <= 1)
 }
 
 /// `MySQL` has no `FILTER` clause.
 fn mysql_can_translate_aggregate(call: &datafusion::logical_expr::expr::AggregateFunction) -> bool {
-    call.params.filter.is_none() && mysql_has_aggregate(call.func.name(), &call.params.args)
+    call.params.filter.is_none()
+        && mysql_has_aggregate(call.func.name(), &call.params.args, call.params.distinct)
 }
 
 /// Whether this window call can be handed to `MySQL`, which runs its own
@@ -791,7 +790,7 @@ fn mysql_can_translate_window(call: &datafusion::logical_expr::expr::WindowFunct
         ("lag" | "lead", [_, offset, ..]) => is_an_integer_from(offset, 0),
         ("ntile", [buckets]) => is_an_integer_from(buckets, 1),
         ("nth_value", [_, position]) => is_an_integer_from(position, 1),
-        _ => names_one_of(name, MYSQL_WINDOW_FUNCTIONS) || mysql_has_aggregate(name, args),
+        _ => names_one_of(name, MYSQL_WINDOW_FUNCTIONS) || mysql_has_aggregate(name, args, false),
     }
 }
 
@@ -2517,6 +2516,7 @@ mod tests {
             ("sum(i) FILTER (WHERE id > 1)", false),
             ("count(*)", true),
             ("count(DISTINCT i)", true),
+            ("count(DISTINCT id, i)", true),
             ("count(i, s)", false),
             ("stddev(f)", true),
             ("var_pop(f)", true),
@@ -2551,6 +2551,8 @@ mod tests {
             "u - 100",
             "i IN ('5', '6')",
             "nullif(d, f)",
+            "CAST(id AS DATE)",
+            "concat(s, u)",
             "ceil(i)",
             "floor(i)",
             "reverse(s IS NULL)",
