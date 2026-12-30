@@ -147,6 +147,7 @@ use tokio::sync::Mutex;
 use tokio::sync::{RwLock as TokioRwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
+use tracing::Instrument;
 use util::fibonacci_backoff::FibonacciBackoffBuilder;
 use util::{RetryError, retry};
 
@@ -323,6 +324,22 @@ pub enum Error {
     UnableToDrainChanges {
         dataset_name: String,
         source: DataFusionError,
+    },
+
+    #[snafu(display(
+        "Failed to add new columns to dataset '{dataset_name}' ({engine}): another Spice instance writes it, or this instance has not taken it over yet. Send the data again, or to the instance that writes the dataset"
+    ))]
+    NewColumnsNeedWriter {
+        dataset_name: String,
+        engine: Engine,
+    },
+
+    #[snafu(display(
+        "Failed to add new columns to dataset '{dataset_name}': its saved state could not be read. Send the data again. Cause: {source}"
+    ))]
+    NewColumnsNeedState {
+        dataset_name: String,
+        source: runtime_checkpoint_api::CheckpointError,
     },
 
     #[snafu(display("Dataset '{dataset_name}' was changed while it was being loaded"))]
@@ -6940,7 +6957,7 @@ impl DataFusion {
     /// re-read *after* acquiring the lock, so two concurrent exports adding different
     /// columns each observe the other's addition and evolve monotonically.
     pub(crate) async fn evolve_and_rebind_accelerated_schema(
-        &self,
+        self: &Arc<Self>,
         dataset: &Arc<Dataset>,
         secrets: Arc<TokioRwLock<Secrets>>,
         target_schema: &SchemaRef,
@@ -7058,103 +7075,209 @@ impl DataFusion {
                     return Ok(None);
                 }
 
-                let Ok(cp) = dataset_checkpointer(
+                let cp = match dataset_checkpointer(
                     dataset.as_ref(),
                     self.accelerator_engine_registry(),
                     OpenOption::OpenExisting,
                     SnapshotBehavior::Disabled,
                 )
                 .await
-                else {
-                    SCHEMA_EVOLUTION_FAILED.add(
-                        1,
-                        &schema_evolution_labels(&dataset_name, kind, "apply_error"),
-                    );
-                    tracing::warn!(
-                        dataset = %dataset.name,
-                        "Failed to open the acceleration checkpoint for write-time schema evolution ({change}); the new data is not applied",
-                    );
-                    return Ok(None);
+                {
+                    Ok(cp) => cp,
+                    Err(source) => {
+                        SCHEMA_EVOLUTION_FAILED.add(
+                            1,
+                            &schema_evolution_labels(&dataset_name, kind, "apply_error"),
+                        );
+                        if matches!(
+                            source,
+                            runtime_checkpoint_api::CheckpointError::Store { .. }
+                        ) {
+                            return Err(Error::NewColumnsNeedState {
+                                dataset_name,
+                                source,
+                            });
+                        }
+                        tracing::warn!(
+                            dataset = %dataset.name,
+                            "Failed to open the acceleration checkpoint for write-time schema evolution ({change}); the new data is not applied",
+                        );
+                        return Ok(None);
+                    }
                 };
 
-                drop(guard);
-                permit
-                    .drain_previous()
+                // Asked before the table is stopped: a stopped table may refuse every write.
+                if let Some(accelerator) = self
+                    .accelerator_engine_registry
+                    .get_accelerator_engine(acceleration.engine)
                     .await
-                    .context(UnableToDrainChangesSnafu {
-                        dataset_name: dataset.name.to_string(),
-                    })?;
-                let guard = Arc::clone(&lock).write_owned().await;
-                let provider = self.get_table_provider(&dataset.name).await?;
-                if provider.schema() != current {
-                    return Err(Error::UnableToDrainChanges {
-                        dataset_name: dataset.name.to_string(),
-                        source: DataFusionError::Execution(
-                            "Schema changed while draining; retry the write-time rebind".into(),
-                        ),
-                    });
-                }
-
-                // Sink schema mutation and producer construction are owned together.
-                // Retain direct-write exclusion through installation; sink callbacks
-                // do not acquire the schema lock or another generation permit.
-                // The rebound table stores the OpenTelemetry signal the one it replaces did.
-                let stores = crate::otlp_datasets::connector_store(&provider);
-                let sink_connector =
-                    Arc::new(SinkConnector::new(Arc::clone(&plan.evolved_schema)).storing(stores))
-                        as Arc<dyn DataConnector>;
-                let read_provider = sink_connector
-                    .read_provider(
-                        &RuntimeConnectorContext::for_dataset(dataset),
-                        dataset.as_ref(),
-                    )
-                    .await
-                    .context(UnableToResolveTableProviderSnafu)?;
-                let federated_table = FederatedTable::new_unchecked(read_provider);
-                // Discard the readiness notifier: sink datasets never fire it, and the
-                // provider is registered synchronously before this returns.
-                let (_notifier, _permit) = self
-                    .register_accelerated_table_with_generation(
-                        Arc::clone(dataset),
-                        sink_connector,
-                        federated_table,
-                        secrets,
-                        BootstrapStatus::none().into(),
-                        None,
-                        Some(permit),
-                        Some(SchemaRebind {
-                            checkpoint: cp,
-                            plan: plan.clone(),
-                            guard,
-                            stores,
-                        }),
-                    )
-                    .await
-                    .inspect_err(|_| {
+                {
+                    if accelerator
+                        .writer_role(dataset.as_ref())
+                        .await
+                        .is_some_and(|role| !*role.writes.borrow())
+                    {
+                        return NewColumnsNeedWriterSnafu {
+                            dataset_name,
+                            engine: acceleration.engine,
+                        }
+                        .fail();
+                    }
+                    if let Some(refusal) = accelerator
+                        .schema_evolution_refusal(&dataset_name, dataset.as_ref(), &plan)
+                        .await
+                    {
                         SCHEMA_EVOLUTION_FAILED.add(
                             1,
                             &schema_evolution_labels(&dataset_name, kind, "apply_error"),
                         );
                         emit_schema_evolution_event(&dataset_name, "apply_error", &change, true);
-                    })?;
+                        tracing::warn!(
+                            dataset = %dataset.name,
+                            "Incoming metric schema change ({change}) cannot be applied to the acceleration in place; the new data is not applied. Cause: {refusal}",
+                        );
+                        return Ok(None);
+                    }
+                }
 
-                // The table schema changed; cached logical plans are obsolete.
-                self.clear_cached_plans().await;
-
-                SCHEMA_EVOLUTION_APPLIED.add(
-                    1,
-                    &schema_evolution_labels(&dataset_name, kind, "otel_write"),
+                drop(guard);
+                // Completes even if the exporter disconnects.
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                let replacement = Arc::clone(self).replace_with_evolved_schema(
+                    Arc::clone(dataset),
+                    secrets,
+                    permit,
+                    current,
+                    plan,
+                    cp,
                 );
-                emit_schema_evolution_event(&dataset_name, "applied", &change, false);
-                tracing::info!(
-                    dataset = %dataset.name,
-                    "Applied write-time schema evolution to the '{engine}' acceleration: {change}",
-                    engine = acceleration.engine,
+                let name = dataset_name.clone();
+                tokio::spawn(
+                    async move {
+                        if let Err(Err(error)) = sender.send(replacement.await) {
+                            tracing::warn!(
+                                "Failed to add new columns to dataset '{name}' for an exporter that has disconnected: {error}"
+                            );
+                        }
+                    }
+                    .in_current_span(),
                 );
-
-                Ok(Some(Arc::clone(&plan.evolved_schema)))
+                receiver.await.unwrap_or_else(|_| {
+                    Err(Error::UnableToDrainChanges {
+                        dataset_name,
+                        source: DataFusionError::Execution(
+                            "The change ended before it was complete".into(),
+                        ),
+                    })
+                })
             }
         }
+    }
+
+    /// Stop the registered table of `dataset` and install one with `plan` applied. Run it in its
+    /// own task: dropped half way, it leaves the table stopped.
+    async fn replace_with_evolved_schema(
+        self: Arc<Self>,
+        dataset: Arc<Dataset>,
+        secrets: Arc<TokioRwLock<Secrets>>,
+        mut permit: GenerationPermit,
+        current: SchemaRef,
+        plan: WideningPlan,
+        checkpoint: Arc<dyn DatasetCheckpointer>,
+    ) -> Result<Option<SchemaRef>> {
+        let dataset_name = dataset.name.to_string();
+        let kind = widening_plan_kind(&plan);
+        let change = plan.describe();
+        permit
+            .drain_previous()
+            .await
+            .context(UnableToDrainChangesSnafu {
+                dataset_name: dataset.name.to_string(),
+            })?;
+        // The registered table is stopped for good now. If a step below fails, nothing
+        // else would have the dataset opened again.
+        let reopen = scopeguard::guard((), |()| {
+            let _ = self
+                .writer_role_changes
+                .send(WriterRoleChange::Dataset(dataset.name.clone()));
+        });
+        let guard = self
+            .schema_evolve_lock(&dataset.name)
+            .await
+            .write_owned()
+            .await;
+        let provider = self.get_table_provider(&dataset.name).await?;
+        if provider.schema() != current {
+            return Err(Error::UnableToDrainChanges {
+                dataset_name: dataset.name.to_string(),
+                source: DataFusionError::Execution(
+                    "Schema changed while draining; retry the write-time rebind".into(),
+                ),
+            });
+        }
+
+        // Sink schema mutation and producer construction are owned together.
+        // Retain direct-write exclusion through installation; sink callbacks
+        // do not acquire the schema lock or another generation permit.
+        // The rebound table stores the OpenTelemetry signal the one it replaces did.
+        let stores = crate::otlp_datasets::connector_store(&provider);
+        let sink_connector =
+            Arc::new(SinkConnector::new(Arc::clone(&plan.evolved_schema)).storing(stores))
+                as Arc<dyn DataConnector>;
+        let read_provider = sink_connector
+            .read_provider(
+                &RuntimeConnectorContext::for_dataset(&dataset),
+                dataset.as_ref(),
+            )
+            .await
+            .context(UnableToResolveTableProviderSnafu)?;
+        let federated_table = FederatedTable::new_unchecked(read_provider);
+        // Discard the readiness notifier: sink datasets never fire it, and the
+        // provider is registered synchronously before this returns.
+        let (_notifier, _permit) = self
+            .register_accelerated_table_with_generation(
+                Arc::clone(&dataset),
+                sink_connector,
+                federated_table,
+                secrets,
+                BootstrapStatus::none().into(),
+                None,
+                Some(permit),
+                Some(SchemaRebind {
+                    checkpoint,
+                    plan: plan.clone(),
+                    guard,
+                    stores,
+                }),
+            )
+            .await
+            .inspect_err(|_| {
+                SCHEMA_EVOLUTION_FAILED.add(
+                    1,
+                    &schema_evolution_labels(&dataset_name, kind, "apply_error"),
+                );
+                emit_schema_evolution_event(&dataset_name, "apply_error", &change, true);
+            })?;
+        scopeguard::ScopeGuard::into_inner(reopen);
+
+        // The table schema changed; cached logical plans are obsolete.
+        self.clear_cached_plans().await;
+
+        SCHEMA_EVOLUTION_APPLIED.add(
+            1,
+            &schema_evolution_labels(&dataset_name, kind, "otel_write"),
+        );
+        emit_schema_evolution_event(&dataset_name, "applied", &change, false);
+        tracing::info!(
+            dataset = %dataset.name,
+            "Applied write-time schema evolution to the '{engine}' acceleration: {change}",
+            engine = dataset
+                .acceleration
+                .as_ref()
+                .map_or_else(String::new, |acceleration| acceleration.engine.to_string()),
+        );
+
+        Ok(Some(Arc::clone(&plan.evolved_schema)))
     }
 
     /// Attempt to synchronize refreshes with the parent table for localpod accelerated tables.

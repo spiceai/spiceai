@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::interval;
+use tracing::Instrument;
 use util::{RetryError, retry, retry_strategy::RetryBackoffBuilder};
 
 /// Per-dataset state required to drive `refresh_mode: snapshot`.
@@ -683,9 +684,27 @@ async fn create_checkpoint_and_snapshot_once(
     } else {
         checkpoint_schema
     };
-    checkpointer
-        .checkpoint(checkpoint_schema, refresh_sql)
+    // The commit runs in its own task, so it ends even when this caller is aborted, as a
+    // refresh is when its table is replaced. A commit cut off would leave the object-native
+    // metastore refusing changes until its writer lease renews. The guard is taken before the
+    // task starts, so the replacement also waits for a task that has not been polled yet.
+    let checkpoint_guard = accelerator_write_mutex.begin_checkpoint().await;
+    let commit = tokio::spawn({
+        let checkpointer = Arc::clone(checkpointer);
+        let checkpoint_schema = Arc::clone(checkpoint_schema);
+        let refresh_sql = refresh_sql.map(ToString::to_string);
+        async move {
+            let committed = checkpointer
+                .checkpoint(&checkpoint_schema, refresh_sql.as_deref())
+                .await;
+            drop(checkpoint_guard);
+            committed.map(|()| lock_guard)
+        }
+        .in_current_span()
+    });
+    let lock_guard = commit
         .await
+        .unwrap_or_else(|error| Err(error.into()))
         .context(CheckpointSnafu {
             dataset: dataset_name.clone(),
         })?;
@@ -958,10 +977,12 @@ mod tests {
             .expect("the loop must not panic");
     }
 
-    /// Fails the first `failures` checkpoints, then succeeds.
+    /// Fails the first `failures` checkpoints, then succeeds, once `hold` is free.
     struct FlakyCheckpointer {
         failures: usize,
         calls: AtomicUsize,
+        hold: Mutex<()>,
+        committed: AtomicBool,
     }
 
     #[async_trait]
@@ -973,6 +994,8 @@ mod tests {
             if self.calls.fetch_add(1, Ordering::SeqCst) < self.failures {
                 return Err("database is locked".into());
             }
+            let _held = self.hold.lock().await;
+            self.committed.store(true, Ordering::SeqCst);
             Ok(())
         }
         async fn get_schema(&self) -> CheckpointResult<Option<SchemaRef>> {
@@ -1000,6 +1023,8 @@ mod tests {
         let flaky = Arc::new(FlakyCheckpointer {
             failures: 2,
             calls: AtomicUsize::new(0),
+            hold: Mutex::new(()),
+            committed: AtomicBool::new(false),
         });
         let checkpointer: Arc<dyn DatasetCheckpointer> = Arc::clone(&flaky) as _;
         let mutex = Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
@@ -1038,6 +1063,55 @@ mod tests {
             3,
             "two failures, then the attempt that succeeded"
         );
+    }
+
+    /// A replaced table's refresh is aborted wherever it is. Its checkpoint still commits,
+    /// and the replacement waits for that.
+    #[tokio::test]
+    async fn a_checkpoint_outlives_its_aborted_refresh() {
+        let slow = Arc::new(FlakyCheckpointer {
+            failures: 0,
+            calls: AtomicUsize::new(0),
+            hold: Mutex::new(()),
+            committed: AtomicBool::new(false),
+        });
+        let checkpointer: Arc<dyn DatasetCheckpointer> = Arc::clone(&slow) as _;
+        let write_lock = Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
+        let held = slow.hold.lock().await;
+        let refresh = tokio::spawn({
+            let write_lock = Arc::clone(&write_lock);
+            async move {
+                create_checkpoint_and_snapshot(
+                    &checkpointer,
+                    None,
+                    &Arc::new(Schema::empty()),
+                    &write_lock,
+                    &TableReference::bare("t"),
+                    &Arc::new(AtomicI64::new(0)),
+                    ForceCreate(false),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            }
+        });
+        while slow.calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        refresh.abort();
+        assert!(refresh.await.is_err_and(|error| error.is_cancelled()));
+
+        let mut ended = std::pin::pin!(write_lock.checkpoint_ended());
+        assert!(
+            futures::poll!(ended.as_mut()).is_pending(),
+            "the replacement waits for the commit"
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the commit ends");
+        assert!(slow.committed.load(Ordering::SeqCst));
     }
 
     /// A live (in-place) widening evolution moves the accelerator ahead of the

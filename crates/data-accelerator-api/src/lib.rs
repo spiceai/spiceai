@@ -1029,6 +1029,18 @@ pub trait DataAccelerator: Send + Sync {
         }))
     }
 
+    /// Why [`Self::evolve_table_schema`] can never apply `plan` to the stored table, or
+    /// `None` when it can, or when that cannot be told now. Leaves the table as it is, so ask
+    /// before stopping the table for the change.
+    async fn schema_evolution_refusal(
+        &self,
+        _table_name: &str,
+        _source: &dyn AccelerationSource,
+        _plan: &arrow_tools::schema_evolution::WideningPlan,
+    ) -> Option<Box<dyn std::error::Error + Send + Sync>> {
+        None
+    }
+
     /// Check if the accelerator is initialized for a component
     fn is_initialized(&self, _source: &dyn AccelerationSource) -> bool {
         true

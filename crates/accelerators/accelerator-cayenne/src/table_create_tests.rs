@@ -1558,6 +1558,11 @@ async fn a_dataset_in_the_location_refuses_a_column_under_the_json_key_column_pr
         .evolve_table_schema(name, &source, &add_reserved)
         .await
         .expect_err("a column under the reserved prefix is refused");
+    let refusal = accelerator
+        .schema_evolution_refusal(name, &source, &add_reserved)
+        .await
+        .expect("the refusal is known before the table is stopped");
+    assert_eq!(refusal.to_string(), error.to_string());
     assert_eq!(
         error.to_string(),
         format!(

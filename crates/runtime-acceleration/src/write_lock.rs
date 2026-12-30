@@ -27,15 +27,24 @@ limitations under the License.
 //! each ordered by the accelerator's own write path, as they did before
 //! snapshots took the lock. An accelerator can then commit concurrent writes
 //! together instead of one at a time.
+//!
+//! The commit of a checkpoint holds a second guard ([`AcceleratorWriteLock::begin_checkpoint`]).
+//! A table that is replaced waits for that one alone, not for a direct write whose client
+//! may never end it.
 
 use std::sync::Arc;
 
 use tokio::sync::{
-    OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, RwLockWriteGuard, TryLockError,
+    Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, RwLockWriteGuard,
+    TryLockError,
 };
 
 #[derive(Debug, Default)]
-pub struct AcceleratorWriteLock(Arc<RwLock<()>>);
+pub struct AcceleratorWriteLock {
+    writes: Arc<RwLock<()>>,
+    /// Held while a checkpoint commits ([`Self::begin_checkpoint`]).
+    checkpoint: Arc<Mutex<()>>,
+}
 
 impl AcceleratorWriteLock {
     #[must_use]
@@ -45,12 +54,12 @@ impl AcceleratorWriteLock {
 
     /// Take the lock exclusively.
     pub async fn lock(&self) -> RwLockWriteGuard<'_, ()> {
-        self.0.write().await
+        self.writes.write().await
     }
 
     /// [`Self::lock`], as a guard that owns its share of the lock.
     pub async fn lock_owned(self: Arc<Self>) -> OwnedRwLockWriteGuard<()> {
-        Arc::clone(&self.0).write_owned().await
+        Arc::clone(&self.writes).write_owned().await
     }
 
     /// Take the lock exclusively if no one holds it.
@@ -59,11 +68,21 @@ impl AcceleratorWriteLock {
     ///
     /// Returns an error when another holder has it.
     pub fn try_lock(&self) -> Result<RwLockWriteGuard<'_, ()>, TryLockError> {
-        self.0.try_write()
+        self.writes.try_write()
     }
 
     /// Take the lock shared with other direct writes.
     pub async fn shared_owned(self: Arc<Self>) -> OwnedRwLockReadGuard<()> {
-        Arc::clone(&self.0).read_owned().await
+        Arc::clone(&self.writes).read_owned().await
+    }
+
+    /// The guard a checkpoint holds until it has committed.
+    pub async fn begin_checkpoint(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.checkpoint).lock_owned().await
+    }
+
+    /// Wait until no checkpoint is committing.
+    pub async fn checkpoint_ended(&self) {
+        drop(self.checkpoint.lock().await);
     }
 }
