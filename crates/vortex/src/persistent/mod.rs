@@ -5,6 +5,8 @@
 mod access_plan;
 mod cache;
 mod conjunct_evaluator;
+#[cfg(test)]
+mod decimal_round_trip;
 mod write_observer;
 pub use cache::CachedVortexMetadata;
 pub use cache::synthetic_object_meta;
