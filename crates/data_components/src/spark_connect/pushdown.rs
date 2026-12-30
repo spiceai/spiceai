@@ -79,9 +79,11 @@ pub(super) const UNFRAMED_WINDOW_FUNCTIONS: &[&str] =
 
 pub(super) fn function_support() -> FunctionSupport {
     FunctionSupportBuilder::new()
-        .scalar_call(Arc::new(|call: &ScalarFunction, _: Option<&DFSchema>| {
-            scalar_call_reads_the_same(call)
-        }))
+        .scalar_call(Arc::new(
+            |call: &ScalarFunction, scope: Option<&DFSchema>| {
+                scalar_call_reads_the_same(call, scope.unwrap_or_else(|| DFSchema::empty_ref()))
+            },
+        ))
         .aggregate_call(Arc::new(|call: &AggregateFunction| {
             AGGREGATE_FUNCTIONS.contains(&call.func.name())
         }))
@@ -99,7 +101,7 @@ pub(super) fn function_support() -> FunctionSupport {
         .build()
 }
 
-fn scalar_call_reads_the_same(call: &ScalarFunction) -> bool {
+fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema) -> bool {
     let name = call.func.name();
     let at_least = |arg: &Expr, low: i128| integer_literal(arg).is_some_and(|value| value >= low);
     SCALAR_FUNCTIONS.contains(&name)
@@ -109,6 +111,10 @@ fn scalar_call_reads_the_same(call: &ScalarFunction) -> bool {
             ("substr", [_, start, length]) => at_least(start, 1) && at_least(length, 0),
             // A negative count leaves characters out in Spice, and all of them in Spark.
             ("left" | "right", [_, count]) => at_least(count, 0),
+            // Spark takes `-0.0` and `0.0` for equal, and `DataFusion`'s `nullif` does not.
+            ("nullif", args) => args
+                .iter()
+                .all(|arg| arg.get_type(scope).is_ok_and(|t| !t.is_floating())),
             ("date_part", [part, _]) => is_one_of(part, DATE_PARTS),
             ("date_trunc", [unit, _]) => is_one_of(unit, DATE_TRUNC_UNITS),
             ("substr" | "left" | "right" | "date_part" | "date_trunc", _) => false,
@@ -130,6 +136,17 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema) -> bool {
                 && not_decimal(&binary.right)
                 && divides_without_error(&binary.right)
         }
+        Expr::BinaryExpr(binary)
+            if matches!(
+                binary.op,
+                Operator::Plus | Operator::Minus | Operator::Multiply
+            ) =>
+        {
+            match (binary.left.get_type(scope), binary.right.get_type(scope)) {
+                (Ok(left), Ok(right)) => keeps_decimal_scale(binary.op, &left, &right),
+                _ => false,
+            }
+        }
         Expr::Cast(cast) => cast_reads_the_same(cast, scope),
         Expr::TryCast(_) => false,
         Expr::Literal(value, _) => holds_whole_microseconds(value),
@@ -143,6 +160,55 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema) -> bool {
     }
 }
 
+/// Whether Spark keeps every digit of a sum, difference or product after the point. For a
+/// decimal result of more than 38 digits it drops them, down to six, and `DataFusion` does not.
+/// See `DecimalPrecisionTypeCoercion` and `DecimalType.adjustPrecisionScale` in Spark.
+fn keeps_decimal_scale(op: Operator, left: &DataType, right: &DataType) -> bool {
+    if !(left.is_decimal() || right.is_decimal()) || left.is_floating() || right.is_floating() {
+        return true;
+    }
+    let (Some((p1, s1)), Some((p2, s2))) = (decimal_digits(left), decimal_digits(right)) else {
+        return false;
+    };
+    let (whole, scale) = if op == Operator::Multiply {
+        (p1 - s1 + p2 - s2 + 1, s1 + s2)
+    } else {
+        ((p1 - s1).max(p2 - s2) + 1, s1.max(s2))
+    };
+    whole + scale <= 38 || (38 - whole).max(scale.min(6)) >= scale
+}
+
+/// The precision and scale of the decimal that holds every value of a number type.
+fn decimal_digits(data_type: &DataType) -> Option<(i16, i16)> {
+    match data_type {
+        DataType::Decimal128(precision, scale) if *scale >= 0 => {
+            Some((i16::from(*precision), i16::from(*scale)))
+        }
+        DataType::Int8 | DataType::UInt8 => Some((3, 0)),
+        DataType::Int16 | DataType::UInt16 => Some((5, 0)),
+        DataType::Int32 | DataType::UInt32 => Some((10, 0)),
+        DataType::Int64 | DataType::UInt64 => Some((20, 0)),
+        _ => None,
+    }
+}
+
+/// Whether every value of `from` is one of `to`. Unless `spark.sql.ansi.enabled` is set, Spark
+/// wraps an integer that does not fit, and answers NULL for a decimal.
+fn holds_every_value(to: &DataType, from: &DataType) -> bool {
+    if to.is_integer() {
+        let bits = |t: &DataType| t.primitive_width().unwrap_or(usize::MAX);
+        return if from.is_signed_integer() == to.is_signed_integer() {
+            bits(from) <= bits(to)
+        } else {
+            to.is_signed_integer() && bits(from) < bits(to)
+        };
+    }
+    match (decimal_digits(from), decimal_digits(to)) {
+        (Some((p1, s1)), Some((p2, s2))) => p1 - s1 <= p2 - s2,
+        _ => false,
+    }
+}
+
 /// Spark rounds a decimal average, and keeps at most 38 digits of it.
 fn averages_a_decimal(name: &str, args: &[Expr], scope: &DFSchema) -> bool {
     name == "avg"
@@ -153,18 +219,24 @@ fn averages_a_decimal(name: &str, args: &[Expr], scope: &DFSchema) -> bool {
 
 /// The casts Spark does as Spice does. Among the others, Spark writes floats, decimals and
 /// nested values as text in other forms, reads text with spaces around it as a number, counts
-/// timestamps in seconds as numbers, and has no timestamp finer or coarser than a microsecond.
+/// timestamps in seconds as numbers, has no timestamp finer or coarser than a microsecond, and
+/// starts a day in the time zone of its session.
 fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
     let Ok(from) = cast.expr.get_type(scope) else {
         return false;
     };
     let to = cast.field.data_type();
-    let whole = |scale: i8| scale >= 0;
+    let fits = || {
+        holds_every_value(to, &from)
+            || literal(&cast.expr).is_some_and(|value| value.cast_to(to).is_ok())
+    };
     match (&from, to) {
         (DataType::Null, _) => true,
         _ if from == *to => true,
         _ if is_string(&from) && is_string(to) => true,
-        (_, DataType::Date32) if is_string(&from) => string_literal(&cast.expr).is_some(),
+        (_, DataType::Date32) if is_string(&from) => {
+            string_literal(&cast.expr).is_some_and(|text| is_plain_date(&text))
+        }
         (_, DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _))
             if is_string(&from) =>
         {
@@ -175,16 +247,13 @@ fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
         (DataType::Boolean | DataType::Date32, _) if is_string(to) => true,
         (_, _) if from.is_integer() => {
             is_string(to)
-                || to.is_integer()
                 || to.is_floating()
-                || matches!(to, DataType::Decimal128(_, scale) if whole(*scale))
+                || (to.is_integer() || decimal_digits(to).is_some()) && fits()
         }
-        (DataType::Decimal128(_, from), DataType::Decimal128(_, to)) => whole(*from) && whole(*to),
+        (DataType::Decimal128(..), DataType::Decimal128(..)) => {
+            decimal_digits(&from).is_some() && decimal_digits(to).is_some() && fits()
+        }
         (DataType::Float32 | DataType::Decimal128(..), DataType::Float64)
-        | (
-            DataType::Date32,
-            DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _),
-        )
         | (DataType::Timestamp(..), DataType::Date32)
         | (
             DataType::Timestamp(TimeUnit::Microsecond, _),
@@ -192,6 +261,11 @@ fn cast_reads_the_same(cast: &Cast, scope: &DFSchema) -> bool {
         ) => true,
         _ => false,
     }
+}
+
+/// Spark reads a date up to the `T`; Spice first converts what follows to UTC.
+fn is_plain_date(text: &str) -> bool {
+    text.len() == 10 && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
 }
 
 /// Spark's timestamps end at the microsecond.
@@ -265,6 +339,7 @@ mod tests {
             Field::new("v", DataType::Int32, true),
             Field::new("s", DataType::Utf8, true),
             Field::new("d", DataType::Decimal128(10, 2), true),
+            Field::new("w", DataType::Decimal128(38, 10), true),
             Field::new("f", DataType::Float64, true),
             Field::new("dt", DataType::Date32, true),
             Field::new(
@@ -323,6 +398,15 @@ mod tests {
             "CAST(f AS DECIMAL(10,2))",
             "ts > CAST(ts AS TIMESTAMP(0))",
             "ts > CAST(ts AS TIMESTAMP(3))",
+            "w + w",
+            "w - w",
+            "w * d",
+            "dt = CAST('1970-01-01T00:30:00+01:00' AS DATE)",
+            "CAST(dt AS TIMESTAMP(6))",
+            "CAST(k AS SMALLINT)",
+            "CAST(k AS DECIMAL(9,0))",
+            "CAST(d AS DECIMAL(9,2))",
+            "nullif(f, 0.0)",
             "avg(d)",
             "avg(d) OVER (ORDER BY k)",
             "upper(initcap(s)) = 'X'",
@@ -354,6 +438,12 @@ mod tests {
                 "date_trunc('millisecond', ts)",
                 "date_trunc('millisecond', `ts`)",
             ),
+            ("d * (1 - d) = 0", "((`d` * (1 - `d`)) = 0)"),
+            ("d + d", "(`d` + `d`)"),
+            ("CAST(k AS BIGINT)", "CAST(`k` AS BIGINT)"),
+            ("CAST(5 AS SMALLINT)", "CAST(5 AS SMALLINT)"),
+            ("CAST(d AS DECIMAL(12,4))", "CAST(`d` AS DECIMAL(12,4))"),
+            ("nullif(k, v)", "nullif(`k`, `v`)"),
             ("avg(k)", "avg(`k`)"),
             ("sum(d)", "sum(`d`)"),
         ] {

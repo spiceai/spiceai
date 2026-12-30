@@ -154,6 +154,7 @@ steps:
   - query: SELECT v, grouping(v) AS g, count(*) AS n FROM e GROUP BY ROLLUP (v)
   - query: SELECT stddev(k) AS sd, sum(k) AS s FROM e WHERE id = 1
   - query: SELECT id, CAST(k AS VARCHAR) AS t, CAST(d AS DOUBLE PRECISION) AS dd FROM e
+  - query: SELECT id, CAST(dt AS TIMESTAMP) AS t FROM e
   - query: SELECT id, row_number() OVER (ORDER BY k NULLS LAST, id) AS n, lag(k) OVER (ORDER BY id) AS p, lead(k, 2) OVER (ORDER BY id) AS q FROM e
   - query: SELECT id, rank() OVER (ORDER BY v) AS r, dense_rank() OVER (ORDER BY v) AS d, ntile(2) OVER (ORDER BY id) AS t FROM e
   - query: SELECT id, sum(v) OVER (ORDER BY id) AS s, count(*) OVER (PARTITION BY v) AS n FROM e
@@ -185,6 +186,9 @@ steps:
     expect: { rows: [['1']] }
   - query: SELECT id FROM e WHERE CAST(k AS DECIMAL(10,-2)) = 0 ORDER BY id
     expect: { rows: [['1'], ['2'], ['3'], ['5']] }
+  # Spark keeps nine digits after the point in this sum.
+  - query: SELECT CAST(dec + dec AS VARCHAR) AS twice FROM scalars WHERE id = 1
+    expect: { rows: [['2469135780246913578024691356.0246913578']] }
   - query: SELECT CAST(ts AS BIGINT) AS us FROM scalars WHERE id = 1
     expect: { rows: [['1709296496123456']] }
   - query: SELECT id FROM scalars WHERE ts = TIMESTAMP '2024-03-01T12:34:56.123456Z' AND tsn = TIMESTAMP '2024-03-01T12:34:56.123456'
