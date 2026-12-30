@@ -1128,6 +1128,8 @@ async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
     table.insert_and_settle(&other).await;
     // Six files or more allow three groups of two.
     let writes = i64::try_from(files_that_qualify(&table.provider).max(6)).expect("write count");
+    // The maintenance a write asks for would merge the files so far.
+    let held = table.provider.hold_compaction().await;
     let mut expected = other.clone();
     for write in 0..writes {
         let ids: Vec<i64> = (0..ROWS_PER_KEY)
@@ -1144,6 +1146,7 @@ async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
     );
     let snapshot_before = table.provider.get_current_snapshot_id();
 
+    drop(held);
     table.settle().await;
 
     assert_eq!(
