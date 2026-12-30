@@ -30,7 +30,7 @@ use super::{InvalidAnalyzerSnafu, Result, UnsupportedSnafu};
 /// Tantivy's default limit on the dictionary terms a phrase prefix expands to.
 const MAX_PREFIX_EXPANSIONS: usize = 50;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Leaf {
     All,
     Term(usize),
@@ -95,6 +95,14 @@ impl Expr {
                 }
             }
         }
+    }
+
+    /// Whether `leaf` alone determines membership, irrespective of any score boost.
+    /// Leave every other leaf unknown and check both possible values of this one.
+    pub(super) fn equivalent_to(&self, leaf: Leaf) -> bool {
+        let when =
+            |has| self.matches(&|candidate| if candidate == leaf { has } else { Match::Maybe });
+        when(Match::Yes) == Match::Yes && when(Match::No) == Match::No
     }
 
     fn has_scoring_term(&self) -> bool {
@@ -366,13 +374,7 @@ impl Plan {
         {
             return None;
         }
-        let when = |has: Match| {
-            self.expr.matches(&|leaf| match leaf {
-                Leaf::Term(0) => has,
-                _ => Match::Maybe,
-            })
-        };
-        (when(Match::Yes) == Match::Yes && when(Match::No) == Match::No).then_some(0)
+        self.expr.equivalent_to(Leaf::Term(0)).then_some(0)
     }
 
     /// Per term id, whether the query names the term as a leaf, not only inside a phrase or

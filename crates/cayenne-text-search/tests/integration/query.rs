@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
-    Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
+    Error, FileVisibility, Hit, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
     TextSearchConfig, matches, plan_matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, RunHeader, Token, encode_run};
@@ -1616,6 +1616,28 @@ async fn queries_that_are_not_one_term_do_not_take_the_single_term_count() {
     }
 }
 
+async fn regex_plan(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    query: &str,
+) -> MatchPlan {
+    let mut request = SearchRequest::new(query, "Body", usize::MAX);
+    request.allow_regexes();
+    plan_matches(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("plan regex")
+    .expect("nonempty expression")
+}
+
 #[tokio::test]
 async fn regex_counts_read_postings_only_for_overlap_or_deletes() {
     use futures::TryStreamExt;
@@ -1656,20 +1678,7 @@ async fn regex_counts_read_postings_only_for_overlap_or_deletes() {
         files: &files,
         total_field_bytes: 0,
     };
-    let mut request = SearchRequest::new("Body:/.*tion/", "Body", usize::MAX);
-    request.allow_regexes();
-    let plan = plan_matches(
-        &store,
-        &headers(),
-        &runs,
-        &snapshot,
-        &mut analyzer(),
-        &request,
-        &TextSearchConfig::default(),
-    )
-    .await
-    .expect("plan regex")
-    .expect("nonempty expression");
+    let plan = regex_plan(&store, &runs, &snapshot, "Body:/.*tion/").await;
     let (count, remaining) = plan
         .split_dictionary_count(plan.files().map(str::to_owned).collect())
         .expect("split dictionary count");
@@ -1702,4 +1711,79 @@ async fn regex_counts_read_postings_only_for_overlap_or_deletes() {
                 .sum::<u64>(),
         expected
     );
+}
+
+#[tokio::test]
+async fn regex_counts_require_the_regex_alone_to_decide_membership() {
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+
+    let store = InMemory::new();
+    let (run, files) = single_file(&store, &["connection", "other", "connection"]).await;
+    let runs = [run];
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    // Unary + and a score boost preserve the two matching rows. A negation or
+    // optional regex next to * must still evaluate rows without the term.
+    let expected = [
+        ("+Body:/.*tion/", 2, vec![]),
+        ("(Body:/.*tion/)^2", 2, vec![]),
+        // Tantivy parses the unparenthesized boosted value as a literal.
+        ("Body:/.*tion/^2", 0, vec![]),
+        ("-Body:/.*tion/", 0, vec![1]),
+        ("Body:/.*tion/ OR *", 0, vec![0, 1, 2]),
+    ];
+    let mut actual = Vec::new();
+    for (query, _, _) in &expected {
+        let plan = regex_plan(&store, &runs, &snapshot, query).await;
+        let (count, remaining) = plan
+            .split_dictionary_count(plan.files().map(str::to_owned).collect())
+            .expect("split dictionary count");
+        let rows = plan
+            .stream(&store, &runs, remaining, Arc::new(|_| true), 1)
+            .map_ok(|file| file.rows)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("read remaining rows")
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        actual.push((*query, count, rows));
+    }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn regex_counts_reject_more_postings_than_physical_rows() {
+    let store = InMemory::new();
+    let mut bytes = build_run(&[("a", &["connection", "", ""])]);
+    // The last three header varints are posting count, ROWS size and
+    // POSITIONS size, each one byte in this fixture.
+    let end = usize::try_from(Header::byte_len(&bytes, bytes.len() as u64).expect("header size"))
+        .expect("header offset");
+    assert_eq!(bytes[end - 3], 1);
+    bytes[end - 3] = 4;
+    let run = upload(&store, "bad-count", bytes).await;
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 3,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    let plan = regex_plan(&store, &[run], &snapshot, "Body:/.*tion/").await;
+    assert!(matches!(
+        plan.split_dictionary_count(plan.files().map(str::to_owned).collect()),
+        Err(Error::Format {
+            source: cayenne_text_search::Error::InvalidRun {
+                reason: "invalid posting count"
+            }
+        })
+    ));
 }

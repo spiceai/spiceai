@@ -31,7 +31,7 @@ use roaring::RoaringBitmap;
 use snafu::{OptionExt, ResultExt, ensure};
 
 use super::headers::{LoadedBlocks, RunHeaderCache, RunIndex, RunTerm};
-use super::plan::{Expr, Leaf, Pattern, Plan};
+use super::plan::{Leaf, Pattern, Plan};
 use super::row_sets::{LeafRows, Universe};
 use super::{
     CancelledSnafu, FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result,
@@ -378,8 +378,8 @@ pub(super) async fn plan_reads(
     // A standalone regex has no global term limit, score or phrase offsets to resolve.
     // Drop each run's dictionary as soon as its matched listings are assigned.
     if scoring == Scoring::Unscored
-        && matches!(plan.expr, Expr::Leaf(Leaf::Expansion(0)))
         && regex.is_some()
+        && plan.expr.equivalent_to(Leaf::Expansion(0))
     {
         let mut requests = Vec::new();
         for (run_id, header, file_ids) in &headers {
