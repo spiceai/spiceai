@@ -2539,7 +2539,7 @@ impl Runtime {
         let task_history = tokio::spawn({
             let self_clone = Arc::clone(&self);
             async move {
-                if let Err(err) = self_clone.init_task_history().await {
+                if let Err(err) = Arc::clone(&self_clone).init_task_history().await {
                     tracing::warn!("Creating internal task history table: {err}");
                 }
                 // The table has no status before it is built, so readiness cannot wait for it by
