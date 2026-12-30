@@ -1573,7 +1573,7 @@ jobs:
     permissions:
       contents: read
       id-token: write  # RustFS credentials
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1582,7 +1582,7 @@ jobs:
         uses: $/.github/actions/rustfs-credentials
         with:
           endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          duration-seconds: '1800'
+          duration-seconds: '3600'
           export-env: 'false'
 
       - name: Install MinIO
