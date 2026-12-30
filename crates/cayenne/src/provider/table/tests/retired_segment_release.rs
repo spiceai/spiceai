@@ -673,7 +673,7 @@ async fn a_release_is_made_at_its_deadline_when_the_fence_is_never_free() {
 /// makes the next `try_read` fail, and then the guard is let go, so a waiting
 /// writer gets its turn, as it would between real captures.
 fn hold_fence_with_overlapping_reads(
-    fence: Arc<tokio::sync::RwLock<()>>,
+    fence: Arc<crate::lock_trace::TracedRwLock>,
     stop: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
