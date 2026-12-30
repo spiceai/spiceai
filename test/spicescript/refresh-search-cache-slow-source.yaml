@@ -3,8 +3,8 @@ duration: 41s
 description: >
   A refresh keeps its dataset out of the search results cache only while it
   publishes, not while it reads its source. The source takes half a second for
-  each row it returns, and is paused while each refresh reads it, so the read
-  cannot end. While a full refresh and an append refresh read, SQL still counts
+  each row it returns, and is paused once it shows each refresh's read running,
+  so the read has begun and cannot end. While a full refresh and an append refresh read, SQL still counts
   the rows from before the refresh, and a search cached before the refresh is
   still a HIT. Once the source runs again and SQL shows the refreshed row, that
   search is not a HIT, and in file mode its first read finds the row. The append
@@ -92,6 +92,9 @@ steps:
   # Meanwhile SQL counts the rows from before the refresh, and the cached search
   # is still served.
   - refresh: { dataset: replaced, wait: false }
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%slow_docs%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['1']] }
+    eventually: 30s
   - pause-source: src
   - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM replaced" }
     expect: { status: 200, body-contains: '"n":2' }
@@ -114,6 +117,9 @@ steps:
   # An append refresh is one write: it shows its rows once its input has ended,
   # so it leaves the cache alone while it reads the source as well.
   - refresh: { dataset: appended, wait: false }
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%slow_docs%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['1']] }
+    eventually: 30s
   - pause-source: src
   - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM appended" }
     expect: { status: 200, body-contains: '"n":2' }
@@ -135,6 +141,9 @@ steps:
 
   # The same append in memory mode.
   - refresh: { dataset: appended_mem, wait: false }
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%slow_docs%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['1']] }
+    eventually: 30s
   - pause-source: src
   - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM appended_mem" }
     expect: { status: 200, body-contains: '"n":2' }
