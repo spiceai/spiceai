@@ -39,8 +39,8 @@ use arrow::datatypes::{DataType as ArrowType, Schema};
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, CastKind, DataType, DateTimeField, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName,
-    ObjectNamePart, OrderByExpr, OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor,
-    Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    ObjectNamePart, OrderByExpr, OrderByKind, OrderBySort, Query, SelectItem, SetExpr, Statement,
+    TableFactor, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -1282,7 +1282,7 @@ fn unparenthesize(operand: &mut Box<SetExpr>) -> Result<(), String> {
 fn state_null_placement(terms: &mut [OrderByExpr]) {
     for term in terms {
         if term.options.nulls_first.is_none() {
-            term.options.nulls_first = Some(term.options.asc == Some(false));
+            term.options.nulls_first = Some(term.options.sort == Some(OrderBySort::Desc));
         }
     }
 }
@@ -1459,7 +1459,6 @@ fn cast(expr: Expr, data_type: DataType) -> Expr {
         kind: CastKind::Cast,
         expr: Box::new(expr),
         data_type,
-        array: false,
         format: None,
     }
 }
