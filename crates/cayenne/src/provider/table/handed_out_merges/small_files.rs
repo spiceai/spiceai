@@ -102,6 +102,8 @@ pub(super) struct PickedFiles {
     pub(super) names: Vec<String>,
     tier: Tier,
     bytes: u64,
+    /// The dataset's, as [`crate::stats::schema_identity`] names it.
+    schema: Option<u64>,
     picked_at: std::time::Instant,
 }
 
@@ -206,7 +208,11 @@ impl CayenneTableProvider {
         let mut left_out: HashSet<String> = HashSet::new();
         {
             let mut handed_out = self.handed_out_merges.lock();
-            handed_out.keep_listed(&files);
+            // Its pick does not wait for the others', so a claim may be newer than
+            // its listing.
+            if picker != Picker::WriterAlone {
+                handed_out.keep_listed(&files);
+            }
             left_out.extend(handed_out.small_files.held.lock().iter().cloned());
             if picker == Picker::OtherInstance {
                 left_out.extend(handed_out.writers.files.iter().cloned());
@@ -305,18 +311,20 @@ impl CayenneTableProvider {
                 size: u64::try_from(row.file_size_bytes).unwrap_or(0),
             });
         }
+        let schema = crate::stats::schema_identity(&self.table_schema());
         let inputs = PickedFiles {
             snapshot_id: chosen.snapshot_id.clone(),
             names: held.names.clone(),
             tier: candidate.tier,
             bytes: candidate.total_bytes,
+            schema,
             picked_at: std::time::Instant::now(),
         };
         let merge = HandedOutMerge::of_current_files(
             uuid::Uuid::now_v7().to_string(),
             chosen.snapshot_id.clone(),
             files,
-            crate::stats::schema_identity(&self.table_schema()),
+            schema,
         );
         Ok(Ok(ChosenFiles {
             merge,
@@ -601,7 +609,9 @@ impl CayenneTableProvider {
         else {
             return refused("it is not the merge that was handed out".to_string());
         };
-        if self.get_current_snapshot_id() != picked.snapshot_id {
+        if self.get_current_snapshot_id() != picked.snapshot_id
+            || crate::stats::schema_identity(&self.table_schema()) != picked.schema
+        {
             return Ok(MergeCommitOutcome::Overtaken);
         }
         // Writers do not wait for the store's answers about the files.

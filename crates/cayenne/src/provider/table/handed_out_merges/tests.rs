@@ -44,7 +44,7 @@ use crate::provider::maintenance_metrics::recorded_compactions;
 use crate::provider::partition_key::PartitionKeyField;
 use crate::provider::table::CayenneTableProviderBuilder;
 use crate::provider::uncommitted_files::WrittenFileRecord;
-use crate::provider::{StagedBatchId, StagedCommit};
+use crate::provider::{StagedBatch, StagedBatchId, StagedCommit};
 
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 
@@ -2087,6 +2087,19 @@ impl Trio {
     /// One batch of ten rows, staged by the two other instances in turn and
     /// committed by the writer.
     async fn append(&mut self) {
+        let staged = self.stage().await;
+        assert_eq!(
+            self.writer
+                .table
+                .commit_staged_files(staged)
+                .await
+                .expect("commit the batch"),
+            StagedCommit::Committed { rows: 10 }
+        );
+    }
+
+    /// The next batch, which the writer has yet to commit.
+    async fn stage(&mut self) -> StagedBatch {
         let batch = self.next_batch;
         self.next_batch += 1;
         let first = i64::try_from(batch).expect("few batches") * 10;
@@ -2115,15 +2128,8 @@ impl Trio {
             )
             .await
             .expect("stage the batch");
-        assert_eq!(
-            self.writer
-                .table
-                .commit_staged_files(staged)
-                .await
-                .expect("commit the batch"),
-            StagedCommit::Committed { rows: 10 }
-        );
         self.expected.extend(ids.into_iter().zip(values));
+        staged
     }
 
     /// A merge of every small file that is free.
@@ -2887,6 +2893,106 @@ async fn the_writer_takes_back_small_files_that_were_not_returned_in_time() {
             CompactionOutcome::AbortedConcurrentChange,
         ]
     );
+}
+
+/// The first instance can ask while the writer's own pass, which nobody else
+/// merged beside when it began, has listed the files. Files committed since are
+/// not in that listing, and the claim on them holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_listed_the_files_earlier_leaves_a_newer_claim_alone() {
+    let mut trio = Trio::with_batches("small_files_older_listing", 4).await;
+    let listed = trio.files().await;
+    let mut staged = Vec::new();
+    for _ in 0..4 {
+        staged.push(trio.stage().await);
+    }
+    let table = Arc::clone(&trio.writer.table);
+    let taken = Arc::new(parking_lot::Mutex::new(None));
+    *table.test_after_small_file_list_hook.lock() = Some(Box::new({
+        let table = Arc::clone(&table);
+        let taken = Arc::clone(&taken);
+        move || {
+            Box::pin(async move {
+                for batch in staged {
+                    table
+                        .commit_staged_files(batch)
+                        .await
+                        .expect("commit a batch");
+                }
+                *taken.lock() = table
+                    .hand_out_merge(None, true, true)
+                    .await
+                    .expect("hand out");
+            })
+        }
+    }));
+    table
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the writer's pass");
+    let merge = taken.lock().take().expect("a merge is due");
+    let inputs = input_names(&merge);
+    assert!(!inputs.is_subset(&listed), "it reads files committed since");
+    assert!(
+        table.handed_out_merges.lock().assigned[&merge.id]
+            .claim
+            .is_some(),
+        "its files are still held"
+    );
+    let merged = trio.merge(0, &merge).await;
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+    trio.assert_rows().await;
+}
+
+/// A change of the dataset's schema overtakes a merge, whether the instance read
+/// the files before it or after: the merge failed on neither side, and its files
+/// are free for the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_change_overtakes_a_merge() {
+    for (name, merged_before) in [
+        ("small_files_schema_after", true),
+        ("small_files_schema_before", false),
+    ] {
+        let trio = Trio::with_batches(name, 4).await;
+        let table = &trio.writer.table;
+        let merge = trio.hand_out().await.expect("a merge is due");
+        let before = if merged_before {
+            Some(trio.merge(0, &merge).await)
+        } else {
+            None
+        };
+        let mut fields: Vec<Field> = keyless_schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        fields.push(Field::new("added", DataType::Int64, true));
+        let change = arrow_tools::schema_evolution::classify(
+            &table.table_schema(),
+            &Schema::new(fields),
+            &arrow_tools::schema_evolution::EvolutionContext {
+                constraint_columns: &[],
+            },
+        );
+        let arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) = change else {
+            panic!("a column more widens the schema");
+        };
+        table
+            .evolve_schema_live(&plan)
+            .await
+            .expect("add a column to the live table");
+        let merged = match before {
+            Some(merged) => merged,
+            None => trio.merge(0, &merge).await,
+        };
+        let files = trio.files().await;
+        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Overtaken);
+        assert_eq!(trio.files().await, files);
+        assert!(
+            trio.hand_out().await.is_some(),
+            "its files can be handed out again"
+        );
+    }
 }
 
 /// A merge that is not the one handed out, or whose files or rows are not what
