@@ -109,6 +109,8 @@ struct Shape {
     picks_two: bool,
     /// Maintains [`count_and_sum_spec`], current once the seed is written.
     aggregate: bool,
+    /// Has a secondary index on its key, which upserts validate through.
+    indexed: bool,
     /// Its catalog uploads each record as an object of its own before the
     /// head that names it, retrying a failed upload twice.
     spills_records: bool,
@@ -296,6 +298,11 @@ impl Placed {
         let provider = Self::builder(&bucket, &data_url, Arc::new(catalog), &ctx)
             .with_maintained_aggregates(if shape.aggregate {
                 vec![count_and_sum_spec()]
+            } else {
+                Vec::new()
+            })
+            .with_secondary_indexes(if shape.indexed {
+                vec![vec!["id".to_string()]]
             } else {
                 Vec::new()
             })
@@ -1833,6 +1840,77 @@ async fn scans_and_upserts_finish_while_a_keyed_pass_commits_in_place() {
     reads_the_same_until_folded(&placed, &expected(&[5, 6, 106])).await;
 }
 
+/// Upserts `id` with no keyset cached, so the key index must answer. Returns the
+/// batches it answered.
+async fn upsert_through_index(provider: &CayenneTableProvider, id: i64, v: i64) -> u64 {
+    *provider.pk_keyset_cache.lock() = None;
+    let before = provider.indexed_upsert_batches();
+    upsert_row(provider, id, v).await;
+    provider.indexed_upsert_batches() - before
+}
+
+/// Upserts that validate through the key index find every stored key while a
+/// keyed table's pass replaces files in place: before its record is sent,
+/// between its commit and its publish, and once the files it wrote are current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn indexed_upserts_find_every_key_while_a_keyed_pass_commits_in_place() {
+    let shape = Shape {
+        picks_two: true,
+        indexed: true,
+        ..Shape::default()
+    };
+    let placed = Placed::seeded_with("keyed_in_place_indexed", shape).await;
+    let provider = &placed.provider;
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    let new_key = SEEDED_WRITES * ROWS_PER_WRITE;
+
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    // A key of each seeded file, so the picked files hold two of them.
+    let upsert_each_file = |offset: i64| -> TestPostCaptureHook {
+        let racer = provider.clone_for_write();
+        let seen = seen_tx.clone();
+        Box::new(move || {
+            Box::pin(async move {
+                let mut answered = 0;
+                for file in 0..SEEDED_WRITES {
+                    let id = file * ROWS_PER_WRITE + offset;
+                    answered += upsert_through_index(&racer, id, -id).await;
+                }
+                let _ = seen.send((answered, sorted_rows(&racer).await));
+            })
+        })
+    };
+    *provider.test_in_place_before_buffer_hook.lock() = Some(upsert_each_file(6));
+    *provider.test_in_place_committed_hook.lock() = Some(upsert_each_file(7));
+    let source = provider.get_current_snapshot_id();
+    assert!(small_file_pass(provider, |_| Box::pin(async {})).await);
+    assert_eq!(provider.get_current_snapshot_id(), source, "in place");
+
+    let mut supersede = |offset: i64| {
+        for file in 0..SEEDED_WRITES {
+            let id = file * ROWS_PER_WRITE + offset;
+            expected[usize::try_from(id).expect("fits")].1 = -id;
+        }
+        expected.clone()
+    };
+    let (answered, read) = seen_rx.try_recv().expect("upserts before the commit");
+    assert_eq!(read, supersede(6), "before the record is sent");
+    assert_eq!(answered, 3, "the index answered before the record is sent");
+    let (_, read) = seen_rx.try_recv().expect("upserts after the commit");
+    assert_eq!(read, supersede(7), "between the commit and the publish");
+
+    let mut answered = 0;
+    for file in 0..SEEDED_WRITES {
+        let id = file * ROWS_PER_WRITE + 8;
+        answered += upsert_through_index(provider, id, -id).await;
+    }
+    answered += upsert_through_index(provider, new_key, -new_key).await;
+    assert_eq!(answered, 4, "the index covers the files the pass wrote");
+    let mut expected = supersede(8);
+    expected.push((new_key, -new_key));
+    reads_the_same_until_folded(&placed, &expected).await;
+}
+
 /// `provider`'s object-native catalog.
 fn native(provider: &CayenneTableProvider) -> &ObjectNativeCatalog {
     provider
@@ -2759,6 +2837,7 @@ async fn datalake_move_with_a_late_write(name: &'static str, late: LateWrite) {
             inline: matches!(late, LateWrite::Inline),
             picks_two: false,
             aggregate: false,
+            indexed: false,
             spills_records: false,
         },
     )
@@ -2852,6 +2931,7 @@ async fn a_move_to_the_datalake_lands_over_a_protected_snapshot_it_read() {
             inline: false,
             picks_two: false,
             aggregate: false,
+            indexed: false,
             spills_records: false,
         },
     )
@@ -3553,6 +3633,56 @@ async fn a_replaced_provider_commits_no_maintenance() {
     );
     assert_eq!(rows_now, expected, "the rows the replacement serves");
     assert_eq!(rows_after_reopen, expected, "the rows after a reopen");
+}
+
+/// As above, for a rewrite that has read its rows when the take-over closes the
+/// provider's maintenance, so its commit is what the catalog refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_that_a_take_over_overtakes_commits_nothing() {
+    let placed = Arc::new(Placed::seeded("overtaken_rewrite_commits_nothing").await);
+    let (opened, mut replacement) = tokio::sync::oneshot::channel();
+    let overtaking = Arc::clone(&placed);
+    *placed.provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            // Unlike a reload, it does not wait for the rewrite to end.
+            let ctx = SessionContext::new();
+            let replacement = Placed::builder(
+                &overtaking.bucket,
+                &overtaking.data_url,
+                Arc::clone(&overtaking.provider.catalog),
+                &ctx,
+            )
+            .with_snapshot_dir_pins(overtaking.provider.snapshot_dir_pins())
+            .open(overtaking.name)
+            .await
+            .expect("open the replacement over the pins");
+            let snapshot = replacement.get_current_snapshot_id();
+            let _ = opened.send((replacement, snapshot));
+        })
+    }));
+    let rewritten = tokio::time::timeout(
+        Duration::from_secs(60),
+        placed.provider.force_full_compaction(),
+    )
+    .await
+    .expect("the overtaken rewrite ends");
+    let (replacement, snapshot_before) = replacement
+        .try_recv()
+        .expect("the rewrite reached its commit");
+    let error = rewritten.expect_err("the catalog refuses the rewrite's commit");
+    assert!(
+        error.to_string().contains(&format!(
+            "Table '{}' was reloaded while this change ran, so the change was not committed",
+            placed.name
+        )),
+        "{error}"
+    );
+    let expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    assert_eq!(sorted_rows(&replacement).await, expected, "the replacement");
+    replacement.quiesce().await;
+    let reopened = placed.reopen().await;
+    assert_eq!(reopened.get_current_snapshot_id(), snapshot_before);
+    assert_eq!(sorted_rows(&reopened).await, expected, "after a reopen");
 }
 
 /// A table without a primary key in `dir`, whose catalog is a `SQLite` file
