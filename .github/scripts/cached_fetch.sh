@@ -9,7 +9,8 @@
 #      self-hosted Macs). No retry: it is a local read.
 #   2. CI_CACHE_URL, the `ci-cache` bucket of the CI object store, read anonymously over
 #      HTTP as <CI_CACHE_URL>/sha256/<sha256>. CI_CACHE_ATTEMPTS tries (default 2, one
-#      retry), and a 404 is a miss, not retried.
+#      retry), and a 404 or a 403 is a miss, not retried. S3 answers 403 for an object that
+#      does not exist when the reader may not list the bucket, as an anonymous one may not.
 #   3. The source URLs, tried in order. CI_SOURCE_ATTEMPTS tries (default 4, three
 #      retries), retrying only the URLs that failed with an error of the network or the
 #      server (408, 429, 5xx, or a status above 599, which no standard defines and so
@@ -32,9 +33,9 @@
 # pin then needs a larger bound: a caller must not fetch the same file some other way that
 # has no bound.
 #
-# The bucket fills itself. When it answered that it lacks the file (404), or held the wrong
-# bytes, the verified download from the source is written back to it so the next job reads
-# it there. The CI object store accepts writes only with OIDC credentials, so the write is
+# The bucket fills itself. When it answered 404 or 403, or held the wrong bytes, the
+# verified download from the source is written back to it so the next job reads it there.
+# The CI object store accepts writes only with OIDC credentials, so the write is
 # signed (AWS SigV4, over the pinned SHA-256 of the body) with temporary credentials that
 # rustfs_credentials.sh gets for this job's GitHub OIDC token. Signing needs curl 7.87 or
 # later: an older curl leaves the session token and the body's hash out of the signature,
@@ -43,8 +44,8 @@
 # as does a run with CI_CACHE_READ_ONLY=true (a CI AWS role job off trunk and the trunk
 # merge queue).
 # A write that fails is a warning, never a failed job. Nothing is written when the bucket
-# could not be reached or refused the read: it would refuse or stall the write too. The
-# credentials never leave this script's process and are never printed.
+# could not be reached: the write would stall too. The credentials never leave this script's
+# process and are never printed.
 #
 # Usage: bash .github/scripts/cached_fetch.sh SHA256 DEST URL [URL...]
 # CI_SOURCE_DELAY_SECONDS (default 5, doubled after each failed attempt) and
@@ -180,8 +181,8 @@ fetch() {
 }
 
 # 2. The CI object store. cache_state records why the read ended without a verified copy:
-# `missing` (404) or `wrong` (the bytes did not match) mean the verified download from the
-# source should be written back.
+# `missing` (404, or 403 to a reader that may not list the bucket) or `wrong` (the bytes did
+# not match) mean the verified download from the source should be written back.
 cache_state=''
 if [ -n "${CI_CACHE_URL:-}" ]; then
   url="${CI_CACHE_URL%/}/sha256/$sha256"
@@ -201,8 +202,8 @@ if [ -n "${CI_CACHE_URL:-}" ]; then
       cache_state=wrong
       break
     fi
-    if [ "$status" -eq 22 ] && [ "$code" = 404 ]; then
-      echo "$name is not in the CI cache yet; downloading it from the source."
+    if [ "$status" -eq 22 ] && [[ "$code" =~ ^40[34]$ ]]; then
+      echo "$name is not in the CI cache (HTTP $code); downloading it from the source."
       cache_state=missing
       break
     fi
