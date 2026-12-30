@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -37,6 +39,7 @@ use futures::TryStreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
 use object_store::path::Path;
+use parking_lot::RwLock;
 use tracing::Instrument;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
@@ -53,8 +56,11 @@ use vortex::expr::Expression;
 use vortex::expr::col;
 use vortex::expr::pack;
 use vortex::expr::root;
+use vortex::expr::stats::StatsSessionExt;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
+use vortex::functions::between::Between;
+use vortex::functions::between::find_between;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::VortexReadAt;
 use vortex::layout::LayoutReader;
@@ -64,6 +70,7 @@ use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::mask::Mask;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
+use vortex::scalar_fn::ScalarFnVTable;
 use vortex::scalar_fn::builtin::boolean::Boolean;
 use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::session::VortexSession;
@@ -92,6 +99,63 @@ use crate::persistent::proven_true::ProvenTrue;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::segment_cache::SharedSegmentCache;
 use crate::persistent::stream::PrunableStream;
+
+/// The bound filter trees of one filtered source, shared by its clones: one per
+/// distinct predicate and file type.
+///
+/// Vortex keys its statistics rewrites and layout caches by the identity of the
+/// bound tree, so they hit only when the opens of a scan hand it the same tree.
+#[derive(Default)]
+pub(super) struct BoundFilters {
+    entries: RwLock<FilterEntries>,
+}
+
+#[derive(Default)]
+struct FilterEntries {
+    bindings: HashMap<(Expression, DType), BoundExpression>,
+    oldest_first: VecDeque<(Expression, DType)>,
+}
+
+impl BoundFilters {
+    /// A dynamic filter can change between opens and each snapshot is its own
+    /// entry, so the oldest entry goes once this many are held. An open that
+    /// still wants a dropped entry binds a new tree.
+    const CAPACITY: usize = 64;
+
+    fn bind(
+        &self,
+        predicate: Expression,
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> VortexResult<BoundExpression> {
+        let key = (predicate, dtype.clone());
+        if let Some(bound) = self.entries.read().bindings.get(&key) {
+            return Ok(bound.clone());
+        }
+
+        // Bound outside the lock. When opens race, all of them take the tree
+        // that reached the map first.
+        let mut bound = key.0.bind(dtype)?;
+        // The scan merges range pairs into `between` and makes a new tree when it
+        // finds one. Merged here, it finds none and keeps this tree.
+        if session.stats().has_rewrite_for(Between.id()) {
+            bound = find_between(bound)?;
+        }
+
+        let mut entries = self.entries.write();
+        if let Some(first) = entries.bindings.get(&key) {
+            return Ok(first.clone());
+        }
+        if entries.oldest_first.len() == Self::CAPACITY
+            && let Some(oldest) = entries.oldest_first.pop_front()
+        {
+            entries.bindings.remove(&oldest);
+        }
+        entries.oldest_first.push_back(key.clone());
+        entries.bindings.insert(key, bound.clone());
+        Ok(bound)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct VortexOpener {
@@ -125,6 +189,8 @@ pub(crate) struct VortexOpener {
     /// To save on the overhead of reparsing `FlatBuffers` and rebuilding the layout tree, we cache
     /// a file reader the first time we read a file.
     pub layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
+    /// Shared bound filter trees, so every partition hands a file the same tree.
+    pub(super) bound_filters: Arc<BoundFilters>,
     /// Shared full-file natural split ranges keyed by file path.
     pub natural_split_ranges: Arc<DashMap<Path, Arc<NaturalSplits>>>,
     /// Whether the query has output ordering specified
@@ -186,6 +252,7 @@ impl FileOpener for VortexOpener {
         let batch_size = self.batch_size;
         let limit = self.limit;
         let layout_reader = Arc::clone(&self.layout_readers);
+        let bound_filters = Arc::clone(&self.bound_filters);
         let natural_split_ranges = Arc::clone(&self.natural_split_ranges);
         let has_output_ordering = self.has_output_ordering;
         let scan_concurrency = self.scan_concurrency;
@@ -573,18 +640,14 @@ impl FileOpener for VortexOpener {
                         };
                     }
                     match make_vortex_predicate(expr_convertor.as_ref(), &pushed, &this_file_schema) {
-                        Ok(predicate) => predicate.map(Ok),
+                        Ok(predicate) => predicate.map(|predicate| {
+                            bound_filters.bind(predicate, vxf.dtype(), &session)
+                                .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file's type: {e}"))
+                        }),
                         Err(err) => Some(Err(err)),
                     }
                 })
                 .transpose()?;
-            // The scan takes the filter bound to the file's type; a point read splits
-            // and optimizes the unbound filter before binding each conjunct.
-            let bound_filter = filter
-                .as_ref()
-                .map(|predicate| predicate.bind(vxf.dtype()))
-                .transpose()
-                .map_err(|e| exec_datafusion_err!("Failed to bind the Vortex filter to the file's type: {e}"))?;
 
             // A point read needs the whole filter in Vortex form and no row selection: a
             // planning-time or runtime access plan (deleted rows, say) is applied by the
@@ -614,7 +677,6 @@ impl FileOpener for VortexOpener {
                 )
                 .map_err(|e| exec_datafusion_err!("Failed to create Vortex point read: {e}"))?
             } else {
-                let filter = bound_filter;
                 let (row_range, splits) = if let Some(byte_range) = byte_range {
                     let splits = natural_split_ranges_for_file(&natural_split_ranges, &file, || {
                         ScanBuilder::new(session.clone(), Arc::clone(&layout_reader))
@@ -681,7 +743,7 @@ impl FileOpener for VortexOpener {
                     layout_reader
                 };
                 #[cfg(test)]
-                tests::record_scan_built();
+                tests::record_scan_built(filter.as_ref());
 
                 let mut scan_builder = ScanBuilder::new(session.clone(), layout_reader);
 
@@ -986,13 +1048,12 @@ fn point_read_stream(
     reader: Arc<dyn LayoutReader>,
     session: VortexSession,
     ranges: Vec<Range<u64>>,
-    filter: &Expression,
+    filter: &BoundExpression,
     projection: &Expression,
     target: Field,
 ) -> VortexResult<BoxStream<'static, VortexResult<RecordBatch>>> {
     let dtype = reader.dtype();
-    let conjuncts: Arc<[BoundExpression]> =
-        bound_conjuncts(&filter.bind(dtype)?.optimize_recursive()?).into();
+    let conjuncts: Arc<[BoundExpression]> = bound_conjuncts(&filter.optimize_recursive()?).into();
     // A projection of every field in file order is the root itself. The struct
     // reader rewrites a projection against its own expansion of the root before
     // partitioning it by field; handed `root()`, it has nothing to rewrite.
@@ -1275,6 +1336,7 @@ mod tests {
     use vortex::array::arrays::VarBinArray;
     use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
+    use vortex::expr::ExactBoundExpr;
     use vortex::file::WriteOptionsSessionExt;
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
@@ -1445,11 +1507,13 @@ mod tests {
         /// rather than global because tests run in parallel, and each
         /// `#[tokio::test]` polls its opener on its own thread.
         static SCANS_BUILT: Cell<usize> = const { Cell::new(0) };
+        static LAST_SCAN_FILTER: Cell<Option<ExactBoundExpr>> = const { Cell::new(None) };
     }
 
     /// Called from `VortexOpener::open` immediately before a scan is built.
-    pub(super) fn record_scan_built() {
+    pub(super) fn record_scan_built(filter: Option<&BoundExpression>) {
         SCANS_BUILT.with(|built| built.set(built.get() + 1));
+        LAST_SCAN_FILTER.set(filter.cloned().map(ExactBoundExpr));
     }
 
     thread_local! {
@@ -1492,6 +1556,7 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             metrics_registry,
             layout_readers: Default::default(),
+            bound_filters: Arc::default(),
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
@@ -1504,6 +1569,203 @@ mod tests {
             key_column: None,
             proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
+    }
+
+    #[tokio::test]
+    async fn scan_filter_identity_across_splits_files_and_dynamic_updates() -> anyhow::Result<()> {
+        use crate::VortexSource;
+        use datafusion::arrow::datatypes::Int32Type;
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_datasource::file::FileSource;
+        use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+        use datafusion_execution::object_store::ObjectStoreUrl;
+
+        const ROWS: i32 = 262_144;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(
+            ("OrderId", Int32, (0..ROWS).collect::<Vec<_>>()),
+            (
+                "Payload",
+                Utf8,
+                (0..ROWS)
+                    .map(|id| format!("payload-{id}"))
+                    .collect::<Vec<_>>()
+            )
+        )?;
+        let size = write_arrow_to_vortex(Arc::clone(&store), "first.vortex", batch.clone()).await?;
+        let mut files = byte_splits("first.vortex", size, 2);
+        let size =
+            write_arrow_to_vortex(Arc::clone(&store), "second.vortex", batch.clone()).await?;
+        files.push(PartitionedFile::new("second.vortex", size));
+        let size = write_arrow_to_vortex(Arc::clone(&store), "narrow.vortex", batch.project(&[0])?)
+            .await?;
+        files.push(PartitionedFile::new("narrow.vortex", size));
+
+        let predicate = |limit| {
+            let id = ident("OrderId");
+            // The file's statistics prove neither bound of the range pair, so both
+            // reach the scan, which merges such a pair into a `between`.
+            logical2physical(
+                &id.clone()
+                    .lt(lit(limit))
+                    .or(id.clone().eq(lit(ROWS - 2)))
+                    .and(id.clone().gt_eq(lit(1)))
+                    .and(id.lt(lit(ROWS - 1))),
+                &batch.schema(),
+            )
+        };
+        let dynamic = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(df_expr::Column::new("OrderId", 0))],
+            predicate(3),
+        ));
+        let base = VortexSource::new(TableSchema::from(batch.schema()), SESSION.clone());
+        let plan = |filter: PhysicalExprRef| -> DFResult<_> {
+            let source = base
+                .try_pushdown_filters(vec![filter], &ConfigOptions::default())?
+                .updated_node
+                .expect("pushing the filter should update the source")
+                .with_batch_size(8192);
+            let mut config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::parse("memory:///")?, source);
+            for file in &files {
+                config = config.with_file(file.clone());
+            }
+            Ok(config.build())
+        };
+        let scan = plan(Arc::clone(&dynamic) as PhysicalExprRef)?;
+        let other_scan = plan(predicate(3))?;
+        let mut filters = Vec::new();
+        for (config, partition, update, expected) in [
+            (&scan, 0, None, &[1, 2][..]),
+            (&scan, 1, None, &[ROWS - 2]),
+            (&scan, 2, None, &[1, 2, ROWS - 2]),
+            (&scan, 3, None, &[1, 2, ROWS - 2]),
+            (&scan, 2, Some(2), &[1, ROWS - 2]),
+            (&other_scan, 2, None, &[1, 2, ROWS - 2]),
+        ] {
+            if let Some(limit) = update {
+                dynamic.update(predicate(limit))?;
+            }
+            let mut stream = config
+                .file_source
+                .create_file_opener(Arc::clone(&store), config, partition)?
+                .open(files[partition].clone())?
+                .await?;
+            filters.push(LAST_SCAN_FILTER.take().expect("a filtered scan was built"));
+            let mut ids = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                ids.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+        for filter in &filters {
+            assert!(filter.0.contains::<Between>()?, "the range pair is merged");
+            assert_eq!(
+                ExactBoundExpr(find_between(filter.0.clone())?),
+                *filter,
+                "the scan's range merge must keep the tree"
+            );
+        }
+        assert_eq!(filters[0], filters[1], "byte ranges must share a tree");
+        assert_eq!(filters[0], filters[2], "equal file types must share a tree");
+        assert_ne!(
+            filters[2], filters[3],
+            "a file of another type needs its own tree"
+        );
+        for (path, own, other) in [
+            ("second.vortex", &filters[2], &filters[3]),
+            ("narrow.vortex", &filters[3], &filters[2]),
+        ] {
+            let file = SESSION
+                .open_options()
+                .open_object_store(&store, Path::parse(path)?)
+                .await?;
+            assert!(
+                own.0.is_root_bound_to(file.dtype()),
+                "{path} is scanned with a tree bound to its own type"
+            );
+            assert!(
+                !other.0.is_root_bound_to(file.dtype()),
+                "{path} has a type of its own"
+            );
+        }
+        assert_ne!(
+            filters[2], filters[4],
+            "a changed snapshot needs a new tree"
+        );
+        assert_ne!(filters[2], filters[5], "separate scans own their bindings");
+        Ok(())
+    }
+
+    #[test]
+    fn bound_filters_share_a_tree_between_racing_opens_and_drop_the_oldest() -> anyhow::Result<()> {
+        use std::sync::Barrier;
+        use vortex::dtype::PType;
+        use vortex::dtype::StructFields;
+
+        const RACING_OPENS: usize = 8;
+        const RACE_ROUNDS: usize = 200;
+        let dtype = DType::Struct(
+            StructFields::new(
+                ["a"].into(),
+                vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        let bind = |filters: &BoundFilters, bound: usize| -> anyhow::Result<ExactBoundExpr> {
+            let predicate = vortex::expr::gt(
+                vortex::expr::col("a"),
+                vortex::expr::lit(i32::try_from(bound)?),
+            );
+            Ok(ExactBoundExpr(filters.bind(predicate, &dtype, &SESSION)?))
+        };
+
+        // A fresh store per round, so every round starts with all opens missing.
+        let race = || -> anyhow::Result<(BoundFilters, ExactBoundExpr)> {
+            let filters = BoundFilters::default();
+            let barrier = Barrier::new(RACING_OPENS);
+            let mut raced = std::thread::scope(|scope| {
+                let opens: Vec<_> = (0..RACING_OPENS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            bind(&filters, 0)
+                        })
+                    })
+                    .collect();
+                opens
+                    .into_iter()
+                    .map(|open| open.join().expect("the binding thread should not panic"))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })?;
+            let first = raced.pop().expect("every open returns a tree");
+            for tree in &raced {
+                assert_eq!(*tree, first, "racing opens must end with one tree");
+            }
+            Ok((filters, first))
+        };
+        for _ in 1..RACE_ROUNDS {
+            race()?;
+        }
+        let (filters, first) = race()?;
+        let bind = |bound: usize| bind(&filters, bound);
+
+        for bound in 1..BoundFilters::CAPACITY {
+            bind(bound)?;
+        }
+        assert_eq!(bind(0)?, first, "a full store still holds its oldest entry");
+        bind(BoundFilters::CAPACITY)?;
+        assert_eq!(
+            filters.entries.read().bindings.len(),
+            BoundFilters::CAPACITY
+        );
+        assert_ne!(bind(0)?, first, "one entry past capacity drops the oldest");
+        assert_eq!(
+            filters.entries.read().bindings.len(),
+            BoundFilters::CAPACITY
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -2636,6 +2898,7 @@ mod tests {
             scan_metrics: scan_metrics.clone(),
             metrics_registry: Arc::<DefaultMetricsRegistry>::clone(&metrics_registry),
             layout_readers: Default::default(),
+            bound_filters: Arc::default(),
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
@@ -2718,6 +2981,7 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             metrics_registry,
             layout_readers: Default::default(),
+            bound_filters: Arc::default(),
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
@@ -2874,6 +3138,7 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             metrics_registry,
             layout_readers: Default::default(),
+            bound_filters: Arc::default(),
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
@@ -2937,6 +3202,7 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             metrics_registry,
             layout_readers: Default::default(),
+            bound_filters: Arc::default(),
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
@@ -3174,6 +3440,7 @@ mod tests {
             scan_metrics: ScanMetrics::new(metrics_registry.as_ref()),
             metrics_registry,
             layout_readers: Default::default(),
+            bound_filters: Arc::default(),
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),

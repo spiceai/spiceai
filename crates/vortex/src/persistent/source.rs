@@ -48,6 +48,7 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 
 use super::VortexRuntimeAccessPlanProvider;
+use super::opener::BoundFilters;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use super::opener::contains_dynamic_filter;
@@ -88,6 +89,8 @@ pub struct VortexSource {
     ///
     /// Sharing the readers allows us to only read every layout once from the file, even across partitions.
     layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
+    /// Shared bound filter trees, so every partition hands a file the same tree.
+    bound_filters: Arc<BoundFilters>,
     /// Shared full-file natural split ranges keyed by path.
     natural_split_ranges: Arc<DashMap<Path, Arc<NaturalSplits>>>,
     /// Per file, the static filter conjuncts its footer statistics prove TRUE for
@@ -195,6 +198,7 @@ impl VortexSource {
             batch_size: None,
             df_metrics: ExecutionPlanMetricsSet::default(),
             layout_readers: Arc::new(DashMap::default()),
+            bound_filters: Arc::default(),
             natural_split_ranges: Arc::new(DashMap::default()),
             proven_true_by_file: Arc::new(DashMap::default()),
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
@@ -550,6 +554,7 @@ impl FileSource for VortexSource {
             metrics_registry: Arc::clone(&self.vx_metrics_registry),
             scan_metrics: self.scan_metrics.clone(),
             layout_readers: Arc::clone(&self.layout_readers),
+            bound_filters: Arc::clone(&self.bound_filters),
             natural_split_ranges: Arc::clone(&self.natural_split_ranges),
             has_output_ordering: !base_config.output_ordering.is_empty(),
             expression_convertor: Arc::clone(&self.expression_convertor),
@@ -725,6 +730,8 @@ impl FileSource for VortexSource {
             };
             tracing::debug!(%predicate, "Saving predicate");
             source.vortex_predicate = Some(predicate);
+            // Separate filtered plans can be derived from the same base source.
+            source.bound_filters = Arc::default();
         }
 
         let pushdown_result = row_eval
