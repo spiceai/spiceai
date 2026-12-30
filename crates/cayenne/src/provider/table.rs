@@ -56608,11 +56608,12 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Every scan that starts after this call reads at least the writes visible
-    /// now, whatever lag its [`ScanViewReuse`] allows. The runtime calls it
-    /// before it first reports a dataset ready: applying the changes the dataset
-    /// missed reads the table too, and leaves a view from before them that is
-    /// still within the lag.
+    /// Scans that start after this call do not reuse a completed view from before
+    /// the writes visible now, whatever lag their [`ScanViewReuse`] allows. While
+    /// a batch is becoming visible, they may still get the view kept from before
+    /// that batch. The runtime calls this before it first reports a dataset
+    /// ready: applying the changes the dataset missed reads the table too, and
+    /// leaves a view from before them that is still within the lag.
     pub fn retire_scan_views(&self) {
         self.scan_view_cache.reusable_from.fetch_max(
             self.scan_input_version.load(Ordering::Acquire),

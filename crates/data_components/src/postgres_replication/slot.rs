@@ -956,7 +956,7 @@ pub async fn read_source_head(
     Ok(None)
 }
 
-/// The server's current WAL insert position.
+/// The server's current WAL write position.
 async fn current_wal_lsn(client: &tokio_postgres::Client) -> Result<u64> {
     let row = client
         .query_one("SELECT pg_current_wal_lsn()::text", &[])
