@@ -2539,10 +2539,10 @@ mod tests {
             // so holding it until a third batch is asked for makes the second arrive before any write.
             let (release, held) = std::sync::mpsc::channel::<()>();
             let (expired, mut hold_expired) = tokio::sync::oneshot::channel();
-            let (mut release, mut hold) = (Some(release), Some((held, expired)));
+            let (mut release, mut gate) = (Some(release), Some((held, expired)));
             let mut arriving = batches.clone().into_iter();
             let input = stream::poll_fn(move |_| {
-                if let Some((held, expired)) = hold.take() {
+                if let Some((held, expired)) = gate.take() {
                     tokio::task::spawn_blocking(move || {
                         let released = held.recv_timeout(Duration::from_secs(5));
                         if released == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
