@@ -60,6 +60,10 @@ impl ObjectStoreContext {
         })
     }
 
+    pub(crate) fn list_prefix(&self) -> Option<Path> {
+        self.prefix.as_deref().map(object_path)
+    }
+
     fn in_scan(&self, meta: &ObjectMeta) -> bool {
         match &self.selection {
             Selection::All => true,
@@ -72,6 +76,12 @@ impl ObjectStoreContext {
     }
 }
 
+/// The path as a store lists it. `Path::from` alone percent-encodes it again: `café` would
+/// name the folder `caf%C3%A9`.
+fn object_path(path: &str) -> Path {
+    Path::parse(path).unwrap_or_else(|_| Path::from(path))
+}
+
 pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     match url.scheme() {
         "ftp" | "sftp" => Ok(PathBuf::from(url.path())),
@@ -82,6 +92,12 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
         }
     }
 }
+
+// The Rust `regex` crate uses a finite automaton approach that guarantees
+// linear time complexity and is immune to catastrophic backtracking (ReDoS).
+// However, we still limit regex length to prevent resource exhaustion during
+// compilation and to catch obviously malicious patterns.
+const MAX_REGEX_LENGTH: usize = 100;
 
 fn parse_prefix_and_selection(
     url: &Url,
@@ -97,18 +113,12 @@ fn parse_prefix_and_selection(
             .strip_suffix(filename.as_ref())
             .unwrap_or_default()
             .to_string();
-        let object = Path::parse(&prefix).unwrap_or_else(|_| Path::from(prefix.as_str()));
-        return Ok((folder, Selection::Object(object)));
+        return Ok((folder, Selection::Object(object_path(&prefix))));
     }
     let Some(extension) = extension else {
         return Ok((prefix, Selection::All));
     };
 
-    // The Rust `regex` crate uses a finite automaton approach that guarantees
-    // linear time complexity and is immune to catastrophic backtracking (ReDoS).
-    // However, we still limit regex length to prevent resource exhaustion during
-    // compilation and to catch obviously malicious patterns.
-    const MAX_REGEX_LENGTH: usize = 100;
     let regex = format!(r"^.*\{extension}$");
     if regex.len() > MAX_REGEX_LENGTH {
         return Err(format!(
@@ -164,6 +174,45 @@ mod tests {
             ),
             expected("/path/to/file", r"name ^.*\.txt$")
         );
+    }
+
+    #[tokio::test]
+    async fn lists_below_the_folder_the_url_names() {
+        use super::*;
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        for location in [
+            "caf\u{e9}/n.txt",
+            "caf%C3%A9/n.txt",
+            "a b/n.txt",
+            "x[1]/n.txt",
+        ] {
+            let path = Path::parse(location).expect("a valid path");
+            store.put(&path, "x".into()).await.expect("written");
+        }
+        for (url, expected) in [
+            ("s3://bucket/caf\u{e9}/", "caf\u{e9}/n.txt"),
+            ("s3://bucket/caf\u{e9}/n.txt", "caf\u{e9}/n.txt"),
+            ("s3://bucket/caf%25C3%25A9/", "caf%C3%A9/n.txt"),
+            ("s3://bucket/a%20b/", "a b/n.txt"),
+        ] {
+            let url = Url::parse(url).expect("valid url");
+            let ctx = ObjectStoreContext::try_new(Arc::clone(&store), &url, Some(".txt".into()))
+                .expect("parses");
+            let found: Vec<String> = ctx
+                .store
+                .list(ctx.list_prefix().as_ref())
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("lists")
+                .into_iter()
+                .filter(|meta| ctx.in_scan(meta))
+                .map(|meta| meta.location.to_string())
+                .collect();
+            assert_eq!(found, [expected], "{url}");
+        }
     }
 
     #[test]

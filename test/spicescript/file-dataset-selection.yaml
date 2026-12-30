@@ -5,7 +5,7 @@ description: >
   name contains it, one of the same name in a subfolder, or one that its name
   matches as a regular expression. Its metadata table lists only that file, and
   returns the columns a query names. A dataset on a folder reads every `.txt`
-  file below it, also when the folder's name holds a dot.
+  file below it, also when the folder's name holds a dot or a letter outside ASCII.
 
 sources:
   lake: { kind: files }
@@ -33,6 +33,12 @@ spicepod:
       name: dotted_folder
       has_metadata_table: true
       params: { file_format: txt }
+    - from: 'file:${sources.lake.path}/café/'
+      name: accented_folder
+      params: { file_format: txt }
+    - from: 'file:${sources.lake.path}/café/n.txt'
+      name: in_accented_folder
+      params: { file_format: txt }
 
 steps:
   - source-exec:
@@ -45,6 +51,8 @@ steps:
         notes/report1.txt: without parentheses
         notes.v1/a.txt: first
         notes.v1/sub/b.txt: second
+        café/n.txt: accented
+        caf%C3%A9/n.txt: percent-encoded
   - start: {}
   - query: SELECT content FROM one
     expect: { rows: [['the file']] }
@@ -60,5 +68,9 @@ steps:
     expect: { rows: [['longer name'], ['subfolder'], ['the file'], ['with parentheses'], ['without parentheses']] }
   - query: SELECT content FROM dotted_folder ORDER BY content
     expect: { rows: [['first'], ['second']] }
+  - query: SELECT content FROM accented_folder
+    expect: { rows: [['accented']] }
+  - query: SELECT content FROM in_accented_folder
+    expect: { rows: [['accented']] }
   - query: SELECT count(*) AS files FROM metadata.dotted_folder
     expect: { rows: [[2]] }

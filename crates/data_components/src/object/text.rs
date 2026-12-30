@@ -120,7 +120,7 @@ impl ObjectStoreTextTable {
         let mut object_stream = self
             .ctx
             .store
-            .list(self.ctx.prefix.clone().map(Path::from).as_ref())
+            .list(self.ctx.list_prefix().as_ref())
             .chunks(128);
 
         let mut all_metas = Vec::new();
