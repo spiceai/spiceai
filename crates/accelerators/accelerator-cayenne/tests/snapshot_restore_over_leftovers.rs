@@ -99,7 +99,14 @@ fn source(dir: &Path) -> TestAccelerationSource {
 
 /// A fresh process: an accelerator and the registry that serves it.
 pub(crate) async fn process() -> (Arc<CayenneAccelerator>, Arc<AcceleratorEngineRegistry>) {
-    let accelerator = Arc::new(CayenneAccelerator::new());
+    process_of(CayenneAccelerator::new()).await
+}
+
+/// `accelerator` and the registry that serves it.
+pub(crate) async fn process_of(
+    accelerator: CayenneAccelerator,
+) -> (Arc<CayenneAccelerator>, Arc<AcceleratorEngineRegistry>) {
+    let accelerator = Arc::new(accelerator);
     let registry = Arc::new(AcceleratorEngineRegistry::new());
     registry
         .register_accelerator_engine(
