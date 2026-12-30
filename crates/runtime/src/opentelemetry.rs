@@ -80,8 +80,8 @@ pub enum Error {
     #[snafu(display(
         "Failed to ingest OpenTelemetry metric {metric}: metric type {data_type} is not supported. \
         Supported metric types are Gauge, Sum and Histogram; its data points were rejected. \
-        A metrics store dataset (`otlp_metrics: all`) stores every metric type. \
-        See: https://spiceai.org/docs/features/observability"
+        A metrics store dataset (`from: otlp:metrics`) stores every metric type. \
+        See: https://spiceai.org/docs/features/data-ingestion#metrics-store"
     ))]
     UnsupportedMetricDataType {
         metric: String,
@@ -91,7 +91,7 @@ pub enum Error {
     #[snafu(display(
         "Failed to ingest OpenTelemetry metric {metric}: its table has more than one column named \
         {columns}, so no export can be written to it. Drop and recreate the dataset for {metric} \
-        to resume ingesting this metric. See: https://spiceai.org/docs/features/observability"
+        to resume ingesting this metric. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"
     ))]
     MetricTableHasDuplicateColumns { metric: String, columns: String },
 
@@ -883,7 +883,7 @@ fn number_data_points_to_record_batch(
                     if !warned_value_type {
                         warned_value_type = true;
                         tracing::warn!(
-                            "Metric '{metric}' sent a value that does not fit the {} column already storing it, so that data point was rejected. Report '{metric}' with one value type from the exporter producing it. See: https://spiceai.org/docs/features/observability",
+                            "Metric '{metric}' sent a value that does not fit the {} column already storing it, so that data point was rejected. Report '{metric}' with one value type from the exporter producing it. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets",
                             column_type_name(&values_type),
                         );
                     }
@@ -1494,7 +1494,7 @@ fn attributes_to_fields_and_columns(
             if !row_keys.insert(key_str) {
                 if warned_duplicates.insert(key_str) {
                     tracing::warn!(
-                        "Metric '{metric}' has a data point that carries the attribute '{key_str}' more than once: the first value is kept and the later values are ignored. Remove the duplicated attribute from the exporter producing this metric. See: https://spiceai.org/docs/features/observability"
+                        "Metric '{metric}' has a data point that carries the attribute '{key_str}' more than once: the first value is kept and the later values are ignored. Remove the duplicated attribute from the exporter producing this metric. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"
                     );
                 }
                 continue;
@@ -1520,11 +1520,11 @@ fn attributes_to_fields_and_columns(
                     let value_type = attribute_value_type_name(value);
                     if let Some(stored) = stored {
                         tracing::warn!(
-                            "Metric '{metric}' sent attribute '{key_str}' as a {value_type} that does not fit the {stored} column already storing it, so it is recorded as NULL. Send '{key_str}' with one type, or with values that convert exactly, from the exporter producing this metric. See: https://spiceai.org/docs/features/observability"
+                            "Metric '{metric}' sent attribute '{key_str}' as a {value_type} that does not fit the {stored} column already storing it, so it is recorded as NULL. Send '{key_str}' with one type, or with values that convert exactly, from the exporter producing this metric. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"
                         );
                     } else {
                         tracing::warn!(
-                            "Metric '{metric}' sent attribute '{key_str}' as a {value_type}, which cannot be stored as a column, so it is recorded as NULL. Send '{key_str}' as a string, boolean, integer, double or bytes value from the exporter producing this metric. See: https://spiceai.org/docs/features/observability"
+                            "Metric '{metric}' sent attribute '{key_str}' as a {value_type}, which cannot be stored as a column, so it is recorded as NULL. Send '{key_str}' as a string, boolean, integer, double or bytes value from the exporter producing this metric. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"
                         );
                     }
                 }
@@ -3071,6 +3071,10 @@ mod tests {
             message.contains("gc_pause_seconds") && message.contains("Summary"),
             "error must name the metric and its type, got: {message}"
         );
+        assert!(
+            message.ends_with("https://spiceai.org/docs/features/data-ingestion#metrics-store"),
+            "unexpected documentation link: {message}"
+        );
 
         let exponential = Data::ExponentialHistogram(ExponentialHistogram {
             data_points: vec![ExponentialHistogramDataPoint::default(); 2],
@@ -3166,6 +3170,11 @@ mod tests {
         assert!(
             message.contains("Drop and recreate"),
             "error must tell the operator how to recover, got: {message}"
+        );
+        assert!(
+            message
+                .ends_with("https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"),
+            "unexpected documentation link: {message}"
         );
     }
 
