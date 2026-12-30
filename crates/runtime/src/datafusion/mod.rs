@@ -5885,12 +5885,6 @@ impl DataFusion {
         }
 
         accelerated_table_builder.initial_load_complete(initial_load_complete);
-        accelerated_table_builder.schema_from_write(
-            source
-                .as_any()
-                .downcast_ref::<SinkConnector>()
-                .is_some_and(SinkConnector::is_from_first_write),
-        );
         if let Some(initial_status) = initial_status {
             accelerated_table_builder.initial_status(initial_status);
         }
@@ -5901,6 +5895,13 @@ impl DataFusion {
         {
             accelerated_table_builder.disable_federation();
         }
+
+        accelerated_table_builder.schema_from_write(
+            source
+                .as_any()
+                .downcast_ref::<SinkConnector>()
+                .is_some_and(SinkConnector::is_from_first_write),
+        );
 
         if let Some(semaphore) = &self.acceleration_refresh_semaphore {
             accelerated_table_builder.refresh_semaphore(Arc::clone(semaphore));
