@@ -1516,8 +1516,9 @@ mod tests {
         assert_eq!(
             *BIT_PACKED_SAMPLES.lock().expect("no compression panicked"),
             [SAMPLE, SAMPLE + 1, SAMPLE, SAMPLE],
-            "rows of each sample compressed. One more entry is a sample compressed twice; other \
-             sizes mean Vortex's smallest sample is no longer {SAMPLE} rows"
+            "rows of each sample compressed. An extra entry can be a sample compressed twice; other \
+             sizes or another order can come from a change of Vortex's smallest sample ({SAMPLE} \
+             rows) or of the order FSST compresses its children in"
         );
     }
 
