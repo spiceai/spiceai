@@ -262,6 +262,22 @@ impl RefreshOutcome {
     }
 }
 
+/// The `task_history` spans of a refresh that has not ended. One dropped before it ends was
+/// stopped, and its rows say so rather than report a refresh that succeeded.
+struct UnfinishedRefresh<'a>(&'a [Span]);
+
+impl Drop for UnfinishedRefresh<'_> {
+    fn drop(&mut self) {
+        for span in self.0 {
+            tracing::error!(
+                target: "task_history",
+                parent: span,
+                "The refresh was stopped before it finished: this instance stopped writing the dataset or shut down, a newer refresh replaced it, the dataset was reloaded or removed, or the refresh panicked."
+            );
+        }
+    }
+}
+
 pub struct RefreshTaskBuilder {
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
@@ -925,6 +941,7 @@ impl RefreshTask {
             .iter()
             .last()
             .unwrap_or_else(|| unreachable!("There is always at least one span"));
+        let mut unfinished = UnfinishedRefresh(&spans);
         let result = retry(retry_strategy, || async {
             // Limit parallel refreshes via a semaphore. The permit covers one attempt, so a
             // refresh waiting out a retry backoff does not hold back other datasets.
@@ -944,6 +961,10 @@ impl RefreshTask {
         })
         .instrument(span.clone())
         .await;
+        if !matches!(result, Ok(RefreshOutcome::Interrupted)) {
+            unfinished.0 = &[];
+        }
+        drop(unfinished);
 
         // Log any failure that ended the loop. Generation-change is counted
         // here so a recovered 412 is silent; other errors were counted above

@@ -1485,6 +1485,21 @@ impl ObjectNativeCatalog {
     pub async fn set_sidecar_value(&self, key: &str, value: Option<Vec<u8>>) -> CatalogResult<()> {
         self.for_key(key).set_sidecar_value(key, value).await
     }
+
+    /// Replace the bookkeeping value under `key` with the one `change` makes of
+    /// it, or keep it when `change` returns `None`. No other write of the value
+    /// lands in between, so none is lost. A value `change` returns is committed
+    /// even when it equals the one held here, so that `Ok` means this instance
+    /// still writes the log.
+    /// # Errors
+    /// Returns the error of `change`, or an error when the commit is not accepted.
+    pub async fn update_sidecar_value(
+        &self,
+        key: &str,
+        change: impl FnOnce(Option<&[u8]>) -> CatalogResult<Option<Vec<u8>>> + Send,
+    ) -> CatalogResult<()> {
+        self.for_key(key).update_sidecar_value(key, change).await
+    }
 }
 
 /// A weak handle to a table's restore-point and export deletion hold.

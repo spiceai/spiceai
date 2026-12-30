@@ -15,6 +15,9 @@ use std::{pin::Pin, sync::Arc, time::SystemTime};
 
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::acceleration::RefreshMode;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -69,6 +72,47 @@ pub trait DatasetCheckpointer: Send + Sync {
     /// describing the old schema would otherwise make the refresh believe the new,
     /// empty table is already populated.
     async fn delete(&self) -> Result<()>;
+
+    /// Where a requested refresh is recorded until it ends, or `None` for a store that
+    /// keeps no such record: a refresh cut off there runs again only when asked for.
+    ///
+    /// Deliberately has no default implementation, for the reason [`Self::set_schema`]
+    /// gives.
+    fn owed_refreshes(&self) -> Option<&dyn OwedRefreshStore>;
+}
+
+/// A refresh that was requested and has not ended: the next instance to write the
+/// dataset runs it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OwedRefresh {
+    /// The one-off `refresh_sql` of the request.
+    pub refresh_sql: Option<String>,
+    /// The one-off `refresh_mode` of the request.
+    pub refresh_mode: Option<RefreshMode>,
+    /// How many times the refresh was started or is about to be.
+    pub attempts: u32,
+    /// Fields a newer version recorded, kept as they are.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Keeps a dataset's [`OwedRefresh`] with its checkpoint. A dataset has at most one.
+#[async_trait]
+pub trait OwedRefreshStore: Send + Sync {
+    async fn owed_refresh(&self) -> Result<Option<OwedRefresh>>;
+
+    /// Records `owed` in place of what is recorded, or removes the record. Does nothing
+    /// for a dataset with no checkpoint, which loads from its source at every start until
+    /// it has one.
+    async fn set_owed_refresh(&self, owed: Option<&OwedRefresh>) -> Result<()>;
+
+    /// [`DatasetCheckpointer::checkpoint`] and [`Self::set_owed_refresh`] as one write.
+    async fn checkpoint_with_owed_refresh(
+        &self,
+        schema: &SchemaRef,
+        refresh_sql: Option<&str>,
+        owed: Option<&OwedRefresh>,
+    ) -> Result<()>;
 }
 
 type CheckpointerFuture =

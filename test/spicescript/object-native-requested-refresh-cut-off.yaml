@@ -1,0 +1,159 @@
+name: object-native-requested-refresh-cut-off
+duration: 119s
+description: >
+  A full refresh requested over HTTP is cut off while it reads its source: its
+  instance is killed, stopped, or loses the dataset's writer lease because the
+  state location does not answer. Nothing else would repeat it, since the
+  dataset has no refresh interval, so the next instance to write the dataset
+  runs it: the restarted one, the other one, or the same one once the location
+  answers. It runs once: a later start finds nothing to repeat.
+
+sources:
+  src: { kind: postgres, shared: true }
+  # The instances reach the state location through the proxy; stopping the
+  # store takes the proxy with it, so connections are refused.
+  lake: { kind: rustfs, latency: 1ms }
+
+matrix:
+  ends: [killed, taken-over, handed-over, lease-lapsed]
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-requested-refresh-cut-off
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_jitter_enabled: false
+
+defaults:
+  # The instances work together, so they run side by side; each answers from
+  # the one shared source.
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A read of `items` takes `seconds` and returns the version of the time it began.
+  - source-exec:
+      src: |
+        CREATE TABLE source_state (version int NOT NULL, seconds int NOT NULL);
+        INSERT INTO source_state VALUES (1, 0);
+        CREATE VIEW items AS
+          SELECT i::bigint AS id, s.version
+          FROM (SELECT version, pg_sleep(seconds) AS slept FROM source_state OFFSET 0) s,
+               generate_series(1, 1000) AS i;
+    only: a
+  - start: {}
+    only: a
+  - query: &versions SELECT version, count(*) AS n FROM items GROUP BY version
+    expect: { rows: [['1', '1000']] }
+    eventually: 30s
+    only: a
+  - start: {}
+    only: b
+    when: { ends: [taken-over, handed-over] }
+  - query: *versions
+    expect: { rows: [['1', '1000']] }
+    eventually: 60s
+    only: b
+    when: { ends: [taken-over, handed-over] }
+
+  # The refresh is reading the source, and any later read returns at once.
+  - source-exec: { src: 'UPDATE source_state SET version = 2, seconds = 90' }
+    only: a
+  - refresh: { dataset: items, wait: false }
+    only: a
+  - source-query: { src: "SELECT count(*) > 0 AS reading FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep'" }
+    expect: { rows: [['t']] }
+    eventually: 30s
+    only: a
+  - source-exec: { src: 'UPDATE source_state SET seconds = 0' }
+    only: a
+
+  - restart: { kill: KILL }
+    only: a
+    when: { ends: killed }
+  - kill-spiced: {}
+    only: a
+    when: { ends: taken-over }
+  - stop: {}
+    only: a
+    when: { ends: handed-over }
+  - stop-source: lake
+    only: a
+    when: { ends: lease-lapsed }
+  - assert-log: { contains: "Dataset 'items' \\(cayenne\\) could not renew its writer lease before it could lapse" }
+    eventually: 40s
+    only: a
+    when: { ends: lease-lapsed }
+  # A renewal up to one lease (30 s) late is taken without stopping the refresh.
+  - sleep: 35s
+    only: a
+    when: { ends: lease-lapsed }
+  - start-source: lake
+    only: a
+    when: { ends: lease-lapsed }
+
+  - query: *versions
+    expect: { rows: [['2', '1000']] }
+    eventually: 90s
+    only: a
+    when: { ends: [killed, lease-lapsed] }
+  - query: *versions
+    expect: { rows: [['2', '1000']] }
+    eventually: 90s
+    only: b
+    when: { ends: [taken-over, handed-over] }
+  - assert-log: { count: { "Running the refresh requested for 'items' again.*attempt 2 of 3": 1 } }
+    only: a
+    when: { ends: [killed, lease-lapsed] }
+  - assert-log: { count: { "Running the refresh requested for 'items' again.*attempt 2 of 3": 1 } }
+    only: b
+    when: { ends: [taken-over, handed-over] }
+  # The refresh that was cut off does not count as one that succeeded.
+  - query: >-
+      SELECT count(*) AS n FROM runtime.task_history
+      WHERE task = 'acceleration_refresh' AND error_message LIKE '%stopped before it finished%'
+    expect: { rows: [['1']] }
+    eventually: 30s
+    only: a
+    when: { ends: lease-lapsed }
+
+  # The refresh completed, so nothing is left to repeat. Its rows are visible a
+  # moment before its end is recorded.
+  - sleep: 5s
+    only: a
+    when: { ends: [killed, lease-lapsed] }
+  - restart: {}
+    only: a
+    when: { ends: [killed, lease-lapsed] }
+  - query: *versions
+    expect: { rows: [['2', '1000']] }
+    eventually: 60s
+    only: a
+    when: { ends: [killed, lease-lapsed] }
+  - assert-log: { count: { "Running the refresh requested for 'items' again": 1 } }
+    only: a
+    when: { ends: [killed, lease-lapsed] }

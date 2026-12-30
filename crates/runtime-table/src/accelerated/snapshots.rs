@@ -41,6 +41,8 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::time::interval;
 use util::{RetryError, retry, retry_strategy::RetryBackoffBuilder};
 
+use super::owed_refresh::{OwedRefreshes, OwedTicket};
+
 /// Per-dataset state required to drive `refresh_mode: snapshot`.
 ///
 /// This bundle is built once during dataset registration and threaded down
@@ -361,6 +363,7 @@ pub fn spawn_snapshot_interval_task(
             accelerator.as_ref(),
             Some(&federated_schema),
             refresh_sql.as_deref(),
+            None,
         )
         .await;
 
@@ -389,6 +392,7 @@ pub fn spawn_snapshot_interval_task(
                 accelerator.as_ref(),
                 Some(&federated_schema),
                 refresh_sql.as_deref(),
+                None,
             )
             .await;
         }
@@ -463,6 +467,7 @@ pub fn create_periodic_snapshot_callback(
                         accelerator_clone.as_ref(),
                         Some(&federated_schema_clone),
                         refresh_sql.as_deref(),
+                        None,
                     )
                     .await;
                 }
@@ -514,6 +519,7 @@ pub fn create_periodic_snapshot_callback(
                             accelerator.as_ref(),
                             Some(&federated_schema),
                             refresh_sql.as_deref(),
+                            None,
                         )
                         .await;
                     }
@@ -562,6 +568,15 @@ impl SnapshotAttemptError {
     }
 }
 
+/// The completed refresh a checkpoint is written for, on a table that records the refresh
+/// it owes.
+#[derive(Clone, Copy)]
+pub struct CompletedRefresh<'a> {
+    pub(crate) owed: &'a OwedRefreshes,
+    /// The recorded request the refresh ran for.
+    pub(crate) ran_for: Option<OwedTicket>,
+}
+
 /// Checkpoints the dataset and creates a snapshot, retrying a failed attempt with
 /// backoff. The lock is released between attempts, so a retry re-derives everything
 /// (checkpoint, row count, metastore slice, archive) from the table as of its own lock.
@@ -577,6 +592,7 @@ pub async fn create_checkpoint_and_snapshot(
     accelerator: Option<&Arc<dyn TableProvider>>,
     federated_schema: Option<&Arc<Schema>>,
     refresh_sql: Option<&str>,
+    completed: Option<CompletedRefresh<'_>>,
 ) {
     let backoff = RetryBackoffBuilder::new()
         .max_retries(Some(SNAPSHOT_MAX_RETRIES))
@@ -593,6 +609,7 @@ pub async fn create_checkpoint_and_snapshot(
             accelerator,
             federated_schema,
             refresh_sql,
+            completed,
         )
         .await
         .map_err(|e| {
@@ -638,6 +655,7 @@ async fn create_checkpoint_and_snapshot_once(
     accelerator: Option<&Arc<dyn TableProvider>>,
     federated_schema: Option<&Arc<Schema>>,
     refresh_sql: Option<&str>,
+    completed: Option<CompletedRefresh<'_>>,
 ) -> Result<(), SnapshotAttemptError> {
     let cayenne_table = match accelerator.and_then(extract_cayenne_write_target) {
         Some(CayenneWriteTarget::Staged(table)) => Some(table),
@@ -683,12 +701,20 @@ async fn create_checkpoint_and_snapshot_once(
     } else {
         checkpoint_schema
     };
-    checkpointer
-        .checkpoint(checkpoint_schema, refresh_sql)
-        .await
-        .context(CheckpointSnafu {
-            dataset: dataset_name.clone(),
-        })?;
+    let written = match completed {
+        Some(CompletedRefresh { owed, ran_for }) => {
+            owed.checkpoint(checkpoint_schema, refresh_sql, ran_for)
+                .await
+        }
+        None => {
+            checkpointer
+                .checkpoint(checkpoint_schema, refresh_sql)
+                .await
+        }
+    };
+    written.context(CheckpointSnafu {
+        dataset: dataset_name.clone(),
+    })?;
 
     let Some(snapshot_manager) = snapshot_manager else {
         return Ok(());
@@ -993,6 +1019,12 @@ mod tests {
         async fn delete(&self) -> CheckpointResult<()> {
             Ok(())
         }
+
+        fn owed_refreshes(
+            &self,
+        ) -> Option<&dyn runtime_acceleration::dataset_checkpoint::OwedRefreshStore> {
+            None
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1014,6 +1046,7 @@ mod tests {
                     &TableReference::bare("t"),
                     &Arc::new(AtomicI64::new(0)),
                     ForceCreate(false),
+                    None,
                     None,
                     None,
                     None,

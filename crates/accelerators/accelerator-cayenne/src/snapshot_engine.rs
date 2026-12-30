@@ -3525,6 +3525,13 @@ mod tests {
             async fn delete(&self) -> Result<()> {
                 Ok(())
             }
+
+            fn owed_refreshes(
+                &self,
+            ) -> Option<&dyn runtime_acceleration::dataset_checkpoint::OwedRefreshStore>
+            {
+                None
+            }
         }
 
         let tmp = tempfile::tempdir().expect("tmp");
@@ -3561,6 +3568,7 @@ mod tests {
             &Arc::new(std::sync::atomic::AtomicI64::new(0)),
             ForceCreate(false),
             Some(&accelerator),
+            None,
             None,
             None,
         )

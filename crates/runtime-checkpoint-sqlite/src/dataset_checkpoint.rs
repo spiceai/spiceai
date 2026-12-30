@@ -405,6 +405,12 @@ impl DatasetCheckpointer for SqliteDatasetCheckpointer {
     async fn delete(&self) -> runtime_acceleration::dataset_checkpoint::Result<()> {
         self.delete_inner().await.map_err(Into::into)
     }
+
+    fn owed_refreshes(
+        &self,
+    ) -> Option<&dyn runtime_acceleration::dataset_checkpoint::OwedRefreshStore> {
+        None
+    }
 }
 
 #[cfg(test)]

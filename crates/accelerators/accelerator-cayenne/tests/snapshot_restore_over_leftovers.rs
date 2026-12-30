@@ -240,6 +240,10 @@ impl DatasetCheckpointer for NoCheckpoint {
     async fn delete(&self) -> dataset_checkpoint::Result<()> {
         Ok(())
     }
+
+    fn owed_refreshes(&self) -> Option<&dyn dataset_checkpoint::OwedRefreshStore> {
+        None
+    }
 }
 
 /// The dataset's snapshot manager as the runtime builds it, over a `file://`

@@ -59,6 +59,7 @@ use runtime_status as status;
 use runtime_udfs_api::deny_spice_specific_functions;
 
 use datafusion::catalog::{ScanArgs, ScanResult};
+use owed_refresh::RequestedRefresh;
 use runtime_metrics::acceleration as metrics;
 use snafu::prelude::*;
 use spicepod::metric::Metrics;
@@ -81,6 +82,7 @@ pub use fallback_retention::{
 pub(crate) mod exact_string_time;
 pub mod federation;
 pub(crate) mod index_rebuild;
+pub mod owed_refresh;
 pub mod partition_scope;
 pub mod refresh;
 pub mod refresh_completion;
@@ -213,7 +215,16 @@ pub enum Error {
         "Failed to trigger dataset refresh: the refresh worker is no longer running. {source}"
     ))]
     FailedToTriggerRefresh {
-        source: tokio::sync::mpsc::error::SendError<Option<RefreshOverrides>>,
+        source: tokio::sync::mpsc::error::SendError<()>,
+    },
+
+    /// A refresh that nothing would run again is refused rather than started without its
+    /// record.
+    #[snafu(display(
+        "The refresh was not started, because it could not be recorded where the dataset keeps its state, and would be lost if this instance stopped before it finished. Request it again once the state location can be written. Cause: {source}"
+    ))]
+    RefreshNotRecorded {
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
 
     #[snafu(display(
@@ -438,7 +449,7 @@ pub struct AcceleratedTable {
     accelerator: Arc<dyn TableProvider>,
     change_sink: Option<runtime_acceleration::change_sink::ChangeSink>,
     federated: Arc<FederatedTable>,
-    refresh_trigger: Option<mpsc::Sender<Option<RefreshOverrides>>>,
+    refresh_trigger: Option<mpsc::Sender<RequestedRefresh>>,
     /// For a change-stream acceleration on a cluster executor: the partitions
     /// it serves, and the trigger that reloads them after they change.
     partition_scope: Option<Arc<PartitionScope>>,
@@ -568,6 +579,25 @@ pub enum SnapshotCreateTrigger {
     RefreshComplete,
     Interval(Duration),
     Batches(i64),
+}
+
+/// The checks behind [`AcceleratedTable::validate_refresh_overrides`].
+fn check_refresh_overrides(
+    overrides: &RefreshOverrides,
+    dataset_name: &TableReference,
+    refresh: &refresh::Refresh,
+    source_rows: SourceRows,
+    accelerator: &Arc<dyn TableProvider>,
+    source_schema: SchemaRef,
+) -> std::result::Result<(), refresh::InvalidRefreshOverrides> {
+    if source_rows == SourceRows::None {
+        overrides.validate_keeps_written_rows(dataset_name, refresh)?;
+    }
+    let has_primary_key = accelerator.constraints().is_some_and(|constraints| {
+        !get_primary_keys_from_constraints(constraints, &accelerator.schema()).is_empty()
+    });
+    overrides.validate_append_keys(refresh, has_primary_key)?;
+    overrides.validate_for(dataset_name, refresh, source_schema)
 }
 
 /// The decision behind [`AcceleratedTable::scan_readiness`], as a function of
@@ -1568,7 +1598,7 @@ impl Builder {
                     }
                     AppendMode::TimeColumnOrPrimaryKey => {
                         let (start_refresh, on_start_refresh) =
-                            mpsc::channel::<Option<RefreshOverrides>>(1);
+                            mpsc::channel::<RequestedRefresh>(1);
                         (
                             refresh::AccelerationRefreshMode::Append(on_start_refresh),
                             Some(start_refresh),
@@ -1577,8 +1607,7 @@ impl Builder {
                 }
             }
             RefreshMode::Full => {
-                let (start_refresh, on_start_refresh) =
-                    mpsc::channel::<Option<RefreshOverrides>>(1);
+                let (start_refresh, on_start_refresh) = mpsc::channel::<RequestedRefresh>(1);
                 (
                     refresh::AccelerationRefreshMode::Full(on_start_refresh),
                     Some(start_refresh),
@@ -1600,8 +1629,7 @@ impl Builder {
             }
             RefreshMode::Caching => {
                 // Cache mode supports manual refresh triggers to force refresh of stale data
-                let (start_refresh, on_start_refresh) =
-                    mpsc::channel::<Option<RefreshOverrides>>(1);
+                let (start_refresh, on_start_refresh) = mpsc::channel::<RequestedRefresh>(1);
                 (
                     refresh::AccelerationRefreshMode::Caching(on_start_refresh),
                     Some(start_refresh),
@@ -1610,8 +1638,7 @@ impl Builder {
             RefreshMode::Snapshot => {
                 // Snapshot mode is interval-driven and supports manual refresh triggers
                 // to force a poll of the snapshot store outside the regular cadence.
-                let (start_refresh, on_start_refresh) =
-                    mpsc::channel::<Option<RefreshOverrides>>(1);
+                let (start_refresh, on_start_refresh) = mpsc::channel::<RequestedRefresh>(1);
                 (
                     refresh::AccelerationRefreshMode::Snapshot(on_start_refresh),
                     Some(start_refresh),
@@ -1701,6 +1728,9 @@ impl Builder {
         refresher.caching(&self.caching);
         refresher.in_flight_revalidations(Arc::clone(&in_flight_revalidations));
         refresher.checkpointer(self.checkpointer);
+        if let Some(SharedAcceleration::Writer { writes, .. }) = &self.shared {
+            refresher.with_writes(Some(writes.clone()));
+        }
         refresher.refresh_on_startup(self.refresh_on_startup);
         refresher.set_initial_load_completed(self.initial_load_complete);
         refresher.disable_federation(self.disable_federation);
@@ -1850,6 +1880,27 @@ impl Builder {
             refresh_completion.close();
             (None, None)
         } else {
+            // Before the start, whose first refresh would otherwise checkpoint without the
+            // refresh owed. A table synchronized with another runs no refreshes of its own.
+            if refresh_trigger.is_some()
+                && self.synchronize_with.is_none()
+                && let Some(owed) = refresher.owed_refreshes()
+            {
+                let refresh = refresh_params.read().await.clone();
+                let resumed = owed
+                    .resume(|overrides| {
+                        check_refresh_overrides(
+                            overrides,
+                            &self.dataset_name,
+                            &refresh,
+                            self.source_rows,
+                            &self.accelerator,
+                            self.federated.schema(),
+                        )
+                    })
+                    .await;
+                refresher.resume(resumed);
+            }
             (
                 refresher
                     .start(acceleration_refresh_mode)
@@ -2443,7 +2494,7 @@ impl AcceleratedTable {
     }
 
     #[must_use]
-    pub fn refresh_trigger(&self) -> Option<&mpsc::Sender<Option<RefreshOverrides>>> {
+    pub fn refresh_trigger(&self) -> Option<&mpsc::Sender<RequestedRefresh>> {
         match &self.synchronized_with {
             Some(_) => None,
             None => self.refresh_trigger.as_ref(),
@@ -2461,26 +2512,22 @@ impl AcceleratedTable {
     pub async fn validate_refresh_overrides(&self, overrides: &RefreshOverrides) -> Result<()> {
         self.refuse_read_replica_refresh()?;
         let refresh = self.refresh_params.read().await.clone();
-        if self.source_rows == SourceRows::None {
-            overrides
-                .validate_keeps_written_rows(&self.dataset_name, &refresh)
-                .context(InvalidRefreshOverridesSnafu)?;
-        }
-        let has_primary_key = self.accelerator.constraints().is_some_and(|constraints| {
-            !get_primary_keys_from_constraints(constraints, &self.accelerator.schema()).is_empty()
-        });
-        overrides
-            .validate_append_keys(&refresh, has_primary_key)
-            .context(InvalidRefreshOverridesSnafu)?;
-        overrides
-            .validate_for(&self.dataset_name, &refresh, self.federated.schema())
-            .context(InvalidRefreshOverridesSnafu)
+        check_refresh_overrides(
+            overrides,
+            &self.dataset_name,
+            &refresh,
+            self.source_rows,
+            &self.accelerator,
+            self.federated.schema(),
+        )
+        .context(InvalidRefreshOverridesSnafu)
     }
 
     /// # Errors
     ///
     /// Returns an error if the table has no refresh trigger (it is not configured
-    /// for refreshes) or the refresh task has already stopped.
+    /// for refreshes), the refresh task has already stopped, or the refresh cannot be
+    /// recorded, which it is so that it runs again if this instance stops before it ends.
     pub async fn trigger_refresh(&self, overrides: Option<RefreshOverrides>) -> Result<()> {
         self.refuse_read_replica_refresh()?;
         if let Some(refresh_trigger) = self.refresh_trigger() {
@@ -2489,10 +2536,36 @@ impl AcceleratedTable {
             if let Some(overrides) = &overrides {
                 self.validate_refresh_overrides(overrides).await?;
             }
-            refresh_trigger
-                .send(overrides)
+            let recorded = self
+                .refresher
+                .owed_refreshes()
+                .filter(|_| !self.start_repeats(overrides.as_ref()))
+                .map(|owed| (Arc::clone(owed), owed.arrive()));
+            // Reserved first, so a refresh is recorded only when it can be started, and
+            // requests are started in the order their records replace each other.
+            let start = refresh_trigger
+                .clone()
+                .reserve_owned()
                 .await
                 .context(FailedToTriggerRefreshSnafu)?;
+            if let Some((owed, arrival)) = recorded {
+                // On its own task: a caller that goes away while the record is written
+                // must not leave one whose refresh is never started.
+                tokio::spawn(async move {
+                    let owed = owed.record(overrides.as_ref()).await?;
+                    start.send(RequestedRefresh {
+                        overrides,
+                        owed,
+                        arrival: Some(arrival),
+                    });
+                    Ok(())
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.into()))
+                .context(RefreshNotRecordedSnafu)?;
+            } else {
+                start.send(overrides.into());
+            }
         } else {
             if let Some(synchronized_with) = &self.synchronized_with {
                 RefreshNotSupportedForChildTableSnafu {
@@ -2511,6 +2584,15 @@ impl AcceleratedTable {
         }
 
         Ok(())
+    }
+
+    /// Whether every start of the dataset runs this refresh anyway, as an append or snapshot
+    /// dataset does its configured one.
+    fn start_repeats(&self, overrides: Option<&RefreshOverrides>) -> bool {
+        matches!(
+            self.refresh_mode,
+            RefreshMode::Append | RefreshMode::Snapshot
+        ) && overrides.is_none_or(|overrides| overrides.sql.is_none() && overrides.mode.is_none())
     }
 
     /// Address of the original state location when this table serves a copy.
@@ -2911,13 +2993,17 @@ impl RegisteredAcceleratedTable for AcceleratedTable {
 /// dataset's configured refresh, not a modified one.
 #[derive(Debug)]
 struct RefreshTrigger {
-    trigger: mpsc::Sender<Option<RefreshOverrides>>,
+    trigger: mpsc::Sender<RequestedRefresh>,
 }
 
 #[async_trait]
 impl RefreshRequester for RefreshTrigger {
     async fn request_refresh(&self) -> Result<(), RefreshRequestError> {
-        self.trigger.send(None).await.ok().context(TableGoneSnafu)
+        self.trigger
+            .send(RequestedRefresh::default())
+            .await
+            .ok()
+            .context(TableGoneSnafu)
     }
 }
 

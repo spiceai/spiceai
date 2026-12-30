@@ -21,6 +21,7 @@ use std::sync::{Arc, Weak};
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::owed_refresh::{OwedRefreshes, OwedTicket, RequestedRefresh};
 use super::refresh_task_runner::RefreshTaskRunner;
 use super::synchronized_table::SynchronizedTable;
 use super::{SnapshotCreateTrigger, SnapshotCreationConfig, metrics};
@@ -29,8 +30,9 @@ use crate::accelerated::refresh_task::{
     RefreshOutcome, RefreshTask, append_cursor::AppendCursorStore,
 };
 use crate::accelerated::snapshots::{
-    SnapshotCallback, canonical_checkpoint_schema, create_checkpoint_and_snapshot,
-    create_periodic_snapshot_callback, spawn_snapshot_interval_task,
+    CompletedRefresh, SnapshotCallback, canonical_checkpoint_schema,
+    create_checkpoint_and_snapshot, create_periodic_snapshot_callback,
+    spawn_snapshot_interval_task,
 };
 use crate::federated::FederatedTable;
 use arrow::datatypes::Schema;
@@ -933,18 +935,18 @@ impl Default for Refresh {
 
 pub enum AccelerationRefreshMode {
     Disabled,
-    Full(Receiver<Option<RefreshOverrides>>),
-    Append(Receiver<Option<RefreshOverrides>>),
+    Full(Receiver<RequestedRefresh>),
+    Append(Receiver<RequestedRefresh>),
     /// A change stream, and for a stream scoped to a cluster executor's
     /// partitions, the requests that reload those partitions.
     Changes(
         ChangesStream,
         Option<Receiver<super::refresh_completion::RefreshRequestId>>,
     ),
-    Caching(Receiver<Option<RefreshOverrides>>),
+    Caching(Receiver<RequestedRefresh>),
     /// Snapshot mode: refreshes are driven by polling the snapshot store for
     /// snapshots newer than the currently loaded one.
-    Snapshot(Receiver<Option<RefreshOverrides>>),
+    Snapshot(Receiver<RequestedRefresh>),
 }
 
 pub struct Refresher {
@@ -964,6 +966,12 @@ pub struct Refresher {
     in_flight_revalidations: Option<crate::accelerated::caching::InFlightRevalidations>,
     refresh_task_runner: Option<RefreshTaskRunner>,
     checkpointer: Option<Arc<dyn DatasetCheckpointer>>,
+    /// Records a requested refresh with the checkpoint until it ends.
+    owed_refreshes: Option<Arc<OwedRefreshes>>,
+    resumed: Option<RequestedRefresh>,
+    /// For an acceleration shared through one location: `true` while this instance may
+    /// write it.
+    writes: Option<tokio::sync::watch::Receiver<bool>>,
     refresh_on_startup: RefreshOnStartup,
     synchronize_with: Option<SynchronizedTable>,
     snapshot_config: Option<SnapshotCreationConfig>,
@@ -1061,6 +1069,9 @@ impl Refresher {
             in_flight_revalidations: None,
             refresh_task_runner: None,
             checkpointer: None,
+            owed_refreshes: None,
+            resumed: None,
+            writes: None,
             refresh_on_startup: RefreshOnStartup::default(),
             synchronize_with: None,
             initial_load_completed: Arc::new(AtomicBool::new(false)),
@@ -1130,7 +1141,33 @@ impl Refresher {
         &mut self,
         checkpointer: Option<Arc<dyn DatasetCheckpointer>>,
     ) -> &mut Self {
+        self.owed_refreshes = checkpointer.as_ref().map(|checkpointer| {
+            Arc::new(OwedRefreshes::new(
+                self.dataset_name.clone(),
+                Arc::clone(checkpointer),
+            ))
+        });
         self.checkpointer = checkpointer;
+        self
+    }
+
+    /// The record of the refresh this dataset owes, for a dataset with a checkpoint.
+    pub(crate) fn owed_refreshes(&self) -> Option<&Arc<OwedRefreshes>> {
+        self.owed_refreshes.as_ref()
+    }
+
+    /// The refresh the start runs first, because the dataset owes it.
+    pub(crate) fn resume(&mut self, resumed: Option<RequestedRefresh>) -> &mut Self {
+        self.resumed = resumed;
+        self
+    }
+
+    /// Follows whether this instance may write a shared acceleration.
+    pub(crate) fn with_writes(
+        &mut self,
+        writes: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> &mut Self {
+        self.writes = writes;
         self
     }
 
@@ -1767,6 +1804,8 @@ impl Refresher {
         let last_updated_at = Arc::clone(&self.last_updated_at);
         let accelerator = Arc::clone(&self.accelerator);
         let source_schema_evolution = self.source_schema_evolution.clone();
+        let owed_refreshes = self.owed_refreshes.clone();
+        let writes = self.writes.clone();
 
         let synchronize_with = self.synchronize_with.clone();
 
@@ -1853,6 +1892,7 @@ impl Refresher {
                             // start-time checkpoint schema is current.
                             None,
                             refresh_sql.as_deref(),
+                            None,
                         )
                         .await;
                     }
@@ -1894,12 +1934,36 @@ impl Refresher {
                 sleep(delay)
             }
         };
+        // A refresh the dataset owes was requested before this start, so it runs before the
+        // one the start itself has due, if any. A full refresh replaces whatever ran before
+        // it, so there the one that is due ends the request as well.
+        let mut resumed = self.resumed.take();
+        let mut start_refresh_waits = false;
+        if let Some(resumed) = &mut resumed
+            && initial_refresh_delay.is_some_and(|delay| delay.is_zero())
+        {
+            if self.refresh.read().await.mode == RefreshMode::Full {
+                resumed.overrides = None;
+            } else {
+                start_refresh_waits = true;
+            }
+        }
         Ok(Some(tokio::spawn(async move {
-            let mut next_scheduled_refresh_timer: Option<Pin<Box<Sleep>>> =
-                initial_refresh_delay.map(|delay| Box::pin(schedule_refresh(delay)));
-            // An external trigger waiting out its jitter, with its overrides. The loop keeps
-            // serving timers, triggers and completions while it waits.
-            let mut delayed_trigger: Option<(Pin<Box<Sleep>>, Option<RefreshOverrides>)> = None;
+            if let Some(owed) = &owed_refreshes
+                && let Some(ticket) = resumed.as_ref().and_then(|resumed| resumed.owed)
+            {
+                owed.start_again(ticket).await;
+            }
+            let mut next_scheduled_refresh_timer: Option<Pin<Box<Sleep>>> = initial_refresh_delay
+                .filter(|_| resumed.is_none())
+                .map(|delay| Box::pin(schedule_refresh(delay)));
+            // An external trigger waiting out its jitter. The loop keeps serving timers,
+            // triggers and completions while it waits.
+            let mut delayed_trigger: Option<(Pin<Box<Sleep>>, RequestedRefresh)> =
+                resumed.map(|resumed| (Box::pin(sleep(Duration::ZERO)), resumed));
+            // The last recorded request that was started, and the refresh it started as. That
+            // refresh, or a later one that replaced it, ends the request.
+            let mut owed_run: Option<(RefreshRequestId, OwedTicket)> = None;
 
             loop {
                 let scheduled_refresh_future: BoxFuture<()> =
@@ -1921,37 +1985,50 @@ impl Refresher {
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
-                    Some(overrides_opt) = on_start_refresh_external.recv() => {
+                    Some(mut requested) = on_start_refresh_external.recv() => {
                         tracing::debug!("Received external trigger to start refresh");
 
                         // Apply jitter on manual refreshes. For periodic refreshes, jitter
                         // is added to the timer, `next_scheduled_refresh_timer`.
-                        let override_jitter = overrides_opt.as_ref().and_then(|o| o.max_jitter);
+                        let override_jitter = requested.overrides.as_ref().and_then(|o| o.max_jitter);
                         let delay = Self::compute_delay(Duration::ZERO, override_jitter.or(max_jitter));
+                        // While a request waits out a jitter, the refresh that runs goes on.
+                        if !delay.is_zero() {
+                            requested.arrival = None;
+                        }
                         let mut due = Box::pin(sleep(delay));
                         // A trigger replaces one still waiting out its jitter, overrides included,
                         // and starts no later than it, so a caller waiting on either is answered
                         // by its refresh.
-                        if let Some((earlier, _)) = delayed_trigger.take()
-                            && earlier.deadline() < due.deadline()
-                        {
-                            due = earlier;
+                        if let Some((earlier, replaced)) = delayed_trigger.take() {
+                            requested.owed = requested.owed.or(replaced.owed);
+                            requested.arrival = requested.arrival.or(replaced.arrival);
+                            if earlier.deadline() < due.deadline() {
+                                due = earlier;
+                            }
                         }
                         let next_due = earliest_due(&due, next_scheduled_refresh_timer.as_deref());
                         refresh_status.record_dataset_next_refresh(&dataset_name, system_time_at(next_due));
-                        delayed_trigger = Some((due, overrides_opt));
+                        delayed_trigger = Some((due, requested));
                     },
                     () = delayed_trigger_due => {
                         // An external trigger's refresh replaces the interval timer, which
                         // restarts when the refresh completes.
                         next_scheduled_refresh_timer = None;
-                        let overrides_opt = delayed_trigger.take().and_then(|(_, overrides)| overrides);
+                        let RequestedRefresh { overrides, owed, arrival } =
+                            delayed_trigger.take().map_or_default(|(_, requested)| requested);
                         // Numbered here rather than at the trigger: a caller
                         // takes its waiter before triggering, so an id issued
                         // now is one the waiter has not seen and a refresh
                         // already running cannot claim.
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
-                        if let Err(err) = start_refresh.send((request_id, overrides_opt)).await {
+                        if let Some(ticket) = owed {
+                            owed_run = Some((request_id, ticket));
+                        }
+                        if let Some(arrival) = arrival {
+                            arrival.started(request_id);
+                        }
+                        if let Err(err) = start_refresh.send((request_id, overrides)).await {
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
@@ -1967,8 +2044,16 @@ impl Refresher {
 
                         if refresh_succeeded {
                             let completed_at = SystemTime::now();
-                            for refreshed_dataset in refresh_task.get_dataset_names().await {
-                                refresh_status.record_dataset_last_refresh(&refreshed_dataset, completed_at);
+                            let refreshed_datasets = refresh_task.get_dataset_names().await;
+                            let refresh_status = Arc::clone(&refresh_status);
+                            let report = move || {
+                                for refreshed_dataset in refreshed_datasets {
+                                    refresh_status.record_dataset_last_refresh(&refreshed_dataset, completed_at);
+                                }
+                            };
+                            match &owed_refreshes {
+                                Some(owed) => owed.completed(request_id, report),
+                                None => report(),
                             }
                         }
                         after_refresh_task_completed(
@@ -2011,6 +2096,9 @@ impl Refresher {
                             ),
                         ).await;
 
+                        let ran_for = owed_run
+                            .filter(|(started_as, _)| request_id >= *started_as)
+                            .map(|(_, ticket)| ticket);
                         if refresh_succeeded && checkpoint_counting_enabled.load(Ordering::Acquire) && create_checkpoint_snapshot_after_refresh && let Some(checkpointer) = &checkpointer {
                             let refresh_sql = refresh.read().await.sql.as_ref().map(RefreshSQL::to_sql);
                             // Once a full refresh took a new source schema (evolving the table
@@ -2039,7 +2127,17 @@ impl Refresher {
                                 Some(&accelerator),
                                 None,
                                 refresh_sql.as_deref(),
+                                owed_refreshes
+                                    .as_deref()
+                                    .map(|owed| CompletedRefresh { owed, ran_for }),
                             ).await;
+                        } else if !interrupted
+                            && (refresh_succeeded
+                                || !(refresh_status.is_shutdown() || writes_stopped(writes.as_ref())))
+                            && let Some(owed) = &owed_refreshes
+                            && let Some(ticket) = ran_for
+                        {
+                            owed.settle(ticket).await;
                         }
 
                         // The initial load has completed, let's synchronize further refreshes with the existing table and shutdown this refresher
@@ -2059,7 +2157,9 @@ impl Refresher {
                         if refresh_check_interval.is_none() && refresh_succeeded && delayed_trigger.is_none() {
                             refresh_status.clear_dataset_next_refresh(&dataset_name);
                         }
-                        if let Some(refresh_check_interval) = refresh_check_interval {
+                        if !interrupted && std::mem::take(&mut start_refresh_waits) {
+                            next_scheduled_refresh_timer = Some(Box::pin(schedule_refresh(Duration::ZERO)));
+                        } else if let Some(refresh_check_interval) = refresh_check_interval {
                             next_scheduled_refresh_timer = Some(Box::pin(if refresh_succeeded {
                                 schedule_refresh(refresh_check_interval)
                             } else {
@@ -2232,6 +2332,12 @@ pub(crate) fn get_timestamp(time: SystemTime) -> i128 {
         Ok(since_epoch) => nanos(since_epoch),
         Err(before_epoch) => -nanos(before_epoch.duration()),
     }
+}
+
+/// Whether this instance stopped writing a shared acceleration since its table opened, even
+/// if it writes it again: a refresh that failed then may have failed for that.
+fn writes_stopped(writes: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+    writes.is_some_and(|writes| !*writes.borrow() || writes.has_changed().unwrap_or(true))
 }
 
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
@@ -2789,6 +2895,12 @@ mod tests {
         async fn delete(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
+
+        fn owed_refreshes(
+            &self,
+        ) -> Option<&dyn runtime_acceleration::dataset_checkpoint::OwedRefreshStore> {
+            None
+        }
     }
 
     /// Regression test for #14178. Results-cache warmup polls
@@ -3040,7 +3152,7 @@ mod tests {
     ) -> (
         Arc<Refresher>,
         RefreshCompletion,
-        mpsc::Sender<Option<RefreshOverrides>>,
+        mpsc::Sender<RequestedRefresh>,
         Option<tokio::task::JoinHandle<()>>,
     ) {
         started_refresher(status, Refresh::new(RefreshMode::Full)).await
@@ -3053,7 +3165,7 @@ mod tests {
     ) -> (
         Arc<Refresher>,
         RefreshCompletion,
-        mpsc::Sender<Option<RefreshOverrides>>,
+        mpsc::Sender<RequestedRefresh>,
         Option<tokio::task::JoinHandle<()>>,
     ) {
         let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
@@ -3088,7 +3200,7 @@ mod tests {
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
-        let (trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+        let (trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
         let refresh_handle = refresher
             .start(AccelerationRefreshMode::Full(receiver))
             .await
@@ -3115,13 +3227,13 @@ mod tests {
             // A trigger waits out its jitter half the time, so some of these wait.
             for _ in 0..20 {
                 trigger
-                    .send(jittered.clone())
+                    .send(jittered.clone().into())
                     .await
                     .expect("refresher takes the trigger");
             }
             let refreshed = completion.next();
             trigger
-                .send(None)
+                .send(RequestedRefresh::default())
                 .await
                 .expect("refresher takes the trigger");
             assert_eq!(
@@ -3153,7 +3265,7 @@ mod tests {
             // each one.
             for _ in 0..10 {
                 trigger
-                    .send(jittered.clone())
+                    .send(jittered.clone().into())
                     .await
                     .expect("refresher takes the trigger");
                 assert_eq!(
@@ -3412,7 +3524,7 @@ mod tests {
         );
         refresher.with_refresh_completion(completion.clone());
         refresher.checkpointer(Some(Arc::clone(&checkpointer) as _));
-        let (_trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+        let (_trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
         let _refresh = refresher
             .start(AccelerationRefreshMode::Full(receiver))
             .await
@@ -3550,7 +3662,10 @@ mod tests {
         // Trigger the first refresh and wait until it is inside the source scan,
         // where the gate holds it. It cannot complete from here.
         let mut entered_rx = entered.subscribe();
-        trigger.send(None).await.expect("trigger is accepted");
+        trigger
+            .send(RequestedRefresh::default())
+            .await
+            .expect("trigger is accepted");
         timeout(Duration::from_secs(5), entered_rx.changed())
             .await
             .expect("the first refresh reaches the source")
@@ -3583,7 +3698,10 @@ mod tests {
             .await
             .expect_err("a refresh already running when the waiter was taken must not answer it");
 
-        trigger.send(None).await.expect("trigger is accepted");
+        trigger
+            .send(RequestedRefresh::default())
+            .await
+            .expect("trigger is accepted");
         assert_eq!(
             timeout(Duration::from_secs(5), next_request_waiter.wait())
                 .await
@@ -3600,7 +3718,7 @@ mod tests {
     async fn started_gated_refresher() -> (
         Arc<Refresher>,
         RefreshCompletion,
-        mpsc::Sender<Option<RefreshOverrides>>,
+        mpsc::Sender<RequestedRefresh>,
         watch::Sender<bool>,
         watch::Sender<u32>,
         Option<tokio::task::JoinHandle<()>>,
@@ -3645,7 +3763,7 @@ mod tests {
         );
         refresher.with_refresh_completion(refresh_completion.clone());
 
-        let (trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+        let (trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
         let refresh_handle = refresher
             .start(AccelerationRefreshMode::Full(receiver))
             .await
@@ -3759,7 +3877,7 @@ mod tests {
         refresher.set_initial_load_completed(true);
 
         let mut entered_rx = entered.subscribe();
-        let (_trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+        let (_trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
         let refresh_handle = refresher
             .start(AccelerationRefreshMode::Full(receiver))
             .await
@@ -3897,7 +4015,7 @@ mod tests {
         refresher.refresh_on_startup(RefreshOnStartup::Auto);
         refresher.set_initial_load_completed(true);
 
-        let (trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+        let (trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
         let refresh_handle = refresher
             .start(AccelerationRefreshMode::Full(receiver))
             .await
@@ -3918,7 +4036,7 @@ mod tests {
 
         let next = refresh_completion.next();
         trigger
-            .send(None)
+            .send(RequestedRefresh::default())
             .await
             .expect("manual trigger is accepted");
         timeout(Duration::from_secs(5), next.wait())
@@ -3950,7 +4068,10 @@ mod tests {
         let (refresher, refresh_completion, trigger, refresh_handle) =
             started_full_refresher(status::RuntimeStatus::new()).await;
 
-        trigger.send(None).await.expect("trigger is accepted");
+        trigger
+            .send(RequestedRefresh::default())
+            .await
+            .expect("trigger is accepted");
         await_initial_load(&refresher).await;
 
         timeout(Duration::from_secs(5), refresh_completion.any().wait())
@@ -3969,7 +4090,10 @@ mod tests {
             started_full_refresher(status::RuntimeStatus::new()).await;
 
         let waiter = refresh_completion.next();
-        trigger.send(None).await.expect("trigger is accepted");
+        trigger
+            .send(RequestedRefresh::default())
+            .await
+            .expect("trigger is accepted");
         await_initial_load(&refresher).await;
 
         timeout(Duration::from_secs(5), waiter.wait())
@@ -3988,7 +4112,10 @@ mod tests {
             started_full_refresher(status::RuntimeStatus::new()).await;
 
         let waiter = refresh_completion.next();
-        trigger.send(None).await.expect("trigger is accepted");
+        trigger
+            .send(RequestedRefresh::default())
+            .await
+            .expect("trigger is accepted");
         timeout(Duration::from_secs(5), waiter.wait())
             .await
             .expect("the triggered refresh reports its completion");
@@ -4154,7 +4281,7 @@ mod tests {
         );
 
         refresher.with_refresh_completion(refresh_completion.clone());
-        let (trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+        let (trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
         let acceleration_refresh_mode = AccelerationRefreshMode::Full(receiver);
         let refresh_handle = refresher
             .start(acceleration_refresh_mode)
@@ -4162,7 +4289,7 @@ mod tests {
             .expect("Should start refresh task");
 
         trigger
-            .send(None)
+            .send(RequestedRefresh::default())
             .await
             .expect("trigger sent correctly to refresh");
 
@@ -4363,7 +4490,7 @@ mod tests {
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
-            let (trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+            let (trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
             let acceleration_refresh_mode = AccelerationRefreshMode::Append(receiver);
             let refresh_handle = refresher
                 .start(acceleration_refresh_mode)
@@ -4371,7 +4498,7 @@ mod tests {
                 .expect("Should start refresh task");
 
             trigger
-                .send(None)
+                .send(RequestedRefresh::default())
                 .await
                 .expect("trigger sent correctly to refresh");
 
@@ -4515,7 +4642,7 @@ mod tests {
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
-            let (trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+            let (trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
             let acceleration_refresh_mode = AccelerationRefreshMode::Append(receiver);
             let refresh_handle = refresher
                 .start(acceleration_refresh_mode)
@@ -4523,7 +4650,7 @@ mod tests {
                 .expect("Should start refresh task");
 
             trigger
-                .send(None)
+                .send(RequestedRefresh::default())
                 .await
                 .expect("trigger sent correctly to refresh");
 
@@ -4651,7 +4778,7 @@ mod tests {
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
-            let (trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+            let (trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
             let acceleration_refresh_mode = AccelerationRefreshMode::Append(receiver);
             let refresh_handle = refresher
                 .start(acceleration_refresh_mode)
@@ -4659,7 +4786,7 @@ mod tests {
                 .expect("Should start refresh task");
 
             trigger
-                .send(None)
+                .send(RequestedRefresh::default())
                 .await
                 .expect("trigger sent correctly to refresh");
 
@@ -4857,14 +4984,14 @@ mod tests {
             );
 
             refresher.with_refresh_completion(refresh_completion.clone());
-            let (trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+            let (trigger, receiver) = mpsc::channel::<RequestedRefresh>(1);
             let acceleration_refresh_mode = AccelerationRefreshMode::Append(receiver);
             let refresh_handle = refresher
                 .start(acceleration_refresh_mode)
                 .await
                 .expect("Should start refresh task");
             trigger
-                .send(None)
+                .send(RequestedRefresh::default())
                 .await
                 .expect("trigger sent correctly to refresh");
 

@@ -31,9 +31,11 @@ use std::{
 
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
-use cayenne::metastore::object_native::ObjectNativeCatalog;
+use cayenne::{catalog::CatalogError, metastore::object_native::ObjectNativeCatalog};
 use runtime_acceleration::{
-    dataset_checkpoint::{DatasetCheckpointer, deserialize_schema, serialize_schema},
+    dataset_checkpoint::{
+        DatasetCheckpointer, OwedRefresh, OwedRefreshStore, deserialize_schema, serialize_schema,
+    },
     sidecar::{AcceleratorSidecar, SourcePositions},
     snapshot::SnapshotBehavior,
 };
@@ -44,7 +46,7 @@ use runtime_checkpoint_api::{
     mongodb::{MongoCheckpointMetadata, MongoCheckpointStore},
     mysql_binlog::{MySqlBinlogCheckpoint, MySqlBinlogStore},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const DATASET_CHECKPOINT: &str = "spice_sys_dataset_checkpoint";
 
@@ -132,6 +134,31 @@ impl Values {
             .map_err(store_error)?;
         self.catalog
             .set_sidecar_value(&self.key, bytes)
+            .await
+            .map_err(store_error)
+    }
+
+    /// Replaces the value with the one `change` makes of it, or keeps it when `change`
+    /// returns `None`. No other write of the value lands in between, and a value it
+    /// returns is committed even when it is the one held.
+    async fn update(
+        &self,
+        change: impl FnOnce(Option<Map<String, Value>>) -> Option<Map<String, Value>> + Send,
+    ) -> Result<(), CheckpointError> {
+        let caused_by = |source: serde_json::Error| CatalogError::InvalidOperationCausedBy {
+            source: Box::new(source),
+        };
+        self.catalog
+            .update_sidecar_value(&self.key, |held| {
+                let held = held
+                    .map(serde_json::from_slice)
+                    .transpose()
+                    .map_err(caused_by)?;
+                change(held)
+                    .map(|value| serde_json::to_vec(&value))
+                    .transpose()
+                    .map_err(caused_by)
+            })
             .await
             .map_err(store_error)
     }
@@ -496,8 +523,46 @@ impl MySqlBinlogStore for NativeMySqlBinlogStore {
     }
 }
 
-/// `{ "schema_json", "refresh_sql", "updated_at" }`, as the `SQLite` checkpoint row.
+/// The field of a dataset's checkpoint that holds its [`OwedRefresh`].
+const REFRESH_OWED: &str = "refresh_owed";
+
+/// `{ "schema_json", "refresh_sql", "updated_at" }`, as the `SQLite` checkpoint row, and
+/// [`REFRESH_OWED`] while a requested refresh has not ended.
+///
+/// Every write changes the fields it is about and keeps the others, those of a newer
+/// version included.
 struct NativeDatasetCheckpointer(Values);
+
+/// The fields a completed refresh writes.
+fn refreshed(
+    schema: &SchemaRef,
+    refresh_sql: Option<&str>,
+) -> runtime_acceleration::dataset_checkpoint::Result<[(String, Value); 3]> {
+    Ok([
+        ("schema_json".to_string(), serialize_schema(schema)?.into()),
+        ("refresh_sql".to_string(), refresh_sql.into()),
+        ("updated_at".to_string(), now_secs().into()),
+    ])
+}
+
+/// `value` with `schema_json`, or `None` when it has it already.
+fn with_schema(mut value: Map<String, Value>, schema_json: String) -> Option<Map<String, Value>> {
+    let schema_json = Value::String(schema_json);
+    if value.get("schema_json") == Some(&schema_json) {
+        return None;
+    }
+    value.insert("schema_json".to_string(), schema_json);
+    Some(value)
+}
+
+/// `value` with `owed` as its [`REFRESH_OWED`], or without one.
+fn with_owed(mut value: Map<String, Value>, owed: Option<Value>) -> Map<String, Value> {
+    match owed {
+        Some(owed) => value.insert(REFRESH_OWED.to_string(), owed),
+        None => value.remove(REFRESH_OWED),
+    };
+    value
+}
 
 #[async_trait]
 impl DatasetCheckpointer for NativeDatasetCheckpointer {
@@ -511,13 +576,13 @@ impl DatasetCheckpointer for NativeDatasetCheckpointer {
         schema: &SchemaRef,
         refresh_sql: Option<&str>,
     ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
-        let schema_json = serialize_schema(schema)?;
+        let refreshed = refreshed(schema, refresh_sql)?;
         self.0
-            .set(Some(&json!({
-                "schema_json": schema_json,
-                "refresh_sql": refresh_sql,
-                "updated_at": now_secs(),
-            })))
+            .update(|value| {
+                let mut value = value.unwrap_or_default();
+                value.extend(refreshed);
+                Some(value)
+            })
             .await
             .map_err(Into::into)
     }
@@ -560,36 +625,83 @@ impl DatasetCheckpointer for NativeDatasetCheckpointer {
         &self,
         schema: &SchemaRef,
     ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
-        // An absent checkpoint stays absent, so the refresh clock is not reset.
-        let Some(mut value) = self.0.get().await? else {
-            return Ok(());
-        };
-        value["schema_json"] = Value::String(serialize_schema(schema)?);
-        self.0.set(Some(&value)).await.map_err(Into::into)
+        let schema_json = serialize_schema(schema)?;
+        self.0
+            // An absent checkpoint stays absent, so the refresh clock is not reset.
+            .update(|value| with_schema(value?, schema_json))
+            .await
+            .map_err(Into::into)
     }
 
     async fn record_schema(
         &self,
         schema: &SchemaRef,
     ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
-        let schema_json = Value::String(serialize_schema(schema)?);
-        // A new value has no `updated_at`: it records the schema, not a refresh. An
-        // existing one keeps its refresh time and refresh SQL.
-        let value = match self.0.get().await? {
-            Some(mut value) => {
-                if value.get("schema_json") == Some(&schema_json) {
-                    return Ok(());
-                }
-                value["schema_json"] = schema_json;
-                value
-            }
-            None => json!({ "schema_json": schema_json }),
-        };
-        self.0.set(Some(&value)).await.map_err(Into::into)
+        let schema_json = serialize_schema(schema)?;
+        self.0
+            // A new value has no `updated_at`: it records the schema, not a refresh. An
+            // existing one keeps its refresh time and refresh SQL.
+            .update(|value| with_schema(value.unwrap_or_default(), schema_json))
+            .await
+            .map_err(Into::into)
     }
 
     async fn delete(&self) -> runtime_acceleration::dataset_checkpoint::Result<()> {
         self.0.set(None).await.map_err(Into::into)
+    }
+
+    fn owed_refreshes(&self) -> Option<&dyn OwedRefreshStore> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl OwedRefreshStore for NativeDatasetCheckpointer {
+    async fn owed_refresh(
+        &self,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<Option<OwedRefresh>> {
+        let Some(mut value) = self.0.get().await? else {
+            return Ok(None);
+        };
+        let Some(owed) = value.get_mut(REFRESH_OWED) else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_value(owed.take())?)
+    }
+
+    async fn set_owed_refresh(
+        &self,
+        owed: Option<&OwedRefresh>,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        let owed = owed.map(serde_json::to_value).transpose()?;
+        self.0
+            .update(|value| {
+                let value = value.filter(|value| value.contains_key("updated_at"))?;
+                if owed.is_none() && !value.contains_key(REFRESH_OWED) {
+                    return None;
+                }
+                Some(with_owed(value, owed))
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn checkpoint_with_owed_refresh(
+        &self,
+        schema: &SchemaRef,
+        refresh_sql: Option<&str>,
+        owed: Option<&OwedRefresh>,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        let refreshed = refreshed(schema, refresh_sql)?;
+        let owed = owed.map(serde_json::to_value).transpose()?;
+        self.0
+            .update(|value| {
+                let mut value = value.unwrap_or_default();
+                value.extend(refreshed);
+                Some(with_owed(value, owed))
+            })
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -1068,5 +1180,232 @@ mod tests {
             assert!(store.get().await.is_none());
         }
         assert_eq!(positions[0], positions[1]);
+    }
+
+    fn schema_of(column: &str) -> SchemaRef {
+        Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new(column, arrow::datatypes::DataType::Int64, false),
+        ]))
+    }
+
+    /// The dataset checkpointer of `orders` in the catalog at `objects`, and the value it
+    /// writes, both as a process that opens the catalog now sees them.
+    async fn reopened(
+        objects: &Arc<dyn object_store::ObjectStore>,
+    ) -> (Arc<dyn DatasetCheckpointer>, Values) {
+        let catalog = ObjectNativeCatalog::open(Arc::clone(objects), Path::from("catalog"))
+            .await
+            .expect("native catalog");
+        let sidecar = NativeSidecar::new(Arc::new(catalog), "orders".to_string());
+        let checkpointer = sidecar
+            .dataset_checkpointer(SnapshotBehavior::Disabled)
+            .await
+            .expect("dataset checkpointer");
+        (checkpointer, sidecar.values(DATASET_CHECKPOINT))
+    }
+
+    /// Every write of a dataset's checkpoint keeps the fields it is not about, those of a
+    /// newer version included. The refresh owed is one of them: only a write that is given
+    /// what is owed changes it.
+    #[tokio::test]
+    async fn every_checkpoint_write_keeps_the_fields_it_is_not_about() {
+        type Write = for<'a> fn(
+            &'a dyn DatasetCheckpointer,
+            &'a OwedRefresh,
+        ) -> futures::future::BoxFuture<
+            'a,
+            runtime_acceleration::dataset_checkpoint::Result<()>,
+        >;
+
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        ObjectNativeCatalog::create(Arc::clone(&objects), Path::from("catalog"))
+            .await
+            .expect("native catalog");
+        let owed = json!({
+            "refresh_sql": "SELECT * FROM orders",
+            "refresh_mode": "append",
+            "attempts": 2,
+            "of_a_newer_version": [1],
+        });
+        let recorded: OwedRefresh = serde_json::from_value(owed.clone()).expect("an owed refresh");
+
+        // Each write, and whether a refresh is owed after it.
+        let writes: [(&str, Write, bool); 7] = [
+            (
+                "checkpoint",
+                |store, _| Box::pin(async { store.checkpoint(&schema_of("b"), Some("SQL")).await }),
+                true,
+            ),
+            (
+                "set_schema",
+                |store, _| Box::pin(async { store.set_schema(&schema_of("b")).await }),
+                true,
+            ),
+            (
+                "record_schema",
+                |store, _| Box::pin(async { store.record_schema(&schema_of("b")).await }),
+                true,
+            ),
+            (
+                "set_owed_refresh, owed",
+                |store, owed| {
+                    Box::pin(async { owed_store(store).set_owed_refresh(Some(owed)).await })
+                },
+                true,
+            ),
+            (
+                "set_owed_refresh, none",
+                |store, _| Box::pin(async { owed_store(store).set_owed_refresh(None).await }),
+                false,
+            ),
+            (
+                "checkpoint_with_owed_refresh, owed",
+                |store, owed| {
+                    Box::pin(async {
+                        owed_store(store)
+                            .checkpoint_with_owed_refresh(&schema_of("b"), None, Some(owed))
+                            .await
+                    })
+                },
+                true,
+            ),
+            (
+                "checkpoint_with_owed_refresh, none",
+                |store, _| {
+                    Box::pin(async {
+                        owed_store(store)
+                            .checkpoint_with_owed_refresh(&schema_of("b"), None, None)
+                            .await
+                    })
+                },
+                false,
+            ),
+        ];
+        for (name, write, still_owed) in writes {
+            let (_, values) = reopened(&objects).await;
+            values
+                .set(Some(&json!({
+                    "schema_json": serialize_schema(&schema_of("a")).expect("schema"),
+                    "refresh_sql": null,
+                    "updated_at": 1,
+                    "refresh_owed": owed,
+                    "of_a_newer_version": {"kept": true},
+                })))
+                .await
+                .expect("a value of a newer version");
+
+            let (checkpointer, _) = reopened(&objects).await;
+            write(checkpointer.as_ref(), &recorded)
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            let (checkpointer, values) = reopened(&objects).await;
+            let value = values.get().await.expect("get").expect("a value");
+            assert_eq!(
+                value.get("of_a_newer_version"),
+                Some(&json!({"kept": true})),
+                "{name} keeps a field it does not know"
+            );
+            assert_eq!(
+                value.get(REFRESH_OWED),
+                still_owed.then_some(&owed),
+                "{name}: the refresh owed"
+            );
+            assert_eq!(
+                owed_store(checkpointer.as_ref())
+                    .owed_refresh()
+                    .await
+                    .expect("read"),
+                still_owed.then(|| recorded.clone()),
+                "{name}: the refresh owed, as read back"
+            );
+            let schema_written = !name.starts_with("set_owed_refresh");
+            assert_eq!(
+                checkpointer.get_schema().await.expect("schema"),
+                Some(schema_of(if schema_written { "b" } else { "a" })),
+                "{name}: the schema"
+            );
+            assert_eq!(
+                checkpointer.last_checkpoint_time().await.expect("time")
+                    > UNIX_EPOCH.checked_add(Duration::from_secs(1)),
+                name.starts_with("checkpoint"),
+                "{name}: only a completed refresh moves the refresh time"
+            );
+        }
+    }
+
+    fn owed_store(checkpointer: &dyn DatasetCheckpointer) -> &dyn OwedRefreshStore {
+        checkpointer
+            .owed_refreshes()
+            .expect("the native checkpoint keeps the refresh owed")
+    }
+
+    /// An instance that another one took the dataset over from learns so when it records a
+    /// refresh, also one equal to the record it left.
+    #[tokio::test]
+    async fn an_instance_that_was_taken_over_cannot_record_a_refresh() {
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        ObjectNativeCatalog::create(Arc::clone(&objects), Path::from("catalog"))
+            .await
+            .expect("native catalog");
+        let owed = OwedRefresh {
+            attempts: 1,
+            ..OwedRefresh::default()
+        };
+        let (replaced, _) = reopened(&objects).await;
+        replaced
+            .checkpoint(&schema_of("a"), None)
+            .await
+            .expect("checkpoint");
+        owed_store(replaced.as_ref())
+            .set_owed_refresh(Some(&owed))
+            .await
+            .expect("recorded");
+
+        let (writer, _) = reopened(&objects).await;
+        owed_store(writer.as_ref())
+            .set_owed_refresh(None)
+            .await
+            .expect("removed");
+        owed_store(replaced.as_ref())
+            .set_owed_refresh(Some(&owed))
+            .await
+            .expect_err("another instance writes the dataset");
+        let (reader, _) = reopened(&objects).await;
+        assert_eq!(
+            owed_store(reader.as_ref())
+                .owed_refresh()
+                .await
+                .expect("read"),
+            None
+        );
+    }
+
+    /// A dataset without a completed load loads at every start, so nothing is recorded for
+    /// it, and what a reader takes for its checkpoint stays absent.
+    #[tokio::test]
+    async fn no_refresh_is_owed_before_the_first_checkpoint() {
+        let (native, _pool, _directory) = sidecars().await;
+        let checkpointer = native
+            .dataset_checkpointer(SnapshotBehavior::Disabled)
+            .await
+            .expect("dataset checkpointer");
+        let store = owed_store(checkpointer.as_ref());
+        let owed = OwedRefresh {
+            attempts: 1,
+            ..OwedRefresh::default()
+        };
+
+        store.set_owed_refresh(Some(&owed)).await.expect("set");
+        assert_eq!(store.owed_refresh().await.expect("read"), None);
+        assert_eq!(checkpointer.get_schema().await.expect("schema"), None);
+
+        checkpointer
+            .record_schema(&schema_of("a"))
+            .await
+            .expect("record the schema");
+        store.set_owed_refresh(Some(&owed)).await.expect("set");
+        assert_eq!(store.owed_refresh().await.expect("read"), None);
+        assert!(!checkpointer.exists().await, "a schema alone is no load");
     }
 }

@@ -506,6 +506,15 @@ impl runtime_checkpoint_api::BlobCheckpointStore for InitialLoad {
     }
 }
 
+/// The role of an instance that writes a shared acceleration while `writes` is `true`.
+pub(super) fn writer(writes: tokio::sync::watch::Receiver<bool>) -> super::SharedAcceleration {
+    super::SharedAcceleration::Writer {
+        initial_load: Arc::new(InitialLoad(parking_lot::Mutex::new(None))),
+        writes,
+        reload: Arc::new(|| {}),
+    }
+}
+
 /// Drains a table over `accelerator` whose change sink's close is refused:
 /// one this instance writes through one location when `shared`, or one it
 /// alone holds.
@@ -530,11 +539,7 @@ async fn drain_a_table_whose_close_is_refused(
         Handle::current(),
     );
     if shared {
-        builder.shared(super::SharedAcceleration::Writer {
-            initial_load: Arc::new(InitialLoad(parking_lot::Mutex::new(None))),
-            writes,
-            reload: Arc::new(|| {}),
-        });
+        builder.shared(writer(writes));
     }
     let mut table = builder.build().await.expect("table");
     let context = ChangeSinkContext::new(TableReference::bare("refused_close_drain"), accelerator);

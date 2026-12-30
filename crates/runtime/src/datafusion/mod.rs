@@ -7693,7 +7693,7 @@ impl DataFusion {
                     serde_json::to_string(o).map_err(|_| Error::UnableToTriggerRefresh {
                         dataset_name: dataset_name.to_string(),
                         source: crate::accelerated::Error::FailedToTriggerRefresh {
-                            source: tokio::sync::mpsc::error::SendError(None),
+                            source: tokio::sync::mpsc::error::SendError(()),
                         },
                     })?,
                 )

@@ -2104,6 +2104,32 @@ impl Domain {
             .await
     }
 
+    /// Replace the bookkeeping value under `key` with the one `change` makes of
+    /// it, or keep it when `change` returns `None`. No other write of the value
+    /// lands in between, so none is lost. A value `change` returns is committed
+    /// even when it equals the one held here, so that `Ok` means this instance
+    /// still writes the log.
+    /// # Errors
+    /// Returns the error of `change`, or an error when the commit is not accepted.
+    pub async fn update_sidecar_value(
+        &self,
+        key: &str,
+        change: impl FnOnce(Option<&[u8]>) -> CatalogResult<Option<Vec<u8>>> + Send,
+    ) -> CatalogResult<()> {
+        let mut inner = self.inner.take().await;
+        let held = inner
+            .reader
+            .state
+            .positions
+            .get(&(key.to_string(), String::new()));
+        let Some(value) = change(held.map(Vec::as_slice))? else {
+            return Ok(());
+        };
+        inner
+            .commit(vec![super::position(key, "", Some(value))])
+            .await
+    }
+
     /// Create a table on the log of a dataset that exists, or open the one there is.
     /// A log whose dataset is gone never holds a table again: the drop that removed it
     /// deletes the log's folder, whichever instance writes the log by then. So this

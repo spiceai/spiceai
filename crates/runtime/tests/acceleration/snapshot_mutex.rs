@@ -92,6 +92,12 @@ impl DatasetCheckpointer for MockCheckpointer {
     async fn delete(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     }
+
+    fn owed_refreshes(
+        &self,
+    ) -> Option<&dyn runtime_acceleration::dataset_checkpoint::OwedRefreshStore> {
+        None
+    }
 }
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {

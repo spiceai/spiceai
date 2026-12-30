@@ -11767,5 +11767,300 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 )
             );
         }
+
+        struct FullRefreshSourceState {
+            rows: parking_lot::Mutex<Vec<i64>>,
+            block_next_scan: AtomicBool,
+            scan_started: Arc<tokio::sync::Notify>,
+            scan_aborted: Arc<tokio::sync::Notify>,
+            release_scan: Arc<tokio::sync::Notify>,
+        }
+
+        impl std::fmt::Debug for FullRefreshSourceState {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("FullRefreshSourceState").finish()
+            }
+        }
+
+        #[derive(Debug)]
+        struct FullRefreshTableProvider {
+            state: Arc<FullRefreshSourceState>,
+        }
+
+        #[async_trait]
+        impl TableProvider for FullRefreshTableProvider {
+            fn schema(&self) -> arrow::datatypes::SchemaRef {
+                empty_table().schema()
+            }
+
+            fn table_type(&self) -> datafusion::datasource::TableType {
+                datafusion::datasource::TableType::Base
+            }
+
+            async fn scan(
+                &self,
+                state: &dyn datafusion::catalog::Session,
+                projection: Option<&[usize]>,
+                filters: &[datafusion::prelude::Expr],
+                limit: Option<usize>,
+            ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>
+            {
+                if self.state.block_next_scan.swap(false, Ordering::SeqCst) {
+                    struct NotifyOnDrop(Option<Arc<tokio::sync::Notify>>);
+                    impl Drop for NotifyOnDrop {
+                        fn drop(&mut self) {
+                            if let Some(notify) = self.0.take() {
+                                notify.notify_one();
+                            }
+                        }
+                    }
+                    let mut on_abort = NotifyOnDrop(Some(Arc::clone(&self.state.scan_aborted)));
+                    self.state.scan_started.notify_one();
+                    self.state.release_scan.notified().await;
+                    on_abort.0 = None;
+                }
+                let schema = empty_table().schema();
+                let values = self.state.rows.lock().clone();
+                let batch = arrow::record_batch::RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(arrow::array::Int64Array::from(values))],
+                )
+                .expect("record batch of ids");
+                let mem = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+                    .expect("mem table of ids");
+                mem.scan(state, projection, filters, limit).await
+            }
+        }
+
+        struct FullRefreshConnectorFactory {
+            prefix: &'static str,
+            state: Arc<FullRefreshSourceState>,
+        }
+
+        #[derive(Debug)]
+        struct FullRefreshConnector {
+            state: Arc<FullRefreshSourceState>,
+        }
+
+        impl DataConnectorFactory for FullRefreshConnectorFactory {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn create<'a>(
+                &'a self,
+                _params: ConnectorParams,
+                _context: &'a dyn crate::dataconnector::ConnectorContext,
+            ) -> Pin<Box<dyn Future<Output = NewDataConnectorResult> + Send + 'a>> {
+                let state = Arc::clone(&self.state);
+                Box::pin(async move {
+                    Ok(Arc::new(FullRefreshConnector { state }) as Arc<dyn DataConnector>)
+                })
+            }
+
+            fn prefix(&self) -> &'static str {
+                self.prefix
+            }
+
+            fn parameters(&self) -> &'static [ParameterSpec] {
+                &[]
+            }
+        }
+
+        #[async_trait]
+        impl DataConnector for FullRefreshConnector {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            async fn read_provider(
+                &self,
+                _context: &dyn crate::dataconnector::ConnectorContext,
+                _dataset: &DatasetSpec,
+            ) -> DataConnectorResult<Arc<dyn TableProvider>> {
+                Ok(Arc::new(FullRefreshTableProvider {
+                    state: Arc::clone(&self.state),
+                }))
+            }
+        }
+
+        /// Regression repro for #18505: a `refresh_mode: full` refresh on an
+        /// object-native Cayenne dataset that is cut off by a lost writer lease
+        /// must run again once this instance reopens as writer, rather than
+        /// reporting `Ready` while serving the old rows.
+        async fn a_full_refresh_cut_off_by_a_lost_writer_lease_runs_again(
+            connector_prefix: &'static str,
+            refresh_check_interval: Option<&str>,
+        ) {
+            let state = Arc::new(FullRefreshSourceState {
+                rows: parking_lot::Mutex::new(vec![1, 2, 3]),
+                block_next_scan: AtomicBool::new(false),
+                scan_started: Arc::new(tokio::sync::Notify::new()),
+                scan_aborted: Arc::new(tokio::sync::Notify::new()),
+                release_scan: Arc::new(tokio::sync::Notify::new()),
+            });
+            register_connector_factory(
+                connector_prefix,
+                Arc::new(FullRefreshConnectorFactory {
+                    prefix: connector_prefix,
+                    state: Arc::clone(&state),
+                }),
+            )
+            .await;
+
+            let directory = tempfile::tempdir().expect("state location");
+            let mut dataset = spicepod_dataset(&format!("{connector_prefix}:any"), "orders");
+            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                engine: Some("cayenne".into()),
+                mode: Some(spicepod::acceleration::Mode::File),
+                refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
+                refresh_check_interval: refresh_check_interval.map(ToString::to_string),
+                refresh_jitter_enabled: false,
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            let mut app = app::AppBuilder::new("writer_change_reload")
+                .with_dataset(dataset)
+                .build();
+            app.runtime
+                .params
+                .insert("cayenne_vnext".into(), "enabled".into());
+            app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+                location: url::Url::from_directory_path(directory.path())
+                    .expect("state URL")
+                    .to_string(),
+                params: None,
+            });
+            let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
+            runtime
+                .accelerator_engine_registry
+                .register_accelerator_engine(
+                    Engine::Cayenne,
+                    Arc::new(accelerator_cayenne::CayenneAccelerator::new()),
+                )
+                .await;
+            tokio::spawn(crate::Runtime::reload_on_writer_changes(
+                Arc::downgrade(&runtime),
+                runtime
+                    .df
+                    .take_writer_role_changes()
+                    .expect("nothing else handles the changes of writer"),
+            ));
+            Arc::clone(&runtime).set_components_initializing().await;
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                Arc::clone(&runtime).load_datasets(),
+            )
+            .await
+            .expect("initial load must end");
+
+            expect_orders(&runtime).await;
+            // The load that recorded its time is also checkpointed before the next refresh.
+            let ready = test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                status_of_orders(&runtime) == Some(status::ComponentStatus::Ready)
+                    && runtime
+                        .status()
+                        .dataset_freshness(&orders())
+                        .last_refresh
+                        .is_some()
+            })
+            .await;
+            assert!(
+                ready,
+                "premise: initial load must be Ready, got {:?}",
+                status_of_orders(&runtime)
+            );
+
+            let served = runtime.df.capture_table_instance(&orders()).await;
+            let registered = runtime
+                .df
+                .get_accelerated_table_provider("orders")
+                .await
+                .expect("orders is registered");
+            let cayenne = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+                registered.as_ref(),
+                spice_table::LayerWalk::Write,
+            )
+            .expect("a Cayenne table");
+            let gate = cayenne.write_gate().clone();
+
+            // Advance source to v2 and start a full refresh that blocks mid-scan.
+            *state.rows.lock() = vec![10, 20, 30];
+            state.block_next_scan.store(true, Ordering::SeqCst);
+            let _ = runtime
+                .df
+                .refresh_table(&orders(), None)
+                .await
+                .expect("trigger full refresh");
+            tokio::time::timeout(Duration::from_secs(10), state.scan_started.notified())
+                .await
+                .expect("premise: v2 full refresh must enter scan");
+
+            // Lose the writer lease while the v2 full refresh is in flight.
+            gate.set(false);
+            tokio::time::timeout(Duration::from_secs(10), state.scan_aborted.notified())
+                .await
+                .expect("premise: losing the writer lease must cut off the in-flight refresh");
+
+            // Regain the writer lease and wait for the dataset to reopen as writer.
+            gate.set(true);
+            let reopened_as_writer =
+                test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                    if runtime.df.table_instance_is_current(&served).await {
+                        return false;
+                    }
+                    let Ok(table) = runtime.df.get_accelerated_table_provider("orders").await else {
+                        return false;
+                    };
+                    let Some(provider) =
+                        spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+                            table.as_ref(),
+                            spice_table::LayerWalk::Write,
+                        )
+                    else {
+                        return false;
+                    };
+                    provider.write_gate().allows()
+                        && !provider.write_gate().opened_before_takeover()
+                })
+                .await;
+            assert!(
+                reopened_as_writer,
+                "premise: dataset must reopen as writer after regaining lease"
+            );
+
+            // Spec: the interrupted full refresh must run again instead of leaving
+            // the dataset Ready with the old v1 rows [1, 2, 3].
+            let updated_to_v2 =
+                test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                    ids(&runtime).await == Ok(vec![10, 20, 30])
+                })
+                .await;
+            let got_rows = ids(&runtime).await;
+            let got_status = status_of_orders(&runtime);
+            runtime.status.mark_shutdown();
+            assert!(
+                updated_to_v2,
+                "a full refresh cut off by a lost writer lease must run again (interval={refresh_check_interval:?}): expected [10, 20, 30], got rows={got_rows:?}, status={got_status:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_full_refresh_within_interval_cut_off_by_a_lost_writer_lease_runs_again() {
+            a_full_refresh_cut_off_by_a_lost_writer_lease_runs_again(
+                "lease_loss_full_180s",
+                Some("180s"),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_manual_full_refresh_cut_off_by_a_lost_writer_lease_runs_again() {
+            a_full_refresh_cut_off_by_a_lost_writer_lease_runs_again(
+                "lease_loss_full_manual",
+                None,
+            )
+            .await;
+        }
     }
 }

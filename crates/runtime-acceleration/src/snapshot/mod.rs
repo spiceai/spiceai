@@ -4839,6 +4839,10 @@ mod tests {
         async fn delete(&self) -> DatasetCheckpointResult<()> {
             Ok(())
         }
+
+        fn owed_refreshes(&self) -> Option<&dyn crate::dataset_checkpoint::OwedRefreshStore> {
+            None
+        }
     }
 
     /// A conflict budget that keeps contention tests fast.
@@ -10241,6 +10245,10 @@ mod tests {
 
         async fn delete(&self) -> DatasetCheckpointResult<()> {
             Ok(())
+        }
+
+        fn owed_refreshes(&self) -> Option<&dyn crate::dataset_checkpoint::OwedRefreshStore> {
+            None
         }
     }
 
