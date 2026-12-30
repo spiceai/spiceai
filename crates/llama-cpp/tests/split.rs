@@ -322,6 +322,60 @@ fn rpc_protocol_major_is_the_forks() {
     }
 }
 
+/// The two sockets of the connection `_model` holds to the server on `port`: the client's, then
+/// the server's. The model keeps both open, so they can be borrowed for as long as it lives.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn connection_to(_model: &Model, port: u16) -> [std::os::fd::BorrowedFd<'_>; 2] {
+    use nix::sys::socket::{SockaddrIn, getpeername, getsockname};
+
+    // `getsockname` and `getpeername` fail on a number that is no connected socket.
+    let find = |local: Option<u16>, peer: u16| {
+        let found: Vec<_> = (3..1024)
+            .filter_map(|fd| {
+                let ours = getsockname::<SockaddrIn>(fd).ok()?.port();
+                let theirs = getpeername::<SockaddrIn>(fd).ok()?.port();
+                (theirs == peer && local.is_none_or(|port| port == ours)).then_some((fd, ours))
+            })
+            .collect();
+        let [found] = found[..] else {
+            panic!("one socket from {local:?} to {peer}: {found:?}");
+        };
+        found
+    };
+    let (client, client_port) = find(None, port);
+    let (server, _) = find(Some(port), client_port);
+    // SAFETY: the ports identify both ends of the model's connection. The model closes the
+    // client's when it is dropped, and the server closes its own after that.
+    [client, server].map(|fd| unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) })
+}
+
+/// A server whose host stops answering never closes its connection, so only keepalive ends the
+/// wait for its reply: after 60 s idle, and 6 probes 10 s apart.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn both_ends_of_a_split_s_connection_probe_a_silent_peer() {
+    #[cfg(target_os = "macos")]
+    use nix::sys::socket::sockopt::TcpKeepAlive as Idle;
+    #[cfg(target_os = "linux")]
+    use nix::sys::socket::sockopt::TcpKeepIdle as Idle;
+    use nix::sys::socket::{getsockopt, sockopt};
+
+    let (_held, devices) = servers(1);
+    let model = split(&qwen3(), &devices);
+    let endpoint = devices[0].description();
+    let (_, port) = endpoint.rsplit_once(':').expect("an endpoint has a port");
+    let ends = connection_to(&model, port.parse().expect("a port number"));
+    for (end, socket) in ["client", "server"].into_iter().zip(&ends) {
+        let keepalive = (
+            getsockopt(socket, sockopt::KeepAlive).expect("reads SO_KEEPALIVE"),
+            getsockopt(socket, Idle).expect("reads the idle time"),
+            getsockopt(socket, sockopt::TcpKeepInterval).expect("reads the interval"),
+            getsockopt(socket, sockopt::TcpKeepCount).expect("reads the probe count"),
+        );
+        assert_eq!(keepalive, (true, 60, 10, 6), "the {end}'s end");
+    }
+}
+
 /// A one-token decode keeps the split of a K/V head one device holds whole, as it holds the only
 /// head of a model with fewer K/V heads than devices: the one-token K (`[64, 1]`) moves to the
 /// singleton dimension, where its K norm runs (spiceai/llama.cpp#44). On these models a split

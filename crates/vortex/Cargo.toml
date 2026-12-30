@@ -12,6 +12,7 @@ version = { workspace = true }
 
 [dependencies]
 arrow-schema = { workspace = true }
+arrow_tools = { path = "../arrow_tools" }
 async-trait = { workspace = true }
 # Sole source of the CPU entitlement, which caps the derived intra-file scan
 # concurrency (see `VortexSource::resolved_scan_concurrency`).

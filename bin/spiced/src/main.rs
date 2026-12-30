@@ -22,6 +22,7 @@ limitations under the License.
 mod dial9_recording;
 
 use std::mem::size_of;
+use std::time::Duration;
 
 // Spice runtime requires at least 64-bit pointer size (8 bytes).
 // This compile-time assertion prevents building on 32-bit platforms.
@@ -245,11 +246,16 @@ fn load_and_run(
     // However the run ended: a request, a cache or a load can hold a model past the runtime that
     // served it, as when a second signal cuts the shutdown short.
     spiced::unload_models();
+    runtime_async::stop_runtime(tokio_runtime, BLOCKING_WORK_EXIT_TIMEOUT);
     #[cfg(feature = "dial9")]
-    dial9_recording::finish(recorder, tokio_runtime);
+    dial9_recording::finish(recorder);
     result?;
     Ok(())
 }
+
+/// How long the exit waits for the main runtime's blocking work that is still
+/// running once the shutdown is done.
+const BLOCKING_WORK_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The version `--version` prints and every run opens with, naming the commit it
 /// was built from: `v2.5.0+models (6c9b6e4a7e)`.
