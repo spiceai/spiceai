@@ -7,6 +7,7 @@
     "docker.io/clickhouse/clickhouse-server:24.8": "sha256:1ffa82edee000a42c09313bd9f1293d94c570aee74babc1b3ca9983a35fa597b",
     "docker.io/clickhouse/clickhouse-server:26.3": "sha256:232a7ff4126e858736e54ad25541decda3afe68e28ea45853bd5d1b6248ce6dc",
     "docker.io/crazymax/samba:4.23.15": "sha256:d66989d317fcff49f28f8d88427db186fbe38162bb2ca2e08aba4ee125767801",
+    "docker.io/dovecot/dovecot:2.3.21.1": "sha256:547d28f9a893c93a1d2f6dc164880cd7bfa74009106dfa46b36a6a2ee636d921",
     "docker.io/envoyproxy/envoy:v1.31.5": "sha256:2ef22f7a72d3008d68bd4912f52b9a3d466d00db31a567dffa1b103e42eb9198",
     "docker.io/gvenzl/oracle-free:23.26.4": "sha256:188ff1612d2abe1f33a8999aa9a5495a372031fc71b68fca8f375315f28e065d",
     "docker.io/hashicorp/vault:1.18": "sha256:750bb37c1638fa194ab37053a81618c61bb0491ddec6fccac87c07a8e6cd8166",
