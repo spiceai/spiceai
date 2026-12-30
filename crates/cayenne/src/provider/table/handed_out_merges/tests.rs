@@ -2944,54 +2944,120 @@ async fn a_pass_that_listed_the_files_earlier_leaves_a_newer_claim_alone() {
     trio.assert_rows().await;
 }
 
-/// A change of the dataset's schema overtakes a merge, whether the instance read
-/// the files before it or after: the merge failed on neither side, and its files
-/// are free for the next.
+/// The change that adds a column to `table`.
+fn one_more_column(table: &CayenneTableProvider) -> arrow_tools::schema_evolution::WideningPlan {
+    let mut fields: Vec<Field> = keyless_schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.push(Field::new("added", DataType::Int64, true));
+    let change = arrow_tools::schema_evolution::classify(
+        &table.table_schema(),
+        &Schema::new(fields),
+        &arrow_tools::schema_evolution::EvolutionContext {
+            constraint_columns: &[],
+        },
+    );
+    let arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) = change else {
+        panic!("a column more widens the schema");
+    };
+    plan
+}
+
+/// Returns a merge across a change of the dataset's schema that came after the
+/// instance merged the files, or before.
+async fn a_schema_change_overtakes_a_merge(name: &'static str, merged_before: bool) {
+    let trio = Trio::with_batches(name, 4).await;
+    let table = &trio.writer.table;
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let before = if merged_before {
+        Some(trio.merge(0, &merge).await)
+    } else {
+        None
+    };
+    table
+        .evolve_schema_live(&one_more_column(table))
+        .await
+        .expect("add a column to the live table");
+    let merged = match before {
+        Some(merged) => merged,
+        None => trio.merge(0, &merge).await,
+    };
+    assert_eq!(
+        merged.outputs.is_empty(),
+        !merged_before,
+        "an instance that read the new schema merges nothing"
+    );
+    let files = trio.files().await;
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Overtaken);
+    assert_eq!(trio.files().await, files);
+    assert!(
+        trio.hand_out().await.is_some(),
+        "its files can be handed out again"
+    );
+    trio.assert_rows().await;
+}
+
+/// A change of the dataset's schema overtakes a merge that read the files before
+/// it: the merge did not fail, and its files are free for the next.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_schema_change_overtakes_a_merge() {
-    for (name, merged_before) in [
-        ("small_files_schema_after", true),
-        ("small_files_schema_before", false),
-    ] {
-        let trio = Trio::with_batches(name, 4).await;
-        let table = &trio.writer.table;
-        let merge = trio.hand_out().await.expect("a merge is due");
-        let before = if merged_before {
-            Some(trio.merge(0, &merge).await)
-        } else {
-            None
-        };
-        let mut fields: Vec<Field> = keyless_schema()
-            .fields()
-            .iter()
-            .map(|field| field.as_ref().clone())
-            .collect();
-        fields.push(Field::new("added", DataType::Int64, true));
-        let change = arrow_tools::schema_evolution::classify(
-            &table.table_schema(),
-            &Schema::new(fields),
-            &arrow_tools::schema_evolution::EvolutionContext {
-                constraint_columns: &[],
-            },
-        );
-        let arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) = change else {
-            panic!("a column more widens the schema");
-        };
-        table
-            .evolve_schema_live(&plan)
-            .await
-            .expect("add a column to the live table");
-        let merged = match before {
-            Some(merged) => merged,
-            None => trio.merge(0, &merge).await,
-        };
-        let files = trio.files().await;
-        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Overtaken);
-        assert_eq!(trio.files().await, files);
-        assert!(
-            trio.hand_out().await.is_some(),
-            "its files can be handed out again"
-        );
+async fn a_schema_change_after_the_read_overtakes_the_merge() {
+    a_schema_change_overtakes_a_merge("small_files_schema_after", true).await;
+}
+
+/// Likewise when the instance would read them after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_change_before_the_read_overtakes_the_merge() {
+    a_schema_change_overtakes_a_merge("small_files_schema_before", false).await;
+}
+
+/// A schema change that lands while a returned merge waits for the writers leaves
+/// the dataset as one that lands after its commit: with the merged files, which
+/// hold the rows of those they replaced under the schema they had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_change_while_the_commit_waits_loses_no_row() {
+    let trio = Trio::with_batches("small_files_schema_during", 4).await;
+    let table = Arc::clone(&trio.writer.table);
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let merged = trio.merge(0, &merge).await;
+    // The change stops with the writers held, before the new schema is live.
+    let statistics = table.table_statistics_persistence_lock.lock().await;
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    *table.test_schema_statistics_lock_probe.lock() =
+        Some((entered, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    let change = tokio::spawn({
+        let table = Arc::clone(&table);
+        let plan = one_more_column(&table);
+        async move { table.evolve_schema_live(&plan).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached)
+        .await
+        .expect("the change reaches its catalog update")
+        .expect("the change reports its arrival");
+    let writers = table.write_lock_arc();
+    let held = Arc::strong_count(&writers);
+    let commit = tokio::spawn({
+        let table = Arc::clone(&table);
+        let merged = merged.clone();
+        async move { table.commit_handed_out_merge(&merged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while Arc::strong_count(&writers) == held {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the commit waits for the writers");
+    drop(statistics);
+    change.await.expect("join").expect("add a column");
+    let outcome = commit.await.expect("join").expect("a definite outcome");
+    assert_eq!(outcome, MergeCommitOutcome::Committed);
+    assert_eq!(trio.files().await, output_names(&merged));
+    trio.assert_rows().await;
+    let without_a_value = format!("{} WHERE added IS NULL", trio.name);
+    for instance in [&trio.writer, &trio.others[0]] {
+        assert_eq!(instance.rows(&without_a_value).await, trio.expected);
     }
 }
 
