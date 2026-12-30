@@ -762,7 +762,6 @@ fn bag_of_words(query: &str) -> UserInputAst {
 #[cfg(test)]
 mod tests {
     use std::ops::Bound;
-    use std::sync::Arc;
 
     use tantivy_fst::Regex;
 
