@@ -66,6 +66,11 @@ SELECT id, round(f, 2) FROM t WHERE id = 5;
 -- keeps federated: round
 SELECT count(*) FROM t WHERE id = 1 AND round(f * 0 + 0.49999999999999994) = 0;
 
+-- The minutes of a difference are all of them, not the minutes within the hour.
+-- oracle-sql: SELECT id FROM t WHERE extract(epoch FROM ts - timestamp '2024-03-15') / 60 >= 60
+-- keeps federated: date_part
+SELECT id FROM t WHERE date_part('minute', ts - timestamp '2024-03-15 00:00:00') >= 60;
+
 -- oracle-sql: SELECT id, date_bin('15 minutes', ts, timestamp '1970-01-01') FROM t
 -- keeps federated: date_bin
 SELECT id, date_bin(INTERVAL '15 minutes', ts) FROM t;
@@ -145,6 +150,7 @@ SELECT id, replace(s, 'o', '0') FROM t;
 -- sends federated: abs
 SELECT id, abs(i) FROM t WHERE abs(i) > 5;
 
+-- oracle-sql: SELECT id, i FROM t
 -- sends federated: round
 SELECT id, round(i, 2) FROM t;
 

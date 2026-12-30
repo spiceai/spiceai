@@ -750,6 +750,8 @@ const POSTGRES_DATE_PART_FIELDS: &[&str] = &[
 ///   `integer`, which a literal is.
 /// * `date_part('epoch', …)` of an interval counts 365.25 days in a year, and 360
 ///   in `DataFusion`.
+/// * `date_part('minute', …)` of the difference of two timestamps, a `Duration`,
+///   is the minute within the hour there, and all of its minutes in `DataFusion`.
 /// * `to_hex` of a negative `integer` has 8 digits, and 16 in `DataFusion`. The
 ///   operand is a `bigint` column or cast, because `PostgreSQL` types an
 ///   expression such as `0 - id` more narrowly.
@@ -769,10 +771,13 @@ fn postgres_can_translate(
         ("date_part", [Expr::Literal(field, _), source]) => {
             field.try_as_str().flatten().is_some_and(|field| {
                 names_one_of(field, POSTGRES_DATE_PART_FIELDS)
-                    && (!field.eq_ignore_ascii_case("epoch")
-                        || operand_is(source, |data_type| {
-                            !matches!(data_type, DataType::Interval(_) | DataType::Duration(_))
-                        }))
+                    && source
+                        .get_type(scope)
+                        .is_ok_and(|data_type| match data_type {
+                            DataType::Duration(_) => false,
+                            DataType::Interval(_) => !field.eq_ignore_ascii_case("epoch"),
+                            _ => true,
+                        })
             })
         }
         ("log", args) => args.len() == 1,
@@ -1937,6 +1942,7 @@ mod tests {
             round(vec![float.clone()]),
             round(vec![float, lit(2)]),
             date_part(lit("epoch"), span()),
+            date_part(lit("minute"), stamp() - stamp()),
             date_part(lit("second"), stamp()),
             trunc(vec![col("start"), lit(2)]),
             to_hex(cast(col("start"), DataType::Int32)),
