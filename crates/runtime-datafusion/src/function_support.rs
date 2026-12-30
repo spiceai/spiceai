@@ -648,7 +648,8 @@ fn is_an_integer_from(expr: &Expr, least: i64) -> bool {
 }
 
 /// Whether this scalar call can be handed to `MySQL`: one of
-/// [`MYSQL_SCALAR_FUNCTIONS`], or a call whose arguments `MySQL` reads alike.
+/// [`MYSQL_NUMERIC_FUNCTIONS`] or [`MYSQL_TEXT_FUNCTIONS`] over that type, or a call
+/// whose arguments `MySQL` reads alike.
 ///
 /// * `substr` counts a start below 1 from the end there, and answers `''` for 0.
 /// * `left` and `right` answer `''` for a negative count, where `DataFusion`
