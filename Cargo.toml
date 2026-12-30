@@ -364,6 +364,7 @@ iceberg-datafusion = "=0.11.0"
 iceberg-storage-opendal = { version = "=0.11.0", features = ["opendal-s3", "opendal-gcs", "opendal-fs"] }
 iceberg_test_utils = "=0.11.0"
 imap = { git = "https://github.com/jonhoo/rust-imap", rev = "6fe22ed11a1ccffe1799a73f48e589366d8d100f" }
+imap-proto = "0.16.7"
 indexmap = "2"
 insta = { version = "1.46.3", features = ["filters"] }
 itertools = "0.14"
