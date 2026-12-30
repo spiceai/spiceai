@@ -833,7 +833,7 @@ the cast of intervals, the fallback provider and the public planner.
 | An unsigned MySQL integer column reads into the unsigned Arrow type (table-providers PR #30, `451a637`) | It reads as signed, so a value above the signed maximum fails the query | silent (query failure, wrong type) | `test/spicescript/mysql-unsigned-negation.yaml`, which expects `UInt64` for a `BIGINT UNSIGNED` column and reads 2^63, above the signed maximum; tagged `long`, so it runs after merge. The narrower types have no check |
 | MySQL result columns keep the order the query returns them in (table-providers PR #632, a revert of upstream's reordering) | Some federated MySQL queries fail ([#10557](https://github.com/spiceai/spiceai/pull/10557)) | silent (query failure) | `crates/data_components/src/mysql/mod.rs::tests::mysql_columns_keep_the_order_of_the_statement` |
 | A MySQL column type with no Arrow form is an error, not a panic (table-providers PR #29, `12321c0`) | A table with a `GEOMETRY` or `VECTOR` column panics a worker instead of failing to load with a message | silent (panic) | `crates/data_components/src/mysql/mod.rs::tests::a_mysql_column_without_an_arrow_form_is_an_error` |
-| `pg_sslrootcert` can hold the certificate text (table-providers PR #634) | A dataset configured with the certificate itself fails to connect, because the text is read as a path | silent (connection failure) | `crates/data-connectors/connector-postgres/src/replication.rs::tests::the_pool_accepts_an_inline_pem_sslrootcert` |
+| `pg_sslrootcert` can hold the certificate text (table-providers PR #634) | A dataset configured with the certificate itself fails to connect, because the text is read as a path | silent (connection failure) | `crates/data-connectors/connector-postgres/src/replication.rs::tests::the_pool_accepts_an_inline_pem_sslrootcert` for not taking the text for a path; reading the certificate from the text is **GAP** — it needs a PostgreSQL server with TLS; in the fork, `load_root_certs_accepts_inline_pem` and `load_root_certs_accepts_escaped_newline_inline_pem` |
 | The PostgreSQL pool keeps a minimum of idle connections when asked (table-providers PR #451) | `pg_connection_pool_min_idle` is ignored | silent (perf) | `crates/runtime/tests/postgres/dml.rs::test_postgres_pool_opens_the_idle_connections_asked_for` counts the idle ones on the server once the dataset is ready |
 | A PostgreSQL `name` column reads as text (table-providers PR #441) | A dataset over a system view, or a table with such a column, fails to load | silent (load failure) | `crates/runtime/tests/postgres/mod.rs::test_postgres_reads_a_column_of_a_type_named_name` for the quoted type `"Name"`, which is what the patch maps; a plain `name` column does not reach it |
 | Redshift tables, external tables and datashares have schemas, and their `SUPER`, nested and array-of-struct columns are read (table-providers PRs #409 and #18, `a62a11a`, `2d0b4cc`) | A Redshift dataset or catalog table fails to load | silent (load failure) | **GAP** — needs a Redshift cluster |
@@ -1301,7 +1301,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**54 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
+**55 rows above are marked GAP** — they, or a part of them, have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1396,7 +1396,9 @@ They are not equal in consequence; this is the order to close them in.
     needed.
 10. `spark-connect-rs`, one row. Sorting the proto files before code generation: losing it
     changes no result, only the bytes of a build.
-11. `datafusion-table-providers` connections and schemas, two rows:
+11. `datafusion-table-providers` connections and schemas, three rows:
+    - `pg_sslrootcert` can hold the certificate text (PR #634), in part: the connection fails. That the text
+      is not taken for a path is guarded; reading the certificate from it needs a PostgreSQL server with TLS.
     - Redshift tables, external tables and datashares have schemas (PRs #409 and #18): the dataset or
       catalog table fails to load. A guard needs a Redshift cluster.
     - blocking driver calls run off the async runtime (PRs #450 and #22), in part: while an ODBC source
