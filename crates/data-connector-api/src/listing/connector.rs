@@ -490,7 +490,7 @@ impl LocationPruningListingTable {
         &self,
         state: &dyn Session,
         files: Vec<PartitionedFile>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         if files.is_empty() {
@@ -528,7 +528,7 @@ impl LocationPruningListingTable {
                     "Failed to apply metadata columns: {e}"
                 ))
             })?
-            .with_projection_indices(projection.cloned())
+            .with_projection_indices(projection.map(<[usize]>::to_vec))
             .map_err(|e| {
                 datafusion::error::DataFusionError::Internal(format!(
                     "Failed to apply projection indices: {e}"
@@ -640,6 +640,11 @@ impl TableProvider for LocationPruningListingTable {
         self.inner.get_table_definition()
     }
 
+    /// The scan takes no offset, so an `OFFSET` stays above it.
+    fn supports_skip_pushdown(&self) -> bool {
+        false
+    }
+
     fn supports_filters_pushdown(
         &self,
         filters: &[&datafusion_expr::Expr],
@@ -693,7 +698,7 @@ impl TableProvider for LocationPruningListingTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion_expr::Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -833,7 +838,7 @@ impl TableProvider for LocationPruningListingTable {
         let plan = self
             .scan(
                 state,
-                args.projection().map(<[usize]>::to_vec).as_ref(),
+                args.projection(),
                 args.filters().unwrap_or(&[]),
                 args.limit(),
             )
@@ -3251,7 +3256,13 @@ fn to_listing_table_url(
     dataconnector: &str,
 ) -> DataConnectorResult<SensitiveListingTableUrl> {
     let mut new_url = original_url.clone();
-    new_url.set_path(&format!("/{path}"));
+    // `set_path` keeps a `%` as written, so a name that holds one (`Region=50%25`, as a
+    // Hive writer escapes `50%`) would be read back as its decoded form, another object.
+    if let Ok(mut segments) = new_url.path_segments_mut() {
+        segments.clear().extend(path.parts());
+    } else {
+        new_url.set_path(&format!("/{path}"));
+    }
 
     let sensitive_url = ListingTableUrl::parse(&new_url).boxed().context(
         crate::UnableToGetSchemaInternalSnafu {
@@ -3404,6 +3415,37 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// The URL an object's schema is read from names that object, whatever its name holds.
+    #[test]
+    fn to_listing_table_url_names_the_same_object() {
+        let dataset = DatasetSpec::new("s3://bucket/t/".to_string(), TableReference::bare("t"));
+        for original in ["s3://bucket/t/#secret", "file:///data/t/"] {
+            let original = Url::parse(original).expect("a valid URL");
+            for name in [
+                "plain.parquet",
+                "Region=50%25/data.parquet",
+                "Region=north%20west/yr=2024/data.parquet",
+                "Region=%C3%A9/data.parquet",
+                "a b/c#d/e?f/g+h/i'j.parquet",
+                "back\\slash/é日本.parquet",
+            ] {
+                let path = Path::parse(format!("data/t/{name}")).expect("a valid object path");
+                let url = to_listing_table_url(&original, &path, &dataset, "test")
+                    .expect("a listing table URL");
+                assert_eq!(
+                    url.expose_sensitive_url().prefix(),
+                    &path,
+                    "{name} under {original}"
+                );
+                assert_eq!(
+                    url.expose_sensitive_url().get_url().fragment(),
+                    original.fragment()
+                );
+                assert_eq!(url.sanitized_url().fragment(), None);
+            }
+        }
+    }
 
     #[derive(Debug)]
     struct TestConnector {
@@ -7605,8 +7647,8 @@ mod tests {
     }
 
     /// Files of old writers have only the deprecated bounds, which compare as
-    /// signed. Those of strings, unsigned integers and booleans prune nothing and
-    /// answer no `max`; signed integers still prune.
+    /// signed. Those of strings and unsigned integers prune nothing and answer
+    /// no `max`; signed integers and booleans still prune.
     #[tokio::test]
     async fn listing_parquet_does_not_use_deprecated_unsigned_bounds() {
         use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array};
@@ -7704,7 +7746,7 @@ mod tests {
                 ("s = 'a'", matched),
                 ("u = 1", matched),
                 ("id = 1", "1"),
-                ("b AND id % 2 = 1", matched),
+                ("b AND id % 2 = 1", "1"),
             ] {
                 let plan = plan_of(&ctx, &format!("SELECT id FROM t WHERE {filter}")).await;
                 let (rows, metric) =
@@ -8027,6 +8069,7 @@ mod tests {
             physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
                 node: payload,
                 inputs: Vec::new(),
+                plan_name: None,
             })),
         };
 
@@ -8545,6 +8588,7 @@ mod tests {
                 attributes: object_store::Attributes::default(),
                 range: 0..0,
                 meta: self.meta.clone(),
+                extensions: object_store::Extensions::default(),
             })
         }
 
@@ -10168,6 +10212,40 @@ mod tests {
         }
     }
 
+    /// Ranges that lie close together are fetched with one request, as
+    /// `ObjectStore::get_ranges` does, so a scan does not make one per column chunk.
+    #[tokio::test]
+    #[expect(
+        deprecated,
+        reason = "guards the Spice patches to arrow-rs's `ParquetObjectReader`, which is deprecated upstream but still carries them (docs/dev/fork_patches.md)"
+    )]
+    async fn a_versioned_parquet_read_fetches_nearby_ranges_with_one_request() {
+        use datafusion::parquet::arrow::async_reader::{
+            AsyncFileReader, ObjectVersionType, ParquetObjectReader,
+        };
+
+        let store = Arc::new(VersionRecordingStore::new("v1"));
+        let location = Path::from("ranges.parquet");
+        store
+            .put(&location, bytes::Bytes::from_static(b"0123456789").into())
+            .await
+            .expect("stores the file");
+        let meta = store.head(&location).await.expect("heads the file");
+        store.forget_reads();
+
+        let mut reader =
+            ParquetObjectReader::new_with_meta(Arc::clone(&store) as Arc<dyn ObjectStore>, meta)
+                .with_object_versioning_type(Some(ObjectVersionType::Version));
+        let parts = reader
+            .get_byte_ranges(vec![0..2, 4..6, 8..10])
+            .await
+            .expect("reads the ranges");
+        assert_eq!(parts, ["01", "45", "89"]);
+
+        let ranges: Vec<_> = store.reads().into_iter().map(|read| read.range).collect();
+        assert_eq!(ranges, [Some(object_store::GetRange::Bounded(0..10))]);
+    }
+
     /// A truncated range body has to come back as an error the reader can act on,
     /// not take the thread down.
     ///
@@ -11079,6 +11157,7 @@ mod tests {
                     attributes: object_store::Attributes::default(),
                     range: 0..0,
                     meta,
+                    extensions: object_store::Extensions::default(),
                 })
             }
 

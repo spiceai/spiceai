@@ -1735,11 +1735,7 @@ mod tests {
                 ),
                 true,
             )
-            .with_metadata(
-                [("logicalType".to_string(), "TIMESTAMP_LTZ".to_string())]
-                    .into_iter()
-                    .collect(),
-            ),
+            .with_metadata([("logicalType".to_string(), "TIMESTAMP_LTZ".to_string())]),
         ]));
 
         let batch = RecordBatch::try_new(schema, vec![timestamp_ltz_array])
@@ -1931,59 +1927,59 @@ mod tests {
         assert_eq!(t.value(0), 45_045_123_000_000);
     }
 
-    /// Answers the Snowflake REST calls one query makes: the sign-in, then the
-    /// query itself with `rows` as its Arrow payload.
-    struct OneResult {
-        rows: RecordBatch,
-    }
+    /// Answers the sign-in, and each other Snowflake REST call with the first answer left for its
+    /// method and path.
+    struct Answers(std::sync::Mutex<Vec<(&'static str, Vec<u8>)>>);
 
     #[async_trait]
-    impl reqwest_middleware::Middleware for OneResult {
+    impl reqwest_middleware::Middleware for Answers {
         async fn handle(
             &self,
             request: reqwest::Request,
             _: &mut http::Extensions,
             _: reqwest_middleware::Next<'_>,
         ) -> reqwest_middleware::Result<reqwest::Response> {
-            use base64::Engine as _;
-
-            let body = match request.url().path() {
-                "/session/v1/login-request" => serde_json::json!({
+            let path = request.url().path().trim_start_matches('/');
+            let body = match format!("{} {path}", request.method()).as_str() {
+                "POST session/v1/login-request" => serde_json::json!({
                     "success": true,
                     "data": {
                         "sessionId": 1, "token": "t", "masterToken": "m", "serverVersion": "0",
                         "sessionInfo": {"roleName": "R"},
                         "masterValidityInSeconds": 3600, "validityInSeconds": 3600
                     }
-                }),
-                "/queries/v1/query-request" => {
-                    let mut ipc = Vec::new();
-                    let mut writer =
-                        arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &self.rows.schema())
-                            .expect("IPC writer");
-                    writer.write(&self.rows).expect("write the rows");
-                    writer.finish().expect("finish the IPC stream");
-                    drop(writer);
-                    serde_json::json!({
-                        "success": true,
-                        "data": {
-                            "parameters": [], "rowtype": [],
-                            "rowsetBase64": base64::engine::general_purpose::STANDARD.encode(&ipc),
-                            "total": self.rows.num_rows(), "returned": self.rows.num_rows(),
-                            "queryId": "q", "finalRoleName": "R", "statementTypeId": 4096, "version": 1
-                        }
-                    })
+                })
+                .to_string()
+                .into_bytes(),
+                call => {
+                    if call == FIRST_CHUNK {
+                        // Lets the second chunk arrive before the first.
+                        tokio::task::yield_now().await;
+                    }
+                    let mut answers = self.0.lock().expect("the answers");
+                    let next = answers.iter().position(|(answered, _)| *answered == call);
+                    answers
+                        .remove(next.unwrap_or_else(|| panic!("unexpected request: {call}")))
+                        .1
                 }
-                path => panic!("unexpected Snowflake request: {path}"),
             };
-            Ok(http::Response::new(body.to_string()).into())
+            Ok(http::Response::new(body).into())
         }
     }
 
-    /// Runs one query through the Snowflake client and returns its rows as text.
-    async fn query_rows(rows: RecordBatch) -> Vec<String> {
+    const QUERY: &str = "POST queries/v1/query-request";
+    const RESULT: &str = "GET queries/q/result";
+    const FIRST_CHUNK: &str = "GET one";
+    const SECOND_CHUNK: &str = "GET two";
+
+    /// A connection whose REST calls get `answers`.
+    fn connection(
+        answers: impl IntoIterator<Item = (&'static str, Vec<u8>)>,
+    ) -> SnowflakeConnection {
         let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new())
-            .with(OneResult { rows })
+            .with(Answers(std::sync::Mutex::new(
+                answers.into_iter().collect(),
+            )))
             .build();
         let auth = snowflake_api::AuthArgs {
             account_identifier: "test".to_string(),
@@ -2000,7 +1996,48 @@ mod tests {
             .with_client(client)
             .build()
             .expect("Snowflake client");
-        let batches: Vec<RecordBatch> = SnowflakeConnection::new(Arc::new(api))
+        SnowflakeConnection::new(Arc::new(api))
+    }
+
+    /// The answer to a finished query of `total` rows, with `result` as its rows and chunks.
+    fn finished_query(total: usize, result: serde_json::Value) -> Vec<u8> {
+        let mut answer = serde_json::json!({
+            "success": true,
+            "data": {
+                "parameters": [], "rowtype": [], "total": total, "returned": total,
+                "queryId": "q", "finalRoleName": "R", "statementTypeId": 4096, "version": 1
+            }
+        });
+        let serde_json::Value::Object(result) = result else {
+            panic!("the rows and chunks are fields of the answer");
+        };
+        answer["data"]
+            .as_object_mut()
+            .expect("the answer's data")
+            .extend(result);
+        answer.to_string().into_bytes()
+    }
+
+    fn ipc_stream(rows: &RecordBatch) -> Vec<u8> {
+        let mut ipc = Vec::new();
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &rows.schema()).expect("IPC writer");
+        writer.write(rows).expect("write the rows");
+        writer.finish().expect("finish the IPC stream");
+        drop(writer);
+        ipc
+    }
+
+    /// The fields of an Arrow result that hold the rows sent in the response.
+    fn inline_rows(rows: &RecordBatch) -> serde_json::Value {
+        use base64::Engine as _;
+        let rows = base64::engine::general_purpose::STANDARD.encode(ipc_stream(rows));
+        serde_json::json!({"queryResultFormat": "arrow", "rowsetBase64": rows})
+    }
+
+    /// Runs one query on `connection` and returns its rows as text.
+    async fn rows_of_a_query(connection: SnowflakeConnection) -> Vec<String> {
+        let batches: Vec<RecordBatch> = connection
             .query_arrow("SELECT c FROM t", &[], None)
             .await
             .expect("query should run")
@@ -2022,6 +2059,95 @@ mod tests {
             .collect()
     }
 
+    /// The rows of a query that Snowflake answers with `rows` in its response.
+    async fn query_rows(rows: RecordBatch) -> Vec<String> {
+        let result = inline_rows(&rows);
+        let answer = finished_query(rows.num_rows(), result);
+        rows_of_a_query(connection([(QUERY, answer)])).await
+    }
+
+    // The answers below have the fields Snowflake's Go driver reads (`query.go`), and chunks in
+    // the format its `chunk_downloader.go` reads.
+    fn two_chunks() -> serde_json::Value {
+        let chunk = |url| serde_json::json!({"url": url, "rowCount": 1, "uncompressedSize": 1});
+        serde_json::json!([
+            chunk("https://stage.test/one"),
+            chunk("https://stage.test/two")
+        ])
+    }
+
+    /// A chunk of a JSON result is rows with commas between them and no brackets around them.
+    #[tokio::test]
+    async fn a_json_result_in_chunks_keeps_every_row_in_order() {
+        let result = serde_json::json!({
+            "queryResultFormat": "json", "rowset": [["2024", "c"]], "chunks": two_chunks()
+        });
+        let tables = connection([
+            (QUERY, finished_query(4, result)),
+            (FIRST_CHUNK, br#"["2024","a"],["2024","d"]"#.to_vec()),
+            (SECOND_CHUNK, br#"["2024","b"]"#.to_vec()),
+        ])
+        .tables("s")
+        .await
+        .expect("the tables of the schema");
+        assert_eq!(tables, ["c", "a", "d", "b"]);
+    }
+
+    #[tokio::test]
+    async fn the_rows_in_the_response_come_before_the_downloaded_chunks() {
+        let batch =
+            |values: &[i64]| column_batch("FIXED", 0, Arc::new(Int64Array::from(values.to_vec())));
+        let mut result = inline_rows(&batch(&[5, 2]));
+        result["chunks"] = two_chunks();
+        let rows = rows_of_a_query(connection([
+            (QUERY, finished_query(5, result)),
+            (FIRST_CHUNK, ipc_stream(&batch(&[4, 1]))),
+            (SECOND_CHUNK, ipc_stream(&batch(&[3]))),
+        ]))
+        .await;
+        assert_eq!(rows, ["5", "2", "4", "1", "3"]);
+    }
+
+    /// Snowflake answers a query that is still running, and each early read of its result, with
+    /// the path of the result.
+    #[tokio::test]
+    async fn a_query_still_running_is_read_from_its_result_url() {
+        let running = serde_json::json!({
+            "success": true, "code": "333333", "message": "Query execution in progress.",
+            "data": {"queryId": "q", "getResultUrl": "/queries/q/result", "queryAbortsAfterSecs": 300}
+        })
+        .to_string()
+        .into_bytes();
+        let batch = column_batch("FIXED", 0, Arc::new(Int64Array::from(vec![7, 8])));
+        let rows = rows_of_a_query(connection([
+            (QUERY, running.clone()),
+            (RESULT, running),
+            (RESULT, finished_query(2, inline_rows(&batch))),
+        ]))
+        .await;
+        assert_eq!(rows, ["7", "8"]);
+    }
+
+    #[tokio::test]
+    async fn an_error_without_a_query_id_keeps_its_message() {
+        let message = "No active warehouse selected in the current session.";
+        let refused = serde_json::json!({
+            "success": false, "code": "000606", "message": message,
+            "data": {"age": 0, "errorCode": "000606", "internalError": false}
+        });
+        let Err(error) = connection([(QUERY, refused.to_string().into_bytes())])
+            .query_arrow("SELECT c FROM t", &[], None)
+            .await
+        else {
+            panic!("the query must fail");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("000606") && error.contains(message),
+            "{error}"
+        );
+    }
+
     fn column_batch(logical_type: &str, scale: i8, column: ArrayRef) -> RecordBatch {
         let field =
             Field::new("c", column.data_type().clone(), true).with_metadata(HashMap::from([
@@ -2029,6 +2155,30 @@ mod tests {
                 ("scale".to_string(), scale.to_string()),
             ]));
         RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column]).expect("valid batch")
+    }
+
+    /// The Snowflake client signs key-pair tokens with `jsonwebtoken`, whose releases before
+    /// 10.3.0 have the advisory GHSA-h395-gr6q-cpjc. Sign-in works with either, so only the
+    /// linked version tells them apart.
+    #[test]
+    fn no_linked_jsonwebtoken_has_the_advisory() {
+        let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
+        let versions: Vec<(u64, u64)> = lock
+            .split("[[package]]\nname = \"jsonwebtoken\"\nversion = \"")
+            .skip(1)
+            .map(|package| {
+                let mut parts = package.split('.').map(str::parse);
+                match (parts.next(), parts.next()) {
+                    (Some(Ok(major)), Some(Ok(minor))) => (major, minor),
+                    _ => panic!("a jsonwebtoken entry without a version"),
+                }
+            })
+            .collect();
+        assert!(!versions.is_empty(), "Cargo.lock names no jsonwebtoken");
+        assert!(
+            versions.iter().all(|version| *version >= (10, 3)),
+            "Cargo.lock holds a jsonwebtoken before 10.3: {versions:?}"
+        );
     }
 
     // Snowflake sends a TIME of low precision as Int32. Both encodings below are

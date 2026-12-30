@@ -24,6 +24,7 @@ limitations under the License.
 //! this crate, not the entire runtime.
 
 use async_trait::async_trait;
+use data_components::adbc_database::AdbcDatabase;
 use data_components::adbc_helpers::{
     DUCKDB_DRIVER, await_adbc_initialization, driver_entrypoint, load_adbc_database,
     managed_duckdb_options, offload_adbc_drop,
@@ -87,7 +88,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// `DuckDB` data connector.
 pub struct DuckDB {
-    duckdb_factory: Option<AdbcTableFactory<adbc_driver_manager::ManagedDatabase>>,
+    duckdb_factory: Option<AdbcTableFactory<AdbcDatabase>>,
     function_view: Option<String>,
 }
 
@@ -160,79 +161,75 @@ impl DuckDB {
         let function_view = function.as_deref().map(table_function_view_name);
         let view = function_view.clone();
         let component = params.component.clone();
-        let init = tokio::task::spawn_blocking(
-            move || -> Result<Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>> {
-                // One database owns every pooled connection, including memory views
-                // and attachments. File sources open their database read-only.
-                let database_path = if function.is_some() {
-                    ":memory:"
-                } else {
-                    path.as_deref().unwrap_or(":memory:")
-                };
-                let db = load_adbc_database(
-                    DUCKDB_DRIVER,
-                    driver_entrypoint(DUCKDB_DRIVER),
-                    managed_duckdb_options(database_path, database_path != ":memory:"),
-                )
-                .map_err(|source| match source {
-                    source @ data_components::adbc_helpers::AdbcInitError::LoadDriver { .. } => {
-                        Error::MissingLibrary {
-                            source: Box::new(source),
-                        }
-                    }
-                    source => Error::Initialize { source },
-                })?;
-                data_components::adbc_helpers::check_duckdb_version(&db, "duckdb").map_err(
-                    |source| Error::Setup {
-                        component: component.clone(),
+        let init = tokio::task::spawn_blocking(move || -> Result<Arc<ADBCPool<AdbcDatabase>>> {
+            // One database owns every pooled connection, including memory views
+            // and attachments. File sources open their database read-only.
+            let database_path = if function.is_some() {
+                ":memory:"
+            } else {
+                path.as_deref().unwrap_or(":memory:")
+            };
+            let db = load_adbc_database(
+                DUCKDB_DRIVER,
+                driver_entrypoint(DUCKDB_DRIVER),
+                managed_duckdb_options(database_path, database_path != ":memory:"),
+            )
+            .map_err(|source| match source {
+                source @ data_components::adbc_helpers::AdbcInitError::LoadDriver { .. } => {
+                    Error::MissingLibrary {
                         source: Box::new(source),
-                    },
-                )?;
-                let joins = if database_path == ":memory:" {
-                    JoinPushDown::Disallow
-                } else {
-                    JoinPushDown::AllowedFor(format!("duckdb:file:{database_path}"))
-                };
-                let setup =
-                    || -> std::result::Result<_, Box<dyn std::error::Error + Send + Sync>> {
-                        // Only file databases with the same path share a SQL namespace.
-                        // Memory views and attachments belong to this database alone.
-                        let pool = Arc::new(
-                            AdbcConnectionPoolBuilder::new(db)
-                                .with_join_push_down(joins)
-                                .build()?,
-                        );
-                        if let (Some(function), Some(view)) = (function, view) {
-                            let connection = Arc::clone(&pool).connect_sync()?;
-                            let connection =
-                                connection.as_sync().context(MissingSyncConnectionSnafu)?;
-                            if let Some(path) = path.filter(|path| path != ":memory:") {
-                                let alias = std::path::Path::new(&path)
-                                    .file_stem()
-                                    .and_then(std::ffi::OsStr::to_str)
-                                    .unwrap_or("source");
-                                connection.execute(
-                                    &format!(
-                                        "ATTACH '{}' AS {} (READ_ONLY)",
-                                        path.replace('\'', "''"),
-                                        quote_identifier(alias)
-                                    ),
-                                    &[],
-                                )?;
-                            }
-                            connection.execute(
-                                &format!(
-                                    "CREATE VIEW memory.main.{} AS SELECT * FROM {function}",
-                                    quote_identifier(&view)
-                                ),
-                                &[],
-                            )?;
-                        }
-                        Ok(pool)
-                    };
-                setup().map_err(|source| Error::Setup { component, source })
-            },
-        );
+                    }
+                }
+                source => Error::Initialize { source },
+            })?;
+            data_components::adbc_helpers::check_duckdb_version(&db, "duckdb").map_err(
+                |source| Error::Setup {
+                    component: component.clone(),
+                    source: Box::new(source),
+                },
+            )?;
+            let joins = if database_path == ":memory:" {
+                JoinPushDown::Disallow
+            } else {
+                JoinPushDown::AllowedFor(format!("duckdb:file:{database_path}"))
+            };
+            let setup = || -> std::result::Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                // Only file databases with the same path share a SQL namespace.
+                // Memory views and attachments belong to this database alone.
+                let pool = Arc::new(
+                    AdbcConnectionPoolBuilder::new(AdbcDatabase::new(db, DUCKDB_DRIVER))
+                        .with_join_push_down(joins)
+                        .build()?,
+                );
+                if let (Some(function), Some(view)) = (function, view) {
+                    let connection = Arc::clone(&pool).connect_sync()?;
+                    let connection = connection.as_sync().context(MissingSyncConnectionSnafu)?;
+                    if let Some(path) = path.filter(|path| path != ":memory:") {
+                        let alias = std::path::Path::new(&path)
+                            .file_stem()
+                            .and_then(std::ffi::OsStr::to_str)
+                            .unwrap_or("source");
+                        connection.execute(
+                            &format!(
+                                "ATTACH '{}' AS {} (READ_ONLY)",
+                                path.replace('\'', "''"),
+                                quote_identifier(alias)
+                            ),
+                            &[],
+                        )?;
+                    }
+                    connection.execute(
+                        &format!(
+                            "CREATE VIEW memory.main.{} AS SELECT * FROM {function}",
+                            quote_identifier(&view)
+                        ),
+                        &[],
+                    )?;
+                }
+                Ok(pool)
+            };
+            setup().map_err(|source| Error::Setup { component, source })
+        });
         let pool = await_adbc_initialization(init).await.map_err(|source| {
             DataConnectorError::UnableToConnectInternal {
                 dataconnector: "duckdb".into(),
