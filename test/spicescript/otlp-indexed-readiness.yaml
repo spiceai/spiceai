@@ -1,0 +1,80 @@
+name: otlp-indexed-readiness
+duration: 10s
+description: >
+  An OTLP sink wrapped for full-text search has no initial refresh. It serves
+  an empty table before the first INSERT. Replicas with either source fallback
+  policy serve the same rows and search hits once they report ready.
+
+sources:
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  writer: {}
+  replica:
+    datasets: { otel_logs: { ready_state: on_registration } }
+  resolved:
+    datasets: { otel_logs: { ready_state: on_schema_resolved } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-indexed-readiness
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      columns:
+        - name: timestamp
+        # Two indexed columns exercise the connector wrapper on file accelerations.
+        - name: severity_text
+          full_text_search: { enabled: true, row_id: [body] }
+        - name: body
+          full_text_search: { enabled: true, row_id: [body] }
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+defaults:
+  run-variants: side-by-side
+
+steps:
+  - start: { ready: false }
+    only: writer
+  - assert-status: { dataset: otel_logs, status: Ready }
+    eventually: 15s
+    only: writer
+  - query: SELECT count(*) FROM otel_logs
+    expect: { rows: [['0']] }
+    only: writer
+  - spice-exec: >-
+      INSERT INTO otel_logs VALUES (TIMESTAMP '2026-01-01', 'INFO', 'exports one'),
+        (TIMESTAMP '2026-01-02', 'WARN', 'exports two'), (TIMESTAMP '2026-01-03', 'INFO', 'other')
+    only: writer
+  - start: { ready: false }
+    only: [replica, resolved]
+  - assert-status: { dataset: otel_logs, status: Ready }
+    eventually: 15s
+    only: [replica, resolved]
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /0/name, equals: otel_logs }
+        - { pointer: /0/writer, equals: '${instances.writer.id}' }
+    eventually: 15s
+  - query: SELECT body FROM otel_logs
+    expect: { rows: [['exports one'], ['exports two'], ['other']] }
+  - query: SELECT body FROM text_search(otel_logs, 'exports', body)
+    expect: { rows: [['exports one'], ['exports two']] }

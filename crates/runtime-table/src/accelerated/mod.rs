@@ -3581,7 +3581,8 @@ impl TableLayer for AcceleratedTable {
         let mut superseded = None;
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
-                // Writes go only to the accelerator: its source discards them (`sink`).
+                // Planning an INSERT (including EXPLAIN) must leave readiness to the
+                // initial refresh. Sources with no data to load start ready at registration.
                 // The accelerator counts the rows the statement does not keep into
                 // the session it runs on; they are recorded once the write completes.
                 let counting = state
@@ -3596,12 +3597,9 @@ impl TableLayer for AcceleratedTable {
                     Some(counting) => counting,
                     None => state,
                 };
-                let accelerated_insert_plan = self
-                    .accelerator
+                self.accelerator
                     .insert_into(session, input, overwrite)
-                    .await?;
-                self.refresher().set_initial_load_completed(true);
-                accelerated_insert_plan
+                    .await?
             }
             WriteMode::WriteThrough => {
                 // Writes go to the federated source synchronously. The acceleration

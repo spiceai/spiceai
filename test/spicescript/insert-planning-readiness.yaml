@@ -1,0 +1,105 @@
+name: insert-planning-readiness
+duration: 12s
+description: >
+  Planning an INSERT must not publish a completed initial load. Both the writer
+  and a joining replica refuse reads until the PostgreSQL source is released.
+  They then serve the source rows and a subsequent acceleration-only write.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  writer: {}
+  replica: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: insert-planning-readiness
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      access: read_write
+      ready_state: on_load
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_retry_enabled: false, write_mode: acceleration }
+
+defaults:
+  run-variants: side-by-side
+
+steps:
+  # Hold the source query until both instances have been checked.
+  - source-exec:
+      src: |
+        CREATE TABLE gate (opened boolean);
+        CREATE FUNCTION wait_for_gate() RETURNS boolean LANGUAGE plpgsql AS $$
+        BEGIN
+          WHILE NOT EXISTS (SELECT 1 FROM gate) LOOP
+            IF clock_timestamp() - statement_timestamp() > interval '120 seconds' THEN
+              RAISE EXCEPTION 'gate did not open';
+            END IF;
+            PERFORM pg_sleep(0.05);
+          END LOOP;
+          RETURN true;
+        END $$;
+        CREATE TABLE original ("ItemId" int, "Note" text);
+        INSERT INTO original VALUES (1, 'one'), (2, NULL);
+        CREATE VIEW items AS SELECT * FROM original WHERE wait_for_gate();
+    only: writer
+  - start: { ready: false, ready-timeout: 20s }
+    only: writer
+  - query: SELECT count(*) FROM items
+    expect-error: &loading 'Acceleration not ready; loading initial data for items'
+    eventually: 20s
+    only: writer
+  - explain: "INSERT INTO items VALUES (3, 'planned')"
+    contains: [AcceleratorWriteLockExec]
+    only: writer
+  - query: SELECT count(*) FROM items
+    expect-error: *loading
+    only: writer
+  - start: { ready: false, ready-timeout: 20s }
+    only: replica
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /0/name, equals: items }
+        - { pointer: /0/writer, equals: '${instances.writer.id}' }
+    eventually: 20s
+  # Cover both the writer publishing a load and the replica polling for it.
+  - query: SELECT count(*) FROM items
+    expect-error: *loading
+    eventually: 10s
+    only: replica
+  - query: SELECT count(*) FROM items
+    expect-error: *loading
+    consistently: 4s
+    only: replica
+  - source-exec: { src: 'INSERT INTO gate VALUES (true)' }
+    only: writer
+  - query: SELECT * FROM items
+    expect: { oracle: src }
+    oracle-sql: SELECT * FROM original
+    eventually: 30s
+  - spice-exec: "INSERT INTO items VALUES (4, 'written')"
+    only: writer
+  - query: SELECT * FROM items
+    expect: { rows: [['1', one], ['2', null], ['4', written]] }
+    eventually: 15s
+  - source-query: { src: 'SELECT * FROM original' }
+    expect: { rows: [['1', one], ['2', null]] }
+    only: writer
