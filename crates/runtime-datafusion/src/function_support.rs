@@ -769,11 +769,33 @@ const POSTGRES_DATE_PART_FIELDS: &[&str] = &[
     "epoch",
 ];
 
+const POSTGRES_DATE_TRUNC_UNITS: &[&str] = &[
+    "year",
+    "quarter",
+    "month",
+    "week",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "millisecond",
+    "microsecond",
+];
+
+fn is_a_stride_without_months(stride: &Expr) -> bool {
+    match stride {
+        Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(stride)), _) => stride.months == 0,
+        Expr::Literal(ScalarValue::IntervalDayTime(Some(_)), _) => true,
+        _ => false,
+    }
+}
+
 /// Whether this scalar call can be handed to `PostgreSQL`: one of
 /// [`POSTGRES_SCALAR_FUNCTIONS`] or [`POSTGRES_PUSHABLE_ARRAY_FUNCTIONS`], with
 /// arguments it evaluates alike.
 ///
-/// * `date_bin` needs an origin there.
+/// * `date_bin` needs an origin there, and a stride without months.
+/// * `date_trunc` knows fewer spellings there, such as no `quarters`.
 /// * Two-argument `log` and `trunc` have no `double precision` form.
 /// * `round` takes a float as a decimal of 15 digits: `round(0.285, 2)` is
 ///   `0.29`, and `0.28` in `DataFusion`. The number of digits has to be an
@@ -797,7 +819,11 @@ fn postgres_can_translate(
             .is_ok_and(|data_type| accepts(&data_type))
     };
     match (call.func.name(), call.args.as_slice()) {
-        ("date_bin", args) => args.len() == 3,
+        ("date_bin", args) => matches!(args, [stride, _, _] if is_a_stride_without_months(stride)),
+        ("date_trunc", args) => {
+            matches!(args, [Expr::Literal(unit, _), _] if unit.try_as_str().flatten()
+                .is_some_and(|unit| names_one_of(unit, POSTGRES_DATE_TRUNC_UNITS)))
+        }
         ("date_part", [Expr::Literal(field, _), source]) => {
             field.try_as_str().flatten().is_some_and(|field| {
                 names_one_of(field, POSTGRES_DATE_PART_FIELDS)
@@ -867,31 +893,50 @@ const POSTGRES_AGGREGATES: &[&str] = &[
     "var_pop",
 ];
 
+/// The window functions `PostgreSQL` evaluates the way `DataFusion` does.
+/// `nth_value` is absent: `PostgreSQL` takes only a positive position.
+const POSTGRES_WINDOW_FUNCTIONS: &[&str] = &[
+    "cume_dist",
+    "dense_rank",
+    "first_value",
+    "lag",
+    "last_value",
+    "lead",
+    "ntile",
+    "percent_rank",
+    "rank",
+    "row_number",
+];
+
 /// Whether `PostgreSQL` has this aggregate: one of [`POSTGRES_AGGREGATES`], and
 /// not `count(a, b)`.
 fn postgres_has_aggregate(name: &str, args: &[Expr]) -> bool {
     names_one_of(name, POSTGRES_AGGREGATES) && (name != "count" || args.len() <= 1)
 }
 
+/// `percentile_cont` needs `WITHIN GROUP (ORDER BY …)` in `PostgreSQL`, and a
+/// percentile that does not depend on the row.
 fn postgres_can_translate_aggregate(
     call: &datafusion::logical_expr::expr::AggregateFunction,
 ) -> bool {
     postgres_has_aggregate(call.func.name(), &call.params.args)
+        && (call.func.name() != "percentile_cont"
+            || (!call.params.order_by.is_empty()
+                && matches!(call.params.args.as_slice(), [_, Expr::Literal(..)])))
 }
 
-/// Whether this window call can be handed to `PostgreSQL`, which has every
-/// window function `DataFusion` has, and runs its own aggregates over a window.
+/// Whether this window call can be handed to `PostgreSQL`, which runs its own
+/// aggregates over a window, except `percentile_cont`.
 fn postgres_can_translate_window(call: &datafusion::logical_expr::expr::WindowFunction) -> bool {
-    match &call.fun {
-        WindowFunctionDefinition::WindowUDF(_) => true,
-        WindowFunctionDefinition::AggregateUDF(aggregate) => {
-            postgres_has_aggregate(aggregate.name(), &call.params.args)
-                || names_one_of(
-                    aggregate.name(),
-                    &["first_value", "last_value", "nth_value"],
-                )
-        }
+    let name = call.fun.name();
+    if name == "nth_value" {
+        return matches!(
+            call.params.args.as_slice(),
+            [_, Expr::Literal(ScalarValue::Int64(Some(1..)), _)]
+        );
     }
+    names_one_of(name, POSTGRES_WINDOW_FUNCTIONS)
+        || (name != "percentile_cont" && postgres_has_aggregate(name, &call.params.args))
 }
 
 /// Postgres-flavored function policy as a value: only the scalar functions
@@ -1998,7 +2043,7 @@ mod tests {
     #[test]
     fn postgres_federates_only_the_functions_it_evaluates_alike() {
         use datafusion::functions::datetime::expr_fn::{
-            date_bin, date_part, to_char, to_date, to_timestamp, to_unixtime,
+            date_bin, date_part, date_trunc, to_char, to_date, to_timestamp, to_unixtime,
         };
         use datafusion::functions::encoding::expr_fn::encode;
         use datafusion::functions::expr_fn::{
@@ -2046,6 +2091,12 @@ mod tests {
             to_hex(lit(0_i64) - col("start")),
             round(vec![decimal.clone(), col("start")]),
             datafusion::functions::datetime::date_bin().call(vec![quarter_hour(), stamp()]),
+            date_bin(
+                lit(ScalarValue::new_interval_mdn(1, 0, 0)),
+                stamp(),
+                stamp(),
+            ),
+            date_trunc(lit("quarters"), stamp()),
             regexp_like(col("s"), lit(r"\bfoo\b"), None),
             regexp_replace(col("s"), lit("(l+)"), lit("<$1>"), None),
             regex(Operator::RegexMatch),
@@ -2072,6 +2123,7 @@ mod tests {
             trunc(vec![decimal.clone(), lit(2)]),
             to_hex(col("start")),
             date_bin(quarter_hour(), stamp(), stamp()),
+            date_trunc(lit("quarter"), stamp()),
             round(vec![decimal, lit(2)]),
             round(vec![col("start"), lit(2)]),
             to_timestamp(vec![col("start")]),
@@ -2103,6 +2155,51 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn postgres_keeps_calls_it_refuses_and_widened_quotients_local() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.sql("CREATE TABLE t (id INT, i BIGINT, f DOUBLE, ts TIMESTAMP)")
+            .await
+            .expect("the table plans")
+            .collect()
+            .await
+            .expect("the table is created");
+        let support = deny_spice_functions_for_postgres_table_providers();
+        for (sql, sent) in [
+            (
+                "SELECT date_part('year', ts) / 4, count(*) FROM t GROUP BY date_part('year', ts)",
+                false,
+            ),
+            ("SELECT id FROM t GROUP BY id HAVING sum(i) / 2 = 21", false),
+            ("SELECT id, sum(i) OVER (ORDER BY id) / 2 FROM t", false),
+            ("SELECT min(date_part('year', ts)) / 4 FROM t", false),
+            ("SELECT count(*) / 2 FROM t", true),
+            ("SELECT max(i) / 2 FROM t", true),
+            ("SELECT sum(i) + 2 FROM t", true),
+            ("SELECT percentile_cont(f, 0.5) FROM t", false),
+            ("SELECT percentile_cont(f, 0.5) OVER () FROM t", false),
+            (
+                "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FROM t",
+                true,
+            ),
+            ("SELECT nth_value(i, -1) OVER (ORDER BY id) FROM t", false),
+            ("SELECT nth_value(i, 0) OVER (ORDER BY id) FROM t", false),
+            ("SELECT nth_value(i, 2) OVER (ORDER BY id) FROM t", true),
+            ("SELECT row_number() OVER (ORDER BY id) FROM t", true),
+            ("SELECT lag(i) OVER (ORDER BY id) FROM t", true),
+        ] {
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("the query plans")
+                .into_unoptimized_plan();
+            let optimized = ctx.state().optimize(&plan).expect("the plan optimizes");
+            for plan in [plan, optimized] {
+                assert_eq!(pushes(&plan, &support), sent, "{sql}\n{plan}");
+            }
+        }
+    }
+
     /// A misspelled name would silently cost its function the pushdown.
     #[test]
     fn every_function_postgres_is_given_is_a_datafusion_function() {
@@ -2113,6 +2210,13 @@ mod tests {
         }
         for name in super::POSTGRES_AGGREGATES {
             assert!(state.aggregate_functions().contains_key(*name), "{name}");
+        }
+        for name in super::POSTGRES_WINDOW_FUNCTIONS {
+            assert!(
+                state.window_functions().contains_key(*name)
+                    || state.aggregate_functions().contains_key(*name),
+                "{name}"
+            );
         }
     }
 

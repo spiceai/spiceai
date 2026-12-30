@@ -88,6 +88,19 @@ SELECT id FROM t WHERE date_part('year', ts) / 4 * 4 = date_part('year', ts);
 -- keeps federated: date_part
 SELECT id FROM t WHERE (date_part('year', ts) + 1) / 4 = 506;
 
+-- oracle-sql: SELECT div(CAST(date_part('year', ts) AS numeric), 4) = 505, count(*) FROM t WHERE id = 4 GROUP BY date_part('year', ts)
+-- keeps federated: / 4
+SELECT date_part('year', ts) / 4 = 505, count(*) FROM t WHERE id = 4 GROUP BY date_part('year', ts);
+
+-- The sum of a bigint is a numeric in PostgreSQL.
+-- oracle-sql: SELECT "Grp", div(sum(i), 2) * 2 = sum(i) FROM t GROUP BY "Grp"
+-- keeps federated: / 2
+SELECT "Grp", sum(i) / 2 * 2 = sum(i) FROM t GROUP BY "Grp";
+
+-- oracle-sql: SELECT id, div(sum(i) OVER (ORDER BY id), 2) * 2 = sum(i) OVER (ORDER BY id) FROM t
+-- keeps federated: / 2
+SELECT id, sum(i) OVER (ORDER BY id) / 2 * 2 = sum(i) OVER (ORDER BY id) FROM t;
+
 -- oracle-sql: SELECT id FROM t WHERE i / 2 = 2
 -- keeps federated: round
 SELECT id FROM t WHERE round(i, 0) / 2 = 2;
@@ -107,6 +120,28 @@ SELECT count(i, s) FROM t;
 -- oracle-sql: SELECT id, count(CASE WHEN s IS NOT NULL THEN i END) OVER (PARTITION BY "Grp") FROM t
 -- keeps federated: count
 SELECT id, count(i, s) OVER (PARTITION BY "Grp") FROM t;
+
+-- PostgreSQL's percentile_cont needs WITHIN GROUP, and does not run over a window.
+-- oracle-sql: SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FROM t
+-- keeps federated: percentile_cont
+SELECT percentile_cont(f, 0.5) FROM t;
+
+-- oracle-sql: SELECT id, (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FROM t) FROM t
+-- keeps federated: percentile_cont
+SELECT id, percentile_cont(f, 0.5) OVER () FROM t;
+
+-- PostgreSQL takes only a positive position. -1 is the last row of the frame.
+-- oracle-sql: SELECT id, last_value(i) OVER (ORDER BY id) FROM t
+-- keeps federated: nth_value
+SELECT id, nth_value(i, -1) OVER (ORDER BY id) FROM t;
+
+-- oracle-sql: SELECT id, date_trunc('quarter', ts) FROM t
+-- keeps federated: date_trunc
+SELECT id, date_trunc('quarters', ts) FROM t;
+
+-- oracle-sql: SELECT id, date_trunc('month', ts) FROM t
+-- keeps federated: date_bin
+SELECT id, date_bin(INTERVAL '1 month', ts, TIMESTAMP '1970-01-01') FROM t;
 
 -- PostgreSQL has none of these aggregates.
 -- oracle-sql: SELECT "Grp", count(DISTINCT i) FROM t GROUP BY "Grp"
@@ -162,3 +197,12 @@ SELECT "Grp", stddev(f), min(s), max(ts), avg(f) FROM t GROUP BY "Grp";
 
 -- sends federated: OVER
 SELECT id, first_value(i) OVER (PARTITION BY "Grp" ORDER BY id), sum(i) OVER (PARTITION BY "Grp" ORDER BY id) FROM t;
+
+-- sends federated: percentile_cont
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY f) FROM t;
+
+-- sends federated: nth_value
+SELECT id, nth_value(i, 2) OVER (ORDER BY id) FROM t;
+
+-- sends federated: date_bin
+SELECT id, date_bin(INTERVAL '15 minutes', ts, TIMESTAMP '1970-01-01') FROM t;

@@ -491,7 +491,8 @@ pub fn postgres_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -
 
 /// Whether `expr` is a `/` or `%` over an integer computed with a function whose
 /// result is an integer in `DataFusion` and `double precision` or `numeric` in
-/// `PostgreSQL`.
+/// `PostgreSQL`. A column of a grouped or windowed input is named after the call
+/// it holds, such as `sum(t.i)`.
 fn divides_an_integer_postgres_widens(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     let Expr::BinaryExpr(binary) = expr else {
         return false;
@@ -504,8 +505,15 @@ fn divides_an_integer_postgres_widens(expr: &Expr, scope: Option<&DFSchema>) -> 
         operand_type(operand, scope).is_none_or(|data_type| data_type.is_integer())
             && operand
                 .exists(|node| {
-                    Ok(matches!(node, Expr::ScalarFunction(call)
-                        if matches!(call.func.name(), "date_part" | "factorial" | "round")))
+                    Ok(match node {
+                        Expr::ScalarFunction(call) => {
+                            matches!(call.func.name(), "date_part" | "factorial" | "round")
+                        }
+                        Expr::Column(column) => ["date_part(", "factorial(", "round(", "sum("]
+                            .iter()
+                            .any(|call| column.name.contains(call)),
+                        _ => false,
+                    })
                 })
                 .unwrap_or(true)
     })
