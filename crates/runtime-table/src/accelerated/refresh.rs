@@ -33,7 +33,7 @@ use crate::accelerated::snapshots::{
     create_periodic_snapshot_callback, spawn_snapshot_interval_task,
 };
 use crate::federated::FederatedTable;
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Schema, SchemaRef};
 use cache::Caching;
 use data_accelerator_api::BootstrapStatus;
 use data_components::cdc::ChangesStream;
@@ -964,6 +964,7 @@ pub struct Refresher {
     in_flight_revalidations: Option<crate::accelerated::caching::InFlightRevalidations>,
     refresh_task_runner: Option<RefreshTaskRunner>,
     checkpointer: Option<Arc<dyn DatasetCheckpointer>>,
+    schema_from_write: bool,
     refresh_on_startup: RefreshOnStartup,
     synchronize_with: Option<SynchronizedTable>,
     snapshot_config: Option<SnapshotCreationConfig>,
@@ -972,7 +973,6 @@ pub struct Refresher {
     initial_snapshot: Option<InitialSnapshot>,
 
     initial_load_completed: Arc<AtomicBool>,
-    schema_from_write: bool,
     disable_federation: bool,
     semaphore: Option<Arc<Semaphore>>,
     /// Records each completed refresh so callers can wait for one. `None` when
@@ -1062,10 +1062,10 @@ impl Refresher {
             in_flight_revalidations: None,
             refresh_task_runner: None,
             checkpointer: None,
+            schema_from_write: false,
             refresh_on_startup: RefreshOnStartup::default(),
             synchronize_with: None,
             initial_load_completed: Arc::new(AtomicBool::new(false)),
-            schema_from_write: false,
             disable_federation: false,
             semaphore: None,
             refresh_completion: None,
@@ -1200,6 +1200,12 @@ impl Refresher {
         self
     }
 
+    /// See [`super::Builder::schema_from_write`].
+    pub fn schema_from_write(&mut self, schema_from_write: bool) -> &mut Self {
+        self.schema_from_write = schema_from_write;
+        self
+    }
+
     /// Set the bootstrap status from dataset initialization.
     pub fn set_bootstrap_status(&mut self, bootstrap_status: BootstrapStatus) -> &mut Self {
         self.bootstrap_status = bootstrap_status;
@@ -1227,12 +1233,6 @@ impl Refresher {
     pub fn set_initial_load_completed(&self, initial_load_completed: bool) {
         self.initial_load_completed
             .store(initial_load_completed, Ordering::Relaxed);
-    }
-
-    /// See [`super::Builder::schema_from_write`].
-    pub fn schema_from_write(&mut self, schema_from_write: bool) -> &mut Self {
-        self.schema_from_write = schema_from_write;
-        self
     }
 
     #[must_use]
@@ -1623,24 +1623,18 @@ impl Refresher {
         let checkpoint_schema =
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
-        // No refresh checkpoints this acceleration, or the write that registers it is
-        // answered before one does. Its schema is recorded here, so a start finds it and
-        // serves the stored rows (a `sink` registers from it) instead of waiting for the
-        // next write.
-        if (self.schema_from_write
-            || matches!(acceleration_refresh_mode, AccelerationRefreshMode::Disabled))
-            && let Some(checkpointer) = &checkpointer
-            && !self.bootstrap_status.is_bootstrapped()
-            && let Err(error) = checkpointer.record_schema(&checkpoint_schema).await
-        {
-            tracing::warn!(
-                "{}",
-                unrecorded_schema_warning(&dataset_name, &error.to_string())
-            );
-        }
-
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
-            (AccelerationRefreshMode::Disabled, _) => return Ok(None),
+            (AccelerationRefreshMode::Disabled, _) => {
+                // No refresh will checkpoint this acceleration.
+                record_schema(
+                    checkpointer.as_ref(),
+                    &self.bootstrap_status,
+                    &dataset_name,
+                    &checkpoint_schema,
+                )
+                .await;
+                return Ok(None);
+            }
             (
                 AccelerationRefreshMode::Append(receiver)
                 | AccelerationRefreshMode::Full(receiver)
@@ -1695,6 +1689,17 @@ impl Refresher {
                 )));
             }
         };
+
+        // The write that registers this table is answered before a refresh checkpoints it.
+        if self.schema_from_write {
+            record_schema(
+                checkpointer.as_ref(),
+                &self.bootstrap_status,
+                &dataset_name,
+                &checkpoint_schema,
+            )
+            .await;
+        }
 
         let mut refresh_task_runner = RefreshTaskRunner::builder(
             Arc::clone(&self.runtime_status),
@@ -2359,6 +2364,22 @@ async fn record_refresh_done(
 
     refresh_completion.record_terminal_failure(request_id);
     false
+}
+
+/// Records the schema of an acceleration without a refresh, so a start finds it and serves the
+/// stored rows (a `sink` registers from it) instead of waiting for the next write.
+async fn record_schema(
+    checkpointer: Option<&Arc<dyn DatasetCheckpointer>>,
+    bootstrap_status: &BootstrapStatus,
+    dataset: &TableReference,
+    schema: &SchemaRef,
+) {
+    if let Some(checkpointer) = checkpointer
+        && !bootstrap_status.is_bootstrapped()
+        && let Err(error) = checkpointer.record_schema(schema).await
+    {
+        tracing::warn!("{}", unrecorded_schema_warning(dataset, &error.to_string()));
+    }
 }
 
 /// The warning for an acceleration whose schema could not be recorded without a refresh.
