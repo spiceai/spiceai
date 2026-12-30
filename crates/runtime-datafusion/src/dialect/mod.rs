@@ -563,7 +563,7 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
 /// not have; [`writes_a_value_as_other_text`] refuses a float, a timestamp or a
 /// boolean read as text; [`calculates_as_another_type`] refuses bitwise operators,
 /// arithmetic on an unsigned integer, and the difference of two dates or times;
-/// and [`picks_text_by_collation`] refuses `min` and
+/// [`reads_text_as_a_number`] refuses `s = 5`; and [`picks_text_by_collation`] refuses `min` and
 /// `max` over text.
 #[must_use]
 pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
@@ -577,6 +577,7 @@ pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> b
         && !is_missing_from_mysql(expr)
         && !writes_a_value_as_other_text(expr, scope)
         && !calculates_as_another_type(expr, scope)
+        && !reads_text_as_a_number(expr, scope)
         && !picks_text_by_collation(expr, scope)
 }
 
@@ -616,8 +617,8 @@ fn writes_a_value_as_other_text(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 ///
 /// * a bitwise operator, which answers `-7 >> 1` with `9223372036854775804`. A `&`
 ///   with a literal that is not negative answers alike;
-/// * a `-` between two dates or times, which subtracts them as numbers such as
-///   `20240315`;
+/// * a `-` between two dates or times, or a number added to one, which read a date
+///   as a number such as `20240315`;
 /// * arithmetic on an unsigned integer, whose result is unsigned too: `u - 100`
 ///   fails for a `u` of 7. `DataFusion` divides a `BIGINT UNSIGNED` by a signed
 ///   integer as a decimal, so `u / 2` is `3.5000`.
@@ -642,10 +643,8 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
                 .filter_map(|operand| operand_type(operand, scope))
                 .collect();
             operand_types.iter().any(DataType::is_unsigned_integer)
-                || (operand_types.len() == 2
-                    && operand_types
-                        .iter()
-                        .all(|data_type| data_type.is_temporal() && !is_a_span(data_type)))
+                || (operand_types.iter().any(is_a_point_in_time)
+                    && !operand_types.iter().any(is_a_span))
         }
         _ => false,
     }
@@ -653,6 +652,26 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 
 fn is_a_span(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Interval(_) | DataType::Duration(_))
+}
+
+fn is_a_point_in_time(data_type: &DataType) -> bool {
+    data_type.is_temporal() && !is_a_span(data_type)
+}
+
+/// Whether `expr` casts a text column to a number, or compares the two. `MySQL`
+/// reads text that is not a number as 0, so `'abc' = 0` holds there, where
+/// `DataFusion` fails the query.
+fn reads_text_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = expr {
+        let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+        return field.data_type().is_numeric()
+            && !matches!(expr.as_ref(), Expr::Literal(..))
+            && operand_type(expr, scope).is_some_and(|data_type| is_text(&data_type));
+    }
+    let Some(types) = compared_types(expr, scope) else {
+        return false;
+    };
+    types.iter().any(is_text) && types.iter().any(DataType::is_numeric)
 }
 
 /// Whether `expr` is a `min` or `max` of text, which `MySQL` picks by the
@@ -724,6 +743,14 @@ fn value_holds_a_backslash(value: &ScalarValue) -> bool {
 /// refuse the comparison: that is every comparison's operand in such a scope,
 /// not a sign of this one.
 fn compares_a_decimal_with_a_float(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    compared_types(expr, scope).is_some_and(|types| {
+        types.iter().any(DataType::is_decimal) && types.iter().any(DataType::is_floating)
+    })
+}
+
+/// The types of the operands `expr` compares, without those that cannot be read,
+/// or `None` when it is not a comparison.
+fn compared_types(expr: &Expr, scope: Option<&DFSchema>) -> Option<Vec<DataType>> {
     let operands: Vec<&Expr> = match expr {
         Expr::BinaryExpr(binary)
             if matches!(
@@ -748,14 +775,15 @@ fn compares_a_decimal_with_a_float(expr: &Expr, scope: Option<&DFSchema>) -> boo
         Expr::InList(in_list) => std::iter::once(in_list.expr.as_ref())
             .chain(in_list.list.iter())
             .collect(),
-        _ => return false,
+        _ => return None,
     };
     let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
-    let types: Vec<DataType> = operands
-        .into_iter()
-        .filter_map(|operand| operand_type(operand, scope))
-        .collect();
-    types.iter().any(DataType::is_decimal) && types.iter().any(DataType::is_floating)
+    Some(
+        operands
+            .into_iter()
+            .filter_map(|operand| operand_type(operand, scope))
+            .collect(),
+    )
 }
 
 /// Whether `MySQL` accepts this aggregate's `DISTINCT`.
@@ -1496,10 +1524,10 @@ mod tests {
             );
             assert!(duckdb_can_evaluate_expression(&expr, Some(&scope)));
             assert!(postgres_can_evaluate_expression(&expr, Some(&scope)));
-            // MySQL writes the float 0.0 as `0`.
+            // MySQL writes the float 0.0 as `0`, and reads the text `abc` as 0.
             assert_eq!(
                 mysql_can_evaluate_expression(&expr, Some(&scope)),
-                expr != cast(col("f"), DataType::Utf8),
+                expr != cast(col("f"), DataType::Utf8) && expr != cast(col("s"), DataType::Int64),
                 "{expr}"
             );
         }

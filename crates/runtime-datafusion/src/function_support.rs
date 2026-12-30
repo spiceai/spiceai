@@ -27,7 +27,9 @@ use arrow::datatypes::DataType;
 use arrow_tools::schema_evolution::is_widening_cast;
 use datafusion::{
     common::DFSchema,
-    logical_expr::{Expr, ExprSchemable as _, Operator, expr::WindowFunctionDefinition},
+    logical_expr::{
+        Expr, ExprSchemable as _, Operator, WindowFrameUnits, expr::WindowFunctionDefinition,
+    },
     scalar::ScalarValue,
 };
 use datafusion_table_providers::util::supported_functions::{ExpressionSupport, FunctionSupport};
@@ -668,7 +670,9 @@ fn is_an_integer_from(expr: &Expr, least: i64) -> bool {
 /// * `round` takes a tie in a `DOUBLE` to the nearest even number.
 /// * `concat` and `concat_ws` write a float or a timestamp as other text, for the
 ///   reason [`crate::dialect::mysql_can_evaluate_expression`] gives for a cast.
-/// * `nullif` compares text in the column's collation.
+/// * `nullif` compares text in the column's collation, and text with a number, or
+///   a decimal with a float, as `DOUBLE`.
+/// * `coalesce` of text and a number is text there.
 /// * `date_part` of the difference of two timestamps reads a number there.
 fn mysql_can_translate(
     call: &datafusion::logical_expr::expr::ScalarFunction,
@@ -695,7 +699,19 @@ fn mysql_can_translate(
                 data_type.is_string() || data_type.is_integer()
             })
         }),
-        ("nullif", [value, _]) => operand_is(value, |data_type| !data_type.is_string()),
+        ("nullif", [value, other]) => {
+            let (Ok(value), Ok(other)) = (value.get_type(scope), other.get_type(scope)) else {
+                return false;
+            };
+            (value.is_integer() && other.is_integer()) || (value == other && !value.is_string())
+        }
+        ("coalesce", args) => {
+            let text = args
+                .iter()
+                .filter(|arg| operand_is(arg, DataType::is_string))
+                .count();
+            text == 0 || text == args.len()
+        }
         ("date_part", [Expr::Literal(field, _), source]) => {
             field
                 .try_as_str()
@@ -746,7 +762,7 @@ const MYSQL_WINDOW_FUNCTIONS: &[&str] = &[
 /// Whether `MySQL` has this aggregate: one of [`MYSQL_AGGREGATES`], and not
 /// `count(a, b)`, which it takes only with `DISTINCT`.
 fn mysql_has_aggregate(name: &str, args: &[Expr]) -> bool {
-    names_one_of(name, MYSQL_AGGREGATES) && args.len() <= 1
+    names_one_of(name, MYSQL_AGGREGATES) && (name != "count" || args.len() <= 1)
 }
 
 /// `MySQL` has no `FILTER` clause.
@@ -755,11 +771,16 @@ fn mysql_can_translate_aggregate(call: &datafusion::logical_expr::expr::Aggregat
 }
 
 /// Whether this window call can be handed to `MySQL`, which runs its own
-/// aggregates over a window. An offset has to be a literal that is not negative.
+/// aggregates over a window. An offset has to be a literal that is not negative,
+/// and `MySQL` has no `GROUPS` frame.
 fn mysql_can_translate_window(call: &datafusion::logical_expr::expr::WindowFunction) -> bool {
     let (name, args) = (call.fun.name(), call.params.args.as_slice());
     match (name, args) {
-        _ if call.params.filter.is_some() => false,
+        _ if call.params.filter.is_some()
+            || call.params.window_frame.units == WindowFrameUnits::Groups =>
+        {
+            false
+        }
         ("lag" | "lead", [_]) => true,
         ("lag" | "lead", [_, offset, ..]) => is_an_integer_from(offset, 0),
         ("ntile", [buckets]) => is_an_integer_from(buckets, 1),
@@ -2420,6 +2441,16 @@ mod tests {
             ("concat(s, ts)", false),
             ("nullif(i, 5)", true),
             ("nullif(s, 'x')", false),
+            ("nullif(i, s)", false),
+            ("coalesce(i, 0)", true),
+            ("s = 'x'", true),
+            ("s = 5", false),
+            ("CAST(s AS INT)", false),
+            ("i = id", true),
+            ("ts > TIMESTAMP '2000-01-01'", true),
+            ("ts + INTERVAL '1 day'", true),
+            ("count(*) OVER (ORDER BY id ROWS 1 PRECEDING)", true),
+            ("count(*) OVER (ORDER BY id GROUPS 1 PRECEDING)", false),
             ("coalesce(s, 'x')", true),
             ("greatest(i, 3)", false),
             ("least(i, 3)", false),
@@ -2495,15 +2526,24 @@ mod tests {
                 assert_eq!(pushes(&plan, &support), sent, "{sql}\n{plan}");
             }
         }
-        // The optimizer casts both operands to a decimal, which MySQL adds exactly.
-        let plan = ctx
-            .sql("SELECT u - 100 FROM t")
-            .await
-            .expect("the query plans")
-            .into_unoptimized_plan();
-        assert!(!pushes(&plan, &support), "{plan}");
+        // The optimizer casts the operands of these to one type, which MySQL reads alike.
+        for select in [
+            "u - 100",
+            "i IN ('5', '6')",
+            "nullif(d, f)",
+            "CAST(ts AS DATE) + 1",
+            "coalesce(i, s)",
+        ] {
+            let plan = ctx
+                .sql(&format!("SELECT {select} FROM t"))
+                .await
+                .expect("the query plans")
+                .into_unoptimized_plan();
+            assert!(!pushes(&plan, &support), "{plan}");
+        }
         for (group, sent) in [
             ("ROLLUP (id)", true),
+            ("ROLLUP (id, i)", true),
             ("CUBE (id)", false),
             ("GROUPING SETS ((id), ())", false),
         ] {

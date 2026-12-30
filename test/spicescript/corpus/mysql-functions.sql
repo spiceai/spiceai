@@ -212,3 +212,23 @@ SELECT id, row_number() OVER (ORDER BY id) / 2 FROM t;
 -- oracle-sql: SELECT id, datediff(dt, '2000-01-01') FROM t
 -- keeps federated: 2000-01-01
 SELECT id, dt - DATE '2000-01-01' FROM t;
+
+-- A number added to a date is days in Spice, and part of a number such as 20231231 in MySQL.
+-- oracle-sql: SELECT id, dt + INTERVAL 1 DAY FROM t
+-- keeps federated: + 1
+SELECT id, dt + 1 FROM t;
+
+-- MySQL reads text that is not a number as 0, and answers every such row.
+-- expect-error: Cannot cast string
+SELECT id FROM t WHERE s = 0;
+
+-- expect-error: Cannot cast string
+SELECT id, CAST(s AS INT) FROM t;
+
+-- MySQL has no GROUPS frame.
+-- oracle-sql: SELECT id, CASE WHEN id = 1 THEN 1 ELSE 2 END FROM t
+-- keeps federated: GROUPS
+SELECT id, count(*) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t;
+
+-- sends federated: GROUPING
+SELECT grp, id, grouping(grp, id), count(*) FROM t GROUP BY ROLLUP (grp, id);
