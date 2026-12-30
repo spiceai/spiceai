@@ -1,5 +1,6 @@
 name: graphql-tpch
-duration: 60s
+duration: 223s
+tags: [long]
 description: >
   TPC-H (scale 0.01) through a paginated `graphql:` dataset per table answers
   as PostgreSQL does over the same rows. The endpoint is PostGraphile, a
