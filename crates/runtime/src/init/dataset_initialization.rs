@@ -931,12 +931,12 @@ pub(super) mod tests {
     /// `generation_lock` has already revoked the previous owner, delegating
     /// everything else to the engine it wraps.
     pub(in crate::init) struct FlakyInitAccelerator {
+        /// Whether this instance writes the accelerations another one wrote.
+        writes: parking_lot::Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
         inner: Arc<dyn DataAccelerator>,
         remaining_init_failures: AtomicUsize,
         init_calls: AtomicUsize,
         takeover: Option<Arc<Takeover>>,
-        /// Whether this instance writes the accelerations another one wrote.
-        writes: parking_lot::Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     }
 
     /// Where a [`Takeover`] comes, relative to the open of the first table.
@@ -1022,11 +1022,11 @@ pub(super) mod tests {
     impl FlakyInitAccelerator {
         pub(in crate::init) fn new(inner: Arc<dyn DataAccelerator>) -> Self {
             Self {
+                writes: parking_lot::Mutex::default(),
                 inner,
                 remaining_init_failures: AtomicUsize::new(0),
                 init_calls: AtomicUsize::new(0),
                 takeover: None,
-                writes: parking_lot::Mutex::default(),
             }
         }
 

@@ -448,17 +448,9 @@ impl Runtime {
             ResolvedTableReference,
             (TableReference, PendingDatasetLoad),
         > = HashMap::new();
-        // Loads waiting on a snapshot's first publication, or for another instance to stop
-        // writing the acceleration, which component startup does not wait for. The tasks of
-        // the former stay registered for cancellation on reload or shutdown.
+        // Loads waiting on a snapshot's first publication, which component startup does not
+        // wait for. Their tasks stay registered for cancellation on reload or shutdown.
         let mut background_roots = HashSet::new();
-        // The datasets that wait for another instance, those that load after them, and every
-        // `localpod` dataset in a chain with one of them: a chain runs in the background whole.
-        let mut awaiting_writer: HashSet<ResolvedTableReference> = init_results
-            .iter()
-            .filter(|(_, result)| result.as_ref().is_err_and(awaits_writer))
-            .map(|(name, _)| resolve_table_reference(name.clone()))
-            .collect();
         let mut background_chains: Vec<(TableReference, PendingDatasetLoad)> = Vec::new();
         // Keyed by parent so several `localpod` datasets reading from one dataset all chain
         // behind the same load, rather than the first one consuming it.
@@ -510,10 +502,8 @@ impl Runtime {
                     .await;
             });
             let resolved = resolve_table_reference(ds.name.clone());
-            if pending || awaiting_writer.contains(&resolved) {
-                background_roots.insert(resolved.clone());
-            }
             let future = if pending {
+                background_roots.insert(resolved.clone());
                 self.track_snapshot_bootstrap(&ds.name, future).await
             } else {
                 future
@@ -521,55 +511,63 @@ impl Runtime {
             dataset_futures.insert(resolved, (ds.name.clone(), future));
         }
 
+        // The startup datasets whose loads can wait for another instance to stop writing the
+        // acceleration, for as long as both run: component startup does not wait for these
+        // either. A `localpod` chain with one of them runs in the background whole.
+        let mut awaiting_writer: HashSet<ResolvedTableReference> = init_results
+            .iter()
+            .filter(|(_, result)| result.as_ref().is_err_and(awaits_writer))
+            .map(|(name, _)| resolve_table_reference(name.clone()))
+            .collect();
+        for (parent, children) in &localpod_by_parent {
+            if !dataset_futures.contains_key(parent) {
+                continue;
+            }
+            for (child, _, _) in children {
+                let chain = localpod_chain(child, &localpod_by_parent);
+                if awaiting_writer.contains(parent)
+                    || chain.iter().any(|name| awaiting_writer.contains(name))
+                {
+                    awaiting_writer.extend(chain);
+                }
+            }
+        }
+
         // Each `localpod` dataset loads after the dataset it reads from, and a `localpod`
         // dataset reading from another `localpod` dataset loads after that one, so every chain
         // hangs off the load of a non-`localpod` dataset.
         // The done-token of each startup dataset that loads in a chain: the parent of
-        // each chain, and every `localpod` dataset in it, unless the chain runs in the
-        // background for a snapshot. Each is cancelled when that dataset's own load ends,
-        // not when the chain does, so a view waits only for the datasets it reads.
+        // each chain, and every `localpod` dataset in it, unless the chain waits on a
+        // snapshot. Each is cancelled when that dataset's own load ends, not when the
+        // chain does, so a view waits only for the datasets it reads.
         let mut chain_done: HashMap<ResolvedTableReference, CancellationToken> = HashMap::new();
         let roots: Vec<_> = localpod_by_parent
             .extract_if(|parent, _| dataset_futures.contains_key(parent))
             .collect();
         for (parent, children) in roots {
             let parent_background = background_roots.contains(&parent);
-            let parent_awaits = awaiting_writer.contains(&parent);
             // Signalled once the parent's load ends, however it ends, so a chain running in
             // the background starts only after its parent.
             let parent_done = tokio_util::sync::CancellationToken::new();
-            if !parent_background || parent_awaits {
+            if !parent_background {
                 chain_done.insert(parent.clone(), parent_done.clone());
             }
             let mut chains = Vec::new();
             for (ds, bootstrap_status, retains_registration) in children {
-                let awaits = parent_awaits
-                    || localpod_chain_any(&ds, &bootstrap_status, &localpod_by_parent, &|ds, _| {
-                        awaiting_writer.contains(&resolve_table_reference(ds.name.clone()))
-                    });
                 let background = parent_background
-                    || awaits
-                    || localpod_chain_any(
-                        &ds,
-                        &bootstrap_status,
-                        &localpod_by_parent,
-                        &|_, status| status.is_pending(),
-                    );
+                    || localpod_chain_pending(&ds, &bootstrap_status, &localpod_by_parent);
                 let name = ds.name.clone();
-                let mut done = HashMap::new();
+                let awaits_writer =
+                    awaiting_writer.contains(&resolve_table_reference(name.clone()));
                 let chain = Arc::clone(&self).localpod_load_chain(
                     ds,
                     bootstrap_status,
                     &mut localpod_by_parent,
                     ReplacesRegistration::No,
                     retains_registration,
-                    (!background || awaits).then_some(&mut done),
+                    (!background).then_some(&mut chain_done),
                 );
-                if awaits {
-                    awaiting_writer.extend(done.keys().cloned());
-                }
-                chain_done.extend(done);
-                if background {
+                if background || awaits_writer {
                     let parent_done = parent_done.clone();
                     let chain: PendingDatasetLoad = Box::pin(async move {
                         parent_done.cancelled().await;
@@ -622,7 +620,8 @@ impl Runtime {
         let mut dataset_done = chain_done;
         for (resolved, (ds, dataset_load_future)) in dataset_futures {
             let background = background_roots.contains(&resolved);
-            let done = if background && !awaiting_writer.contains(&resolved) {
+            let joined = !background && !awaiting_writer.contains(&resolved);
+            let done = if background {
                 None
             } else {
                 let token = dataset_done.entry(resolved).or_default().clone();
@@ -635,7 +634,7 @@ impl Runtime {
             });
             // A reader's first publication, and another instance that writes the
             // acceleration, are independent of component startup.
-            if !background {
+            if joined {
                 spawned_tasks.push(handle);
             }
         }
@@ -5376,21 +5375,36 @@ enum ReplacesRegistration {
     No,
 }
 
-/// Whether `matches` holds for `ds` or for a `localpod` dataset queued anywhere below it.
-fn localpod_chain_any(
+/// Whether `ds`, or a `localpod` dataset queued anywhere below it, is still waiting for a
+/// snapshot's first publication, so its chain must not hold up component startup.
+fn localpod_chain_pending(
     ds: &Dataset,
     bootstrap_status: &AcceleratorBootstrap,
     localpod_by_parent: &LocalpodLoadsByParent,
-    matches: &dyn Fn(&Dataset, &AcceleratorBootstrap) -> bool,
 ) -> bool {
-    matches(ds, bootstrap_status)
+    bootstrap_status.is_pending()
         || localpod_by_parent
             .get(&resolve_table_reference(ds.name.clone()))
             .is_some_and(|children| {
                 children.iter().any(|(child, child_status, _)| {
-                    localpod_chain_any(child, child_status, localpod_by_parent, matches)
+                    localpod_chain_pending(child, child_status, localpod_by_parent)
                 })
             })
+}
+
+/// `ds` and every `localpod` dataset queued anywhere below it.
+fn localpod_chain(
+    ds: &Dataset,
+    localpod_by_parent: &LocalpodLoadsByParent,
+) -> Vec<ResolvedTableReference> {
+    let name = resolve_table_reference(ds.name.clone());
+    let below: Vec<_> = localpod_by_parent
+        .get(&name)
+        .into_iter()
+        .flatten()
+        .flat_map(|(child, _, _)| localpod_chain(child, localpod_by_parent))
+        .collect();
+    std::iter::once(name).chain(below).collect()
 }
 
 /// The dataset a `localpod` dataset reads through, resolved as the query engine resolves it (so
@@ -9806,24 +9820,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             role: crate::config::Role,
             datasets: impl FnOnce(&Reopening) -> Vec<spicepod::component::dataset::Dataset>,
         ) -> (Arc<crate::Runtime>, Arc<Reopening>) {
-            let (runtime, reopening) = build_as(role, |reopening| {
-                datasets(reopening).into_iter().fold(
-                    app::AppBuilder::new("writer_change_reload"),
-                    app::AppBuilder::with_dataset,
-                )
-            })
-            .await;
-            Arc::clone(&runtime).set_components_initializing().await;
-            Arc::clone(&runtime).load_datasets().await;
-            expect_orders(&runtime).await;
-            (runtime, reopening)
-        }
-
-        /// A runtime in `role` that has loaded nothing yet.
-        async fn build_as(
-            role: crate::config::Role,
-            app: impl FnOnce(&Reopening) -> app::AppBuilder,
-        ) -> (Arc<crate::Runtime>, Arc<Reopening>) {
             // The registry is shared by every test of the process.
             static SERVED: AtomicUsize = AtomicUsize::new(0);
             let reopening = Arc::new(Reopening {
@@ -9837,7 +9833,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 }),
             )
             .await;
-            let app = app(&reopening).build();
+            let app = datasets(&reopening)
+                .into_iter()
+                .fold(
+                    app::AppBuilder::new("writer_change_reload"),
+                    app::AppBuilder::with_dataset,
+                )
+                .build();
             let mut config = crate::config::Config::new();
             config.cluster.role = Some(role);
             let runtime = Arc::new(
@@ -9848,6 +9850,9 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                     .build()
                     .await,
             );
+            Arc::clone(&runtime).set_components_initializing().await;
+            Arc::clone(&runtime).load_datasets().await;
+            expect_orders(&runtime).await;
             (runtime, reopening)
         }
 
@@ -10809,21 +10814,25 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         /// ends without the dataset. A view that reads it still registers once it loads.
         #[tokio::test]
         async fn startup_does_not_wait_for_a_dataset_another_instance_writes() {
-            let (runtime, _reopening) = build_as(crate::config::Role::Server, |reopening| {
-                let source = reopening.source_at("any");
-                let mut accelerated = spicepod_dataset(&source, "orders");
-                accelerated.acceleration = Some(spicepod::acceleration::Acceleration {
-                    enabled: true,
-                    ..spicepod::acceleration::Acceleration::default()
-                });
-                let mut view = spicepod::component::view::View::new("orders_view".to_string());
-                view.sql = Some("SELECT id FROM orders".to_string());
-                app::AppBuilder::new("writer_change_reload")
-                    .with_dataset(accelerated)
-                    .with_dataset(spicepod_dataset(&source, "customers"))
-                    .with_view(view)
-            })
-            .await;
+            register_connector_factory("schema_only", Arc::new(SchemaOnlyConnectorFactory)).await;
+            let mut accelerated = spicepod_dataset("schema_only:any", "orders");
+            accelerated.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            let view = |name: &str, table: &str| {
+                let mut view = spicepod::component::view::View::new(name.to_string());
+                view.sql = Some(format!("SELECT id FROM {table}"));
+                view
+            };
+            let app = app::AppBuilder::new("writer_change_reload")
+                .with_dataset(accelerated)
+                .with_dataset(spicepod_dataset("schema_only:any", "customers"))
+                .with_dataset(spicepod_dataset("localpod:orders", "orders_pod"))
+                .with_view(view("orders_view", "orders_pod"))
+                .with_view(view("customers_view", "customers"))
+                .build();
+            let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
             let accelerator = count_initializations(&runtime).await;
             let writes = accelerator.written_by_another_instance();
             Arc::clone(&runtime).set_components_initializing().await;
@@ -10833,7 +10842,18 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             )
             .await
             .expect("startup ends while the other instance writes orders");
-            expect_rows_in(&runtime, "customers").await;
+            let registered = async |tables: &[&str]| {
+                let registered =
+                    test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                        tables
+                            .iter()
+                            .all(|table| runtime.df.table_exists(&TableReference::bare(*table)))
+                    })
+                    .await;
+                assert!(registered, "{tables:?} must load");
+            };
+            registered(&["customers", "customers_view"]).await;
+            assert!(!runtime.df.table_exists(&orders()));
             assert!(
                 orders_await_their_writer(&runtime),
                 "{:?}",
@@ -10842,8 +10862,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
             pass_an_attempt(&accelerator).await;
             writes.send_replace(true);
-            expect_orders(&runtime).await;
-            expect_rows_in(&runtime, "orders_view").await;
+            registered(&["orders", "orders_pod", "orders_view"]).await;
             runtime.status.mark_shutdown();
         }
 
