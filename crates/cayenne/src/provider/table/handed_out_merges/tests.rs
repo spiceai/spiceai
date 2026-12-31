@@ -17,7 +17,7 @@ limitations under the License.
 //! A writer and a replica over one store: the replica merges the snapshots the
 //! writer hands it, and both serve the rows a plain map of the same writes holds.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize};
 
