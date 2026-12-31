@@ -138,9 +138,9 @@ fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema, utc: bool
             ("left" | "right", [_, count]) => at_least(count, 0),
             // Spark takes `-0.0` and `0.0` for equal, and `DataFusion`'s `nullif` does not.
             ("nullif", args) => {
-                args.iter()
-                    .all(|arg| arg.get_type(scope).is_ok_and(|t| !t.is_floating()))
-                    && share_a_type(args, scope, utc)
+                // Spark answers with the type of the first, and Spice with one for both.
+                distinct_types(args, scope)
+                    .is_some_and(|types| matches!(types.as_slice(), [t] if !t.is_floating()))
             }
             ("coalesce" | "greatest" | "least", args) => share_a_type(args, scope, utc),
             ("concat", args) => args.iter().all(|arg| reads_as_text(arg, scope)),
@@ -387,8 +387,13 @@ fn text_reads_the_same(value: &ScalarValue, to: &DataType) -> bool {
         // Without a zone in the type, Spark leaves out the one in the text.
         DataType::Timestamp(_, zone) => {
             let plain = is_plain_date(text) || is_plain_timestamp(text);
-            zone.as_ref()
-                .map_or(plain, |zone| !plain || names_one_instant(value, zone))
+            zone.as_ref().map_or(plain, |zone| {
+                if plain {
+                    names_one_instant(value, zone)
+                } else {
+                    chrono::DateTime::parse_from_rfc3339(text).is_ok()
+                }
+            })
                 // Spice compares a text with a timestamp to the nanosecond.
                 && value
                     .cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()))
@@ -526,9 +531,14 @@ fn is_plain_date(text: &str) -> bool {
 }
 
 fn is_plain_timestamp(text: &str) -> bool {
-    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
-        .iter()
-        .any(|format| chrono::NaiveDateTime::parse_from_str(text, format).is_ok())
+    [
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+    ]
+    .iter()
+    .any(|format| chrono::NaiveDateTime::parse_from_str(text, format).is_ok())
 }
 
 /// Spark's timestamps end at the microsecond.
@@ -682,6 +692,7 @@ mod tests {
             "CAST(k AS DECIMAL(9,0))",
             "CAST(d AS DECIMAL(9,2))",
             "nullif(f, 0.0)",
+            "nullif(k, 0)",
             "avg(d)",
             "avg(d) OVER (ORDER BY k)",
             "upper(initcap(s)) = 'X'",
@@ -751,6 +762,8 @@ mod tests {
             ("d * (1 - d) = 0", "((`d` * (1L - `d`)) = 0)"),
             ("k * 1000000000 > 0", "((`k` * 1000000000L) > 0)"),
             ("k + -3", "(`k` + -3L)"),
+            ("k + 9223372036854775807", "(`k` + 9223372036854775807L)"),
+            ("k + 9223372036854775808", "(`k` + 9223372036854775808)"),
             ("f * 2.5", "(`f` * 2.5E0)"),
             ("m * 2 > 100", "((`m` * 2L) > 100)"),
             ("CAST(b AS DECIMAL(19,0))", "CAST(`b` AS DECIMAL(19,0))"),
@@ -851,6 +864,8 @@ mod tests {
         .expect("a valid schema");
         for (time, one_instant) in [
             ("2024-11-03 01:30:00", false),
+            ("2024-11-03 01:30", false),
+            ("2024-11-03 01:30:00 America/Los_Angeles", false),
             ("2024-03-10 02:30:00", false),
             ("2024-11-03 03:30:00", true),
             ("2024-11-03T01:30:00-08:00", true),

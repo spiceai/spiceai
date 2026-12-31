@@ -89,16 +89,10 @@ fn bigint_literal(expr: ast::Expr) -> ast::Expr {
         ast::Expr::Value(ast::ValueWithSpan {
             value: ast::Value::Number(digits, false),
             span,
-        }) if digits
-            .trim_start_matches('-')
-            .bytes()
-            .all(|b| b.is_ascii_digit()) =>
-        {
-            ast::Expr::Value(ast::ValueWithSpan {
-                value: ast::Value::Number(digits, true),
-                span,
-            })
-        }
+        }) if digits.parse::<i64>().is_ok() => ast::Expr::Value(ast::ValueWithSpan {
+            value: ast::Value::Number(digits, true),
+            span,
+        }),
         ast::Expr::UnaryOp {
             op: ast::UnaryOperator::Minus,
             expr,

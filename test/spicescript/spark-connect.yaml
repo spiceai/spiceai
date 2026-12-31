@@ -115,6 +115,8 @@ steps:
   - query: SELECT sum(k) / count(*) AS q FROM e
   - query: SELECT id, k % v AS r FROM e
   - query: SELECT id, k / 30000.0 AS q FROM e
+    oracle-sql: SELECT id, k / 30000.0::double precision AS q FROM e
+    comparison: exact
   # Spice's `concat` is Spark's, NULL when an argument is, as `||` is in PostgreSQL.
   - query: SELECT id, concat(s, '-', 'x') AS c FROM e
     oracle-sql: SELECT id, s || '-' || 'x' AS c FROM e

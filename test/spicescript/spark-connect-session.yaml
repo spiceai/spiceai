@@ -73,6 +73,11 @@ steps:
     expect: { rows: [['4000000000']] }
   - query: SELECT big * (k % 3) AS n FROM t WHERE id = 1
     expect: { rows: [['4000000000']] }
+  - query: SELECT big * nullif(k, 0) AS n FROM t WHERE id = 1
+    expect: { rows: [['10000000000']] }
+  - query: SELECT id + 9223372036854775808 AS n FROM t WHERE id = 1
+    comparison: exact
+    expect: { rows: [['9223372036854775809']] }
   # The sum of two INTs does not fit in one. Without ANSI mode Spark answers -294967296.
   - query: SELECT big + big AS twice FROM copy WHERE id = 1
     expect-error: verflow
@@ -124,6 +129,8 @@ steps:
 
   # 01:30 came twice that night. PostgreSQL takes the second too.
   - query: SELECT id FROM autumn WHERE ts = '2024-11-03 01:30:00'
+    expect: { rows: [['2']] }
+  - query: SELECT id FROM autumn WHERE ts = '2024-11-03 01:30'
     expect: { rows: [['2']] }
   - query: SELECT id FROM autumn WHERE ts = TIMESTAMP '2024-11-03 01:30:00'
     expect: { rows: [['2']] }
