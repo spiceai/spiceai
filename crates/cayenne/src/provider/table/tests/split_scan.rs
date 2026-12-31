@@ -23,7 +23,9 @@ limitations under the License.
 use super::staged_files::Fixture;
 use super::*;
 use crate::metastore::object_native::NativeCatalogConfig;
-use crate::provider::split_scan::{CayenneFilesScanExec, SplitOver, split_partial_aggregate};
+use crate::provider::split_scan::{
+    CayenneFilesScanExec, SplitOver, run_part, split_partial_aggregate,
+};
 use datafusion::datasource::MemTable;
 use datafusion::physical_plan::displayable;
 use datafusion::physical_plan::union::UnionExec;
@@ -102,6 +104,7 @@ fn split(plan: &Arc<dyn ExecutionPlan>) -> Option<Split> {
                             )
                         })
                         .data()
+                        .and_then(run_part)
                 };
                 UnionExec::try_new(
                     (0..SERVERS)
@@ -185,6 +188,25 @@ async fn split_aggregates_read_every_row_once() {
             rows(&expected, self::plan(&expected, &query).await).await,
             "{query}\n{whole}"
         );
+    }
+}
+
+/// A server's part takes what it computed of a file before from the cache its
+/// own queries use, and returns the same rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_answers_files_from_the_servers_cache() {
+    let ctx = session();
+    let (fixture, _) = table("split_cached_files", &ctx).await;
+    let cache = Arc::clone(fixture.provider.context().file_aggregate_cache());
+    let query = format!(
+        "SELECT count(*) AS n, sum(value) AS s FROM {} WHERE value >= 0",
+        fixture.name
+    );
+    let whole = rows(&ctx, plan(&ctx, &query).await).await;
+    for hits in [0, FILES.unsigned_abs()] {
+        let split = split(&plan(&ctx, &query).await).expect("the query is split");
+        assert_eq!(rows(&ctx, split.plan).await, whole);
+        assert_eq!(cache.counters().hits, hits);
     }
 }
 

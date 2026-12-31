@@ -48,6 +48,7 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, GroupClusteringMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
@@ -67,7 +68,8 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, StatisticsArgs,
     StatisticsContext,
 };
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result, Statistics, internal_err};
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_format::FileFormat;
@@ -91,6 +93,7 @@ use super::file_aggregate_exec::{
 use super::scan::{CayenneAccelerationExec, SharedTable, SnapshotScanRef};
 use super::table::CayenneTableProvider;
 use crate::json_shred::reads_memory;
+use crate::optimizer_rules::CayenneFileAggregateCacheRewriter;
 
 /// The servers a plan is split over, and the nodes that reach them.
 pub struct SplitOver<'a> {
@@ -200,6 +203,27 @@ fn split_aggregate(
         Some(here) => UnionExec::try_new(vec![collected, aggregate_over(here)?]).map(Some),
         None => Ok(Some(collected)),
     }
+}
+
+/// One server's part of a split plan as that server runs it: its partial
+/// aggregate answers files from the per-file aggregate cache of the table, which
+/// this server's own queries use too.
+///
+/// # Errors
+///
+/// Returns an error if a node of the plan cannot be rebuilt over new inputs.
+pub fn run_part(part: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let part = part
+        .transform_down(|node| {
+            Ok(match node.downcast_ref::<CayenneFilesScanExec>() {
+                Some(files) => {
+                    Transformed::new(Arc::clone(&files.scan), true, TreeNodeRecursion::Jump)
+                }
+                None => Transformed::no(node),
+            })
+        })
+        .data()?;
+    CayenneFileAggregateCacheRewriter.optimize(part, &ConfigOptions::default())
 }
 
 /// The one scan of a shared table beneath a partial aggregate.
@@ -381,7 +405,8 @@ fn file_shares(
             table: Arc::clone(scan.table),
             scan: Arc::new(
                 scan.exec
-                    .holding_files_for(DataSourceExec::from_data_source(files)),
+                    .holding_files_for(DataSourceExec::from_data_source(files))
+                    .with_file_aggregate_cache(scan.exec.file_aggregate_cache().cloned()),
             ),
         })
     };
@@ -602,7 +627,12 @@ impl CayenneTableProvider {
             // files it reads, and holds them for as long as the plan runs.
             SnapshotScanRef::new(self.snapshot_scan_refs(), Vec::new()),
         )
-        .with_table_name(Arc::clone(&table.name));
+        .with_table_name(Arc::clone(&table.name))
+        .with_remote_store(
+            self.dataset_storage()
+                .is_some_and(|storage| storage.is_remote()),
+        )
+        .with_file_aggregate_cache(Some(Arc::clone(self.context().file_aggregate_cache())));
         Ok(Arc::new(CayenneFilesScanExec {
             table: Arc::new(table),
             scan: Arc::new(scan),

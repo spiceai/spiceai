@@ -8677,6 +8677,12 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         {
             Ok(None)
         }
+        fn run_part(
+            &self,
+            part: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            Ok(part)
+        }
         fn prepare_append(&self, _batches: &[arrow::array::RecordBatch]) {}
         fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
             data_accelerator_api::DataAccelerator::begin_transaction(

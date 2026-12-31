@@ -5099,6 +5099,13 @@ impl DataAccelerator for CayenneAccelerator {
         )
     }
 
+    fn run_part(
+        &self,
+        part: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        cayenne::provider::split_scan::run_part(part)
+    }
+
     fn prepare_append(&self, batches: &[arrow::array::RecordBatch]) {
         // A prepared payload is a compressed write-buffer entry, which only a
         // table on the object-native metastore stores: until one opens there,

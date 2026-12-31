@@ -771,6 +771,16 @@ pub trait DataAccelerator: Send + Sync {
         split: &dyn ServerSplit,
     ) -> datafusion::error::Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>>;
 
+    /// `part`, which [`Self::split_over_servers`] left for one server, as that
+    /// server runs it, with the engine's caches on that server.
+    ///
+    /// # Errors
+    /// Returns an error if the plan cannot be rebuilt.
+    fn run_part(
+        &self,
+        part: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>;
+
     /// Starts, off the async runtime, the CPU work an append of `batches` to
     /// one of the engine's tables does inside that table's serialized write, so
     /// the append finds it done while it waits its turn. The append matches

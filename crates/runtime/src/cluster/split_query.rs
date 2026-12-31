@@ -355,15 +355,20 @@ fn part_session(runtime: &Weak<Runtime>, query: WorkerQueryContext) -> Result<Se
     options.execution = state.config_options().execution.clone();
     options.optimizer = state.config_options().optimizer.clone();
     let cpu_runtime = runtime.df.cpu_runtime().cloned();
+    let engine = runtime.df.accelerator_engine.clone();
     let config = config
         .with_distributed_user_codec_arc(SpicePhysicalCodec::without_ballista(Arc::clone(&runtime)))
         .with_distributed_worker_plan_rewrite_handler(move |event: WorkerPlanRewriteEvent<'_>| {
+            let part = match &engine {
+                Some(engine) => engine.run_part(event.plan)?,
+                None => event.plan,
+            };
             Ok(WorkerPlanRewriteEventResponse::new(match &cpu_runtime {
                 Some(cpu_runtime) => Arc::new(OnCpuRuntimeExec {
-                    input: event.plan,
+                    input: part,
                     cpu_runtime: cpu_runtime.clone(),
                 }),
-                None => event.plan,
+                None => part,
             }))
         });
     Ok(builder
