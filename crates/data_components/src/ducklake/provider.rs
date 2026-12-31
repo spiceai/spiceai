@@ -488,9 +488,9 @@ impl DuckLakeCatalogProvider {
                     }
                 }
             }
-        }
-        if let Ok(schema) = self.listed_schema(schema_name) {
-            schema.unlist_table(table_name);
+            if let Ok(schema) = self.listed_schema(schema_name) {
+                schema.unlist_table(table_name);
+            }
         }
         ensure!(
             exists || if_exists,

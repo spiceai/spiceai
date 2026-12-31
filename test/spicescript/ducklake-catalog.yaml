@@ -232,6 +232,10 @@ steps:
     expect-error: "`OR REPLACE` is not supported in a DuckLake catalog"
   - query: CREATE OR ALTER TABLE rw.analytics.bad (id INT)
     expect-error: "`OR ALTER` is not supported in a DuckLake catalog"
+  - query: CREATE SQL SECURITY INVOKER TABLE rw.analytics.bad (id INT)
+    expect-error: "is not supported in a DuckLake catalog"
+  - query: CREATE TABLE rw.analytics.bad (id INT CONSTRAINT id_present NOT NULL)
+    expect-error: "`CONSTRAINT id_present NOT NULL` on column 'id' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (id INT) PARTITION BY (id)
     expect-error: "`PARTITION BY` is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad AS SELECT 1 AS id
@@ -384,6 +388,11 @@ steps:
     expect: { rows: [[MixedCase, Totals, Id]] }
   - query: DROP TABLE rw.MixedCase.Totals
     expect: { rows: [["Table 'rw.MixedCase.Totals' dropped"]] }
+  - query: CREATE SCHEMA RW.elsewhere
+    expect-error: RW
+  - source-query:
+      lake: SELECT count(*) FROM information_schema.schemata WHERE catalog_name = 'lake' AND schema_name = 'elsewhere'
+    expect: { rows: [['0']] }
   - query: DROP SCHEMA rw.MixedCase
     expect: { rows: [["Schema 'rw.MixedCase' dropped"]] }
 

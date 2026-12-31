@@ -131,6 +131,7 @@ pub(super) fn created_schema_name(statement: &ParsedStatement) -> Option<String>
 
 /// `plan` with the schema named `name`, if it creates one in a `DuckLake` catalog. `DataFusion`
 /// always lowercases that name, but keeps the case of the schema in `CREATE TABLE` and `DROP`.
+/// A catalog in another case than its own is not found then, as in every other statement.
 pub(super) fn with_schema_name(
     plan: LogicalPlan,
     name: Option<String>,
@@ -145,7 +146,7 @@ pub(super) fn with_schema_name(
         schema_name,
         ..create.clone()
     }));
-    if changes_ducklake(&named, catalog_list) {
+    if changes_ducklake(&named, catalog_list) || changes_ducklake(&plan, catalog_list) {
         named
     } else {
         plan
@@ -206,9 +207,12 @@ pub(super) fn unsupported_statement_clause(
         }
         SqlStatement::CreateTable(_) => {
             return words_before(sql, dialect, Keyword::TABLE, |keyword| {
-                keyword == Keyword::ALTER
+                !matches!(keyword, Keyword::CREATE | Keyword::OR | Keyword::REPLACE)
             })
-            .map(|_| "`OR ALTER`".to_string());
+            .map(|words| match words.as_str() {
+                "ALTER" => "`OR ALTER`".to_string(),
+                words => format!("`{words}`"),
+            });
         }
         SqlStatement::Drop {
             object_type,
@@ -350,7 +354,9 @@ pub(super) fn with_declared_columns(
         column
             .options
             .iter()
-            .find(|o| !matches!(o.option, ColumnOption::Null | ColumnOption::NotNull))
+            .find(|o| {
+                o.name.is_some() || !matches!(o.option, ColumnOption::Null | ColumnOption::NotNull)
+            })
             .map(|option| format!("`{option}` on column '{}'", column.name.value))
             .or_else(|| {
                 (!type_fits(&column.data_type))
@@ -790,13 +796,25 @@ impl ExecutionPlan for DuckLakeDdlExec {
             let changed = tokio::spawn(async move {
                 let provider =
                     ducklake_provider(catalog.as_ref()).ok_or_else(|| not_ducklake(&running))?;
+                let datafusion = datafusion.get().and_then(std::sync::Weak::upgrade);
+                // A reload can have changed the catalog's access or patterns during the wait.
+                if let Some(df) = &datafusion
+                    && !df.ctx.catalog(running.catalog_name()).is_some_and(|current| {
+                        ducklake_provider(current.as_ref())
+                            .is_some_and(|current| std::ptr::eq(current, provider))
+                    })
+                {
+                    return Err(running.refused(
+                        "the catalog was reloaded or removed while the statement waited. Run the statement again",
+                    ));
+                }
                 let changed = running.run(provider, &lock).await.map_err(|error| {
                     let cause = error.to_string();
                     DataFusionError::Execution(running.message(cause.trim_end_matches('.')))
                 });
                 // A plan or result cached for a table of this name reads the table that was
                 // there. Also when another writer made the change and this statement failed.
-                if let Some(df) = datafusion.get().and_then(std::sync::Weak::upgrade) {
+                if let Some(df) = datafusion {
                     df.clear_cached_plans_and_results().await;
                 }
                 changed
