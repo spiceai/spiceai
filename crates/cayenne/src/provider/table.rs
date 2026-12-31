@@ -55,8 +55,8 @@ use super::left_keys::{Began, LeftKeys};
 use super::maintenance::{
     OutstandingLiveRowsDelta, PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT, PostWriteMaintenance,
     PostWriteMaintenanceHold, PostWriteMaintenanceState, PublishedLiveRowsDelta, QueuedStatistics,
-    RetentionFailureAction, RetentionPass, SnapshotMaintenanceTrigger, duration_millis_saturating,
-    protected_snapshot_maintenance_trigger,
+    RetentionFailureAction, RetentionPass, SnapshotMaintenanceTrigger, bake_tail_has_settled,
+    duration_millis_saturating, protected_snapshot_maintenance_trigger,
 };
 use super::maintenance_metrics::{
     self, CompactionKind, CompactionOutcome, CompactionTrigger, MaintenanceOp, MaintenanceOutcome,
@@ -7496,7 +7496,7 @@ fn protected_merge_input_budget_for_pool(
 // adaptive wiring in Stage 3 once the lever is proven.
 // ---------------------------------------------------------------------------
 
-/// How many of the MOST-RECENT protected snapshots the bake leaves UNTOUCHED
+/// How many recent protected snapshots the bake normally leaves untouched
 /// (`K`). The newest snapshots receive the active delete stream, so baking them
 /// every pass would re-merge hot deltas for no index shrink (write-amp with no
 /// read win). Keeping a small tail unbaked means each bake consolidates only the
@@ -46490,7 +46490,8 @@ impl CayenneTableProvider {
     /// `T` is the highest per-file `max_sequence` over that older prefix's
     /// manifests, so every selected snapshot trivially has all files
     /// `max_sequence <= T`. With fewer than `K + 2` protected snapshots there is
-    /// no merge-worthy settled prefix and this is a no-op.
+    /// no settled prefix unless every snapshot has reached the configured age.
+    /// In that case even the newest snapshot is eligible for the bake.
     ///
     /// ## Clean-prefix invariant (resurrect-rows-critical)
     ///
@@ -46893,7 +46894,6 @@ impl CayenneTableProvider {
         }
 
         let compaction_start = std::time::Instant::now();
-        let keep_recent = self.bake_keep_recent_snapshots();
 
         // --- Phase 1: short fence read — coherent input set. ---
         // Capture the protected set, each input's deletion threshold, the live
@@ -46904,6 +46904,7 @@ impl CayenneTableProvider {
         // already-applied and resurrecting the rows it deletes).
         let (
             ordered_ids,
+            keep_recent,
             thresholds,
             fence_max_delete_seq,
             pending_floor,
@@ -46918,7 +46919,21 @@ impl CayenneTableProvider {
             // protected map (resurrection) or pruning the fresh deletion index.
             let snapshot_at_capture = self.get_current_snapshot_id();
             let protected = self.protected_snapshots.load_full();
-            // Need at least K newest-to-keep + 2 to merge an older prefix.
+            // A burst of updates can end before the count threshold. Only
+            // fold the recent tail once it has aged out and no staged write
+            // still owes its deletes to the published index.
+            let mut keep_recent = self.bake_keep_recent_snapshots();
+            if bake_tail_has_settled(
+                &self.protected_snapshot_age_warning_keys,
+                &protected,
+                keep_recent,
+                self.context.compaction_trigger_snapshot_age(),
+                SystemTime::now(),
+            ) && !self.has_inflight_staging_appends()
+                && !self.inline_changes_unpublished()
+            {
+                keep_recent = 0;
+            }
             if protected.len() < keep_recent + 2 {
                 maintenance_metrics::track_compaction(
                     table_name,
@@ -46946,6 +46961,7 @@ impl CayenneTableProvider {
                 );
             (
                 ids,
+                keep_recent,
                 thresholds,
                 fence_max_delete_seq,
                 pending_floor,
@@ -76346,6 +76362,22 @@ mod tests {
                 trigger_count: 2,
             })
         );
+    }
+
+    #[test]
+    fn a_short_bake_waits_for_the_newest_snapshot_to_settle() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let warning_keys = ParkingMutex::new(BoundedFifoSet::with_capacity(
+            PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT,
+        ));
+        let snapshots = HashMap::from([
+            (protected_snapshot_id_at_unix_time(900), 1),
+            (protected_snapshot_id_at_unix_time(990), 2),
+        ]);
+        let settled = |age| bake_tail_has_settled(&warning_keys, &snapshots, 3, age, now);
+        assert!(!settled(None));
+        assert!(!settled(Some(Duration::from_secs(11))));
+        assert!(settled(Some(Duration::from_secs(10))));
     }
 
     #[test]
