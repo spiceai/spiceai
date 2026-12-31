@@ -1,0 +1,139 @@
+name: object-native-partitioned-update
+duration: 12s
+description: >
+  Readers of a partitioned Cayenne dataset see all rows throughout an UPDATE.
+  After a hard restart, the replacements and the rows the UPDATE left alone
+  must still agree with PostgreSQL, including when a composite key changes
+  or rows move to new partitions.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  keyless: { datasets: {} }
+  move-partition: { datasets: { events: { acceleration: { primary_key: "(id, ts)" } } } }
+  move-id: { datasets: { events: { acceleration: { primary_key: "(id, ts)" } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: partitioned-update
+  runtime:
+    caching: { sql_results: { enabled: false } }
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${instance.dir}/state/' }
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      access: read_write
+      time_column: ts
+      time_format: timestamp
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        write_mode: acceleration
+        partition_by: ["date_trunc('hour', ts)"]
+        params: { cayenne_inline_max_rows: '0' }
+
+defaults:
+  single-node: a cluster scheduler refuses an UPDATE of an acceleration-only dataset
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id bigint NOT NULL, ts timestamp NOT NULL, v bigint);
+        INSERT INTO events SELECT i, timestamp '2026-01-01' + (i % 2) * interval '1 hour', i
+        FROM generate_series(0, 99999) AS i;
+        CREATE TABLE model AS SELECT * FROM events;
+  - start: {}
+  - query: SELECT count(*) AS n FROM events
+    expect: { rows: [['100000']] }
+    eventually: 60s
+
+  # The matched and untouched rows each span both hour partitions. A delete
+  # published before the replacements leaves only 10,000 rows for a reader.
+  # Check both the changed and untouched rows by their original identity.
+  # Counting changed rows also catches one partition publishing before the other.
+  - background:
+      id: reader
+      every: 5ms
+      query: >
+        SELECT count(*) AS n, count(DISTINCT id) AS ids,
+               count(*) FILTER (WHERE id < 90000 AND v IS NULL) IN (0, 90000) AS whole,
+               count(*) FILTER (WHERE id < 0 OR id >= 100000
+                                  OR ts IS DISTINCT FROM CASE WHEN id % 2 = 0
+                                    THEN TIMESTAMP '2026-01-01 00:00:00'
+                                    ELSE TIMESTAMP '2026-01-01 01:00:00' END
+                                  OR id >= 90000 AND v IS DISTINCT FROM id
+                                  OR id < 90000 AND v IS NOT NULL AND v IS DISTINCT FROM id) AS wrong
+        FROM events
+      expect: { n: '100000', ids: '100000', whole: 'true', wrong: '0' }
+    only: [keyless]
+  - background:
+      id: reader
+      every: 5ms
+      query: >
+        SELECT count(*) AS n, count(DISTINCT id) AS ids,
+               count(*) FILTER (WHERE id < 90000 AND ts >= TIMESTAMP '2026-01-01 02:00:00')
+                 IN (0, 90000) AS whole,
+               count(*) FILTER (WHERE id < 0 OR id >= 100000 OR v IS DISTINCT FROM id
+                                  OR ts NOT IN (
+                                    CASE WHEN id % 2 = 0 THEN TIMESTAMP '2026-01-01 00:00:00'
+                                      ELSE TIMESTAMP '2026-01-01 01:00:00' END,
+                                    CASE WHEN id % 2 = 0 THEN TIMESTAMP '2026-01-01 02:00:00'
+                                      ELSE TIMESTAMP '2026-01-01 03:00:00' END)
+                                  OR id >= 90000 AND ts >= TIMESTAMP '2026-01-01 02:00:00') AS wrong
+        FROM events
+      expect: { n: '100000', ids: '100000', whole: 'true', wrong: '0' }
+    only: [move-partition]
+  - background:
+      id: reader
+      every: 5ms
+      query: >
+        SELECT count(*) AS n, count(DISTINCT id % 200000) AS ids,
+               count(*) FILTER (WHERE id >= 200000) IN (0, 90000) AS whole,
+               count(*) FILTER (WHERE id < 0 OR id >= 290000
+                                  OR id >= 100000 AND id < 200000
+                                  OR id >= 200000 AND v IS DISTINCT FROM id - 200000
+                                  OR id < 100000 AND v IS DISTINCT FROM id
+                                  OR ts IS DISTINCT FROM CASE WHEN v % 2 = 0
+                                    THEN TIMESTAMP '2026-01-01 00:00:00'
+                                    ELSE TIMESTAMP '2026-01-01 01:00:00' END) AS wrong
+        FROM events
+      expect: { n: '100000', ids: '100000', whole: 'true', wrong: '0' }
+    only: [move-id]
+  - flight-exec: UPDATE events SET v = NULL WHERE id < 90000
+    count: 90000
+    only: [keyless]
+  - flight-exec: UPDATE events SET ts = ts + INTERVAL '2 hours' WHERE id < 90000
+    count: 90000
+    only: [move-partition]
+  - flight-exec: UPDATE events SET id = id + 200000 WHERE id < 90000
+    count: 90000
+    only: [move-id]
+  - stop-background: reader
+  - source-exec: { src: 'UPDATE model SET v = NULL WHERE id < 90000' }
+    only: [keyless]
+  - source-exec: { src: "UPDATE model SET ts = ts + INTERVAL '2 hours' WHERE id < 90000" }
+    only: [move-partition]
+  - source-exec: { src: 'UPDATE model SET id = id + 200000 WHERE id < 90000' }
+    only: [move-id]
+  - query: SELECT id, ts, v FROM events
+    oracle-sql: SELECT id, ts, v FROM model
+  - restart: { kill: KILL }
+  - query: SELECT id, ts, v FROM events
+    oracle-sql: SELECT id, ts, v FROM model
+  - query: SELECT id, ts, v FROM events WHERE ts >= TIMESTAMP '2026-01-01 02:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts >= TIMESTAMP '2026-01-01 02:00:00'
+    only: [move-partition]
+  - query: SELECT id, ts, v FROM events WHERE ts = TIMESTAMP '2026-01-01 02:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts = TIMESTAMP '2026-01-01 02:00:00'
+    only: [move-partition]
+  - query: SELECT id, ts, v FROM events WHERE ts = TIMESTAMP '2026-01-01 03:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts = TIMESTAMP '2026-01-01 03:00:00'
+    only: [move-partition]
