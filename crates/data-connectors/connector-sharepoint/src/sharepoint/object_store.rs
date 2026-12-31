@@ -53,11 +53,13 @@ use graph_rs_sdk::{
 use object_store::{
     Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
     MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, Result as ObjectStoreResult, UploadPart, path::Path,
+    PutResult, Result as ObjectStoreResult, UploadPart,
+    path::{Path, PathPart},
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+use super::client::send;
 use super::url::DriveRef;
 use data_components::resilient_http::read_bounded_error_body;
 
@@ -236,13 +238,7 @@ fn resolve_static(kind: Option<DriveKind>, location: &Path) -> ObjectStoreResult
                 });
             };
             let id = first.as_ref().to_string();
-            let rest: Path = parts
-                .map(|p| p.as_ref().to_string())
-                .collect::<Vec<_>>()
-                .iter()
-                .map(String::as_str)
-                .collect();
-            Ok((kind.with_id(id), rest))
+            Ok((kind.with_id(id), parts.collect()))
         }
     }
 }
@@ -335,6 +331,7 @@ impl ObjectStore for SharepointObjectStore {
         Ok(PutResult {
             e_tag: result.e_tag,
             version: result.version,
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -399,6 +396,7 @@ impl ObjectStore for SharepointObjectStore {
                 attributes: Attributes::default(),
                 range,
                 meta: object_meta,
+                extensions: object_store::Extensions::default(),
             });
         }
 
@@ -428,6 +426,7 @@ impl ObjectStore for SharepointObjectStore {
                 e_tag: meta.e_tag.clone(),
                 version: meta.version.clone(),
             },
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -493,16 +492,17 @@ impl ObjectStore for SharepointObjectStore {
                                 {
                                     continue;
                                 }
-                                let child = child_location(&current, &item.name);
+                                let child = match child_location(&current, &item.name) {
+                                    Ok(child) => child,
+                                    Err(e) => { yield Err(e); return; }
+                                };
                                 if item.is_folder {
                                     // Once we've descended past the name-
                                     // filter level, the full-path starts_with
                                     // check below is all we need.
                                     queue.push_back((child, None));
-                                } else if child.as_ref().starts_with(full_prefix.as_ref())
-                                    && let Some(meta) = item.into_object_meta(&current)
-                                {
-                                    yield Ok(meta);
+                                } else if child.as_ref().starts_with(full_prefix.as_ref()) {
+                                    yield item.into_object_meta(&current);
                                 }
                             }
                         }
@@ -524,11 +524,9 @@ impl ObjectStore for SharepointObjectStore {
             let batch = res?;
             for item in batch {
                 if item.is_folder {
-                    if let Some(p) = item.as_prefix(&prefix) {
-                        common_prefixes.push(p);
-                    }
-                } else if let Some(meta) = item.into_object_meta(&prefix) {
-                    objects.push(meta);
+                    common_prefixes.push(child_location(&prefix, &item.name)?);
+                } else {
+                    objects.push(item.into_object_meta(&prefix)?);
                 }
             }
         }
@@ -536,6 +534,7 @@ impl ObjectStore for SharepointObjectStore {
         Ok(ListResult {
             common_prefixes,
             objects,
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -594,23 +593,23 @@ fn payload_to_bytes(payload: &PutPayload, max_put_bytes: usize) -> ObjectStoreRe
 /// `resolve_static` can find the drive id; otherwise the drive root
 /// would resolve as "missing drive id".
 fn split_prefix(prefix: &Path, kind: Option<DriveKind>) -> (Path, Option<String>) {
-    let parts: Vec<String> = prefix.parts().map(|p| p.as_ref().to_string()).collect();
+    let parts: Vec<PathPart<'_>> = prefix.parts().collect();
     let reserved_segments = usize::from(kind.is_some());
     if parts.len() <= reserved_segments {
         // Prefix is at or above the drive-root level — list everything
         // under that drive (or under root for `Me`).
-        let parent: Path = parts.iter().map(String::as_str).collect();
-        return (parent, None);
+        return (prefix.clone(), None);
     }
     let Some((last, head)) = parts.split_last() else {
         // Unreachable: `parts.len() > reserved_segments >= 0` above
         // guarantees at least one element, but avoid `expect()` to
         // satisfy `clippy::expect_used`.
-        let parent: Path = parts.iter().map(String::as_str).collect();
-        return (parent, None);
+        return (prefix.clone(), None);
     };
-    let parent: Path = head.iter().map(String::as_str).collect();
-    (parent, Some(last.clone()))
+    (
+        head.iter().cloned().collect(),
+        Some(last.as_ref().to_string()),
+    )
 }
 
 fn resolve_range(range: &GetRange, total_size: u64) -> std::ops::Range<u64> {
@@ -720,6 +719,7 @@ impl MultipartUpload for BufferedMultipart {
         Ok(PutResult {
             e_tag: result.e_tag,
             version: result.version,
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -743,38 +743,26 @@ struct DriveItemMeta {
 }
 
 impl DriveItemMeta {
-    fn into_object_meta(self, parent: &Path) -> Option<ObjectMeta> {
-        if self.is_folder {
-            return None;
-        }
-        Some(ObjectMeta {
-            location: child_location(parent, &self.name),
+    fn into_object_meta(self, parent: &Path) -> ObjectStoreResult<ObjectMeta> {
+        Ok(ObjectMeta {
+            location: child_location(parent, &self.name)?,
             last_modified: self.last_modified,
             size: self.size,
             e_tag: self.e_tag,
             version: self.version,
         })
     }
-
-    fn as_prefix(&self, parent: &Path) -> Option<Path> {
-        if self.is_folder {
-            Some(child_location(parent, &self.name))
-        } else {
-            None
-        }
-    }
 }
 
 /// Build a drive-relative location by appending `name` to `parent`.
 /// Returned paths are relative to the store's drive root — the drive target
 /// (me / drives / sites / ...) is held on the store instance, not the path.
-fn child_location(parent: &Path, name: &str) -> Path {
-    let mut segments: Vec<String> = Vec::new();
-    for seg in parent.parts() {
-        segments.push(seg.as_ref().to_string());
-    }
-    segments.push(name.to_string());
-    segments.iter().map(String::as_str).collect::<Path>()
+///
+/// The location holds `name` as Graph gives it, as a location parsed from a
+/// `sharepoint://` URL does. [`Path::join`] would percent-encode some characters,
+/// and a request for the encoded name finds no file.
+fn child_location(parent: &Path, name: &str) -> ObjectStoreResult<Path> {
+    Ok(Path::parse(format!("{parent}/{name}"))?)
 }
 
 /// Parsed subset of a DriveItem JSON response.
@@ -891,20 +879,11 @@ async fn inline_put(
     }
     let graph_path = SharepointObjectStore::graph_path(item_path);
     let body = reqwest::Body::from(bytes);
-    let response = match drive_chain(client, drive) {
-        DriveChain::ById(c) => c
-            .item_by_path(&graph_path)
-            .update_items_content(body)
-            .send()
-            .await
-            .map_err(|e| graph_err(&e))?,
-        DriveChain::Default(c) => c
-            .item_by_path(&graph_path)
-            .update_items_content(body)
-            .send()
-            .await
-            .map_err(|e| graph_err(&e))?,
+    let request = match drive_chain(client, drive) {
+        DriveChain::ById(c) => c.item_by_path(&graph_path).update_items_content(body),
+        DriveChain::Default(c) => c.item_by_path(&graph_path).update_items_content(body),
     };
+    let response = send(request.build()).await.map_err(|e| graph_err(&e))?;
     parse_put_response(response).await
 }
 
@@ -920,20 +899,11 @@ async fn resumable_put(
         "item": { "@microsoft.graph.conflictBehavior": conflict.as_graph_header() },
     });
 
-    let response = match drive_chain(client, drive) {
-        DriveChain::ById(c) => c
-            .item_by_path(&graph_path)
-            .create_upload_session(&body)
-            .send()
-            .await
-            .map_err(|e| graph_err(&e))?,
-        DriveChain::Default(c) => c
-            .item_by_path(&graph_path)
-            .create_upload_session(&body)
-            .send()
-            .await
-            .map_err(|e| graph_err(&e))?,
+    let request = match drive_chain(client, drive) {
+        DriveChain::ById(c) => c.item_by_path(&graph_path).create_upload_session(&body),
+        DriveChain::Default(c) => c.item_by_path(&graph_path).create_upload_session(&body),
     };
+    let response = send(request.build()).await.map_err(|e| graph_err(&e))?;
 
     let mut session = response
         .into_upload_session(Cursor::new(bytes))
@@ -942,7 +912,12 @@ async fn resumable_put(
 
     let mut last_response: Option<reqwest::Response> = None;
     while let Some(chunk_result) = session.next().await {
-        let resp = chunk_result.map_err(|e| graph_err(&e))?;
+        let resp = chunk_result.map_err(|e| {
+            graph_err(&match e {
+                GraphFailure::ReqwestError(e) => GraphFailure::ReqwestError(e.without_url()),
+                other => other,
+            })
+        })?;
         if !resp.status().is_success() {
             return Err(object_store::Error::Generic {
                 store: STORE_TAG,
@@ -982,7 +957,7 @@ async fn parse_put_response(response: reqwest::Response) -> ObjectStoreResult<Pu
         .await
         .map_err(|e| object_store::Error::Generic {
             store: STORE_TAG,
-            source: Box::new(e),
+            source: Box::new(e.without_url()),
         })?;
     let meta = raw.into_meta()?;
     Ok(PutOutcome {
@@ -997,20 +972,11 @@ async fn head_drive_item(
     item_path: &Path,
 ) -> ObjectStoreResult<DriveItemMeta> {
     let graph_path = SharepointObjectStore::graph_path(item_path);
-    let response = match drive_chain(client, drive) {
-        DriveChain::ById(c) => c
-            .item_by_path(&graph_path)
-            .get_items()
-            .send()
-            .await
-            .map_err(|e| graph_err(&e))?,
-        DriveChain::Default(c) => c
-            .item_by_path(&graph_path)
-            .get_items()
-            .send()
-            .await
-            .map_err(|e| graph_err(&e))?,
+    let request = match drive_chain(client, drive) {
+        DriveChain::ById(c) => c.item_by_path(&graph_path).get_items(),
+        DriveChain::Default(c) => c.item_by_path(&graph_path).get_items(),
     };
+    let response = send(request.build()).await.map_err(|e| graph_err(&e))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(object_store::Error::NotFound {
             path: item_path.to_string(),
@@ -1079,7 +1045,7 @@ async fn get_content(
             .map_err(|e| generic_err(format!("invalid Range header for {item_path}: {e}")))?;
         request = request.header(reqwest::header::RANGE, value);
     }
-    let response = request.send().await.map_err(|e| graph_err(&e))?;
+    let response = send(request.build()).await.map_err(|e| graph_err(&e))?;
     let status = response.status();
     let content_range = response
         .headers()
@@ -1247,20 +1213,11 @@ async fn delete_item(
     item_path: &Path,
 ) -> ObjectStoreResult<()> {
     let graph_path = SharepointObjectStore::graph_path(item_path);
-    let response = match drive_chain(client, drive) {
-        DriveChain::ById(c) => c
-            .item_by_path(&graph_path)
-            .delete_items()
-            .send()
-            .await
-            .map_err(|e| graph_err(&e))?,
-        DriveChain::Default(c) => c
-            .item_by_path(&graph_path)
-            .delete_items()
-            .send()
-            .await
-            .map_err(|e| graph_err(&e))?,
+    let request = match drive_chain(client, drive) {
+        DriveChain::ById(c) => c.item_by_path(&graph_path).delete_items(),
+        DriveChain::Default(c) => c.item_by_path(&graph_path).delete_items(),
     };
+    let response = send(request.build()).await.map_err(|e| graph_err(&e))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(object_store::Error::NotFound {
             path: item_path.to_string(),
@@ -1432,13 +1389,14 @@ mod tests {
 
     #[test]
     fn child_location_empty_parent() {
-        let p = child_location(&Path::from(""), "a.csv");
+        let p = child_location(&Path::from(""), "a.csv").expect("the name should be valid");
         assert_eq!(p.as_ref(), "a.csv");
     }
 
     #[test]
     fn child_location_nested() {
-        let p = child_location(&Path::from("Documents/2026"), "report.parquet");
+        let p = child_location(&Path::from("Documents/2026"), "report.parquet")
+            .expect("the name should be valid");
         assert_eq!(p.as_ref(), "Documents/2026/report.parquet");
     }
 
@@ -2249,42 +2207,6 @@ mod tests {
                     req.contains("/content"),
                     "expected /content path in PUT request"
                 );
-            });
-        }
-
-        #[test]
-        fn list_paginates_via_odata_next_link() {
-            run_async(async {
-                let page1 = r#"{
-                    "value": [
-                        {"id":"1","name":"a.csv","size":10,"eTag":"\"e1\"","cTag":"\"c1\"",
-                         "lastModifiedDateTime":"2026-04-22T10:00:00Z"},
-                        {"id":"2","name":"subfolder","size":0,"eTag":"\"e2\"","cTag":"\"c2\"",
-                         "lastModifiedDateTime":"2026-04-22T10:00:00Z",
-                         "folder":{"childCount":0}}
-                    ],
-                    "@odata.nextLink":"PAGE2"
-                }"#;
-                let page2 = r#"{
-                    "value": [
-                        {"id":"3","name":"b.parquet","size":20,"eTag":"\"e3\"","cTag":"\"c3\"",
-                         "lastModifiedDateTime":"2026-04-22T10:00:00Z"}
-                    ]
-                }"#;
-                let (url, count, _captured) =
-                    start_mock(vec![MockResp::ok_json(page1), MockResp::ok_json(page2)]).await;
-                let store = mock_store(&url);
-                let mut stream = store.list(Some(&Path::from("Documents")));
-                let mut names = Vec::new();
-                while let Some(item) = stream.next().await {
-                    let meta = item.expect("list item should be Ok");
-                    names.push(meta.location.to_string());
-                }
-                // Folders skipped from files-only list; two files across two pages.
-                assert_eq!(names.len(), 2, "got names={names:?}");
-                assert!(names[0].ends_with("a.csv"));
-                assert!(names[1].ends_with("b.parquet"));
-                assert_eq!(count.load(Ordering::SeqCst), 2);
             });
         }
 

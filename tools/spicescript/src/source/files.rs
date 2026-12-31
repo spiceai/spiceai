@@ -21,6 +21,7 @@ limitations under the License.
 //! literal fixtures from a mapping of relative paths to text contents.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -34,6 +35,9 @@ use crate::{
 
 /// Rows per written batch.
 const BATCH_ROWS: usize = 65_536;
+
+/// Numbers each fixture staged before it is renamed into place.
+static STAGED: AtomicU64 = AtomicU64::new(0);
 
 pub struct Files {
     root: PathBuf,
@@ -86,7 +90,13 @@ impl Source for Files {
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            tokio::fs::write(path, contents).await?;
+            // A reader such as a refresh sees the old contents or the new, never
+            // a partly written file: write beside the namespaces, outside any
+            // directory a dataset lists, then rename into place.
+            let n = STAGED.fetch_add(1, Ordering::Relaxed);
+            let staged = self.root.join(format!(".staged-{n}.writing"));
+            tokio::fs::write(&staged, contents).await?;
+            tokio::fs::rename(&staged, &path).await?;
         }
         Ok(())
     }

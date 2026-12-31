@@ -66,7 +66,7 @@ use vortex_datafusion::VortexWriteObserver;
 use super::lookup_index::WriteLookupRuns;
 use super::table::LiveSchema;
 use crate::full_text_index::Observed;
-use crate::metadata::RecordedFileStatistics;
+use crate::metadata::{FileLayout, RecordedFileStatistics};
 
 /// Files written into snapshot directories and not yet named by a commit, by
 /// snapshot id, then file name.
@@ -178,6 +178,8 @@ pub(crate) struct WrittenFileRecord {
     /// Committed as unsketched: its rows are in no published NDV sketch yet
     /// ([`crate::provider::delta_encoding::WritePolicy::marks_unsketched`]).
     pub(crate) sketch_pending: bool,
+    /// The order the write's rows were in ([`UncommittedFiles::note_layout`]).
+    pub(crate) layout: Option<FileLayout>,
 }
 
 /// What discarding a write at final keys leaves to delete.
@@ -246,6 +248,28 @@ impl Drop for FinalKeyWriteGuard {
     }
 }
 
+/// Releases an already recorded snapshot hold when its owner finishes or is
+/// cancelled. This does not delete files or acquire a reference-counted hold.
+pub(crate) struct SnapshotFilesGuard {
+    files: Arc<UncommittedFiles>,
+    snapshot_id: String,
+}
+
+impl SnapshotFilesGuard {
+    pub(crate) fn new(files: Arc<UncommittedFiles>, snapshot_id: &str) -> Self {
+        Self {
+            files,
+            snapshot_id: snapshot_id.to_string(),
+        }
+    }
+}
+
+impl Drop for SnapshotFilesGuard {
+    fn drop(&mut self) {
+        self.files.forget(&self.snapshot_id);
+    }
+}
+
 impl UncommittedFiles {
     /// Records `name` (`size` bytes, with what its writer learned about it) as
     /// written into `snapshot_id`, or into the write at final keys whose key
@@ -284,6 +308,15 @@ impl UncommittedFiles {
             .and_then(|files| files.get_mut(name))
         {
             file.full_text = Some(full_text);
+        }
+    }
+
+    /// Records `layout` as the order of every file written into `snapshot`.
+    pub(crate) fn note_layout(&self, snapshot: &str, layout: &FileLayout) {
+        if let Some(files) = self.by_snapshot.lock().get_mut(snapshot) {
+            for file in files.values_mut() {
+                file.record.layout = Some(layout.clone());
+            }
         }
     }
 
@@ -783,6 +816,7 @@ impl VortexWriteObserver for UncommittedFilesObserver {
                 statistics: self.recorded_statistics(file_path, footer),
                 partition_values: self.encode_partition_values(file_path, partition),
                 sketch_pending: self.sketch.is_some(),
+                layout: None,
             };
             // A data file's key is its name (`TableState::file_key`).
             if let Some(sketch) = &self.sketch {
