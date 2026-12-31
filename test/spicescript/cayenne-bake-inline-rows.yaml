@@ -1,0 +1,97 @@
+name: cayenne-bake-inline-rows
+duration: 70s
+tags: []
+description: >
+  A PostgreSQL CDC dataset takes one change small enough to stay inline in the
+  Cayenne metastore, then changes that go to data files. Bakes still drop the
+  deletes they applied from memory: the deletion index falls below what those
+  changes wrote, instead of keeping all of it above the inline rows. The dataset
+  matches the source before and after a restart, and the row deleted while it was
+  inline stays deleted.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+  object-native-s3: object-native-s3
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-bake-inline-rows
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: postgres:public.lines
+      name: lines
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        on_conflict: { id: upsert }
+        params:
+          # A bake is due after one of the large updates below.
+          cayenne_bake_deletion_index_trigger: '2000'
+          cayenne_compaction_background_interval_ms: '500'
+          cayenne_cdc_durability: file
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE lines (id bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO lines SELECT i, 0 FROM generate_series(1, 30000) AS i;
+  - start: {}
+  - &sums
+    query: SELECT count(*) AS n, sum(v) AS total, min(id) AS lo, max(id) AS hi FROM lines
+    eventually: 60s
+
+  # Two loaded rows change and two arrive, inline; then one of those goes.
+  - source-exec:
+      src: |
+        BEGIN;
+        UPDATE lines SET v = -1 WHERE id IN (1, 29999);
+        INSERT INTO lines VALUES (900001, 1), (900002, 2);
+        COMMIT;
+  - *sums
+  - source-exec: { src: DELETE FROM lines WHERE id = 900002 }
+  - *sums
+
+  # Fifteen transactions of 2,000 updates, a second apart so that each is a write
+  # of its own: 30,000 deletes.
+  - source-exec:
+      src: |
+        DO $$
+        BEGIN
+          FOR i IN 1..15 LOOP
+            UPDATE lines SET v = v + i WHERE id BETWEEN (i - 1) * 2000 + 1 AND i * 2000;
+            COMMIT;
+            PERFORM pg_sleep(1);
+          END LOOP;
+        END $$;
+  - *sums
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: lines, kind: bake, outcome: committed }
+      above: 0
+      timeout: 60s
+  # A bake leaves the newest three writes' deletes.
+  - wait-metric:
+      name: cayenne_deletion_index_len
+      labels: { table: lines }
+      below: 10000
+      timeout: 60s
+  - &rows
+    query: SELECT id, v FROM lines ORDER BY id
+    eventually: 60s
+  - restart: {}
+  - *rows

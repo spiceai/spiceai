@@ -2293,11 +2293,10 @@ async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
 }
 
 /// A seq-prefix bake after a change stream's key-list delete keeps the deleted
-/// keys' inline rows hidden: it prunes no tombstone at or above the oldest
-/// inline row, since the inline entries still hold the rows those tombstones
-/// hide (#17073). Expected rows come from a model of the source.
+/// keys' inline rows deleted: it drops them from the inline entries before it
+/// prunes the tombstones that hid them (#17073). Expected rows come from a model of the source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bake_keeps_the_key_deletes_that_hide_inline_rows() {
+async fn a_bake_keeps_inline_rows_a_key_delete_hides_deleted() {
     let name = "cdc_inline_key_deletes_bake";
     let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
@@ -2356,8 +2355,8 @@ async fn a_bake_keeps_the_key_deletes_that_hide_inline_rows() {
     );
     assert_eq!(
         inline_row_count(&catalog, &table_id).await,
-        50,
-        "the bake leaves the inline rows inline"
+        47,
+        "the bake drops the three deleted rows and leaves the others inline"
     );
     assert_eq!(
         sorted_rows(&ctx, name).await,

@@ -166,7 +166,17 @@ impl Pair {
         pair
     }
 
+    /// Every write is a data file, whatever `config` says.
     async fn configured(name: &'static str, batches: i64, config: VortexConfig) -> Self {
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            inline_max_bytes: 0,
+            ..config
+        };
+        Self::laid_out(name, batches, config).await
+    }
+
+    async fn laid_out(name: &'static str, batches: i64, config: VortexConfig) -> Self {
         let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
         let bucket = Arc::clone(&faults) as Arc<dyn ObjectStore>;
         let catalog = open_catalog(&bucket, Access::Writer).await;
@@ -189,11 +199,7 @@ impl Pair {
                 ]))),
                 base_path: data_url.clone(),
                 partition_column: None,
-                vortex_config: VortexConfig {
-                    inline_max_rows: 0,
-                    inline_max_bytes: 0,
-                    ..config
-                },
+                vortex_config: config,
             })
             .await
             .expect("create the writer's table");
@@ -384,6 +390,12 @@ impl Pair {
         assert!(merge.bake);
         self.expire_all();
         merge
+    }
+
+    async fn inline_rows(&self) -> i64 {
+        let table = &self.writer.table;
+        let stats = table.catalog.get_inlined_data_stats(table.table_id()).await;
+        stats.expect("read the inline rows").record_count
     }
 
     fn deletes_held(&self) -> usize {
@@ -959,6 +971,143 @@ async fn a_returned_bake_prunes_nothing_that_a_live_snapshot_may_need() {
     pair.assert_rows().await;
 }
 
+/// The writer prunes as many deletes after a bake a replica ran with a small write
+/// stored inline as without one, and no row a delete hides in that write comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_bake_prunes_past_the_rows_stored_inline() {
+    let mut left = Vec::new();
+    for (name, small_write) in [
+        ("handed_out_bake_files_only", false),
+        ("handed_out_bake_inline_rows", true),
+    ] {
+        let config = VortexConfig {
+            compaction_background_interval_ms: 600_000,
+            bake_deletion_index_trigger: 100,
+            inline_max_rows: 20,
+            inline_max_bytes: 1 << 20,
+            ..VortexConfig::default()
+        };
+        let mut pair = Pair::laid_out(name, 2, config).await;
+        let table = Arc::clone(&pair.writer.table);
+        let key_delete = async |ids: std::ops::Range<i64>| {
+            let ids = ids.map(datafusion_expr::lit).collect();
+            let hides = datafusion_expr::col("id").in_list(ids, false);
+            let deleted = table.delete_from_cdc_fast(&[hides]).await.expect("delete");
+            assert!(deleted.is_some(), "a key delete");
+        };
+        if small_write {
+            pair.upsert(10_000, 10_005, 1).await;
+            key_delete(10_000..10_002).await;
+            pair.expected.retain(|id, _| !(10_000..10_002).contains(id));
+            assert_eq!(pair.inline_rows().await, 6, "the delete hides two of them");
+        }
+        for batch in 2..9 {
+            pair.upsert(batch * 50, batch * 50 + 99, batch).await;
+        }
+        let merge = pair.hand_out().await;
+        assert!(merge.bake);
+        let merged = pair.merge(&merge).await;
+        if small_write {
+            // Newer than what the bake applied, so this delete stays.
+            key_delete(10_002..10_003).await;
+            pair.expected.remove(&10_002);
+        }
+        assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+        left.push(pair.deletes_held() - usize::from(small_write));
+        assert_eq!(pair.inline_rows().await, if small_write { 3 } else { 0 });
+        pair.assert_rows().await;
+        table.drain_orphan_dv_sweep(0).await;
+        pair.assert_rows().await;
+    }
+    assert!(left[0] > 0, "the newest snapshots keep their deletes");
+    assert_eq!(
+        left[0], left[1],
+        "deletes left without and with inline rows"
+    );
+}
+
+/// A returned bake that waits for a staged update to publish, to settle the inline
+/// rows, keeps no other returned merge waiting, and then commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_bake_settles_inline_rows_beside_other_merges() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        bake_deletion_index_trigger: 100,
+        inline_max_rows: 20,
+        inline_max_bytes: 1 << 20,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::laid_out("handed_out_bake_settles", 2, config).await;
+    let table = Arc::clone(&pair.writer.table);
+    pair.upsert(10_000, 10_005, 1).await;
+    for batch in 2..9 {
+        pair.upsert(batch * 50, batch * 50 + 99, batch).await;
+    }
+    let bake = pair.hand_out().await;
+    assert!(bake.bake);
+    for batch in 0..6 {
+        let first = 1000 + batch * 50;
+        pair.upsert(first, first + 99, 10 + batch).await;
+    }
+    let other = pair.hand_out().await;
+    assert!(!other.bake);
+    let (bake, other) = (pair.merge(&bake).await, pair.merge(&other).await);
+
+    let ids: Vec<i64> = (10_005..10_105).collect();
+    let rows = arrow::array::RecordBatch::try_new(
+        table.table_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Int64Array::from(vec![2; ids.len()])),
+        ],
+    )
+    .expect("a batch");
+    let rows = datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(
+        table.table_schema(),
+        futures::stream::iter([Ok(rows)]),
+    );
+    let update = table
+        .write_cdc_append_stream(Box::pin(rows), &SessionContext::new().task_ctx())
+        .await
+        .expect("stage an update of an inline row");
+    assert!(
+        table.inline_changes_unpublished(),
+        "the settle has to wait for the update"
+    );
+    let commit = tokio::spawn({
+        let (table, bake) = (Arc::clone(&table), bake.clone());
+        async move { table.commit_handed_out_merge(&bake).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !table
+            .handed_out_merges
+            .lock()
+            .assigned
+            .get(&bake.id)
+            .is_some_and(|assigned| assigned.committing)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the bake's commit starts");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let beside = tokio::time::timeout(Duration::from_secs(3), pair.commit(&other)).await;
+    assert_eq!(
+        beside.expect("the waiting bake holds up another merge"),
+        MergeCommitOutcome::Committed
+    );
+    assert!(!commit.is_finished(), "the bake waits for the update");
+    update.finish().await.expect("publish the update");
+    pair.expected.extend(ids.into_iter().map(|id| (id, 2)));
+    let held = pair.deletes_held();
+    let outcome = commit.await.expect("join").expect("a definite outcome");
+    assert_eq!(outcome, MergeCommitOutcome::Committed);
+    assert!(pair.deletes_held() < held, "the writer pruned");
+    pair.assert_rows().await;
+}
+
 /// The writer leaves a due bake while an instance runs it, and runs it itself
 /// once it did not come back in time. A late return then changes nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -1157,14 +1306,25 @@ async fn random_writes_beside_replica_bakes_keep_every_row() {
         .and_then(|seed| seed.parse().ok())
         .unwrap_or(0x16250);
     println!("BAKE_SEED={seed}");
+    for (name, inline_max_rows) in [
+        ("handed_out_bake_random", 0),
+        ("handed_out_bake_random_inline", 40),
+    ] {
+        random_writes_beside_replica_bakes(name, inline_max_rows, seed).await;
+    }
+}
+
+async fn random_writes_beside_replica_bakes(name: &'static str, inline_max_rows: usize, seed: u64) {
     let mut rng = SplitMix(seed);
     let config = VortexConfig {
         compaction_background_interval_ms: 600_000,
         compaction_trigger_protected_snapshots: 5,
         bake_deletion_index_trigger: 60,
+        inline_max_rows,
+        inline_max_bytes: 1 << 20,
         ..VortexConfig::default()
     };
-    let mut pair = Pair::configured("handed_out_bake_random", 2, config).await;
+    let mut pair = Pair::laid_out(name, 2, config).await;
     let (mut bakes, mut others) = (0, 0);
     for round in 0..12 {
         for step in 0..rng.range(1, 4) {
@@ -1191,7 +1351,7 @@ async fn random_writes_beside_replica_bakes_keep_every_row() {
         }
         pair.assert_rows().await;
     }
-    println!("{bakes} bakes, {others} other merges");
+    println!("{name}: {bakes} bakes, {others} other merges");
     assert!(bakes > 0);
 }
 

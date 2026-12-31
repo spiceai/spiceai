@@ -1,12 +1,13 @@
-name: pr - helm-lint
+name: helm-lint
 
+# trunk_tests.yml calls this twice a day, so a failure counts toward Trunk Health.
 on:
-  merge_group:
-    branches:
-      - trunk
-      - release-*
-      - release/*
-      - feature-*
+  workflow_call:
+    inputs:
+      ref:
+        description: 'The commit to test'
+        required: true
+        type: string
   workflow_dispatch:
 
 # Least privilege by default; a job that needs more declares its own block.
@@ -14,36 +15,11 @@ permissions:
   contents: read
 
 jobs:
-  # merge_group can't path-filter, so gate the lint on a changed-files check
-  # instead of running it for every merge-queue entry.
-  changes:
-    environment: secret-free
-    runs-on: ubuntu-latest
-    # A full-history checkout (`fetch-depth: 0`) and a path diff. Sized for a
-    # cold runner having to clone from scratch, not the ~1 min a warm
-    # self-hosted workspace takes.
-    timeout-minutes: 45
-    outputs:
-      relevant: ${{ steps.check.outputs.relevant_changes }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - id: check
-        uses: $/.github/actions/check-code-changes
-        with:
-          filters: |
-            code_changes:
-              - 'deploy/chart/**'
-
   lint-helm:
     environment: secret-free
     name: Helm Lint
-    needs: changes
     # A helm template/lint over one chart.
     timeout-minutes: 60
-    if: ${{ needs.changes.outputs.relevant == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: spiceai-macos
 
     steps:
@@ -53,6 +29,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 1
 
       - name: Set up Helm

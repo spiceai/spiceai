@@ -982,6 +982,14 @@ impl CayenneTableProvider {
             );
             return Ok(MergeCommitOutcome::AlreadyCommitted);
         };
+        // Before the lock too, which would keep other merges from committing while the
+        // settle waits for writes. It does not depend on this bake: no delete up to the
+        // cutoff is still to be published, and an inline row written later is newer.
+        if let Some(prefix_cutoff) = committing.bake_prefix {
+            let cutoff = committing.cutoff.min(prefix_cutoff);
+            Box::pin(self.settle_inline_rows(cutoff)).await;
+            self.ensure_publication_outcome_known()?;
+        }
         // Shared, as a local merge holds it: a bake or full rewrite replaces the
         // protected set as a whole. A returned bake holds it alone as well, since no
         // merge may commit between its check of the live snapshots and its prune.
@@ -1147,7 +1155,11 @@ impl CayenneTableProvider {
             .chain(std::iter::once(&merged.id))
             .cloned()
             .collect();
-        let prune = self.bake_prune(&merged_away, prefix_cutoff).await;
+        let mut prune = self
+            .bake_prune(&merged_away, prefix_cutoff, merged.cutoff)
+            .await;
+        // Settled before the commit, where they could be.
+        prune.cutoff = self.cutoff_the_inline_rows_allow(prune.cutoff).await;
         let bake = BakeOutput {
             snapshot_at_capture,
             merged_snapshot_id: &merged.id,
@@ -1157,7 +1169,6 @@ impl CayenneTableProvider {
         let pruned = Box::pin(self.prune_after_bake(
             &prune,
             &bake,
-            merged.cutoff,
             merged.rows_deleted,
             self.holds_position_deletes(),
         ))
