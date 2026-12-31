@@ -130,12 +130,18 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
         .await
         .expect("create the table");
         let table = Arc::new(table);
+        table
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
         append(&catalog, &table, 0..100, 0, true).await;
-        append(&catalog, &table, 0..10, 1, false).await;
-        assert!(table.staged_key_deletes.oldest().is_some(), "still held");
-        for v in 2..8 {
+        for v in 2..9 {
+            if v == 5 {
+                // Newer than what a bake takes, so it does not keep the bake from pruning.
+                append(&catalog, &table, 0..10, 1, false).await;
+            }
             append(&catalog, &table, 50..100, v, true).await;
         }
+        assert!(table.staged_key_deletes.oldest().is_some(), "still held");
 
         let reload: Arc<ParkingMutex<Option<tokio::task::JoinHandle<Result<()>>>>> = Arc::default();
         *table.test_merge_deletes_read_hook.lock() = Some(Box::new({
@@ -179,7 +185,7 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
                     } else if id < 50 {
                         0
                     } else {
-                        7
+                        8
                     },
                 )
             })
@@ -187,15 +193,10 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
         assert!(table.staged_key_deletes.oldest().is_none(), "let go");
-        // A pass the table schedules itself can be the one that runs.
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while table.protected_snapshots.load().len() > 4 {
-                merge().await.expect("a merge");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("a merge passes the loaded delete");
+        assert!(
+            merge().await.expect("a merge"),
+            "it passes the loaded delete"
+        );
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
     }
