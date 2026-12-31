@@ -66,7 +66,7 @@ use datafusion_table_providers::util::retriable_error::{
     check_and_mark_retriable_error, is_retriable_error,
 };
 use futures::{StreamExt, stream};
-use object_store::client::HttpErrorKind;
+use object_store::client::{HttpError, HttpErrorKind};
 use opentelemetry::KeyValue;
 use runtime_acceleration::dataupdate::{DataUpdatePublisher, StreamingDataUpdate, UpdateType};
 use runtime_acceleration::{SnapshotPoll, SnapshotPollOutcome};
@@ -4957,9 +4957,9 @@ fn is_object_generation_changed_error(error: &DataFusionError) -> bool {
 /// An object-store request that failed in a way a later attempt can get past: a
 /// throttle (`429`, `503 SlowDown`), another `5xx`, or a connection that failed,
 /// was reset or timed out. The client's own retries end within seconds, which a
-/// throttling store outlasts, and only source reads are marked retriable, so a
-/// refresh whose write to the store fails this way would otherwise wait for its
-/// next scheduled run. A `4xx` such as `403` or `404` is not transient.
+/// throttling store outlasts, so the refresh retries too; without that, a failed
+/// write to the store waits for the next scheduled refresh. A `4xx` such as `403`
+/// or `404` is not transient.
 fn is_transient_object_store_error(error: &DataFusionError) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(err) = current {
@@ -4969,7 +4969,7 @@ fn is_transient_object_store_error(error: &DataFusionError) -> bool {
         {
             return status.as_u16() == 429 || status.is_server_error();
         }
-        if let Some(http) = err.downcast_ref::<object_store::client::HttpError>() {
+        if let Some(http) = err.downcast_ref::<HttpError>() {
             return matches!(
                 http.kind(),
                 HttpErrorKind::Connect
@@ -5442,8 +5442,7 @@ mod tests {
         )
         .await
         .expect("the store answers")
-        .err()
-        .expect("the upload fails")
+        .expect_err("the upload fails")
     }
 
     /// The Vortex sink's upload error: it keeps the `io::Error` the upload
