@@ -133,7 +133,7 @@
       "who": "object-native",
       "key": "assert-status: {\"dataset\":\"s_full\",\"ready\":true}",
       "kind": "error",
-      "signature": "expected ready=true, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Execution error: Failed to execute query. Failed to convert query result to Arrow. Integer overflo…",
+      "signature": "expected ready=true, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Execution error: Failed to execute query. Failed to read column 'ts': the timestamp 9999-12-31 23:…",
       "group": "cdc-postgres"
     },
     {
@@ -237,7 +237,7 @@
       "who": "sqlite",
       "key": "assert-status: {\"dataset\":\"s_full\",\"ready\":true}",
       "kind": "error",
-      "signature": "expected ready=true, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Execution error: Failed to execute query. Failed to convert query result to Arrow. Integer overflo…",
+      "signature": "expected ready=true, saw status=Error ready=false message=Failed to fetch data from the data connector: External error: Execution error: Failed to execute query. Failed to read column 'ts': the timestamp 9999-12-31 23:…",
       "group": "cdc-postgres"
     },
     {

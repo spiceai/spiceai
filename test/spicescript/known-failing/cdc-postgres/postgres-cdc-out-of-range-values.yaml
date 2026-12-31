@@ -7,7 +7,8 @@
 # - A `timestamp` after the year 2262 (such as the sentinel 9999-12-31) is
 #   held as a nanosecond timestamp, which cannot hold it. A CDC dataset whose
 #   table has one at its first load is in `Error`; a full-refresh dataset is in
-#   `Error` ("Integer overflow when converting u128 to i64"); and a serving CDC
+#   `Error` ("the timestamp ... is outside ... the range of a nanosecond
+#   timestamp"); and a serving CDC
 #   dataset that gets one in a change goes to `Error` ("binary timestamp value
 #   out of range (type oid 1114)") and applies no later change.
 # The spicepod starts without waiting for every dataset to be ready, so that
