@@ -1487,63 +1487,42 @@ fn restore_hash_join_ordering(
 /// Whether `SortMergeJoinExec` answers a join on these keys as `HashJoinExec`
 /// does.
 ///
-/// - A float key before another key: the sort orders `-0.0` before `0.0`, but the
-///   merge takes them as equal, so `(-0.0, 5), (0.0, 3)` is out of order for it
-///   and it can pass over matching rows.
-/// - A nested key: its order and its equality can disagree, for example on nulls
-///   inside a list.
-/// - A semi or anti join: where a run of equal keys crosses batches, the merge
-///   compares them with `compare_join_arrays`, which fails on types it does not
-///   list, such as timestamps with a time zone.
+/// The sort orders `-0.0` before `0.0`, but the merge takes them as equal. When
+/// more of the key follows, in another key or in the rest of a list or struct,
+/// `(-0.0, 5), (0.0, 3)` is out of order for the merge and it can pass over
+/// matching rows.
 fn sort_merge_join_supports_keys(hash_join: &HashJoinExec) -> Result<bool, DataFusionError> {
     let (left_schema, right_schema) = (hash_join.left().schema(), hash_join.right().schema());
-    let mut key_types = Vec::with_capacity(2 * hash_join.on().len());
-    for (left_key, right_key) in hash_join.on() {
-        key_types.push(left_key.data_type(&left_schema)?);
-        key_types.push(right_key.data_type(&right_schema)?);
+    let last = hash_join.on().len().saturating_sub(1);
+    for (position, (left_key, right_key)) in hash_join.on().iter().enumerate() {
+        for key_type in [
+            left_key.data_type(&left_schema)?,
+            right_key.data_type(&right_schema)?,
+        ] {
+            if contains_float(&key_type) && (position < last || key_type.is_nested()) {
+                return Ok(false);
+            }
+        }
     }
-    let is_float = |key_type: &DataType| match key_type {
-        DataType::Dictionary(_, value_type) => value_type.is_floating(),
-        DataType::RunEndEncoded(_, values) => values.data_type().is_floating(),
-        _ => key_type.is_floating(),
-    };
-    // Both types of every key but the last.
-    let leading_types = &key_types[..key_types.len().saturating_sub(2)];
-    if leading_types.iter().any(is_float) || key_types.iter().any(DataType::is_nested) {
-        return Ok(false);
+    Ok(true)
+}
+
+fn contains_float(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value_type) => contains_float(value_type),
+        DataType::RunEndEncoded(_, field)
+        | DataType::List(field)
+        | DataType::ListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::LargeList(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => contains_float(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| contains_float(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_float(field.data_type())),
+        _ => data_type.is_floating(),
     }
-    let compares_across_batches = matches!(
-        hash_join.join_type(),
-        JoinType::LeftSemi | JoinType::RightSemi | JoinType::LeftAnti | JoinType::RightAnti,
-    );
-    Ok(!compares_across_batches
-        || key_types.iter().all(|key_type| {
-            matches!(
-                key_type,
-                DataType::Boolean
-                    | DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Float32
-                    | DataType::Float64
-                    | DataType::Binary
-                    | DataType::BinaryView
-                    | DataType::FixedSizeBinary(_)
-                    | DataType::LargeBinary
-                    | DataType::Utf8
-                    | DataType::Utf8View
-                    | DataType::LargeUtf8
-                    | DataType::Decimal128(..)
-                    | DataType::Timestamp(_, None)
-                    | DataType::Date32
-                    | DataType::Date64
-            )
-        }))
 }
 
 /// Replace `hash_join` with a spillable `SortMergeJoinExec`.
@@ -6712,8 +6691,12 @@ mod tests {
                 Arc::new(Field::new("values", DataType::Float64, true)),
             );
             assert!(!spills(float_runs, &two, join_type), "{join_type}");
+            let floats = DataType::new_list(DataType::Float64, true);
+            assert!(!spills(floats.clone(), &one, join_type), "{join_type}");
+            let nested = DataType::Struct(vec![Field::new("floats", floats, true)].into());
+            assert!(!spills(nested, &one, join_type), "{join_type}");
             let list = DataType::new_list(DataType::Int32, true);
-            assert!(!spills(list, &one, join_type), "{join_type}");
+            assert!(spills(list, &one, join_type), "{join_type}");
             assert!(spills(DataType::Float64, &one, join_type), "{join_type}");
             assert!(
                 spills(DataType::Float64, &key_last, join_type),
@@ -6721,14 +6704,11 @@ mod tests {
             );
             assert!(spills(DataType::Int32, &two, join_type), "{join_type}");
             assert!(spills(timestamp(None), &two, join_type), "{join_type}");
-        }
-        for join_type in [JoinType::RightAnti, JoinType::LeftSemi] {
             assert!(
-                !spills(timestamp(Some("UTC")), &one, join_type),
+                spills(timestamp(Some("UTC")), &one, join_type),
                 "{join_type}"
             );
         }
-        assert!(spills(timestamp(Some("UTC")), &one, JoinType::Inner));
     }
 
     #[test]

@@ -320,3 +320,107 @@ async fn an_order_survives_the_sort_merge_rewrite_impl(fixture: TestFixture) -> 
 }
 
 test_on_data_store!(an_order_survives_the_sort_merge_rewrite_impl);
+
+/// Types of a semi or anti join key that `cayenne` hands to a sort-merge join.
+const KEY_TYPES: &[&str] = &[
+    "Int64",
+    "Utf8",
+    "Float64",
+    "Date32",
+    "Timestamp(Microsecond, None)",
+    "Timestamp(Microsecond, Some(\"UTC\"))",
+    "Dictionary(Int32, Utf8)",
+    "Decimal128(20, 2)",
+    "Decimal256(40, 2)",
+    "Time32(Second)",
+    "Duration(Second)",
+];
+
+/// The `z` key of `customer` and of `orders`, and whether a sort-merge join takes
+/// it. A sort-merge join passes over matches when `-0.0` and `0.0` come before the
+/// rest of the key.
+const COMPOUND_KEYS: &[(bool, &str, &str)] = &[
+    (
+        true,
+        "make_array(CASE WHEN c_id % 2 = 0 THEN c_id END, c_id)",
+        "make_array(CASE WHEN o_id % 3 = 0 THEN o_c_id END, o_c_id)",
+    ),
+    (
+        true,
+        "named_struct('a', c_id, 'b', CASE WHEN c_id % 2 = 0 THEN 1 END)",
+        "named_struct('a', o_c_id, 'b', CASE WHEN o_id % 3 = 0 THEN 1 END)",
+    ),
+    (
+        false,
+        "0.0 * CASE WHEN c_id % 2 = 0 THEN -1.0 ELSE 1.0 END",
+        "0.0 * CASE WHEN o_id % 3 = 0 THEN -1.0 ELSE 1.0 END",
+    ),
+    (
+        false,
+        "make_array(0.0 * CASE WHEN c_id % 2 = 0 THEN -1.0 ELSE 1.0 END, c_id)",
+        "make_array(0.0 * CASE WHEN o_id % 3 = 0 THEN -1.0 ELSE 1.0 END, o_c_id)",
+    ),
+];
+
+/// Small batches, so runs of equal keys cross them.
+async fn join_keys_answer_as_in_a_hash_join_impl(fixture: TestFixture) -> TestResult<()> {
+    let customer = file_backed_table(&fixture, "customer", customer_batch()?).await?;
+    let orders = file_backed_table(&fixture, "orders", orders_batch()?).await?;
+    let (with_rewriter, reference) = (session(true, 1), session(false, 1));
+    for ctx in [&with_rewriter, &reference] {
+        ctx.register_table("customer", Arc::clone(&customer) as Arc<dyn TableProvider>)?;
+        ctx.register_table("orders", Arc::clone(&orders) as Arc<dyn TableProvider>)?;
+        ctx.sql("SET datafusion.execution.batch_size = 4").await?;
+    }
+
+    let mut queries = Vec::new();
+    for key_type in KEY_TYPES {
+        let key = |column| format!("arrow_cast({column}, '{key_type}')");
+        let same = format!("{} = {}", key("c_id"), key("o_c_id"));
+        for exists in ["EXISTS", "NOT EXISTS"] {
+            queries.push((
+                true,
+                format!(
+                    "SELECT c_id FROM customer WHERE {exists} \
+                     (SELECT 1 FROM orders WHERE {same} AND o_id > 2000 AND o_c_id > 50) ORDER BY c_id"
+                ),
+            ));
+            queries.push((
+                true,
+                format!(
+                    "SELECT o_id FROM orders WHERE {exists} \
+                     (SELECT 1 FROM customer WHERE {same}) ORDER BY o_id"
+                ),
+            ));
+        }
+    }
+    for (spills, customer_key, order_key) in COMPOUND_KEYS {
+        let customers = format!("(SELECT c_id, {customer_key} AS z FROM customer) c");
+        let orders = format!("(SELECT o_id, o_c_id, {order_key} AS z FROM orders) o");
+        let same = "c.z = o.z AND c_id = o_c_id";
+        for exists in ["EXISTS", "NOT EXISTS"] {
+            queries.push((
+                *spills,
+                format!(
+                    "SELECT o_id FROM {orders} WHERE {exists} \
+                     (SELECT 1 FROM {customers} WHERE {same}) ORDER BY o_id"
+                ),
+            ));
+        }
+        queries.push((
+            *spills,
+            format!("SELECT o_id FROM {orders} JOIN {customers} ON {same} ORDER BY o_id"),
+        ));
+    }
+
+    for (spills, sql) in &queries {
+        let plan = plan_of(&with_rewriter, sql).await?;
+        assert_eq!(plan.contains("SortMergeJoin"), *spills, "{sql}\n{plan}");
+        let expected = rows(&reference, sql).await?;
+        assert!(!expected.is_empty(), "precondition: {sql} returns rows");
+        assert_eq!(rows(&with_rewriter, sql).await?, expected, "{sql}\n{plan}");
+    }
+    Ok(())
+}
+
+test_on_data_store!(join_keys_answer_as_in_a_hash_join_impl);
