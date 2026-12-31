@@ -76,9 +76,14 @@ steps:
   # MySQL keeps 30 digits after the point, and the first product is 1e-31.
   - query: SELECT id FROM p WHERE a * b > 0
     expect: { rows: [['1'], ['2']] }
+  # Spice reads both operands with 16 digits after the point, and MySQL adds up their own.
+  - query: SELECT id, length(CAST(b * CAST(id AS DECIMAL(40, 0)) AS VARCHAR)) AS n FROM p
+    expect: { rows: [['1', '34'], ['2', '34']] }
   # The decimal that holds both types has no digit for 1e-16.
   - query: SELECT id FROM p WHERE coalesce(d, f) > 0
     expect: { rows: [['2']] }
   # MySQL writes true as 1.
   - query: SELECT id, lag(s, 1, true) OVER (ORDER BY id) AS x FROM p
     expect: { rows: [['1', 'true'], ['2', '1']] }
+  - query: SELECT id, lag(d, 1, 0) OVER (ORDER BY id) AS x FROM p
+    expect: { rows: [['1', '0.000'], ['2', null]] }

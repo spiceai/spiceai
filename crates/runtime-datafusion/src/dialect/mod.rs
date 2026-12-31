@@ -582,27 +582,52 @@ pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> b
         && !defaults_to_another_type(expr, scope)
 }
 
-/// Whether `expr` is a `lag` or `lead` whose default has another type than its value.
-/// `DataFusion` casts the default to the type of the value: `lag(s, 1, true)` is `true`,
-/// and `1` in `MySQL`.
+/// Whether `expr` is a `lag` or `lead` whose default the type of its value may not hold.
+/// `DataFusion` casts the default to the type of the value, and `MySQL` finds a type for
+/// both: `lag(s, 1, true)` is `true`, and `1` in `MySQL`.
 fn defaults_to_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     let Expr::WindowFunction(call) = expr else {
         return false;
     };
-    let ("lag" | "lead", [value, _, default]) = (call.fun.name(), call.params.args.as_slice())
+    let ("lag" | "lead", [value, _, default_value]) =
+        (call.fun.name(), call.params.args.as_slice())
     else {
         return false;
     };
     let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
-    match (operand_type(value, scope), operand_type(default, scope)) {
+    match (
+        operand_type(value, scope),
+        operand_type(default_value, scope),
+    ) {
         (Some(value), Some(default)) => {
             !(default.is_null()
                 || value == default
                 || (is_text(&value) && is_text(&default))
-                || (value.is_signed_integer() && default.is_signed_integer()))
+                || holds_each_number_of(&value, &default)
+                || literal_value(default_value).is_some_and(|number| holds(&value, &number)))
         }
         _ => true,
     }
+}
+
+/// Whether the signed integer or decimal type `target` holds every value of `source`.
+fn holds_each_number_of(target: &DataType, source: &DataType) -> bool {
+    if !source.is_signed_integer() && !source.is_decimal() {
+        return false;
+    }
+    if target.is_decimal() {
+        return decimal_scale(source) <= decimal_scale(target) && fits_a_decimal(source, target);
+    }
+    target.is_signed_integer()
+        && source.is_signed_integer()
+        && source.primitive_width() <= target.primitive_width()
+}
+
+/// Whether the signed integer or decimal type `target` holds the integer `number`.
+fn holds(target: &DataType, number: &ScalarValue) -> bool {
+    (target.is_signed_integer() || target.is_decimal())
+        && number.data_type().is_signed_integer()
+        && number.cast_to(target).is_ok()
 }
 
 pub(crate) fn is_text(data_type: &DataType) -> bool {
@@ -653,7 +678,8 @@ pub(crate) fn is_written_alike_in_mysql(data_type: &DataType) -> bool {
 /// * a span added to a time of day, which passes midnight: `23:59:59` and a second
 ///   is `24:00:00`;
 /// * a product of decimals with more than 30 digits after the point, which `MySQL`
-///   rounds to 30.
+///   rounds to 30, or with more digits than its operands have: `DataFusion` reads both
+///   as `DECIMAL(56, 16)` when one is a `DECIMAL(18, 16)` and the other a `DECIMAL(40, 0)`.
 fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     let Expr::BinaryExpr(binary) = expr else {
         return false;
@@ -683,9 +709,13 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
                     && ![&binary.left, &binary.right]
                         .into_iter()
                         .any(|operand| is_a_span_of_whole_days(operand)))
-                || (binary.op == Operator::Multiply
-                    && operand_types.iter().map(decimal_scale).sum::<i16>()
-                        > MYSQL_MAX_DECIMAL_SCALE)
+                || (binary.op == Operator::Multiply && {
+                    let digits = operand_types.iter().map(decimal_scale).sum::<i16>();
+                    digits > MYSQL_MAX_DECIMAL_SCALE
+                        || operand_type(expr, scope).is_some_and(|product| {
+                            product.is_decimal() && decimal_scale(&product) != digits
+                        })
+                })
         }
         _ => false,
     }
