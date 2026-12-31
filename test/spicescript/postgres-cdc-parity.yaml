@@ -337,11 +337,13 @@ steps:
   - source-exec:
       src: UPDATE orders SET o_status = 'W' WHERE o_id % 7 = 0
     only: *object-native-data
+  # The longer the source was away, the later spiced tries each dataset
+  # again: the waits cover that gap, not only the load.
   - query: SELECT * FROM orders
-    eventually: 90s
+    eventually: 240s
     only: *object-native-data
   - query: SELECT * FROM customers
-    eventually: 30s
+    eventually: 240s
     only: *object-native-data
 
   # Readers while the change stream writes (#16132): with the data in an

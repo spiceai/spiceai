@@ -7,6 +7,7 @@ name: hippodrome-otel_logs_1m-cayenne[file]-fts_native
 # `testoperator run bench` with the scenario query file `test/scenario/search/hippodrome.yaml`:
 #   testoperator run bench -p <this file> --query-set scenario \
 #     --scenario-query-file test/scenario/search/hippodrome.yaml --disable-caching
+# The same spicepod runs the BM25 top-k queries of `test/scenario/search/searchbench_bm25.yaml`.
 #
 # Native full-text arm: the same as `otel_logs_1m-full_text_search-cayenne[file].yaml`, with
 # `runtime.params.cayenne_vnext: enabled` and `runtime.state` on the runner's local disk. Cayenne

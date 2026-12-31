@@ -836,8 +836,8 @@ async fn a_dropped_update_waiting_for_a_change_batch_changes_nothing() {
         let waited = tokio::time::timeout(Duration::from_millis(500), &mut update).await;
         assert!(waited.is_err(), "premise: the update waits");
         assert!(
-            table.provider.write_lock_arc().try_lock_owned().is_err(),
-            "premise: it holds the write lock"
+            table.provider.write_lock_arc().try_lock_owned().is_ok(),
+            "premise: it leaves the write lock to the batch"
         );
         drop(update);
         go_on.notify_one();

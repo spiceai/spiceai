@@ -5,7 +5,8 @@ description: >
   On a cluster of Cayenne accelerations, readers running throughout get the
   right answer or an error, never a wrong one, while the cluster changes
   under them, with the cluster's state on local disk and in an object store
-  (rustfs): a full refresh of an unchanged source, an executor added
+  (rustfs), and with the accelerations in that object store, shared by the
+  executors (object-native metastore): a full refresh of an unchanged source, an executor added
   (partitions rebalanced), the scheduler restarted, and the scheduler killed
   and started again. Afterwards every query answers as PostgreSQL does.
   (Losing an executor answers empty:
@@ -22,7 +23,7 @@ variants:
   object-state:
     spicepod:
       runtime:
-        state:
+        state: &lake-state
           location: s3://${sources.lake.bucket}/state/
           params:
             s3_endpoint: ${sources.lake.endpoint}
@@ -31,6 +32,13 @@ variants:
             s3_key: ${sources.lake.key}
             s3_secret: ${sources.lake.secret}
             allow_http: 'true'
+  # The same location with the object-native Cayenne metastore, where the
+  # executors share each acceleration through it (#16205).
+  object-native:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: *lake-state
 
 spicepod:
   version: v1
@@ -77,3 +85,6 @@ steps:
   - stop-background: { id: t-reader, allow: ['^[45][0-9][0-9] ', 'error sending request', 'connection'] }
   - query: SELECT * FROM t
     eventually: 60s
+  # The executors share each acceleration rather than falling back to SQLite.
+  - assert-log: { lacks: 'SQLite Cayenne metastore|does not support cluster mode', executors: true }
+    only: object-native

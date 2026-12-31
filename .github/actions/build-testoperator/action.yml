@@ -94,12 +94,14 @@ runs:
         COMMIT_SHA_SHA: ${{ steps.commit-sha.outputs.sha }}
         DETECT_OS_EXT: ${{ steps.detect-os.outputs.ext }}
       run: |
-        if mc stat "spice-minio/artifacts/${CI_STORE_PREFIX}testoperator/${DETECT_OS_OS}-x86_64/${COMMIT_SHA_SHA}/testoperator${DETECT_OS_EXT}"; then
+        if bash "$GITHUB_ACTION_PATH/../../scripts/mc_cp.sh" --stat "spice-minio/artifacts/${CI_STORE_PREFIX}testoperator/${DETECT_OS_OS}-x86_64/${COMMIT_SHA_SHA}/testoperator${DETECT_OS_EXT}"; then
           echo "Found testoperator in MinIO"
           mkdir -p target/release
-          mc cp "spice-minio/artifacts/${CI_STORE_PREFIX}testoperator/${DETECT_OS_OS}-x86_64/${COMMIT_SHA_SHA}/testoperator${DETECT_OS_EXT}" "target/release/testoperator${DETECT_OS_EXT}"
+          bash "$GITHUB_ACTION_PATH/../../scripts/mc_cp.sh" "spice-minio/artifacts/${CI_STORE_PREFIX}testoperator/${DETECT_OS_OS}-x86_64/${COMMIT_SHA_SHA}/testoperator${DETECT_OS_EXT}" "target/release/testoperator${DETECT_OS_EXT}"
           chmod +x "target/release/testoperator${DETECT_OS_EXT}"
           echo "found=true" >> $GITHUB_OUTPUT
+        elif [[ $? != 3 ]]; then
+          exit 1
         else
           echo "Testoperator not found in MinIO"
           echo "found=false" >> $GITHUB_OUTPUT

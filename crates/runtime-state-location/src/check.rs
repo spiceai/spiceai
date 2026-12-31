@@ -375,6 +375,9 @@ pub struct StateLocationCheck {
     outcome: watch::Sender<Option<CheckAttempt>>,
     features: parking_lot::Mutex<BTreeSet<StateFeature>>,
     guarded: parking_lot::Mutex<BTreeSet<StateFeature>>,
+    /// Set once the runtime has declared what its datasets keep in the
+    /// location ([`Self::declare`]).
+    declared: watch::Sender<bool>,
 }
 
 impl StateLocationCheck {
@@ -385,6 +388,7 @@ impl StateLocationCheck {
             outcome: watch::Sender::new(None),
             features: parking_lot::Mutex::default(),
             guarded: parking_lot::Mutex::default(),
+            declared: watch::Sender::new(false),
         })
     }
 
@@ -398,7 +402,24 @@ impl StateLocationCheck {
         self.features.lock().insert(feature);
     }
 
-    /// The features recorded with [`Self::record_feature`] or [`Self::guard`].
+    /// Records the features the runtime's datasets keep in the location,
+    /// decided before any of them opens it: a dataset records its own only once
+    /// it opens the location, after the check has passed. A passed check
+    /// reports its features once this has run ([`Self::wait_declared`]).
+    pub fn declare(&self, features: impl IntoIterator<Item = StateFeature>) {
+        self.features.lock().extend(features);
+        self.declared.send_replace(true);
+    }
+
+    /// Waits until [`Self::declare`] has run.
+    pub async fn wait_declared(&self) {
+        let mut declared = self.declared.subscribe();
+        // The sender lives as long as `self`, so the wait ends only once declared.
+        let _ = declared.wait_for(|declared| *declared).await;
+    }
+
+    /// The features recorded with [`Self::record_feature`], [`Self::declare`]
+    /// or [`Self::guard`].
     #[must_use]
     pub fn features(&self) -> Vec<StateFeature> {
         self.features.lock().iter().copied().collect()
