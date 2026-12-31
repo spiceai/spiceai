@@ -79,8 +79,8 @@ use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, make_comparator};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Float32Type, Float64Type, SchemaRef};
 use sqlparser::ast::{
-    Expr, GroupByExpr, Ident, LimitClause, OrderBy, OrderByKind, Query as SqlQuery, Select,
-    SelectItem, SetExpr, Statement, Value, Visit, Visitor,
+    Expr, GroupByExpr, Ident, LimitClause, OrderBy, OrderByKind, OrderBySort, Query as SqlQuery,
+    Select, SelectItem, SetExpr, Statement, Value, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -251,6 +251,21 @@ fn resolve_order_by(order_by: &OrderBy, query: &SqlQuery, schema: &SchemaRef) ->
             });
             break;
         }
+        // `USING <operator>` names the ordering by an operator, which this check does
+        // not resolve to a direction.
+        if let Some(OrderBySort::Using(operator)) = &term.options.sort {
+            unresolved_suffix = Some(match key.last() {
+                Some(last) => format!(
+                    "verified through '{}'; ORDER BY term '{}' sorts by the operator '{operator}', which is not reproduced here, so it and any term after it are unchecked",
+                    last.name, term.expr
+                ),
+                None => format!(
+                    "nothing about the row order was verified: the first ORDER BY term '{}' sorts by the operator '{operator}', which is not reproduced here",
+                    term.expr
+                ),
+            });
+            break;
+        }
         // Stop at the first term that cannot be located, keeping the prefix: a
         // violation on the prefix is a real violation, and the terms after it are
         // only ever consulted once the prefix ties.
@@ -270,7 +285,7 @@ fn resolve_order_by(order_by: &OrderBy, query: &SqlQuery, schema: &SchemaRef) ->
         key.push(SortKeyColumn {
             index,
             name: schema.field(index).name().clone(),
-            descending: term.options.asc == Some(false),
+            descending: matches!(term.options.sort, Some(OrderBySort::Desc)),
             nulls_first: term.options.nulls_first,
         });
     }

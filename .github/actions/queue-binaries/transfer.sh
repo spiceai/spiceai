@@ -61,7 +61,7 @@ for name in ${BINARIES:?}; do
       # retrying just the test job, since some of its inputs are gone.
       proxy -X DELETE "$ENDPOINT/$key" || echo "::warning::Could not delete $key"
       continue ;;
-    macOS/get) proxy --output "$tmp/file.gz" "$ENDPOINT/$key" ;;
+    macOS/get) bash "$scripts/spiceio_get.sh" "$ENDPOINT" "s3://$key" "$tmp/file.gz" ;;
   esac
   if [[ "$OPERATION" == put ]]; then
     echo "$name=$digest" >> "$GITHUB_OUTPUT"

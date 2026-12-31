@@ -2519,6 +2519,13 @@ impl AcceleratedTable {
         self.read_replica_of.as_ref()
     }
 
+    /// Whether this table takes this instance's writes to an acceleration shared through
+    /// one location, which one built as a replica never does. `None` if it is not shared.
+    #[must_use]
+    pub fn takes_shared_writes(&self) -> Option<bool> {
+        self.shared_writes.as_ref().map(|writes| *writes.borrow())
+    }
+
     fn refuse_read_replica_refresh(&self) -> Result<()> {
         if let Some(recorded_address) = &self.read_replica_of {
             return Err(Error::RefreshOnReadReplica {
@@ -2930,7 +2937,7 @@ impl AcceleratedTable {
         &self,
         _below: &Arc<dyn TableProvider>,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -3038,7 +3045,7 @@ impl AcceleratedTable {
             projection.map(|projection| {
                 let schema = self.accelerator.schema();
                 let mut extended = extend_projection_for_caching(Some(projection), &schema)
-                    .unwrap_or_else(|| projection.clone());
+                    .unwrap_or_else(|| projection.to_vec());
                 let required: std::collections::HashSet<_> = filters_to_reapply
                     .iter()
                     .flat_map(Expr::column_refs)
@@ -3054,7 +3061,7 @@ impl AcceleratedTable {
         } else {
             None
         };
-        let scan_projection = extended_projection.as_ref().or(projection);
+        let scan_projection = extended_projection.as_deref().or(projection);
         let input = if matches!(
             (is_caching_mode, &self.zero_results_action),
             (false, ZeroResultsAction::ReturnEmpty)
@@ -3153,7 +3160,7 @@ impl AcceleratedTable {
                     self.io_runtime.clone(),
                     restriction,
                     filters.to_vec(),
-                    projection.cloned(),
+                    projection.map(<[usize]>::to_vec),
                     limit,
                     Arc::clone(&self.accelerator_write_mutex),
                     Arc::clone(&self.in_flight_revalidations),
@@ -3245,7 +3252,7 @@ impl AcceleratedTable {
     /// build/probe swap flip the surviving values, so the rule's output schema
     /// no longer equals its input and the physical-optimizer schema invariant
     /// fails. See `data_components::inferred_schema`.
-    fn scan_output_schema(&self, projection: Option<&Vec<usize>>) -> SchemaRef {
+    fn scan_output_schema(&self, projection: Option<&[usize]>) -> SchemaRef {
         let full_schema = self.schema();
         let mut metadata = full_schema.metadata().clone();
         data_components::inferred_schema::strip_inferred_metadata(&mut metadata);
@@ -3281,7 +3288,7 @@ impl data_accelerator_api::AccelerationRead for AcceleratedTable {
     }
 
     fn scan_output_schema(&self, projection: &[usize]) -> SchemaRef {
-        AcceleratedTable::scan_output_schema(self, Some(&projection.to_vec()))
+        AcceleratedTable::scan_output_schema(self, Some(projection))
     }
 }
 
@@ -3841,12 +3848,11 @@ impl TableLayer for AcceleratedTable {
         state: &dyn Session,
         args: ScanArgs<'a>,
     ) -> DataFusionResult<ScanResult> {
-        let projection = args.projection().map(<[usize]>::to_vec);
         let plan = self
             .scan_plan(
                 below,
                 state,
-                projection.as_ref(),
+                args.projection(),
                 args.filters().unwrap_or(&[]),
                 args.limit(),
             )
@@ -3864,7 +3870,7 @@ impl TableLayer for AcceleratedTable {
 /// `None` if both columns are already present (or `projection` is `None`,
 /// meaning the caller already wants the full schema).
 fn extend_projection_for_caching(
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     schema: &SchemaRef,
 ) -> Option<Vec<usize>> {
     let proj = projection?;
@@ -3880,7 +3886,7 @@ fn extend_projection_for_caching(
         if proj.contains(&idx) {
             continue;
         }
-        let target = extended.get_or_insert_with(|| proj.clone());
+        let target = extended.get_or_insert_with(|| proj.to_vec());
         if !target.contains(&idx) {
             target.push(idx);
         }

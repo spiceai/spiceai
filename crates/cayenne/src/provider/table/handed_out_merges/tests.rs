@@ -1336,6 +1336,59 @@ async fn a_settled_bake_tries_for_a_held_compaction_lock() {
     }
 }
 
+#[test]
+fn a_bake_takes_snapshots_by_sequence_and_then_by_id() {
+    let of = |ids: &[&str]| -> Vec<String> {
+        let sequences = HashMap::from([("a", 9), ("b", 4), ("c", 7), ("d", 4), ("e", 7)]);
+        let snapshots = ids.iter().map(|id| ((*id).to_string(), sequences[id]));
+        crate::provider::table::bake_order(&snapshots.collect())
+    };
+    for ids in [["a", "b", "c", "d", "e"], ["e", "d", "c", "b", "a"]] {
+        assert_eq!(of(&ids), ["b", "d", "c", "e", "a"]);
+    }
+}
+
+/// While the writer's bake is paused after running out of memory (#18570), a trigger
+/// waits for no staged update to settle. Another instance still gets the bake. An update
+/// that ends meanwhile holds no later bake back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_bake_settles_nothing_and_leaves_the_bake_to_another_instance() {
+    for (name, handed_out) in [
+        ("paused_bake_handed_out", true),
+        ("paused_bake_ends", false),
+    ] {
+        let native = NativeCatalogConfig::default();
+        let mut pair = Pair::with_inline_rows_merging_at(name, native, 1_000_000).await;
+        pair.drain_writes_maintenance().await;
+        let table = Arc::clone(&pair.writer.table);
+        table.handed_out_merges.lock().last_asked = None;
+        table
+            .bake_backoff
+            .record(&Err::<bool, ()>(()), std::time::Instant::now());
+        table.bake_backoff.hold_pause();
+        let held = pair.deletes_held();
+        let update = pair.stage_inline_update().await;
+        tokio::time::timeout(Duration::from_secs(2), pair.trigger())
+            .await
+            .expect("a paused bake waits for no update");
+        assert_eq!(pair.deletes_held(), held, "the paused bake did not run");
+        update.finish().await.expect("publish the update");
+        assert_eq!(table.staged_key_deletes.oldest(), None);
+        let held = pair.deletes_held();
+        if handed_out {
+            let bake = pair.hand_out().await;
+            assert!(bake.bake);
+            let merged = pair.merge(&bake).await;
+            assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+        } else {
+            table.bake_backoff.end_pause();
+            pair.trigger().await;
+        }
+        assert!(pair.deletes_held() < held, "{name}: the bake prunes");
+        pair.assert_rows().await;
+    }
+}
+
 /// An update staged when a merge or bake is planned, and overtaken by a later write,
 /// still replaces its rows in the result, whichever instance merges (#18647).
 #[tokio::test(flavor = "multi_thread")]

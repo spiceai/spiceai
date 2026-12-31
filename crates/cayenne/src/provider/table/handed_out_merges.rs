@@ -1241,6 +1241,7 @@ impl CayenneTableProvider {
             snapshot_at_capture,
             merged_snapshot_id: &merged.id,
             input_ids: &merged.input_ids,
+            cutoff: self.key_vector_spans.lock().unsplit_cutoff(prune.cutoff),
         };
         let held = self.pk_deletion_snapshot().delete_len();
         let pruned = Box::pin(self.prune_after_bake(
