@@ -134,6 +134,12 @@ fn acceleration_info(
 /// *count* an emission — a duplicate-log regression is exactly what a presence check passes.
 #[cfg(test)]
 pub(crate) fn warn_lines_emitted_by(f: impl FnOnce()) -> Vec<String> {
+    lines_emitted_by(tracing::Level::WARN, f)
+}
+
+/// [`warn_lines_emitted_by`], for lines at `level` or above.
+#[cfg(test)]
+pub(crate) fn lines_emitted_by(level: tracing::Level, f: impl FnOnce()) -> Vec<String> {
     use std::sync::Arc;
 
     #[derive(Clone, Default)]
@@ -158,7 +164,7 @@ pub(crate) fn warn_lines_emitted_by(f: impl FnOnce()) -> Vec<String> {
     let subscriber = tracing_subscriber::fmt()
         .with_writer(sink.clone())
         .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(level)
         .finish();
     tracing::subscriber::with_default(subscriber, f);
 

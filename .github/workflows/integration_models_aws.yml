@@ -112,7 +112,7 @@ jobs:
         # inputs must not come from it. A read-only run may use it. Trunk's own share is planned.
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && steps.ci-role.outputs.full != 'true'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -124,14 +124,11 @@ jobs:
 
       - name: Download test archive from spiceio
         if: steps.setup-spiceio.outputs.endpoint != '' && github.ref != 'refs/heads/trunk'
-        env:
-          SPICEIO_ENDPOINT: ${{ steps.setup-spiceio.outputs.endpoint }}
-        run: |
-          set -euo pipefail
-          : "${SPICEIO_ENDPOINT:?spiceio endpoint is required to download the AI integration test archive}"
-          mkdir -p ./integration_test
-          archive_url="${SPICEIO_ENDPOINT%/}/${AI_INTEGRATION_TEST_ARCHIVE_S3_URI#s3://}"
-          curl --fail --silent --show-error --output ./integration_test/integration.tar.zst "$archive_url"
+        uses: $/.github/actions/download-spiceio
+        with:
+          endpoint: ${{ steps.setup-spiceio.outputs.endpoint }}
+          source: ${{ env.AI_INTEGRATION_TEST_ARCHIVE_S3_URI }}
+          destination: ./integration_test/integration.tar.zst
 
       - name: Download test archive
         if: steps.setup-spiceio.outputs.endpoint == '' || github.ref == 'refs/heads/trunk'
@@ -149,6 +146,12 @@ jobs:
           signer-workflow: .github/workflows/integration_models.yml
           source-commit: ${{ github.sha }}
 
+      # The remaining Bedrock tests run independently after a test failure.
+      # They still require a successful download and any required attestation.
+      - name: Check the Bedrock test archive
+        id: archive-ready
+        run: test -s ./integration_test/integration.tar.zst
+
       - name: Run Beta functionality embedding tests
         env:
           INSTA_UPDATE: ${{ github.event_name == 'schedule' && 'always' || inputs.update_snapshots }}
@@ -160,7 +163,7 @@ jobs:
           INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_test/integration.tar.zst -- bedrock_test
 
       - name: Run Bedrock decisions tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.archive-ready.outcome == 'success' }}
         env:
           INSTA_UPDATE: ${{ github.event_name == 'schedule' && 'always' || inputs.update_snapshots }}
           AWS_BEDROCK_KEY: ${{ steps.bedrock-role.outputs.aws-access-key-id }}
@@ -175,7 +178,7 @@ jobs:
       # exchanges with STS itself. A GitHub OIDC token lives 5 minutes, which this one test
       # needs for a single exchange; STS's credentials then last the role's session.
       - name: Run a Bedrock test with web identity credentials
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.archive-ready.outcome == 'success' }}
         env:
           AWS_ROLE_ARN: ${{ steps.ci-role.outputs.full == 'true' && secrets.CI_AWS_BEDROCK_ROLE_ARN || secrets.CI_AWS_PULL_REQUEST_ROLE_ARN }}
           AWS_ROLE_SESSION_NAME: gha-bedrock-web-identity-${{ github.run_id }}
@@ -194,7 +197,7 @@ jobs:
           INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_test/integration.tar.zst -- bedrock_test_ai_if_answers
 
       - name: Push snapshots to branch
-        if: ${{ !cancelled() && steps.ci-role.outputs.full == 'true' && (inputs.update_snapshots == 'always' || github.event_name == 'schedule') }}
+        if: ${{ !cancelled() && steps.archive-ready.outcome == 'success' && steps.ci-role.outputs.full == 'true' && (inputs.update_snapshots == 'always' || github.event_name == 'schedule') }}
         timeout-minutes: 10
         uses: $/.github/actions/push-snap-changes
         with:
@@ -202,4 +205,6 @@ jobs:
 
       - name: Kill spiceio
         if: always() && runner.os == 'macOS' && steps.setup-spiceio.outputs.pid != ''
+        # Always runs, even on failed verification. Ignore inherited shell defaults and BASH_ENV.
+        shell: /bin/bash --noprofile --norc -p -e {0}
         run: kill ${{ steps.setup-spiceio.outputs.pid }} || true

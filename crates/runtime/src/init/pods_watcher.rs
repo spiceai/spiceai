@@ -408,8 +408,12 @@ impl Runtime {
             }
         }
 
-        *self.app.write().await = Some(Arc::clone(&new_app));
-        change.installed();
+        {
+            // Readers of the new app must see the matching refusal decisions.
+            let mut installed = self.app.write().await;
+            *installed = Some(Arc::clone(&new_app));
+            change.installed();
+        }
         self.search_primary_keys.update(Arc::clone(&self.app)).await;
 
         // After the swap: `auto` and `all` resolve against the installed app's `tools:`.

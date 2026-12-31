@@ -18,7 +18,7 @@ mod policy;
 mod snapshot;
 
 use super::DatasetMetricLabels;
-use super::RefreshTask;
+use super::{RefreshOutcome, RefreshTask};
 use crate::accelerated::refresh::Refresh;
 use crate::accelerated::refresh_completion::RefreshCompletion;
 use arrow::array::RecordBatch;
@@ -1188,7 +1188,15 @@ impl RefreshTask {
     /// waiter woken by the completion observes the completed flag. The single
     /// definition of the readiness side effect for every apply path (write,
     /// post-finalize, and readiness-only heartbeat runs).
+    ///
+    /// The first time, queries stop reusing views of the acceleration from
+    /// before it caught up. Later signals leave the views alone: they come with
+    /// every heartbeat, and a ready dataset may lag its source.
     async fn signal_dataset_ready(&self, context: &ApplyContext<'_>) {
+        if !context.initial_load_completed.load(Ordering::Relaxed) {
+            crate::accelerated::write::dual_write::cayenne_retire_scan_views(&self.accelerator)
+                .await;
+        }
         context
             .initial_load_completed
             .store(true, Ordering::Relaxed);
@@ -1230,7 +1238,11 @@ impl RefreshTask {
             context.dataset_name,
         );
 
-        if let Err(e) = self.run(refresh).await {
+        let outcome = self.run(refresh).await;
+        if matches!(outcome, Ok(RefreshOutcome::Interrupted)) {
+            return false;
+        }
+        if let Err(e) = outcome {
             let error_message = format!(
                 "Failed to rebuild the acceleration for {} from the source after its change history became unavailable: {e}",
                 context.dataset_name,
@@ -1266,7 +1278,9 @@ impl RefreshTask {
         }
         let mut refresh = context.refresh.read().await.clone();
         refresh.mode = RefreshMode::Full;
-        if let Err(e) = self.run(refresh).await {
+        let outcome = self.run(refresh).await;
+        let interrupted = matches!(outcome, Ok(RefreshOutcome::Interrupted));
+        if let Err(e) = outcome {
             tracing::warn!(
                 "Failed to reload the partitions this executor serves for dataset {}, so it does not report them loaded and keeps streaming changes: {e}",
                 context.dataset_name,
@@ -1283,6 +1297,9 @@ impl RefreshTask {
                 "Failed to invalidate cached query plans and search results for dataset {} after reloading its partitions, so they may reflect the previous partitions until they expire: {e}",
                 context.dataset_name
             );
+        }
+        if interrupted {
+            return Some(false);
         }
         tracing::info!(
             "Dataset {}: reloaded the partitions this executor serves; resuming change streaming.",
@@ -5360,7 +5377,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5468,7 +5485,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5533,7 +5550,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5569,7 +5586,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5843,7 +5860,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -6764,6 +6781,61 @@ mod tests {
 
     // -- Correctness: dataset-ready signaling ---------------------------------
 
+    /// The first ready signal hides nothing the stream applied before it, even
+    /// where the acceleration lets a query reuse an older view. Later ones,
+    /// which come with every heartbeat, leave that reuse alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_ready_signal_shows_every_change_applied_before_it() {
+        use cayenne::metadata::{CreateTableOptions, VortexConfig};
+        use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let catalog = CayenneCatalog::new(format!("sqlite://{}/cayenne.db", dir.path().display()))
+            .expect("catalog");
+        catalog.init().await.expect("catalog initialized");
+        let cayenne = CayenneTableProviderBuilder::new(
+            Arc::new(catalog) as Arc<dyn MetadataCatalog>,
+            SessionContext::new().runtime_env(),
+        )
+        .with_scan_view_reuse(cayenne::ScanViewReuse::WithinLag(Duration::from_hours(1)))
+        .create(CreateTableOptions {
+            table_name: "ready_after_backlog".to_string(),
+            schema: Arc::new(create_test_data_schema()),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: dir.path().join("data").display().to_string(),
+            partition_column: None,
+            vortex_config: VortexConfig::default(),
+        })
+        .await
+        .expect("Cayenne table");
+        let task = make_refresh_task_named("ready_after_backlog", Arc::new(cayenne));
+
+        let log = CommitLog::new();
+        let initial_load = Arc::new(AtomicBool::new(false));
+        let apply = async |id: i32, ready: bool| {
+            let change = make_tracked_envelope(id, Arc::clone(&log), ready);
+            let stream = make_changes_stream(vec![Ok(change)]);
+            run_changes_stream(&task, stream, None, Arc::clone(&initial_load))
+                .await
+                .expect("the change applies");
+            accelerator_row_ids(&task.accelerator).await
+        };
+
+        assert_eq!(apply(1, false).await, vec![1]);
+        assert_eq!(
+            apply(2, false).await,
+            vec![1],
+            "before the first ready signal the older view is reused"
+        );
+        assert_eq!(apply(3, true).await, vec![1, 2, 3]);
+        assert_eq!(
+            apply(4, true).await,
+            vec![1, 2, 3],
+            "a later ready signal must not end the reuse of a view"
+        );
+    }
+
     #[tokio::test]
     async fn test_start_changes_stream_signals_dataset_ready() {
         let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
@@ -6908,6 +6980,58 @@ mod tests {
             "a rebuild must be timed as one full refresh of '{dataset}', or a changes-mode \
              dataset re-reads its whole source with nothing to show for it"
         );
+    }
+
+    /// A source whose plan builds, and which fails as its row is read.
+    fn unreadable_source() -> Arc<dyn TableProvider> {
+        use datafusion::prelude::{col, lit};
+        let row = MemTable::try_new(
+            Arc::new(create_test_data_schema()),
+            vec![vec![id_name_batch(&[1], &["a"])]],
+        )
+        .expect("source mem table");
+        let plan = SessionContext::new()
+            .read_table(Arc::new(row))
+            .expect("source reads")
+            .select(vec![
+                (lit(1) / (col("id") - lit(1))).alias("id"),
+                col("name"),
+            ])
+            .expect("source projects")
+            .into_unoptimized_plan();
+        Arc::new(datafusion::datasource::ViewTable::new(plan, None))
+    }
+
+    /// The changes after a lost history are acknowledged only once the acceleration
+    /// was rebuilt, or the rows the source can no longer supply are lost.
+    #[tokio::test]
+    async fn a_rebuild_that_fails_during_shutdown_acknowledges_nothing() {
+        for shutdown in [true, false] {
+            let task = make_refresh_task_with_source(
+                "rebuild_during_shutdown",
+                unreadable_source(),
+                make_mem_table() as Arc<dyn TableProvider>,
+            );
+            if shutdown {
+                task.runtime_status.mark_shutdown();
+            }
+            let log = CommitLog::new();
+            let schema = Arc::new(create_test_data_schema());
+            let lost =
+                cdc::build_history_unavailable_envelope(&schema).expect("rebuild signal builds");
+            let next = make_tracked_envelope(1, Arc::clone(&log), true);
+            let loaded = Arc::new(AtomicBool::new(false));
+            run_changes_stream(
+                &task,
+                make_changes_stream(vec![Ok(lost), Ok(next)]),
+                None,
+                Arc::clone(&loaded),
+            )
+            .await
+            .expect("the consumer stops without failing the refresh task");
+            assert_eq!(log.ids().await, Vec::<i32>::new(), "shutdown: {shutdown}");
+            assert!(!loaded.load(AtomicOrdering::SeqCst), "shutdown: {shutdown}");
+        }
     }
 
     /// Coverage for a `refresh_sql` dataset, whose accelerator is created with
@@ -7316,7 +7440,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -7759,7 +7883,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -8336,7 +8460,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -8578,6 +8702,51 @@ mod tests {
             "each envelope builds once"
         );
         assert_eq!(log.ids().await, vec![1, 2, 3, 4]);
+    }
+
+    /// An executor whose reload fails as it shuts down must not report its partitions
+    /// loaded: the scheduler would route queries to rows it does not have.
+    #[tokio::test]
+    async fn a_reload_that_fails_during_shutdown_does_not_report_its_partitions_loaded() {
+        for shutdown in [true, false] {
+            let task = make_refresh_task_with_source(
+                "reload_during_shutdown",
+                unreadable_source(),
+                make_mem_table() as Arc<dyn TableProvider>,
+            );
+            if shutdown {
+                task.runtime_status.mark_shutdown();
+            }
+            let (trigger, requests) = tokio::sync::mpsc::channel(8);
+            *task.reload_requests.lock() = Some(requests);
+            let completion = RefreshCompletion::new();
+            let id = completion.issue();
+            let waiter = completion.waiter_for(id);
+            trigger.send(id).await.expect("the reload is requested");
+            let (_changes, source) =
+                tokio::sync::mpsc::channel::<Result<ChangeEnvelope, cdc::StreamError>>(1);
+            let running = tokio::spawn(async move {
+                task.start_changes_stream(
+                    Arc::new(RwLock::new(Refresh {
+                        mode: RefreshMode::Changes,
+                        ..Refresh::default().with_retry(false, None)
+                    })),
+                    tokio_stream::wrappers::ReceiverStream::new(source).boxed(),
+                    None,
+                    Some(completion),
+                    Arc::new(AtomicBool::new(true)),
+                )
+                .await
+            });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(10), waiter.wait())
+                    .await
+                    .expect("the reload is answered"),
+                crate::accelerated::refresh_completion::RefreshCompletionOutcome::TerminalFailure,
+                "shutdown: {shutdown}"
+            );
+            running.abort();
+        }
     }
 
     /// A partition update on a cluster executor reloads the partitions a change

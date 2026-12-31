@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
+use cayenne_text_search::analyzer::Analyzer;
 use cayenne_text_search::query::{
     Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
     TextSearchConfig, matches, plan_matches, search,
@@ -41,7 +42,10 @@ fn analyzer() -> TextAnalyzer {
 }
 
 fn build_run(files: &[(&str, &[&str])]) -> Vec<u8> {
-    let mut pipeline = analyzer();
+    build_run_with(files, analyzer())
+}
+
+fn build_run_with(files: &[(&str, &[&str])], mut pipeline: TextAnalyzer) -> Vec<u8> {
     let analyzed = files
         .iter()
         .map(|(_, rows)| {
@@ -153,6 +157,60 @@ fn addresses(hits: &[Hit]) -> Vec<(&str, u64)> {
         .collect::<Vec<_>>();
     addresses.sort_unstable();
     addresses
+}
+
+#[tokio::test]
+async fn analyzer_rules_apply_to_terms_in_persisted_runs_and_queries() {
+    let store = InMemory::new();
+    let hashes = "0123456789abcdef".repeat(4);
+    let texts = ["ORDERS", "café", "cafe", hashes.as_str()];
+    let files = BTreeMap::from([(
+        "documents".to_owned(),
+        FileVisibility {
+            row_count: texts.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: texts.iter().map(|text| text.len() as u64).sum(),
+    };
+    let headers = headers();
+    let config = TextSearchConfig::default();
+    for (profile, cases) in [
+        (Analyzer::English, [("order", &[0][..]), ("café", &[1])]),
+        (Analyzer::Standard, [("orders", &[0][..]), ("order", &[])]),
+        (
+            Analyzer::Ascii,
+            [("caf", &[1][..]), (hashes.as_str(), &[3])],
+        ),
+    ] {
+        let run = upload(
+            &store,
+            profile.name(),
+            build_run_with(&[("documents", &texts)], profile.build()),
+        )
+        .await;
+        let mut pipeline = profile.build();
+        for (query, expected) in cases {
+            let hits = search(
+                &store,
+                &headers,
+                std::slice::from_ref(&run),
+                &snapshot,
+                &mut pipeline,
+                &SearchRequest::new(query, "Body", texts.len()),
+                &config,
+            )
+            .await
+            .expect("query persisted analyzer terms");
+            assert_eq!(
+                &hits.iter().map(|hit| hit.row).collect::<Vec<_>>(),
+                expected,
+                "{profile:?} query {query:?}",
+            );
+        }
+    }
 }
 
 #[tokio::test]

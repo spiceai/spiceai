@@ -249,6 +249,8 @@ runs:
         MISTRALRS_METAL_PRECOMPILE: 0
         INPUT_FEATURES: ${{ inputs.features }}
       run: |
+        # Do not forward the job's OIDC request credentials to dependency builds.
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
         # Make re-parses these variables (CARGO_TARGET_DIR is also pasted unquoted into
         # a recipe), so `$(...)` or `;` in them would still run; accept only a cargo
         # feature list and a plain path.
@@ -288,6 +290,7 @@ runs:
           FEATURES_FLAG="--features ${INPUT_FEATURES}"
         fi
 
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
         cargo build --locked --profile "${INPUT_RUST_PROFILE}" ${FEATURES_FLAG} -p spiced --target-dir "${RESOLVE_BUILD_PATHS_TARGET_DIR}"
 
     - name: Build spice CLI
@@ -303,6 +306,7 @@ runs:
         INPUT_RUST_PROFILE: ${{ inputs.rust_profile }}
         RESOLVE_BUILD_PATHS_TARGET_DIR: ${{ steps.resolve-build-paths.outputs.target_dir }}
       run: |
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
         cargo build --locked --profile "${INPUT_RUST_PROFILE}" -p spice --target-dir "${RESOLVE_BUILD_PATHS_TARGET_DIR}"
 
     - name: Stage binaries
@@ -356,12 +360,16 @@ runs:
 
     - name: Print spiced version
       shell: bash
-      run: ./spiced --version
+      run: |
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+        ./spiced --version
 
     - name: Print spice version
       if: inputs.build_cli == 'true'
       shell: bash
-      run: ./spice version
+      run: |
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+        ./spice version
 
     - name: Upload spiced artifact
       if: inputs.upload_artifact == 'true' && inputs.build_cli != 'true'

@@ -439,6 +439,10 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
 }
 
 impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearchTableFunc<E> {
+    fn volatility(&self) -> Volatility {
+        Volatility::Stable
+    }
+
     /// Runs the search once for each row of a `LATERAL` input whose query reads its columns,
     /// as in `FROM q CROSS JOIN LATERAL text_search(docs, q.term)`. A row with a NULL query
     /// finds nothing.
@@ -654,6 +658,13 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
 
         // Select single column if needed.
         let column = args.column(&fts_index.search_fields)?;
+
+        // A local index can return zero hits without ever scanning the table.
+        // Honor the scan's readiness check while a replica builds its index.
+        if let Some(error) = self.explorer.not_ready_error(&table_provider) {
+            return Err(error);
+        }
+
         let mut fts_index = fts_index;
         fts_index.search_fields = vec![column.clone()];
 

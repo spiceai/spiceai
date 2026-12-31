@@ -149,7 +149,7 @@ impl TableProvider for WorkflowsTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -375,6 +375,10 @@ impl ExecutionPlan for WorkflowsExecutionPlan {
 
     fn supports_limit_pushdown(&self) -> bool {
         true
+    }
+
+    fn limit_behavior(&self) -> datafusion::physical_plan::execution_plan::LimitBehavior {
+        datafusion::physical_plan::execution_plan::LimitBehavior::Stops
     }
 
     fn with_fetch(&self, _limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

@@ -1,0 +1,211 @@
+name: localpod-refused-edit-parent-edit
+duration: 5s
+description: >
+  After a refused edit a localpod dataset keeps reading its last accepted
+  parent through successive parent reloads. A valid edit can then move it
+  to another parent. The unchanged sibling is the control (#18531).
+
+sources:
+  api: { kind: mock-http }
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: localpod-refused-edit-parent-edit
+  runtime: { caching: { sql_results: { enabled: false } } }
+  embeddings:
+    - from: openai:mock-embedder
+      name: emb
+      params: { endpoint: '${sources.api.url}/a/v1', openai_api_key: test }
+  datasets:
+    - &parent
+      from: postgres:public.one
+      name: one
+      params: ${sources.src.params}
+      acceleration: &full { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+    - &other
+      from: postgres:public.initial_other
+      name: other
+      params: ${sources.src.params}
+    - { from: 'localpod:one', name: reader }
+    - &copy { from: 'localpod:reader', name: indirect }
+    - &sibling { from: 'localpod:one', name: sibling }
+    - &checked { from: 'localpod:one', name: checked }
+    - &reverse { from: 'localpod:other', name: reverse_reader }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE one AS SELECT i AS id FROM generate_series(1, 10) i;
+        CREATE TABLE initial_other AS SELECT 99 AS id;
+        CREATE TABLE other AS SELECT 42 AS id, 'other' AS body;
+  - source-exec:
+      api:
+        - |
+          path: /a/v1/embeddings
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}], "model": "mock-embedder", "usage": {"prompt_tokens": 1, "total_tokens": 1}}'
+  - start: {}
+  - &initial
+    query: SELECT id FROM reader ORDER BY id
+    expect: { oracle: src }
+    oracle-sql: SELECT id FROM one ORDER BY id
+    eventually: 15s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *parent
+          - *other
+          - &invalid { from: 'localpod:other', name: reader, check_availability_interval: soon }
+          - *copy
+          - *sibling
+          - *checked
+          - *reverse
+  - assert-log: { contains: 'check_availability_interval' }
+    eventually: 15s
+  - *initial
+  - <<: *initial
+    query: SELECT id FROM checked ORDER BY id
+  - query: SELECT id FROM reverse_reader
+    expect: { rows: [['99']] }
+
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - <<: *parent
+            acceleration: { <<: *full, refresh_sql: SELECT * FROM one WHERE id <= 4 }
+          - &new_other { <<: *other, from: 'postgres:public.other' }
+          - *invalid
+          - *copy
+          - *sibling
+          # This edit parses, but preflight refuses it in the same apply as the parent edit.
+          - &refused
+            from: localpod:other
+            name: checked
+            columns: [{ name: body, embeddings: [{ from: emb, row_id: [id] }] }]
+            acceleration: { <<: *full, write_mode: write_back }
+          # Initialization refuses the conflicting storage settings. This
+          # reader must keep following other, independently of reader.
+          - &engine_refusal
+            from: localpod:one
+            name: reverse_reader
+            acceleration:
+              <<: *full
+              mode: file
+              params: { cayenne_file_path: 's3://bucket--usw2-az1--x-s3/', cayenne_s3_zone_ids: usw2-az1 }
+  - assert-log: { contains: 'reverse_reader The accelerator engine cayenne failed to initialize' }
+    eventually: 15s
+  - assert-log: { contains: 'acceleration.write_mode: write_back' }
+    eventually: 15s
+  - &four
+    query: SELECT id FROM one ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3'], ['4']] }
+    eventually: 15s
+  - { <<: *four, query: SELECT id FROM sibling ORDER BY id }
+  - { <<: *four, query: SELECT id FROM reader ORDER BY id }
+  - { <<: *four, query: SELECT id FROM indirect ORDER BY id }
+  - { <<: *four, query: SELECT id FROM checked ORDER BY id }
+
+  - &reverse_rows
+    query: SELECT id FROM reverse_reader
+    expect: { rows: [['42']] }
+    eventually: 15s
+
+  # Only the refused definition uses emb. Check the reader before
+  # another parent edit could recreate it and hide an incorrect unload.
+  - edit-spicepod: { spicepod: { embeddings: [] } }
+  - assert-log: { contains: 'Embedding Model emb has been unloaded' }
+    eventually: 15s
+  - query: SELECT id FROM checked ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3'], ['4']] }
+
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - &last
+            <<: *parent
+            acceleration: { <<: *full, refresh_sql: SELECT * FROM one WHERE id >= 8 }
+          - *new_other
+          - *invalid
+          - *copy
+          - *sibling
+          - *refused
+          - *engine_refusal
+  - &three
+    query: SELECT id FROM one ORDER BY id
+    expect: { rows: [['8'], ['9'], ['10']] }
+    eventually: 15s
+  - { <<: *three, query: SELECT id FROM reader ORDER BY id }
+  - { <<: *three, query: SELECT id FROM indirect ORDER BY id }
+  - { <<: *three, query: SELECT id FROM checked ORDER BY id }
+
+  # The alias currently resolves to the very same table. Only the next
+  # edit distinguishes a successful correction from the old binding.
+  - edit-spicepod:
+      spicepod:
+        name: reader-corrected
+        datasets:
+          - *last
+          - *new_other
+          - { from: 'localpod:sibling', name: reader }
+          - *copy
+          - *sibling
+          - *refused
+          - *engine_refusal
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: reader-corrected }
+    eventually: 15s
+  - { <<: *three, query: SELECT id FROM reader ORDER BY id }
+  - edit-spicepod:
+      datasets:
+        sibling: { from: 'localpod:other' }
+  - { <<: *reverse_rows, query: SELECT id FROM sibling }
+  - { <<: *reverse_rows, query: SELECT id FROM reader }
+  - { <<: *reverse_rows, query: SELECT id FROM indirect }
+
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - *last
+          - *new_other
+          - *reverse
+          - &moved_reader { from: 'localpod:other', name: reader }
+          - *copy
+          - *sibling
+          - &moved_checked { from: 'localpod:other', name: checked }
+  - &moved
+    query: SELECT id FROM reader
+    expect: { rows: [['42']] }
+    eventually: 15s
+  - { <<: *moved, query: SELECT id FROM indirect }
+  - { <<: *moved, query: SELECT id FROM checked }
+  - { <<: *three, query: SELECT id FROM sibling ORDER BY id }
+  - *reverse_rows
+
+  # The corrected readers now follow other, even when both parents reload.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - <<: *parent
+            acceleration: { <<: *full, refresh_sql: 'SELECT * FROM one WHERE id IN (6, 7)' }
+          - *other
+          - *moved_reader
+          - *copy
+          - *sibling
+          - *moved_checked
+          - *reverse
+  - query: SELECT id FROM sibling ORDER BY id
+    expect: { rows: [['6'], ['7']] }
+    eventually: 15s
+  - &follow_other
+    query: SELECT id FROM reader
+    expect: { rows: [['99']] }
+    eventually: 15s
+  - { <<: *follow_other, query: SELECT id FROM indirect }
+  - { <<: *follow_other, query: SELECT id FROM checked }
+  - { <<: *follow_other, query: SELECT id FROM reverse_reader }

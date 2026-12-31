@@ -1,0 +1,28 @@
+name: Download an integration test binary from SpiceIO
+description: Use the workflow's pinned AWS CLI and download helper, even when testing an older checkout.
+inputs:
+  endpoint:
+    description: Loopback endpoint from the SpiceIO setup step.
+    required: true
+  source:
+    description: S3 URI of the test archive or binary.
+    required: true
+  destination:
+    description: Local path for the file.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned S3 client
+      id: aws
+      uses: $/.github/actions/install-aws-cli
+    - name: Download from SpiceIO
+      shell: bash
+      env:
+        AWS_CLI: ${{ steps.aws.outputs.executable }}
+        ENDPOINT: ${{ inputs.endpoint }}
+        SOURCE_URI: ${{ inputs.source }}
+        DESTINATION: ${{ inputs.destination }}
+      run: |
+        mkdir -p "$(dirname "$DESTINATION")"
+        bash "$GITHUB_ACTION_PATH/../../scripts/spiceio_get.sh" "$ENDPOINT" "$SOURCE_URI" "$DESTINATION"
