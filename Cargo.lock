@@ -6972,6 +6972,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "datafusion-distributed"
+version = "6.0.0"
+source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=f20232f5a3ce0ccd724366339ef2466f87e94245#f20232f5a3ce0ccd724366339ef2466f87e94245"
+dependencies = [
+ "arrow-flight",
+ "arrow-ipc",
+ "arrow-select",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "crossbeam-queue",
+ "dashmap",
+ "datafusion",
+ "datafusion-proto",
+ "delegate",
+ "futures",
+ "http 1.4.1",
+ "itertools 0.14.0",
+ "moka",
+ "num-traits",
+ "pin-project",
+ "postcard",
+ "prost 0.14.3",
+ "rand 0.9.4",
+ "sketches-ddsketch 0.3.2",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tower 0.5.3",
+ "url",
+ "uuid 1.23.2",
+ "zstd 0.13.6",
+]
+
+[[package]]
 name = "datafusion-dml"
 version = "2.5.0-unstable"
 dependencies = [
@@ -7703,6 +7741,17 @@ name = "defmac"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aafbece59594ed57696a1a69e8bb3ca1683fbc9cdb41d5c02726070b2cd8f19d"
+
+[[package]]
+name = "delegate"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "780eb241654bf097afb00fc5f054a09b687dad862e485fdcf8399bb056565370"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "delta_kernel"
@@ -18420,6 +18469,7 @@ dependencies = [
  "datafusion",
  "datafusion-datasource",
  "datafusion-ddl",
+ "datafusion-distributed",
  "datafusion-dml",
  "datafusion-expr",
  "datafusion-federation",
@@ -21030,6 +21080,9 @@ name = "sketches-ddsketch"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45f82fa313d625dd72aaa65ec0c9f8c95407add0510c1bef3c18ea7257ec34ce"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "sketches-ddsketch"

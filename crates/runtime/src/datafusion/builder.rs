@@ -863,18 +863,29 @@ impl DataFusionBuilder {
                 .map(|size_mb| size_mb.saturating_mul(1024 * 1024)),
         );
 
+        let query_servers = Arc::new(OnceLock::new());
+        let planner: Arc<dyn datafusion::execution::context::QueryPlanner + Send + Sync> = Arc::new(
+            ExtensionPlanQueryPlanner::from_extension_planners(default_extension_planners(
+                self.executor_registry.clone(),
+                self.io_runtime.clone(),
+                self.accelerator_engine.as_ref(),
+            )),
+        );
+        let query_planner = match &self.accelerator_engine {
+            Some(engine) => Arc::new(crate::cluster::split_query::SplitQueryPlanner::new(
+                planner,
+                Arc::clone(engine),
+                Arc::clone(&query_servers),
+            )),
+            None => planner,
+        };
+
         let mut state = SessionStateBuilder::new()
             .with_config(config)
             .with_default_features()
             // Replace the default analyzer rules with an empty set so we can add our own predefined list later (see `AnalyzerRulesBuilder`).
             .with_analyzer_rules(vec![])
-            .with_query_planner(Arc::new(
-                ExtensionPlanQueryPlanner::from_extension_planners(default_extension_planners(
-                    self.executor_registry.clone(),
-                    self.io_runtime.clone(),
-                    self.accelerator_engine.as_ref(),
-                )),
-            ))
+            .with_query_planner(query_planner)
             .with_runtime_env(Arc::clone(&query_runtime_env));
 
         state = state
@@ -1262,6 +1273,7 @@ impl DataFusionBuilder {
             query_error_logging: self.query_error_logging,
             task_history_captured_output: self.output_preview == OutputPreview::Build,
             temp_directory: self.temp_directory.clone(),
+            query_servers,
             cpu_runtime: OnceLock::new(),
             ingest_runtime: OnceLock::new(),
             interactive_runtime: OnceLock::new(),

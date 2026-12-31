@@ -8669,6 +8669,14 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 &accelerator_cayenne::CayenneAccelerator::default(),
             )
         }
+        fn split_over_servers(
+            &self,
+            _plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+            _split: &dyn data_accelerator_api::ServerSplit,
+        ) -> datafusion::error::Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>>
+        {
+            Ok(None)
+        }
         fn prepare_append(&self, _batches: &[arrow::array::RecordBatch]) {}
         fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
             data_accelerator_api::DataAccelerator::begin_transaction(

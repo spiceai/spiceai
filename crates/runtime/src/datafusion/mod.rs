@@ -1879,6 +1879,10 @@ pub struct DataFusion {
     /// `captured_output` column of `runtime.task_history` is not `none`. When nothing
     /// records it, queries do not build it.
     pub(crate) task_history_captured_output: bool,
+
+    /// The servers a query can be split over. Set when this instance starts to
+    /// serve its part of other instances' queries.
+    pub(crate) query_servers: Arc<OnceLock<crate::cluster::split_query::QueryServers>>,
     // Dedicated runtime for CPU-bound DataFusion queries
     cpu_runtime: OnceLock<ManagedTokioRuntime>,
     ingest_runtime: OnceLock<ManagedTokioRuntime>,

@@ -1,0 +1,637 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Runs one query on every server that shares `runtime.state.location`.
+//!
+//! The server that takes a query plans it as always. [`SplitQueryPlanner`] then
+//! asks the accelerator engine to cut the plan where it reads a shared table
+//! (`DataAccelerator::split_over_servers`); `datafusion-distributed` sends the
+//! part below the cut to the servers and streams their rows back. The servers
+//! talk over the internal cluster port, which only a peer with the cluster's
+//! certificates can use.
+
+use std::fmt;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use data_accelerator_api::{DataAccelerator, ServerSplit};
+use datafusion::catalog::Session;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{exec_err, internal_err};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::context::QueryPlanner;
+use datafusion::execution::{
+    SendableRecordBatchStream, SessionState, SessionStateBuilder, TaskContext,
+};
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    PlanProperties, ReplaceChildrenOptions,
+};
+use datafusion::prelude::SessionConfig;
+use datafusion_distributed::{
+    ChannelResolver, DistributedConfig, DistributedExt, DistributedLeafExec, NetworkCoalesceExec,
+    RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandler, Worker, WorkerChannel,
+    WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse, WorkerQueryContext, WorkerResolver,
+    create_distributed_plan, grpc,
+};
+use futures::StreamExt;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use tokio::runtime::Handle;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use twox_hash::XxHash3_64;
+use url::Url;
+
+use super::datafusion::codec::spice_physical_codec::SpicePhysicalCodec;
+use crate::Runtime;
+
+/// The largest message a peer may send: a plan with the names of its files.
+pub(super) const MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a server that stopped answering is waited for before the queries it
+/// takes part in fail.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// For end-to-end tests: the internal addresses of the servers a query is split
+/// over, separated by commas. Not a setting.
+const TEST_SERVERS_ENV: &str = "SPICE_TEST_SPLIT_QUERY_SERVERS";
+
+/// Plans as `inner` does, then splits what the engine can split over the
+/// servers in `servers`, which is set once this one serves its part.
+pub(crate) struct SplitQueryPlanner {
+    inner: Arc<dyn QueryPlanner + Send + Sync>,
+    engine: Arc<dyn DataAccelerator>,
+    servers: Arc<OnceLock<QueryServers>>,
+}
+
+impl SplitQueryPlanner {
+    pub(crate) fn new(
+        inner: Arc<dyn QueryPlanner + Send + Sync>,
+        engine: Arc<dyn DataAccelerator>,
+        servers: Arc<OnceLock<QueryServers>>,
+    ) -> Self {
+        Self {
+            inner,
+            engine,
+            servers,
+        }
+    }
+}
+
+impl fmt::Debug for SplitQueryPlanner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitQueryPlanner")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl QueryPlanner for SplitQueryPlanner {
+    async fn create_physical_plan(
+        &self,
+        logical_plan: &LogicalPlan,
+        session_state: &dyn Session,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let plan = self
+            .inner
+            .create_physical_plan(logical_plan, session_state)
+            .await?;
+        match self.servers.get() {
+            Some(servers) => servers.split(plan, self.engine.as_ref()).await,
+            None => Ok(plan),
+        }
+    }
+}
+
+/// The servers a query can be split over, this one among them, and how this one
+/// reaches the others.
+pub(crate) struct QueryServers {
+    servers: Vec<Server>,
+    link: Arc<ServerLink>,
+    /// Carries the library's configuration, which planning reads.
+    planning: SessionState,
+}
+
+struct Server {
+    url: Url,
+    seed: u64,
+}
+
+struct ServerLink {
+    runtime: Weak<Runtime>,
+    /// Runs this server's own part of its queries, without a connection.
+    worker: Worker,
+    this_server: Url,
+    channels: Arc<ServerChannels>,
+}
+
+impl QueryServers {
+    /// The servers queries of `rt` are split over, and the service that runs its
+    /// part of theirs. `None` when there is no other server.
+    pub(super) fn of(rt: &Arc<Runtime>) -> Result<Option<(Self, Worker)>> {
+        let Some(this_server) = rt.publisher_endpoint() else {
+            return Ok(None);
+        };
+        let Ok(urls) = std::env::var(TEST_SERVERS_ENV) else {
+            return Ok(None);
+        };
+        let this_server = parse_url(&this_server)?;
+        let mut urls = urls.split(',').map(parse_url).collect::<Result<Vec<_>>>()?;
+        urls.sort();
+        urls.dedup();
+        if urls.len() < 2 || !urls.contains(&this_server) {
+            return exec_err!(
+                "{TEST_SERVERS_ENV} must name this server ({this_server}) and at least one other"
+            );
+        }
+        let worker = worker(rt);
+        let servers = Self {
+            servers: urls
+                .into_iter()
+                .map(|url| Server {
+                    seed: XxHash3_64::oneshot(url.as_str().as_bytes()),
+                    url,
+                })
+                .collect(),
+            link: Arc::new(ServerLink {
+                runtime: Arc::downgrade(rt),
+                worker: worker.clone(),
+                this_server,
+                channels: Arc::new(ServerChannels {
+                    tls: rt.df.cluster_config.client_tls_config(),
+                    io_runtime: rt.df.io_runtime.clone(),
+                    open: Mutex::new(HashMap::new()),
+                }),
+            }),
+            planning: SessionStateBuilder::new()
+                .with_config(distributed(SessionConfig::new())?)
+                .build(),
+        };
+        Ok(Some((servers, worker)))
+    }
+
+    async fn split(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        engine: &dyn DataAccelerator,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Some(split) = engine.split_over_servers(&plan, self)? else {
+            return Ok(plan);
+        };
+        let split = create_distributed_plan(one_partition(split), &self.planning).await?;
+        tracing::debug!("Split a query over {} servers", self.servers.len());
+        Ok(Arc::new(SplitQueryExec {
+            input: split,
+            servers: self
+                .servers
+                .iter()
+                .map(|server| server.url.clone())
+                .collect(),
+            link: Arc::clone(&self.link),
+        }))
+    }
+}
+
+impl ServerSplit for QueryServers {
+    fn servers(&self) -> usize {
+        self.servers.len()
+    }
+
+    /// The server with the highest score for the name (rendezvous hashing): a
+    /// server that joins or leaves moves only the files it gains or had.
+    fn home(&self, file_name: &str) -> usize {
+        let file = XxHash3_64::oneshot(file_name.as_bytes());
+        self.servers
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, server)| score(file, server.seed))
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn shares(
+        &self,
+        whole: Arc<dyn ExecutionPlan>,
+        shares: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(DistributedLeafExec::try_new(whole, shares)?))
+    }
+
+    fn collect(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(NetworkCoalesceExec::try_new(
+            one_partition(plan),
+            self.servers.len(),
+            1,
+        )?))
+    }
+}
+
+/// How strongly the server with `seed` holds the file with hash `file`. The two
+/// are mixed (the finalizer of `MurmurHash3`) so that a server's scores for
+/// different files do not depend on each other.
+fn score(file: u64, seed: u64) -> u64 {
+    let mut mixed = file ^ seed;
+    mixed = (mixed ^ (mixed >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    mixed = (mixed ^ (mixed >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    mixed ^ (mixed >> 33)
+}
+
+fn one_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    if plan.output_partitioning().partition_count() == 1 {
+        return plan;
+    }
+    Arc::new(CoalescePartitionsExec::new(plan))
+}
+
+fn parse_url(url: &str) -> Result<Url> {
+    Url::parse(url).map_err(|source| {
+        DataFusionError::Configuration(format!("'{url}' is not the address of a server: {source}"))
+    })
+}
+
+/// `config` with the library's own options as Spice uses them.
+fn distributed(config: SessionConfig) -> Result<SessionConfig> {
+    config
+        .with_distributed_option_extension(DistributedConfig::default())
+        .with_distributed_metrics_collection(false)?
+        .with_distributed_dynamic_filter_collection(false)
+}
+
+/// The service that runs this server's part of other servers' queries, in the
+/// session its own queries have.
+fn worker(rt: &Arc<Runtime>) -> Worker {
+    let runtime = Arc::downgrade(rt);
+    Worker::from_session_builder(move |query: WorkerQueryContext| {
+        let state = part_session(&runtime, query);
+        async move { state }
+    })
+    .with_runtime_env(rt.df.ctx.runtime_env())
+    .with_version(env!("CARGO_PKG_VERSION"))
+}
+
+fn part_session(runtime: &Weak<Runtime>, query: WorkerQueryContext) -> Result<SessionState> {
+    let Some(runtime) = runtime.upgrade() else {
+        return exec_err!("This instance is shutting down. Retry the query.");
+    };
+    let mut builder = query.builder;
+    let mut config = builder.config().take().unwrap_or_default();
+    let state = runtime.df.ctx.state();
+    let options = config.options_mut();
+    options.execution = state.config_options().execution.clone();
+    options.optimizer = state.config_options().optimizer.clone();
+    let cpu_runtime = runtime.df.cpu_runtime().cloned();
+    let config = config
+        .with_distributed_user_codec_arc(SpicePhysicalCodec::without_ballista(Arc::clone(&runtime)))
+        .with_distributed_worker_plan_rewrite_handler(move |event: WorkerPlanRewriteEvent<'_>| {
+            Ok(WorkerPlanRewriteEventResponse::new(match &cpu_runtime {
+                Some(cpu_runtime) => Arc::new(OnCpuRuntimeExec {
+                    input: event.plan,
+                    cpu_runtime: cpu_runtime.clone(),
+                }),
+                None => event.plan,
+            }))
+        });
+    Ok(builder
+        .with_config(config)
+        .with_scalar_functions(state.scalar_functions().values().cloned().collect())
+        .with_aggregate_functions(state.aggregate_functions().values().cloned().collect())
+        .build())
+}
+
+/// Sends the part with number N to the server at position N, the one whose
+/// files it names.
+struct ToServers(Arc<[Url]>);
+
+#[async_trait]
+impl RouteTaskHandler for ToServers {
+    async fn handle(&self, event: RouteTaskEvent<'_>) -> Option<Result<RouteTaskEventResponse>> {
+        let part = event.task_key.task_number;
+        let Some(server) = self.0.get(part) else {
+            return Some(internal_err!("Part {part} of a query has no server"));
+        };
+        Some(event.dialer.dial(server.clone()).await)
+    }
+}
+
+impl WorkerResolver for ToServers {
+    fn get_urls(&self) -> Result<Vec<Url>> {
+        Ok(self.0.to_vec())
+    }
+}
+
+/// One connection to each other server, over cluster mTLS when this one has it.
+struct ServerChannels {
+    tls: Option<ClientTlsConfig>,
+    io_runtime: Handle,
+    open: Mutex<HashMap<Url, Channel>>,
+}
+
+impl ServerChannels {
+    fn to(&self, url: &Url) -> Result<Channel> {
+        let mut open = self.open.lock();
+        if let Some(channel) = open.get(url) {
+            return Ok(channel.clone());
+        }
+        let invalid = |source: tonic::transport::Error| {
+            DataFusionError::Execution(format!(
+                "The instance at '{url}' cannot take part in a query, as its address or the cluster mTLS configuration is invalid: {source}"
+            ))
+        };
+        let mut endpoint = Endpoint::from_shared(url.to_string())
+            .map_err(invalid)?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
+            .keep_alive_timeout(KEEP_ALIVE_TIMEOUT);
+        match (&self.tls, url.scheme() == "https") {
+            (Some(tls), true) => {
+                let tls = crate::staged_ingest::server_name_for(&endpoint, tls.clone());
+                endpoint = endpoint.tls_config(tls).map_err(invalid)?;
+            }
+            (None, false) => {}
+            _ => {
+                return exec_err!(
+                    "The instance at '{url}' cannot take part in a query, as only one of it and this instance uses cluster mTLS. Give every instance the same cluster mTLS configuration."
+                );
+            }
+        }
+        // The connection's tasks stay off the runtime that scans and aggregates.
+        let _io = self.io_runtime.enter();
+        let channel = endpoint.connect_lazy();
+        open.insert(url.clone(), channel.clone());
+        Ok(channel)
+    }
+}
+
+/// See [`ServerChannels`].
+struct ToServerChannels(Arc<ServerChannels>);
+
+#[async_trait]
+impl ChannelResolver for ToServerChannels {
+    async fn get_worker_client_for_url(&self, url: &Url) -> Result<Box<dyn WorkerChannel>> {
+        Ok(grpc::create_worker_client(grpc::BoxCloneSyncChannel::new(
+            self.0.to(url)?,
+        )))
+    }
+}
+
+/// A query whose plan is split over `servers`.
+struct SplitQueryExec {
+    input: Arc<dyn ExecutionPlan>,
+    servers: Arc<[Url]>,
+    link: Arc<ServerLink>,
+}
+
+impl fmt::Debug for SplitQueryExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitQueryExec")
+            .field("input", &self.input)
+            .field("servers", &self.servers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DisplayAs for SplitQueryExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SplitQueryExec: servers={}", self.servers.len())
+    }
+}
+
+impl ExecutionPlan for SplitQueryExec {
+    fn name(&self) -> &'static str {
+        "SplitQueryExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn replace_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (Some(input), true) = (children.pop(), children.is_empty()) else {
+            return internal_err!("SplitQueryExec takes one child");
+        };
+        Ok(Arc::new(Self {
+            input,
+            servers: Arc::clone(&self.servers),
+            link: Arc::clone(&self.link),
+        }))
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let Some(runtime) = self.link.runtime.upgrade() else {
+            return exec_err!("This instance is shutting down. Retry the query.");
+        };
+        let config = distributed(context.session_config().clone())?
+            .with_distributed_user_codec_arc(SpicePhysicalCodec::without_ballista(runtime))
+            .with_distributed_worker_resolver(ToServers(Arc::clone(&self.servers)))
+            .with_distributed_route_task_handler(ToServers(Arc::clone(&self.servers)))
+            .with_distributed_channel_resolver(ToServerChannels(Arc::clone(&self.link.channels)))
+            .with_distributed_local_worker_context(
+                self.link
+                    .worker
+                    .to_local_worker_context(self.link.this_server.clone()),
+            );
+        let context = TaskContext::new(
+            context.task_id(),
+            context.session_id(),
+            config,
+            context.scalar_functions().clone(),
+            context.higher_order_functions().clone(),
+            context.aggregate_functions().clone(),
+            context.window_functions().clone(),
+            context.runtime_env(),
+        );
+        self.input.execute(partition, Arc::new(context))
+    }
+}
+
+/// Runs `input` on the runtime of this server's own queries: its rows are read
+/// by the task that serves the connection, which must not scan or aggregate.
+#[derive(Debug)]
+struct OnCpuRuntimeExec {
+    input: Arc<dyn ExecutionPlan>,
+    cpu_runtime: Handle,
+}
+
+impl DisplayAs for OnCpuRuntimeExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OnCpuRuntimeExec")
+    }
+}
+
+impl ExecutionPlan for OnCpuRuntimeExec {
+    fn name(&self) -> &'static str {
+        "OnCpuRuntimeExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn replace_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (Some(input), true) = (children.pop(), children.is_empty()) else {
+            return internal_err!("OnCpuRuntimeExec takes one child");
+        };
+        Ok(Arc::new(Self {
+            input,
+            cpu_runtime: self.cpu_runtime.clone(),
+        }))
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let mut stream = RecordBatchReceiverStreamBuilder::new(self.schema(), 2);
+        let rows = stream.tx();
+        let input = Arc::clone(&self.input);
+        stream.spawn_on(
+            async move {
+                let mut input = input.execute(partition, context)?;
+                while let Some(batch) = input.next().await {
+                    let failed = batch.is_err();
+                    if rows.send(batch).await.is_err() || failed {
+                        break;
+                    }
+                }
+                Ok(())
+            },
+            &self.cpu_runtime,
+        );
+        Ok(stream.build())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that joins takes its files from the others and moves none
+    /// between them, and every server gets its part of the files.
+    #[test]
+    fn a_new_server_only_takes_files() {
+        let homes = |servers: u64| -> Vec<u64> {
+            (0..10_000u32)
+                .map(|file| {
+                    let file = XxHash3_64::oneshot(format!("{file}.vortex").as_bytes());
+                    (0..servers)
+                        .max_by_key(|server| {
+                            let url = format!("https://server-{server}:50052/");
+                            score(file, XxHash3_64::oneshot(url.as_bytes()))
+                        })
+                        .expect("there are servers")
+                })
+                .collect()
+        };
+        let (three, four) = (homes(3), homes(4));
+        for server in 0..3 {
+            let files = three.iter().filter(|home| **home == server).count();
+            assert!(
+                (3_000..3_700).contains(&files),
+                "server {server} of 3 has {files} of 10,000 files"
+            );
+        }
+        let moved: Vec<_> = three
+            .iter()
+            .zip(&four)
+            .filter(|(before, after)| before != after)
+            .collect();
+        assert!(
+            (2_200..2_800).contains(&moved.len()),
+            "{} of 10,000 files moved to the fourth server",
+            moved.len()
+        );
+        assert!(moved.iter().all(|(_, after)| **after == 3));
+    }
+}

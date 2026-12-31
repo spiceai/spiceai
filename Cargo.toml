@@ -311,6 +311,7 @@ datafusion-common = "56.1.0"
 datafusion-common-runtime = "56.1.0"
 datafusion-datasource = "56.1.0"
 datafusion-datasource-csv = "56.1.0"
+datafusion-distributed = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "f20232f5a3ce0ccd724366339ef2466f87e94245" } # 6.0.0
 datafusion-execution = "56.1.0"
 datafusion-expr = "56.1.0"
 datafusion-federation = { git = "https://github.com/spiceai/datafusion-federation.git", rev = "f1e0272ca9dd032dc2f2d4b43430afa4d5691832", features = ["sql"] } # branch: spiceai-56

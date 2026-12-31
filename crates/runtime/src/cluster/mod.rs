@@ -667,6 +667,7 @@ mod scheduler_grpc;
 pub(crate) mod scheduler_registry;
 mod servers;
 mod service;
+pub(crate) mod split_query;
 
 use crate::cluster::partition::service::PartitionService;
 pub use accelerated_partition_provider::AcceleratedPartitionProvider;
