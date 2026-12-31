@@ -135,7 +135,7 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
             .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
         append(&catalog, &table, 0..100, 0, true).await;
         for v in 2..9 {
-            if v == 5 {
+            if v == 6 {
                 // Newer than what a bake takes, so it does not keep the bake from pruning.
                 append(&catalog, &table, 0..10, 1, false).await;
             }
