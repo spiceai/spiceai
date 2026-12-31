@@ -220,6 +220,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.prepare_scan_view_for_reads().await;
     }
 
+    fn retire_scan_views(&self) {
+        self.0.retire_scan_views();
+    }
+
     fn publication_slot(&self) -> Arc<data_publication_api::PublicationSlot> {
         Arc::clone(self.0.publication_slot())
     }
