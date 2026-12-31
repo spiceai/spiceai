@@ -14,8 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Bakes and merges that run while an update is staged, after a later write
-//! published (#18647).
+//! A bake that runs while an update is staged, after a later write published (#18647).
 
 #![allow(clippy::expect_used)]
 
@@ -34,14 +33,10 @@ use datafusion_table_providers::util::{
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinHandle;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Pass {
-    Bake,
-    SizeTier,
-}
 
 struct Upserts {
     table: Arc<CayenneTableProvider>,
@@ -49,8 +44,13 @@ struct Upserts {
 }
 
 impl Upserts {
-    /// 2,400 keys, then eight updates that each replace 300 of them.
     async fn load(fixture: &TestFixture) -> TestResult<Self> {
+        Self::load_with(fixture, false).await
+    }
+
+    /// 2,400 keys, three more stored inline if `inline_rows`, then eight updates that
+    /// each replace 300 of the first.
+    async fn load_with(fixture: &TestFixture, inline_rows: bool) -> TestResult<Self> {
         let never = 1_000_000;
         let options = CreateTableOptions {
             table_name: "t".to_string(),
@@ -89,6 +89,9 @@ impl Upserts {
             expected: BTreeMap::new(),
         };
         upserts.write(0..2400, 0).await?;
+        if inline_rows {
+            upserts.write(2400..2403, 0).await?;
+        }
         for i in 0..8 {
             upserts.write(i * 300..(i + 1) * 300, 1).await?;
         }
@@ -120,12 +123,9 @@ impl Upserts {
         Ok(())
     }
 
-    async fn run(&self, pass: Pass) -> TestResult<bool> {
-        self.table.flush_pending_maintenance().await?;
-        Ok(match pass {
-            Pass::Bake => self.table.bake_seq_prefix_protected_snapshots().await?,
-            Pass::SizeTier => self.table.compact_protected_snapshots_subset(64).await?,
-        })
+    fn bake(&self) -> JoinHandle<cayenne::provider::Result<bool>> {
+        let table = Arc::clone(&self.table);
+        tokio::spawn(async move { table.bake_seq_prefix_protected_snapshots().await })
     }
 
     async fn assert_rows(&self) -> TestResult {
@@ -145,28 +145,26 @@ impl Upserts {
             rows.extend(column(0).into_iter().zip(column(1)));
         }
         let expected: Vec<_> = self.expected.clone().into_iter().collect();
-        assert_eq!(rows.len(), expected.len(), "rows");
-        assert_eq!(rows, expected);
+        if rows != expected {
+            return Err(format!("{} rows for {} keys", rows.len(), expected.len()).into());
+        }
         Ok(())
     }
 }
 
 /// `later`: the keys of the write that publishes first, inline when they are few.
-async fn overtaken(fixture: TestFixture, pass: Pass, later: Range<i64>) -> TestResult {
+async fn overtaken(fixture: TestFixture, later: Range<i64>, in_order: bool) -> TestResult {
     let mut upserts = Upserts::load(&fixture).await?;
     let staged = upserts.stage(300..600, 2).await?;
-    upserts.write(later, 3).await?;
-    assert!(upserts.run(pass).await?, "{pass:?} merges");
-    staged.finish().await?;
-    upserts.assert_rows().await
-}
-
-/// Control: the staged update publishes before the later write.
-async fn in_order(fixture: TestFixture, pass: Pass) -> TestResult {
-    let mut upserts = Upserts::load(&fixture).await?;
-    upserts.stage(300..600, 2).await?.finish().await?;
-    upserts.write(605..606, 3).await?;
-    assert!(upserts.run(pass).await?, "{pass:?} merges");
+    if in_order {
+        staged.finish().await?;
+        upserts.write(later, 3).await?;
+        assert!(upserts.bake().await??);
+    } else {
+        upserts.write(later, 3).await?;
+        assert!(upserts.bake().await??);
+        staged.finish().await?;
+    }
     upserts.assert_rows().await
 }
 
@@ -182,7 +180,7 @@ async fn never_without_a_staged_update(fixture: TestFixture) -> TestResult {
             staged.pop_front().expect("one").finish().await?;
         }
         if round % 4 == 3 {
-            baked += i32::from(upserts.run(Pass::Bake).await?);
+            baked += i32::from(upserts.bake().await??);
         }
     }
     assert_eq!(baked, 6, "every bake merges");
@@ -192,49 +190,97 @@ async fn never_without_a_staged_update(fixture: TestFixture) -> TestResult {
     upserts.assert_rows().await
 }
 
-#[test]
-fn a_bake_beside_an_update_overtaken_by_an_inline_write() -> Result<(), String> {
-    common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| {
-        overtaken(fixture, Pass::Bake, 605..606)
-    })
+/// 150 tables, each with one bake beside a random order of overlapping updates.
+/// Staged updates publish oldest first; the other writes publish at once, so they
+/// can overtake a staged one.
+async fn random_orders(_: TestFixture) -> TestResult {
+    let (mut wrong, mut baked, tables) = (Vec::new(), 0, 150_u64);
+    for seed in 0..tables {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut rand = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            i64::try_from(x % n).expect("small")
+        };
+        let fixture = TestFixture::new(BackendType::ObjectNative).await?;
+        let mut upserts = Upserts::load_with(&fixture, true).await?;
+        let mut staged = VecDeque::new();
+        let bake_at = rand(12);
+        let mut running = None;
+        for step in 0..12 {
+            if step == bake_at {
+                running = Some(upserts.bake());
+            }
+            let value = 10 + step;
+            match rand(4) {
+                0 => upserts.write(600 + rand(100)..800, value).await?,
+                1 => {
+                    let one = rand(2400);
+                    upserts.write(one..one + 1, value).await?;
+                }
+                _ => {
+                    // One in three replaces an inline row too.
+                    let first = if rand(3) == 0 { 2101 } else { rand(2000) };
+                    staged.push_back(upserts.stage(first..first + 301, value).await?);
+                }
+            }
+            // The bake ends, or waits for a staged write, before the next step.
+            if let Some(running) = &running {
+                for _ in 0..60 {
+                    if running.is_finished() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            if staged.len() > 2 {
+                staged.pop_front().expect("one").finish().await?;
+            }
+        }
+        for write in staged {
+            write.finish().await?;
+        }
+        baked += i32::from(running.expect("a bake").await??);
+        if let Err(error) = upserts.assert_rows().await {
+            wrong.push(format!("seed {seed}: {error}"));
+        }
+    }
+    println!(
+        "{} of {tables} tables wrong, {baked} baked: {wrong:?}",
+        wrong.len()
+    );
+    assert_eq!(baked, 150, "every bake runs");
+    assert!(
+        wrong.is_empty(),
+        "{} of {tables} tables are wrong: {wrong:?}",
+        wrong.len()
+    );
+    Ok(())
 }
 
 #[test]
-fn a_bake_beside_an_update_overtaken_by_a_write_of_files() -> Result<(), String> {
-    common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| {
-        overtaken(fixture, Pass::Bake, 600..900)
-    })
+fn random_orders_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, random_orders)
 }
 
 #[test]
-fn a_size_tier_merge_beside_an_update_overtaken_by_an_inline_write() -> Result<(), String> {
-    common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| {
-        overtaken(fixture, Pass::SizeTier, 605..606)
-    })
+fn overtaken_by_a_small_inline_write_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, |f| overtaken(f, 605..606, false))
 }
 
 #[test]
-fn a_size_tier_merge_beside_an_update_overtaken_by_a_write_of_files() -> Result<(), String> {
-    common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| {
-        overtaken(fixture, Pass::SizeTier, 600..900)
-    })
+fn overtaken_by_a_large_write_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, |f| overtaken(f, 600..900, false))
+}
+
+/// Control: the staged update publishes before the later write and the bake.
+#[test]
+fn in_order_control_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, |f| overtaken(f, 605..606, true))
 }
 
 #[test]
-fn a_bake_after_updates_that_publish_in_order() -> Result<(), String> {
-    common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| {
-        in_order(fixture, Pass::Bake)
-    })
-}
-
-#[test]
-fn a_size_tier_merge_after_updates_that_publish_in_order() -> Result<(), String> {
-    common::run_with_backend_blocking(BackendType::ObjectNative, |fixture| {
-        in_order(fixture, Pass::SizeTier)
-    })
-}
-
-#[test]
-fn bakes_merge_under_a_steady_stream_of_staged_updates() -> Result<(), String> {
+fn a_steady_stream_of_staged_updates_object_native() -> Result<(), String> {
     common::run_with_backend_blocking(BackendType::ObjectNative, never_without_a_staged_update)
 }

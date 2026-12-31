@@ -29179,11 +29179,9 @@ impl CayenneTableProvider {
 
         #[cfg(test)]
         assert!(self.write_lock.try_lock().is_err(), "EXP: staged without write_lock");
-        // Before any later write can publish: the caller holds `write_lock`. A write
-        // whose catalog commit is not deferred is on the SQLite metastore.
-        let staged_key_delete = delete_sequence
-            .filter(|_| defer_catalog_commit)
-            .map(|sequence| self.staged_key_deletes.hold(sequence));
+        // Before any later write can publish: the caller holds `write_lock`.
+        let mut staged_key_delete =
+            delete_sequence.map(|sequence| self.staged_key_deletes.hold(sequence));
 
         let position_sequence = delete_sequence.unwrap_or(snapshot_sequence);
         let (mut delete_files, position_deletions) = self
@@ -29365,6 +29363,10 @@ impl CayenneTableProvider {
                 delete_sequence.unwrap_or(snapshot_sequence),
                 false,
             );
+        }
+
+        if !defer_catalog_commit && let Some(staged) = &mut staged_key_delete {
+            staged.hold_until_publish();
         }
 
         Ok(PreparedOnConflictDeletionPublish {

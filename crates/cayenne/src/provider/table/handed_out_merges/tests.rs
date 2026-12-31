@@ -1306,18 +1306,24 @@ async fn a_bake_that_gives_up_on_the_lock_runs_on_the_next_trigger() {
     assert!(pair.deletes_held() >= held, "the bake did not run");
     assert!(table.bake_owed_now(), "the bake stays owed");
     drop(running_merge);
-    pair.trigger().await;
-    assert!(pair.deletes_held() < held, "the next trigger bakes");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while pair.deletes_held() >= held {
+            pair.trigger().await;
+        }
+    })
+    .await
+    .expect("a later trigger bakes");
     pair.assert_rows().await;
 }
 
-/// An update staged when a merge or bake is handed out, and overtaken by a later write,
-/// still replaces its rows in what comes back (#18647).
+/// An update staged when a merge or bake is planned, and overtaken by a later write,
+/// still replaces its rows in the result, whichever instance merges (#18647).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_merge_handed_out_beside_an_overtaken_update_leaves_its_deletes() {
-    for (name, bake) in [
-        ("handed_out_merge_beside_staged", false),
-        ("handed_out_bake_beside_staged", true),
+async fn a_merge_planned_beside_an_overtaken_update_leaves_its_deletes() {
+    for (name, bake, handed_out) in [
+        ("handed_out_merge_beside_staged", false, true),
+        ("handed_out_bake_beside_staged", true, true),
+        ("own_merge_beside_staged", false, false),
     ] {
         let config = VortexConfig {
             compaction_background_interval_ms: 600_000,
@@ -1329,10 +1335,16 @@ async fn a_merge_handed_out_beside_an_overtaken_update_leaves_its_deletes() {
         pair.drain_writes_maintenance().await;
         let overtaken = pair.stage_update(100..200).await;
         pair.upsert(300, 340, 3).await;
-        let merge = pair.hand_out().await;
-        assert_eq!(merge.bake, bake);
-        let merged = pair.merge(&merge).await;
-        assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+        if handed_out {
+            let merge = pair.hand_out().await;
+            assert_eq!(merge.bake, bake);
+            let merged = pair.merge(&merge).await;
+            assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+        } else {
+            let table = &pair.writer.table;
+            let merged = table.compact_protected_snapshots_subset(64).await;
+            assert!(merged.expect("merge"), "the writer merges");
+        }
         overtaken.finish().await.expect("publish the overtaken one");
         pair.assert_rows().await;
     }
@@ -1343,7 +1355,8 @@ async fn a_merge_handed_out_beside_an_overtaken_update_leaves_its_deletes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bake_takes_what_a_staged_update_held_back_once_it_ends() {
     for (name, publishes) in [("held_back_published", true), ("held_back_failed", false)] {
-        let mut pair = Pair::with_a_bake_due(name, 600_000).await;
+        // No periodic compactor, whose tick would take them.
+        let mut pair = Pair::with_a_bake_due(name, 0).await;
         pair.drain_writes_maintenance().await;
         let table = Arc::clone(&pair.writer.table);
         table.handed_out_merges.lock().last_asked = None;

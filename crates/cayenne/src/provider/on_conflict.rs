@@ -99,6 +99,11 @@ pub(crate) struct StagedKeyDelete {
 }
 
 impl StagedKeyDelete {
+    /// Keeps the sequence should this drop: its catalog commit may have landed.
+    pub(crate) fn hold_until_publish(&mut self) {
+        self.may_have_committed = true;
+    }
+
     fn published(mut self) {
         self.may_have_committed = false;
     }
@@ -239,7 +244,7 @@ impl PreparedOnConflictDeletionPublish {
 
     fn hold_staged_key_delete_until_publish(&mut self) {
         if let Some(staged) = &mut self.staged_key_delete {
-            staged.may_have_committed = true;
+            staged.hold_until_publish();
         }
     }
 
