@@ -96,7 +96,7 @@ async fn pk_runtime(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some(engine.to_string()),
-        mode: spicepod::acceleration::Mode::File,
+        mode: Some(spicepod::acceleration::Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         params: Some(Params::from_string_map(params)),
         primary_key: Some("id".to_string()),

@@ -1,0 +1,181 @@
+name: huggingface-globs
+duration: 5s
+description: >
+  A glob in an `hf://` location reads exactly the files DuckDB and `HfFileSystem`
+  read for it, since the docs say a path copied from either works unchanged: `*`
+  stays within one folder, `**` spans folders, and a Hive-style folder such as
+  `lang=en` is matched like any other. Each row names its own file. The expected
+  rows are what DuckDB 2.0.1's `glob()` and fsspec's matcher list over the same
+  seven files. A glob that selects no file says how to reach the subfolders.
+
+sources:
+  hub: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: huggingface-globs
+  datasets:
+    - from: hf://datasets/o/tree/data/*.jsonl
+      name: one_folder
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: hf://datasets/o/tree/data/**/*.jsonl
+      name: any_depth
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: hf://datasets/o/tree/data/*/*.jsonl
+      name: subfolder
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: hf://datasets/o/tree/*.jsonl
+      name: root_only
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: hf://datasets/o/tree/data/lang=*/x.jsonl
+      name: hive
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: hf://datasets/o/tree/data/*/x.jsonl
+      name: hive_any
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: hf://datasets/o/tree/lang=*/*.jsonl
+      name: nothing
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+    - from: hf://datasets/o/tree/data/*.jsonl
+      name: accelerated
+      params: { hf_endpoint: '${sources.hub.url}', hf_token: hf_test }
+      acceleration: { enabled: true }
+
+steps:
+  - source-exec:
+      hub:
+        - |
+          path: /api/datasets/o/tree/revision/main
+          headers: { content-type: application/json }
+          body: '{"sha": "1111111111111111111111111111111111111111", "lastModified": "2026-01-01T00:00:00.000Z"}'
+        - |
+          path: /api/datasets/o/tree/revision/1111111111111111111111111111111111111111
+          headers: { content-type: application/json }
+          body: '{"sha": "1111111111111111111111111111111111111111", "lastModified": "2026-01-01T00:00:00.000Z"}'
+        - |
+          path: /api/datasets/o/tree/tree/1111111111111111111111111111111111111111
+          headers: { content-type: application/json }
+          body: '[{"type":"file","path":"top.jsonl","size":30,"oid":"0000000000000000000000000000000000000002"},{"type":"file","path":"data/a.jsonl","size":33,"oid":"0000000000000000000000000000000000000003"},{"type":"file","path":"data/b.jsonl","size":33,"oid":"0000000000000000000000000000000000000004"},{"type":"file","path":"data/old/c.jsonl","size":37,"oid":"0000000000000000000000000000000000000005"},{"type":"file","path":"data/old/deep/d.jsonl","size":42,"oid":"0000000000000000000000000000000000000006"},{"type":"file","path":"data/lang=en/x.jsonl","size":41,"oid":"0000000000000000000000000000000000000007"},{"type":"file","path":"data/lang=fr/x.jsonl","size":41,"oid":"0000000000000000000000000000000000000008"}]'
+        - |
+          path: /api/datasets/o/tree/tree/1111111111111111111111111111111111111111/data
+          headers: { content-type: application/json }
+          body: '[{"type":"file","path":"data/a.jsonl","size":33,"oid":"0000000000000000000000000000000000000003"},{"type":"file","path":"data/b.jsonl","size":33,"oid":"0000000000000000000000000000000000000004"},{"type":"file","path":"data/old/c.jsonl","size":37,"oid":"0000000000000000000000000000000000000005"},{"type":"file","path":"data/old/deep/d.jsonl","size":42,"oid":"0000000000000000000000000000000000000006"},{"type":"file","path":"data/lang=en/x.jsonl","size":41,"oid":"0000000000000000000000000000000000000007"},{"type":"file","path":"data/lang=fr/x.jsonl","size":41,"oid":"0000000000000000000000000000000000000008"}]'
+        - |
+          path: /api/datasets/o/tree/paths-info/1111111111111111111111111111111111111111
+          method: POST
+          headers: { content-type: application/json }
+          body: '[{"type":"file","path":"top.jsonl","size":30,"oid":"0000000000000000000000000000000000000002"},{"type":"file","path":"data/a.jsonl","size":33,"oid":"0000000000000000000000000000000000000003"},{"type":"file","path":"data/b.jsonl","size":33,"oid":"0000000000000000000000000000000000000004"},{"type":"file","path":"data/old/c.jsonl","size":37,"oid":"0000000000000000000000000000000000000005"},{"type":"file","path":"data/old/deep/d.jsonl","size":42,"oid":"0000000000000000000000000000000000000006"},{"type":"file","path":"data/lang=en/x.jsonl","size":41,"oid":"0000000000000000000000000000000000000007"},{"type":"file","path":"data/lang=fr/x.jsonl","size":41,"oid":"0000000000000000000000000000000000000008"}]'
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/top.jsonl
+          body: "{\"id\": 1, \"src\": \"top.jsonl\"}\n"
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/top.jsonl
+          status: 206
+          headers-match: { range: bytes=0-0 }
+          headers: { content-range: bytes 0-0/30 }
+          body: '{'
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/a.jsonl
+          body: "{\"id\": 2, \"src\": \"data/a.jsonl\"}\n"
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/a.jsonl
+          status: 206
+          headers-match: { range: bytes=0-0 }
+          headers: { content-range: bytes 0-0/33 }
+          body: '{'
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/b.jsonl
+          body: "{\"id\": 3, \"src\": \"data/b.jsonl\"}\n"
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/b.jsonl
+          status: 206
+          headers-match: { range: bytes=0-0 }
+          headers: { content-range: bytes 0-0/33 }
+          body: '{'
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/old/c.jsonl
+          body: "{\"id\": 4, \"src\": \"data/old/c.jsonl\"}\n"
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/old/c.jsonl
+          status: 206
+          headers-match: { range: bytes=0-0 }
+          headers: { content-range: bytes 0-0/37 }
+          body: '{'
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/old/deep/d.jsonl
+          body: "{\"id\": 5, \"src\": \"data/old/deep/d.jsonl\"}\n"
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/old/deep/d.jsonl
+          status: 206
+          headers-match: { range: bytes=0-0 }
+          headers: { content-range: bytes 0-0/42 }
+          body: '{'
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/lang=en/x.jsonl
+          body: "{\"id\": 6, \"src\": \"data/lang=en/x.jsonl\"}\n"
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/lang=en/x.jsonl
+          status: 206
+          headers-match: { range: bytes=0-0 }
+          headers: { content-range: bytes 0-0/41 }
+          body: '{'
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/lang=fr/x.jsonl
+          body: "{\"id\": 7, \"src\": \"data/lang=fr/x.jsonl\"}\n"
+        - |
+          path: /datasets/o/tree/resolve/1111111111111111111111111111111111111111/data/lang=fr/x.jsonl
+          status: 206
+          headers-match: { range: bytes=0-0 }
+          headers: { content-range: bytes 0-0/41 }
+          body: '{'
+  - start: { ready: false }
+  - query: SELECT id, src FROM one_folder ORDER BY id
+    eventually: 15s
+    expect:
+      rows:
+        - ['2', data/a.jsonl]
+        - ['3', data/b.jsonl]
+  - query: SELECT id, src FROM any_depth ORDER BY id
+    eventually: 15s
+    expect:
+      rows:
+        - ['2', data/a.jsonl]
+        - ['3', data/b.jsonl]
+        - ['4', data/old/c.jsonl]
+        - ['5', data/old/deep/d.jsonl]
+        - ['6', data/lang=en/x.jsonl]
+        - ['7', data/lang=fr/x.jsonl]
+  - query: SELECT id, src FROM subfolder ORDER BY id
+    eventually: 15s
+    expect:
+      rows:
+        - ['4', data/old/c.jsonl]
+        - ['6', data/lang=en/x.jsonl]
+        - ['7', data/lang=fr/x.jsonl]
+  - query: SELECT id, src FROM root_only ORDER BY id
+    eventually: 15s
+    expect:
+      rows:
+        - ['1', top.jsonl]
+  - query: SELECT id, src FROM hive ORDER BY id
+    eventually: 15s
+    expect:
+      rows:
+        - ['6', data/lang=en/x.jsonl]
+        - ['7', data/lang=fr/x.jsonl]
+  - query: SELECT id, src FROM hive_any ORDER BY id
+    eventually: 15s
+    expect:
+      rows:
+        - ['6', data/lang=en/x.jsonl]
+        - ['7', data/lang=fr/x.jsonl]
+  - query: SELECT id, src FROM accelerated ORDER BY id
+    eventually: 15s
+    expect:
+      rows:
+        - ['2', data/a.jsonl]
+        - ['3', data/b.jsonl]
+  - assert-log:
+      contains:
+        - "No data files match 'lang=\\*/\\*\\.jsonl' in dataset 'o/tree' at commit 1{40}\\. Check the path in `from`\\. '\\*' matches within one folder; to read subfolders too, use 'lang=\\*/\\*\\*/\\*\\.jsonl'\\."

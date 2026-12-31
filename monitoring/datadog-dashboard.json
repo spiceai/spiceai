@@ -3510,6 +3510,130 @@
       }
     },
     {
+      "id": 15,
+      "definition": {
+        "title": "📚 Catalogs",
+        "background_color": "vivid_blue",
+        "show_title": true,
+        "type": "group",
+        "layout_type": "ordered",
+        "widgets": [
+          {
+            "id": 1501,
+            "definition": {
+              "title": "Catalog Load State (0 Initializing, 1 Ready, 2 Disabled, 3 Error)",
+              "title_size": "16",
+              "title_align": "left",
+              "type": "toplist",
+              "requests": [
+                {
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "query1",
+                      "query": "max:spiceai.catalog_load_state{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {catalog,service_instance_id}",
+                      "aggregator": "last"
+                    }
+                  ],
+                  "response_format": "scalar",
+                  "formulas": [
+                    {
+                      "formula": "query1"
+                    }
+                  ],
+                  "conditional_formats": [
+                    {
+                      "comparator": "=",
+                      "value": 3,
+                      "palette": "white_on_red"
+                    },
+                    {
+                      "comparator": "=",
+                      "value": 1,
+                      "palette": "white_on_green"
+                    }
+                  ],
+                  "sort": {
+                    "count": 50,
+                    "order_by": [
+                      {
+                        "type": "formula",
+                        "index": 0,
+                        "order": "desc"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "time": {
+                "live_span": "5m"
+              }
+            },
+            "layout": {
+              "x": 0,
+              "y": 0,
+              "width": 6,
+              "height": 3
+            }
+          },
+          {
+            "id": 1502,
+            "definition": {
+              "title": "Catalog Load Errors",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "sum",
+                "value"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "formula": "query1"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "query1",
+                      "query": "sum:spiceai.catalog_load_errors.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {service_instance_id}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "warm",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                }
+              ],
+              "yaxis": {
+                "include_zero": true,
+                "scale": "linear"
+              }
+            },
+            "layout": {
+              "x": 6,
+              "y": 0,
+              "width": 6,
+              "height": 3
+            }
+          }
+        ]
+      },
+      "layout": {
+        "x": 0,
+        "y": 60,
+        "width": 12,
+        "height": 4
+      }
+    },
+    {
       "id": 11,
       "definition": {
         "title": "⚙️ Runtime Resources",
@@ -3985,7 +4109,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 60,
+        "y": 64,
         "width": 12,
         "height": 9
       }
@@ -4498,7 +4622,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 69,
+        "y": 73,
         "width": 12,
         "height": 1
       }

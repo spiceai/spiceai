@@ -289,7 +289,7 @@ fn dataset(port: usize, table: &str, name: &str, kind: Kind, dir: &Path) -> Data
         Kind::Federated => None,
         Kind::CayenneMemory => Some(Acceleration {
             engine: Some("cayenne".to_string()),
-            mode: Mode::Memory,
+            mode: Some(Mode::Memory),
             ..full
         }),
         Kind::CayenneFile | Kind::CayenneVortex | Kind::CayennePartitioned => {
@@ -316,7 +316,7 @@ fn dataset(port: usize, table: &str, name: &str, kind: Kind, dir: &Path) -> Data
             };
             Some(Acceleration {
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 params: Some(Params::from_string_map(params)),
                 partition_by,
                 ..full

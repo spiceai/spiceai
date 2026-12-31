@@ -686,6 +686,17 @@ pub async fn cayenne_refuses_work_until_reload(table_provider: &Arc<dyn TablePro
         .any(|store| store.refuses_work_until_reload())
 }
 
+/// Whether any Cayenne instance `table_provider` serves from opened before
+/// this instance last became the writer of its shared location, and so
+/// refuses every write until it is opened again
+/// ([`AcceleratedStore::opened_before_takeover`]).
+pub async fn cayenne_opened_before_takeover(table_provider: &Arc<dyn TableProvider>) -> bool {
+    cayenne_instances(table_provider)
+        .await
+        .iter()
+        .any(|store| store.opened_before_takeover())
+}
+
 /// Ask every Cayenne instance `table_provider` serves from to have its
 /// dataset reloaded from what its catalog committed, after a change it could
 /// not store stopped the change stream
@@ -1690,7 +1701,7 @@ mod tests {
             async fn scan(
                 &self,
                 _state: &dyn Session,
-                _projection: Option<&Vec<usize>>,
+                _projection: Option<&[usize]>,
                 _filters: &[Expr],
                 _limit: Option<usize>,
             ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {

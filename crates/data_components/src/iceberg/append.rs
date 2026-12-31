@@ -758,12 +758,12 @@ fn bound_nanos(bound: &Datum, format: &TimestampFormat) -> Option<u128> {
         (
             PrimitiveType::Long,
             PrimitiveLiteral::Long(value),
-            TimestampFormat::UnixTimestamp { scale },
+            TimestampFormat::UnixTimestamp { scale, .. },
         ) => scaled(*value, *scale),
         (
             PrimitiveType::Int,
             PrimitiveLiteral::Int(value),
-            TimestampFormat::UnixTimestamp { scale },
+            TimestampFormat::UnixTimestamp { scale, .. },
         ) => scaled(i64::from(*value), *scale),
         _ => None,
     }
@@ -797,7 +797,7 @@ impl AddedFilesProvider {
         self.files.iter().map(|f| f.entry.record_count()).sum()
     }
 
-    fn scan_tasks(&self, projection: Option<&Vec<usize>>) -> DFResult<Vec<FileScanTask>> {
+    fn scan_tasks(&self, projection: Option<&[usize]>) -> DFResult<Vec<FileScanTask>> {
         let iceberg_schema = Arc::clone(self.table.metadata().current_schema());
         let names: Vec<&str> = match projection {
             Some(indices) => indices
@@ -872,7 +872,7 @@ impl TableProvider for AddedFilesProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -1046,9 +1046,16 @@ mod tests {
 
     const UNIX_SECONDS: TimestampFormat = TimestampFormat::UnixTimestamp {
         scale: 1_000_000_000,
+        data_type: arrow::datatypes::DataType::Int64,
     };
-    const UNIX_MILLIS: TimestampFormat = TimestampFormat::UnixTimestamp { scale: 1_000_000 };
-    const UNIX_NANOS: TimestampFormat = TimestampFormat::UnixTimestamp { scale: 1 };
+    const UNIX_MILLIS: TimestampFormat = TimestampFormat::UnixTimestamp {
+        scale: 1_000_000,
+        data_type: arrow::datatypes::DataType::Int64,
+    };
+    const UNIX_NANOS: TimestampFormat = TimestampFormat::UnixTimestamp {
+        scale: 1,
+        data_type: arrow::datatypes::DataType::Int64,
+    };
 
     /// `SELECT id FROM <provider> ORDER BY id`.
     async fn ids_read_by(provider: Arc<dyn TableProvider>) -> Vec<i64> {

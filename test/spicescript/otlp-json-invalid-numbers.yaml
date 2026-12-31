@@ -1,0 +1,62 @@
+# A number in OTLP/JSON that is not a valid value of its field (`asInt` "abc",
+# "1.5" or 9223372036854775808, `asDouble` "x") fails the request with a 400
+# and stores no data point, so the sender never believes it stored a value
+# that the store holds as NULL.
+name: otlp-json-invalid-numbers
+duration: 12s
+description: >
+  A data point whose `asInt` or `asDouble` is not a valid number is refused (a
+  400, or a partial success that counts it as rejected), and stores no row;
+  the valid point beside it is stored.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-json-invalid-numbers
+  datasets:
+    - from: sink:otel_metrics
+      name: otel_metrics
+      access: read_write
+      params: { otlp_metrics: all }
+      time_column: time_unix_nano
+      time_format: unix_nanos
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)' }
+
+steps:
+  - start: {}
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"good","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"5"}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT metric_name, value_int FROM otel_metrics ORDER BY metric_name
+    expect: { rows: [[good, '5']] }
+    eventually: 30s
+  # Each invalid point is refused, or counted as rejected in a partial success.
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"bad_text","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000001","asInt":"abc"}]}}]}]}]}'
+    expect: { status: 400 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"bad_float_text","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000002","asInt":"1.5"}]}}]}]}]}'
+    expect: { status: 400 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"bad_overflow","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000003","asInt":"9223372036854775808"}]}}]}]}]}'
+    expect: { status: 400 }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"bad_double","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000004","asDouble":"x"}]}}]}]}]}'
+    expect: { status: 400 }
+  - query: SELECT count(*) AS n FROM otel_metrics WHERE value_int IS NULL AND value_double IS NULL
+    expect: { rows: [['0']] }

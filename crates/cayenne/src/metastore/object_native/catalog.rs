@@ -122,10 +122,6 @@ impl MetadataCatalog for ObjectNativeCatalog {
         let name = options.table_name.clone();
         let id = {
             let _ddl = self.ddl.lock().await;
-            if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
-                // A create that names a folder whose deletion is pending keeps it.
-                self.dropping.lock().remove(&folder);
-            }
             self.create_dataset(options).await?
         };
         self.settle_writer(&name).await;
@@ -184,6 +180,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).commit_pending_for(table_id).await
+    }
+
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .commit_pending_for_joining(table_id, join_for)
+            .await
     }
 
     async fn settle_changes(&self) -> CatalogResult<()> {
@@ -274,6 +280,11 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
         self.for_table(table_id).unsketched_files(table_id).await
+    }
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .row_count_misses_rows(table_id)
+            .await
     }
     async fn get_snapshot_file_statistics(
         &self,
@@ -430,6 +441,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .remove_delete_files(table_id, delete_file_ids)
             .await
     }
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .replace_key_delete_files(table_id, replaced_ids, replacement)
+            .await
+    }
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).clear_delete_files(table_id).await
     }
@@ -528,6 +549,18 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .commit_compaction(table_id, replaced_snapshot_id, new_snapshot_id)
             .await
     }
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .commit_replace_files(table_id, snapshot_id, inputs, applied_deletes, outputs)
+            .await
+    }
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,
@@ -537,6 +570,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<crate::catalog::StatisticsCommit<'_>>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_compaction_fenced(
@@ -547,6 +581,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 protected_snapshot_ids_to_clear,
                 read_files,
                 manifest,
+                table_statistics,
             )
             .await
     }
@@ -591,6 +626,14 @@ impl MetadataCatalog for ObjectNativeCatalog {
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
         self.for_table(&partition.table_id)
             .add_partition(partition)
+            .await
+    }
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<crate::catalog::StagedTableStatistics> {
+        self.for_table(&stats.table_id)
+            .stage_table_statistics(stats)
             .await
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {

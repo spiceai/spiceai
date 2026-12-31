@@ -1,0 +1,161 @@
+name: results-cache-write-invalidation
+duration: 40s
+tags: [long]
+description: >
+  A write through Spice (`INSERT`, `UPDATE` and `DELETE` over `/v1/sql`) to a
+  writable Cayenne table is seen by the next read of any query that reads it,
+  whatever its cache key: the cached answer of a count, a point read, a view
+  over the table, a join with it and an aggregate is a miss after the write,
+  holds the write, and is a hit again after that; a query of another table
+  keeps its entry. A `no-cache` read after a write does not store an answer
+  older than the write. Keyed by the plan, by the SQL text and by a client key.
+
+variants:
+  plan-key: {}
+  sql-key: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: sql } } } } }
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-write-invalidation
+  runtime:
+    caching:
+      sql_results: { enabled: true, item_ttl: 10m }
+  datasets:
+    - from: 'file://${sources.lake.path}/w/'
+      name: w
+      params: { file_format: parquet }
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full, write_mode: acceleration }
+    - from: 'file://${sources.lake.path}/other/'
+      name: other
+      params: { file_format: parquet }
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+  views:
+    - name: wv
+      sql: SELECT id, v FROM w WHERE id < 1000
+
+steps:
+  - generate:
+      lake:
+        table: w
+        rows: 5
+        seed: 1
+        format: parquet
+        columns: [{ name: id, sequence: 1 }, { name: v, choice: [x] }]
+  - generate:
+      lake:
+        table: other
+        rows: 3
+        seed: 2
+        format: parquet
+        columns: [{ name: id, sequence: 1 }, { name: v, choice: [o] }]
+  - start: { ready-timeout: 120s }
+
+  # --- plain requests ---
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM wv" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w JOIN other ON w.id = other.id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":3" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v, count(*) AS n FROM w GROUP BY v ORDER BY v" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM other" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":3" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "[]" }
+  - http: { method: POST, path: /v1/sql, body: "INSERT INTO w VALUES (100, 'y')" }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":6" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"n\":6" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM wv" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":6" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v, count(*) AS n FROM w GROUP BY v ORDER BY v" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM other" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"n\":3" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"v\":\"y" }
+  - http: { method: POST, path: /v1/sql, body: "UPDATE w SET v = 'u' WHERE id = 100" }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"v\":\"u\"" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"v\":\"u\"" }
+  - http: { method: POST, path: /v1/sql, body: "DELETE FROM w WHERE id = 100" }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "[]" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM wv" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w JOIN other ON w.id = other.id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":3" }
+
+  # --- client requests ---
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM wv", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w JOIN other ON w.id = other.id", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":3" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v, count(*) AS n FROM w GROUP BY v ORDER BY v", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM other", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":3" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "[]" }
+  - http: { method: POST, path: /v1/sql, body: "INSERT INTO w VALUES (100, 'y2')" }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":6" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"n\":6" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM wv", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":6" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v, count(*) AS n FROM w GROUP BY v ORDER BY v", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM other", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"n\":3" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"v\":\"y" }
+  - http: { method: POST, path: /v1/sql, body: "UPDATE w SET v = 'u' WHERE id = 100" }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"v\":\"u\"" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"v\":\"u\"" }
+  - http: { method: POST, path: /v1/sql, body: "DELETE FROM w WHERE id = 100" }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT v FROM w WHERE id = 100", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "[]" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM wv", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":5" }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w JOIN other ON w.id = other.id", headers: { Spice-Cache-Key: wk } }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: "\"n\":3" }
+
+  # A no-cache read after a write stores the answer that includes the write.
+  - http: { method: POST, path: /v1/sql, body: "INSERT INTO w VALUES (300, 'z')" }
+    expect: { status: 200 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w", headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS }, body-contains: '"n":6' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM w" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":6' }
+  - assert-log: { lacks: [panicked] }

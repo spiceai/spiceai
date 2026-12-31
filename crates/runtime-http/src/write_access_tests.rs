@@ -51,6 +51,7 @@ fn write_routes() -> Vec<(Method, &'static str, bool)> {
         (Method::POST, "/v1/metrics", false),
         (Method::POST, "/v1/logs", false),
         (Method::POST, "/v1/traces", false),
+        (Method::POST, "/v1development/profiles", false),
         (
             Method::POST,
             "/v1/datasets/missing/acceleration/refresh",
@@ -421,4 +422,116 @@ async fn every_package_generate_response_carries_the_deprecation_headers() {
     }
     // Compared all at once, so a failure lists every request that answered differently.
     assert_eq!(answers, expected);
+}
+
+/// An OTLP export is bounded by the request body limit of the authenticated routes, 128 MiB,
+/// which is the bound the OTLP receiver states for an OTLP/HTTP body. A body extractor
+/// buffers 2 MiB unless a route says otherwise, and an exporter does not retry the 413 it
+/// would get for a larger export.
+#[tokio::test]
+async fn an_otlp_route_takes_an_export_larger_than_a_body_extractor_buffers_by_default() {
+    let routes = routes(true).await;
+    let post = |path: &'static str, body: String| {
+        let routes = routes.clone();
+        async move {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-api-key", READ_WRITE_KEY)
+                .body(Body::from(body))
+                .expect("request");
+            routes.oneshot(request).await.expect("response").status()
+        }
+    };
+    // An export of no records, with 3 MiB in a field no OTLP message has: a reader of
+    // OTLP/JSON ignores it.
+    let padding = "x".repeat(3 * 1024 * 1024);
+    for (path, field) in [
+        ("/v1/metrics", "resourceMetrics"),
+        ("/v1/logs", "resourceLogs"),
+        ("/v1/traces", "resourceSpans"),
+        ("/v1development/profiles", "resourceProfiles"),
+    ] {
+        let small = format!(r#"{{"{field}":[],"padding":"x"}}"#);
+        assert_eq!(post(path, small).await, StatusCode::OK, "{path}");
+        let large = format!(r#"{{"{field}":[],"padding":"{padding}"}}"#);
+        assert_eq!(post(path, large).await, StatusCode::OK, "{path}");
+    }
+    // The limit of the authenticated routes still bounds an export.
+    let over = "x".repeat(128 * 1024 * 1024 + 1);
+    assert_eq!(
+        post("/v1development/profiles", over).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+/// An authenticated route reads a body up to the 128 MiB limit, not only up to the 2 MiB axum's
+/// extractors stop at by default: a chat request with an image, or an `INSERT` of many rows, is
+/// often larger than that. A body that declares no length is held to the same limit.
+#[tokio::test]
+async fn a_request_body_is_read_up_to_the_authenticated_limit() {
+    const MIB: usize = 1024 * 1024;
+    /// One byte over the default limit of axum's extractors.
+    const OVER_AXUM_DEFAULT: usize = 2 * MIB + 1;
+
+    let routes = routes(true).await;
+    let post = async |path: &str, content_type: &str, body: Body| {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, content_type)
+            .header("x-api-key", READ_WRITE_KEY)
+            .body(body)
+            .expect("request");
+        let response = routes.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body")
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    // `Bytes`: the query reads the whole literal, so its length shows nothing was cut.
+    let literal = "y".repeat(OVER_AXUM_DEFAULT);
+    let sql = format!("SELECT length('{literal}') AS n");
+    assert_eq!(
+        post("/v1/sql", "text/plain", Body::from(sql)).await,
+        (StatusCode::OK, format!("[{{\"n\":{OVER_AXUM_DEFAULT}}}]")),
+    );
+
+    // `Json`: the request is parsed and reaches the handler, which knows no such model. The route
+    // exists only with the `models` feature.
+    if cfg!(feature = "models") {
+        let chat = serde_json::json!({
+            "model": "missing",
+            "messages": [{"role": "user", "content": literal}],
+        });
+        assert_eq!(
+            post(
+                "/v1/chat/completions",
+                "application/json",
+                Body::from(chat.to_string()),
+            )
+            .await,
+            (
+                StatusCode::NOT_FOUND,
+                "model 'missing' not found".to_string()
+            ),
+        );
+    }
+
+    // No `Content-Length`, so only reading the body shows that it is over the limit.
+    let chunk = axum::body::Bytes::from(vec![b' '; MIB]);
+    let chunks = (0..129).map(move |_| Ok::<_, std::convert::Infallible>(chunk.clone()));
+    let (status, _) = post(
+        "/v1/sql",
+        "text/plain",
+        Body::from_stream(futures::stream::iter(chunks)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }

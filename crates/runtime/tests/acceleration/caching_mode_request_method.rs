@@ -120,7 +120,7 @@ fn http_dataset(base_url: &str, name: &str, accelerated: bool) -> Dataset {
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: Mode::Memory,
+            mode: Some(Mode::Memory),
             refresh_mode: Some(RefreshMode::Caching),
             params: Some(Params::from_string_map(params)),
             ..Acceleration::default()

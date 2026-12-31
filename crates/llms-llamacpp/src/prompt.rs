@@ -1076,6 +1076,70 @@ mod tests {
         .map_err(|e| e.to_string())
     }
 
+    /// GLM-5.3-Flash's template finds the last user turn with a `break`.
+    #[test]
+    fn a_chat_template_can_break_out_of_a_loop_and_continue_it() {
+        let turns = [
+            ("system", json!("S")),
+            ("user", json!("A")),
+            ("assistant", json!("B")),
+            ("user", json!("C")),
+        ];
+        for (template, expected) in [
+            (
+                "{% for m in messages %}{% if m.role == 'assistant' %}{% break %}{% endif %}[{{ m.content }}]{% endfor %}",
+                "[S][A]",
+            ),
+            (
+                "{% for m in messages %}{% if m.role != 'user' %}{% continue %}{% endif %}[{{ m.content }}]{% endfor %}",
+                "[A][C]",
+            ),
+        ] {
+            let messages = turns.iter().map(message).collect();
+            assert_eq!(
+                rendered(template, messages, Vec::new()).as_deref(),
+                Ok(expected),
+                "{template}"
+            );
+        }
+    }
+
+    /// Templates disagree on whether a model thinks when the request does not say. The second is
+    /// Qwen3's rule, and the last tells an undefined setting from one set to `none`.
+    #[test]
+    fn a_request_silent_about_thinking_gets_the_template_s_own_default() {
+        const OFF_BY_DEFAULT: &str = "{% if enable_thinking is defined and enable_thinking %}<think>{% else %}</think>{% endif %}";
+        const ON_BY_DEFAULT: &str = "{% if enable_thinking is defined and enable_thinking is false %}</think>{% else %}<think>{% endif %}";
+        const SAID: &str = "{% if enable_thinking is defined %}said{% else %}unsaid{% endif %}";
+        let now = json!([{ "type": "function", "function": { "name": "now" } }]);
+        let now: Vec<Tool> = serde_json::from_value(now).expect("the tool parses");
+        for (thinking, off_by_default, on_by_default, said) in [
+            (None, "</think>", "<think>", "unsaid"),
+            (Some(true), "<think>", "<think>", "said"),
+            (Some(false), "</think>", "</think>", "said"),
+        ] {
+            for (template, expected) in [
+                (OFF_BY_DEFAULT, off_by_default),
+                (ON_BY_DEFAULT, on_by_default),
+                (SAID, said),
+            ] {
+                for tools in [Vec::new(), now.clone()] {
+                    let sample = Sample {
+                        messages: vec![message(&("user", json!("Hi")))],
+                        tools,
+                        thinking,
+                        begins_reply: true,
+                    };
+                    assert_eq!(
+                        sampled(template, sample).as_deref(),
+                        Ok(expected),
+                        "thinking {thinking:?}: {template}"
+                    );
+                }
+            }
+        }
+    }
+
     fn special(text: &str) -> SpecialToken {
         SpecialToken {
             token: Token(0),
@@ -1582,18 +1646,25 @@ mod tests {
                 let live: Vec<_> = markup.all.spelled(prompt.markup()).collect();
                 let own: Vec<_> = markup.all.spelled(&expected).collect();
                 assert_eq!(live, own, "{at}");
-                let mut text = prompt.clone().into_text();
-                if file.ends_with("muse-spark.jinja") {
-                    // It writes a message's `<|` as `< |` itself.
-                    text = text.replace("< |", "<|");
-                }
+                let text = prompt.into_text();
+                // Muse Glimmer 1.5 calls esc on both content and tool schemas. Muse Spark
+                // calls it on content but writes the schemas directly with tojson.
+                let escapes_markup = file.ends_with("muse-glimmer-1.5.jinja")
+                    || (file.ends_with("muse-spark.jinja") && shape != "a tool's description");
                 // It can write a JSON result as it is, from its values, or as a JSON string.
                 let written = [
                     all.clone(),
                     escape(&all),
                     escape(&all).replace('\\', "\\\\"),
                 ]
-                .map(|all| expected.replace(WORD, &all));
+                .map(|value| {
+                    let value = if escapes_markup {
+                        value.replace("<|", "< |")
+                    } else {
+                        value
+                    };
+                    expected.replace(WORD, &value)
+                });
                 assert!(written.contains(&text), "{at}:\n{text}\n{expected}");
                 checked += 1;
             }

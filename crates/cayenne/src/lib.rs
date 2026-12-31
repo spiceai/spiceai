@@ -181,10 +181,11 @@ pub use provider::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
 };
 pub use provider::{
-    AutoKeyDeletesReason, AutoKeyTableKind, CayenneCdcWrite, CayenneContext, CayenneStagedAppend,
-    CayenneStagedUpsert, CayenneTableProvider, CayenneTableProviderBuilder, CayenneTransaction,
-    DeletionModeChoice, EncodeBudgetSnapshot, FileDeletionHold, LastSmallFileCompactPath,
-    LookupIndexSnapshotHold, PARTITIONED_WAL_DIR, PartitionedWal, PartitionedWalEntry,
+    AutoKeyDeletesReason, AutoKeyTableKind, BeforeBatch, CayenneCdcWrite, CayenneContext,
+    CayenneStagedAppend, CayenneStagedUpsert, CayenneTableProvider, CayenneTableProviderBuilder,
+    CayenneTransaction, DeletionModeChoice, EncodeBudgetSnapshot, FileDeletionHold, HandedOutMerge,
+    LastSmallFileCompactPath, LookupIndexSnapshotHold, MergeCommitOutcome, MergedSnapshot,
+    PARTITIONED_WAL_DIR, PartitionedWal, PartitionedWalEntry, PartlyVisibleBatch,
     PreparedOverwrite, PreparedStagedAppend, PreparedTxnCommit, QueryObservations, ScanViewReuse,
     SlotAdvancer, SnapshotDirPins, TableStorage, TimeRetentionFilterBuilder, TransactionCommit,
     TransactionWriteToken, TxnTable, WritePermit, auto_keeps_small_tables_compacted,

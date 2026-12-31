@@ -62,7 +62,7 @@ fn cayenne_docs_dataset(source: &str, data_dir: &str, metadata_dir: &str) -> Dat
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Full),
         // Keep data files and the metastore inside this run's temp directory so the test
         // does not collide with other Cayenne file-mode datasets in the same process.

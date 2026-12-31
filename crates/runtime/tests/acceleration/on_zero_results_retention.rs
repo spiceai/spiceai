@@ -113,7 +113,7 @@ fn combined_retention_dataset(dir: &Path, name: &str) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: spicepod::acceleration::Mode::Memory,
+        mode: Some(spicepod::acceleration::Mode::Memory),
         refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
         on_zero_results: ZeroResultsAction::UseSource,
         refresh_sql: Some(format!("SELECT * FROM {name} WHERE id <= 4")),
@@ -145,7 +145,7 @@ fn cayenne_time_dataset(source: &Path, name: &str, scheduled_ticker: bool) -> Da
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: spicepod::acceleration::Mode::Memory,
+        mode: Some(spicepod::acceleration::Mode::Memory),
         refresh_mode: Some(spicepod::acceleration::RefreshMode::Full),
         on_zero_results: ZeroResultsAction::UseSource,
         refresh_sql: Some(format!("SELECT * FROM {name} WHERE id != 3")),

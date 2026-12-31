@@ -1,0 +1,134 @@
+name: localpod-reload-during-outage
+duration: 18s
+description: >
+  A refused edit leaves the reader bound to items. Keep the registration
+  while a parent reload retries. A new child needs to register whether the
+  parent is replaced or the reload is cancelled. A removed reader must
+  never supply its old table to the queued child (#18531).
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+matrix:
+  reload: [replace, cancel, remove]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: localpod-reload-during-outage
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - &parent
+      from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: &full { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - { from: 'localpod:items', name: reader }
+
+defaults:
+  expect: { oracle: src }
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items (id integer PRIMARY KEY, v text);
+        INSERT INTO items SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'v' || i END FROM generate_series(1, 1000) AS i;
+  - start: {}
+  - query: SELECT * FROM items
+    eventually: 60s
+  - query: SELECT count(*) FROM reader
+    expect: { rows: [['1000']] }
+    eventually: 30s
+  - edit-spicepod:
+      spicepod: { name: refused }
+      datasets:
+        reader: { check_availability_interval: soon }
+  - assert-log: { contains: 'check_availability_interval' }
+    eventually: 20s
+  - stop-source: lake
+  - edit-spicepod:
+      spicepod:
+        name: retrying
+        datasets:
+          - <<: *parent
+            acceleration: { <<: *full, refresh_sql: 'SELECT * FROM items WHERE id <= 100' }
+          - &invalid { from: 'localpod:items', name: reader, check_availability_interval: soon }
+          - &child { from: 'localpod:reader', name: indirect }
+        views:
+          - { name: reader_view, sql: 'SELECT id, v FROM reader' }
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: retrying }
+    eventually: 60s
+  - assert-status: { dataset: items, status: Error }
+    eventually: 60s
+  - query: SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('items','reader') ORDER BY 1
+    expect: { rows: [[items], [reader]] }
+  - assert-log: { count: { 'Unloaded dataset reader': 0 } }
+  # Refuse another edit before the pending replacement can open. The
+  # original items is still serving, so its reader needs no rebind.
+  - edit-spicepod:
+      spicepod:
+        name: cancelled
+        datasets:
+          - &cancelled_parent
+            <<: *parent
+            acceleration: { <<: *full, mode: memory, write_mode: write_back }
+          - *invalid
+          - *child
+    when: { reload: cancel }
+  - edit-spicepod:
+      spicepod:
+        name: cancelled
+        datasets: [*cancelled_parent, *child]
+        views: []
+    when: { reload: remove }
+  - assert-log: { contains: 'acceleration.write_mode: write_back' }
+    eventually: 20s
+    when: { reload: [cancel, remove] }
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: cancelled }
+    eventually: 60s
+    when: { reload: [cancel, remove] }
+  - start-source: lake
+  - &replacement
+    query: SELECT * FROM items
+    oracle-sql: SELECT * FROM items WHERE id <= 100
+    eventually: 120s
+    when: { reload: replace }
+  - { <<: *replacement, query: SELECT * FROM reader, eventually: 20s }
+  - { <<: *replacement, query: SELECT * FROM indirect, eventually: 20s }
+  - { <<: *replacement, query: SELECT * FROM reader_view, eventually: 20s }
+  - &original
+    query: SELECT * FROM items
+    oracle-sql: SELECT * FROM items
+    eventually: 60s
+    when: { reload: cancel }
+  - { <<: *original, query: SELECT * FROM reader, eventually: 20s }
+  - { <<: *original, query: SELECT * FROM indirect, eventually: 20s }
+  - { <<: *original, query: SELECT * FROM reader_view, eventually: 20s }
+  - assert-log: { count: { 'Unloaded dataset reader': 0 } }
+    when: { reload: cancel }
+  - { <<: *original, when: { reload: remove } }
+  - query: SELECT * FROM reader
+    expect-error: "table 'spice.public.reader' not found"
+    when: { reload: remove }
+  - query: SELECT * FROM indirect
+    expect-error: "table 'spice.public.indirect' not found"
+    consistently: 3s
+    when: { reload: remove }
+  - assert-log: { count: { 'Unloaded dataset reader': 1, 'Dataset indirect registered': 0 } }
+    when: { reload: remove }
+  - assert-status: { dataset: indirect, status: Error }
+    eventually: 15s
+    when: { reload: remove }

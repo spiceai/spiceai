@@ -168,6 +168,7 @@ struct HeldFile {
 /// commit that names the file to record.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WrittenFileRecord {
+    pub(crate) e_tag: Option<String>,
     /// The footer statistics its writer computed.
     pub(crate) statistics: Option<RecordedFileStatistics>,
     /// The encoded partition key every row of the file has, when the write split
@@ -242,6 +243,28 @@ impl Drop for FinalKeyWriteGuard {
             // Nothing is deleted, whatever the write's state (see the type's doc).
             let _ended = self.files.discard_final_key_write(&self.write_key);
         }
+    }
+}
+
+/// Releases an already recorded snapshot hold when its owner finishes or is
+/// cancelled. This does not delete files or acquire a reference-counted hold.
+pub(crate) struct SnapshotFilesGuard {
+    files: Arc<UncommittedFiles>,
+    snapshot_id: String,
+}
+
+impl SnapshotFilesGuard {
+    pub(crate) fn new(files: Arc<UncommittedFiles>, snapshot_id: &str) -> Self {
+        Self {
+            files,
+            snapshot_id: snapshot_id.to_string(),
+        }
+    }
+}
+
+impl Drop for SnapshotFilesGuard {
+    fn drop(&mut self) {
+        self.files.forget(&self.snapshot_id);
     }
 }
 
@@ -774,9 +797,11 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         footer: &Footer,
         partition: Option<&[ScalarValue]>,
         _digest: Option<u128>,
+        e_tag: Option<&str>,
     ) {
         if let Some(name) = file_path.filename() {
             let record = WrittenFileRecord {
+                e_tag: e_tag.map(str::to_owned),
                 statistics: self.recorded_statistics(file_path, footer),
                 partition_values: self.encode_partition_values(file_path, partition),
                 sketch_pending: self.sketch.is_some(),

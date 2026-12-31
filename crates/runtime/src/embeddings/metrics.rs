@@ -58,25 +58,10 @@ pub(crate) fn request_labels(req: &CreateEmbeddingRequest) -> Vec<KeyValue> {
         None | Some(EncodingFormat::Float) => "float",
         Some(EncodingFormat::Base64) => "base64",
     };
-    let mut labels = vec![
+    vec![
         KeyValue::new(Key::new("model"), Value::String(req.model.clone().into())),
         KeyValue::new(Key::new("encoding_format"), Value::String(encoding.into())),
-    ];
-    if let Some(ref user) = req.user {
-        labels.push(KeyValue::new(
-            Key::new("user"),
-            Value::String(user.clone().into()),
-        ));
-    }
-
-    if let Some(ref dim) = req.dimensions {
-        labels.push(KeyValue::new(
-            Key::new("dimensions"),
-            Value::I64(i64::from(*dim)),
-        ));
-    }
-
-    labels
+    ]
 }
 
 pub(crate) fn handle_metrics(duration: Duration, is_failure: bool, labels: &[KeyValue]) {
@@ -86,5 +71,25 @@ pub(crate) fn handle_metrics(duration: Duration, is_failure: bool, labels: &[Key
 
     if is_failure {
         FAILURES.add(1, labels);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_labels_omit_caller_chosen_values() -> Result<(), serde_json::Error> {
+        let req: CreateEmbeddingRequest = serde_json::from_value(serde_json::json!({
+            "model": "embed",
+            "input": "hi",
+            "user": "alice@example.com",
+            "dimensions": 256,
+        }))?;
+
+        let labels = request_labels(&req);
+        let keys: Vec<&str> = labels.iter().map(|kv| kv.key.as_str()).collect();
+        assert_eq!(keys, ["model", "encoding_format"]);
+        Ok(())
     }
 }

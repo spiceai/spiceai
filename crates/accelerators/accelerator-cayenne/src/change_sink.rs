@@ -29,7 +29,7 @@ use arrow::datatypes::SchemaRef;
 use arrow_tools::record_batch::try_cast_to;
 use arrow_tools::schema_evolution::WideningPlan;
 use async_trait::async_trait;
-use cayenne::{CayenneTableProvider, SlotAdvancer};
+use cayenne::{CayenneTableProvider, PartlyVisibleBatch, SlotAdvancer};
 use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
 use data_components::cdc::ChangeBatch as CdcBatch;
 use data_components::poly::PolyTableProvider;
@@ -133,6 +133,14 @@ pub struct CayenneChangeSinkBackend {
     provider: ProviderChangeSinkBackend,
     observer: RwLock<Option<Arc<dyn SlotAdvancer>>>,
     metrics: CdcMetrics,
+}
+
+/// Runs `work` as part of `batch`, if the change batch has several parts.
+async fn as_part_of<F: Future>(batch: Option<&PartlyVisibleBatch>, work: F) -> F::Output {
+    match batch {
+        Some(batch) => batch.within(work).await,
+        None => work.await,
+    }
 }
 
 impl CayenneChangeSinkBackend {
@@ -292,13 +300,40 @@ impl CayenneChangeSinkBackend {
             .table
             .admit_write()
             .map_err(|error| before_mutation(error.into()))?;
+        // Each group becomes visible by itself, and a delete a chunk at a time.
+        let several_parts = groups.len() > 1
+            || groups.iter().any(|(op, rows)| {
+                matches!(op, ChangeOperationType::Delete)
+                    && rows.len() > options.delete_batch_size.max(1)
+            });
+        // Before the first change, also when the changes wait for the batch's
+        // one record: any other commit of the table can take them along, and
+        // queries can list the batch's files from that commit on.
+        let partly_visible = if several_parts {
+            let before = self.table.capture_before_batch().await;
+            Some(self.table.show_batch_whole(before).await)
+        } else {
+            None
+        };
+        let applying = permit.within(self.apply_cdc_groups(batch, groups, options, ctx));
         if !same_record {
-            return permit
-                .within(self.apply_cdc_groups(batch, groups, options, ctx))
-                .await;
+            let mut write = as_part_of(partly_visible.as_ref(), applying).await?;
+            if let Some(partly_visible) = partly_visible
+                && let Some(finalizer) = write.finalizer.take()
+            {
+                write.finalizer = Some(Box::pin(async move {
+                    let finished = partly_visible.within(finalizer).await;
+                    drop(partly_visible);
+                    // The batch is one write until all of it is visible.
+                    drop(permit);
+                    finished
+                }));
+            }
+            return Ok(write);
         }
-        let (write, after_commit) = cayenne::catalog::with_same_record_commits(
-            permit.within(self.apply_cdc_groups(batch, groups, options, ctx)),
+        let (write, after_commit) = as_part_of(
+            partly_visible.as_ref(),
+            cayenne::catalog::with_same_record_commits(applying),
         )
         .await;
         let mut write = write?;
@@ -310,23 +345,27 @@ impl CayenneChangeSinkBackend {
         let finalizer = write.finalizer.take();
         write.finalizer = Some(Box::pin(async move {
             let _permit = permit;
+            let partly_visible = partly_visible;
+            // Dropped before `partly_visible` when the commit fails, so the
+            // table is marked before queries read it as it is again.
+            let after_commit = after_commit;
             // The write's data goes into the record first, then the positions,
             // so a position never commits without the rows it covers.
             // Part of the burst's scope, so the finalizer's write reads the
             // burst's earlier, unpublished groups as its own.
-            let (finished, finalize_after_commit) = after_commit
-                .continue_scope(async move {
-                    if let Some(finalizer) = finalizer {
-                        finalizer.await?;
+            let finishing = after_commit.continue_scope(async move {
+                if let Some(finalizer) = finalizer {
+                    finalizer.await?;
+                }
+                if durable {
+                    for position in positions {
+                        position.await.map_err(DataFusionError::External)?;
                     }
-                    if durable {
-                        for position in positions {
-                            position.await.map_err(DataFusionError::External)?;
-                        }
-                    }
-                    Ok::<(), DataFusionError>(())
-                })
-                .await;
+                }
+                Ok::<(), DataFusionError>(())
+            });
+            let (finished, finalize_after_commit) =
+                as_part_of(partly_visible.as_ref(), finishing).await;
             finished?;
             after_commit.extend(finalize_after_commit);
             #[cfg(test)]
@@ -338,9 +377,13 @@ impl CayenneChangeSinkBackend {
                 .commit_pending_for(catalog.as_ref(), &table_id)
                 .await
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            #[cfg(test)]
+            record_commit_pause::at_record_commit(&record_commit_pause::committed(&table_id)).await;
             // Only now that the record has committed do the rows become visible,
             // and do the staging objects the write no longer needs go. The
             // source is acknowledged after this returns.
+            as_part_of(partly_visible.as_ref(), after_commit.publish()).await;
+            drop(partly_visible);
             after_commit.run().await;
             Ok(())
         }));
@@ -645,7 +688,8 @@ impl ChangeSinkBackend for CayenneChangeSinkBackend {
 /// Test-only pause of a same-record CDC batch's finalizer once its data and
 /// positions are in the batch's record and before that record commits, so a
 /// test can act in the gap: the staged write has ended, and only the batch's
-/// own admission still holds a reload's replacement off.
+/// own admission still holds a reload's replacement off. [`committed`] pauses
+/// it after the commit instead.
 #[cfg(test)]
 pub(crate) mod record_commit_pause {
     use tokio::sync::oneshot;
@@ -705,6 +749,12 @@ pub(crate) mod record_commit_pause {
             reached: Some(reached_rx),
             resume: Some(resume_tx),
         }
+    }
+
+    /// The name to [`arm`] for a pause after the record committed and before
+    /// its rows are published.
+    pub(crate) fn committed(table_id: &str) -> String {
+        format!("{table_id}, committed")
     }
 
     pub(super) async fn at_record_commit(table_id: &str) {

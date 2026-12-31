@@ -90,6 +90,14 @@ jobs:
     # merge_group checks out the queue merge commit, which contains the queued
     # pull request, so the job gets no object-store credentials.
     runs-on: spiceai-macos-large
+    # Pushes to a branch are analyzed one at a time: a newer push replaces the analysis still
+    # waiting, never the one running. The gate's baseline is the nearest ancestor whose push
+    # analysis succeeded, so with `cancel-in-progress: true` a steady stream of merges could
+    # leave the merge queue without one. Every merge-queue run has a group of its own, and so
+    # has a re-run, which would otherwise replace the waiting analysis of a newer push.
+    concurrency:
+      group: codeql-analyze-${{ matrix.language }}-${{ github.event_name == 'push' && github.run_attempt == 1 && github.ref || github.run_id }}
+      cancel-in-progress: false
     environment: ci
     env:
       HAS_SPICEIO_SECRET: ${{ secrets.SMB_PASSWORD != '' }}
@@ -111,6 +119,10 @@ jobs:
         # https://docs.github.com/en/free-pro-team@latest/github/finding-security-vulnerabilities-and-errors-in-your-code/configuring-code-scanning#changing-the-languages-that-are-analyzed
 
     steps:
+      # A self-hosted Mac reuses its workspace across jobs of every ref: start from an empty one.
+      - name: Empty the workspace (self-hosted Macs)
+        uses: $/.github/actions/clean-mac-workspace
+
       # push and merge_group scan github.sha. merge_group's github.sha is the
       # queue merge commit, which is the SHA the upload records. Fork heads are
       # not fetched: allow-unsafe-pr-checkout stays unset.
@@ -120,9 +132,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up spiceio
-        if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true'
+        if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -130,9 +142,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
-          otel-endpoint: spicehq/spiceio
-          otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
-          otel-region: us-west-2
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           instance-id: ci-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
           machine: ${{ runner.name }}
 

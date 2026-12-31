@@ -3,7 +3,6 @@
 
 use std::cmp::Ordering;
 use std::fmt::Formatter;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -25,6 +24,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion_physical_expr::split_conjunction;
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
@@ -47,6 +47,7 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 
 use super::VortexRuntimeAccessPlanProvider;
+use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use super::opener::contains_dynamic_filter;
 use super::opener::open_vortex_file;
@@ -87,11 +88,12 @@ pub struct VortexSource {
     /// Sharing the readers allows us to only read every layout once from the file, even across partitions.
     layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
     /// Shared full-file natural split ranges keyed by path.
-    natural_split_ranges: Arc<DashMap<Path, Arc<[Range<u64>]>>>,
+    natural_split_ranges: Arc<DashMap<Path, Arc<NaturalSplits>>>,
     /// Per file, the static filter conjuncts its footer statistics prove TRUE for
     /// every row, shared by every split of the scan (see `proven_true`).
     proven_true_by_file: ProvenByFile,
     expression_convertor: Arc<dyn ExpressionConvertor>,
+    pub(super) expected_etags: bool,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
@@ -192,6 +194,7 @@ impl VortexSource {
             natural_split_ranges: Arc::new(DashMap::default()),
             proven_true_by_file: Arc::new(DashMap::default()),
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
+            expected_etags: false,
             vortex_reader_factory: None,
             vx_metrics_registry: Arc::new(DefaultMetricsRegistry::default()),
             file_metadata_cache: None,
@@ -232,6 +235,18 @@ impl VortexSource {
     ) -> Self {
         self.vortex_reader_factory = Some(vortex_reader_factory);
         self
+    }
+
+    fn reader_factory(&self, object_store: Arc<dyn ObjectStore>) -> Arc<dyn VortexReaderFactory> {
+        self.vortex_reader_factory.as_ref().map_or_else(
+            || {
+                Arc::new(DefaultVortexReaderFactory::new(
+                    object_store,
+                    self.expected_etags,
+                )) as _
+            },
+            Arc::clone,
+        )
     }
 
     /// Returns the [`MetricsRegistry`] attached to this source.
@@ -340,10 +355,25 @@ impl VortexSource {
     /// and the scan cannot drift apart.
     #[must_use]
     pub fn resolved_scan_concurrency(&self, base_config: &FileScanConfig) -> usize {
+        self.resolved_scan_concurrency_reading(
+            base_config,
+            planned_file_count(&base_config.file_groups),
+        )
+    }
+
+    /// [`Self::resolved_scan_concurrency`] for a run of `base_config`'s scan that
+    /// reads only `planned_files` of its planned files, counted as the scan plans
+    /// them: a file split into byte ranges counts once per range.
+    #[must_use]
+    pub fn resolved_scan_concurrency_reading(
+        &self,
+        base_config: &FileScanConfig,
+        planned_files: usize,
+    ) -> usize {
         resolve_scan_concurrency(
             self.options.scan_concurrency,
             self.effective_target_partitions(base_config),
-            planned_file_count(&base_config.file_groups),
+            planned_files,
             base_config.limit.is_some() && self.vortex_predicate.is_none(),
             cpu_budget::cpu_budget().scan_split_concurrency(),
         )
@@ -399,18 +429,13 @@ impl VortexSource {
         if conjuncts.is_empty() || !self.table_schema.table_partition_cols().is_empty() {
             return Ok(proven);
         }
-        let reader_factory: Arc<dyn VortexReaderFactory> =
-            self.vortex_reader_factory.as_ref().map_or_else(
-                || Arc::new(DefaultVortexReaderFactory::new(object_store)) as _,
-                Arc::clone,
-            );
+        let reader_factory = self.reader_factory(object_store);
         let labels = vec![Label::new(PATH_LABEL, file.path().to_string())];
         let reader = InstrumentedReadAt::new_with_labels(
-            reader_factory.create_reader(file.path().as_ref(), &self.session)?,
+            reader_factory.create_reader(&file.object_meta, &self.session)?,
             self.vx_metrics_registry.as_ref(),
             labels.clone(),
         );
-        let object_store_url: Arc<str> = Arc::from(base_config.object_store_url.as_str());
         let vxf = open_vortex_file(
             &self.session,
             reader,
@@ -418,7 +443,7 @@ impl VortexSource {
             &self.vx_metrics_registry,
             labels,
             self.segment_cache.as_ref(),
-            &object_store_url,
+            &Arc::from(base_config.object_store_url.as_str()),
             self.file_metadata_cache.as_ref(),
         )
         .await?;
@@ -489,10 +514,7 @@ impl FileSource for VortexSource {
             .as_ref()
             .map_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory), Arc::clone);
 
-        let vortex_reader_factory = self.vortex_reader_factory.as_ref().map_or_else(
-            || Arc::new(DefaultVortexReaderFactory::new(object_store)),
-            Arc::clone,
-        );
+        let vortex_reader_factory = self.reader_factory(object_store);
 
         let planned_file_count = planned_file_count(&base_config.file_groups);
         let target_partitions = self.effective_target_partitions(base_config);
@@ -553,6 +575,18 @@ impl FileSource for VortexSource {
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.vortex_predicate.as_ref().map(Arc::clone)
+    }
+
+    /// Every conjunct pushed into the scan is evaluated on every row, except a dynamic
+    /// filter, which the opener may skip when Vortex cannot evaluate its current value.
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        let predicate = self.vortex_predicate.as_ref()?;
+        let exact: Vec<_> = split_conjunction(predicate)
+            .into_iter()
+            .filter(|conjunct| !contains_dynamic_filter(conjunct))
+            .map(Arc::clone)
+            .collect();
+        (!exact.is_empty()).then(|| conjunction(exact))
     }
 
     /// Visits the pruning predicate, the predicate pushed into the Vortex scan (a subset of
@@ -755,14 +789,53 @@ fn resolve_scan_concurrency(
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Schema;
     use datafusion_common::ColumnStatistics;
     use datafusion_common::Statistics;
     use datafusion_common::stats::Precision;
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::BinaryExpr;
+    use datafusion_physical_expr::expressions::Column;
+    use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+    use datafusion_physical_expr::expressions::lit;
+    use vortex::VortexSessionDefault;
 
     use super::*;
 
     /// A ceiling high enough not to bind, for the cases under test.
     const UNCAPPED: usize = usize::MAX;
+
+    /// A static predicate Vortex evaluates on every row is exact, so the scan may derive
+    /// constants from it; a dynamic one is not, because the opener may skip it.
+    #[test]
+    fn exact_filter_keeps_static_conjuncts_only() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let a: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        let b: PhysicalExprRef = Arc::new(Column::new("b", 1));
+        let equals_one: PhysicalExprRef = Arc::new(BinaryExpr::new(a, Operator::Eq, lit(1_i64)));
+        let dynamic: PhysicalExprRef = Arc::new(DynamicFilterPhysicalExpr::new(vec![b], lit(true)));
+
+        let exact_filter = |filters: Vec<PhysicalExprRef>| {
+            VortexSource::new(TableSchema::from(&schema), VortexSession::default())
+                .try_pushdown_filters(filters, &ConfigOptions::default())
+                .expect("filters should be accepted")
+                .updated_node
+                .expect("an accepted filter should update the source")
+                .exact_filter()
+                .map(|filter| filter.to_string())
+        };
+
+        assert_eq!(
+            exact_filter(vec![Arc::clone(&equals_one), Arc::clone(&dynamic)]),
+            Some("a@0 = 1".to_string())
+        );
+        assert_eq!(exact_filter(vec![dynamic]), None);
+    }
 
     /// Best first in either direction, by exact and inexact bounds alike, after the
     /// files without a bound; equal files keep their order.

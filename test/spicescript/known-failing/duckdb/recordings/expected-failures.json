@@ -1,4 +1,90 @@
 {
+  "adbc-duckdb-rejected-insert-reported-written": [
+    {
+      "run": "adbc-duckdb-rejected-insert-reported-written[ver=1.5.2]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO keyed VALUES (200, 'kept?'), (1, 'dup')",
+      "kind": "error",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":2}]",
+      "group": "duckdb"
+    },
+    {
+      "run": "adbc-duckdb-rejected-insert-reported-written[ver=1.5.2]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO required VALUES (2, NULL)",
+      "kind": "error",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":1}]",
+      "group": "duckdb"
+    },
+    {
+      "run": "adbc-duckdb-rejected-insert-reported-written[ver=1.5.6]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO keyed VALUES (200, 'kept?'), (1, 'dup')",
+      "kind": "error",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":2}]",
+      "group": "duckdb"
+    },
+    {
+      "run": "adbc-duckdb-rejected-insert-reported-written[ver=1.5.6]",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO required VALUES (2, NULL)",
+      "kind": "error",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":1}]",
+      "group": "duckdb"
+    }
+  ],
+  "duckdb-39-digit-literal": [
+    {
+      "run": "duckdb-39-digit-literal",
+      "who": "default",
+      "key": "query: SELECT id FROM fits WHERE h < 100000000000000000000000000000000000000 ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
+      "group": "duckdb"
+    }
+  ],
+  "duckdb-nanosecond-literals": [
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM e WHERE a = TIMESTAMP '2026-03-01 10:00:00.123456001'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM e WHERE a <> TIMESTAMP '2026-03-01 10:00:00.123456001' ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"1\\\"\", actual: \"\\\"2\\\"\" }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM e WHERE a >= TIMESTAMP '2026-03-01 10:00:00.123456999' ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 4 }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM e WHERE a IN (TIMESTAMP '2026-03-01 10:00:00.123456001', TIMESTAMP '2026-03-01 10:00:01') ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"id\", row_number: 1, expected: \"\\\"2\\\"\", actual: \"\\\"1\\\"\" }",
+      "group": "duckdb"
+    },
+    {
+      "run": "duckdb-nanosecond-literals",
+      "who": "default",
+      "key": "query: SELECT id FROM log ORDER BY id #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 2 }",
+      "group": "duckdb"
+    }
+  ],
   "duckdb-types-known": [
     {
       "run": "duckdb-types-known",

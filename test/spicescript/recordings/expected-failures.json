@@ -291,40 +291,6 @@
       "group": "cayenne"
     }
   ],
-  "cayenne-native-fts-staged-batches": [
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "a",
-      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "b",
-      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "a",
-      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-native-fts-staged-batches",
-      "who": "b",
-      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
-      "group": "cayenne"
-    }
-  ],
   "clickhouse-literals": [
     {
       "run": "clickhouse-literals",
@@ -688,26 +654,10 @@
     },
     {
       "run": "edge-values",
-      "who": "cluster-flight",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
-      "group": "cayenne"
-    },
-    {
-      "run": "edge-values",
       "who": "cluster-sidecar",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "cayenne"
-    },
-    {
-      "run": "edge-values",
-      "who": "cluster-sidecar",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "cayenne"
     },
     {
@@ -720,26 +670,10 @@
     },
     {
       "run": "edge-values",
-      "who": "cayenne",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
-      "group": "cayenne"
-    },
-    {
-      "run": "edge-values",
       "who": "cayenne-memory",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "datafusion"
-    },
-    {
-      "run": "edge-values",
-      "who": "cayenne-memory",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "datafusion"
     },
     {
@@ -748,14 +682,6 @@
       "key": "query: SELECT id, i4 + 1 AS next FROM e WHERE id = 1",
       "kind": "error",
       "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nQuery execution failed.\\nERROR: integer out of range\\nSQLSTATE: 22003\\nFor details, refer to the PostgreSQL manual: https://www.postgresql.org/docs/17/index.html\": code: 'Client s",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "edge-values",
-      "who": "federated",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "federation-postgres"
     },
     {
@@ -772,14 +698,6 @@
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "cayenne"
-    },
-    {
-      "run": "edge-values",
-      "who": "cayenne-object-native",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "cayenne"
     }
   ],
@@ -1252,39 +1170,6 @@
   ],
   "object-native-replicas-takeover": [
     {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "b",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
-    {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "b",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
-    {
-      "run": "object-native-replicas-takeover[src=debezium]",
-      "who": "a",
-      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #3",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
-    },
-    {
       "run": "object-native-replicas-takeover[src=postgres]",
       "who": "b",
       "key": "query: SELECT count(*) AS n, sum(e.v) AS total FROM events e JOIN marks m ON e.batch = m.batch JOIN acked k ON m.lsn <= k.lsn WHERE k.at = 'cut'",
@@ -1410,25 +1295,9 @@
     {
       "run": "postgres-cdc-edge-values[identity=default]",
       "who": "cayenne",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=default]",
-      "who": "cayenne",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=default]",
-      "who": "cayenne",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e #2",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "cayenne"
     },
     {
@@ -1442,25 +1311,9 @@
     {
       "run": "postgres-cdc-edge-values[identity=default]",
       "who": "cayenne-memory",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=default]",
-      "who": "cayenne-memory",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=default]",
-      "who": "cayenne-memory",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e #2",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "cayenne"
     },
     {
@@ -1474,25 +1327,9 @@
     {
       "run": "postgres-cdc-edge-values[identity=default]",
       "who": "object-native",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=default]",
-      "who": "object-native",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=default]",
-      "who": "object-native",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e #2",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "cayenne"
     },
     {
@@ -1506,25 +1343,9 @@
     {
       "run": "postgres-cdc-edge-values[identity=full]",
       "who": "cayenne",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=full]",
-      "who": "cayenne",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=full]",
-      "who": "cayenne",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e #2",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "cayenne"
     },
     {
@@ -1538,25 +1359,9 @@
     {
       "run": "postgres-cdc-edge-values[identity=full]",
       "who": "cayenne-memory",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=full]",
-      "who": "cayenne-memory",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=full]",
-      "who": "cayenne-memory",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e #2",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "cayenne"
     },
     {
@@ -1570,25 +1375,9 @@
     {
       "run": "postgres-cdc-edge-values[identity=full]",
       "who": "object-native",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=full]",
-      "who": "object-native",
       "key": "query: SELECT id, f FROM e ORDER BY f DESC NULLS LAST, id #2",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: SortOrderViolation { side: \"right\", violation: SortOrderViolation { column: \"id\", row_number: 9, previous: \"5\", current: \"4\" } }",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-edge-values[identity=full]",
-      "who": "object-native",
-      "key": "query: SELECT id, octet_length(bin) AS n FROM e #2",
-      "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Function 'octet_length' requires String, but received Binary (DataType: Binary).",
       "group": "cayenne"
     }
   ],
@@ -1788,166 +1577,6 @@
       "key": "query: SELECT id FROM e WHERE r BETWEEN CAST('3.4e38' AS REAL) AND CAST('Infinity' AS REAL) ORDER BY id",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz = CAST('2024-03-10 01:30:00-08' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 1",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz <> CAST('2024-03-10 01:30:00-08' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 9, actual: 10 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz = CAST('2024-03-10 03:30:00-07' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 1",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz < CAST('2024-03-10 03:30:00-07' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 2 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz >= CAST('2024-03-10 03:30:00-07' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz <> CAST('2024-03-10 03:30:00-07' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 9, actual: 10 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz = CAST('2024-06-30 23:59:59+14' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 1",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz < CAST('2024-06-30 23:59:59+14' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 6 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz >= CAST('2024-06-30 23:59:59+14' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 4 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz <> CAST('2024-06-30 23:59:59+14' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 9, actual: 10 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz = CAST('2024-11-03 01:30:00-07' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 1",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz <> CAST('2024-11-03 01:30:00-07' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 9, actual: 10 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz IN (CAST('1969-12-31 23:59:59.999999+00' AS TIMESTAMPTZ), CAST('2024-03-10 01:30:00-08' AS TIMESTAMPTZ)) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz BETWEEN CAST('1969-12-31 23:59:59.999999+00' AS TIMESTAMPTZ) AND CAST('2024-03-10 01:30:00-08' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz IN (CAST('2024-03-10 01:30:00-08' AS TIMESTAMPTZ), CAST('2024-03-10 03:30:00-07' AS TIMESTAMPTZ)) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 2",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz BETWEEN CAST('2024-03-10 01:30:00-08' AS TIMESTAMPTZ) AND CAST('2024-03-10 03:30:00-07' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 3",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz IN (CAST('2024-03-10 03:30:00-07' AS TIMESTAMPTZ), CAST('2024-06-30 23:59:59+14' AS TIMESTAMPTZ)) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 2",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz BETWEEN CAST('2024-03-10 03:30:00-07' AS TIMESTAMPTZ) AND CAST('2024-06-30 23:59:59+14' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 2, actual: 4 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz IN (CAST('2024-06-30 23:59:59+14' AS TIMESTAMPTZ), CAST('2024-11-03 01:30:00-07' AS TIMESTAMPTZ)) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 2",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-literals",
-      "who": "federated",
-      "key": "query: SELECT id FROM e WHERE tz BETWEEN CAST('2024-06-30 23:59:59+14' AS TIMESTAMPTZ) AND CAST('2024-11-03 01:30:00-07' AS TIMESTAMPTZ) ORDER BY id",
-      "kind": "empty",
-      "signature": "Spice returned no rows, expected 2",
       "group": "federation-postgres"
     }
   ],
@@ -2607,14 +2236,6 @@
     {
       "run": "surface",
       "who": "cluster-flight",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "surface",
-      "who": "cluster-flight",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -2633,7 +2254,7 @@
       "who": "cluster-flight",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "cayenne"
     },
     {
@@ -2687,14 +2308,6 @@
     {
       "run": "surface",
       "who": "cluster-sidecar",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "surface",
-      "who": "cluster-sidecar",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -2713,7 +2326,7 @@
       "who": "cluster-sidecar",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "cayenne"
     },
     {
@@ -2768,17 +2381,9 @@
     {
       "run": "surface",
       "who": "federated",
-      "key": "query: SELECT id, tz FROM ev WHERE tz >= TIMESTAMPTZ '2024-03-10 01:30:00-08' AND tz < TIMESTAMPTZ '2024-03-10 05:00:00-07'",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 2 }",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "surface",
-      "who": "federated",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "federation-postgres"
     },
     {
@@ -2840,14 +2445,6 @@
     {
       "run": "surface",
       "who": "cayenne-memory",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "datafusion"
-    },
-    {
-      "run": "surface",
-      "who": "cayenne-memory",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -2866,7 +2463,7 @@
       "who": "cayenne-memory",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "datafusion"
     },
     {
@@ -2920,14 +2517,6 @@
     {
       "run": "surface",
       "who": "cayenne",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "surface",
-      "who": "cayenne",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -2946,7 +2535,7 @@
       "who": "cayenne",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "cayenne"
     },
     {
@@ -3000,14 +2589,6 @@
     {
       "run": "surface",
       "who": "cayenne-object-native",
-      "key": "query: SELECT id, CAST(tz AT TIME ZONE 'America/New_York' AS TIMESTAMP) AS ny FROM ev WHERE id < 40",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"ny\", row_number: 1, expected: \"\\\"2024-03-09 08:37:00.000000000\\\"\", actual: \"\\\"2024-03-09 13:37:00.000000000\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "surface",
-      "who": "cayenne-object-native",
       "key": "query: SELECT id, ts - TIMESTAMP '2000-01-01 00:00:00' < INTERVAL '30 days' AS early FROM ev WHERE id < 40",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"early\", row_number: 4, expected: \"\\\"false\\\"\", actual: \"\\\"true\\\"\" }",
@@ -3026,7 +2607,7 @@
       "who": "cayenne-object-native",
       "key": "query: SELECT j ->> 'k' AS k, count(*) FROM ev GROUP BY j ->> 'k'",
       "kind": "error",
-      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: While expanding wildcard, column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clau",
+      "signature": "Spice rejected the query: Query execution failed. Column in SELECT must be in GROUP BY or an aggregate function: column \"ev.j\" must appear in the GROUP BY clause or must be part of an aggregate function, currently only \"j ->> 'k', count(Int64(1))\" appears in the SELECT clause satisfies this requirem",
       "group": "cayenne"
     },
     {
@@ -3076,35 +2657,6 @@
       "kind": "error",
       "signature": "Spice rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression OuterReferenceColumn(Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Column { relation: Some(Bare { table: \"ev\" }), name: \"id\" }): Unsupported Query. Ph",
       "group": "cayenne"
-    }
-  ],
-  "random-queries": [
-    {
-      "run": "random-queries[backend=postgres]",
-      "who": "cluster-flight",
-      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]}",
-      "query": 213,
-      "kind": "error",
-      "signature": "Spice rejected it: Tonic error: code: 'Client specified an invalid argument', message: \"Plan: [\\\"GlobalLimitExec: skip=0, fetch=18\\\", \\\" ProjectionExec: expr=[c3273@0 as c3279, c3276@3 as c3280, __spice_checked_add(c3275@2, CAST(c3274@1 AS Int64)) as c3281]\\\", \\\" RepartitionExec: partitioning=RoundR",
-      "group": "cluster-sql"
-    },
-    {
-      "run": "random-queries[backend=duckdb]",
-      "who": "cluster-flight",
-      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]} #2",
-      "query": 213,
-      "kind": "error",
-      "signature": "Spice rejected it: Tonic error: code: 'Client specified an invalid argument', message: \"Plan: [\\\"GlobalLimitExec: skip=0, fetch=18\\\", \\\" ProjectionExec: expr=[c3273@0 as c3279, c3276@3 as c3280, __spice_checked_add(c3275@2, CAST(c3274@1 AS Int64)) as c3281]\\\", \\\" RepartitionExec: partitioning=RoundR",
-      "group": "cluster-sql"
-    },
-    {
-      "run": "random-queries[backend=ducklake]",
-      "who": "cluster-flight",
-      "key": "random-queries: {\"depth\":3,\"joins\":[\"t.Id = u.TId\"],\"oracle\":\"ref\",\"queries\":300,\"seed\":2,\"tables\":[\"t\",\"u\"]} #2",
-      "query": 213,
-      "kind": "error",
-      "signature": "Spice rejected it: Tonic error: code: 'Client specified an invalid argument', message: \"Plan: [\\\"GlobalLimitExec: skip=0, fetch=18\\\", \\\" ProjectionExec: expr=[c3273@0 as c3279, c3276@3 as c3280, __spice_checked_add(c3275@2, CAST(c3274@1 AS Int64)) as c3281]\\\", \\\" RepartitionExec: partitioning=RoundR",
-      "group": "cluster-sql"
     }
   ]
 }

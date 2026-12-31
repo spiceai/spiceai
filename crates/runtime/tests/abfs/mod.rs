@@ -56,7 +56,7 @@ const AZURITE_CONTAINER: &str = "testcontainer";
 #[instrument]
 pub async fn start_azurite_docker_container() -> Result<RunningContainer, anyhow::Error> {
     let running_container = ContainerRunnerBuilder::new("spice_test_azurite")
-        .image("mcr.microsoft.com/azure-storage/azurite:latest".to_string())
+        .image("mcr.microsoft.com/azure-storage/azurite:3.38.0".to_string())
         .publish_port(10001)
         .publish_port(10000)
         .healthcheck(HealthConfig {
@@ -104,7 +104,7 @@ async fn create_azurite_container(port: u16) -> Result<(), anyhow::Error> {
         "http://127.0.0.1:{port}/{AZURITE_ACCOUNT}/{AZURITE_CONTAINER}?restype=container"
     ))
     .body(HttpRequestBody::empty())?;
-    AzureAuthorizer::new(&credential, AZURITE_ACCOUNT).authorize(&mut request);
+    AzureAuthorizer::new(&credential, AZURITE_ACCOUNT).try_authorize(&mut request)?;
 
     let client =
         ReqwestConnector::default().connect(&ClientOptions::default().with_allow_http(true))?;
