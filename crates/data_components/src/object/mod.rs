@@ -72,7 +72,10 @@ impl ObjectStoreContext {
             selection,
             // A local path without a slash at its end can be a file.
             skip_prefix: url.path().ends_with('/') || url.scheme() != "file",
-            lists_markers: !matches!(url.scheme(), "file" | "ftp" | "sftp" | "http" | "https"),
+            lists_markers: !matches!(
+                runtime_object_store::registry::source_scheme(url.scheme()),
+                "file" | "ftp" | "sftp" | "http" | "https"
+            ),
         })
     }
 
@@ -246,7 +249,7 @@ fn object_path(path: &str) -> Path {
 }
 
 pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-    match url.scheme() {
+    match runtime_object_store::registry::source_scheme(url.scheme()) {
         "ftp" | "sftp" => {
             // `Path` refuses the empty segment of `sftp://host//folder`.
             let path: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
@@ -262,7 +265,9 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
             Ok(PathBuf::from(path.to_string()))
         }
         _ => {
-            let (_, obj_prefix) = object_store::parse_url(url)?;
+            let source_scheme = runtime_object_store::registry::source_scheme(url.scheme());
+            let source_url = runtime_object_store::registry::replace_scheme(url, source_scheme)?;
+            let (_, obj_prefix) = object_store::parse_url(&source_url)?;
             let obj_prefix_path = PathBuf::from(&obj_prefix.to_string()); // Convert to std::path::PathBuf
             Ok(obj_prefix_path)
         }
@@ -563,6 +568,40 @@ mod tests {
                 .map(|meta| (meta.location.as_ref(), meta.size))
                 .collect();
             assert_eq!(found, [(expected, 7)], "{url}");
+        }
+    }
+
+    /// Only an object store lists folder markers, so an empty file of an FTP server is read
+    /// without a lookup. The registry's dataset key does not change that.
+    #[tokio::test]
+    async fn looks_up_empty_files_by_the_source_scheme() {
+        use super::*;
+        use futures::TryStreamExt;
+
+        for (url, kept) in [
+            ("ftp://host/d/", 1),
+            ("sftp://host/d/", 1),
+            ("s3://bucket/d/", 0),
+            ("ftp+spice-5b2262617265222c2274225d-aa://host/d/", 1),
+            ("sftp+spice-5b2262617265222c2274225d-aa://host/d/", 1),
+            ("s3+spice-5b2262617265222c2274225d-aa://bucket/d/", 0),
+        ] {
+            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let empty = ObjectMeta {
+                location: Path::from("d/empty.txt"),
+                last_modified: chrono::DateTime::UNIX_EPOCH,
+                size: 0,
+                e_tag: None,
+                version: None,
+            };
+            let url = Url::parse(url).expect("valid url");
+            let ctx = ObjectStoreContext::try_new(store, &url, None).expect("parses");
+            let found: Vec<_> = ctx
+                .select(futures::stream::iter([Ok(empty)]).boxed())
+                .try_collect()
+                .await
+                .expect("lists");
+            assert_eq!(found.len(), kept, "{url}");
         }
     }
 

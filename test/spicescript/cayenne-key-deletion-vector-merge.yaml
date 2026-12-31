@@ -1,0 +1,149 @@
+name: cayenne-key-deletion-vector-merge
+duration: 120s
+description: >
+  A keyed Cayenne table in the object-native location whose rows an `INSERT
+  INTO` wrote, so its current snapshot holds no rows, merges its key deletion
+  vectors once single-key `DELETE`s have written 64 of them: background
+  maintenance commits a current-snapshot pass for the table, where it used to
+  decline every pass and let the vectors grow with each `DELETE`. It merges
+  again after more deletes, also while deletes run. Deleted keys stay deleted
+  and re-inserted keys stay visible, as in PostgreSQL holding the same rows,
+  before and after a restart. A bake then prunes the deleted keys from memory,
+  some of them are inserted again, and a restart shows them, as the source does.
+
+sources:
+  src: { kind: postgres }
+  # The state location of the `object-native-s3` variant.
+  lake: { kind: rustfs }
+
+variants:
+  cayenne-file-object-native: cayenne-file-object-native
+  object-native-s3: object-native-s3
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-key-deletion-vector-merge
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        primary_key: OrderId
+        params:
+          # Maintenance every second rather than every 30 s.
+          cayenne_compaction_background_interval_ms: '1000'
+          # Bake once two protected snapshots hold any deleted key, so a bake
+          # prunes deleted keys from memory before the re-inserts below.
+          cayenne_compaction_trigger_protected_snapshots: '2'
+          cayenne_bake_deletion_index_trigger: '1'
+          # Writes of at most this many rows stay inline; larger ones are
+          # protected snapshots, which the bake folds.
+          cayenne_inline_max_rows: '1024'
+
+defaults:
+  expect: { oracle: src }
+
+# The source starts empty, so the first refresh loads nothing and every row is
+# written by `INSERT INTO` through Spice. Each write to the acceleration is
+# repeated on the source, which then answers every check.
+steps:
+  - source-exec:
+      src: CREATE TABLE orders ("OrderId" bigint PRIMARY KEY, "Val" text NOT NULL);
+  - start: {}
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''v'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(1, 3000)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, 'v' || g FROM generate_series(1, 3000) g;
+  - query: SELECT count(*), sum("OrderId") FROM orders
+  - mark-metrics: loaded
+
+  # 200 single-key deletes, each its own commit and its own deletion vector.
+  - spice-exec: 'DELETE FROM orders WHERE "OrderId" = ${i}'
+    times: 200
+  - source-exec:
+      src: DELETE FROM orders WHERE "OrderId" BETWEEN 1 AND 200;
+  # Maintenance merges the vectors rather than declining.
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: orders, kind: subset_current, outcome: committed }
+      increases: true
+      since: loaded
+      timeout: 120s
+  - query: SELECT count(*), sum("OrderId"), min("OrderId"), max("OrderId") FROM orders
+  - query: SELECT "OrderId", "Val" FROM orders WHERE "OrderId" IN (1, 150, 200, 201, 3000) ORDER BY "OrderId"
+
+  # Re-insert half of the deleted keys: the merged vector must not hide them.
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''w'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(1, 100)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, 'w' || g FROM generate_series(1, 100) g;
+  - query: SELECT count(*), sum("OrderId"), min("OrderId"), max("OrderId") FROM orders
+  - query: SELECT "OrderId", "Val" FROM orders WHERE "OrderId" IN (1, 100, 101, 200, 201) ORDER BY "OrderId"
+  - mark-metrics: reinserted
+
+  # Deletes while maintenance merges: ids 1001 to 1400, one a commit, then a
+  # merge of the vectors they wrote with the vectors of the deletes above.
+  - background:
+      id: deletes
+      query: 'DELETE FROM orders WHERE "OrderId" = 1000 + ${round} AND "OrderId" <= 1400'
+  - query: SELECT count(*) FROM orders WHERE "OrderId" BETWEEN 1001 AND 1400
+    expect: { rows: [["0"]] }
+    eventually: 300s
+  - stop-background: { id: deletes }
+  - source-exec:
+      src: DELETE FROM orders WHERE "OrderId" BETWEEN 1001 AND 1400;
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: orders, kind: subset_current, outcome: committed }
+      increases: true
+      since: reinserted
+      timeout: 120s
+  # A re-inserted key deleted again stays deleted.
+  - spice-exec: 'DELETE FROM orders WHERE "OrderId" IN (5, 2999)'
+  - source-exec:
+      src: DELETE FROM orders WHERE "OrderId" IN (5, 2999);
+  - query: SELECT count(*), sum("OrderId"), min("OrderId"), max("OrderId") FROM orders
+  - query: SELECT "OrderId", "Val" FROM orders WHERE "OrderId" IN (4, 5, 6, 1000, 1001, 1400, 1401, 2999) ORDER BY "OrderId"
+  - mark-metrics: deleted-again
+
+  # A second protected snapshot lets a bake run (it folds two or more), which
+  # prunes the deleted keys from memory. The insert is larger than
+  # `cayenne_inline_max_rows`, so it is written as a protected
+  # snapshot and not kept inline. Keys inserted again after the bake find no
+  # tombstone in memory; no deletion vector a restart reads may hide them.
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''n'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(5001, 7000)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, 'n' || g FROM generate_series(5001, 7000) g;
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: orders, kind: bake, outcome: committed }
+      increases: true
+      since: deleted-again
+      timeout: 120s
+  # The bake pruned the deletion index, not only committed: 601 tombstones
+  # (keys 1 to 200, 1001 to 1400 and 2999) become at most 402. It prunes at
+  # least every key deleted before the oldest inline row (the re-inserts of 1
+  # to 100), which is keys 1 to 200 except 5, deleted again later.
+  - wait-metric:
+      name: cayenne_deletion_index_len
+      labels: { table: orders }
+      below: 403
+      timeout: 60s
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''x'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(1001, 1050)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, 'x' || g FROM generate_series(1001, 1050) g;
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''x'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(151, 160)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, 'x' || g FROM generate_series(151, 160) g;
+  - query: SELECT count(*), sum("OrderId"), min("OrderId"), max("OrderId") FROM orders
+  - query: SELECT "OrderId", "Val" FROM orders WHERE "OrderId" IN (150, 151, 160, 161, 1000, 1001, 1050, 1051) ORDER BY "OrderId"
+
+  # The merged vectors are what a restart reads.
+  - restart: {}
+  - query: SELECT count(*), sum("OrderId"), min("OrderId"), max("OrderId") FROM orders
+  - query: SELECT "OrderId", "Val" FROM orders ORDER BY "OrderId"

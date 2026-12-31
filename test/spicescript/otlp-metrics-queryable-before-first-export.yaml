@@ -1,0 +1,49 @@
+# An `otlp_metrics: all` dataset has a fixed schema, so it answers queries with
+# no rows as soon as it is `Ready`, as the logs store does, instead of failing
+# with "table not found" until its first export arrives.
+name: otlp-metrics-queryable-before-first-export
+duration: 15s
+description: >
+  A metrics store dataset (`otlp_metrics: all`) answers queries as soon as it is
+  Ready, with no rows, as the logs store does; after its first export it holds
+  that export's rows, and after a restart it still answers.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-metrics-queryable-before-first-export
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+    - from: sink:otel_metrics
+      name: otel_metrics
+      access: read_write
+      params: { otlp_metrics: all }
+      time_column: time_unix_nano
+      time_format: unix_nanos
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, primary_key: '(time_unix_nano, series_hash)' }
+
+steps:
+  - start: {}
+  - assert-status: { dataset: otel_logs, ready: true }
+  - assert-status: { dataset: otel_metrics, ready: true }
+  # The logs store, for comparison, answers before its first export.
+  - query: SELECT count(*) AS n FROM otel_logs
+    expect: { rows: [['0']] }
+  - query: SELECT count(*) AS n FROM otel_metrics
+    expect: { rows: [['0']] }
+  - query: SELECT count(*) AS n FROM (SELECT metric_name, series_hash, count, bucket_counts, quantiles FROM otel_metrics) t
+    expect: { rows: [['0']] }
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"g","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"1"}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT metric_name FROM otel_metrics
+    expect: { rows: [[g]] }
+    eventually: 30s

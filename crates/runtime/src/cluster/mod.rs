@@ -89,6 +89,47 @@ const SCHEDULER_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const OBSERVE_SCHEDULER_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEDULER_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
+const OBJECT_STORE_KEY_VERSION: u32 = 1;
+const STORE_VERSION_HEADER: &str = "x-spice-object-store-key-version";
+
+fn incompatible_store_version() -> tonic::Status {
+    tonic::Status::failed_precondition(
+        "Incompatible object-store key version. Run the same Spice release on all schedulers and executors.",
+    )
+}
+
+// A channel can reconnect to a different scheduler without reloading the
+// app. Check each reply before Ballista can decode and run the returned work.
+fn check_poll_response(
+    response: tonic::codegen::http::Response<tonic::body::Body>,
+) -> tonic::codegen::http::Response<tonic::body::Body> {
+    let headers = response.headers();
+    if !response.status().is_success()
+        || headers
+            .get("grpc-status")
+            .is_some_and(|status| status != "0")
+        || headers.get(STORE_VERSION_HEADER)
+            == Some(&tonic::codegen::http::HeaderValue::from(
+                OBJECT_STORE_KEY_VERSION,
+            ))
+    {
+        return response;
+    }
+    incompatible_store_version().into_http()
+}
+
+fn require_object_store_key_version(version: u32) -> crate::Result<()> {
+    if version != OBJECT_STORE_KEY_VERSION {
+        return Err(FailedToStartClusterExecutor {
+            source: format!(
+                "Scheduler object-store key version {version} does not match executor version {OBJECT_STORE_KEY_VERSION}. Run the same Spice release on all schedulers and executors before resuming object-store queries."
+            )
+            .into(),
+        });
+    }
+    Ok(())
+}
+
 /// Upper bound on retries when the scheduler returns `Unavailable` to
 /// `allocate_initial_partitions` (i.e. its `load_datasets()` hasn't finished
 /// registering all accelerated tables yet). At ~5s per attempt this gives a
@@ -467,7 +508,18 @@ fn spawn_scheduler_poll_loop(
             };
 
             backoff.reset();
-            let scheduler = SchedulerGrpcClient::new(scheduler_connection)
+            let poll_channel = tower::ServiceBuilder::new()
+                .map_request(
+                    |mut request: tonic::codegen::http::Request<tonic::body::Body>| {
+                        request
+                            .headers_mut()
+                            .insert(STORE_VERSION_HEADER, OBJECT_STORE_KEY_VERSION.into());
+                        request
+                    },
+                )
+                .map_response(check_poll_response)
+                .service(scheduler_connection);
+            let scheduler = SchedulerGrpcClient::new(poll_channel)
                 .max_encoding_message_size(usize::MAX)
                 .max_decoding_message_size(usize::MAX);
 
@@ -1605,6 +1657,7 @@ pub async fn initialize_cluster_executor(
     }
 
     let app_definition_request = GetAppDefinitionRequest {
+        object_store_key_version: OBJECT_STORE_KEY_VERSION,
         executor_id: executor_id.clone(),
     };
 
@@ -1616,6 +1669,7 @@ pub async fn initialize_cluster_executor(
         })?;
 
     let get_app_response = response.into_inner();
+    require_object_store_key_version(get_app_response.object_store_key_version)?;
     let app_json = get_app_response.app_json;
     let ddl_statements = get_app_response.ddl_statements;
     let ddl_version = get_app_response.ddl_version;
@@ -2740,9 +2794,22 @@ async fn executor_bind_app(
             .map(|state| state.location.clone()),
     );
     let secret_store_names: Vec<String> = app_def.secrets.iter().map(|s| s.name.clone()).collect();
-    *rt.app.write().await = Some(app_def);
-    rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
-
+    // On a `file://` state location the executors keep their own copies on
+    // SQLite, so neither the object-native metastore's features nor the
+    // location's check apply to them.
+    let state = app_def
+        .runtime
+        .state
+        .clone()
+        .filter(crate::state_location::executors_share_location);
+    rt.set_cayenne_vnext(
+        state.is_some()
+            && app_def
+                .runtime
+                .params
+                .get(crate::builder::CAYENNE_VNEXT_PARAM)
+                .is_some_and(|value| value == "enabled"),
+    );
     // Create a cluster client for secrets. This channel outlives every secret
     // resolution on the executor, so it is the one that most needs the keepalive
     // settings the app's `cluster_grpc_*` params carry.
@@ -2759,6 +2826,17 @@ async fn executor_bind_app(
     let expander = Box::new(ClusterSecretExpanderImpl::new(secrets_cluster_client));
     *rt.secrets.write().await =
         Secrets::new_for_cluster_executor(expander, executor_id, secret_store_names);
+
+    // Datasets that keep state in `runtime.state.location` wait for its check,
+    // which reads the location through the secrets bound above.
+    // It is installed before the Spicepod is published, so no dataset a
+    // concurrent load builds from the Spicepod misses it.
+    if let Some(state) = &state {
+        crate::state_location::install_executor_check(rt, state);
+    }
+    *rt.app.write().await = Some(app_def);
+    rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
+    rt.declare_location_state().await;
 
     // Published once the scheduler's secrets are bound, which the log exporter
     // resolves its header templates through, and before the components below
@@ -2993,6 +3071,44 @@ mod eager_merge_tests;
 #[cfg(test)]
 mod tests {
     use super::ClusterTlsConfig;
+
+    #[test]
+    fn executor_rejects_scheduler_without_scoped_object_store_keys() {
+        super::require_object_store_key_version(1)
+            .expect("matching scheduler key version must be accepted");
+        let error = super::require_object_store_key_version(0)
+            .expect_err("a scheduler without dataset-specific keys must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("Scheduler object-store key version 0")
+        );
+        let future = super::require_object_store_key_version(2)
+            .expect_err("an unknown scheduler key version must be rejected");
+        assert!(
+            future
+                .to_string()
+                .contains("Scheduler object-store key version 2")
+        );
+    }
+
+    #[test]
+    fn poll_rejects_unversioned_work_after_reconnect() {
+        use tonic::codegen::http::Response;
+        let legacy = super::check_poll_response(Response::new(tonic::body::Body::empty()));
+        assert_eq!(legacy.headers()["grpc-status"], "9");
+        let mut current = Response::new(tonic::body::Body::empty());
+        current.headers_mut().insert(
+            super::STORE_VERSION_HEADER,
+            super::OBJECT_STORE_KEY_VERSION.into(),
+        );
+        let accepted = super::check_poll_response(current);
+        assert_eq!(accepted.headers()[super::STORE_VERSION_HEADER], "1");
+        assert!(!accepted.headers().contains_key("grpc-status"));
+        let denied =
+            super::check_poll_response(tonic::Status::permission_denied("forbidden").into_http());
+        assert_eq!(denied.headers()["grpc-status"], "7");
+    }
 
     #[test]
     fn an_executor_joins_only_a_scheduler_with_its_retention() {
