@@ -35,7 +35,8 @@ limitations under the License.
 //! that both prepared against V1 would both write V2). Snapshot id is not a
 //! freshness signal here: an inline write does not rotate it.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
@@ -397,10 +398,21 @@ async fn apply_update(
                     })?;
                 return Err(error);
             }
-            after_commit
+            if let Err(error) = after_commit
                 .commit_pending_for(table.catalog().as_ref(), table.table_id())
                 .await
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            {
+                after_commit
+                    .discard_pending_for(table.catalog().as_ref(), table.table_id())
+                    .await
+                    .map_err(|discard| {
+                        DataFusionError::Execution(format!(
+                            "Failed to update dataset '{}' (cayenne): its atomic commit failed ({error}), and its buffered changes could not be discarded: {discard}",
+                            table.table_name()
+                        ))
+                    })?;
+                return Err(DataFusionError::External(Box::new(error)));
+            }
             after_commit.run().await;
         }
     } else {
@@ -415,27 +427,41 @@ async fn apply_update(
     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
+/// The bounded pause used by end-to-end UPDATE recovery scenarios. Read once so
+/// changing the process environment cannot alter a running table's behavior.
+static TEST_UPDATE_PAUSE: LazyLock<Option<(String, Duration)>> = LazyLock::new(|| {
+    if std::env::var("SPICE_TEST_CAYENNE_UPDATE_HOOK").as_deref() != Ok("enabled") {
+        return None;
+    }
+    let value = std::env::var("SPICE_TEST_CAYENNE_UPDATE_PAUSE").ok()?;
+    let (point, millis) = value.split_once(':')?;
+    if !matches!(point, "after_gate" | "after_delete") {
+        return None;
+    }
+    let millis = millis.parse::<u64>().ok()?;
+    if millis > 30_000 {
+        return None;
+    }
+    Some((point.to_string(), Duration::from_millis(millis)))
+});
+static TEST_UPDATE_PAUSED: AtomicBool = AtomicBool::new(false);
+
 /// Pause one `UPDATE` phase when an engine scenario requests it.
 async fn hold_update_for_test(point: &str) {
-    if std::env::var("SPICE_TEST_CAYENNE_UPDATE_HOOK").as_deref() != Ok("enabled") {
-        return;
-    }
-    let Ok(value) = std::env::var("SPICE_TEST_CAYENNE_UPDATE_PAUSE") else {
-        return;
-    };
-    let Some((at, millis)) = value.split_once(':') else {
+    let Some((at, duration)) = TEST_UPDATE_PAUSE.as_ref() else {
         return;
     };
     if at != point {
         return;
     }
-    let Ok(millis) = millis.parse::<u64>() else {
+    if TEST_UPDATE_PAUSED.swap(true, Ordering::AcqRel) {
         return;
-    };
+    }
     tracing::warn!(
-        "Holding UPDATE at {point} for {millis}ms for a test (SPICE_TEST_CAYENNE_UPDATE_PAUSE)"
+        "Holding UPDATE at {point} for {}ms for a test (SPICE_TEST_CAYENNE_UPDATE_PAUSE)",
+        duration.as_millis()
     );
-    tokio::time::sleep(Duration::from_millis(millis)).await;
+    tokio::time::sleep(*duration).await;
 }
 
 async fn materialize_from_logical(

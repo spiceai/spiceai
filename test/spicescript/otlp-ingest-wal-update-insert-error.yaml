@@ -47,7 +47,18 @@ steps:
   - query: SELECT body = 'staged/first/1/0' AS exact_body FROM otel_logs
     expect: { rows: [['true']] }
     eventually: 10s
+  - background: { id: after, otlp-logs: { exports: 1, records: 1 } }
+  - stop-background: after
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['staged/after/1/0'], ['staged/first/1/0']] }
+  - http:
+      path: /v1/sql
+      method: POST
+      body: "UPDATE otel_logs SET body = 'after_updated' WHERE body = 'staged/after/1/0'"
+    expect: { status: 200 }
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['after_updated'], ['staged/first/1/0']] }
   - restart: {}
-  - query: SELECT body = 'staged/first/1/0' AS exact_body FROM otel_logs
-    expect: { rows: [['true']] }
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['after_updated'], ['staged/first/1/0']] }
     eventually: 10s

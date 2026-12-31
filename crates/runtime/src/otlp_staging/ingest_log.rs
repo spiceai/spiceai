@@ -1259,11 +1259,17 @@ impl Committer {
         let signal = self.signal;
         let committed = self.slice_committed.subscribe();
         let out_of_order = Arc::clone(&self.logged_out_of_order);
+        // This count is only for the forwarded-records metric. A counter that
+        // cannot represent the batch's count must not refuse its durable data.
+        let rows = batch.exports.iter().fold(0_u64, |total, export| {
+            total.saturating_add(u64::try_from(export.rows).unwrap_or(u64::MAX))
+        });
         let batch_sent = StagedBatch {
             slice,
             number,
             encoded: staged.bytes,
             form,
+            rows,
         };
         let task = tokio::spawn(async move {
             send_until_definite(

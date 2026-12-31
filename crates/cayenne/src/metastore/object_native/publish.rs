@@ -266,7 +266,6 @@ impl Inner {
         table_id: &str,
         scope: &Arc<crate::catalog::ScopeChanges>,
     ) -> CatalogResult<()> {
-        self.ensure_accepting()?;
         let pending = self.pending.iter().any(|buffer| {
             buffer.tables.contains(table_id)
                 && buffer
@@ -277,6 +276,7 @@ impl Inner {
         if !pending {
             return Ok(());
         }
+        self.ensure_accepting()?;
         if self.in_flight.is_some() || self.unconfirmed.is_some() {
             return Err(invalid(format!(
                 "Failed to discard the failed atomic write of dataset '{}': a catalog commit is still being resolved",
