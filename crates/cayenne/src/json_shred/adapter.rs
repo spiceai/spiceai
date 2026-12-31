@@ -252,6 +252,13 @@ impl JsonKeyExprAdapter {
     }
 }
 
+/// Whether `expr` computes a JSON key column. [`JsonKeyExprAdapterFactory`]
+/// changes no other expression.
+pub(crate) fn computes_json_key(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    ScalarFunctionExpr::try_downcast_func::<JsonTopLevelValue>(expr.as_ref()).is_some()
+        || expr.children().into_iter().any(computes_json_key)
+}
+
 /// The JSON column's name and the key of `expr`, when it is
 /// `__cayenne_json_top_level_value(<column>, '<key>')`.
 fn top_level_value_call(expr: &Arc<dyn PhysicalExpr>) -> Option<(&str, &str)> {

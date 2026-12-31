@@ -45,7 +45,7 @@ fn schema() -> SchemaRef {
 
 /// A table in the object-native location of an in-memory store, with `config`
 /// and, when `keyed`, the primary key `id` whose later rows replace earlier ones.
-async fn table(name: &str, keyed: bool, config: VortexConfig) -> CayenneTableProvider {
+pub(super) async fn table(name: &str, keyed: bool, config: VortexConfig) -> CayenneTableProvider {
     table_in(name, keyed, config, SessionContext::new().runtime_env()).await
 }
 
@@ -126,7 +126,7 @@ fn rows(ids: std::ops::Range<i64>, extra: usize) -> RecordBatch {
 
 /// A session that reads JSON keys as the runtime's do; with `dictionaries`,
 /// one that reads every string answer as a dictionary.
-fn session(provider: &CayenneTableProvider, dictionaries: bool) -> SessionContext {
+pub(super) fn session(provider: &CayenneTableProvider, dictionaries: bool) -> SessionContext {
     let rewrite = CayenneJsonKeyRewrite::new();
     let mut state = SessionStateBuilder::new()
         .with_default_features()

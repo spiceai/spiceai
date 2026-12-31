@@ -92,7 +92,7 @@ use super::file_aggregate_exec::{
 };
 use super::scan::{CayenneAccelerationExec, SharedTable, SnapshotScanRef};
 use super::table::CayenneTableProvider;
-use crate::json_shred::reads_memory;
+use crate::json_shred::{computes_json_key, reads_memory};
 use crate::optimizer_rules::CayenneFileAggregateCacheRewriter;
 
 /// The servers a plan is split over, and the nodes that reach them.
@@ -361,15 +361,12 @@ fn file_shares(
     };
     let plain_scan = config.limit.is_none()
         && config.output_partitioning.is_none()
-        && config
-            .expr_adapter_factory
-            .as_ref()
-            .is_none_or(|factory| factory.is_equivalent_to_default())
         && config.table_partition_cols().is_empty()
         && !config
             .file_source()
             .filter()
-            .is_some_and(|predicate| changes_while_running(&predicate));
+            .is_some_and(|predicate| changes_while_running(&predicate))
+        && !reads_json_keys(config);
     if !plain_scan {
         return Ok(None);
     }
@@ -396,6 +393,8 @@ fn file_shares(
             config.file_source().table_schema().table_schema(),
         ))
         .with_output_ordering(Vec::new())
+        // Only a JSON key needs one (see `reads_json_keys`).
+        .with_expr_adapter(None)
         .build();
     let share = |file_groups: Vec<FileGroup>| -> Arc<dyn ExecutionPlan> {
         let files = FileScanConfigBuilder::from(base.clone())
@@ -415,6 +414,18 @@ fn file_shares(
         .map(|groups| share(groups.into_iter().map(FileGroup::new).collect()))
         .collect();
     (over.shares)(share(config.file_groups.clone()), shares).map(Some)
+}
+
+/// Whether `config` reads a key of a JSON column, which the scan's own
+/// expression adapter does and a plan does not carry.
+fn reads_json_keys(config: &FileScanConfig) -> bool {
+    let source = config.file_source();
+    source
+        .projection()
+        .is_some_and(|columns| columns.expr_iter().any(|column| computes_json_key(&column)))
+        || source
+            .filter()
+            .is_some_and(|filter| computes_json_key(&filter))
 }
 
 /// Whether a query changes `predicate` while it runs.

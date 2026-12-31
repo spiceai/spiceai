@@ -20,17 +20,20 @@ limitations under the License.
 //! split. The servers here are plans in one process; expected answers come from
 //! a `MemTable` of the rows the test wrote.
 
+use super::inline_json_keys;
 use super::staged_files::Fixture;
 use super::*;
 use crate::metastore::object_native::NativeCatalogConfig;
 use crate::provider::split_scan::{
     CayenneFilesScanExec, SplitOver, run_part, split_partial_aggregate,
 };
+use arrow::array::{Int64Array, StringArray};
 use datafusion::datasource::MemTable;
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::displayable;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::{col, lit};
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use object_store::memory::InMemory;
 use std::cell::RefCell;
 
@@ -248,4 +251,54 @@ async fn an_aggregate_over_a_limit_is_not_split() {
         fixture.name
     );
     assert!(split(&plan(&ctx, &query).await).is_none());
+}
+
+/// The adapter that reads the keys of a JSON column also returns a string column
+/// as a dictionary, which needs no adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_of_dictionaries_is_split_and_one_of_json_keys_is_not() {
+    let files_only = VortexConfig {
+        inline_max_rows: 0,
+        inline_max_bytes: 0,
+        ..VortexConfig::default()
+    };
+    let provider = inline_json_keys::table("split_dictionaries", false, files_only).await;
+    for file in 0..FILES {
+        // Files that store the column as a dictionary, files that do not, a value
+        // only one file has, and NULL.
+        let documents: Vec<Option<String>> = (0..600)
+            .map(|row| match row {
+                0 => None,
+                1 => Some(format!("{{\"url.path\": \"/only/{file}\"}}")),
+                _ if file % 2 == 0 => Some(format!("{{\"url.path\": \"/{}\"}}", row % 3)),
+                _ => Some(format!("{{\"url.path\": \"/{row}\"}}")),
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            provider.schema(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(file * 600..(file + 1) * 600)),
+                Arc::new(StringArray::from(documents)),
+            ],
+        )
+        .expect("rows");
+        insert_batch(&provider, batch).await;
+    }
+    let ctx = inline_json_keys::session(&provider, true);
+    let query = "SELECT attributes, count(*) AS n FROM t GROUP BY 1 ORDER BY 1";
+    let whole = plan(&ctx, query).await;
+    let mut groups_on_dictionary = false;
+    whole
+        .apply(|node| {
+            groups_on_dictionary |= node.is::<AggregateExec>()
+                && matches!(node.schema().field(0).data_type(), DataType::Dictionary(..));
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("a walk");
+    assert!(groups_on_dictionary, "precondition");
+    let split = split(&whole).expect("the query is split");
+    assert_eq!(rows(&ctx, split.plan).await, rows(&ctx, whole).await);
+
+    let query = "SELECT json_get_str(attributes, 'url.path') AS p, count(*) AS n FROM t GROUP BY 1";
+    assert!(self::split(&plan(&ctx, query).await).is_none());
 }
