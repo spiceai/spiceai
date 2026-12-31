@@ -4339,6 +4339,10 @@ fn additional_runs() -> Vec<Run> {
             "write-units-grouping-declined-no-own-lease",
             "a dataset operated on alone has no data writes open elsewhere",
         ),
+        (
+            "write-units-grouping-declined-handback-while-opening",
+            "a dataset operated on alone has no data writes open elsewhere",
+        ),
     ] {
         runs.push(Run {
             name,

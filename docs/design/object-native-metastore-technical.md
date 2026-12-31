@@ -544,9 +544,11 @@ stays a replica; it takes the log over again once it holds the lease. Model:
 `standby-reads-install`, and its control `standby-reads-install-unchecked`
 (installing without the comparison, so the instance's state goes back).
 
-An instance hands a lease back only between takeovers: a takeover in progress
-under that lease first installs its writer, which the handback then stops, so no
-log is written without a lease.
+A lease taken for an operation on one dataset alone, or for a whole consumer, is
+handed back only between takeovers: one in progress first installs its writer,
+which the handback then stops, so the instance goes on writing no log whose
+lease it handed back. Model: `write-units-grouping-declined`, and its
+control `write-units-grouping-declined-handback-while-opening`.
 
 Another incarnation means that the log was deleted and an independent one
 created at its path. A new writer never causes that, and neither do drop and

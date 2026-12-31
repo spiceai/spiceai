@@ -405,8 +405,13 @@ impl Domain {
                 // Settled: committed, or failed and answered here once, so a
                 // retry later in the scope waits only for its own changes.
                 settled => {
+                    let committed = !ids.is_empty();
                     crate::catalog::forget_scope_changes(&changed, ids);
                     settled?;
+                    // They stay committed, also on a log that has stopped since.
+                    if committed {
+                        return Ok(());
+                    }
                     return inner.flush_settled(table);
                 }
             };

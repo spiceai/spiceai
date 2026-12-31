@@ -1252,12 +1252,18 @@ async fn a_transaction_never_decided_is_aborted_by_the_new_writer_at_its_deadlin
     first.release_writer_leases().await;
     let started = Instant::now();
     loop {
-        if writes(&second)
-            && second
-                .commit_publications(&[publication(&orders, "orders-later", 7)])
-                .await
-                .is_ok()
-        {
+        // Refused while the transaction holds the datasets, and each refusal
+        // stops the log until its lease takes it over again.
+        let mut accepted = 0;
+        for (table, snapshot) in [(&orders, "orders-later"), (&audit, "audit-later")] {
+            accepted += usize::from(
+                second
+                    .commit_publications(&[publication(table, snapshot, 7)])
+                    .await
+                    .is_ok(),
+            );
+        }
+        if accepted == 2 {
             break;
         }
         assert!(

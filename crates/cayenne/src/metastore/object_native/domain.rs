@@ -116,15 +116,15 @@ impl Domain {
     /// without holding the state, which reads need to follow the head, and a
     /// store whose writes stall would otherwise hold them up for as long as the
     /// attempt lasts. So does a log this process already writes, when `partial`:
-    /// another member of its unit is not written here yet, so its data writes
-    /// were closed already. Otherwise a change to it waits for the takeover
+    /// its unit was taken over only in part before, so its data writes were
+    /// closed already. Otherwise a change to it waits for the takeover
     /// instead of being refused by it.
     pub(super) async fn take_over_at(&self, generation: u64, partial: bool) -> CatalogResult<bool> {
         let mut inner = self.inner.take().await;
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
+        inner.taking_over_at = generation;
         if inner.settled_head().is_some() && (partial || !matches!(inner.head, Head::Writer(_))) {
-            inner.taking_over_at = generation;
             let open = inner.writer_open();
             drop(inner);
             let (writer, carried_landed) = open.run(Some(generation), None).await?;
@@ -1980,6 +1980,7 @@ impl Domain {
             ValueChange::Remove => Some(None),
         };
         let mut inner = self.inner.take().await;
+        inner.ensure_not_behind()?;
         let mut actions = Vec::new();
         if let Some(value) = value
             && inner
@@ -2187,6 +2188,7 @@ impl Domain {
         // before it. Inside a deferred scope it joins the record the scope's
         // `commit_pending` commits; otherwise it commits now.
         let mut inner = self.inner.take().await;
+        inner.ensure_not_behind()?;
         if inner.stop.is_none()
             && inner
                 .reader
@@ -2836,7 +2838,8 @@ impl Inner {
     /// reopened log holds prepared, as opening the catalog does: a `Resolve`
     /// that did not land (its commit's outcome was unknown) would otherwise keep
     /// the transaction's tables reserved until a restart. A transaction with no
-    /// recorded outcome is left to its coordinator.
+    /// recorded outcome is left to its coordinator until its deadline, and
+    /// aborted after it.
     async fn resolve_decided_transactions(&mut self) -> CatalogResult<()> {
         let prepared: Vec<(String, Vec<String>)> = self
             .reader
@@ -2851,7 +2854,8 @@ impl Inner {
         let transactions = transactions_beside(&self.reader.prefix, self.dataset.is_empty());
         for (txn, footprint) in prepared {
             let Some(commit) =
-                super::transactions::read_decision(&self.reader.store, &transactions, &txn).await?
+                super::transactions::outcome_past_deadline(&self.reader.store, &transactions, &txn)
+                    .await?
             else {
                 continue;
             };
@@ -3398,8 +3402,8 @@ impl Inner {
         };
         // The head this writer last read may already be a later writer's, whose
         // commits this state lacks: unchanged since then is not current.
-        let taken_over = if self.overtaken() {
-            true
+        let raised = if self.overtaken() {
+            writer.state().head.lease
         } else {
             if self.data_writes.allows() {
                 return Ok(self.followed(served));
@@ -3407,13 +3411,23 @@ impl Inner {
             let Some(head) = writer.changed_head().await.map_err(super::read_failure)? else {
                 return Ok(self.followed(served));
             };
-            head.lease > writer.state().head.lease && head.lease != self.taking_over_at
+            head.lease
         };
+        let taken_over = raised > writer.generation() && raised != self.taking_over_at;
         self.reload_committed(fenced_message(&self.dataset)).await?;
         if taken_over {
             tracing::info!("{}", super::handed_over_message(&self.dataset, None));
         }
         Ok(self.followed(served))
+    }
+
+    /// Refuse a change that may commit nothing because this state already
+    /// holds it, on a writer whose state lacks a later writer's commits.
+    fn ensure_not_behind(&self) -> CatalogResult<()> {
+        if self.overtaken() {
+            return Err(self.stopped(Stop::Fenced));
+        }
+        Ok(())
     }
 
     /// Whether the head this writer last read is a later writer's.
