@@ -211,10 +211,13 @@ runs:
 
         for hash in "${commit_hashes[@]}"; do
           echo "Checking $hash in MinIO for $PLATFORM"
-          if mc stat "spice-minio/artifacts/${SOURCE_PREFIX}spiced/${PLATFORM_OS}-${PLATFORM_ARCH}/$hash/spiced_${features}${PLATFORM}.${EXT}"; then
+          if bash "$GITHUB_ACTION_PATH/../../scripts/mc_cp.sh" --stat "spice-minio/artifacts/${SOURCE_PREFIX}spiced/${PLATFORM_OS}-${PLATFORM_ARCH}/$hash/spiced_${features}${PLATFORM}.${EXT}"; then
             echo "Found $hash in MinIO"
             echo "SPICED_COMMIT=$hash" >> $GITHUB_ENV
             exit 0
+          elif [[ $? != 3 ]]; then
+            echo "::error::Could not check $hash in MinIO. Refusing to select an older build."
+            exit 1
           fi
         done
 
@@ -263,7 +266,7 @@ runs:
         PLATFORM="${PLATFORM_OS}_${PLATFORM_ARCH}"
         EXT="${PLATFORM_EXT}"
         archive="spiced_${features}${PLATFORM}.${EXT}"
-        mc cp "spice-minio/artifacts/${SOURCE_PREFIX}spiced/${PLATFORM_OS}-${PLATFORM_ARCH}/$SPICED_COMMIT/${archive}" "${archive}"
+        bash "$GITHUB_ACTION_PATH/../../scripts/mc_cp.sh" "spice-minio/artifacts/${SOURCE_PREFIX}spiced/${PLATFORM_OS}-${PLATFORM_ARCH}/$SPICED_COMMIT/${archive}" "${archive}"
         echo "archive=${archive}" >> "$GITHUB_OUTPUT"
 
     # Every spiced read at trunk's keys runs only if build_release.yml built and attested it on

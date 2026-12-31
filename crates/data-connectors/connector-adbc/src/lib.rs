@@ -19,6 +19,7 @@ use adbc_core::{Driver as _, LOAD_FLAG_DEFAULT};
 use adbc_driver_manager::ManagedDriver;
 use arrow::array::{Array, ArrayRef, LargeStringArray, StringArray};
 use async_trait::async_trait;
+use data_components::adbc_database::AdbcDatabase;
 use data_components::adbc_helpers::{
     await_adbc_initialization, build_db_options, connection_secrets, driver_entrypoint,
     normalize_driver_option_key, scrub_connection_secrets,
@@ -55,7 +56,7 @@ use table_factory::{AdbcTableFactoryWithPolicy, dialect_for_driver};
 /// The factory this connector holds: the managed-driver ADBC factory, with the
 /// federation policy attached by its type. Named because it appears in the drop
 /// plumbing as well as the connector itself.
-type ManagedAdbcTableFactory = AdbcTableFactoryWithPolicy<adbc_driver_manager::ManagedDatabase>;
+type ManagedAdbcTableFactory = AdbcTableFactoryWithPolicy<AdbcDatabase>;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -109,7 +110,7 @@ pub struct Adbc {
     /// for cleanup. ADBC drivers perform synchronous FFI calls during drop
     /// (e.g. closing network sessions) that must not run on the async runtime.
     factory: Option<ManagedAdbcTableFactory>,
-    pool: Weak<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: Weak<ADBCPool<AdbcDatabase>>,
     driver_name: String,
 }
 
@@ -396,6 +397,7 @@ impl AdbcFactory {
         // blocking execution. Use driver-level/connect-level timeouts where
         // the driver supports them for stricter cancellation.
         let entrypoint = driver_entrypoint(driver_name);
+        let source_driver_name = driver_name_owned.clone();
         let init_handle = tokio::task::spawn_blocking(move || -> Result<Arc<ADBCPool<_>>> {
             let mut driver = ManagedDriver::load_from_name(
                 &driver_location,
@@ -416,10 +418,11 @@ impl AdbcFactory {
                 .build()
             })?;
 
-            let mut pool_builder = AdbcConnectionPoolBuilder::new(db)
-                .with_max_size(pool_size)
-                .with_min_idle(pool_min_idle)
-                .with_join_push_down(JoinPushDown::AllowedFor(join_context));
+            let mut pool_builder =
+                AdbcConnectionPoolBuilder::new(AdbcDatabase::new(db, &source_driver_name))
+                    .with_max_size(pool_size)
+                    .with_min_idle(pool_min_idle)
+                    .with_join_push_down(JoinPushDown::AllowedFor(join_context));
 
             if let Some(conn_opts) = conn_options {
                 pool_builder = pool_builder.with_conn_options(conn_opts);
@@ -469,7 +472,7 @@ impl AdbcFactory {
 
 async fn enrich_with_bigquery_metadata_from_weak_pool(
     driver_name: &str,
-    pool: &Weak<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Weak<ADBCPool<AdbcDatabase>>,
     table_reference: &TableReference,
     provider: Arc<dyn TableProvider>,
 ) -> Arc<dyn TableProvider> {
@@ -486,7 +489,7 @@ async fn enrich_with_bigquery_metadata_from_weak_pool(
 
 pub(crate) async fn enrich_with_bigquery_metadata(
     driver_name: &str,
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     table_reference: &TableReference,
     provider: Arc<dyn TableProvider>,
 ) -> Arc<dyn TableProvider> {
@@ -514,7 +517,7 @@ pub(crate) async fn enrich_with_bigquery_metadata(
 }
 
 async fn bigquery_schema_metadata(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     table_reference: &TableReference,
 ) -> std::result::Result<
     (HashMap<String, String>, FieldMetadata),
@@ -596,7 +599,7 @@ async fn bigquery_schema_metadata(
 }
 
 async fn first_string_result(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     sql: String,
 ) -> std::result::Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
     let conn = Arc::clone(pool).connect().await?;
@@ -616,7 +619,7 @@ async fn first_string_result(
 }
 
 async fn string_column_results(
-    pool: &Arc<ADBCPool<adbc_driver_manager::ManagedDatabase>>,
+    pool: &Arc<ADBCPool<AdbcDatabase>>,
     sql: String,
     column_count: usize,
 ) -> std::result::Result<Vec<Vec<Option<String>>>, Box<dyn std::error::Error + Send + Sync>> {
@@ -2250,12 +2253,15 @@ mod function_support_tests {
         InfoCode, ObjectDepth, OptionConnection, OptionDatabase, OptionStatement, OptionValue,
     };
     use adbc_core::{Connection, Database, Optionable, PartitionedResult, Statement};
-    use arrow::array::{ArrayRef, Int32Array, RecordBatch, RecordBatchReader, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{
+        ArrayRef, Int32Array, RecordBatch, RecordBatchReader, StringArray,
+        TimestampMicrosecondArray, UInt32Array, UnionArray,
+    };
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit, UnionFields};
     use arrow::record_batch::RecordBatchIterator;
     use arrow::util::pretty::pretty_format_batches;
-    use datafusion::common::TableReference;
     use datafusion::common::tree_node::TreeNode;
+    use datafusion::common::{ScalarValue, TableReference};
     use datafusion::config::ConfigOptions;
     use datafusion::datasource::{MemTable, TableProvider, provider_as_source};
     use datafusion::execution::SessionStateBuilder;
@@ -2266,13 +2272,16 @@ mod function_support_tests {
     };
     use datafusion::optimizer::AnalyzerRule;
     use datafusion::physical_plan::{collect, displayable};
-    use datafusion::prelude::{SessionContext, col, lit};
+    use datafusion::prelude::{SessionContext, cast, col, lit};
     use datafusion_federation::sql::federation_analyzer_rule;
     use datafusion_federation::{
         FederatedPlanNode, FederatedPlanner, FederatedTableProviderAdaptor,
         FederationAnalyzerForLogicalPlan,
     };
-    use datafusion_table_providers::sql::db_connection_pool::adbcpool::ADBCPool;
+    use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
+    use datafusion_table_providers::sql::db_connection_pool::adbcpool::{
+        ADBCPool, AdbcConnectionPoolBuilder,
+    };
 
     use super::{AdbcTableFactoryWithPolicy, dialect_for_driver};
     use runtime_datafusion::analyzer_rule::AnalyzerRulesBuilder;
@@ -2293,13 +2302,38 @@ mod function_support_tests {
         ])
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum StubDriver {
+        DescribesQueries,
+        /// Has no `execute_schema`, and refuses to run this text.
+        RunsAllBut(&'static str),
+        /// The first session stays in `first_zone`, and every later one is in UTC.
+        PostgreSql {
+            first_zone: &'static str,
+            autocommit: bool,
+        },
+    }
+
+    impl StubDriver {
+        const POSTGRES: Self = Self::PostgreSql {
+            first_zone: "UTC",
+            autocommit: true,
+        };
+
+        fn is_postgres(self) -> bool {
+            matches!(self, Self::PostgreSql { .. })
+        }
+    }
+
     /// Minimal in-process ADBC driver: enough for the connection pool to hand
     /// out connections, resolve table schemas, and optionally return fixed
     /// batches while recording executed SQL. Everything else reports
     /// `NotImplemented`.
     struct StubDatabase {
+        driver: StubDriver,
         schemas: Arc<HashMap<TableReference, Schema>>,
         statement_attempts: Arc<AtomicUsize>,
+        connections_opened: Arc<AtomicUsize>,
         batches: Option<Arc<Vec<RecordBatch>>>,
         submitted_sql: Arc<Mutex<Vec<String>>>,
     }
@@ -2307,8 +2341,10 @@ mod function_support_tests {
     impl Default for StubDatabase {
         fn default() -> Self {
             Self {
+                driver: StubDriver::DescribesQueries,
                 schemas: Arc::new([(TableReference::bare("t"), table_schema())].into()),
                 statement_attempts: Arc::default(),
+                connections_opened: Arc::default(),
                 batches: None,
                 submitted_sql: Arc::default(),
             }
@@ -2320,8 +2356,10 @@ mod function_support_tests {
             let submitted_sql = Arc::new(Mutex::new(Vec::new()));
             (
                 Self {
+                    driver: StubDriver::DescribesQueries,
                     schemas: Arc::new([(TableReference::bare("t"), table_schema())].into()),
                     statement_attempts: Arc::default(),
+                    connections_opened: Arc::default(),
                     batches: Some(Arc::new(batches)),
                     submitted_sql: Arc::clone(&submitted_sql),
                 },
@@ -2331,6 +2369,8 @@ mod function_support_tests {
     }
 
     struct StubConnection {
+        driver: StubDriver,
+        zone: &'static str,
         schemas: Arc<HashMap<TableReference, Schema>>,
         statement_attempts: Arc<AtomicUsize>,
         batches: Option<Arc<Vec<RecordBatch>>>,
@@ -2340,6 +2380,8 @@ mod function_support_tests {
     // same statement, which the ADBC table factory requires of every driver.
     #[derive(Clone)]
     struct StubStatement {
+        driver: StubDriver,
+        zone: &'static str,
         statement_attempts: Arc<AtomicUsize>,
         schema: Schema,
         batches: Option<Arc<Vec<RecordBatch>>>,
@@ -2370,7 +2412,13 @@ mod function_support_tests {
         type ConnectionType = StubConnection;
 
         fn new_connection(&self) -> AdbcResult<StubConnection> {
+            let opened_before = self.connections_opened.fetch_add(1, Ordering::SeqCst);
             Ok(StubConnection {
+                driver: self.driver,
+                zone: match self.driver {
+                    StubDriver::PostgreSql { first_zone, .. } if opened_before == 0 => first_zone,
+                    _ => "UTC",
+                },
                 schemas: Arc::clone(&self.schemas),
                 statement_attempts: Arc::clone(&self.statement_attempts),
                 batches: self.batches.clone(),
@@ -2391,7 +2439,12 @@ mod function_support_tests {
         fn set_option(&mut self, _key: Self::Option, _value: OptionValue) -> AdbcResult<()> {
             Err(not_implemented("set_option"))
         }
-        fn get_option_string(&self, _key: Self::Option) -> AdbcResult<String> {
+        fn get_option_string(&self, key: Self::Option) -> AdbcResult<String> {
+            if let StubDriver::PostgreSql { autocommit, .. } = self.driver
+                && key == OptionConnection::AutoCommit
+            {
+                return Ok(autocommit.to_string());
+            }
             Err(not_implemented("get_option_string"))
         }
         fn get_option_bytes(&self, _key: Self::Option) -> AdbcResult<Vec<u8>> {
@@ -2410,8 +2463,14 @@ mod function_support_tests {
 
         fn new_statement(&mut self) -> AdbcResult<StubStatement> {
             Ok(StubStatement {
+                driver: self.driver,
+                zone: self.zone,
                 statement_attempts: Arc::clone(&self.statement_attempts),
-                schema: table_schema(),
+                schema: self
+                    .schemas
+                    .get(&TableReference::bare("t"))
+                    .cloned()
+                    .unwrap_or_else(table_schema),
                 batches: self.batches.clone(),
                 submitted_sql: Arc::clone(&self.submitted_sql),
                 sql: String::new(),
@@ -2426,7 +2485,15 @@ mod function_support_tests {
             &self,
             _codes: Option<HashSet<InfoCode>>,
         ) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
-            Err(not_implemented("get_info"))
+            if !self.driver.is_postgres() {
+                return Err(not_implemented("get_info"));
+            }
+            let name: ArrayRef = Arc::new(StringArray::from(vec!["ADBC PostgreSQL Driver"]));
+            let fields = UnionFields::try_new([0], [Field::new("string", DataType::Utf8, true)])?;
+            let value = UnionArray::try_new(fields, vec![0].into(), None, vec![name])?;
+            let code: ArrayRef =
+                Arc::new(UInt32Array::from(vec![u32::from(&InfoCode::DriverName)]));
+            fixed_reader(vec![("info_name", code), ("info_value", Arc::new(value))])
         }
 
         fn get_objects(
@@ -2480,7 +2547,14 @@ mod function_support_tests {
         }
 
         fn commit(&mut self) -> AdbcResult<()> {
-            Err(not_implemented("commit"))
+            if !self.driver.is_postgres() {
+                return Err(not_implemented("commit"));
+            }
+            self.submitted_sql
+                .lock()
+                .expect("stub SQL recorder lock")
+                .push("COMMIT".to_string());
+            Ok(())
         }
 
         fn rollback(&mut self) -> AdbcResult<()> {
@@ -2552,7 +2626,21 @@ mod function_support_tests {
                 .lock()
                 .expect("stub SQL recorder lock")
                 .push(self.sql.clone());
+            if matches!(self.driver, StubDriver::RunsAllBut(refused) if refused == self.sql) {
+                return Err(not_implemented("this form of a query"));
+            }
+            if self.sql.contains("current_setting('TimeZone')") {
+                let text = |text: &str| Arc::new(StringArray::from(vec![text])) as ArrayRef;
+                let version = text("PostgreSQL 17.0 on x86_64-pc-linux-gnu");
+                return fixed_reader(vec![("version", version), ("zone", text(self.zone))]);
+            }
             let indices = projected_column_indices(&self.sql, &self.schema);
+            // As `MySQL` does.
+            if self.sql.starts_with("WITH fetch_schema")
+                && indices.iter().collect::<HashSet<_>>().len() < indices.len()
+            {
+                return Err(not_implemented("a CTE with two columns of one name"));
+            }
             let schema = Arc::new(self.schema.project(&indices).map_err(|error| {
                 AdbcError::with_message_and_status(error.to_string(), Status::Internal)
             })?);
@@ -2571,10 +2659,20 @@ mod function_support_tests {
         }
 
         fn execute_update(&mut self) -> AdbcResult<Option<i64>> {
-            Err(not_implemented("execute_update"))
+            if !self.driver.is_postgres() {
+                return Err(not_implemented("execute_update"));
+            }
+            self.submitted_sql
+                .lock()
+                .expect("stub SQL recorder lock")
+                .push(self.sql.clone());
+            Ok(None)
         }
 
         fn execute_schema(&mut self) -> AdbcResult<Schema> {
+            if matches!(self.driver, StubDriver::RunsAllBut(_)) {
+                return Err(not_implemented("execute_schema"));
+            }
             let indices = projected_column_indices(&self.sql, &self.schema);
             self.schema.project(&indices).map_err(|error| {
                 AdbcError::with_message_and_status(error.to_string(), Status::Internal)
@@ -2612,6 +2710,209 @@ mod function_support_tests {
         }
     }
 
+    fn fixed_reader(
+        columns: Vec<(&str, ArrayRef)>,
+    ) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+        let batch = RecordBatch::try_from_iter(columns)?;
+        let schema = batch.schema();
+        Ok(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+    }
+
+    /// Two columns of one name and `WITH RECURSIVE` have to stay at the top level: `MySQL`
+    /// refuses the first inside a CTE and `BigQuery` the second.
+    #[tokio::test]
+    async fn the_schema_of_a_query_is_read_with_the_query_at_the_top_level() {
+        const JOIN: &str = "SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.id = b.id";
+        const RECURSIVE: &str = "WITH RECURSIVE n AS (SELECT 1 AS id UNION ALL \
+             SELECT id + 1 FROM n WHERE id < 3) SELECT n.id, t.val FROM n JOIN t ON n.id = t.id";
+        const LIMITED: &str = "SELECT id FROM t ORDER BY id LIMIT 2";
+        const LIMITED_CTE: &str = "WITH n AS (SELECT id FROM t) SELECT id FROM n LIMIT 2";
+        let no_refusal = StubDriver::RunsAllBut("");
+        let refusal = StubDriver::RunsAllBut("SELECT id FROM t\nLIMIT 0");
+        let no_wrapper = StubDriver::RunsAllBut(
+            "WITH fetch_schema AS (SELECT id FROM t ORDER BY id LIMIT 2) \
+             SELECT * FROM fetch_schema LIMIT 0",
+        );
+        let wrapped =
+            |sql: &str| format!("WITH fetch_schema AS ({sql}) SELECT * FROM fetch_schema LIMIT 0");
+        let mut submitted = vec![];
+        let mut expected = vec![];
+        for (driver, sql, probes) in [
+            (no_refusal, JOIN, vec![format!("{JOIN}\nLIMIT 0")]),
+            (
+                no_wrapper,
+                LIMITED,
+                vec![wrapped(LIMITED), format!("({LIMITED})\nLIMIT 0")],
+            ),
+            (no_refusal, RECURSIVE, vec![format!("{RECURSIVE}\nLIMIT 0")]),
+            (no_refusal, LIMITED, vec![wrapped(LIMITED)]),
+            (no_refusal, LIMITED_CTE, vec![LIMITED_CTE.to_string()]),
+            (
+                refusal,
+                "SELECT id FROM t",
+                vec![
+                    "SELECT id FROM t\nLIMIT 0".to_string(),
+                    wrapped("SELECT id FROM t"),
+                ],
+            ),
+        ] {
+            let (mut database, submitted_sql) = StubDatabase::with_batches(vec![ilike_fixture()]);
+            database.driver = driver;
+            let pool = ADBCPool::new(database, None).expect("build the stub ADBC pool");
+            let connection = pool.connect().await.expect("a connection");
+            let connection = connection.as_sync().expect("a sync connection");
+            let rows = connection
+                .query_arrow(sql, &[], None)
+                .expect("the driver answers the statement");
+            if sql == JOIN {
+                let schema = rows.schema();
+                let names: Vec<_> = schema.fields().iter().map(|field| field.name()).collect();
+                assert_eq!(names, ["id", "id"]);
+            }
+            datafusion::physical_plan::common::collect(rows)
+                .await
+                .expect("read the rows");
+            submitted.push(
+                submitted_sql
+                    .lock()
+                    .expect("stub SQL recorder lock")
+                    .clone(),
+            );
+            expected.push([probes, vec![sql.to_string()]].concat());
+        }
+        assert_eq!(submitted, expected);
+    }
+
+    /// Every connection of a pool on the `PostgreSQL` driver runs in UTC, so that the
+    /// server reads and truncates a time as Spice does.
+    #[tokio::test]
+    async fn every_adbc_session_on_postgres_runs_in_utc() {
+        for connections in [1, 3] {
+            let (mut database, submitted_sql) = StubDatabase::with_batches(vec![]);
+            database.driver = StubDriver::POSTGRES;
+            let _pool = AdbcConnectionPoolBuilder::new(database)
+                .with_max_size(Some(connections))
+                .build()
+                .expect("build the stub ADBC pool");
+            let mut submitted_sql = submitted_sql
+                .lock()
+                .expect("stub SQL recorder lock")
+                .clone();
+            // Several connections open at the same time, so only one shows the order.
+            if connections > 1 {
+                submitted_sql.sort_by_key(|sql| !sql.starts_with("SET"));
+            }
+            let each = |sql: &str| vec![sql.to_string(); connections as usize];
+            let read = "SELECT pg_catalog.version(), pg_catalog.current_setting('TimeZone')";
+            assert_eq!(
+                submitted_sql,
+                [each("SET timezone TO 'UTC'"), each(read)].concat()
+            );
+        }
+    }
+
+    /// A session that stays in another zone is not used, and with autocommit off the
+    /// zone is committed, so that a later rollback cannot undo it.
+    #[tokio::test]
+    async fn an_adbc_session_that_would_not_stay_in_utc_is_replaced_or_committed() {
+        let (mut database, submitted_sql) = StubDatabase::with_batches(vec![]);
+        database.driver = StubDriver::PostgreSql {
+            first_zone: "Asia/Seoul",
+            autocommit: false,
+        };
+        let connections_opened = Arc::clone(&database.connections_opened);
+        let _pool = AdbcConnectionPoolBuilder::new(database)
+            .with_max_size(Some(1))
+            .build()
+            .expect("the second session is in UTC");
+        assert_eq!(connections_opened.load(Ordering::SeqCst), 2);
+        let set = "SET timezone TO 'UTC'";
+        let read = "SELECT pg_catalog.version(), pg_catalog.current_setting('TimeZone')";
+        assert_eq!(
+            *submitted_sql.lock().expect("stub SQL recorder lock"),
+            [set, read, set, read, "COMMIT"]
+        );
+    }
+
+    /// `PostgreSQL` gets the instant of a time in a named zone. A filter that has no such
+    /// form runs in Spice, here to keep the row at 00:30 in Seoul and not the one at 09:30.
+    #[tokio::test]
+    async fn an_adbc_scan_on_postgres_sends_a_zoned_time_as_its_instant_or_not_at_all() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let half_past = [15_i64, 24].map(|hour| (hour * 60 + 30) * 60 * 1_000_000);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(TimestampMicrosecondArray::from(half_past.to_vec()).with_timezone("UTC")),
+            ],
+        )
+        .expect("build the rows");
+        let in_seoul = cast(
+            col("ts"),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("Asia/Seoul".into())),
+        );
+        let from_midnight = in_seoul.clone().gt_eq(lit("1970-01-02"));
+        let midnight = Some(15 * 60 * 60 * 1_000_000);
+        let from_instant = col("ts").gt_eq(lit(ScalarValue::TimestampMicrosecond(
+            midnight,
+            Some("Asia/Seoul".into()),
+        )));
+        let as_text = cast(in_seoul, DataType::Utf8).eq(lit("1970-01-02T00:30:00+09:00"));
+        for (federated, filter, expected_sql, expected_rows) in [
+            (
+                true,
+                from_instant,
+                "SELECT t.id FROM t WHERE (t.ts >= CAST('1970-01-01T15:00:00+00:00' AS TIMESTAMP))",
+                "| 1  |\n| 2  |",
+            ),
+            (true, as_text.clone(), "SELECT t.id, t.ts FROM t", "| 1  |"),
+            (
+                false,
+                from_midnight,
+                "SELECT id FROM t WHERE (ts >= CAST('1970-01-01T15:00:00+00:00' AS TIMESTAMP))",
+                "| 1  |\n| 2  |",
+            ),
+            (false, as_text, "SELECT id, ts FROM t", "| 1  |"),
+        ] {
+            let (mut database, submitted_sql) = StubDatabase::with_batches(vec![batch.clone()]);
+            database.driver = StubDriver::POSTGRES;
+            database.schemas = Arc::new([(TableReference::bare("t"), (*schema).clone())].into());
+            let pool = Arc::new(ADBCPool::new(database, None).expect("build the stub ADBC pool"));
+            let provider = AdbcTableFactoryWithPolicy::new(pool, federated, "postgresql")
+                .table_provider(TableReference::bare("t"), dialect_for_driver("postgresql"))
+                .await
+                .expect("build the ADBC table provider");
+            let batches = federation_context()
+                .read_table(provider)
+                .and_then(|table| table.filter(filter.clone())?.select(vec![col("id")]))
+                .expect("plan the query")
+                .collect()
+                .await
+                .expect("run the query");
+            let rows = pretty_format_batches(&batches).expect("format the rows");
+            let submitted_sql = submitted_sql.lock().expect("stub SQL recorder lock");
+            assert_eq!(
+                (
+                    submitted_sql.last().map(String::as_str),
+                    rows.to_string().as_str()
+                ),
+                (
+                    Some(expected_sql),
+                    format!("+----+\n| id |\n+----+\n{expected_rows}\n+----+").as_str()
+                ),
+                "{filter}, federated: {federated}"
+            );
+        }
+    }
+
     fn projected_column_indices(sql: &str, schema: &Schema) -> Vec<usize> {
         let upper = sql.to_ascii_uppercase();
         let select_start = upper.find("SELECT ").map_or(0, |index| index + 7);
@@ -2621,6 +2922,17 @@ mod function_support_tests {
         let projection = &sql[select_start..select_end];
         if projection.trim() == "*" {
             return (0..schema.fields().len()).collect();
+        }
+        // A list of plain columns can name one twice, as in `a.id, b.id`.
+        let plain_columns: Option<Vec<usize>> = projection
+            .split(',')
+            .map(|item| {
+                let name = item.trim().rsplit('.').next()?.trim_matches(['"', '`']);
+                schema.index_of(name).ok()
+            })
+            .collect();
+        if let Some(indices) = plain_columns {
+            return indices;
         }
 
         let selected = schema

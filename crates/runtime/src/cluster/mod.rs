@@ -2980,7 +2980,7 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
 
     // These optimizations rely on shared mutable state within a single process and are
     // incorrect (or fatal) once a plan is split into stages that run in separate
-    // executor processes; `ballista_restricted_configuration` does not cover them.
+    // executor processes; `ballista_restricted_configuration` does not cover them all.
     {
         let opts = cfg.options_mut();
 
@@ -2988,8 +2988,8 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
         // runtime and pushes it into the probe-side scan via shared plan state; across
         // a stage boundary it can never be populated, and its serialized form carries
         // probe-side column indices that don't resolve against the receiving stage's
-        // schema. (TopK/aggregate dynamic filters stay enabled — they merely remain
-        // empty across stages rather than erroring.)
+        // schema. (TopK and aggregate dynamic filters are off too:
+        // `ballista_restricted_configuration` disables every dynamic filter.)
         opts.optimizer.enable_join_dynamic_filter_pushdown = false;
 
         // An uncorrelated scalar subquery is otherwise executed by a
@@ -3000,6 +3000,12 @@ fn apply_distributed_execution_config(cfg: SessionConfig) -> SessionConfig {
         // (DataFusion's documented escape hatch for distributed execution frameworks),
         // which distribute correctly.
         opts.optimizer.enable_physical_uncorrelated_scalar_subquery = false;
+
+        // Under memory pressure a nested loop join that emits unmatched left rows spills
+        // with state its partitions share. Each task polls one partition of its own copy,
+        // so the partitions never all finish and the join would hang; without the fallback
+        // it fails with a resource error instead.
+        opts.execution.enable_nlj_coordinated_fallback = false;
     }
 
     cfg
@@ -3384,6 +3390,7 @@ mod tests {
         // Single-process-only optimizations must be disabled for distributed execution.
         assert!(!opts.optimizer.enable_join_dynamic_filter_pushdown);
         assert!(!opts.optimizer.enable_physical_uncorrelated_scalar_subquery);
+        assert!(!opts.execution.enable_nlj_coordinated_fallback);
         // Ballista restricted configuration disables round-robin repartition.
         assert!(!opts.optimizer.enable_round_robin_repartition);
     }
@@ -3396,6 +3403,80 @@ mod tests {
                 .with_ballista_adaptive_query_planner(true),
         );
         assert!(!cfg.ballista_adaptive_query_planner_enabled());
+    }
+
+    /// While its scheduler is down, an executor warns of the first five polls that fail,
+    /// and logs the later ones at DEBUG.
+    #[test]
+    fn an_executor_warns_of_only_the_first_five_failed_polls() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use ballista_core::extension::SessionConfigExt;
+        use ballista_core::serde::BallistaCodec;
+        use ballista_core::serde::protobuf::ExecutorRegistration;
+        use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
+        use ballista_core::serde::scheduler::ExecutorSpecification;
+        use ballista_executor::{executor::Executor, health::ExecutorHealth};
+        use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&polls);
+        let scheduler = tower::service_fn(move |_: http::Request<tonic::body::Body>| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let down = tonic::Status::unavailable("the scheduler is down");
+            let down = down.into_http::<tonic::body::Body>();
+            std::future::ready(Ok::<_, std::convert::Infallible>(down))
+        });
+        let work_dir = TempDir::new().expect("dir");
+        let executor = Executor::new_basic(
+            ExecutorRegistration {
+                id: "executor-1".to_string(),
+                specification: Some(ExecutorSpecification::default().with_vcores(1).into()),
+                ..Default::default()
+            },
+            &work_dir.path().to_string_lossy(),
+            Arc::new(|_| Ok(Arc::default())),
+            Arc::new(::datafusion::prelude::SessionConfig::new_with_ballista),
+            1,
+        );
+        let poll_loop = ballista_executor::execution_loop::poll_loop(
+            SchedulerGrpcClient::new(scheduler),
+            Arc::new(executor),
+            BallistaCodec::<LogicalPlanNode, PhysicalPlanNode>::default(),
+            None,
+            None,
+            None,
+            ExecutorHealth::new(),
+        );
+
+        // Ballista logs through `log`. This connects `log` to `tracing`.
+        drop(tracing_subscriber::registry().set_default());
+        let lines = crate::tracing_util::lines_emitted_by(tracing::Level::DEBUG, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let ended = tokio::time::timeout(Duration::from_hours(1), poll_loop).await;
+                ended.expect_err("the executor goes on");
+            });
+        });
+        let polls = polls.load(Ordering::Relaxed);
+        assert!(polls > 10, "{polls} polls");
+        let mut failures = lines
+            .iter()
+            .filter(|line| line.contains("poll work loop failed"));
+        for attempt in 1..=polls {
+            let line = failures.next().expect("a line for each failed poll");
+            assert!(line.contains(&format!("(attempt {attempt})")), "{line}");
+            let level = if attempt <= 5 { " WARN " } else { "DEBUG " };
+            assert!(line.contains(level), "{line}");
+        }
+        assert_eq!(failures.next(), None);
     }
 
     fn create_signed_certificate(

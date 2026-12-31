@@ -47,7 +47,8 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::{EquivalenceProperties, OrderingRequirements, Partitioning};
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, CardinalityEffect, EmissionType, InvariantLevel, check_default_invariants,
+    Boundedness, CardinalityEffect, EmissionType, InvariantLevel, LimitBehavior,
+    check_default_invariants,
 };
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
@@ -412,7 +413,7 @@ impl ExecutionPlan for IcebergScanExec {
                             )
                             .state();
                             provider
-                                .scan(&session, projection.as_ref(), &filters, limit)
+                                .scan(&session, projection.as_deref(), &filters, limit)
                                 .await
                         })
                         .await?;
@@ -450,6 +451,10 @@ impl ExecutionPlan for IcebergScanExec {
 
     fn supports_limit_pushdown(&self) -> bool {
         false
+    }
+
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::Stops
     }
 
     fn with_fetch(&self, _limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
