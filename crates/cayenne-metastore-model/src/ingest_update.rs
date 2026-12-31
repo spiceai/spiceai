@@ -7,6 +7,8 @@
 
 use stateright::{Model, Property};
 
+const ACKNOWLEDGED_ROW_SURVIVES: &str = "an acknowledged row survives an update and recovery";
+
 #[derive(Clone, Debug)]
 pub(crate) struct Protocol {
     mode: &'static str,
@@ -135,12 +137,104 @@ impl Model for Protocol {
         Some(state)
     }
 
+    fn as_svg(&self, path: stateright::Path<State, Action>) -> Option<String> {
+        use crate::explorer::{Event, Timeline, Tone, holds, state_and_trace, steps};
+
+        let last = path.last_state().clone();
+        let events = steps(path)
+            .into_iter()
+            .map(|(before, action, after)| {
+                let lane = match action {
+                    Action::CommitUnrelated => 1,
+                    Action::Restart => 2,
+                    Action::StageDelete
+                    | Action::StageInsert
+                    | Action::CommitUpdate
+                    | Action::FailInsert => 0,
+                };
+                let tone = if holds(self, &after, ACKNOWLEDGED_ROW_SURVIVES) {
+                    match action {
+                        Action::StageDelete | Action::StageInsert => Tone::Staged,
+                        Action::CommitUpdate => Tone::Live,
+                        Action::FailInsert if after.buffered_delete => Tone::Staged,
+                        Action::FailInsert => Tone::Gone,
+                        Action::CommitUnrelated if after.unrelated_refused => Tone::Gone,
+                        Action::CommitUnrelated if before.row != after.row => Tone::Live,
+                        Action::CommitUnrelated | Action::Restart => Tone::Actor,
+                    }
+                } else {
+                    Tone::Bad
+                };
+                Event::on(
+                    lane,
+                    format!(
+                        "{action:?}: row {:?}, phase {:?}, delete buffered {}, refused {}",
+                        after.row, after.phase, after.buffered_delete, after.unrelated_refused
+                    ),
+                )
+                .tone(tone)
+                .breaking(&crate::explorer::broken(self, &before, &after))
+            })
+            .collect();
+        let row_tone = if holds(self, &last, ACKNOWLEDGED_ROW_SURVIVES) {
+            Tone::Live
+        } else {
+            Tone::Bad
+        };
+        let update_tone = if !holds(self, &last, ACKNOWLEDGED_ROW_SURVIVES) {
+            Tone::Bad
+        } else if last.buffered_delete {
+            Tone::Staged
+        } else {
+            match last.phase {
+                Phase::Ready => Tone::Actor,
+                Phase::DeleteBuffered | Phase::InsertBuffered => Tone::Staged,
+                Phase::Finished if last.row == Row::Replacement => Tone::Live,
+                Phase::Failed | Phase::Finished => Tone::Gone,
+            }
+        };
+        let boxes = vec![
+            (
+                "ACKNOWLEDGED ROW".into(),
+                vec![format!("head {:?}", last.row)],
+                row_tone,
+            ),
+            (
+                "UPDATE".into(),
+                vec![
+                    format!("phase {:?}", last.phase),
+                    format!("delete buffered {}", last.buffered_delete),
+                ],
+                update_tone,
+            ),
+            (
+                "UNRELATED COMMIT".into(),
+                vec![
+                    format!("attempted {}", last.unrelated_attempted),
+                    format!("refused {}", last.unrelated_refused),
+                ],
+                Tone::Actor,
+            ),
+            (
+                "RECOVERY".into(),
+                vec![format!("restarted {}", last.restarted)],
+                Tone::Actor,
+            ),
+        ];
+        Some(state_and_trace(
+            &boxes,
+            &Timeline {
+                lanes: vec!["update".into(), "other commit".into(), "recovery".into()],
+                events,
+            },
+        ))
+    }
+
     fn properties(&self) -> Vec<Property<Self>> {
         let mut properties = vec![
-            Property::always(
-                "an acknowledged row survives an update and recovery",
-                |_, state: &State| state.row != Row::Missing,
-            ),
+            Property::always(ACKNOWLEDGED_ROW_SURVIVES, |_, state: &State| {
+                state.row != Row::Missing
+            }),
             Property::sometimes("a replacement commits", |_, state: &State| {
                 state.row == Row::Replacement
             }),

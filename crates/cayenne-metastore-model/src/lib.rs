@@ -6037,7 +6037,8 @@ mod explorer_tests {
             .collect();
         assert_eq!(render.drawn, expected);
         assert!(render.families.contains("ingest-log"));
-        assert_eq!(render.families.len(), 49, "{:?}", render.families);
+        assert!(render.families.contains("ingest-update"));
+        assert_eq!(render.families.len(), 50, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
