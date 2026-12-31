@@ -126,6 +126,10 @@ pub struct RuntimeStatus {
     shutdown_token: CancellationToken,
     /// A refresh can finish before registration or cache warmup has completed.
     dataset_ready_hold: Arc<RwLock<DatasetReadyHold>>,
+    /// `true` from [`Self::hold_ready_for_components`] until
+    /// [`Self::release_ready_for_components`]. Components without a status are missing from
+    /// [`Self::statuses`] meanwhile, so the ones in it do not say whether the runtime is ready.
+    components_pending: Arc<AtomicBool>,
     /// Outbound Spice Cloud management connection. Kept out of the component
     /// readiness map so a failed Cloud export cannot flip `/v1/ready`.
     management: Arc<RwLock<Option<ManagementConnectionStatus>>>,
@@ -334,6 +338,7 @@ impl Default for RuntimeStatus {
             ready_state: Arc::new(RwLock::new(RuntimeReadyState::default())),
             shutdown_token: CancellationToken::new(),
             dataset_ready_hold: Arc::default(),
+            components_pending: Arc::new(AtomicBool::new(false)),
             management: Arc::new(RwLock::new(None)),
             changes_decode_degraded: Arc::new(RwLock::new(HashSet::new())),
         }
@@ -724,6 +729,19 @@ impl RuntimeStatus {
         self.apply_dataset_status_now(dataset, status);
     }
 
+    /// Keep the runtime not ready until [`Self::release_ready_for_components`].
+    ///
+    /// Call before anything can ask for readiness and before the components have a status. The
+    /// statuses themselves are not held back.
+    pub fn hold_ready_for_components(&self) {
+        self.components_pending.store(true, Ordering::SeqCst);
+    }
+
+    /// Every component has a status, so readiness follows from the statuses. No-op if not holding.
+    pub fn release_ready_for_components(&self) {
+        self.components_pending.store(false, Ordering::SeqCst);
+    }
+
     /// Hold dataset `Ready` until [`Self::release_dataset_ready`].
     ///
     /// Call before any dataset can become ready. `Ready` updates are remembered
@@ -897,6 +915,7 @@ impl RuntimeStatus {
     ///
     /// Returns `false` if:
     /// - No components have been registered yet.
+    /// - The components are still being registered ([`Self::hold_ready_for_components`]).
     /// - There are one or more registered components that have never been in the `Ready` state.
     /// - A newly installed dataset still has to recover its acknowledged writes.
     /// - The runtime is in the process of shutting down.
@@ -945,7 +964,7 @@ impl RuntimeStatus {
     }
 
     fn is_ready_with(&self, unhealthy: UnhealthyComponents) -> bool {
-        if self.is_shutdown() {
+        if self.is_shutdown() || self.components_pending.load(Ordering::SeqCst) {
             return false;
         }
 
@@ -1655,6 +1674,25 @@ mod tests {
 
         status.release_dataset_ready();
         assert!(status.is_ready());
+    }
+
+    #[test]
+    fn test_is_ready_false_until_the_components_are_registered() {
+        for ready_state in [RuntimeReadyState::OnLoad, RuntimeReadyState::OnRegistration] {
+            let status = RuntimeStatus::new();
+            status.set_ready_state(ready_state);
+            status.hold_ready_for_components();
+            status.update_dataset(
+                &TableReference::partial("runtime", "metrics"),
+                ComponentStatus::Ready,
+            );
+            assert!(!status.is_ready());
+            assert!(!status.is_ready_allowing_unhealthy());
+
+            status.release_ready_for_components();
+            assert!(status.is_ready());
+            assert!(status.is_ready_allowing_unhealthy());
+        }
     }
 
     #[test]

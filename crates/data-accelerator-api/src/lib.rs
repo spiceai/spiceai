@@ -603,6 +603,19 @@ pub enum StoredReplicaTableError {
     },
 }
 
+/// [`DataAccelerator::init`] could not drop a shared acceleration for
+/// `mode: file_create`, because another instance writes it. Nothing was changed:
+/// initializing the dataset again drops it once this instance writes it
+/// ([`WriterRole::writes`]).
+#[derive(Debug, Snafu)]
+#[snafu(display(
+    "Dataset '{dataset}' ({engine}) is written by another Spice instance, so `mode: file_create` cannot replace its copy yet. This instance loads the dataset once the other instance stops writing it."
+))]
+pub struct RecreateAwaitsWriter {
+    pub dataset: String,
+    pub engine: &'static str,
+}
+
 /// Which instance writes an acceleration shared with other instances, and
 /// when it must be reopened; see [`DataAccelerator::writer_role`].
 #[derive(Clone, Debug)]

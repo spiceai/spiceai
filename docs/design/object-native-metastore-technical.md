@@ -548,6 +548,14 @@ requester is gone, the handoff can still pause writes once, until the lease
 lapses and a standby takes over.
 Balancing requests have the same bound.
 
+A drop commits to the dataset's log and then removes the name from the
+registry, and the two leases can come free seconds apart after their holder
+stops. So an instance that writes the dataset, but not the registry, first asks
+for the registry the same way, for up to two lease durations, and refuses the
+drop before the log changes when it still cannot write it. A registry that moves
+to another instance between the two commits leaves the dataset named without its
+table until the drop is repeated.
+
 A create's registration commits only while the registry still names no folder
 for the dataset, and holds exactly the bookkeeping the create moved into its
 log. Both are checked against the state the commit applies to. A create on an
