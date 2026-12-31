@@ -433,6 +433,22 @@ impl Inner {
         sent: Sent,
     ) -> CatalogResult<()> {
         let cause = match sent {
+            // Reading back whether the commit landed found a later writer's
+            // head: the commit stands, and this state lacks what followed it.
+            Sent::Head(Ok(Outcome::Accepted { commit })) if self.overtaken() => {
+                self.committed_record(commit, &record);
+                self.unconfirmed = None;
+                self.outcomes.committed(ids);
+                tracing::info!("{}", fenced_message(&self.dataset));
+                self.stop = Some(Stop::Fenced);
+                if let Err(error) = self.reload_committed(fenced_message(&self.dataset)).await {
+                    tracing::debug!(
+                        "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
+                        subject(&self.dataset)
+                    );
+                }
+                return Ok(());
+            }
             Sent::Head(Ok(Outcome::Accepted { commit })) => {
                 self.accepted(commit, record).await;
                 self.outcomes.committed(ids);

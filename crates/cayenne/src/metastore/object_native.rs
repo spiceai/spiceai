@@ -245,6 +245,9 @@ struct Inner {
     /// A background task is resolving [`Stop::Unresolved`] or reloading after
     /// [`Stop::Fenced`].
     recovering: bool,
+    /// The generation a takeover of this log in progress opens it at, which
+    /// raises the head without another instance writing it.
+    taking_over_at: u64,
     /// The commit whose outcome left the log [`Stop::Unresolved`], when its
     /// prepared attempt is known: recovery resolves it from the head, which
     /// takes one read once the store answers, before reopening the log.

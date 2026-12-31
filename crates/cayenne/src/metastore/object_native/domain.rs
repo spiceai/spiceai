@@ -110,22 +110,22 @@ impl Domain {
     /// unit opens them once every member is taken over. Returns whether this
     /// process did not write the log before.
     ///
-    /// A replica keeps serving reads meanwhile: the log opens as its writer
-    /// without holding the state, which reads need to follow the other
-    /// instance's commits, and a store whose writes stall would otherwise hold
+    /// A log with nothing of its own to settle keeps serving reads meanwhile:
+    /// it opens as its writer without holding the state, which reads need to
+    /// follow the head, and a store whose writes stall would otherwise hold
     /// them up for as long as the attempt lasts.
     pub(super) async fn take_over_at(&self, generation: u64) -> CatalogResult<bool> {
         let mut inner = self.inner.take().await;
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
-        if inner.serving_replica_head().is_some() {
+        if inner.settled_head().is_some() {
+            inner.taking_over_at = generation;
             let open = inner.writer_open();
             drop(inner);
             let (writer, carried_landed) = open.run(Some(generation), None).await?;
             inner = self.inner.take().await;
             inner.ensure_not_overtaken(&writer)?;
             inner.install_writer(writer, carried_landed);
-            inner.resolve_decided_transactions().await?;
         } else {
             inner.become_writer(Some(generation)).await?;
         }
@@ -314,17 +314,7 @@ impl Domain {
             return Ok(false);
         }
         let prefix = self.inner.take().await.reader.prefix.clone();
-        let Some(generation) = unit.take_alone(&prefix).await? else {
-            return Ok(false);
-        };
-        if let Err(error) = self.take_over_at(generation).await {
-            unit.end_alone(self, &prefix).await;
-            return Err(error);
-        }
-        // This operation writes this member alone even while another member
-        // keeps the shared unit declined.
-        self.name_writer(Some(Arc::from(unit.identity())));
-        Ok(true)
+        unit.take_alone(self, &prefix).await
     }
 
     /// End [`Self::write_alone`]: commit what it wrote, follow the log as a
@@ -346,13 +336,22 @@ impl Domain {
 
     /// This log's part of a transaction across datasets: commit its buffered
     /// changes, then a `Prepare` holding the publications' actions. Returns the
-    /// footprint. The caller holds [`StateSlot::reserve`].
+    /// footprint. The caller holds [`StateSlot::reserve`]. `generation` is the
+    /// one the transaction's intent names; at any other, recovery could take
+    /// the coordinator for fenced while this `Prepare` can still land.
     pub(super) async fn prepare(
         &self,
         txn: &str,
+        generation: u64,
         publications: &[crate::catalog::CatalogPublication<'_>],
     ) -> CatalogResult<Vec<String>> {
         let mut inner = self.inner.take_reserved().await;
+        inner.ensure_accepting()?;
+        if inner.writer()?.generation() != generation {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: fenced_message(&self.name),
+            });
+        }
         let mut batch = inner.publication_actions(publications)?;
         inner.stamp(&mut batch);
         let footprint: std::collections::BTreeSet<String> = batch
@@ -372,6 +371,47 @@ impl Domain {
             })))
             .await?;
         Ok(footprint)
+    }
+
+    /// The generation a transaction across datasets prepares on this log at.
+    /// The caller holds [`StateSlot::reserve`].
+    pub(super) async fn preparing_generation(&self) -> CatalogResult<u64> {
+        let inner = self.inner.take_reserved().await;
+        inner.ensure_accepting()?;
+        Ok(inner.writer()?.generation())
+    }
+
+    /// Whether this process writes the log and it holds a transaction across
+    /// datasets prepared, read without waiting for a commit in flight.
+    pub(super) fn holds_prepared(&self) -> bool {
+        self.inner
+            .published_by_writer()
+            .is_some_and(|published| !published.state.prepared.is_empty())
+    }
+
+    /// Apply the outcome of every transaction this log holds prepared whose
+    /// decision was recorded only after this process took the log over: its
+    /// coordinator, on the instance fenced by that takeover, cannot.
+    pub(super) async fn apply_late_decisions(&self) -> CatalogResult<()> {
+        let Some(published) = self.inner.published_by_writer() else {
+            return Ok(());
+        };
+        let transactions = transactions_beside(&published.prefix, self.is_registry());
+        for txn in published.state.prepared.keys() {
+            if super::transactions::read_decision(&published.store, &transactions, txn)
+                .await?
+                .is_some()
+            {
+                // Waits for a coordinator of this process, which resolves its
+                // own transactions.
+                let mut inner = self.inner.take().await;
+                if matches!(inner.head, Head::Writer(_)) && inner.stop.is_none() {
+                    inner.resolve_decided_transactions().await?;
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Commit the decided outcome of `txn` on this log.
@@ -1103,13 +1143,15 @@ struct WriterOpen {
 
 impl WriterOpen {
     /// [`Inner::open`] at `generation`, or at the head's next: the log's
-    /// writer, and whether the history it replayed shows `carried` landed.
+    /// writer, with every decided transaction across datasets applied, and
+    /// whether the history it replayed shows `carried` landed. A decision that
+    /// cannot be read or applied fails the open, so no log is written without it.
     async fn run(
         self,
         generation: Option<u64>,
         carried: Option<&object_store_occ::headlog::PreparedAttempt>,
     ) -> CatalogResult<(Inner, bool)> {
-        let (writer, _, carried_landed) = Inner::open(
+        let (mut writer, _, carried_landed) = Inner::open(
             self.store,
             self.prefix,
             self.config,
@@ -1121,6 +1163,7 @@ impl WriterOpen {
             carried,
         )
         .await?;
+        writer.resolve_decided_transactions().await?;
         Ok((writer, carried_landed))
     }
 }
@@ -2862,7 +2905,7 @@ impl Inner {
         let carried = self.carried_attempt();
         let (writer, carried_landed) = self.writer_open().run(generation, carried.as_ref()).await?;
         self.install_writer(writer, carried_landed);
-        self.resolve_decided_transactions().await
+        Ok(())
     }
 
     /// What opening this log as its writer needs of it.
@@ -2892,11 +2935,14 @@ impl Inner {
         *self = writer;
     }
 
-    /// The head this log has followed as a replica that serves reads and has
-    /// nothing of its own to settle; `None` for any other log.
-    fn serving_replica_head(&self) -> Option<&object_store_occ::headlog::Head> {
-        let Head::Replica(reader) = &self.head else {
-            return None;
+    /// The head this log last read, while it serves reads and has nothing of
+    /// its own to settle: a replica, or a writer whose lease is taken again.
+    /// `None` for any other log.
+    fn settled_head(&self) -> Option<&object_store_occ::headlog::Head> {
+        let head = match &self.head {
+            Head::Replica(reader) => &reader.state().head,
+            Head::Writer(writer) => &writer.state().head,
+            Head::ReplicatedCopy | Head::Lent => return None,
         };
         let settled = matches!(self.stop, None | Some(Stop::Replica))
             && !self.recovering
@@ -2904,17 +2950,17 @@ impl Inner {
             && self.unconfirmed.is_none()
             && self.in_flight.is_none()
             && self.pending.is_empty();
-        settled.then(|| &reader.state().head)
+        settled.then_some(head)
     }
 
-    /// Refuse `writer`, which opened while this log went on serving reads as a
-    /// replica, when the log has moved past it: another instance took the log
+    /// Refuse `writer`, which opened while this log went on serving reads,
+    /// when the log has moved past it: another instance took the log
     /// over since, and its commits may be in answers this log already gave, so
     /// installing `writer` would take them back. Refuse it too on a log of
     /// another incarnation, whose generations and commits do not compare: a
     /// folder holds one log ever, so its state was replaced under this instance.
     fn ensure_not_overtaken(&self, writer: &Self) -> CatalogResult<()> {
-        let current = match (self.serving_replica_head(), &writer.head) {
+        let current = match (self.settled_head(), &writer.head) {
             (Some(followed), Head::Writer(opened)) => {
                 let opened = &opened.state().head;
                 followed.incarnation == opened.incarnation
@@ -3220,6 +3266,7 @@ impl Inner {
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
                 recovering: false,
+                taking_over_at: 0,
                 unresolved_attempt: None,
                 unconfirmed: None,
                 retake: super::Retake::Reopen,
@@ -3336,18 +3383,29 @@ impl Inner {
         let Head::Writer(writer) = &self.head else {
             return Ok(self.followed(served));
         };
-        if self.data_writes.allows() {
-            return Ok(self.followed(served));
-        }
-        let Some(head) = writer.changed_head().await.map_err(super::read_failure)? else {
-            return Ok(self.followed(served));
+        // The head this writer last read may already be a later writer's, whose
+        // commits this state lacks: unchanged since then is not current.
+        let taken_over = if self.overtaken() {
+            true
+        } else {
+            if self.data_writes.allows() {
+                return Ok(self.followed(served));
+            }
+            let Some(head) = writer.changed_head().await.map_err(super::read_failure)? else {
+                return Ok(self.followed(served));
+            };
+            head.lease > writer.state().head.lease && head.lease != self.taking_over_at
         };
-        let taken_over = head.lease > writer.state().head.lease;
         self.reload_committed(fenced_message(&self.dataset)).await?;
         if taken_over {
             tracing::info!("{}", super::handed_over_message(&self.dataset, None));
         }
         Ok(self.followed(served))
+    }
+
+    /// Whether the head this writer last read is a later writer's.
+    pub(super) fn overtaken(&self) -> bool {
+        matches!(&self.head, Head::Writer(writer) if writer.state().head.lease > writer.generation())
     }
 
     /// Remember when the writer built the current revision's oldest record to
@@ -6184,7 +6242,7 @@ mod tests {
             replica.inner.take(),
         )
         .await
-        .serving_replica_head()
+        .settled_head()
         .cloned()
         .expect("the replica serves reads");
         assert_eq!(
@@ -6218,7 +6276,7 @@ mod tests {
             .inner
             .take()
             .await
-            .serving_replica_head()
+            .settled_head()
             .cloned()
             .expect("the replica serves reads");
         create_log_again(&store).await;
@@ -6288,7 +6346,7 @@ mod tests {
             .inner
             .take()
             .await
-            .serving_replica_head()
+            .settled_head()
             .cloned()
             .expect("the replica serves reads");
         let checkpointing = Domain::open_with_config(
@@ -6345,7 +6403,7 @@ mod tests {
             replica.inner.take(),
         )
         .await
-        .serving_replica_head()
+        .settled_head()
         .expect("the replica serves reads")
         .commit;
         assert_eq!(cursor, followed.commit, "precondition: no read moved it");
@@ -6378,7 +6436,7 @@ mod tests {
             replica.inner.take(),
         )
         .await
-        .serving_replica_head()
+        .settled_head()
         .cloned()
         .expect("the replica serves reads");
         assert_ne!(

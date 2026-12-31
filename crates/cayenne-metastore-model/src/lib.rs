@@ -952,6 +952,22 @@ pub fn runs() -> Vec<Run> {
             failure: "an instance's local state never goes back",
         },
         Run {
+            name: "standby-reads-lost-response",
+            family: "standby",
+            mode: "standby-reads-lost-response",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-lost-response-unchecked",
+            family: "standby",
+            mode: "standby-reads-lost-response-unchecked",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
             name: "standby-reads-response-time",
             family: "standby",
             mode: "standby-reads-response-time",

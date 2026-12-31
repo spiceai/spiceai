@@ -1382,17 +1382,38 @@ impl UnitLease {
         })
     }
 
-    /// Take the own lease of the member log at `prefix` alone, at a
-    /// generation above every member head, for one operation on that dataset
-    /// while another member keeps the unit declined here
-    /// ([`Domain::write_alone`]). Returns the generation, or `None` when the
-    /// unit is not a shared one declined by a member, or another instance
-    /// holds that lease.
-    pub(super) async fn take_alone(&self, prefix: &Path) -> CatalogResult<Option<u64>> {
+    /// Take the member `domain`, the log at `prefix`, over alone under its own
+    /// lease, for one operation on that dataset while another member keeps the
+    /// unit declined here ([`Domain::write_alone`]). Returns whether it did:
+    /// `false` when the unit is not a shared one declined by a member, or
+    /// another instance holds that lease.
+    ///
+    /// The lease state stays locked until the log is written, so no decline
+    /// hands the lease back between the two and leaves a writer without one.
+    pub(super) async fn take_alone(&self, domain: &Domain, prefix: &Path) -> CatalogResult<bool> {
         let _held = self.held.lock().await;
         if !self.shared || !self.declined() {
-            return Ok(None);
+            return Ok(false);
         }
+        let Some(generation) = self.take_member_lease_alone(prefix).await? else {
+            return Ok(false);
+        };
+        if let Err(error) = domain.take_over_at(generation).await {
+            if self.declined() {
+                domain.hand_over(Handoff::Transfer(None)).await;
+                self.release_member_lease(prefix.as_ref()).await;
+            }
+            return Err(error);
+        }
+        // Named although the unit is declined: the instance writes this member.
+        domain.name_writer(Some(Arc::from(self.identity())));
+        Ok(true)
+    }
+
+    /// Take the own lease of the member log at `prefix`, at a generation above
+    /// every member head. Returns the generation, or `None` when another
+    /// instance holds that lease.
+    async fn take_member_lease_alone(&self, prefix: &Path) -> CatalogResult<Option<u64>> {
         let key = prefix.to_string();
         self.prefixes.lock().insert(key.clone());
         let path = stored_prefix(&key).join("leases").join("writer.json");
@@ -1928,6 +1949,21 @@ impl UnitLease {
                         }
                     }
                     drop(held);
+                    for member in self.members() {
+                        if !member.holds_prepared() {
+                            continue;
+                        }
+                        // Apart from the renewals: it may wait for a
+                        // transaction of this process.
+                        tokio::spawn(async move {
+                            if let Err(error) = member.apply_late_decisions().await {
+                                tracing::debug!(
+                                    "{} could not apply a decided transaction yet, and retries at the next lease renewal: {error}",
+                                    subject(member.dataset_name())
+                                );
+                            }
+                        });
+                    }
                     self.answer_handoff_request(generation).await;
                     return next;
                 }
@@ -3500,6 +3536,168 @@ mod tests {
                 (a.data_writes.allows(), b.data_writes.allows()),
                 (true, true),
                 "the unit writes both datasets"
+            );
+        }
+
+        /// A member that declines while another is being taken over alone hands
+        /// back no lease that takeover then writes under.
+        #[tokio::test]
+        async fn a_dataset_is_never_written_alone_after_its_lease_was_handed_back() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+
+            let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let units = units(
+                &store,
+                "w",
+                WriteUnits::default().with_consumer("s", &["a", "b", "c"]),
+            );
+            let a = open(&store, &units, "w", "a", true).await;
+            let b = open(&store, &units, "w", "b", true).await;
+            let c = open(&store, &units, "w", "c", true).await;
+            b.decline_lease().await;
+            assert_eq!(a.writer_generation().await, None, "precondition");
+
+            faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::Hold);
+            let alone = tokio::spawn({
+                let a = Arc::clone(&a);
+                async move { a.write_alone().await }
+            });
+            let write = faults.wait_held(None).await;
+            let lease = || async {
+                let read = store.get(&Path::from("a/leases/writer.json")).await;
+                String::from_utf8(read.expect("lease").bytes().await.expect("body").to_vec())
+                    .expect("utf-8")
+            };
+            let declining = tokio::spawn({
+                let c = Arc::clone(&c);
+                async move { c.decline_lease().await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            faults.deliver(write).await.expect("apply the head write");
+            faults.answer(write).expect("answer the head write");
+            let _ = alone.await.expect("join");
+            declining.await.expect("join");
+            let commit = a.set_sidecar_value("k", Some(vec![1])).await;
+            let lease = lease().await;
+            let lease: serde_json::Value = serde_json::from_str(&lease).expect("json");
+
+            assert!(
+                commit.is_err() || lease["lease-duration-ms"].as_u64().expect("duration") > 0,
+                "committed to a dataset whose lease was handed back"
+            );
+        }
+
+        /// A member already taken over answers queries while the unit's retry
+        /// takes it over again, as one still a replica does.
+        #[tokio::test]
+        async fn a_unit_serves_reads_while_a_partial_takeover_is_retried() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+
+            let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let groups = WriteUnits::default().with_consumer("s", &["a", "b"]);
+            let writer_units = units(&store, "w", groups.clone());
+            let standby_units = units(&store, "r", groups);
+            let writer_a = open(&store, &writer_units, "w", "a", true).await;
+            let _writer_b = open(&store, &writer_units, "w", "b", true).await;
+            let a = open(&store, &standby_units, "r", "a", false).await;
+            let b = open(&store, &standby_units, "r", "b", false).await;
+            writer_a
+                .unit
+                .as_ref()
+                .expect("a leased log has a unit")
+                .hand_over(Handoff::Transfer(None))
+                .await;
+            faults.fail_while(Op::Cas, |p| p.as_ref() == "b/head");
+            keep(&a).await;
+            assert!(a.writer_generation().await.is_some(), "precondition");
+            assert_eq!(b.writer_generation().await, None, "precondition");
+            faults.clear_rules();
+            faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::Hold);
+            let taking = tokio::spawn({
+                let a = Arc::clone(&a);
+                async move { keep(&a).await }
+            });
+            let write = faults.wait_held(None).await;
+            let wait = std::time::Duration::from_secs(3);
+            let a_read = tokio::time::timeout(wait, a.follow_replica_view(0)).await;
+            let b_read = tokio::time::timeout(wait, b.follow_replica_view(0)).await;
+            let answered = (
+                a_read.is_ok_and(|read| read.is_ok()),
+                b_read.is_ok_and(|read| read.is_ok()),
+            );
+            faults.deliver(write).await.expect("apply the head write");
+            faults.answer(write).expect("answer the head write");
+            taking.await.expect("the takeover ends");
+            assert_eq!(answered, (true, true));
+            assert!(
+                a.data_writes.allows() && b.data_writes.allows(),
+                "the retry takes the whole unit over"
+            );
+        }
+
+        /// A writer that reads back a commit whose response was lost, and finds
+        /// a later writer's head, serves that writer's commits too.
+        #[tokio::test]
+        async fn a_resolved_commit_does_not_hide_a_later_writers_commit() {
+            use object_store_sim::Op;
+            use object_store_sim::fault::{Fault, FaultStore};
+
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let units = units(&store, "w", WriteUnits::default());
+            let a = open(&store, &units, "w", "a", true).await;
+            keep(&a).await;
+            faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::DropResponse);
+            faults.gate_reads(|p| p.as_ref() == "a/head");
+            let committing = tokio::spawn({
+                let a = Arc::clone(&a);
+                async move { a.set_sidecar_value("k1", Some(vec![1])).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_gated(1))
+                .await
+                .expect("the commit reads the head back");
+            a.data_writes.set(false);
+            let later = Domain::open_with_config(
+                Arc::clone(&objects),
+                Path::from("a"),
+                NativeCatalogConfig::default(),
+                true,
+                None,
+                "a",
+                None,
+            )
+            .await
+            .expect("another instance takes the log over");
+            assert_eq!(
+                later.sidecar_value("k1").await.expect("read"),
+                Some(vec![1]),
+                "premise: the first commit landed"
+            );
+            later
+                .set_sidecar_value("k2", Some(vec![2]))
+                .await
+                .expect("the later writer commits");
+            faults.open_reads();
+            let committed = committing.await.expect("join").map_err(|e| e.to_string());
+            let view = a.follow_replica_view(0).await;
+            let seen = view.map(|view| {
+                let position = |key: &str| {
+                    let key = (key.to_string(), String::new());
+                    view.reader.state.positions.get(&key).cloned()
+                };
+                (position("k1"), position("k2"))
+            });
+            let seen = seen.map_err(|e| e.to_string());
+            assert_eq!(committed, Ok(()), "the first commit landed");
+            assert_eq!(
+                seen,
+                Ok((Some(vec![1]), Some(vec![2]))),
+                "a query sees every commit acknowledged before it started"
             );
         }
 

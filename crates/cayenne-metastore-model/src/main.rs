@@ -86,6 +86,7 @@ fn main() -> Result<(), String> {
                 "standby",
                 "standby-reads",
                 "standby-reads-install",
+                "standby-reads-lost-response",
                 "standby-reads-reclaim",
                 "commits-etag",
                 "commits-commit-focus-copy-2-exhaust",

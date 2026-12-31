@@ -341,8 +341,9 @@ impl Replay {
             }
             1 => {
                 let reservation = handle.inner.reserve().await;
+                let generation = handle.preparing_generation().await?;
                 let footprint = handle
-                    .prepare(TXN, &[publication(&table, "txn", sequence)])
+                    .prepare(TXN, generation, &[publication(&table, "txn", sequence)])
                     .await;
                 drop(reservation);
                 self.participants[i].footprint = Some(footprint?);

@@ -451,14 +451,19 @@ impl ObjectNativeCatalog {
         for (domain, _) in &groups {
             reservations.push(HeldReservation::take(domain).await);
         }
+        let mut generations = Vec::with_capacity(groups.len());
+        for (domain, _) in &groups {
+            generations.push(domain.preparing_generation().await?);
+        }
         let txn = uuid::Uuid::now_v7().to_string();
         let deadline = tokio::time::Instant::now() + self.config.transaction_deadline;
         let intent = proto::Intent {
             participants: groups
                 .iter()
-                .map(|(domain, _)| proto::Participant {
+                .zip(&generations)
+                .map(|((domain, _), lease)| proto::Participant {
                     folder: domain.folder.clone(),
-                    lease: domain.opened.lease,
+                    lease: *lease,
                 })
                 .collect(),
             deadline_unix_millis: (chrono::Utc::now()
@@ -473,11 +478,9 @@ impl ObjectNativeCatalog {
             )
             .await
             .map_err(invalid)?;
-        let prepared = futures::future::join_all(
-            groups
-                .iter()
-                .map(|(domain, publications)| domain.prepare(&txn, publications)),
-        )
+        let prepared = futures::future::join_all(groups.iter().zip(&generations).map(
+            |((domain, publications), generation)| domain.prepare(&txn, *generation, publications),
+        ))
         .await;
         let all_prepared = prepared.iter().all(Result::is_ok);
         let mut prepare_error = None;
@@ -911,9 +914,11 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<Vec<String>> {
         let domain = self.for_table(table_id);
         let _reservation = domain.inner.reserve().await;
+        let generation = domain.preparing_generation().await?;
         domain
             .prepare(
                 txn,
+                generation,
                 &[crate::catalog::CatalogPublication {
                     table_id,
                     snapshot_id: txn,
