@@ -1,0 +1,217 @@
+name: results-cache-warmup
+duration: 60s
+tags: [long]
+description: >
+  With `runtime.caching.sql_results.warmup: on_first_refresh`, the SQL results
+  cache records the shapes of the queries it answers (a shape is one query whose
+  equality-filter value differs: here `WHERE id = 1` and `WHERE id = 2`, and one
+  with a bound parameter), at most the first ten, and after a restart and the
+  dataset's first refresh fills the cache from them before the dataset is ready:
+  each shape is replayed with up to 1,024 distinct values of the dataset, so a
+  dataset of 200 rows is warmed for every id and one of 1,500 rows for 1,024
+  ids. A warmed entry holds what the refreshed data says, not what it said when
+  the shape was recorded, and answers `only-if-cached`; a shape past the first
+  ten is not warmed. Later refreshes do not warm again.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-warmup
+  runtime:
+    caching:
+      sql_results:
+        enabled: true
+        warmup: on_first_refresh
+        item_ttl: 30m
+  datasets:
+    - from: 'file://${sources.lake.path}/orders/'
+      name: orders
+      params: { file_format: parquet }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_on_startup: always }
+    - from: 'file://${sources.lake.path}/big/'
+      name: big
+      params: { file_format: parquet }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_on_startup: always }
+
+steps:
+  - generate:
+      lake:
+        table: orders
+        rows: 200
+        seed: 1
+        format: parquet
+        columns: [{ name: id, sequence: 1 }, { name: status, choice: [old] }]
+  - generate:
+      lake:
+        table: big
+        rows: 1500
+        seed: 2
+        format: parquet
+        columns: [{ name: id, sequence: 1 }, { name: v, choice: [first] }]
+  - start: { ready-timeout: 120s }
+
+  # Nothing is cached yet, and a miss with only-if-cached is a 504.
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 1 AS c1 FROM orders WHERE id = 5", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504 }
+  # Record 14 shapes: the first over `big`, then 13 over `orders`; two queries each.
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, v FROM big WHERE id = 1" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, v FROM big WHERE id = 2" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 1 AS c1 FROM orders WHERE id = 1" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 1 AS c1 FROM orders WHERE id = 50" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 2 AS c2 FROM orders WHERE id = 2" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 2 AS c2 FROM orders WHERE id = 51" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 3 AS c3 FROM orders WHERE id = 3" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 3 AS c3 FROM orders WHERE id = 52" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 4 AS c4 FROM orders WHERE id = 4" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 4 AS c4 FROM orders WHERE id = 53" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 5 AS c5 FROM orders WHERE id = 5" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 5 AS c5 FROM orders WHERE id = 54" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 6 AS c6 FROM orders WHERE id = 6" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 6 AS c6 FROM orders WHERE id = 55" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 7 AS c7 FROM orders WHERE id = 7" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 7 AS c7 FROM orders WHERE id = 56" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 8 AS c8 FROM orders WHERE id = 8" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 8 AS c8 FROM orders WHERE id = 57" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 9 AS c9 FROM orders WHERE id = 9" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 9 AS c9 FROM orders WHERE id = 58" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 10 AS c10 FROM orders WHERE id = 10" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 10 AS c10 FROM orders WHERE id = 59" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 11 AS c11 FROM orders WHERE id = 11" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 11 AS c11 FROM orders WHERE id = 60" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 12 AS c12 FROM orders WHERE id = 12" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 12 AS c12 FROM orders WHERE id = 61" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 13 AS c13 FROM orders WHERE id = 13" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 13 AS c13 FROM orders WHERE id = 62" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  # And one shape with a bound parameter, the fifteenth.
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT id, status, 99 AS c99 FROM orders WHERE id = $1\", \"parameters\": [3]}", headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  - http: { method: POST, path: /v1/sql, body: "{\"sql\": \"SELECT id, status, 99 AS c99 FROM orders WHERE id = $1\", \"parameters\": [4]}", headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+
+  # The data changes while spiced is stopped; the restart refreshes it first.
+  - stop: {}
+  - generate:
+      lake:
+        table: orders
+        rows: 200
+        seed: 1
+        format: parquet
+        mode: replace
+        columns: [{ name: id, sequence: 1 }, { name: status, choice: [new] }]
+  - start: { ready-timeout: 120s }
+  - assert-log:
+      count:
+        'Warming SQL results cache from 10 stored query plans': 1
+        'Finished warming SQL results cache: stored 2824 results': 1
+        'Later refreshes will not re-warm': 1
+      lacks: [panicked]
+
+  # The first ten shapes are warmed for every id of a 200-row dataset, with the
+  # refreshed values; the 1,500-row dataset's shape for 1,024 of its ids.
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 1 AS c1 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 1 AS c1 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 1 AS c1 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 2 AS c2 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 2 AS c2 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 2 AS c2 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 3 AS c3 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 3 AS c3 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 3 AS c3 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 4 AS c4 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 4 AS c4 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 4 AS c4 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 5 AS c5 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 5 AS c5 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 5 AS c5 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 6 AS c6 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 6 AS c6 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 6 AS c6 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 7 AS c7 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 7 AS c7 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 7 AS c7 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 8 AS c8 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 8 AS c8 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 8 AS c8 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 9 AS c9 FROM orders WHERE id = 1", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 9 AS c9 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 9 AS c9 FROM orders WHERE id = 200", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"status":"new"' }
+  # Shapes after the tenth are not warmed.
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 10 AS c10 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 11 AS c11 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 12 AS c12 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 13 AS c13 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504 }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 99 AS c99 FROM orders WHERE id = 77", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504 }
+  # The recorded shapes without a bound parameter keep their query text, and a
+  # warmed entry is the answer to that text only.
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, status, 1 AS c1 FROM orders WHERE id = 201", headers: { Cache-Control: only-if-cached } }
+    expect: { status: 504 }
+
+  # A later refresh does not warm again.
+  - refresh: orders
+  - refresh: big
+  - assert-log:
+      count:
+        'Warming SQL results cache from': 1
