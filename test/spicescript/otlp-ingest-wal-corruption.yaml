@@ -143,7 +143,6 @@ steps:
       headers: { Content-Type: application/json }
       body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"canary"}}]}]}]}'
     expect: { status: 503, body-contains: 'record 2 of' }
-    only: writer
   - http: { path: /v1/ready, method: GET }
     expect: { status: 503 }
   - assert-status:

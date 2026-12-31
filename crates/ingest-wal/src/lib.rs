@@ -888,8 +888,9 @@ impl Log {
     }
 
     /// Stop the writer even if requests hold the log open waiting for space.
-    /// A sync in progress completes normally. Unwritten requests receive
-    /// [`Error::Closed`]; the lock stays held until the last owner leaves.
+    /// A sync in progress completes normally. Requests still unwritten when
+    /// the worker reaches the queued stop receive [`Error::Closed`]; the
+    /// lock stays held until the last owner leaves.
     /// The receiver reports the final witness write, including an earlier
     /// writer failure. A log opened with an unreadable record has no writer.
     #[must_use]
@@ -941,10 +942,9 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
     // zero-length payload occupies a frame header.
     let mut waiting_bytes = 0usize;
     loop {
-        let mut next = if !full && waiting_bytes >= engine.max_group_bytes() && !waiting.is_empty()
-        {
-            None
-        } else if waiting.is_empty() || full {
+        // Poll for a pending stop even if a prior append left a full
+        // group waiting, for example at a segment boundary.
+        let mut next = if waiting.is_empty() || full {
             let command = commands.recv_timeout(WITNESS_AFTER).or_else(|idle| {
                 gather = Duration::ZERO;
                 if failed.is_none()
@@ -987,6 +987,11 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                 (Command::Append(payload, reply), None) => {
                     waiting_bytes = waiting_bytes.saturating_add(format::frame_len(payload.len()));
                     waiting.push_back((payload, reply));
+                    // Bound collection from a busy producer. A full log
+                    // still has to receive the release that makes space.
+                    if !full && waiting_bytes >= engine.max_group_bytes() {
+                        break;
+                    }
                 }
                 (Command::Stop(reply), failure) => {
                     let result = match failure {
@@ -1012,18 +1017,21 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                 }
                 (Command::Release(seq), _) => {
                     engine.release_through(seq);
+                    // When space was already available, yield to pending
+                    // writes so a stream of releases cannot starve them.
+                    // Otherwise inspect the next queued command.
+                    if !full && !waiting.is_empty() {
+                        break;
+                    }
                     full = false;
                 }
             }
-            // A busy producer must not keep the worker draining the
-            // channel past a full group. A full log, in contrast, needs
-            // to keep receiving until a release makes space.
-            if !full && waiting_bytes >= engine.max_group_bytes() {
-                break;
-            }
+            // The first release of a full log exposes the next queued
+            // command, which may be a stop.
             next = commands.try_recv().ok();
             if next.is_none()
                 && !waiting.is_empty()
+                && waiting_bytes < engine.max_group_bytes()
                 && waiting.len() < last_group
                 && !full
                 && let Some(remaining) =

@@ -890,18 +890,36 @@ pub(crate) async fn store_export(
             "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
         ))
     };
-    // New exports must not attach the log on behalf of a replacement
-    // table or fall back to staged writes during its recovery. Preserve
-    // the specific diagnosis when the owner found a damaged record.
-    if df.runtime_status().dataset_recovery_pending(table) {
-        if let LogState::Attached(log) = &*stager.log.read().await
-            && let Some(error) = log.unreadable()
+    let recovery_status = async || {
+        // A former writer can retain a failed-open answer across a change of
+        // ownership. The current table's inspection gives the specific error.
+        if matches!(
+            df.runtime_status().get_dataset_status(table),
+            Some(crate::status::ComponentStatus::Error(_))
+        ) && let Ok(Some((_, home))) =
+            staged_ingest::ingest_log(df, &stager.name.get(), signal).await
+            && let Err(cause) = home.held.ensure_writes_allowed()
         {
-            return Err(Status::unavailable(error));
+            return not_stored(cause);
         }
-        return Err(not_stored(
-            runtime_datafusion::error::unrecovered_ingest_log_message(&dataset),
-        ));
+        match &*stager.log.read().await {
+            LogState::Attached(log) if let Some(error) = log.unreadable() => {
+                return Status::unavailable(error);
+            }
+            LogState::Failed { .. } => {
+                return not_stored(runtime_datafusion::error::unrecovered_ingest_log_message(
+                    &dataset,
+                ));
+            }
+            LogState::Unknown | LogState::None { .. } | LogState::Attached(_) => {}
+        }
+        Status::unavailable(crate::otlp_datasets::not_ready_message(signal, table))
+    };
+    // Avoid starting a log lookup while registration still owes replay.
+    // A lookup already in flight may attach after replay; its append checks
+    // the installed table's write gate.
+    if df.runtime_status().dataset_recovery_pending(table) {
+        return Err(recovery_status().await);
     }
     let mut batches = batches;
     if let Some(log) = stager.ingest_log(df, signal).await.map_err(not_stored)? {
@@ -922,6 +940,11 @@ pub(crate) async fn store_export(
             // Keep the admission permit until this whole export commits.
             batches = whole;
         }
+    }
+    // The log lookup can yield while a follower is promoted. Its
+    // earlier decision to stage must not outlive that registration.
+    if df.runtime_status().dataset_recovery_pending(table) {
+        return Err(recovery_status().await);
     }
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();

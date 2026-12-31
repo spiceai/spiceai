@@ -434,8 +434,14 @@ impl HeldRows for Held {
         self.table.finish_inspection(error);
     }
 
-    fn finish_replay(&self, error: Option<String>) {
-        self.table.finish_replay(error);
+    fn finish_replay(
+        &self,
+        error: Option<String>,
+        verified_through: u64,
+        replay_slice: Option<&str>,
+    ) {
+        self.table
+            .finish_replay(error, verified_through, replay_slice);
     }
 }
 

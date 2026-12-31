@@ -1412,6 +1412,77 @@ fn losing_the_writer_reply_does_not_prove_the_append_was_refused() {
     assert!(matches!(pending.wait_blocking(), Err(Error::ReplyLost)));
 }
 
+fn stop_after_releases(releases: usize) -> ([crate::Result<u64>; 4], u64, Records) {
+    let disk = SimDisk::default();
+    let mut opts = options(2, 2);
+    opts.max_group_bytes = FRAME_HEADER;
+    let mut engine = open(&disk, opts, 1).0.expect("open log");
+    for _ in 0..2 {
+        assert_eq!(engine.append(&[b"seed"]).expect("seed the log"), 1);
+    }
+    assert_eq!(engine.append(&[b"full"]).expect("no space"), 0);
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let acks = [(); 4].map(|()| {
+        let (reply, ack) = tokio::sync::oneshot::channel();
+        commands
+            .send(crate::Command::Append(Vec::new(), reply))
+            .expect("queue an empty frame");
+        ack
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    for _ in 0..releases {
+        commands
+            .send(crate::Command::Release(2))
+            .expect("make space");
+    }
+    commands
+        .send(crate::Command::Stop(stop))
+        .expect("queue stop");
+    drop(commands);
+    crate::write(engine, &receiver, test_cursor());
+    stopped.blocking_recv().expect("stop reply").expect("stop");
+    let replies = acks.map(|ack| ack.blocking_recv().expect("worker reply"));
+    let (reopened, records) = open(&disk, opts, 3);
+    let engine = reopened.expect("reopen");
+    assert_eq!(engine.unreadable(), None);
+    (replies, engine.next_seq(), records)
+}
+
+#[test]
+fn a_queued_stop_closes_a_backlog_when_space_is_released() {
+    let (replies, next, records) = stop_after_releases(1);
+    assert!(
+        matches!(
+            replies.as_slice(),
+            [
+                Err(Error::Closed),
+                Err(Error::Closed),
+                Err(Error::Closed),
+                Err(Error::Closed)
+            ]
+        ),
+        "{replies:?}"
+    );
+    assert_eq!(records, Records::new());
+    assert_eq!(next, 3);
+}
+
+#[test]
+fn a_stream_of_releases_cannot_starve_a_ready_group() {
+    // A second release does not need to wake the worker. It can start
+    // writing, even while further releases keep the channel nonempty.
+    let (replies, next, records) = stop_after_releases(64);
+    assert!(
+        matches!(
+            replies.as_slice(),
+            [Ok(3), Ok(4), Err(Error::Closed), Err(Error::Closed)]
+        ),
+        "{replies:?}"
+    );
+    assert_eq!(records, vec![(3, vec![]), (4, vec![])]);
+    assert_eq!(next, 5);
+}
+
 #[test]
 fn a_full_group_of_empty_records_is_published_before_a_queued_stop() {
     let disk = SimDisk::default();

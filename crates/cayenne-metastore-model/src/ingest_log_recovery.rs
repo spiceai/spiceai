@@ -18,6 +18,19 @@ impl Protocol {
     pub fn new(mode: &'static str, bound: usize) -> Self {
         Self { mode, bound }
     }
+
+    /// Evaluate a staged commit against the installed writer's replay grant
+    /// and the durable source checkpoint. The controls remove one check each.
+    fn accepts_replay(&self, state: &State, generation: u8, after: u8, through: u8) -> bool {
+        if self.mode == "recovery-staged-unfenced" {
+            return true;
+        }
+        state.inspected
+            && state.checkpoint_position == after
+            && (self.mode == "recovery-staged-no-owner" || generation == state.grant_generation)
+            && (self.mode == "recovery-staged-no-bound" || through <= state.grant_through)
+            && (self.mode != "recovery-staged-require-contiguous" || !state.skipped || through == 1)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
@@ -57,6 +70,28 @@ pub struct State {
     recopy_created: bool,
     adopted_removed: bool,
     intact_copied_lost: bool,
+    follower_staged: bool,
+    promoted: bool,
+    inspected: bool,
+    follower_sent: bool,
+    former_committed: bool,
+    skipped: bool,
+    owner_staged: bool,
+    owner_first_sent: bool,
+    owner_first_committed: bool,
+    owner_sent: bool,
+    owner_committed: bool,
+    outside_sent: bool,
+    past_verified_committed: bool,
+    repair_waited: bool,
+    repaired: bool,
+    writer_generation: u8,
+    grant_generation: u8,
+    grant_through: u8,
+    checkpoint_position: u8,
+    verified_rows: u8,
+    staged_rows: u8,
+    committed_rows: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +117,16 @@ pub enum Action {
     InspectDamagedAppend,
     TryRecopyAdopted,
     RemoveAdopted,
+    StageFollower,
+    Promote,
+    InspectDamage,
+    SendFollower,
+    SkipVerifiedRecord,
+    StageOwner,
+    SendOwnerFirst,
+    SendOwner,
+    SendOutsideVerified,
+    WaitForRepair,
 }
 
 impl Model for Protocol {
@@ -97,6 +142,39 @@ impl Model for Protocol {
     }
 
     fn actions(&self, state: &State, actions: &mut Vec<Action>) {
+        if self.mode.starts_with("recovery-staged-") {
+            if !state.follower_staged {
+                actions.push(Action::StageFollower);
+            }
+            if state.follower_staged && !state.promoted {
+                actions.push(Action::Promote);
+            }
+            if state.promoted && !state.inspected {
+                actions.push(Action::InspectDamage);
+            }
+            if state.promoted && !state.follower_sent {
+                actions.push(Action::SendFollower);
+            }
+            if state.inspected && !state.owner_staged && !state.skipped {
+                actions.push(Action::SkipVerifiedRecord);
+            }
+            if state.inspected && !state.owner_staged {
+                actions.push(Action::StageOwner);
+            }
+            if state.owner_staged && !state.owner_sent {
+                actions.push(Action::SendOwner);
+            }
+            if state.owner_staged && !state.owner_first_sent && !state.owner_sent {
+                actions.push(Action::SendOwnerFirst);
+            }
+            if state.inspected && !state.outside_sent {
+                actions.push(Action::SendOutsideVerified);
+            }
+            if state.owner_sent && !state.repair_waited {
+                actions.push(Action::WaitForRepair);
+            }
+            return;
+        }
         if !state.adopted {
             actions.push(Action::AdoptKeptCopy);
             return;
@@ -252,11 +330,110 @@ impl Model for Protocol {
                 next.adopted_removed = true;
                 next.read_attempted = false;
             }
+            Action::StageFollower => next.follower_staged = true,
+            Action::Promote => {
+                next.promoted = true;
+                next.writer_generation = 2;
+            }
+            Action::InspectDamage => {
+                next.inspected = true;
+                next.grant_generation = next.writer_generation;
+                next.grant_through = 3;
+                next.verified_rows = 0b111;
+            }
+            Action::SendFollower => {
+                next.follower_sent = true;
+                if self.accepts_replay(&next, 1, 0, 1) {
+                    next.former_committed = true;
+                    next.checkpoint_position = 1;
+                    next.committed_rows |= 0b001;
+                }
+            }
+            Action::SkipVerifiedRecord => {
+                next.skipped = true;
+                next.verified_rows &= !0b010;
+            }
+            Action::StageOwner => {
+                next.owner_staged = true;
+                next.staged_rows = next.verified_rows;
+                if self.mode == "recovery-staged-omit-readable" {
+                    next.staged_rows &= !0b100;
+                }
+            }
+            Action::SendOwnerFirst => {
+                next.owner_first_sent = true;
+                if self.accepts_replay(&next, 2, 0, 1) {
+                    next.owner_first_committed = true;
+                    next.checkpoint_position = 1;
+                    next.committed_rows |= next.staged_rows & 0b001;
+                }
+            }
+            Action::SendOwner => {
+                next.owner_sent = true;
+                let after = u8::from(next.owner_first_sent);
+                if self.accepts_replay(&next, 2, after, 3) {
+                    next.owner_committed = true;
+                    next.checkpoint_position = 3;
+                    next.committed_rows |= if next.owner_first_sent {
+                        next.staged_rows & !0b001
+                    } else {
+                        next.staged_rows
+                    };
+                }
+            }
+            Action::SendOutsideVerified => {
+                next.outside_sent = true;
+                if self.accepts_replay(&next, 2, 0, 4) {
+                    next.past_verified_committed = true;
+                    next.checkpoint_position = 4;
+                }
+            }
+            Action::WaitForRepair => {
+                next.repair_waited = true;
+                next.repaired =
+                    next.checkpoint_position >= next.grant_through && !next.past_verified_committed;
+            }
         }
         Some(next)
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
+        if self.mode.starts_with("recovery-staged-") {
+            return vec![
+                Property::always(
+                    "a former writer cannot commit during recovery",
+                    |_, state: &State| !state.former_committed,
+                ),
+                Property::always(
+                    "a commit cannot pass the verified log prefix",
+                    |_, state: &State| !state.past_verified_committed,
+                ),
+                Property::always(
+                    "a committed prefix keeps every verified row",
+                    |_, state: &State| {
+                        !state.owner_committed || state.committed_rows == state.verified_rows
+                    },
+                ),
+                Property::always(
+                    "a verified skipped prefix can complete repair",
+                    |_, state: &State| !state.repair_waited || !state.skipped || state.repaired,
+                ),
+                Property::sometimes(
+                    "a delayed follower batch reaches the new writer",
+                    |_, state: &State| state.promoted && state.follower_sent,
+                ),
+                Property::sometimes(
+                    "the verified prefix commits with a skipped record",
+                    |_, state: &State| state.skipped && state.owner_committed,
+                ),
+                Property::sometimes(
+                    "split replay commits across a skipped record",
+                    |_, state: &State| {
+                        state.skipped && state.owner_first_committed && state.owner_committed
+                    },
+                ),
+            ];
+        }
         vec![
             Property::always(
                 "an intact copied export is not discarded by a second kept copy",

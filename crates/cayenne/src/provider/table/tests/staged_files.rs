@@ -13156,6 +13156,177 @@ async fn listed_head_features(disk: &OnDisk) -> Vec<String> {
     features
 }
 
+/// A damaged ingest log admits only batches staged by its current log owner
+/// within the verified range. A skipped record inside that range has no held
+/// rows, and a retry may use a new staged slice from the same owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_ingest_log_fences_other_stagers_and_bounds_replay() {
+    const NAME: &str = "damaged_ingest_log_staging";
+    const SPLIT: &str = "damaged_ingest_log_split_replay";
+    let ctx = SessionContext::new();
+    let disk = OnDisk::with_config(NAME, &ctx, VortexConfig::default()).await;
+    let provider = &disk.provider;
+    let checkpoint = INGEST_LOG_CHECKPOINT;
+    let former = holding(
+        stage_as(provider, &[10], "former-1", 1).await,
+        checkpoint,
+        0,
+        1,
+    );
+    let other_source = holding(
+        stage_as(provider, &[20], "current-1", 1).await,
+        "other",
+        0,
+        1,
+    );
+    let beyond = holding(
+        stage_as(provider, &[30], "current-2", 1).await,
+        checkpoint,
+        0,
+        4,
+    );
+    let verified = holding(
+        stage_as(provider, &[40, 50], "current-3", 1).await,
+        checkpoint,
+        0,
+        3,
+    );
+    let held = provider
+        .held_rows()
+        .expect("local table tracks its ingest log");
+    held.rows().hold(1, held_write(&[40]));
+    held.rows().hold(3, held_write(&[50]));
+    assert_eq!(
+        held.rows().captured_through(0),
+        1,
+        "record 2 has no held rows after it was skipped"
+    );
+    held.finish_replay(Some("record 4 is damaged".into()), 3, Some("current-"));
+
+    for (batch, label) in [
+        (former, "former writer"),
+        (other_source, "unrelated checkpoint"),
+        (beyond, "past verified range"),
+    ] {
+        assert_eq!(
+            refusal(provider.commit_staged_files(batch).await),
+            "record 4 is damaged",
+            "{label} cannot commit"
+        );
+    }
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![],
+        "refusals commit no source position"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![],
+        "refusals commit no slice"
+    );
+
+    assert_eq!(
+        provider
+            .commit_staged_files(verified)
+            .await
+            .expect("commit verified prefix"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![(checkpoint.to_string(), 3)]
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("current-3", 1)]
+    );
+    held.finish_replay(None, 0, None);
+    held.rows().release_through(3);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, NAME).await,
+        rows_of([40, 50]),
+        "both readable records survive the skipped position and the release"
+    );
+
+    let split = OnDisk::with_config(SPLIT, &ctx, VortexConfig::default()).await;
+    let provider = &split.provider;
+    let first = holding(
+        stage_as(provider, &[40], "current-4", 1).await,
+        checkpoint,
+        0,
+        1,
+    );
+    let last = holding(
+        stage_as(provider, &[50], "current-5", 1).await,
+        checkpoint,
+        1,
+        3,
+    );
+    let former_after = holding(
+        stage_as(provider, &[60], "former-2", 1).await,
+        checkpoint,
+        1,
+        3,
+    );
+    let beyond_after = holding(
+        stage_as(provider, &[70], "current-6", 1).await,
+        checkpoint,
+        1,
+        4,
+    );
+    let held = provider
+        .held_rows()
+        .expect("second local table tracks its ingest log");
+    held.rows().hold(1, held_write(&[40]));
+    held.rows().hold(3, held_write(&[50]));
+    held.finish_replay(Some("record 4 is damaged".into()), 3, Some("current-"));
+    assert_eq!(
+        provider
+            .commit_staged_files(first)
+            .await
+            .expect("commit first record"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![(checkpoint.to_string(), 1)]
+    );
+    held.rows().release_through(1);
+    for (batch, label) in [
+        (former_after, "former writer after checkpoint 1"),
+        (beyond_after, "past verified range after checkpoint 1"),
+    ] {
+        assert_eq!(
+            refusal(provider.commit_staged_files(batch).await),
+            "record 4 is damaged",
+            "{label} cannot commit"
+        );
+        assert_eq!(
+            checkpoints(provider).await,
+            vec![(checkpoint.to_string(), 1)],
+            "{label} cannot advance the checkpoint"
+        );
+    }
+    assert_eq!(
+        provider
+            .commit_staged_files(last)
+            .await
+            .expect("commit after skipped record"),
+        StagedCommit::Committed { rows: 1 }
+    );
+    assert_eq!(
+        checkpoints(provider).await,
+        vec![(checkpoint.to_string(), 3)]
+    );
+    held.finish_replay(None, 0, None);
+    held.rows().release_through(3);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, SPLIT).await,
+        rows_of([40, 50]),
+        "both batches commit their exact readable rows"
+    );
+}
+
 /// From when a stager records that the dataset's ingest log may hold writes until it records
 /// that the log holds none, the head of the dataset's log lists the feature `ingest-log`,
 /// which a build without the log refuses: across the dataset's commits and a table opened
@@ -13230,7 +13401,7 @@ async fn the_dataset_head_lists_the_ingest_log_while_it_may_hold_writes() {
             .is_empty(),
         "the recorded log holds no acknowledged exports"
     );
-    held.finish_replay(None);
+    held.finish_replay(None, 0, None);
     insert_batch(&reopened, third).await;
     assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
     assert!(reopened.ingest_log_open().await.expect("read the head"));

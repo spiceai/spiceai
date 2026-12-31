@@ -2425,6 +2425,54 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "ingest-log-recovery-staged-design-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-design",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-unfenced-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-unfenced",
+            bound: 2,
+            seed: None,
+            failure: "a former writer cannot commit during recovery",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-no-owner-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-no-owner",
+            bound: 2,
+            seed: None,
+            failure: "a former writer cannot commit during recovery",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-no-bound-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-no-bound",
+            bound: 2,
+            seed: None,
+            failure: "a commit cannot pass the verified log prefix",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-require-contiguous-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-require-contiguous",
+            bound: 2,
+            seed: None,
+            failure: "a verified skipped prefix can complete repair",
+        },
+        Run {
+            name: "ingest-log-recovery-staged-omit-readable-2-exhaust",
+            family: "ingest-log",
+            mode: "recovery-staged-omit-readable",
+            bound: 2,
+            seed: None,
+            failure: "a committed prefix keeps every verified row",
+        },
+        Run {
             name: "ingest-log-recovery-design-2-exhaust",
             family: "ingest-log",
             mode: "recovery-design",
@@ -5176,6 +5224,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "source-positions"
                 | "source-positions-idle"
                 | "ingest-log-design-2-exhaust"
+                | "ingest-log-recovery-staged-design-2-exhaust"
                 | "ingest-log-missing-tail-2-exhaust"
                 | "retention"
                 | "replicas"
@@ -5225,8 +5274,18 @@ where
     if !complete {
         println!("INCOMPLETE checker reached time limit");
     }
+    let properties = c.model().properties();
+    if run.name == "ingest-log-recovery-staged-design-2-exhaust"
+        && !properties.iter().any(|property| {
+            property.name == "split replay commits across a skipped record"
+                && property.expectation == Expectation::Sometimes
+        })
+    {
+        good = false;
+        println!("MISSING_REQUIRED_PROPERTY split replay commits across a skipped record");
+    }
     let mut expected_found = run.failure.is_empty();
-    for p in c.model().properties() {
+    for p in properties {
         let found = discoveries.get(p.name);
         let required = required_witness(run, p.name, &p.expectation);
         if required && found.is_none() {

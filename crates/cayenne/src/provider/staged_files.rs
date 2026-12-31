@@ -2677,6 +2677,7 @@ impl CayenneTableProvider {
                     &mut round_positions,
                     queued.id,
                     queued.number,
+                    checkpoint.as_ref(),
                     queued.write_key,
                     queued.files,
                     queued.rows,
@@ -2759,6 +2760,7 @@ impl CayenneTableProvider {
         round_positions: &mut BTreeMap<String, u64>,
         id: StagedBatchId,
         number: u64,
+        checkpoint: Option<&CheckpointStep>,
         write_key: String,
         files: Vec<StagedFile>,
         rows: u64,
@@ -2803,6 +2805,26 @@ impl CayenneTableProvider {
             .map_or(committed, |ahead| ahead.max(committed));
         if number <= position {
             return Checked::InRound { position };
+        }
+        // A follower can stage a batch before promotion and send it to
+        // this table during recovery. Only the prefix the current writer
+        // verified may commit while a later record is unreadable.
+        if let Some(reason) = self.held_rows().and_then(|held| held.read_error())
+            && !checkpoint
+                .and_then(CheckpointStep::ingest_log_writes)
+                .is_some_and(|(after, position)| {
+                    self.held_rows()
+                        .is_some_and(|held| held.verified_replay(&id.slice, after, position))
+                })
+        {
+            return Checked::Answered(
+                StagedBatchRefusedSnafu {
+                    table: self.table_name(),
+                    rows,
+                    reason,
+                }
+                .fail(),
+            );
         }
         if number != position + 1 {
             // Out of order whether or not the batches ahead of it in the round

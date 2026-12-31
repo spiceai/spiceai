@@ -1,13 +1,15 @@
-name: otlp-ingest-wal-takeover
-duration: 21s
+name: otlp-ingest-wal-recovery
+duration: 109s
 description: >
   A replica reads the first export before the writer acknowledges a second.
-  On takeover its old snapshot cannot answer queries until replay succeeds.
+  During recovery its old snapshot cannot answer queries until replay succeeds.
 sources:
   state: { kind: files, shared: true }
   disk: { kind: sqlite }
 matrix:
   probe: [on_load, on_registration]
+  # Batch numbers start at one. Hold the first send only in the second case.
+  hold: ['0:0', '1:20000']
 variants:
   writer:
     env:
@@ -17,14 +19,18 @@ variants:
       SPICED_LOG: 'info,runtime::otlp_staging=debug'
   live:
     spicepod: { runtime: { ready_state: '${matrix.probe}' } }
-    env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '4', SPICED_LOG: 'info,runtime::otlp_staging=debug' }
+    env:
+      SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '4'
+      SPICE_TEST_OTLP_STAGING_FORM: files
+      SPICE_TEST_OTLP_STAGING_HOLD_SEND: '${matrix.hold}'
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
 defaults:
   run-variants: side-by-side
   compare-variants: false
 spicepod:
   version: v1
   kind: Spicepod
-  name: otlp-ingest-wal-takeover
+  name: otlp-ingest-wal-recovery
   runtime:
     params: { cayenne_vnext: enabled }
     state: { location: 'file://${sources.state.path}/' }
@@ -57,13 +63,26 @@ steps:
   - stop-background: last
     only: writer
   # Exercise the follower stager before the writer lease changes hands.
-  - http:
+  - http: &canary
       path: /v1/logs
       method: POST
       headers: { Content-Type: application/json }
       body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"canary"}}]}]}]}'
-    expect: { status: 503 }
+    expect: { status: 503, body-contains: 'Failed to send a staged batch' }
     only: live
+    when: { hold: '0:0' }
+  # Stage on the replica. Its first send reaches the new writer while
+  # the snapshot lock prevents replay of the acknowledged prefix.
+  - http:
+      <<: *canary
+      background: crossing
+    expect: { status: 503, body-contains: 'acknowledged ingest log has not been recovered' }
+    only: live
+    when: { hold: '1:20000' }
+  - assert-log: { contains: 'Holding the first send of batch 1 of staged slice' }
+    eventually: 5s
+    only: live
+    when: { hold: '1:20000' }
   - kill-spiced: {}
     only: writer
   - source-exec:
@@ -72,6 +91,9 @@ steps:
   - assert-log: { contains: 'its ingest log could not be opened: .*is open as a log already' }
     only: live
     eventually: 15s
+  - stop-background: crossing
+    only: live
+    when: { hold: '1:20000' }
   - http: { path: /v1/ready, method: GET }
     expect: { status: 503 }
     only: live
@@ -88,11 +110,7 @@ steps:
   - http: { path: /v1/sql, body: SELECT count(*) FROM otel_logs }
     expect: { status: 503, body-contains: 'acknowledged ingest log has not been recovered' }
     only: live
-  - http:
-      path: /v1/logs
-      method: POST
-      headers: { Content-Type: application/json }
-      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"canary"}}]}]}]}'
+  - http: *canary
     expect: { status: 503, body-contains: 'acknowledged ingest log has not been recovered' }
     only: live
   - source-exec:

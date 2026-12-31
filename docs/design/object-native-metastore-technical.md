@@ -1401,6 +1401,23 @@ may contain intact copied records before the new damage; a second copy from
 only its readable suffix could make those records appear discardable after
 the adopted file is moved out. Restore the segment from backup before
 resuming the affected suffix.
+When a live follower stages a batch before promotion, its delayed send can
+reach the promoted table during ingest-log recovery. The staged commit checks
+the current table's recovery refusal under its write lock, after recognizing
+already-committed retries. It refuses an uncommitted batch while recovery is
+incomplete. A writer that discovers a damaged record may still commit the
+readable records it verified under the exclusive log lock, through the last
+verified record before damage. The permission is stored on that table and
+requires its log owner's unique staged-slice prefix and a checkpoint within
+the verified range. A skipped record within that range need not have held
+rows. Several batches may advance the checkpoint within that same grant,
+including a batch that follows a skipped record. This lets the checkpoint
+advance through verified records before the writer closes and reopens the
+repaired log. A follower's old snapshot cannot
+extend the new writer's permission. The same refusal covers
+late batches from the former writer and new exports until recovery succeeds.
+Model: `ingest-log-recovery-staged-design-2-exhaust`, `ingest-log-recovery-staged-unfenced-2-exhaust`, `ingest-log-recovery-staged-no-owner-2-exhaust`, `ingest-log-recovery-staged-no-bound-2-exhaust`, `ingest-log-recovery-staged-require-contiguous-2-exhaust`, `ingest-log-recovery-staged-omit-readable-2-exhaust`.
+
 Recovery errors direct restoration for any unreadable segment. They do not
 offer removal as a default action, because removing a segment can lose
 acknowledged exports and cannot recover an adopted segment.

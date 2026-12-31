@@ -438,7 +438,7 @@ pub(super) async fn attach(
                 "Dataset '{dataset}' still records that its ingest log may hold exports, though it holds none: {cause}"
             );
         }
-        home.held.finish_replay(None);
+        home.held.finish_replay(None, 0, None);
         let _ = tokio::task::spawn_blocking(move || drop(log)).await;
         return Ok(None);
     }
@@ -461,11 +461,10 @@ pub(super) async fn attach(
     let query_error = found
         .as_ref()
         .map(|found| unreadable_query_error(&stager.name.to_string(), found));
-    if let Some(error) = query_error {
-        home.held.finish_replay(Some(error.clone()));
+    if let Some(error) = &query_error {
         df.runtime_status().update_dataset(
             &datafusion::common::TableReference::parse_str(&dataset),
-            crate::status::ComponentStatus::error_with_message(error),
+            crate::status::ComponentStatus::error_with_message(error.clone()),
         );
     }
     let mut queue = VecDeque::new();
@@ -520,8 +519,9 @@ pub(super) async fn attach(
         staged_ingest::forget_cached_reads(df, &dataset).await;
     }
     if found.is_none() {
-        log.held.finish_replay(None);
+        log.held.finish_replay(None, 0, None);
     }
+    let owner = next_slice();
     let committer = Committer {
         df: Arc::clone(df),
         dataset: stager.name.clone(),
@@ -529,7 +529,13 @@ pub(super) async fn attach(
         signal,
         stager: Arc::clone(stager),
         log: Arc::clone(&log),
-        generation: next_slice(),
+        owner_slice_prefix: format!(
+            "otlp-{}-{}-{}-log-{owner}-",
+            util::instance_id::instance_id(),
+            util::instance_id::process_id().simple(),
+            signal.name()
+        ),
+        generation: owner,
         next_number: 1,
         slice_committed: watch::Sender::new(0),
         position,
@@ -541,6 +547,10 @@ pub(super) async fn attach(
         logged_out_of_order: Arc::new(AtomicBool::new(false)),
         failures: 0,
     };
+    if let Some(error) = query_error {
+        log.held
+            .finish_replay(Some(error), through, Some(&committer.owner_slice_prefix));
+    }
     *log.committer.lock().await = Some(df.ingest_runtime().spawn(committer.run()));
     if let Some(found) = found {
         df.ingest_runtime().spawn(reopen_once_acted_on(
@@ -965,6 +975,8 @@ struct Committer {
     signal: OtlpSignal,
     stager: Arc<Stager>,
     log: Arc<IngestLog>,
+    /// All staged slices from this log open share this prefix, including retries.
+    owner_slice_prefix: String,
     generation: u64,
     next_number: u64,
     /// The number of the slice's last batch known committed.
@@ -1049,13 +1061,7 @@ fn next_slice() -> u64 {
 
 impl Committer {
     fn slice(&self) -> String {
-        format!(
-            "otlp-{}-{}-{}-log-{}",
-            util::instance_id::instance_id(),
-            util::instance_id::process_id().simple(),
-            self.signal.name(),
-            self.generation
-        )
+        format!("{}{}", self.owner_slice_prefix, self.generation)
     }
 
     fn new_slice(&mut self) {
@@ -1474,7 +1480,13 @@ mod tests {
 
         fn finish_inspection(&self, _error: Option<String>) {}
 
-        fn finish_replay(&self, _error: Option<String>) {}
+        fn finish_replay(
+            &self,
+            _error: Option<String>,
+            _verified_through: u64,
+            _replay_slice: Option<&str>,
+        ) {
+        }
     }
 
     fn ingest_log(log: ingest_wal::Log) -> (IngestLog, Arc<Held>) {
@@ -1529,7 +1541,13 @@ mod tests {
 
         fn finish_inspection(&self, _error: Option<String>) {}
 
-        fn finish_replay(&self, _error: Option<String>) {}
+        fn finish_replay(
+            &self,
+            _error: Option<String>,
+            _verified_through: u64,
+            _replay_slice: Option<&str>,
+        ) {
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

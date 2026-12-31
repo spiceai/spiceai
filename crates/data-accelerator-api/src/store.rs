@@ -194,7 +194,16 @@ pub trait HeldRows: std::fmt::Debug + Send + Sync {
 
     /// Publish the result of replay while holding the exclusive log lock.
     /// Damage found by the writer prevents every provider serving partial rows.
-    fn finish_replay(&self, error: Option<String>);
+    /// `verified_through` bounds the readable prefix that the log owner may
+    /// commit before reopening a damaged file, starting at its checkpoint.
+    /// `replay_slice` is the prefix shared by that owner's staged batches; no other
+    /// writer may commit while replay reports damage.
+    fn finish_replay(
+        &self,
+        error: Option<String>,
+        verified_through: u64,
+        replay_slice: Option<&str>,
+    );
 }
 
 /// The part of a source that a staged batch holds
