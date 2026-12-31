@@ -183,7 +183,9 @@ fn parse_prefix_and_selection(
     let path = get_prefix(url)?;
     let prefix = path.to_string_lossy().to_string();
 
-    let regex = extension.as_deref().map(file_name_regex).transpose()?;
+    let regex = extension
+        .map(|extension| file_name_regex(&extension))
+        .transpose()?;
 
     // A folder's name can hold a dot too: `reports.v1/`.
     if !url.path().ends_with('/') && path.extension().is_some() {
