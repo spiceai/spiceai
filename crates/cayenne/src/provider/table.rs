@@ -21076,6 +21076,18 @@ impl CayenneTableProvider {
         }
         observers.extend(write_observer);
         observers.extend(self.context.predicate_cache().write_observer());
+        let window_counts = if self.data_in_object_native_location()
+            && self.table_metadata.primary_key.is_empty()
+        {
+            self.context
+                .file_aggregate_cache()
+                .write_observer(&self.context.runtime_env().memory_pool)
+        } else {
+            None
+        };
+        if let Some(counts) = &window_counts {
+            observers.push(Arc::clone(counts) as Arc<dyn VortexWriteObserver>);
+        }
         // A local data file's digest is taken as it is written, so the commit
         // that records it reads nothing back. An object-store table that
         // records digests reads its uploads back instead.
@@ -21322,6 +21334,10 @@ impl CayenneTableProvider {
         // Nothing after this encodes.
         if let Some(lease) = &encode_lease {
             lease.release();
+        }
+
+        if let Some(counts) = window_counts {
+            counts.finish().await;
         }
 
         let total_rows = total_rows_written.load(Ordering::Relaxed);
