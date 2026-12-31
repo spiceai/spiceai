@@ -23,6 +23,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use connection_manager::SqlServerConnectionPool;
 use convert::{map_column_type_to_arrow_type, map_type_name_to_column_type};
+use datafusion_table_providers::sql::sql_provider_datafusion::plan_sql_scan;
 use dialect::{filter_to_sql, quote_identifier};
 use execution_plan::SqlServerExecPlan;
 use futures::StreamExt;
@@ -269,21 +270,50 @@ impl TableProvider for SqlServerTableProvider {
         Ok(results)
     }
 
+    /// A scan can get filters `supports_filters_pushdown` refuses: an accelerated dataset hands
+    /// over all of a query's while its first load runs. SQL Server may read those differently, so
+    /// they are applied here instead.
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(SqlServerExecPlan::new(
+        let plan_sql = |projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>| {
+            SqlServerExecPlan::new(
+                projection,
+                &self.schema,
+                &self.table,
+                Arc::clone(&self.conn),
+                filters,
+                limit,
+            )
+            .map(|plan| Arc::new(plan) as Arc<dyn ExecutionPlan>)
+        };
+
+        let support = self.supports_filters_pushdown(&filters.iter().collect::<Vec<_>>())?;
+        let refused = support.contains(&TableProviderFilterPushDown::Unsupported);
+        let limits_too_many_rows =
+            limit.is_some() && support.contains(&TableProviderFilterPushDown::Inexact);
+        if !refused && !limits_too_many_rows {
+            return plan_sql(projection, filters, limit);
+        }
+
+        let accepted: Vec<Expr> = filters
+            .iter()
+            .zip(support)
+            .filter(|(_, support)| *support != TableProviderFilterPushDown::Unsupported)
+            .map(|(filter, _)| filter.clone())
+            .collect();
+        plan_sql_scan(
+            self,
+            state,
             projection,
-            &self.schema,
-            &self.table,
-            Arc::clone(&self.conn),
             filters,
             limit,
-        )?))
+            |projection, _, limit| plan_sql(projection, &accepted, limit),
+        )
     }
 }
 
@@ -321,6 +351,8 @@ fn classify_mssql_filter(
 ) -> TableProviderFilterPushDown {
     use TableProviderFilterPushDown::{Exact, Inexact, Unsupported};
     match filter {
+        // What the optimizer leaves of a condition on a constant; see `filter_to_sql`.
+        Expr::Literal(ScalarValue::Boolean(_), _) => Exact,
         Expr::BinaryExpr(binary_expr) => match binary_expr.op {
             Operator::Eq
             | Operator::NotEq
@@ -619,6 +651,19 @@ mod tests {
             from(r#""Sales ""EU""".dbo.t"#).as_deref(),
             Some(r#""Sales ""EU""".INFORMATION_SCHEMA.COLUMNS"#)
         );
+    }
+
+    #[test]
+    fn a_condition_folded_to_a_constant_is_pushed() {
+        for value in [Some(true), Some(false), None] {
+            let constant = || lit(ScalarValue::Boolean(value));
+            assert_eq!(classify(&constant()), Exact);
+            assert_eq!(classify(&col("id").gt(lit(1)).or(constant())), Inexact);
+            assert_eq!(
+                classify(&col("s").not_eq(lit("a")).or(constant())),
+                Unsupported
+            );
+        }
     }
 
     #[test]
