@@ -382,8 +382,8 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   `unknown-outcome-wait-2-exhaust`; resuming without moving the head lets a
   copy still in flight land afterwards: `unknown-outcome-no-fence-2-exhaust`.
   The head that shows the attempt accepted may already be a later writer's. The
-  commit then stands, and the log follows what committed as a replica before it
-  answers a query, since asking the store whether that head changed would not
+  commit then stands and is acknowledged, and the log follows what committed as
+  a replica before it answers a query, since asking the store whether that head changed would not
   show the commits after the attempt. Model: `standby-reads-lost-response`, and
   its control `standby-reads-lost-response-unchecked`.
 - **Evidence expires at the horizon.** Checkpoints keep each accepted attempt
@@ -526,13 +526,14 @@ source follows three rules:
 
 A replica keeps answering while it takes a dataset over: it opens the log as
 its writer beside the state it serves, and installs that writer in a second
-step. A writer whose lease is taken again does the same, answering as a replica
-in between, by confirming the head: its lease lapsed, or another dataset on its
-consumer could not be taken over and every one is taken again. An attempt that
-waits for the store to open the log, or fails to, therefore holds up no query
-that the store can answer. The exception is a log with a change of its own to
-settle, one buffered or one whose outcome is unknown: its queries wait for the
-takeover. Opening the log includes applying the transactions across datasets
+step. So does a dataset already taken over when another one on its consumer could
+not be, and every one is taken over again: it answers as a replica in between,
+by confirming the head. An attempt that waits for the store to open the log, or
+fails to, therefore holds up no query that the store can answer. Queries do wait
+for a takeover in two cases: a log with a change of its own to settle, one
+buffered or one whose outcome is unknown, and an instance that takes back every
+dataset of a consumer it already writes, as after a lapse, so that changes to
+them wait too instead of being refused. Opening the log includes applying the transactions across datasets
 decided before it took over, so a decision that cannot be read or applied leaves
 the instance as it was, and it tries again. At the install it compares the head the replica has
 followed with the head the writer opened, and installs the writer only on the
@@ -1224,9 +1225,11 @@ The rules each record follows:
 - **Ownership changes** do not invalidate an accepted `Prepare`. The new owner
   inherits every unresolved one, resolves each from its decision, and may abort
   one past its deadline or once every participant has been taken over. It
-  resolves those already decided before it writes the log, and one decided later
-  at its next lease renewal, since the fenced coordinator reports the commit but
-  can no longer apply it.
+  resolves those already decided before it writes the log. At each lease renewal
+  it looks for an outcome of the others, since a fenced coordinator reports its
+  commit but can no longer apply it, and aborts one past its deadline. It then
+  takes the consumer's datasets over again, which applies the outcome and has
+  every open table read its state again.
 
 CDC applies each dataset separately, and this path serves SQL
 `BEGIN … COMMIT`. Making a CDC transaction that spans datasets atomic is an

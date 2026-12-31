@@ -151,6 +151,24 @@ async fn decide(
     )))
 }
 
+/// The outcome of `txn`, aborting it once its deadline has passed with none
+/// recorded, which anyone may ([`decide`] keeps the first outcome).
+pub(super) async fn outcome_past_deadline(
+    store: &Arc<dyn ObjectStore>,
+    transactions: &Path,
+    txn: &str,
+) -> CatalogResult<Option<bool>> {
+    if let Some(outcome) = read_decision(store, transactions, txn).await? {
+        return Ok(Some(outcome));
+    }
+    match read_intent(store, transactions, txn).await? {
+        Some(intent) if intent.deadline_unix_millis < chrono::Utc::now().timestamp_millis() => {
+            decide(store, transactions, txn, false).await.map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Whether `txn`'s intent exists.
 async fn intent_exists(
     store: &Arc<dyn ObjectStore>,
@@ -1071,7 +1089,7 @@ impl ObjectNativeCatalog {
             .map_err(invalid)?
             .unwrap_or(0);
         let generation = stored + 1;
-        domain.take_over_at(generation).await?;
+        domain.take_over_at(generation, false).await?;
         domain.data_writes.set(true);
         Ok(generation)
     }

@@ -279,7 +279,7 @@ impl StateSlot {
             self.published_buffered
                 .store(Some(Arc::clone(&inner.reader)));
         }
-        if matches!(inner.head, Head::Replica(_) | Head::ReplicatedCopy) {
+        if matches!(inner.head, Head::Replica(_) | Head::ReplicatedCopy) || inner.overtaken() {
             self.replica
                 .store(true, std::sync::atomic::Ordering::Release);
             #[cfg(test)]
@@ -312,6 +312,11 @@ impl StateSlot {
         self.reserved.store(true, Ordering::Release);
         drop(lease);
         Reservation { slot: self }
+    }
+
+    /// Whether a transaction across datasets of this process holds the log.
+    pub(super) fn is_reserved(&self) -> bool {
+        self.reserved.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn release(&self) {

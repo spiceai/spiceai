@@ -433,22 +433,6 @@ impl Inner {
         sent: Sent,
     ) -> CatalogResult<()> {
         let cause = match sent {
-            // Reading back whether the commit landed found a later writer's
-            // head: the commit stands, and this state lacks what followed it.
-            Sent::Head(Ok(Outcome::Accepted { commit })) if self.overtaken() => {
-                self.committed_record(commit, &record);
-                self.unconfirmed = None;
-                self.outcomes.committed(ids);
-                tracing::info!("{}", fenced_message(&self.dataset));
-                self.stop = Some(Stop::Fenced);
-                if let Err(error) = self.reload_committed(fenced_message(&self.dataset)).await {
-                    tracing::debug!(
-                        "{} could not reload its committed state yet, so its queries wait for a background retry: {error}",
-                        subject(&self.dataset)
-                    );
-                }
-                return Ok(());
-            }
             Sent::Head(Ok(Outcome::Accepted { commit })) => {
                 self.accepted(commit, record).await;
                 self.outcomes.committed(ids);
@@ -545,6 +529,13 @@ impl Inner {
         self.committed_record(commit, &record);
         // The record landed with every change it carried.
         self.unconfirmed = None;
+        // Reading back whether the commit landed found a later writer's head.
+        // The commit stands, but this state lacks what followed it: queries
+        // read it again first, and no change commits from it.
+        if self.overtaken() {
+            self.data_writes.set(false);
+            return;
+        }
         self.since_floor.push((commit, vec![record]));
         if let Err(error) = self.maybe_checkpoint().await {
             tracing::warn!(

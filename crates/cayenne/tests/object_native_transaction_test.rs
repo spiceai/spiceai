@@ -1161,6 +1161,8 @@ async fn a_transaction_decided_after_a_takeover_is_applied_by_the_new_writer() {
         [None, None],
         "premise: taken over undecided"
     );
+    let table = second.data_write_gate(&orders).for_table();
+    assert!(table.allows(), "premise: a table opened since writes");
     faults.deliver(decision).await.expect("the decision lands");
     faults.answer(decision).expect("the decision is answered");
     coordinator
@@ -1179,8 +1181,90 @@ async fn a_transaction_decided_after_a_takeover_is_applied_by_the_new_writer() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        !table.allows(),
+        "a table opened before the transaction was applied reads its state again"
+    );
+    while !writes(&second) {
+        assert!(started.elapsed() < Duration::from_secs(30), "never writes");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     second
         .commit_publications(&[publication(&orders, "orders-later", 7)])
         .await
         .expect("the dataset accepts changes again");
+}
+
+/// A transaction whose coordinator stopped before deciding it is aborted at its
+/// deadline by the instance that took its datasets over, which can then change
+/// them again without reopening the catalog.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_never_decided_is_aborted_by_the_new_writer_at_its_deadline() {
+    use cayenne::metastore::object_native::{Access, LeaseSettings};
+    use std::time::{Duration, Instant};
+
+    let leased = |identity: &'static str| NativeCatalogConfig {
+        access: Access::Leased(LeaseSettings {
+            duration: Duration::from_secs(3),
+            identity: Some(identity),
+            process: None,
+        }),
+        transaction_deadline: Duration::from_secs(4),
+        ..NativeCatalogConfig::default()
+    };
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    let first = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&faults) as Arc<dyn ObjectStore>,
+            Path::from("catalog"),
+            leased("w"),
+        )
+        .await
+        .expect("create"),
+    );
+    let orders = create(&first, "orders").await;
+    let audit = create(&first, "audit").await;
+    let writes = |catalog: &ObjectNativeCatalog| {
+        catalog.data_write_gate(&orders).allows() && catalog.data_write_gate(&audit).allows()
+    };
+    let started = Instant::now();
+    while !writes(&first) {
+        assert!(started.elapsed() < Duration::from_secs(30), "never writes");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let second = ObjectNativeCatalog::open_with_config(
+        Arc::clone(&objects),
+        Path::from("catalog"),
+        leased("r"),
+    )
+    .await
+    .expect("open a replica");
+    faults.arm(Op::Create, is_decision, Fault::Hold);
+    let coordinator = tokio::spawn({
+        let first = Arc::clone(&first);
+        let (orders, audit) = (orders.clone(), audit.clone());
+        async move { first.commit_publications(&across(&orders, &audit)).await }
+    });
+    faults.wait_held(None).await;
+    coordinator.abort();
+    let _ = coordinator.await;
+    first.release_writer_leases().await;
+    let started = Instant::now();
+    loop {
+        if writes(&second)
+            && second
+                .commit_publications(&[publication(&orders, "orders-later", 7)])
+                .await
+                .is_ok()
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the dataset still refuses changes past the deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(published(&second, &orders, &audit).await, [None, None]);
 }

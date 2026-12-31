@@ -79,7 +79,9 @@ impl Domain {
     pub(super) async fn writer_generation(&self) -> Option<u64> {
         let inner = self.inner.take().await;
         match &inner.head {
-            Head::Writer(writer) if inner.stop.is_none() => Some(writer.state().head.lease),
+            Head::Writer(writer) if inner.stop.is_none() && !inner.overtaken() => {
+                Some(writer.state().head.lease)
+            }
             _ => None,
         }
     }
@@ -110,15 +112,18 @@ impl Domain {
     /// unit opens them once every member is taken over. Returns whether this
     /// process did not write the log before.
     ///
-    /// A log with nothing of its own to settle keeps serving reads meanwhile:
-    /// it opens as its writer without holding the state, which reads need to
-    /// follow the head, and a store whose writes stall would otherwise hold
-    /// them up for as long as the attempt lasts.
-    pub(super) async fn take_over_at(&self, generation: u64) -> CatalogResult<bool> {
+    /// A replica keeps serving reads meanwhile: the log opens as its writer
+    /// without holding the state, which reads need to follow the head, and a
+    /// store whose writes stall would otherwise hold them up for as long as the
+    /// attempt lasts. So does a log this process already writes, when `partial`:
+    /// another member of its unit is not written here yet, so its data writes
+    /// were closed already. Otherwise a change to it waits for the takeover
+    /// instead of being refused by it.
+    pub(super) async fn take_over_at(&self, generation: u64, partial: bool) -> CatalogResult<bool> {
         let mut inner = self.inner.take().await;
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
-        if inner.settled_head().is_some() {
+        if inner.settled_head().is_some() && (partial || !matches!(inner.head, Head::Writer(_))) {
             inner.taking_over_at = generation;
             let open = inner.writer_open();
             drop(inner);
@@ -381,37 +386,38 @@ impl Domain {
         Ok(inner.writer()?.generation())
     }
 
-    /// Whether this process writes the log and it holds a transaction across
-    /// datasets prepared, read without waiting for a commit in flight.
-    pub(super) fn holds_prepared(&self) -> bool {
-        self.inner
-            .published_by_writer()
-            .is_some_and(|published| !published.state.prepared.is_empty())
+    /// Whether this log, which this process writes, holds a transaction across
+    /// datasets prepared that no coordinator here will resolve: one whose
+    /// coordinator was fenced by the takeover, or whose `Resolve` was.
+    pub(super) fn inherits_prepared(&self) -> bool {
+        !self.inner.is_reserved()
+            && self
+                .inner
+                .published_by_writer()
+                .is_some_and(|published| !published.state.prepared.is_empty())
     }
 
-    /// Apply the outcome of every transaction this log holds prepared whose
-    /// decision was recorded only after this process took the log over: its
-    /// coordinator, on the instance fenced by that takeover, cannot.
-    pub(super) async fn apply_late_decisions(&self) -> CatalogResult<()> {
+    /// Whether a transaction this log inherited ([`Self::inherits_prepared`])
+    /// has an outcome, which taking the log over again applies. One past its
+    /// deadline with none is aborted here.
+    pub(super) async fn inherited_outcome(&self) -> CatalogResult<bool> {
+        if !self.inherits_prepared() {
+            return Ok(false);
+        }
         let Some(published) = self.inner.published_by_writer() else {
-            return Ok(());
+            return Ok(false);
         };
         let transactions = transactions_beside(&published.prefix, self.is_registry());
         for txn in published.state.prepared.keys() {
-            if super::transactions::read_decision(&published.store, &transactions, txn)
+            if super::transactions::outcome_past_deadline(&published.store, &transactions, txn)
                 .await?
                 .is_some()
             {
-                // Waits for a coordinator of this process, which resolves its
-                // own transactions.
-                let mut inner = self.inner.take().await;
-                if matches!(inner.head, Head::Writer(_)) && inner.stop.is_none() {
-                    inner.resolve_decided_transactions().await?;
-                }
-                return Ok(());
+                // A coordinator here may have resolved it meanwhile.
+                return Ok(self.inherits_prepared());
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Commit the decided outcome of `txn` on this log.
@@ -1164,6 +1170,11 @@ impl WriterOpen {
         )
         .await?;
         writer.resolve_decided_transactions().await?;
+        if writer.overtaken() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: fenced_message(&writer.dataset),
+            });
+        }
         Ok((writer, carried_landed))
     }
 }
@@ -1668,7 +1679,9 @@ impl Inner {
     /// the log accepts changes; 0 otherwise.
     pub(super) fn writer_generation(&self) -> u64 {
         match &self.head {
-            Head::Writer(writer) if self.stop.is_none() => writer.state().head.lease,
+            Head::Writer(writer) if self.stop.is_none() && !self.overtaken() => {
+                writer.state().head.lease
+            }
             _ => 0,
         }
     }
@@ -4418,7 +4431,7 @@ mod tests {
             .head
             .lease;
         domain
-            .take_over_at(lease + 1)
+            .take_over_at(lease + 1, false)
             .await
             .expect("take the log over again");
         assert_eq!(
@@ -6104,7 +6117,7 @@ mod tests {
         faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
         let taking = tokio::spawn({
             let replica = Arc::clone(&replica);
-            async move { replica.take_over_at(10).await }
+            async move { replica.take_over_at(10, false).await }
         });
         let write = faults.wait_held(None).await;
 
@@ -6157,7 +6170,7 @@ mod tests {
         faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
         let taking = tokio::spawn({
             let replica = Arc::clone(&replica);
-            async move { replica.take_over_at(10).await }
+            async move { replica.take_over_at(10, false).await }
         });
         let write = faults.wait_held(None).await;
         faults.deliver(write).await.expect("apply the head write");
@@ -6213,7 +6226,7 @@ mod tests {
         faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
         let taking = tokio::spawn({
             let replica = Arc::clone(&replica);
-            async move { replica.take_over_at(10).await }
+            async move { replica.take_over_at(10, false).await }
         });
         let write = soon("the takeover raises the head", faults.wait_held(None)).await;
         faults.deliver(write).await.expect("apply the head write");
@@ -6290,7 +6303,7 @@ mod tests {
 
         assert_eq!(
             replica
-                .take_over_at(10)
+                .take_over_at(10, false)
                 .await
                 .expect_err("the log is another one")
                 .to_string(),
@@ -6390,7 +6403,7 @@ mod tests {
         faults.arm(Op::Cas, |path| path.as_ref() == "catalog/head", Fault::Hold);
         let taking = tokio::spawn({
             let replica = Arc::clone(&replica);
-            async move { replica.take_over_at(10).await }
+            async move { replica.take_over_at(10, false).await }
         });
         let write = soon("the takeover raises the head", faults.wait_held(None)).await;
         faults.deliver(write).await.expect("apply the head write");

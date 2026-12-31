@@ -315,6 +315,7 @@ impl Units {
             own_requests: Mutex::new(BTreeSet::new()),
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
+            retake: AtomicBool::new(false),
             deadline: Mutex::new(None),
             renewal_started_boot_ns: Mutex::new(None),
             lapsed_at_boot_ns: Mutex::new(None),
@@ -793,6 +794,9 @@ pub(super) struct UnitLease {
     /// When this process last handed the unit over.
     last_handoff: Mutex<Option<Instant>>,
     keeper: AtomicBool,
+    /// The next renewal takes every member over again, although each is
+    /// written here ([`Self::inherits_an_outcome`]).
+    retake: AtomicBool,
     /// When the members' data writes close unless the lease this process
     /// holds is renewed, on the boot clock, read without waiting for a
     /// renewal in flight.
@@ -1398,7 +1402,7 @@ impl UnitLease {
         let Some(generation) = self.take_member_lease_alone(prefix).await? else {
             return Ok(false);
         };
-        if let Err(error) = domain.take_over_at(generation).await {
+        if let Err(error) = domain.take_over_at(generation, false).await {
             if self.declined() {
                 domain.hand_over(Handoff::Transfer(None)).await;
                 self.release_member_lease(prefix.as_ref()).await;
@@ -1908,7 +1912,8 @@ impl UnitLease {
                         self.subject()
                     );
                 }
-                if !fresh && self.written_at(generation) {
+                let retake = self.retake.swap(false, Ordering::AcqRel);
+                if !fresh && !retake && self.written_at(generation) {
                     // Every member is written here: name this instance their
                     // writer again, in case a decline that was taken back
                     // before it handed anything over stopped naming it.
@@ -1949,20 +1954,11 @@ impl UnitLease {
                         }
                     }
                     drop(held);
-                    for member in self.members() {
-                        if !member.holds_prepared() {
-                            continue;
-                        }
-                        // Apart from the renewals: it may wait for a
-                        // transaction of this process.
-                        tokio::spawn(async move {
-                            if let Err(error) = member.apply_late_decisions().await {
-                                tracing::debug!(
-                                    "{} could not apply a decided transaction yet, and retries at the next lease renewal: {error}",
-                                    subject(member.dataset_name())
-                                );
-                            }
-                        });
+                    if self.inherits_an_outcome().await {
+                        // Taking the unit over again applies it, and has the
+                        // open tables read their state again.
+                        self.retake.store(true, Ordering::Release);
+                        return tokio::time::Instant::now();
                     }
                     self.answer_handoff_request(generation).await;
                     return next;
@@ -1989,6 +1985,22 @@ impl UnitLease {
         }
     }
 
+    /// Whether a member holds a decided transaction across datasets that no
+    /// coordinator of this process will apply.
+    async fn inherits_an_outcome(&self) -> bool {
+        for member in self.members() {
+            match member.inherited_outcome().await {
+                Ok(false) => {}
+                Ok(true) => return true,
+                Err(error) => tracing::debug!(
+                    "{} could not read the outcome of a transaction across datasets yet, and retries at its next lease renewal: {error}",
+                    subject(member.dataset_name())
+                ),
+            }
+        }
+        false
+    }
+
     /// Take every member over at `generation`. Each log loads again, which
     /// can take longer than the lease lasts, so the lease is renewed meanwhile,
     /// beside the loads rather than between their reads. A renewal in flight
@@ -1998,10 +2010,13 @@ impl UnitLease {
     /// Returns when the next renewal is due.
     async fn take_members_over(&self, held: &mut Held, generation: u64) -> tokio::time::Instant {
         let members = self.members();
+        let partial = members
+            .iter()
+            .any(|member| member.published_writer_generation().is_none());
         let (loaded, mut loading) = tokio::sync::oneshot::channel::<()>();
         let takeover = async move {
             for member in &members {
-                match member.take_over_at(generation).await {
+                match member.take_over_at(generation, partial).await {
                     Ok(true) => tracing::info!(
                         "{}",
                         super::took_over_message(member.dataset_name(), &member.location().await)
@@ -3684,6 +3699,9 @@ mod tests {
                 .expect("the later writer commits");
             faults.open_reads();
             let committed = committing.await.expect("join").map_err(|e| e.to_string());
+            a.group_flush(Some("t"), super::super::super::group_commit::Flush::All)
+                .await
+                .expect("acknowledging a commit that landed succeeds");
             let view = a.follow_replica_view(0).await;
             let seen = view.map(|view| {
                 let position = |key: &str| {
@@ -3721,7 +3739,7 @@ mod tests {
                 ),
                 (None, None)
             );
-            alone.take_over_at(50).await.expect("raise the head");
+            alone.take_over_at(50, false).await.expect("raise the head");
             alone
                 .unit
                 .as_ref()
