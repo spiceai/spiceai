@@ -70,7 +70,7 @@ const REFUSE_AFTER_FAILURES: u32 = 3;
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(10);
 
 /// How long an open waits for the log that was open in its directory before to be let go of:
-/// an export that was being stored when that log was closed still holds it.
+/// an append or a staged send underway when that log closed can still hold it.
 const IN_USE_WAIT: Duration = Duration::from_secs(2);
 
 /// How often an open that waits looks again ([`IN_USE_WAIT`]).
@@ -125,7 +125,8 @@ pub(super) struct IngestLog {
     /// Set when a file of the log cannot be read: the log takes no export until it is opened
     /// again.
     unreadable: Option<UnreadableLog>,
-    /// Set once the log closes: its committer starts no batch, and ends when none is open.
+    /// Set once the log closes: its committer starts no batch, drops unsent staging work,
+    /// and waits for sends already underway to answer.
     closing: AtomicBool,
     /// The exports being appended, and whether the log takes no more ([`Self::release`]).
     appends: parking_lot::Mutex<Appends>,
@@ -600,11 +601,11 @@ fn reopen_once_acted_on(
         } = reopened;
         let log = loop {
             tokio::time::sleep(LOG_RECHECK).await;
-            // The log may close meanwhile, as at shutdown: its directory is then free at once.
+            // A closed log or retired stager has no repair work.
             let Some(log) = log.upgrade() else {
                 return;
             };
-            if log.closing.load(Ordering::Acquire) {
+            if log.closing.load(Ordering::Acquire) || stager.stopping.is_cancelled() {
                 return;
             }
             let now = match tokio::fs::metadata(&path).await {
@@ -619,18 +620,30 @@ fn reopen_once_acted_on(
         // The log is opened again from the dataset's position, so the records before the
         // unreadable one commit first. One log holds the directory at a time, so this one
         // closes before the next opens.
-        let mut committed = log.committed.subscribe();
-        tokio::select! {
-            () = stager.stopping.cancelled() => return,
-            _ = committed.wait_for(|at| *at >= through) => {}
+        if !readable_prefix_committed(&log, &stager.stopping, through).await {
+            return;
         }
-        drop(committed);
         log.close().await;
         stager.forget_log(log).await;
         while !stager.stopping.is_cancelled() && stager.ingest_log(&df, signal).await.is_err() {
             tokio::time::sleep(LOG_RECHECK).await;
         }
     })
+}
+
+async fn readable_prefix_committed(
+    log: &IngestLog,
+    stopping: &CancellationToken,
+    through: u64,
+) -> bool {
+    let mut committed = log.committed.subscribe();
+    let ready = tokio::select! {
+        biased;
+        () = stopping.cancelled() => false,
+        () = log.closed.cancelled() => false,
+        result = committed.wait_for(|at| *at >= through) => result.is_ok(),
+    };
+    ready && !stopping.is_cancelled() && !log.closed.is_cancelled()
 }
 
 type Replayed = Vec<(u64, SchemaRef, Vec<RecordBatch>)>;
@@ -819,8 +832,9 @@ impl IngestLog {
         std::ptr::eq(self.df.as_ptr(), df)
     }
 
-    /// Ends the log's committer: it starts no batch, and this returns once the batches it has
-    /// open are answered. The exports that are not committed then stay in the log.
+    /// Ends the log's committer: it starts no batch and drops unsent staging work.
+    /// This returns once sends already underway are answered. Exports not committed
+    /// then stay in the log.
     /// Only a successful final sync and completed committer allow the
     /// compatibility marker to be cleared. A successful commit retry can
     /// clear an admission refusal, but cannot repair a failed final sync.
@@ -1240,6 +1254,11 @@ impl Committer {
                 return;
             }
         };
+        // Closing leaves this acknowledged batch in the log for the next
+        // table instance. Its staged files have not been published.
+        if self.log.closing.load(Ordering::Acquire) {
+            return;
+        }
         self.last_staged = Some(started);
         let slice = self.slice();
         let number = batch.number;
@@ -1259,6 +1278,7 @@ impl Committer {
         let signal = self.signal;
         let committed = self.slice_committed.subscribe();
         let out_of_order = Arc::clone(&self.logged_out_of_order);
+        let closed = self.log.closed.clone();
         // This count is only for the forwarded-records metric. A counter that
         // cannot represent the batch's count must not refuse its durable data.
         let rows = batch.exports.iter().fold(0_u64, |total, export| {
@@ -1277,7 +1297,12 @@ impl Committer {
                 dataset,
                 signal,
                 batch_sent,
-                RESEND_DEADLINE,
+                super::SendControl {
+                    deadline: RESEND_DEADLINE,
+                    closed: Some(closed),
+                    #[cfg(test)]
+                    retry_observed: None,
+                },
                 committed,
                 &out_of_order,
             )
@@ -1292,18 +1317,31 @@ impl Committer {
         let Some(Sending { batch, .. }) = self.sending.pop_front() else {
             return;
         };
+        if self.log.closing.load(Ordering::Acquire) {
+            // Keep every unresolved record in the log. An in-flight send
+            // that answered as committed can advance the dataset checkpoint
+            // and release its prefix. The publisher admits a later batch only
+            // after its predecessors.
+            if matches!(outcome, Outcome::Committed { .. }) {
+                self.committed(&batch);
+            }
+            return;
+        }
         match outcome {
             Outcome::Committed { .. } => self.committed(&batch),
             // The log gives up its one copy of the records, so the dataset's position has to
             // say that they are stored: the answer alone does not.
             Outcome::CommittedBefore { .. } => {
-                let stored = staged_ingest::staged_checkpoint(
-                    &self.df,
-                    &self.dataset.get(),
-                    self.signal,
-                    &self.source,
-                )
-                .await;
+                let dataset = self.dataset.get();
+                let stored = tokio::select! {
+                    () = self.log.closed.cancelled() => return,
+                    result = staged_ingest::staged_checkpoint(
+                        &self.df,
+                        &dataset,
+                        self.signal,
+                        &self.source,
+                    ) => result,
+                };
                 match stored {
                     Ok(through) if through >= batch.position => self.committed(&batch),
                     Ok(through) => {
@@ -1344,16 +1382,23 @@ impl Committer {
     /// after this reads the dataset's position: the batch that holds its records again then
     /// follows a position the dataset has left, is refused, and comes back here.
     async fn stage_again(&mut self, first: Batch, cause: String, failed: bool) {
+        if self.log.closing.load(Ordering::Acquire) {
+            return;
+        }
         let mut exports = first.exports;
         for sent in self.sending.drain(..) {
             sent.task.abort();
             exports.extend(sent.batch.exports);
         }
-        // A batch being staged finishes on its own; its files are left to the orphan sweep.
+        // A staging task drained for retry finishes on its own; its files are
+        // left to the orphan sweep.
         for staging in self.staging.drain(..) {
             exports.extend(staging.batch.exports);
         }
         self.new_slice();
+        if self.log.closing.load(Ordering::Acquire) {
+            return;
+        }
         if failed {
             self.failures += 1;
             tracing::debug!(
@@ -1377,14 +1422,17 @@ impl Committer {
             }
         }
         let committed = loop {
-            match staged_ingest::staged_checkpoint(
-                &self.df,
-                &self.dataset.get(),
-                self.signal,
-                &self.source,
-            )
-            .await
-            {
+            let dataset = self.dataset.get();
+            let checkpoint = tokio::select! {
+                () = self.log.closed.cancelled() => return,
+                result = staged_ingest::staged_checkpoint(
+                    &self.df,
+                    &dataset,
+                    self.signal,
+                    &self.source,
+                ) => result,
+            };
+            match checkpoint {
                 Ok(position) => break position,
                 // The exports stay in the log, for whoever opens it next.
                 Err(_) if self.log.closing.load(Ordering::Acquire) => return,
@@ -1393,7 +1441,10 @@ impl Committer {
                         "Failed to read how far dataset '{}' has committed its ingest log; reading it again: {error}",
                         self.dataset
                     );
-                    tokio::time::sleep(RESEND_PAUSE).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(RESEND_PAUSE) => {}
+                        () = self.log.closed.cancelled() => return,
+                    }
                 }
             }
         };
@@ -1408,8 +1459,11 @@ impl Committer {
                 pending.queue.push_front(export);
             }
         }
-        if failed && self.failures > 0 {
-            tokio::time::sleep(retry_pause(self.failures)).await;
+        if failed && self.failures > 0 && !self.log.closing.load(Ordering::Acquire) {
+            tokio::select! {
+                () = tokio::time::sleep(retry_pause(self.failures)) => {}
+                () = self.log.closed.cancelled() => {}
+            }
         }
     }
 
@@ -1420,6 +1474,13 @@ impl Committer {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let closing = self.log.closing.load(Ordering::Acquire);
+            if closing {
+                // Staging cannot have published rows. Its files are left to
+                // the orphan sweep, while its exports remain in the log.
+                for staging in self.staging.drain(..) {
+                    staging.task.abort();
+                }
+            }
             if closing && self.open() == 0 {
                 return;
             }
@@ -1429,7 +1490,10 @@ impl Committer {
                 let carried = if self.open() == 0 {
                     None
                 } else {
-                    self.carried_rows_bound().await
+                    tokio::select! {
+                        () = self.log.closed.cancelled() => continue,
+                        bound = self.carried_rows_bound() => bound,
+                    }
                 };
                 if let Some(batch) = self.take(carried) {
                     self.stage(batch);
@@ -1441,6 +1505,7 @@ impl Committer {
                 biased;
                 outcome = front_sent(&mut self.sending) => self.answered(outcome).await,
                 staged = front_staged(&mut self.staging) => self.staged(staged).await,
+                () = self.log.closed.cancelled(), if !closing => {}
                 () = changed.as_mut(), if room => {}
                 () = sleep_until_late(late_at), if late_at.is_some() => {}
             }
@@ -2177,5 +2242,37 @@ mod tests {
             replayed,
             vec![(2, (10..20).collect()), (3, (20..30).collect())]
         );
+    }
+
+    #[tokio::test]
+    async fn closing_a_log_releases_a_repair_waiting_for_its_readable_prefix() {
+        let dir = tempfile::tempdir().expect("ingest log directory");
+        let (wal, replayed, unreadable) = open(dir.path(), 0).expect("open ingest log");
+        assert!(replayed.is_empty());
+        assert!(unreadable.is_none());
+        let (log, _held) = ingest_log(wal);
+        let log = Arc::new(log);
+        let weak = Arc::downgrade(&log);
+        let waiting_log = Arc::clone(&log);
+        let stopping = CancellationToken::new();
+        let waiting =
+            tokio::spawn(
+                async move { readable_prefix_committed(&waiting_log, &stopping, 1).await },
+            );
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "record 1 has not committed");
+        assert!(
+            log.close().await,
+            "the log closes with no committer running"
+        );
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .expect("closing releases the repair waiter")
+                .expect("the repair waiter finishes"),
+            "a closed log cannot continue its repair"
+        );
+        drop(log);
+        assert!(weak.upgrade().is_none(), "repair released the closed log");
     }
 }

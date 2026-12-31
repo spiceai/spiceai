@@ -510,20 +510,23 @@ pub(crate) async fn replay_ingest_log(
 }
 
 /// The ingest logs that `df` has open for `table`, each with its dataset's stager.
-async fn open_ingest_logs(
-    df: &DataFusion,
-    table: &TableReference,
-) -> Vec<(Arc<Stager>, Arc<ingest_log::IngestLog>)> {
+fn stagers_for_table(df: &DataFusion, table: &TableReference) -> Vec<Arc<Stager>> {
     let resolved = crate::datafusion::resolve_table_reference(table.clone());
     let session = df.ctx.session_id();
-    let stagers: Vec<Arc<Stager>> = STAGERS
+    STAGERS
         .lock()
         .iter()
         .filter(|((owner, name, _), _)| *owner == session && *name == resolved)
         .map(|(_, stager)| Arc::clone(stager))
-        .collect();
+        .collect()
+}
+
+async fn open_ingest_logs(
+    df: &DataFusion,
+    table: &TableReference,
+) -> Vec<(Arc<Stager>, Arc<ingest_log::IngestLog>)> {
     let mut logs = Vec::new();
-    for stager in stagers {
+    for stager in stagers_for_table(df, table) {
         let log = match &*stager.log.read().await {
             LogState::Attached(log) if log.commits_to(df) => Arc::clone(log),
             _ => continue,
@@ -556,14 +559,26 @@ pub(crate) async fn commit_ingest_log_before_removal(df: &DataFusion, table: &Ta
 /// Closes the ingest log that `df` has open for `table`, whose table is gone or replaced. The
 /// exports it holds that are not committed stay in it.
 pub(crate) async fn close_ingest_log(df: &DataFusion, table: &TableReference) {
-    for (stager, log) in open_ingest_logs(df, table).await {
+    let stagers = stagers_for_table(df, table);
+    // Retire every stager before looking at attachments. A repair that was
+    // opening a log must finish before the attachment is inspected below.
+    for stager in &stagers {
+        stager.stopping.cancel();
+        stager.changed.notify_waiters();
+    }
+    for stager in stagers {
+        let log = match &*stager.log.read().await {
+            LogState::Attached(log) if log.commits_to(df) => Arc::clone(log),
+            _ => continue,
+        };
         log.close().await;
         stager.forget_log(log).await;
     }
 }
 
 /// Waits until every dataset of this runtime that keeps an ingest log has committed the
-/// exports it acknowledged, or until `deadline`, and closes the logs that are committed.
+/// exports it acknowledged, or until `deadline`, then requests close for all logs and releases
+/// those already committed.
 /// Called at shutdown once no export arrives, so that a clean stop leaves every log empty and
 /// its directory free. Returns the datasets whose logs still hold acknowledged exports then:
 /// those are replayed at the next start.
@@ -598,8 +613,9 @@ pub(crate) async fn commit_ingest_logs(
             let stopped = log.start_close();
             let dataset = stager.name.get();
             uncommitted.push(dataset.clone());
-            // The shutdown budget has elapsed. Observe the writer's
-            // answer without retaining the log's directory lock.
+            // The shutdown budget has elapsed. Observe the final sync without
+            // delaying shutdown. An in-flight send can retain the directory
+            // lock until its definite answer or deadline.
             tokio::spawn(async move {
                 if let Err(error) = stopped.await.unwrap_or(Err(ingest_wal::Error::Closed)) {
                     tracing::debug!(
@@ -1146,7 +1162,9 @@ fn stager(df: &Arc<DataFusion>, table: &TableReference, signal: OtlpSignal) -> A
         signal,
     );
     let mut stagers = STAGERS.lock();
-    if let Some(stager) = stagers.get(&key) {
+    if let Some(stager) = stagers.get(&key)
+        && !stager.stopping.is_cancelled()
+    {
         stager.name.set(table);
         return Arc::clone(stager);
     }
@@ -1311,6 +1329,19 @@ async fn run_lane(
         last_staged: None,
     };
     loop {
+        if state.stager.stopping.is_cancelled() {
+            // No export waiting in this generation was acknowledged. Drop
+            // their senders so each caller gets the existing retryable
+            // stopped-stager response. Staged files were not published.
+            if let Some(staging) = state.staging.take() {
+                staging.task.abort();
+            }
+            state.waiting.clear();
+            *state.stager.waiting.lock() = Waiting::default();
+            if state.in_flight.is_empty() {
+                return;
+            }
+        }
         // Every change to the lane's batches ends an iteration.
         state.stager.busy[state.index].store(
             state.staging.is_some() || !state.in_flight.is_empty(),
@@ -1324,7 +1355,7 @@ async fn run_lane(
         changed.as_mut().enable();
         let room = state.has_room();
         let mut late_at = None;
-        if room {
+        if room && !stager.stopping.is_cancelled() {
             let looked = tokio::time::Instant::now();
             // Only a lane with batches unanswered needs it: one with none
             // takes whatever waits.
@@ -1350,9 +1381,7 @@ async fn run_lane(
         }
         tokio::select! {
             biased;
-            () = stager.stopping.cancelled(), if state.staging.is_none()
-                && state.in_flight.is_empty() && state.waiting.is_empty()
-                && (lane != 0 || stager.waiting.lock().exports.is_empty()) => return,
+            () = stager.stopping.cancelled(), if !stager.stopping.is_cancelled() => {},
             outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
             batch = staged_batch(&mut state.staging) => state.sent_staged(batch),
             () = changed.as_mut(), if room => {}
@@ -1780,6 +1809,7 @@ impl Lane {
         let dataset = self.dataset.clone();
         let signal = self.signal;
         let committed = self.committed.subscribe();
+        let closed = self.stager.stopping.clone();
         let sending = tokio::spawn(async move {
             if let Some((_, hold)) = held {
                 tracing::warn!(
@@ -1806,7 +1836,12 @@ impl Lane {
                     form,
                     rows,
                 },
-                RESEND_DEADLINE,
+                SendControl {
+                    deadline: RESEND_DEADLINE,
+                    closed: Some(closed),
+                    #[cfg(test)]
+                    retry_observed: None,
+                },
                 committed,
                 &out_of_order,
             )
@@ -1837,6 +1872,16 @@ impl Lane {
         else {
             return;
         };
+        if self.stager.stopping.is_cancelled()
+            && !matches!(
+                outcome,
+                Outcome::Committed { .. } | Outcome::CommittedBefore { .. }
+            )
+        {
+            // Dropping the sender preserves the established stopped-stager
+            // response while keeping any later sends until they answer.
+            return;
+        }
         let cause = match outcome {
             Outcome::Committed {
                 writer_takes_no_rows,
@@ -1969,6 +2014,13 @@ struct StagedBatch {
     rows: u64,
 }
 
+struct SendControl {
+    deadline: Duration,
+    closed: Option<tokio_util::sync::CancellationToken>,
+    #[cfg(test)]
+    retry_observed: Option<Arc<tokio::sync::Notify>>,
+}
+
 /// How a batch staged in `form` ends when its writer answers, for `cause`,
 /// that it did not commit and never will as sent. A batch that carried its
 /// rows is staged again as data files, which every writer commits and which
@@ -1983,16 +2035,29 @@ fn not_committed(form: StagedBatchForm, cause: String) -> Outcome {
 /// Sends the staged `batch` until its outcome is definite
 /// or `deadline` passes after the first send, a deadline that bounds each
 /// send too; out of order, it is sent again once `committed` reaches its
-/// predecessor, or after [`RESEND_PAUSE`].
+/// predecessor, or after [`RESEND_PAUSE`]. Retiring a stager or closing an ingest
+/// log stops new attempts and retry pauses, but does not interrupt a send
+/// already underway.
 async fn send_until_definite(
     df: Arc<DataFusion>,
     dataset: DatasetName,
     signal: OtlpSignal,
     batch: StagedBatch,
-    deadline: Duration,
+    control: SendControl,
     mut committed: watch::Receiver<u64>,
     logged_out_of_order: &AtomicBool,
 ) -> Outcome {
+    let close_outcome = || {
+        Outcome::Failed("its ingest log closed before its writer's outcome was known".to_string())
+    };
+    let stopping = async {
+        if let Some(closed) = &control.closed {
+            closed.cancelled().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(stopping);
     let StagedBatch {
         slice,
         number,
@@ -2001,7 +2066,7 @@ async fn send_until_definite(
         rows,
     } = batch;
     let started = tokio::time::Instant::now();
-    let deadline = started + deadline;
+    let deadline = started + control.deadline;
     let give_up = |cause: String| {
         tracing::warn!(
             "Gave up sending batch {number} of staged slice '{slice}' of dataset '{dataset}' after {}s, so its OpenTelemetry {}, and those of the slice's later batches, were refused as retryable; the batch may still commit, and a retried export may then be stored twice. Cause: {cause}",
@@ -2012,6 +2077,13 @@ async fn send_until_definite(
     };
     let mut resent = false;
     loop {
+        if control
+            .closed
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return close_outcome();
+        }
         // A send may wait on its own (for a local commit's turn, or for a
         // writer's answer): the deadline bounds it, and once the batch may
         // have been sent its outcome is unknown, as a commit already started
@@ -2075,7 +2147,10 @@ async fn send_until_definite(
                     deadline.min(tokio::time::Instant::now() + RESEND_PAUSE),
                 );
                 if *committed.borrow() + 1 >= number {
-                    pause.await;
+                    tokio::select! {
+                        () = pause => {}
+                        () = &mut stopping => return close_outcome(),
+                    }
                 } else {
                     let predecessor = async {
                         if committed
@@ -2089,6 +2164,7 @@ async fn send_until_definite(
                     tokio::select! {
                         () = pause => {}
                         () = predecessor => {}
+                        () = &mut stopping => return close_outcome(),
                     }
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -2105,14 +2181,28 @@ async fn send_until_definite(
         if tokio::time::Instant::now() >= deadline {
             return give_up(cause);
         }
+        if control
+            .closed
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return close_outcome();
+        }
         if !resent {
             resent = true;
             tracing::warn!(
                 "Sending batch {number} of staged slice '{slice}' of dataset '{dataset}' again until its outcome is known; its OpenTelemetry {} wait. Cause: {cause}",
                 exports_noun(signal)
             );
+            #[cfg(test)]
+            if let Some(observed) = &control.retry_observed {
+                observed.notify_one();
+            }
         }
-        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RESEND_PAUSE)).await;
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RESEND_PAUSE)) => {}
+            () = &mut stopping => return close_outcome(),
+        }
         if tokio::time::Instant::now() >= deadline {
             return give_up(cause);
         }
@@ -3285,7 +3375,11 @@ mod tests {
                     form: StagedBatchForm::Files,
                     rows: 1,
                 },
-                SHORT_DEADLINE,
+                SendControl {
+                    deadline: SHORT_DEADLINE,
+                    closed: None,
+                    retry_observed: None,
+                },
                 watching,
                 &AtomicBool::new(false),
             ),
@@ -3344,5 +3438,157 @@ mod tests {
         let url = format!("http://{}", quiet.local_addr().expect("listener address"));
         let df = Arc::new(instance(&["--allow-insecure-connections"], "silent", &url).await);
         assert_gave_up_at_the_deadline(send_with_short_deadline(df).await);
+    }
+
+    #[tokio::test]
+    async fn closing_an_ingest_log_stops_retries_for_a_removed_dataset() {
+        let df = Arc::new(
+            instance(
+                &["--allow-insecure-connections"],
+                util::instance_id::instance_id(),
+                "http://unused",
+            )
+            .await,
+        );
+        let dataset = DatasetName::new(&TableReference::bare("TelemetryEvents"));
+        let (_committed, watching) = watch::channel(0);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let retry_observed = Arc::new(tokio::sync::Notify::new());
+        let sending_closed = closed.clone();
+        let sending_observed = Arc::clone(&retry_observed);
+        let sending = tokio::spawn(async move {
+            send_until_definite(
+                df,
+                dataset,
+                OtlpSignal::Logs,
+                StagedBatch {
+                    slice: "s".to_string(),
+                    number: 1,
+                    encoded: b"declaration".to_vec(),
+                    form: StagedBatchForm::Files,
+                    rows: 1,
+                },
+                SendControl {
+                    deadline: Duration::from_secs(10),
+                    closed: Some(sending_closed),
+                    retry_observed: Some(sending_observed),
+                },
+                watching,
+                &AtomicBool::new(false),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), retry_observed.notified())
+            .await
+            .expect("a removed dataset makes the send enter its retry pause");
+        closed.cancel();
+        let outcome = tokio::time::timeout(Duration::from_millis(100), sending)
+            .await
+            .expect("closing stops the retry pause")
+            .expect("the sending task finishes");
+        assert_eq!(
+            outcome,
+            Outcome::Failed(
+                "its ingest log closed before its writer's outcome was known".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_dataset_stops_its_ordinary_lane_between_sends() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (export, answer) = awaited_export(&stager, 1);
+        stager.queue(export);
+        let (exports, turn) = take(&stager, 0, &mut VecDeque::new()).expect("queued export");
+        let staged = data_accelerator_api::StagedBatch {
+            bytes: b"declaration".to_vec(),
+            form: StagedBatchForm::Files,
+        };
+        let finished = staged.clone();
+        lane.staging = Some(Staging {
+            generation: 0,
+            number: 1,
+            started: tokio::time::Instant::now(),
+            exports,
+            heard_none_taken: 0,
+            task: tokio::spawn(async move { Ok(finished) }),
+            turn,
+        });
+        lane.sent_staged(Ok(staged));
+        stager.stopping.cancel();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(100),
+            front_outcome(&mut lane.in_flight),
+        )
+        .await
+        .expect("a retired lane stops its retry before the 500ms pause");
+        lane.answer_front(outcome);
+        answer
+            .await
+            .expect_err("the retired stager drops the unanswered export");
+    }
+
+    #[tokio::test]
+    async fn removing_a_dataset_releases_exports_waiting_for_an_ordinary_lane() {
+        let stager = empty_stager();
+        let lane = idle_lane(&stager).await;
+        let (export, answer) = awaited_export(&stager, 1);
+        stager.queue(export);
+        stager.stopping.cancel();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_lane(
+                Arc::clone(&lane.df),
+                lane.dataset,
+                OtlpSignal::Logs,
+                0,
+                Arc::clone(&stager),
+            ),
+        )
+        .await
+        .expect("the retired lane exits without taking queued exports");
+        assert_eq!(stager.observe().queue_exports, 0);
+        assert!(
+            !stager.took_batch.load(Ordering::Relaxed),
+            "queued exports must not be staged after removal"
+        );
+        answer
+            .await
+            .expect_err("the retired stager drops the queued export");
+    }
+
+    #[tokio::test]
+    async fn removing_a_dataset_retires_its_stagers_before_a_repair_can_reopen() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let df = Arc::new(instance(&["--allow-insecure-connections"], &id, "http://unused").await);
+        let table = TableReference::bare("TelemetryEvents");
+        let other = TableReference::bare("OtherEvents");
+        let logs = stager(&df, &table, OtlpSignal::Logs);
+        let traces = stager(&df, &table, OtlpSignal::Traces);
+        let unrelated = stager(&df, &other, OtlpSignal::Logs);
+
+        close_ingest_log(&df, &table).await;
+        assert!(logs.stopping.is_cancelled(), "logs repair is fenced");
+        assert!(traces.stopping.is_cancelled(), "traces repair is fenced");
+        assert!(
+            !unrelated.stopping.is_cancelled(),
+            "another dataset keeps its lanes"
+        );
+
+        let new_logs = stager(&df, &table, OtlpSignal::Logs);
+        let new_traces = stager(&df, &table, OtlpSignal::Traces);
+        assert!(!Arc::ptr_eq(&logs, &new_logs), "logs get a new generation");
+        assert!(
+            !Arc::ptr_eq(&traces, &new_traces),
+            "traces get a new generation"
+        );
+        assert!(
+            Arc::ptr_eq(&unrelated, &stager(&df, &other, OtlpSignal::Logs)),
+            "the unrelated dataset keeps its generation"
+        );
+        new_logs.stopping.cancel();
+        new_traces.stopping.cancel();
+        unrelated.stopping.cancel();
     }
 }

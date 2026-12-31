@@ -1262,6 +1262,22 @@ that committed position. On a lost reply or failed stage, read the durable
 position and reassemble the remaining records in sequence order. A delayed
 send and its retry cannot both advance the same prefix.
 
+Closing admission stops retries between staged sends and drops staged batches
+that have not been sent during removal, redefinition, shutdown, or log reopen.
+Close itself does not cancel a send already in progress. Removal and
+redefinition wait for its definite answer or deadline; shutdown may return
+after its budget while the send retains the directory lock. If the outcome
+remains unknown, the log keeps its acknowledged suffix and feature marker for
+recovery by the next table instance. An unresolved send can publish after
+close; its checkpoint then fences replay of the same prefix. A repair waiting
+for the log's readable prefix to commit exits when that log closes, releasing
+its directory lock. Removal retires the old stager before inspecting its
+attachment, so a repair cannot reopen it after removal; a replacement uses a
+new stager generation. Retired ordinary lanes drop queued and unsent exports,
+stop retries between sends, and wait for sends already underway to answer.
+Those exports retain the existing retryable stopped-stager response unless
+their send committed.
+
 The staged-batch wire version distinguishes the index runs from the source
 checkpoint. Format 1 uses field 12 for full-text runs. Format 2 uses that
 field for a source checkpoint. Format 3 uses field 12 for full-text runs and
@@ -1514,7 +1530,7 @@ last record's segment after a crash and checks that the preserved cursor
 refuses the shortened log; controls show that ignoring the cursor or
 acknowledging before publishing it violates this requirement.
 
-Model: `ingest-log-design-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-inherit-ready-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`, `ingest-log-recovery-design-2-exhaust`, `ingest-log-recovery-refuse-read-2-exhaust`, `ingest-log-recovery-no-prefix-hash-2-exhaust`, `ingest-log-recovery-unbounded-adoption-2-exhaust`, `ingest-log-recovery-unbound-identity-2-exhaust`, `ingest-log-recovery-forget-release-2-exhaust`, `ingest-log-recovery-definite-error-2-exhaust`, `ingest-log-recovery-no-clear-marker-2-exhaust`, `ingest-log-recovery-forget-recovered-witness-2-exhaust`, `ingest-log-recovery-verify-released-prefix-2-exhaust`.
+Model: `ingest-log-design-2-exhaust`, `ingest-log-close-pending-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-inherit-ready-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`, `ingest-log-recovery-design-2-exhaust`, `ingest-log-recovery-refuse-read-2-exhaust`, `ingest-log-recovery-no-prefix-hash-2-exhaust`, `ingest-log-recovery-unbounded-adoption-2-exhaust`, `ingest-log-recovery-unbound-identity-2-exhaust`, `ingest-log-recovery-forget-release-2-exhaust`, `ingest-log-recovery-definite-error-2-exhaust`, `ingest-log-recovery-no-clear-marker-2-exhaust`, `ingest-log-recovery-forget-recovered-witness-2-exhaust`, `ingest-log-recovery-verify-released-prefix-2-exhaust`.
 Additional recovery control: `ingest-log-recovery-recopy-adopted-2-exhaust`.
 
 ## Data files

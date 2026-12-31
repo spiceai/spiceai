@@ -47,6 +47,7 @@ pub struct State {
     marked: bool,
     // Receiver state is lost on restart. A send can outlive its receiver.
     role: Role,
+    closed_with_pending: bool,
     visible: usize,
     replayed: bool,
     // Another process registered while the receiver held the exclusive
@@ -148,7 +149,10 @@ impl Model for Protocol {
                 actions.push(Action::Retry);
             }
             actions.push(Action::Restart);
-            if s.checkpoint == s.synced || self.mode == "early-downgrade" {
+            if s.checkpoint == s.synced
+                || self.mode == "early-downgrade"
+                || self.mode == "close-pending"
+            {
                 actions.push(Action::Close);
             }
         } else {
@@ -316,6 +320,8 @@ impl Model for Protocol {
                 }
             }
             Action::Restart | Action::Close => {
+                s.closed_with_pending =
+                    matches!(action, Action::Close) && s.sent.is_some() && s.checkpoint < s.synced;
                 // A synced but unwitnessed tail has no acknowledgement and
                 // can be discarded on open. The negative control has already
                 // violated the acknowledgement invariant before reaching here.
@@ -333,7 +339,9 @@ impl Model for Protocol {
                 } else {
                     Role::Closed
                 };
-                if matches!(action, Action::Close) {
+                if matches!(action, Action::Close)
+                    && (s.checkpoint == s.synced || self.mode == "early-downgrade")
+                {
                     s.marked = false;
                 }
             }
@@ -416,6 +424,17 @@ impl Model for Protocol {
             Property::always("downgrade requires a drained log", |_, s: &State| {
                 s.marked || s.checkpoint == s.synced
             }),
+            Property::sometimes(
+                "a closed log keeps its unresolved acknowledged suffix",
+                |model, s: &State| {
+                    model.mode != "close-pending"
+                        || (s.role == Role::Closed
+                            && s.closed_with_pending
+                            && s.sent.is_some()
+                            && s.checkpoint < s.synced
+                            && s.marked)
+                },
+            ),
             Property::sometimes(
                 "a running follower is waiting to reopen while the log has uncommitted exports",
                 |_, s: &State| {

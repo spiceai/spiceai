@@ -2410,6 +2410,14 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "ingest-log-close-pending-2-exhaust",
+            family: "ingest-log",
+            mode: "close-pending",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
             name: "ingest-update-design-1-exhaust",
             family: "ingest-update",
             mode: "design",
@@ -5257,6 +5265,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "source-positions"
                 | "source-positions-idle"
                 | "ingest-log-design-2-exhaust"
+                | "ingest-log-close-pending-2-exhaust"
                 | "ingest-log-recovery-staged-design-2-exhaust"
                 | "ingest-log-missing-tail-2-exhaust"
                 | "retention"
