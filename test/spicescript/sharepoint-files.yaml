@@ -46,12 +46,12 @@ sources:
         import base64, hashlib, http.server, json, os, re, ssl, time, urllib.parse
         ROOT = '/srv/graph'
         TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1'], 'users/ann@example.com': ['token-ann']}
-        # Written by DuckDB from the row x = 1, y = 2, with the columns in the order x, y and then y, x.
-        # The footer of the first over the data of the second reads as x = 2, y = 1. Zeros between the
+        # Written by DuckDB from the rows (x, y) = (1, 3), (2, 5), with the columns in the order x, y and
+        # then y, x. The footer of the first over the data of the second reads as (3, 1), (5, 2). Zeros between the
         # data and the footer make a scan download the two separately.
-        XY, YX = (data[:46] + bytes(4 << 20) + data[46:] for data in map(base64.b64decode, [
-            'UEFSMRUAFQgVCCwVAhUAFQYVBgAAAQAAABUAFQgVCCwVAhUAFQYVBgAAAgAAABUCGTw1ABgNZHVja2RiX3NjaGVtYRUEABUCJQAYAXglIgAVAiUAGAF5JSIAFgIZHBksJgAcFQIZFQAZGAF4FQAWAhYqFiomCDwYBAEAAAAYBAEAAAAWACgEAQAAABgEAQAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZGAF5FQAWAhYqFiomMjwYBAIAAAAYBAIAAAAWACgEAgAAABgEAgAAABERABkcFQAVABUCAAAAFlQWAiYIFlQAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGSwcAAAcAAAA7AAAAFBBUjE=',
-            'UEFSMRUAFQgVCCwVAhUAFQYVBgAAAgAAABUAFQgVCCwVAhUAFQYVBgAAAQAAABUCGTw1ABgNZHVja2RiX3NjaGVtYRUEABUCJQAYAXklIgAVAiUAGAF4JSIAFgIZHBksJgAcFQIZFQAZGAF5FQAWAhYqFiomCDwYBAIAAAAYBAIAAAAWACgEAgAAABgEAgAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZGAF4FQAWAhYqFiomMjwYBAEAAAAYBAEAAAAWACgEAQAAABgEAQAAABERABkcFQAVABUCAAAAFlQWAiYIFlQAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGSwcAAAcAAAA7AAAAFBBUjE=']))
+        XY, YX = (data[:66] + bytes(4 << 20) + data[66:] for data in map(base64.b64decode, [
+            'UEFSMRUAFRwVHCwVBBUAFQYVBgAAAgAAAAQBAQAAAAIAAAAVABUcFRwsFQQVABUGFQYAAAIAAAAEAQMAAAAFAAAAFQIZPDUAGA1kdWNrZGJfc2NoZW1hFQQAFQIlAhgBeCUiABUCJQIYAXklIgAWBBkcGSwmABwVAhkVABkYAXgVABYEFj4WPiYIPBgEAgAAABgEAQAAABYAKAQCAAAAGAQBAAAAEREAGRwVABUAFQIAAAAmABwVAhkVABkYAXkVABYEFj4WPiZGPBgEBQAAABgEAwAAABYAKAQFAAAAGAQDAAAAEREAGRwVABUAFQIAAAAWfBYEJggWfAAoKER1Y2tEQiB2ZXJzaW9uIHYyLjAuMSAoYnVpbGQgOGQ3ODExNGU5MCkZLBwAABwAAADsAAAAUEFSMQ==',
+            'UEFSMRUAFRwVHCwVBBUAFQYVBgAAAgAAAAQBAwAAAAUAAAAVABUcFRwsFQQVABUGFQYAAAIAAAAEAQEAAAACAAAAFQIZPDUAGA1kdWNrZGJfc2NoZW1hFQQAFQIlAhgBeSUiABUCJQIYAXglIgAWBBkcGSwmABwVAhkVABkYAXkVABYEFj4WPiYIPBgEBQAAABgEAwAAABYAKAQFAAAAGAQDAAAAEREAGRwVABUAFQIAAAAmABwVAhkVABkYAXgVABYEFj4WPiZGPBgEAgAAABgEAQAAABYAKAQCAAAAGAQBAAAAEREAGRwVABUAFQIAAAAWfBYEJggWfAAoKER1Y2tEQiB2ZXJzaW9uIHYyLjAuMSAoYnVpbGQgOGQ3ODExNGU5MCkZLBwAABwAAADsAAAAUEFSMQ==']))
         for path, text in {'users/ann@example.com/root.txt': 'drive root', 'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
                            'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes.v1-old/z.txt': 'another folder',
                            'me/50% #1/plan#1.txt': 'number sign', 'me/50% #1/plan%231.txt': 'percent sign',
@@ -267,27 +267,27 @@ steps:
     only: files
   - start: {}
     only: replaced-parquet
-  - query: SELECT x, y FROM table_file
-    expect: { rows: [[1, 2]] }
+  - query: SELECT x, y FROM table_file ORDER BY x
+    expect: { rows: [[1, 3], [2, 5]] }
     only: replaced-parquet
   - source-exec:
       graph: cp /srv/xy.parquet /srv/graph/me/table/t.parquet; echo 1 > /tmp/swap
     only: replaced-parquet
-  - query: SELECT x, y FROM table_file WHERE x < 11
-    expect: { rows: [[1, 2]] }
+  - query: SELECT x, y FROM table_file WHERE x < 11 ORDER BY x
+    expect: { rows: [[1, 3], [2, 5]] }
     only: replaced-parquet
   - source-exec:
       graph: cp /srv/xy.parquet /srv/graph/me/table/t.parquet; echo 2 > /tmp/swap
     only: replaced-parquet
-  - query: SELECT x, y FROM table_file WHERE x < 12
-    expect: { rows: [[1, 2]] }
+  - query: SELECT x, y FROM table_file WHERE x < 12 ORDER BY x
+    expect: { rows: [[1, 3], [2, 5]] }
     only: replaced-parquet
   - source-exec:
       graph: cp /srv/xy.parquet /srv/graph/me/table/t.parquet; echo 3 > /tmp/swap
     only: replaced-parquet
   # A query downloads the file twice, so the two cases above are all there are.
-  - query: SELECT x, y FROM table_file WHERE x < 13
-    expect: { rows: [[1, 2]] }
+  - query: SELECT x, y FROM table_file WHERE x < 13 ORDER BY x
+    expect: { rows: [[1, 3], [2, 5]] }
     only: replaced-parquet
   - source-exec:
       graph: test "$(cat /tmp/swap)" = 1 && rm /tmp/swap
