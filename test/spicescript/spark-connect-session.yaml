@@ -103,6 +103,8 @@ steps:
     expect: *tenth
   - query: SELECT id FROM t WHERE amount * 2 > 2 AND id = 2
     expect: *tenth
+  - query: SELECT id FROM t WHERE amount * (id / CAST(2 AS INT)) > 1 ORDER BY id
+    expect: { rows: [['2'], ['3']] }
   # 16777217.5 is 16777218 as a REAL.
   - query: SELECT id FROM copy WHERE coalesce(f32, 0) + CAST(16777216 AS REAL) = CAST(16777218 AS REAL) ORDER BY id
     expect: &real { rows: [['1'], ['2']] }
@@ -172,7 +174,9 @@ steps:
   # Spark still filters what it evaluates as Spice does.
   - query: SELECT id FROM t WHERE amount * 2 > 100
     expect: { rows: [['1']] }
-  - explain: SELECT id FROM t WHERE amount * 2 > 100
+  - query: SELECT id FROM t WHERE a * 2 > 100
+    expect: { rows: [['1']] }
+  - explain: SELECT id FROM t WHERE a * 2 > 100
     contains: ['VirtualExecutionPlan name=SparkConnect', '* 2L']
     omits: [FilterExec]
   - query: SELECT id FROM t WHERE t.k / 2 = 2 AND initcap(t.s) = 'A'

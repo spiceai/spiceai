@@ -210,7 +210,10 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
         }
         Expr::Cast(cast) => cast_reads_the_same(cast, scope, utc),
         Expr::TryCast(_) => false,
-        Expr::Literal(value, _) => holds_whole_microseconds(value),
+        // Spark has no unsigned type. It reads a number beyond a `BIGINT` as a decimal.
+        Expr::Literal(value, _) => {
+            holds_whole_microseconds(value) && !value.data_type().is_unsigned_integer()
+        }
         Expr::AggregateFunction(call) => {
             !averages_a_decimal(call.func.name(), &call.params.args, scope)
         }
@@ -236,7 +239,10 @@ fn arithmetic_reads_the_same(binary: &BinaryExpr, scope: &DFSchema) -> bool {
         return false;
     }
     match (&from, &to) {
-        (l, r) if l.is_integer() && r.is_integer() => true,
+        // Spark's `DIV` answers with a `BIGINT`, whatever it divides.
+        (l, r) if l.is_integer() && r.is_integer() => {
+            *op != Operator::Divide || answer == DataType::Int64
+        }
         (DataType::Float64, other) | (other, DataType::Float64) if other.is_numeric() => {
             answer == DataType::Float64
         }
@@ -249,7 +255,7 @@ fn arithmetic_reads_the_same(binary: &BinaryExpr, scope: &DFSchema) -> bool {
                 && decimal_digits(l).is_some_and(|dividend| divides_exactly(dividend, right))
         }
         (l, r) if l.is_numeric() && r.is_numeric() => {
-            keeps_decimal_scale(*op, operand_digits(left, l), operand_digits(right, r))
+            keeps_decimal_scale(*op, decimal_digits(l), decimal_digits(r))
         }
         (DataType::Timestamp(..), DataType::Interval(_)) => true,
         // With hours in the interval, Spark makes a timestamp of the date.
@@ -269,20 +275,6 @@ fn divides_exactly((precision, scale): (i16, i16), divisor: &Expr) -> bool {
         return false;
     };
     precision - scale <= 28 && 10_i128.pow(digits.min(4)) % divisor == 0
-}
-
-/// The precision and scale Spark gives a number in decimal arithmetic. A literal has as
-/// many digits as are written, and one inside a cast those of the type.
-fn operand_digits(operand: &Expr, data_type: &DataType) -> Option<(i16, i16)> {
-    let written = match operand {
-        Expr::Negative(value) => value.as_ref(),
-        value => value,
-    };
-    if let (Expr::Literal(..), Some(value)) = (written, integer_literal(operand)) {
-        let digits = value.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
-        return Some((i16::try_from(digits).ok()?, 0));
-    }
-    decimal_digits(data_type)
 }
 
 /// Whether both engines give the first type that holds all the values the same meaning.
@@ -391,7 +383,7 @@ fn text_reads_the_same(value: &ScalarValue, to: &DataType) -> bool {
                 if plain {
                     names_one_instant(value, zone)
                 } else {
-                    chrono::DateTime::parse_from_rfc3339(text).is_ok()
+                    !text.contains(['t', 'z']) && chrono::DateTime::parse_from_rfc3339(text).is_ok()
                 }
             })
                 // Spice compares a text with a timestamp to the nanosecond.
@@ -720,6 +712,11 @@ mod tests {
             "d IN (f)",
             "CASE WHEN k = 1 THEN d ELSE f END",
             "m * CAST(2 AS BIGINT)",
+            "m * 2",
+            "k + 9223372036854775808",
+            "k / 2 < 9223372036854775808",
+            "k / 9223372036854775808",
+            "k / CAST(2 AS INT)",
             "d / 7",
             "date_part('year', s)",
             "date_trunc('year', s)",
@@ -763,9 +760,8 @@ mod tests {
             ("k * 1000000000 > 0", "((`k` * 1000000000L) > 0)"),
             ("k + -3", "(`k` + -3L)"),
             ("k + 9223372036854775807", "(`k` + 9223372036854775807L)"),
-            ("k + 9223372036854775808", "(`k` + 9223372036854775808)"),
             ("f * 2.5", "(`f` * 2.5E0)"),
-            ("m * 2 > 100", "((`m` * 2L) > 100)"),
+            ("d * 2 > 100", "((`d` * 2L) > 100)"),
             ("CAST(b AS DECIMAL(19,0))", "CAST(`b` AS DECIMAL(19,0))"),
             ("CAST(d AS DECIMAL(10,1))", "CAST(`d` AS DECIMAL(10,1))"),
             ("r > 3", "(`r` > 3)"),
@@ -869,6 +865,7 @@ mod tests {
             ("2024-03-10 02:30:00", false),
             ("2024-11-03 03:30:00", true),
             ("2024-11-03T01:30:00-08:00", true),
+            ("2024-11-03t01:30:00-08:00", false),
         ] {
             let text = Expr::Literal(ScalarValue::from(time), None);
             let compared = datafusion::prelude::col("t").eq(text);
