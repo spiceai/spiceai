@@ -48,8 +48,9 @@ pub(crate) struct ObjectStoreContext {
 #[derive(Debug, Clone)]
 enum Selection {
     All,
-    /// The one object the URL names.
-    Object(Path),
+    /// The one object the URL names or, when it is a folder with a dot in its name, the objects
+    /// below it whose file name matches.
+    Object(Path, Option<Regex>),
     /// The objects whose file name matches.
     FileName(Regex),
 }
@@ -103,7 +104,11 @@ impl ObjectStoreContext {
                         Ok(meta) if lists_markers && meta.size == 0 => {
                             match store.head(&meta.location).await {
                                 Err(object_store::Error::NotFound { .. }) => None,
-                                found => Some(found),
+                                // A listing has no version.
+                                found => Some(found.map(|found| ObjectMeta {
+                                    version: meta.version,
+                                    ..found
+                                })),
                             }
                         }
                         meta => Some(meta),
@@ -119,13 +124,20 @@ impl ObjectStoreContext {
         }
         match &self.selection {
             Selection::All => true,
-            Selection::Object(path) => meta.location == *path,
-            Selection::FileName(regex) => meta
-                .location
-                .filename()
-                .is_some_and(|filename| regex.is_match(filename)),
+            Selection::Object(path, regex) => {
+                meta.location == *path
+                    || (meta.location.prefix_matches(path)
+                        && regex.as_ref().is_none_or(|r| file_name_matches(meta, r)))
+            }
+            Selection::FileName(regex) => file_name_matches(meta, regex),
         }
     }
+}
+
+fn file_name_matches(meta: &ObjectMeta, regex: &Regex) -> bool {
+    meta.location
+        .filename()
+        .is_some_and(|filename| regex.is_match(filename))
 }
 
 /// The path as a store lists it. `Path::from` alone percent-encodes it again: `café` would
@@ -171,6 +183,8 @@ fn parse_prefix_and_selection(
     let path = get_prefix(url)?;
     let prefix = path.to_string_lossy().to_string();
 
+    let regex = extension.as_deref().map(file_name_regex).transpose()?;
+
     // A folder's name can hold a dot too: `reports.v1/`.
     if !url.path().ends_with('/') && path.extension().is_some() {
         let filename = path.file_name().unwrap_or_default().to_string_lossy();
@@ -178,13 +192,13 @@ fn parse_prefix_and_selection(
             .strip_suffix(filename.as_ref())
             .unwrap_or_default()
             .to_string();
-        return Ok((folder, Selection::Object(object_path(&prefix))));
+        return Ok((folder, Selection::Object(object_path(&prefix), regex)));
     }
-    let Some(extension) = extension else {
-        return Ok((prefix, Selection::All));
-    };
+    Ok((prefix, regex.map_or(Selection::All, Selection::FileName)))
+}
 
-    let regex = format!(r"^.*{}$", regex::escape(&extension));
+fn file_name_regex(extension: &str) -> Result<Regex, Box<dyn std::error::Error + Send + Sync>> {
+    let regex = format!(r"^.*{}$", regex::escape(extension));
     if regex.len() > MAX_REGEX_LENGTH {
         return Err(format!(
             "Regex pattern too long ({} chars). Maximum allowed: {MAX_REGEX_LENGTH}",
@@ -192,7 +206,7 @@ fn parse_prefix_and_selection(
         )
         .into());
     }
-    Ok((prefix, Selection::FileName(Regex::new(&regex).boxed()?)))
+    Regex::new(&regex).boxed()
 }
 
 #[cfg(test)]
@@ -208,7 +222,7 @@ mod tests {
                 parse_prefix_and_selection(&url, extension.map(str::to_string)).expect("parses");
             let selection = match selection {
                 Selection::All => "all".to_string(),
-                Selection::Object(path) => format!("object {path}"),
+                Selection::Object(path, _) => format!("object {path}"),
                 Selection::FileName(regex) => format!("name {regex}"),
             };
             (prefix, selection)
@@ -309,6 +323,11 @@ mod tests {
             ),
             ("s3://bucket/d/n.txt", &["d/n.txt", "d/n.txt/"], "d/n.txt"),
             ("s3://bucket/d/", &["d/", "d/n.txt", "d/n.txt/"], "d/n.txt"),
+            (
+                "s3://bucket/d.v1",
+                &["d.v1/a.csv", "d.v1/n.txt", "d.v10/n.txt", "xd.v1"],
+                "d.v1/n.txt",
+            ),
             // In the other order, and beside a marker without a file.
             (
                 "s3://bucket/d.v1/",

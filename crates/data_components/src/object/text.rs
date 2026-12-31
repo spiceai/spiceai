@@ -121,11 +121,9 @@ impl ObjectStoreTextTable {
 
         let mut all_metas = Vec::new();
 
-        while let Some(items) = object_stream.next().await {
-            if limit.is_some_and(|l| all_metas.len() >= l) {
-                break;
-            }
-
+        while limit.is_none_or(|limit| all_metas.len() < limit)
+            && let Some(items) = object_stream.next().await
+        {
             let metas = items
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()
