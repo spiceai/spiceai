@@ -47485,13 +47485,14 @@ impl CayenneTableProvider {
         if clean_prefix_holds {
             prune.cutoff = self.cutoff_the_inline_rows_allow(prune.cutoff).await;
         }
+        let cutoff = self.key_vector_spans.lock().unsplit_cutoff(prune.cutoff);
         Box::pin(self.prune_after_bake(
             &prune,
             &BakeOutput {
                 snapshot_at_capture: &snapshot_at_capture,
                 merged_snapshot_id: &new_snapshot_id,
                 input_ids: &old_ids,
-                cutoff: self.key_vector_spans.lock().unsplit_cutoff(prune.cutoff),
+                cutoff,
             },
             rows_deleted,
             bake_position_deletes,
