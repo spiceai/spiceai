@@ -1,0 +1,84 @@
+name: before-first-load-columns
+duration: 15s
+description: >
+  Until an accelerated dataset has loaded, `ready_state: on_registration` and
+  `on_schema_resolved` answer from the source. When `refresh_sql` selects some
+  of the source's columns, or reorders them, each query then reads the columns
+  it names: rows, filters, aggregates and limits equal those of an
+  unaccelerated dataset on the same file.
+
+sources:
+  src: { kind: files }
+
+variants:
+  on-registration:
+    datasets: { subset: { ready_state: on_registration }, reordered: { ready_state: on_registration } }
+  on-schema-resolved:
+    datasets: { subset: { ready_state: on_schema_resolved }, reordered: { ready_state: on_schema_resolved } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: before-first-load-columns
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: file:${sources.src.path}/t.csv
+      name: direct
+      params: &params { file_format: csv }
+    # Neither refresh can succeed, so both datasets keep answering from the source.
+    - from: file:${sources.src.path}/t.csv
+      name: subset
+      params: *params
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_sql: SELECT id, status, bad FROM subset WHERE CAST(bad AS INT) > 0
+    - from: file:${sources.src.path}/t.csv
+      name: reordered
+      params: *params
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_sql: SELECT status, id, bad FROM reordered WHERE CAST(bad AS INT) > 0
+
+steps:
+  - source-exec:
+      src: |
+        t.csv: |
+          id,city,status,bad
+          1,Oslo,open,x
+          2,Rome,closed,x
+          3,Lima,,x
+          4,open,closed,x
+          5,Bern,open,x
+  - start: { ready: false }
+  - query: SELECT id, status FROM direct ORDER BY id
+    expect: { rows: [[1, open], [2, closed], [3, null], [4, closed], [5, open]] }
+    eventually: 15s
+  - query: SELECT id, status FROM subset ORDER BY id
+    expect: { rows: [[1, open], [2, closed], [3, null], [4, closed], [5, open]] }
+    eventually: 15s
+  - query: SELECT * FROM subset ORDER BY id
+    expect: { rows: [[1, open, x], [2, closed, x], [3, null, x], [4, closed, x], [5, open, x]] }
+  - query: SELECT id FROM subset WHERE status = 'open' ORDER BY id
+    expect: { rows: [[1], [5]] }
+  - query: SELECT id FROM subset WHERE status = 'closed' AND id > 2 LIMIT 1
+    expect: { rows: [[4]] }
+  - query: SELECT count(*) AS n, max(status) AS m FROM subset WHERE status IS NOT NULL
+    expect: { rows: [[4, open]] }
+  - query: SELECT count(*) AS n FROM subset
+    expect: { rows: [[5]] }
+  - query: SELECT status, count(*) AS n FROM subset GROUP BY status ORDER BY status
+    expect: { rows: [[closed, 2], [open, 2], [null, 1]] }
+  - query: SELECT d.id FROM direct d JOIN subset s ON d.city = s.status ORDER BY d.id, s.id
+    expect: { rows: [[4], [4]] }
+  - query: SELECT * FROM reordered ORDER BY id
+    expect: { rows: [[open, 1, x], [closed, 2, x], [null, 3, x], [closed, 4, x], [open, 5, x]] }
+    eventually: 15s
+  - query: SELECT id FROM reordered WHERE status = 'open' ORDER BY id
+    expect: { rows: [[1], [5]] }
+  - assert-log:
+      contains: [Failed to load data for dataset subset, Failed to load data for dataset reordered]

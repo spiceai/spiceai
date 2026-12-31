@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
@@ -41,6 +41,7 @@ use std::sync::Arc;
 use crate::execution_plan::schema_cast::SchemaCastScanExec;
 
 use super::TableScanParams;
+use super::source_scan::{filter_support, source_projection};
 
 /// [`FallbackAsyncTableProvider`] is a generic function type that allows the deferred construction of a [`TableProvider`].
 pub type FallbackAsyncTableProvider = Arc<
@@ -355,7 +356,7 @@ impl ExecutionPlan for FallbackOnZeroResultsScanExec {
 /// The caller's projection indexes the accelerated table's schema, which is
 /// narrower than, or ordered differently from, the source's when `refresh_sql`
 /// selects a subset of columns. It is therefore re-resolved against the source
-/// by column name; see [`federated_projection`].
+/// by column name; see [`source_projection`].
 async fn scan_fallback_plan(
     federated_provider: &dyn TableProvider,
     scan_params: TableScanParams,
@@ -365,7 +366,7 @@ async fn scan_fallback_plan(
     let mut fallback_scan_params = if keep_filters.is_empty() {
         let mut scan_params = scan_params;
         if scan_params.projection.is_some() {
-            scan_params.projection = Some(federated_projection(
+            scan_params.projection = Some(source_projection(
                 &federated_provider.schema(),
                 &output_schema,
                 &scan_params.filters,
@@ -385,53 +386,9 @@ async fn scan_fallback_plan(
     Ok(Arc::new(SchemaCastScanExec::new(plan, output_schema)) as Arc<dyn ExecutionPlan>)
 }
 
-/// The source columns a projected fallback scan reads, as indices into
-/// `federated_schema`.
-///
-/// A projection handed to the accelerated table indexes the accelerated
-/// schema. When `refresh_sql` selects a subset of the source's columns
-/// (`SELECT id, status` over `(id, city, status)`), index 1 names `status` in
-/// the accelerated schema but `city` in the source's, so reusing the indices
-/// reads the wrong source column: the by-name output cast then yields nulls,
-/// and a residual filter on `status` fails to resolve. Each column is resolved
-/// by name instead: every column of `output_schema` (the accelerated scan's
-/// projected output) and every column a residual filter references, in that
-/// order, each once. A name the source lacks is left out; the output cast
-/// fills it as it would any missing column.
-fn federated_projection(
-    federated_schema: &Schema,
-    output_schema: &Schema,
-    filters: &[Expr],
-) -> Vec<usize> {
-    let output_columns = output_schema
-        .fields()
-        .iter()
-        .map(|field| field.name().as_str());
-    let filter_columns = filters
-        .iter()
-        .flat_map(Expr::column_refs)
-        .map(|column| column.name.as_str());
-    let mut projection = Vec::new();
-    for name in output_columns.chain(filter_columns) {
-        if let Ok(index) = federated_schema.index_of(name)
-            && !projection.contains(&index)
-        {
-            projection.push(index);
-        }
-    }
-    projection
-}
-
 /// The filters `provider` accepts for pushdown, in their original order.
 fn pushdown_filters(provider: &dyn TableProvider, filters: &[Expr]) -> Result<Vec<Expr>> {
-    let support = provider.supports_filters_pushdown(&filters.iter().collect::<Vec<_>>())?;
-    if support.len() != filters.len() {
-        return Err(DataFusionError::Internal(format!(
-            "The source answered pushdown support for {} of {} fallback filters",
-            support.len(),
-            filters.len()
-        )));
-    }
+    let support = filter_support(provider, filters)?;
     Ok(filters
         .iter()
         .zip(support)
@@ -955,11 +912,11 @@ mod tests {
         }
 
         #[test]
-        fn federated_projection_resolves_names_once() {
+        fn source_projection_resolves_names_once() {
             let source = source_schema();
             let output = accelerated_schema(&["status", "id"]);
             assert_eq!(
-                federated_projection(
+                source_projection(
                     &source,
                     &output,
                     &[col("id").eq(lit(1_i64)), col("city").eq(lit("Seattle"))],
@@ -968,7 +925,7 @@ mod tests {
             );
             let missing = Schema::new(vec![Field::new("computed", DataType::Utf8, true)]);
             assert_eq!(
-                federated_projection(&source, &missing, &[]),
+                source_projection(&source, &missing, &[]),
                 Vec::<usize>::new()
             );
         }

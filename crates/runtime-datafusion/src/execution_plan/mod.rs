@@ -29,6 +29,7 @@ use std::sync::Arc;
 pub mod fallback_on_zero_results;
 pub mod schema_cast;
 pub mod slice;
+pub mod source_scan;
 pub mod tee;
 
 #[derive(Clone)]
