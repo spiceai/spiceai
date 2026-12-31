@@ -35,7 +35,7 @@ use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExp
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use datafusion::sql::parser::Statement;
+use datafusion::sql::parser::Statement as ParsedStatement;
 use datafusion::sql::sqlparser::ast::{
     ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, ExactNumberInfo, ObjectType,
     SchemaName, Statement as SqlStatement, TimezoneInfo,
@@ -110,8 +110,8 @@ pub(super) fn changes_ducklake(plan: &LogicalPlan, catalog_list: &dyn CatalogPro
 }
 
 /// The name in a `CREATE SCHEMA` statement, in the case it is written in.
-pub(super) fn created_schema_name(statement: &Statement) -> Option<String> {
-    let Statement::Statement(statement) = statement else {
+pub(super) fn created_schema_name(statement: &ParsedStatement) -> Option<String> {
+    let ParsedStatement::Statement(statement) = statement else {
         return None;
     };
     let SqlStatement::CreateSchema {
