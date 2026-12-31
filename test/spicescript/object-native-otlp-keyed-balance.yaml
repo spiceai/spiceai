@@ -1,5 +1,5 @@
 name: object-native-otlp-keyed-balance
-duration: 45s
+duration: 54s
 tags: []
 description: >
   Two instances of object-native-otlp-keyed, neither of which ends. A writes
