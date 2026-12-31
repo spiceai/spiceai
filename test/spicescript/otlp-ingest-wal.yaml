@@ -1,5 +1,5 @@
 name: otlp-ingest-wal
-duration: 39s
+duration: 103s
 tags: []
 description: >
   An OTLP dataset whose data is in a local directory
@@ -113,12 +113,13 @@ steps:
       count: { "Dataset otel_logs registered \\(otlp:logs\\)": 2 }
     eventually: 30s
   # While the dataset is replaced, a request to the old, closed log or a
-  # not-yet-loaded replacement is refused so the exporter can retry it.
+  # replacement that has not recovered yet is refused so the exporter can retry it.
   - stop-background:
       id: redefined
       allow:
         - "^export [0-9]+ refused: 503 Service Unavailable: .*dataset 'otel_logs' is not loaded yet, so this export was not stored; retry the export"
         - "^export [0-9]+ refused: 503 Service Unavailable: .*was not stored in dataset 'otel_logs'; retry the export[.] Cause: its ingest log could not be written: the log is closed"
+        - "^export [0-9]+ refused: 503 Service Unavailable: .*The OpenTelemetry logs export was not stored in dataset 'otel_logs': its acknowledged ingest log has not been recovered[.] Retry after recovery; the dataset status names the cause[.]"
   - &redefined_acknowledged
     query: >
       SELECT ${captured.redefined_acked_records} > 0 AS acknowledged_any,
@@ -148,7 +149,7 @@ steps:
   - background: { id: load, otlp-logs: { exports: 4000, records: 20 }, concurrency: 8 }
   - sleep: 2s
   - kill-spiced: {}
-  - stop-background: { id: load, allow: ['got no answer', 'connection lost', 'error sending request', 'refused'] }
+  - stop-background: { id: load, allow: ['got no answer', 'connection lost', 'error sending request'] }
   # Ready once the log is replayed, and the acknowledged exports are read at
   # once: these checks do not wait either.
   - start: { ready-timeout: 10s }

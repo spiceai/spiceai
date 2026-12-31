@@ -1517,11 +1517,15 @@ impl Default for AfterCommit {
 
 impl std::fmt::Debug for AfterCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let owned_scopes = self.owned_scopes.lock().len();
+        let publishes = self.publishes.lock().len();
+        let deletes = self.deletes.lock().len();
         f.debug_struct("AfterCommit")
             .field("scope", &self.scope)
             .field("changes", &self.changes)
-            .field("publishes", &self.publishes.lock().len())
-            .field("deletes", &self.deletes.lock().len())
+            .field("owned_scopes", &owned_scopes)
+            .field("publishes", &publishes)
+            .field("deletes", &deletes)
             .finish()
     }
 }

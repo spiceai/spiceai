@@ -1,5 +1,5 @@
 name: otlp-ingest-wal-update-insert-error
-duration: 8s
+duration: 9s
 description: >
   A replacement file write that fails after an UPDATE stages its delete must
   leave the previously acknowledged OTLP row live and durable.

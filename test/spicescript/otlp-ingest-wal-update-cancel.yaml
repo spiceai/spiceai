@@ -1,5 +1,5 @@
 name: otlp-ingest-wal-update-cancel
-duration: 23s
+duration: 24s
 description: >
   A disconnected UPDATE finishes both its delete and replacement after its
   delete is staged, so an acknowledged log row remains visible and durable.

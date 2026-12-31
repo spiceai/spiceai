@@ -55,10 +55,10 @@ struct CommitSignal {
 /// now finishes whether or not its caller waits. Nothing outside [`run`].
 pub(crate) fn commit_may_start() {
     let _not_in_run = COMMIT_MAY_START.try_with(|signal| {
-        let mut current = Some(Arc::clone(signal));
+        let mut current = Some(signal.as_ref());
         while let Some(signal) = current {
             signal.started.store(true, Ordering::Relaxed);
-            current = signal.parent.clone();
+            current = signal.parent.as_deref();
         }
     });
 }
