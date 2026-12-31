@@ -14,9 +14,9 @@ description: >
   reuse, with a 10 s reuse, where from the first search answered uncached
   after the change, three seconds of searches and then three seconds of SQL
   through `text_search`, each asked every quarter second, must all be answered
-  uncached (about the first six and a half of the ten seconds), and with none,
-  where a search asked after the change returns the row at once and is a HIT
-  from then on.
+  uncached (about the first six and a half of the ten seconds when that first
+  search follows the change within a poll), and with none, where a search
+  asked after the change returns the row at once and is a HIT from then on.
 
 variants:
   default-view: {}
@@ -101,8 +101,8 @@ steps:
   # With a 10 s reuse, the six seconds from here end about six and a half
   # seconds after the change, inside the ten in which the table can still
   # answer from before it: every search and every SQL read asked in them is
-  # answered uncached. A HIT here would be an answer kept from inside that
-  # time.
+  # answered uncached. A HIT here would be an answer from before the change,
+  # or one kept while the table could still answer from before it.
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: MISS } }
     consistently: 3s
