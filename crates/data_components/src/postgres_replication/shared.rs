@@ -3577,6 +3577,10 @@ type SourceHead = (u64, std::time::Instant);
 /// stream pauses meanwhile; the read is tried again at a later keepalive.
 const SOURCE_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Shortest time between two requests for a keepalive while a connection has not
+/// proven that it caught up. The first one for a new position does not wait.
+const KEEPALIVE_REQUEST_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// How far one replication connection is known to be behind the source.
 ///
 /// A keepalive says how far the server has read its WAL for this connection, not
@@ -3590,8 +3594,18 @@ struct CatchUp {
     head: Option<SourceHead>,
     /// When the position was last read, whether or not that succeeded.
     tried_at: Option<std::time::Instant>,
+    /// Whether that failed.
+    read_failed: bool,
     /// The smallest lag proven so far on this connection.
     lag: Option<std::time::Duration>,
+    /// When to have a keepalive for telling the tables that this lag makes ready.
+    /// Cleared by the next heartbeats, and set again for later if one of them did
+    /// not reach its table (the mailbox was full) or was too old to make it ready.
+    tell_at: Option<std::time::Instant>,
+    /// When to ask the server for the next keepalive.
+    ask_at: Option<std::time::Instant>,
+    /// When the server was last asked for one.
+    asked_at: Option<std::time::Instant>,
 }
 
 impl CatchUp {
@@ -3622,17 +3636,63 @@ impl CatchUp {
             && self.tried_at.is_none_or(|at| at.elapsed() >= every)
     }
 
+    /// After a keepalive: plan to ask for the next one, unless a lag below
+    /// `ready_lag` is proven and the tables know. The server need not send one by
+    /// itself when it reaches the position: it does not if that much is
+    /// confirmed already, as after a restart with no new changes.
+    ///
+    /// Without a position, the next keepalive is for when it may be read again.
+    /// After a failed read that is left to the client's periodic request, so a
+    /// source in trouble is not asked more often.
+    fn plan_request(&mut self, ready_lag: std::time::Duration, every: std::time::Duration) {
+        let now = std::time::Instant::now();
+        let prove_at = if self.within(ready_lag) {
+            None
+        } else if self.head.is_some() {
+            Some(now)
+        } else if self.read_failed {
+            None
+        } else {
+            Some(self.tried_at.map_or(now, |at| at + every))
+        };
+        let at = prove_at.into_iter().chain(self.tell_at).min();
+        let spaced = self.asked_at.map(|at| at + KEEPALIVE_REQUEST_EVERY);
+        self.ask_at = at.map(|at| spaced.map_or(at, |spaced| at.max(spaced)));
+    }
+
+    /// The time left until the server is to be asked for a keepalive.
+    fn request_in(&self) -> Option<std::time::Duration> {
+        self.ask_at
+            .map(|at| at.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    /// Whether to ask the server for a keepalive now; if so, that is noted.
+    fn request_due(&mut self) -> bool {
+        let due = self.request_in().is_some_and(|left| left.is_zero());
+        if due {
+            self.ask_at = None;
+            self.asked_at = Some(std::time::Instant::now());
+        }
+        due
+    }
+
+    /// Take note of a read of the source's position. The first request for a new
+    /// one does not wait: that would count towards the lag it is to prove.
+    fn read(&mut self, head: Option<SourceHead>) {
+        self.tried_at = Some(std::time::Instant::now());
+        self.read_failed = head.is_none();
+        self.head = head;
+        self.asked_at = None;
+    }
+
     /// Read the source's WAL position.
     async fn read_head(&mut self, params: &ReplicationParams) {
-        let error = match slot::read_source_head(params, SOURCE_HEAD_TIMEOUT).await {
-            Ok(Some(head)) => {
-                self.head = Some(head);
-                None
-            }
-            Ok(None) => Some("the source did not answer in time".to_string()),
-            Err(error) => Some(error.to_string()),
+        let (head, error) = match slot::read_source_head(params, SOURCE_HEAD_TIMEOUT).await {
+            Ok(Some(head)) => (Some(head), None),
+            Ok(None) => (None, Some("the source did not answer in time".to_string())),
+            Err(error) => (None, Some(error.to_string())),
         };
-        self.tried_at = Some(std::time::Instant::now());
+        self.read(head);
         if let Some(error) = error {
             tracing::warn!(
                 "Could not read the current WAL position of the PostgreSQL source of replication slot '{}', so datasets on it that are still loading may become ready later. Retrying: {error}",
@@ -3934,6 +3994,9 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
             // receive timeout below. `EagerHold` caches the earliest deadline, so
             // the common (nothing due) case is one comparison.
             let _ = flush_expired_eager_envelopes(&source, &mut eager_hold, eager_settings).await;
+            if catch_up.request_due() {
+                client.request_keepalive();
+            }
 
             // Acquire the next event. Fast path: drain events the worker has
             // already buffered via the non-blocking `try_recv`, which arms no
@@ -3964,9 +4027,10 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                 Ok(TryRecvEvent::Empty | TryRecvEvent::Closed) => {
                     drained_since_yield = 0;
                     let recv_start = std::time::Instant::now();
-                    let wait_for = eager_hold
-                        .next_flush_in()
-                        .map_or(RECV_POLL_INTERVAL, |eager| eager.min(RECV_POLL_INTERVAL));
+                    let wait_for = [eager_hold.next_flush_in(), catch_up.request_in()]
+                        .into_iter()
+                        .flatten()
+                        .fold(RECV_POLL_INTERVAL, std::time::Duration::min);
                     let polled = tokio::select! {
                         polled = tokio::time::timeout(wait_for, client.recv()) => Some(polled),
                         // Wake for a shutdown as it is signalled, so the position
@@ -4172,17 +4236,6 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                         // marks a synthetic keepalive.
                         let heartbeat_due = server_time_micros > 0
                             && last_heartbeat_at.is_none_or(|at| at.elapsed() >= heartbeat_every);
-                        if heartbeat_due
-                            && catch_up.needs_head(source.least_ready_lag(), heartbeat_every)
-                        {
-                            tokio::select! {
-                                () = catch_up.read_head(&params) => {}
-                                () = crate::cdc::shutdown_signalled(shutdown_epoch) => {
-                                    continue 'recv;
-                                }
-                            }
-                            catch_up.passed(wal_end.0);
-                        }
                         // Idle heartbeat for lag-based readiness. Once the
                         // connection has caught up (see `CatchUp`), a streaming
                         // member with a drained channel is caught up too. Fan
@@ -4198,6 +4251,8 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                         // member has not caught up.
                         if heartbeat_due && catch_up.lag.is_some() {
                             last_heartbeat_at = Some(std::time::Instant::now());
+                            catch_up.tell_at = None;
+                            let tell_again_at = last_heartbeat_at.map(|at| at + heartbeat_every);
                             let heartbeat_ts_ms =
                                 client::pg_epoch_to_system_time(server_time_micros)
                                     .duration_since(std::time::UNIX_EPOCH)
@@ -4252,6 +4307,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                                     };
                                     eager_hold.refresh_deadline(coalescing_limits.max_envelope_age);
                                     if !published {
+                                        catch_up.tell_at = tell_again_at;
                                         continue;
                                     }
                                 }
@@ -4259,6 +4315,9 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                                     heartbeat_ts_ms,
                                     member.ready_lag,
                                 );
+                                if !is_ready {
+                                    catch_up.tell_at = tell_again_at;
+                                }
                                 // Build the heartbeat against the member's CURRENT
                                 // working schema — which may have widened under
                                 // non-`Block` schema evolution (see
@@ -4294,7 +4353,11 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                                         );
                                         // Drop-if-full / drop-if-closed: never
                                         // block the pump on a slow member.
-                                        let _ = member.sender.try_send_control(Ok(heartbeat));
+                                        if let MailboxSendOutcome::Full(_) =
+                                            member.sender.try_send_control(Ok(heartbeat))
+                                        {
+                                            catch_up.tell_at = tell_again_at;
+                                        }
                                     }
                                     Err(e) => {
                                         tracing::warn!(
@@ -4306,7 +4369,26 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                                 }
                             }
                         }
+                        // After the heartbeats: reading can take longer than a ready
+                        // lag, and a heartbeat carries its keepalive's time. If this
+                        // keepalive passes the new position, the next one tells the
+                        // members.
+                        if server_time_micros > 0
+                            && catch_up.needs_head(source.least_ready_lag(), heartbeat_every)
+                        {
+                            tokio::select! {
+                                () = catch_up.read_head(&params) => {}
+                                () = crate::cdc::shutdown_signalled(shutdown_epoch) => {
+                                    continue 'recv;
+                                }
+                            }
+                            if catch_up.passed(wal_end.0) {
+                                last_heartbeat_at = None;
+                                catch_up.tell_at = Some(std::time::Instant::now());
+                            }
+                        }
                     }
+                    catch_up.plan_request(source.least_ready_lag(), heartbeat_every);
                     client.update_applied_lsn(Lsn(source.ack.acknowledged_lsn()));
                 }
                 ReplicationEvent::Message { .. } => {}
@@ -5027,6 +5109,81 @@ mod tests {
         });
         assert!(!catch_up.passed(950), "no smaller lag");
         assert!(catch_up.within(lag), "what was proven stays so");
+    }
+
+    /// Until a lag is proven, each keepalive leads to a request for the next one:
+    /// at once the first time and for a new position, else never sooner after the
+    /// last request than the limit.
+    #[test]
+    fn a_connection_that_has_not_caught_up_asks_for_the_next_keepalive() {
+        use super::{CatchUp, KEEPALIVE_REQUEST_EVERY};
+        use std::time::{Duration, Instant};
+        let (lag, every) = (Duration::from_secs(20), Duration::from_mins(1));
+        let ago = |secs| {
+            let at = Instant::now().checked_sub(Duration::from_secs(secs));
+            Some(at.expect("a clock older than that"))
+        };
+
+        let mut catch_up = CatchUp {
+            head: Some((500, Instant::now())),
+            ..CatchUp::default()
+        };
+        assert!(!catch_up.request_due(), "the client asks for the first one");
+        assert!(!catch_up.passed(499));
+        catch_up.plan_request(lag, every);
+        assert!(catch_up.request_due());
+        assert!(!catch_up.request_due(), "one request per keepalive");
+        let limit = catch_up.asked_at.map(|at| at + KEEPALIVE_REQUEST_EVERY);
+        catch_up.plan_request(lag, every);
+        assert!(catch_up.ask_at >= limit, "on its way to the position");
+
+        assert!(catch_up.passed(500));
+        catch_up.tell_at = Some(Instant::now() + every);
+        catch_up.plan_request(lag, every);
+        assert_eq!(
+            catch_up.ask_at, catch_up.tell_at,
+            "caught up, but a table with a full mailbox does not know"
+        );
+        catch_up.tell_at = None;
+        catch_up.plan_request(lag, every);
+        assert_eq!(catch_up.ask_at, None, "caught up");
+
+        // No position, and none was read on this connection, as in a transaction
+        // that was open since it started.
+        let mut catch_up = CatchUp {
+            asked_at: ago(0),
+            ..CatchUp::default()
+        };
+        let limit = catch_up.asked_at.map(|at| at + KEEPALIVE_REQUEST_EVERY);
+        catch_up.plan_request(lag, every);
+        assert!(catch_up.ask_at.is_some() && catch_up.ask_at >= limit);
+
+        // Passed too late to prove enough. The next read is allowed after `every`,
+        // or already was while a transaction was open.
+        catch_up.lag = Some(Duration::from_secs(30));
+        catch_up.tried_at = ago(30);
+        catch_up.plan_request(lag, every);
+        assert_eq!(catch_up.ask_at, catch_up.tried_at.map(|at| at + every));
+        catch_up.tell_at = ago(1);
+        catch_up.plan_request(lag, every);
+        assert_eq!(catch_up.ask_at, limit, "a table with a longer ready lag");
+        catch_up.tell_at = None;
+        catch_up.tried_at = ago(90);
+        catch_up.plan_request(lag, every);
+        assert_eq!(catch_up.ask_at, limit);
+
+        catch_up.read(None);
+        catch_up.plan_request(lag, every);
+        assert_eq!(catch_up.ask_at, None, "left to the periodic request");
+
+        // The limit would hide a lag shorter than itself.
+        catch_up.asked_at = ago(0);
+        catch_up.read(Some((900, Instant::now())));
+        catch_up.plan_request(lag, every);
+        assert!(
+            catch_up.request_due(),
+            "a new position is asked for at once"
+        );
     }
 
     /// A dataset that leaves its slot on purpose says so, naming the dataset,

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
 
 use crate::config::ReplicationConfig;
@@ -25,13 +25,21 @@ use crate::protocol::replication::{
 /// without async backpressure.
 pub struct SharedProgress {
     applied: AtomicU64,
+    /// Wakes the worker to ask the server for a keepalive.
+    keepalive_wanted: Notify,
 }
 
 impl SharedProgress {
     pub fn new(start: Lsn) -> Self {
         Self {
             applied: AtomicU64::new(start.as_u64()),
+            keepalive_wanted: Notify::new(),
         }
+    }
+
+    /// Have the worker ask the server for a keepalive.
+    pub fn request_keepalive(&self) {
+        self.keepalive_wanted.notify_one();
     }
 
     #[inline]
@@ -334,6 +342,14 @@ impl WorkerState {
 
                 // Wakes the loop, whose head checks the value.
                 _ = self.stop_rx.changed() => continue,
+
+                () = self.progress.keepalive_wanted.notified() => {
+                    last_applied = self.progress.load_applied();
+                    self.send_feedback(stream, last_applied, true).await?;
+                    last_status_sent = Instant::now();
+                    last_reply_requested = last_status_sent;
+                    continue;
+                }
 
                 msg_result = tokio::time::timeout(
                     self.cfg.idle_wakeup_interval,
@@ -1124,6 +1140,45 @@ mod tests {
             reply_requested, expected,
             "a reply should be requested at 0s, 5s, 10s, 15s and 20s of silence"
         );
+    }
+
+    /// A consumer that asks for a keepalive has the server asked at once, not at
+    /// the next `status_interval`, and the periodic request starts over.
+    #[tokio::test(start_paused = true)]
+    async fn a_wanted_keepalive_is_requested_at_once() {
+        use tokio::io::{duplex, AsyncReadExt};
+
+        let (out_tx, _out_rx) =
+            mpsc::channel::<std::result::Result<ReplicationEvent, PgWireError>>(16);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ReplicationConfig {
+            status_interval: std::time::Duration::from_secs(10),
+            idle_wakeup_interval: std::time::Duration::from_secs(1),
+            ..Default::default()
+        };
+        let progress = Arc::new(SharedProgress::new(Lsn(42)));
+        let mut worker = WorkerState::new(cfg, Arc::clone(&progress), stop_rx, out_tx);
+        let (mut client_io, mut server_io) = duplex(64 * 1024);
+        let stream = tokio::spawn(async move { worker.stream_loop(&mut client_io).await });
+
+        let start = Instant::now();
+        let mut requests = Vec::new();
+        for sent in 0..15 {
+            // A standby status update: tag, length, and 34 bytes that end in
+            // whether a reply is requested.
+            let mut frame = [0u8; 39];
+            server_io.read_exact(&mut frame).await.expect("a frame");
+            assert_eq!((frame[0], frame[5]), (b'd', b'r'));
+            if frame[38] == 1 {
+                requests.push(start.elapsed().as_millis());
+            }
+            if sent == 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                progress.request_keepalive();
+            }
+        }
+        stream.abort();
+        assert_eq!(requests, vec![0, 2500, 12500]);
     }
 
     /// Reads one frame the worker wrote and returns its tag.

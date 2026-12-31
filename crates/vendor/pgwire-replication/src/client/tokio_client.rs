@@ -210,6 +210,16 @@ impl ReplicationClient {
         self.progress.update_applied(lsn);
     }
 
+    /// Ask the server for a keepalive now, not at the next `status_interval`.
+    ///
+    /// A server that reads its WAL to the end announces it only to a client that
+    /// has not confirmed that much yet. One that has, as after a restart with no
+    /// new changes, learns it from the answer to this.
+    #[inline]
+    pub fn request_keepalive(&self) {
+        self.progress.request_keepalive();
+    }
+
     /// Request the worker to stop gracefully.
     ///
     /// After calling this, [`recv()`](Self::recv) will return remaining buffered
