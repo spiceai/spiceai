@@ -996,6 +996,9 @@ pub struct Refresher {
     /// Saves and the drain are exclusive. Sibling copies can take their
     /// initial snapshots concurrently, ordered against this generation's saves.
     pub(super) refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Whether this instance has yet to replay the rows another instance committed
+    /// into its search indexes.
+    awaits_index_replay: AtomicBool,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -1084,6 +1087,7 @@ impl Refresher {
             query_runtime_env: None,
             accelerator_write_mutex,
             refresh_write: Arc::default(),
+            awaits_index_replay: AtomicBool::new(false),
             bootstrap_status: BootstrapStatus::none(),
             last_updated_at: Arc::new(AtomicI64::from(0)),
             is_s3_express_acceleration: false,
@@ -1441,6 +1445,16 @@ impl Refresher {
             .into_iter()
             .filter(|index| index.follows_committed_accelerator())
             .collect()
+    }
+
+    pub(crate) fn await_index_replay(&self, awaits: bool) {
+        self.awaits_index_replay.store(awaits, Ordering::Release);
+    }
+
+    /// Whether a search index lacks rows a scan returns. Looks at the indexes each
+    /// time, since those of a deferred source attach once it resolves.
+    pub(crate) fn search_indexes_behind(&self) -> bool {
+        self.awaits_index_replay.load(Ordering::Acquire) && self.has_replica_following_indexes()
     }
 
     /// Whether the source provider is still deferred, so indexes layered over it

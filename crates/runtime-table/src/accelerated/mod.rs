@@ -717,6 +717,7 @@ async fn wait_for_writer_load(
     };
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
+        refresher.await_index_replay(false);
         mark_ready();
         revision
     } else {
@@ -727,14 +728,18 @@ async fn wait_for_writer_load(
         // Only indexes layered over a deferred source can attach later; follow
         // them once that source resolves to a real provider.
         if !source_pending || !refresher.resolve_deferred_source().await {
+            refresher.await_index_replay(false);
             return;
         }
         source_pending = false;
         refresher.prepare_replica_indexes();
         if !refresher.has_replica_following_indexes() {
+            refresher.await_index_replay(false);
             return;
         }
-        catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await
+        let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
+        refresher.await_index_replay(false);
+        revision
     };
 
     // Set when a source that was pending resolves, and kept until a replay
@@ -1935,6 +1940,7 @@ impl Builder {
         let mut initial_load_record = None;
         match &self.shared {
             Some(SharedAcceleration::Replica { initial_load, .. }) => {
+                refresher.await_index_replay(true);
                 handlers.push(tokio::spawn(wait_for_writer_load(
                     Arc::clone(initial_load),
                     Arc::clone(&refresher),
@@ -2715,6 +2721,17 @@ impl AcceleratedTable {
             | ScanReadiness::Scheduler
             | ScanReadiness::ReadyStateFallback => None,
         }
+    }
+
+    /// The error a search would fail with: that of a scan, or, on an instance that
+    /// joined the writer, until its search indexes hold the rows a scan returns.
+    #[must_use]
+    pub fn search_not_ready_error(&self) -> Option<DataFusionError> {
+        self.not_ready_error().or_else(|| {
+            self.refresher()
+                .search_indexes_behind()
+                .then(|| self.acceleration_not_ready_error())
+        })
     }
 
     fn acceleration_not_ready_error(&self) -> DataFusionError {
@@ -4311,6 +4328,8 @@ impl Retention {
 mod construction_tests;
 #[cfg(test)]
 mod drain_tests;
+#[cfg(test)]
+mod replica_index_tests;
 
 #[cfg(test)]
 mod replica_refresh_message_tests {

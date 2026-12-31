@@ -5465,12 +5465,16 @@ impl DataFusion {
         // For caching mode, we always start ready since it fetches data on-demand.
         // A `sink` has nothing to load either: its rows arrive only by write, so its
         // acceleration — empty on a first start — already holds the whole dataset, and a scan
-        // must not fail while a refresh that reads no rows runs. A snapshot refresh is the
-        // exception, since its rows do arrive by refresh.
-        let mut initial_load_complete = matches!(refresh_mode, RefreshMode::Caching)
-            || (source.as_any().is::<SinkConnector>()
-                && !matches!(refresh_mode, RefreshMode::Snapshot));
-        let mut initial_status = None;
+        // must not fail while a refresh that reads no rows runs. No refresh may ever run to
+        // report it ready, so its registration does. A snapshot refresh is the exception,
+        // since its rows do arrive by refresh. Decided by the source, not the connector's
+        // type, which search and embeddings wrap.
+        let nothing_to_load =
+            runtime_acceleration::acceleration::is_sink_connector(dataset.source())
+                && !matches!(refresh_mode, RefreshMode::Snapshot);
+        let mut initial_load_complete =
+            matches!(refresh_mode, RefreshMode::Caching) || nothing_to_load;
+        let mut initial_status = nothing_to_load.then_some(status::ComponentStatus::Ready);
         // An instance that holds no acceleration has no load to find.
         if !initial_load_complete
             && !self.holds_no_acceleration()
