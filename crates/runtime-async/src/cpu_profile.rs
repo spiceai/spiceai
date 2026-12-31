@@ -80,37 +80,24 @@ fn run() -> io::Result<()> {
     }
 }
 
+/// Every executable file mapping, not only the binary's own: matching `/proc/self/exe` by
+/// device and inode fails on layered container filesystems, and the offline resolver
+/// picks the binary's lines by path.
 #[cfg(target_os = "linux")]
 fn executable_maps() -> io::Result<Vec<String>> {
-    use std::os::unix::fs::MetadataExt;
-
-    let exe = std::fs::metadata("/proc/self/exe")?;
     let mut maps = Vec::new();
     for line in std::fs::read_to_string("/proc/self/maps")?.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(range), Some(perms), Some(offset), Some(device), Some(inode)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            continue;
-        };
-        let Some((major, minor)) = device.split_once(':') else {
+        let (Some(range), Some(perms), Some(offset)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
         if perms.contains('x')
-            && inode.parse().ok() == Some(exe.ino())
-            && u32::from_str_radix(major, 16).ok() == Some(libc::major(exe.dev()))
-            && u32::from_str_radix(minor, 16).ok() == Some(libc::minor(exe.dev()))
             && let Some((_, path)) = line.split_once('/')
         {
             maps.push(format!("{range} {offset} /{path}"));
         }
-    }
-    if maps.is_empty() {
-        return Err(io::Error::other("no executable mapping for /proc/self/exe"));
     }
     Ok(maps)
 }
