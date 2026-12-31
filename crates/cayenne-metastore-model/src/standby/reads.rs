@@ -208,6 +208,23 @@ pub(crate) struct State {
     /// A writer read a commit of its own back from a later writer's head.
     read_back_overtaken: bool,
 }
+impl State {
+    /// No action reads a witness flag, so a flag lasts only for the state whose
+    /// step set it instead of doubling every state after it. A flag that a
+    /// property joins with a fact from another step must not be cleared here.
+    pub(crate) fn without_witnesses(&self) -> Self {
+        Self {
+            local_answer: false,
+            resumed_confirms: false,
+            resumed_sees_new_commit: false,
+            new_commit_after_pause: false,
+            late_renewal_response: false,
+            reclaimed_error: false,
+            woken_confirms: false,
+            ..self.clone()
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Action {
     Tick,
@@ -320,6 +337,49 @@ impl Protocol {
             }
         }
     }
+    /// Joins `standby-reads-boot-clock` states that differ only in facts no
+    /// later step or property reads. Timers become ages or time left, capped
+    /// where they stop mattering. Other modes read more of the state.
+    pub(crate) fn representative(s: &State) -> State {
+        let mut n = s.clone();
+        n.lease.version = 0;
+        n.lease.written = 0;
+        for (i, m) in n.instances.iter_mut().enumerate() {
+            let boot = Self::boot(s, i);
+            let mono = Self::mono(s, i);
+            let standby = m.role == Role::Standby;
+            let current = |version: u8| version == s.lease.version;
+            m.gate = if standby {
+                0
+            } else {
+                m.gate.saturating_sub(boot)
+            };
+            m.version = u8::from(!standby && current(m.version));
+            m.renewal = m
+                .renewal
+                .map(|(sent, won)| ((boot - sent).min(D - RATE_MARGIN), won));
+            // The graph has one takeover, so a watch after it is never used.
+            // A drift back while suspended moves `mono` back by one, so an age can
+            // be -1, and before that drift one of D can still drop below D.
+            let lapsed = D + 1 + u8::from(!m.drifted);
+            m.watched = m
+                .watched
+                .filter(|&(version, _)| standby && s.takeovers == 0 && current(version))
+                .map(|(_, from)| (0, (mono + 1 - from).min(lapsed)));
+            if m.drifted {
+                m.offset = 0;
+            }
+            m.suspended_for = 0;
+            if !matches!(m.role, Role::Writer(_)) && !m.paused_as_writer {
+                m.local = 0;
+            }
+            m.resumed &= m.paused_as_writer;
+            m.query = m
+                .query
+                .map(|(required, resumed)| (required, resumed && m.paused_as_writer));
+        }
+        n
+    }
     fn step_down(n: &mut Instance) {
         n.role = Role::Standby;
         n.watched = None;
@@ -423,7 +483,7 @@ impl Model for Protocol {
         crate::prune_for_simulation(self, s, a);
     }
     fn next_state(&self, s: &State, action: Action) -> Option<State> {
-        let mut n = s.clone();
+        let mut n = s.without_witnesses();
         let running = |i: usize| !s.instances[i].paused && !s.instances[i].suspended;
         match action {
             Action::Tick => Self::advance(&mut n),
