@@ -71,7 +71,7 @@ SELECT id, nullif(s, 'FOO') FROM t;
 
 -- MySQL subtracts two timestamps as numbers.
 -- oracle-sql: SELECT id, CAST(truncate(timestampdiff(MICROSECOND, '2000-01-01', ts) / 86400000000, 0) AS SIGNED) FROM t
--- keeps federated: date_part
+-- keeps federated: DAY FROM
 SELECT id, date_part('day', ts - TIMESTAMP '2000-01-01') FROM t;
 
 -- MySQL has no function of these names.
@@ -292,3 +292,20 @@ SELECT id, count(*) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)
 -- oracle-sql: SELECT id, id FROM t
 -- keeps federated: SMALLINT
 SELECT id, CAST(id AS SMALLINT) AS n FROM t;
+
+-- MySQL rounds to fewer digits, and Spice goes toward 1970, also from before it.
+-- oracle-sql: SELECT id, year(ts) FROM t
+-- keeps federated: DATETIME(3)
+SELECT id, date_part('year', CAST(ts AS TIMESTAMP(3))) FROM t;
+
+-- oracle-sql: SELECT id, CAST(ts AS TIME(6)) AS x FROM t
+-- keeps federated: TIME
+SELECT id, CAST(ts AS TIME) AS x FROM t;
+
+-- oracle-sql: SELECT id, CAST(id AS DECIMAL(38, 30)) FROM t
+-- keeps federated: DECIMAL
+SELECT id, CAST(id AS DECIMAL(38, 31)) FROM t;
+
+-- oracle-sql: SELECT id, dt + INTERVAL 1 MONTH + INTERVAL 1 DAY FROM t
+-- keeps federated: INTERVAL
+SELECT id, dt + INTERVAL '1 month 1 day' FROM t;

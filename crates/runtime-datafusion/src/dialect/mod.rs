@@ -16,7 +16,7 @@ limitations under the License.
 
 use std::sync::{Arc, LazyLock};
 
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use datafusion::common::tree_node::TreeNode as _;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::ExprSchemable as _;
@@ -684,6 +684,10 @@ fn is_a_point_in_time(data_type: &DataType) -> bool {
 /// compares text with a number. `MySQL` reads text that is not a number as 0, so
 /// `'abc' = 0` holds there, where `DataFusion` fails the query, and a date as a
 /// number such as `20240315`, where `DataFusion` counts the days since 1970.
+///
+/// So is a cast of text to a date, unless it is a constant such as `'2024-03-15'`: `070523`
+/// is a date in `MySQL`. A cast to a timestamp of fewer digits rounds in `MySQL`, and
+/// goes toward 1970 in `DataFusion`.
 fn reads_another_type_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = expr {
         let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
@@ -691,12 +695,41 @@ fn reads_another_type_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool
         return operand_type(expr, scope).is_some_and(|data_type| {
             (target.is_numeric() && (is_text(&data_type) || data_type.is_temporal()))
                 || (target.is_temporal() && data_type.is_numeric())
+                || (*target == DataType::Date32 && is_text(&data_type) && !is_a_plain_date(expr))
+                || matches!(
+                    (&data_type, target),
+                    (DataType::Timestamp(from, _), DataType::Timestamp(to, _))
+                        if digits_of_a_second(*to) < digits_of_a_second(*from)
+                )
         });
     }
     let Some(types) = compared_types(expr, scope) else {
         return false;
     };
     types.iter().any(is_text) && types.iter().any(DataType::is_numeric)
+}
+
+fn digits_of_a_second(unit: TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    }
+}
+
+/// Whether `expr` is a constant text such as `2024-03-15`.
+fn is_a_plain_date(expr: &Expr) -> bool {
+    let Expr::Literal(value, _) = expr else {
+        return false;
+    };
+    value.try_as_str().flatten().is_some_and(|text| {
+        text.len() == 10
+            && text.bytes().enumerate().all(|(i, byte)| match i {
+                4 | 7 => byte == b'-',
+                _ => byte.is_ascii_digit(),
+            })
+    })
 }
 
 /// Whether `expr` is a `min` or `max` of text, which `MySQL` picks by the
@@ -715,9 +748,9 @@ fn picks_text_by_collation(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 }
 
 /// Whether `expr` is an `ILIKE`, one of the operators `~`, `~*`, `!~` and `!~*`,
-/// a `TRY_CAST`, a cast to a type the unparser writes as one `MySQL` cannot cast to, such
-/// as `SMALLINT`, or a `CUBE` or `GROUPING SETS`, none of which `MySQL` runs. It runs
-/// `ROLLUP`.
+/// a `TRY_CAST`, a cast to a type the unparser cannot write or writes as one `MySQL` cannot
+/// cast to, such as `SMALLINT`, an interval of months and days, or a `CUBE` or
+/// `GROUPING SETS`, none of which `MySQL` runs. It runs `ROLLUP`.
 fn is_missing_from_mysql(expr: &Expr) -> bool {
     matches!(expr, Expr::Like(like) if like.case_insensitive)
         || matches!(
@@ -725,20 +758,31 @@ fn is_missing_from_mysql(expr: &Expr) -> bool {
             Expr::TryCast(_)
                 | Expr::GroupingSet(GroupingSet::Cube(_) | GroupingSet::GroupingSets(_))
         )
+        || matches!(expr, Expr::Cast(cast) if !mysql_casts_to(cast.field.data_type()))
         || matches!(
             expr,
-            Expr::Cast(cast) if matches!(
-                cast.field.data_type(),
-                DataType::Boolean
-                    | DataType::Int16
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Float16
-            )
+            Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(span)), _)
+                if span.nanoseconds % 1_000 != 0
+                    || (span.months != 0 && (span.days != 0 || span.nanoseconds != 0))
         )
         || matches_a_regex(expr)
+}
+
+/// Whether the unparser writes a cast to `data_type` as one `MySQL` runs.
+fn mysql_casts_to(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
+            *precision <= 65 && (0..=30).contains(scale)
+        }
+        DataType::Int8
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Date32
+        | DataType::Timestamp(..) => true,
+        data_type => is_text(data_type),
+    }
 }
 
 /// Whether `expr` is a string literal that holds a backslash, or a `LIKE`,
@@ -1485,8 +1529,8 @@ mod tests {
     /// that parses the string differently: `DuckDB` drops the UTC offset and the
     /// nanoseconds, `PostgreSQL` and `MySQL` drop the offset. A timestamp literal
     /// spelled as a cast of a string literal, a cast from a non-string column,
-    /// and a cast of a string into anything else still federate; an operand
-    /// whose type cannot be read is refused.
+    /// and a cast of a string into anything else still federate, but for one into a
+    /// date on `MySQL`; an operand whose type cannot be read is refused.
     #[test]
     fn a_string_to_timestamp_cast_stays_local_where_the_engine_parses_it_differently() {
         use arrow_schema::TimeUnit;
@@ -1523,7 +1567,6 @@ mod tests {
                 cast(lit("2021-05-02T00:00:00Z"), nanos.clone()),
                 cast(col("t"), nanos.clone()),
                 cast(col("d"), utc.clone()),
-                cast(col("s"), DataType::Date32),
                 col("s").gt_eq(lit("2021-05-01")),
             ] {
                 assert!(
@@ -1531,6 +1574,12 @@ mod tests {
                     "{engine} must still be handed {expr}"
                 );
             }
+            // MySQL reads the text `070523` as a date.
+            assert_eq!(
+                can_evaluate(&cast(col("s"), DataType::Date32), Some(&scope)),
+                engine != "MySQL",
+                "{engine}"
+            );
         }
     }
 
