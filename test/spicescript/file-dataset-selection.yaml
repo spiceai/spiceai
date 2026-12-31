@@ -26,6 +26,9 @@ spicepod:
     - from: 'file:${sources.lake.path}/notes/report(1).txt'
       name: parentheses
       params: { file_format: txt }
+    - from: 'file:${sources.lake.path}/hidden/.txt'
+      name: only_a_suffix
+      params: { file_format: txt }
     - from: 'file:${sources.lake.path}/notes/'
       name: folder
       params: { file_format: txt }
@@ -53,6 +56,8 @@ steps:
         notes/archive/n.txt: subfolder
         notes/report(1).txt: with parentheses
         notes/report1.txt: without parentheses
+        hidden/.txt: named as the suffix
+        hidden/n.txt: beside it
         notes.v1/a.txt: first
         notes.v1/sub/b.txt: second
         café/n.txt: accented
@@ -68,6 +73,8 @@ steps:
     expect: { rows: [[8]] }
   - query: SELECT content FROM parentheses
     expect: { rows: [['with parentheses']] }
+  - query: SELECT content FROM only_a_suffix
+    expect: { rows: [['named as the suffix']] }
   - query: SELECT content FROM folder ORDER BY content
     expect: { rows: [['longer name'], ['subfolder'], ['the file'], ['with parentheses'], ['without parentheses']] }
   - query: SELECT content FROM dotted_folder ORDER BY content

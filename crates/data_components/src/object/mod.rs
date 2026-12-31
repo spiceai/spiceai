@@ -88,15 +88,11 @@ impl ObjectStoreContext {
             if ctx.lists_markers
                 && let Selection::Object(path, _) = &ctx.selection
             {
-                match ctx.store.head(path).await {
-                    Ok(meta) if meta.size > 0 => ctx.selection = Selection::File(path.clone()),
-                    // Credentials that can list but not read still answer a metadata table.
-                    Ok(_)
-                    | Err(
-                        object_store::Error::NotFound { .. }
-                        | object_store::Error::PermissionDenied { .. }
-                        | object_store::Error::Unauthenticated { .. },
-                    ) => {}
+                let found = ctx.store.head(path).await;
+                let listing = || ctx.store.list(ctx.list_prefix().as_ref());
+                match is_one_file(path, found, listing).await {
+                    Ok(true) => ctx.selection = Selection::File(path.clone()),
+                    Ok(false) => {}
                     Err(error) => return stream::once(future::ready(Err(error))).boxed(),
                 }
             }
@@ -160,6 +156,35 @@ impl ObjectStoreContext {
             Selection::Suffix(suffix) => file_name_ends_with(meta, suffix),
         }
     }
+}
+
+/// Whether `path` names a file, given the lookup of it, rather than only a folder.
+async fn is_one_file(
+    path: &Path,
+    found: object_store::Result<ObjectMeta>,
+    listing: impl FnOnce() -> BoxStream<'static, object_store::Result<ObjectMeta>>,
+) -> object_store::Result<bool> {
+    let smallest = match found {
+        Ok(meta) if meta.size > 0 => return Ok(true),
+        // SMB and NFS answer so for a folder too, but do not list it.
+        Ok(_) => 0,
+        Err(object_store::Error::NotFound { .. }) => return Ok(false),
+        // Credentials that can list but not read still answer a metadata table. An empty object
+        // can be the marker `a.txt/`.
+        Err(
+            object_store::Error::PermissionDenied { .. }
+            | object_store::Error::Unauthenticated { .. },
+        ) => 1,
+        Err(error) => return Err(error),
+    };
+    let mut listed = listing();
+    while let Some(meta) = listed.next().await {
+        let meta = meta?;
+        if meta.location == *path && meta.size >= smallest {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 enum Listed {
@@ -253,9 +278,9 @@ fn parse_prefix_and_selection(
     let path = get_prefix(url)?;
     let prefix = path.to_string_lossy().to_string();
 
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
     // A folder's name can hold a dot too: `reports.v1/`.
-    if !url.path().ends_with('/') && path.extension().is_some() {
-        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    if !url.path().ends_with('/') && filename.contains('.') {
         let folder = prefix
             .strip_suffix(filename.as_ref())
             .unwrap_or_default()
@@ -393,6 +418,93 @@ mod tests {
                 .await
                 .expect("lists");
             assert_eq!(found, [expected], "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tells_an_empty_file_from_a_folder_of_its_name() {
+        use super::*;
+        use futures::TryStreamExt;
+
+        for (sizes, url, expected) in [
+            (
+                &[("d/a.txt", 0), ("d/a.txt/b.txt", 1)][..],
+                "s3://bucket/d/a.txt",
+                &["d/a.txt"][..],
+            ),
+            (
+                &[("d/a.txt", 0), ("d/a.txt/b.txt", 1)],
+                "s3://bucket/d/a.txt/",
+                &["d/a.txt/b.txt"],
+            ),
+            (&[("d/a.txt", 0)], "s3://bucket/d/a.txt", &["d/a.txt"]),
+            (
+                &[("d/.txt", 1), ("d/n.txt", 1)],
+                "s3://bucket/d/.txt",
+                &["d/.txt"],
+            ),
+            (
+                &[("d/.v/n.txt", 1), ("d/n.txt", 1)],
+                "s3://bucket/d/.v",
+                &["d/.v/n.txt"],
+            ),
+        ] {
+            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            for (location, size) in sizes {
+                let path = Path::parse(location).expect("a valid path");
+                let bytes = vec![b'x'; *size].into();
+                store.put(&path, bytes).await.expect("written");
+            }
+            let parsed = Url::parse(url).expect("valid url");
+            let ctx =
+                ObjectStoreContext::try_new(store, &parsed, Some(".txt".into())).expect("parses");
+            let found: Vec<String> = ctx
+                .list()
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect()
+                .await
+                .expect("lists");
+            assert_eq!(found, expected, "{url} {sizes:?}");
+        }
+    }
+
+    /// SMB and NFS answer the lookup of a folder with an empty object, and list files only.
+    /// Credentials that can only list are refused the lookup.
+    #[tokio::test]
+    async fn decides_file_or_folder_by_lookup_and_listing() {
+        use super::*;
+
+        let meta = |location: &str, size| ObjectMeta {
+            location: Path::from(location),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size,
+            e_tag: None,
+            version: None,
+        };
+        let refused = || {
+            Err(object_store::Error::PermissionDenied {
+                path: "d/a.txt".to_string(),
+                source: "refused".into(),
+            })
+        };
+        let path = Path::from("d/a.txt");
+        let below = meta("d/a.txt/b.txt", 1);
+        for (found, listed, expected) in [
+            (Ok(meta("d/a.txt", 0)), vec![below.clone()], false),
+            (
+                Ok(meta("d/a.txt", 0)),
+                vec![below.clone(), meta("d/a.txt", 0)],
+                true,
+            ),
+            (refused(), vec![below.clone(), meta("d/a.txt", 3)], true),
+            // Refused, an empty object can be the marker `d/a.txt/`.
+            (refused(), vec![meta("d/a.txt", 0), below.clone()], false),
+            (refused(), vec![below.clone()], false),
+        ] {
+            let label = format!("{found:?} {listed:?}");
+            let listed = futures::stream::iter(listed.into_iter().map(Ok)).boxed();
+            let is_file = is_one_file(&path, found, || listed).await;
+            assert_eq!(is_file.expect("decided"), expected, "{label}");
         }
     }
 
