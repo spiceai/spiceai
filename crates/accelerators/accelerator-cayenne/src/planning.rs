@@ -18,6 +18,7 @@ limitations under the License.
 
 use arrow_schema::Schema;
 use async_trait::async_trait;
+use cayenne::provider::split_scan::{CayenneFilesScanExec, NamedFiles};
 use cayenne::{
     CayenneCteMaterialization, CayenneTableProvider,
     json_shred::{
@@ -29,10 +30,13 @@ use cayenne::{
         CayennePushDownSemiJoin, CayenneReassociateCrossJoin,
     },
 };
-use data_accelerator_api::{AccelerationRead, AccelerationReadLookup, TableProviderPredicate};
+use data_accelerator_api::{
+    AccelerationRead, AccelerationReadLookup, EngineFilesScan, TableProviderPredicate,
+};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::optimizer::OptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
 use datafusion::prelude::Expr;
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 use spice_table::{LayerWalk, find_concrete};
@@ -331,5 +335,47 @@ impl data_accelerator_api::EnginePhysicalCodec for CayennePhysicalCodec {
         Ok(Arc::new(cayenne::provider::CayenneAccelerationExec::new(
             Arc::clone(input),
         )))
+    }
+    fn encode_files_scan(
+        &self,
+        node: &dyn ExecutionPlan,
+        ctx: &ExecutionPlanEncodeCtx<'_>,
+    ) -> datafusion::error::Result<Option<EngineFilesScan>> {
+        let Some(scan) = node.downcast_ref::<CayenneFilesScanExec>() else {
+            return Ok(None);
+        };
+        let NamedFiles { files, predicate } = scan.encode(ctx)?;
+        Ok(Some(EngineFilesScan {
+            table: scan.table().name.to_string(),
+            table_id: scan.table().id.to_string(),
+            files,
+            predicate,
+        }))
+    }
+    fn decode_files_scan(
+        &self,
+        table: &dyn TableProvider,
+        scan: EngineFilesScan,
+        ctx: &ExecutionPlanDecodeCtx<'_>,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let Some(provider) =
+            find_concrete::<cayenne::CayenneTableProvider>(table, LayerWalk::Write)
+        else {
+            return Err(datafusion::error::DataFusionError::Execution(format!(
+                "Failed to read part of dataset '{}' for another instance: the dataset is not accelerated by Cayenne here. Use the same Spicepod on every instance.",
+                scan.table
+            )));
+        };
+        provider.read_named_files(
+            cayenne::provider::SharedTable {
+                name: Arc::from(scan.table),
+                id: Arc::from(scan.table_id),
+            },
+            &NamedFiles {
+                files: scan.files,
+                predicate: scan.predicate,
+            },
+            ctx,
+        )
     }
 }
