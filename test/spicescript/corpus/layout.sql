@@ -1,5 +1,5 @@
 -- Filters and aggregates whose answer a physical layout (sort order, shards,
--- partitions, indexes, a cold tier) must not change, with predicates on the
+-- partitions, indexes) must not change, with predicates on the
 -- columns those layouts organize by. Portable to PostgreSQL.
 
 SELECT count(*), count(DISTINCT grp), sum(amount), min(ts), max(ts) FROM facts;
