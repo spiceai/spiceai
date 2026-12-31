@@ -314,3 +314,6 @@ SELECT grp, count(*) AS n FROM t WHERE id > 100 GROUP BY ROLLUP (grp);
 -- oracle-sql: SELECT id, dt + INTERVAL 1 MONTH + INTERVAL 1 DAY FROM t
 -- keeps federated: INTERVAL
 SELECT id, dt + INTERVAL '1 month 1 day' FROM t;
+
+-- sends federated: lead(
+SELECT id, lead(d, 1, 7) OVER (ORDER BY id) AS x FROM t;

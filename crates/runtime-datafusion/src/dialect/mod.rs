@@ -610,16 +610,19 @@ fn defaults_to_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     }
 }
 
-/// Whether the signed integer or decimal type `target` holds every value of `source`.
+/// Whether the integer or decimal type `target` holds every value of `source`. A
+/// `UInt64` is refused, because it may be a `BIT` column.
 fn holds_each_number_of(target: &DataType, source: &DataType) -> bool {
-    if !source.is_signed_integer() && !source.is_decimal() {
+    if [target, source].contains(&&DataType::UInt64) {
         return false;
     }
     if target.is_decimal() {
-        return decimal_scale(source) <= decimal_scale(target) && fits_a_decimal(source, target);
+        return (source.is_signed_integer() || source.is_decimal())
+            && decimal_scale(source) <= decimal_scale(target)
+            && fits_a_decimal(source, target);
     }
-    target.is_signed_integer()
-        && source.is_signed_integer()
+    ((target.is_signed_integer() && source.is_signed_integer())
+        || (target.is_unsigned_integer() && source.is_unsigned_integer()))
         && source.primitive_width() <= target.primitive_width()
 }
 

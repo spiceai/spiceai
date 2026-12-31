@@ -85,5 +85,3 @@ steps:
   # MySQL writes true as 1.
   - query: SELECT id, lag(s, 1, true) OVER (ORDER BY id) AS x FROM p
     expect: { rows: [['1', 'true'], ['2', '1']] }
-  - query: SELECT id, lag(d, 1, 0) OVER (ORDER BY id) AS x FROM p
-    expect: { rows: [['1', '0.000'], ['2', null]] }

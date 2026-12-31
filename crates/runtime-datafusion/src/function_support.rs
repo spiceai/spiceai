@@ -2436,7 +2436,7 @@ mod tests {
     async fn mysql_federates_only_what_it_evaluates_alike() {
         let ctx = datafusion::prelude::SessionContext::new();
         ctx.sql(
-            "CREATE TABLE t (id INT, i BIGINT, f DOUBLE, d DECIMAL(12, 3), s VARCHAR, ts TIMESTAMP, u BIGINT UNSIGNED)",
+            "CREATE TABLE t (id INT, i BIGINT, f DOUBLE, d DECIMAL(12, 3), s VARCHAR, ts TIMESTAMP, u BIGINT UNSIGNED, n INT UNSIGNED, m SMALLINT UNSIGNED)",
         )
         .await
         .expect("the table plans")
@@ -2584,6 +2584,8 @@ mod tests {
                 true,
             ),
             ("lead(id, 1, 2147483647) OVER (ORDER BY id)", true),
+            ("lag(n, 1, m) OVER (ORDER BY id)", true),
+            ("lag(m, 1, n) OVER (ORDER BY id)", false),
             ("lead(i, -1) OVER (ORDER BY id)", false),
             ("i * d", true),
             ("i IN (SELECT id FROM t)", true),
