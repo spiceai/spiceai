@@ -2985,6 +2985,9 @@ of those files by the same steps, with these differences:
   holds the files, merges without the compaction lock, and takes the lock shared
   for the commit. A pass that held the lock alone for its whole merge would keep
   every returned merge waiting. While none asks, that pass runs.
+- Wherever it ran, a merge that wrote one file and dropped no row hands that file
+  the partial aggregates the writer has cached for its inputs, as that pass does.
+  Repeated aggregates on the writer then do not read the merged rows again.
 
 A table whose layout only a whole rewrite keeps (`cayenne_cluster_by`, inferred
 sort columns) or with a datalake tier merges its small files on the writer.

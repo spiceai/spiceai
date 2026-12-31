@@ -21,8 +21,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize};
 
-use arrow::array::{Int64Array, RecordBatch};
+use arrow::array::{AsArray, Int64Array, RecordBatch};
+use arrow::datatypes::Int64Type;
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::SessionContext;
 use datafusion_table_providers::util::{
@@ -40,6 +42,7 @@ use crate::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
 use crate::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
+use crate::optimizer_rules::CayenneFileAggregateCacheRewriter;
 use crate::provider::maintenance_metrics::recorded_compactions;
 use crate::provider::partition_key::PartitionKeyField;
 use crate::provider::table::CayenneTableProviderBuilder;
@@ -2808,6 +2811,42 @@ impl Trio {
         )
     }
 
+    /// The writer answers a count and a sum of `v` as the oracle does, with a filter
+    /// that keeps file statistics from answering it.
+    async fn assert_totals(&self) {
+        let state = SessionStateBuilder::new_from_existing(self.writer.ctx.state())
+            .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        let sql = format!(
+            "SELECT count(*), sum(v) FROM {} WHERE v % 7 <> 3",
+            self.name
+        );
+        let plan = ctx
+            .sql(&sql)
+            .await
+            .expect("plan the aggregate")
+            .create_physical_plan()
+            .await
+            .expect("a physical plan");
+        let shown = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(shown.contains("CayenneFileAggregateExec"), "{shown}");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("run the aggregate");
+        let total = |column: usize| {
+            batches[0]
+                .column(column)
+                .as_primitive::<Int64Type>()
+                .value(0)
+        };
+        let kept = || self.expected.iter().map(|(_, v)| *v).filter(|v| v % 7 != 3);
+        let rows = i64::try_from(kept().count()).expect("few rows");
+        assert_eq!((total(0), total(1)), (rows, kept().sum::<i64>()));
+    }
+
     fn expire_claims(&self) {
         let table = &self.writer.table;
         for assigned in table.handed_out_merges.lock().assigned.values_mut() {
@@ -2973,6 +3012,56 @@ async fn another_instance_merges_the_small_files_of_a_table_without_a_key() {
     assert_eq!(trio.files().await, after);
     trio.assert_rows().await;
     assert_eq!(trio.outcomes(), [CompactionOutcome::Committed]);
+}
+
+/// A repeated aggregate reads no merged file again: its answers for the files a
+/// merge replaced become the merged file's, whether another instance or the
+/// writer ran the merge. Those of a file a delete took rows from do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_file_keeps_the_aggregates_of_the_files_it_replaces() {
+    for (name, by_writer, delete) in [
+        ("small_files_aggregates", false, false),
+        ("small_files_aggregates_writer", true, false),
+        ("small_files_aggregates_deleted", false, true),
+    ] {
+        let mut trio = Trio::with_batches(name, 8).await;
+        for _ in 0..3 {
+            trio.assert_totals().await;
+        }
+        let table = Arc::clone(&trio.writer.table);
+        let cached = table.file_aggregate_cache_counters();
+        assert!(cached.hits >= 8, "every file has an answer: {cached:?}");
+        let before = trio.files().await;
+        let merge = trio.hand_out_four().await.expect("a merge is due");
+        if delete {
+            trio.delete_one_row_of(&merge).await;
+        }
+        if by_writer {
+            assert!(
+                table
+                    .compact_current_snapshot_small_files()
+                    .await
+                    .expect("the writer's share")
+            );
+        } else {
+            let merged = trio.merge(0, &merge).await;
+            assert_eq!(merged.outputs.len(), 1);
+            assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+        }
+        let written = trio.files().await.difference(&before).count();
+        assert_eq!(written, 1, "{name}");
+        let committed = table.file_aggregate_cache_counters();
+        trio.assert_totals().await;
+        let after = table.file_aggregate_cache_counters();
+        assert_eq!(
+            (
+                committed.carried - cached.carried,
+                after.fills - committed.fills
+            ),
+            if delete { (0, 1) } else { (1, 0) },
+            "(answers kept, files read again) of {name}: {after:?}"
+        );
+    }
 }
 
 /// Instances that ask together and the writer merge different files at the same

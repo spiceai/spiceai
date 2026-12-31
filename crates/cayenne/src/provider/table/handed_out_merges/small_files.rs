@@ -669,6 +669,23 @@ impl CayenneTableProvider {
             paths: picked.names.iter().map(String::as_str).collect(),
             total_bytes: picked.bytes,
         };
+        // `FileAggregateCache::merged_states` answers for the merged file only when it is
+        // the one output and holds every row of the files it replaces.
+        let sizes: Option<Vec<(&str, u64)>> = picked
+            .names
+            .iter()
+            .zip(&shapes)
+            .map(|(name, shape)| Some((name.as_str(), u64::try_from((*shape)?.1).ok()?)))
+            .collect();
+        let merged_states = match sizes {
+            Some(sizes) if deleted == 0 && merged.outputs.len() == 1 => Some(
+                self.context
+                    .file_aggregate_cache()
+                    .merged_states(&sizes, &self.create_compaction_session_context().task_ctx())
+                    .await,
+            ),
+            _ => None,
+        };
         let committed = self
             .commit_subset_rewrite_in_place(SubsetInPlace {
                 pass_start: picked.picked_at,
@@ -682,7 +699,7 @@ impl CayenneTableProvider {
                 applied_lengths: &applied,
                 rows_deleted_by_filters: 0,
                 credits_seen: 0,
-                merged_states: None,
+                merged_states,
                 keep_outputs: ran_on == RanOn::Replica,
             })
             .await?;
