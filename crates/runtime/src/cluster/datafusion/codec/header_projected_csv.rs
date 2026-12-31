@@ -184,9 +184,9 @@ fn restore_file_generations(conf: &mut FileScanConfig, generations: &[FileGenera
     }
 }
 
-struct SpicePlanEncoder<'a> {
-    codec: &'a dyn PhysicalExtensionCodec,
-    proto_converter: &'a dyn PhysicalProtoConverterExtension,
+pub(super) struct SpicePlanEncoder<'a> {
+    pub(super) codec: &'a dyn PhysicalExtensionCodec,
+    pub(super) proto_converter: &'a dyn PhysicalProtoConverterExtension,
 }
 
 impl ExecutionPlanEncode for SpicePlanEncoder<'_> {
@@ -219,9 +219,9 @@ impl ExecutionPlanEncode for SpicePlanEncoder<'_> {
     }
 }
 
-struct SpicePlanDecoder<'a, 'ctx> {
-    ctx: &'a PhysicalPlanDecodeContext<'ctx>,
-    proto_converter: &'a dyn PhysicalProtoConverterExtension,
+pub(super) struct SpicePlanDecoder<'a, 'ctx> {
+    pub(super) ctx: &'a PhysicalPlanDecodeContext<'ctx>,
+    pub(super) proto_converter: &'a dyn PhysicalProtoConverterExtension,
 }
 
 impl ExecutionPlanDecode for SpicePlanDecoder<'_, '_> {

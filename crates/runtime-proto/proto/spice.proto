@@ -444,7 +444,21 @@ message SpicePhysicalPlanNode {
         IcebergTableScanExecNode iceberg_table_scan = 5;
         HttpExecNode http_exec = 6;
         HeaderProjectedCsvScanExecNode header_projected_csv_scan = 7;
+        CayenneFilesScanExecNode cayenne_files_scan = 8;
     }
+}
+
+// Scan of the Cayenne data files the plan names.
+//
+// The receiver reads them through its own table of that name and ID, with its own
+// caches and store credentials. It never looks up which files the table has.
+message CayenneFilesScanExecNode {
+    string table = 1;
+    string table_id = 2;
+    // Prost-encoded `datafusion.FileScanExecConf`.
+    bytes files = 3;
+    // Prost-encoded `datafusion.PhysicalExprNode`: what every row read satisfies.
+    optional bytes predicate = 4;
 }
 
 // Headered CSV/TSV scan that binds columns by header name.

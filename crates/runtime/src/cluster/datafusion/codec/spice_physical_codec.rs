@@ -29,13 +29,17 @@ use datafusion::execution::{FunctionRegistry, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_expr::ScalarUDF;
 use datafusion_proto::bytes::Serializeable;
 use datafusion_proto::generated::datafusion_common;
 use datafusion_proto::physical_plan::AsExecutionPlan;
-use datafusion_proto::physical_plan::{PhysicalExtensionCodec, PhysicalProtoConverterExtension};
+use datafusion_proto::physical_plan::{
+    DefaultPhysicalExtensionCodec, PhysicalExtensionCodec, PhysicalPlanDecodeContext,
+    PhysicalProtoConverterExtension,
+};
 use datafusion_proto::protobuf::PhysicalPlanNode;
 use iceberg_datafusion::IcebergTableProvider;
 use prost::Message;
@@ -44,14 +48,16 @@ use runtime_datafusion::extension::bytes_processed::BytesProcessedExec;
 use runtime_execution_plans::{IcebergScanExec, UdtfExec};
 use runtime_metrics::telemetry::track_bytes_processed;
 use runtime_proto::{
-    BytesProcessedExecNode, HttpExecNode, HttpPartition, IcebergHashColumn, IcebergPartitioning,
-    IcebergTableScanExecNode, SchemaCastScanExecNode, SpicePhysicalPlanNode, UdtfExecNode,
-    spice_physical_plan_node,
+    BytesProcessedExecNode, CayenneFilesScanExecNode, HttpExecNode, HttpPartition,
+    IcebergHashColumn, IcebergPartitioning, IcebergTableScanExecNode, SchemaCastScanExecNode,
+    SpicePhysicalPlanNode, UdtfExecNode, spice_physical_plan_node,
 };
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use super::header_projected_csv::{decode_header_projected_csv, encode_header_projected_csv};
+use super::header_projected_csv::{
+    SpicePlanDecoder, SpicePlanEncoder, decode_header_projected_csv, encode_header_projected_csv,
+};
 use super::spice_logical_codec::SpiceLogicalCodec;
 
 /// Serialization support for custom Spice execution nodes
@@ -69,15 +75,92 @@ impl Debug for SpicePhysicalCodec {
 
 impl SpicePhysicalCodec {
     pub fn new(runtime: Arc<Runtime>) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self {
-            inner: Arc::new(BallistaPhysicalExtensionCodec::default()),
+        Ok(Self::with_inner(
+            runtime,
+            Arc::new(BallistaPhysicalExtensionCodec::default()),
+        ))
+    }
+
+    /// For plans that hold no Ballista node. Ballista's nodes share their field
+    /// numbers with Spice's, so [`Self::new`] can read a [`SchemaCastScanExec`]
+    /// back as a shuffle writer.
+    pub(crate) fn without_ballista(runtime: Arc<Runtime>) -> Arc<Self> {
+        Self::with_inner(runtime, Arc::new(DefaultPhysicalExtensionCodec {}))
+    }
+
+    fn with_inner(runtime: Arc<Runtime>, inner: Arc<dyn PhysicalExtensionCodec>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
             engine_codec: runtime
                 .df
                 .accelerator_engine
                 .as_ref()
                 .map(|engine| engine.physical_codec()),
             runtime: Some(runtime),
+        })
+    }
+
+    fn encode_files_scan(
+        &self,
+        node: &dyn ExecutionPlan,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Option<SpicePhysicalPlanNode>> {
+        let Some(engine) = &self.engine_codec else {
+            return Ok(None);
+        };
+        let encoder = SpicePlanEncoder {
+            codec: self,
+            proto_converter,
+        };
+        let scan = engine.encode_files_scan(node, &ExecutionPlanEncodeCtx::new(&encoder))?;
+        Ok(scan.map(|scan| SpicePhysicalPlanNode {
+            node: Some(spice_physical_plan_node::Node::CayenneFilesScan(
+                CayenneFilesScanExecNode {
+                    table: scan.table,
+                    table_id: scan.table_id,
+                    files: scan.files,
+                    predicate: scan.predicate,
+                },
+            )),
         }))
+    }
+
+    fn decode_files_scan(
+        &self,
+        node: CayenneFilesScanExecNode,
+        ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let engine = self.engine_codec.as_ref().ok_or_else(|| {
+            data_accelerator_api::planning::engine_unavailable(
+                "read data files for a query of another instance",
+            )
+        })?;
+        let table = self
+            .runtime()?
+            .df
+            .get_table_sync(&TableReference::from(node.table.as_str()))
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "Failed to read part of dataset '{}' for another instance: this instance has not loaded the dataset. Retry the query once every instance is ready.",
+                    node.table
+                ))
+            })?;
+        let decode_context = PhysicalPlanDecodeContext::new(ctx, self);
+        let decoder = SpicePlanDecoder {
+            ctx: &decode_context,
+            proto_converter,
+        };
+        engine.decode_files_scan(
+            table.as_ref(),
+            data_accelerator_api::EngineFilesScan {
+                table: node.table,
+                table_id: node.table_id,
+                files: node.files,
+                predicate: node.predicate,
+            },
+            &ExecutionPlanDecodeCtx::new(&decoder),
+        )
     }
 
     /// Used during encode and decode
@@ -155,6 +238,9 @@ impl PhysicalExtensionCodec for SpicePhysicalCodec {
                     )
                 })?
                 .decode(inputs),
+            Some(spice_physical_plan_node::Node::CayenneFilesScan(node)) => {
+                self.decode_files_scan(node, ctx, proto_converter)
+            }
             Some(spice_physical_plan_node::Node::Udtf(node)) => {
                 // Decode the UdtfExec by re-invoking the UDTF
                 let runtime = self.runtime()?;
@@ -361,6 +447,13 @@ impl PhysicalExtensionCodec for SpicePhysicalCodec {
         if let Some(exec) = node.downcast_ref::<DataSourceExec>()
             && let Some(wrapper) = encode_header_projected_csv(exec, self, proto_converter)?
         {
+            wrapper
+                .encode(buf)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            return Ok(());
+        }
+
+        if let Some(wrapper) = self.encode_files_scan(node.as_ref(), proto_converter)? {
             wrapper
                 .encode(buf)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -692,6 +785,36 @@ mod tests {
         )]));
         MemorySourceConfig::try_new_exec(&[vec![]], schema, None)
             .expect("memory exec should be valid")
+    }
+
+    /// Read as Ballista's shuffle writer, which has the same field number, the
+    /// node would write its input to disk and return the names of the files.
+    /// The schemas are those of a filtered count and of a group by one column.
+    #[test]
+    fn without_ballista_a_schema_cast_comes_back_as_one() {
+        let codec = SpicePhysicalCodec {
+            inner: Arc::new(DefaultPhysicalExtensionCodec {}),
+            engine_codec: None,
+            runtime: None,
+        };
+        let ctx = SessionContext::new().task_ctx();
+        let input = memory_exec("id");
+        for schema in [Schema::empty(), input.schema().as_ref().clone()] {
+            let cast: Arc<dyn ExecutionPlan> = Arc::new(SchemaCastScanExec::new(
+                Arc::clone(&input),
+                Arc::new(schema.clone()),
+            ));
+            let proto = PhysicalPlanNode::try_from_physical_plan(cast, &codec)
+                .expect("the plan should encode");
+            let decoded = proto
+                .try_into_physical_plan(&ctx, &codec)
+                .expect("the plan should decode");
+            assert!(
+                decoded.is::<SchemaCastScanExec>(),
+                "{schema:?} came back as {}",
+                decoded.name()
+            );
+        }
     }
 
     fn http_provider(
