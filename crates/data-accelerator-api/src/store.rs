@@ -299,11 +299,6 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     async fn prepare_scan_view_for_reads(&self);
 
-    /// Makes every scan that starts after this call read at least the writes
-    /// visible now, even where the store lets a scan reuse a slightly older
-    /// view of the table.
-    fn retire_scan_views(&self);
-
     /// Confirms the table's committed head and returns the catalog revision the
     /// table now holds. A replica calls it to learn when the writer committed, so
     /// it can rebuild search indexes kept outside the table.
