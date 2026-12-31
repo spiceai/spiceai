@@ -2607,6 +2607,11 @@ mod tests {
                 );
             }
         }
+        // Live registrations ahead of the longer one in its name's list.
+        let ahead: Vec<Arc<Duration>> = (0..3).map(|_| Arc::new(Duration::ZERO)).collect();
+        for table in &ahead {
+            clock.add_read_lag(&TableReference::bare("name_8"), lag_of(table));
+        }
         let longer = Arc::new(Duration::from_secs(1_000));
         clock.add_read_lag(&TableReference::bare("name_8"), lag_of(&longer));
         for _ in 0..600 {
@@ -2625,8 +2630,8 @@ mod tests {
             let key = TableChangeClock::resolved_key(&TableReference::bare(name.to_string()));
             clock.readable_from(key, at) - at
         };
-        // A change published while the longer registration lives counts from the
-        // end of that lag, to the nanosecond.
+        // A change of the name while the longer registration lives counts from the
+        // end of that lag, to the nanosecond, whether it is published or recorded.
         let name_8 = TableReference::bare("name_8");
         let read_8: HashSet<TableReference> = [name_8.clone()].into();
         let published = std::time::Instant::now();
@@ -2634,8 +2639,12 @@ mod tests {
         assert!(clock.changed_since(&read_8, published + *longer + Duration::from_secs(1)));
         clock.end_change(&name_8, Some(published));
         assert_eq!(clock.latest_change(&read_8), Some(published + *longer));
+        assert!(clock.changed_since(&read_8, published));
         assert!(clock.changed_since(&read_8, published + *longer));
         assert!(!clock.changed_since(&read_8, published + *longer + Duration::from_nanos(1)));
+        let recorded = published + Duration::from_secs(1);
+        clock.record_change(&name_8, recorded);
+        assert_eq!(clock.latest_change(&read_8), Some(recorded + *longer));
         assert_eq!(lag_now("name_8"), *longer);
         drop(longer);
         assert_eq!(lag_now("name_8"), *permanent[8]);
