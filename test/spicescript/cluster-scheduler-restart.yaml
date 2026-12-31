@@ -41,8 +41,10 @@ steps:
   - add-executor: {}
   - assert-log: { contains: ['Received PartitionsLoaded ack .*executor-1" .*partitions=1$'] }
     eventually: 60s
+  - http: { path: /v1/ready, query: { min_ready_executors: '2' } }
+    eventually: 60s
   - kill-executor: 1
-  # The scheduler has seen it leave.
+  # Refused only once the scheduler has seen it leave.
   - http: { path: /v1/ready, query: { min_ready_executors: '2' } }
     expect: { status: 503 }
     eventually: 60s
