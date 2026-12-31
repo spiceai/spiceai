@@ -200,6 +200,10 @@ impl MetricsService for Service {
             }
             // Before any write, per-metric ones included, so the retry stores each point once.
             StoreOutcome::NotReady(message) => return Err(Status::unavailable(message.clone())),
+            // Exporters do not retry `UNIMPLEMENTED`.
+            StoreOutcome::Unsupported(message) => {
+                return Err(Status::unimplemented(message.clone()));
+            }
             StoreOutcome::NotConfigured | StoreOutcome::Stored | StoreOutcome::Failed => {}
         }
         let stored_in_metrics_store = store_outcome == StoreOutcome::Stored;
@@ -308,6 +312,8 @@ enum StoreOutcome {
     Failed,
     /// The export is too large to store, so it is rejected without being retried.
     Rejected(String),
+    /// A table cannot take writes on this node, and a retry cannot change that.
+    Unsupported(String),
     /// A store dataset has not loaded yet, so nothing was written and the export is refused
     /// as retryable, with this message.
     NotReady(String),
@@ -479,14 +485,34 @@ impl Service {
                             OtlpSignal::Metrics,
                         )
                         .await
-                        .map_err(|e| e.to_string()),
+                        .map_err(|e| {
+                            let refusal =
+                                crate::datafusion::scheduler_refusal_reason(&e).map(str::to_string);
+                            (e.to_string(), refusal)
+                        }),
                     None => self
                         .datafusion
                         .write_data(table, batch.schema(), vec![batch], UpdateType::Append)
                         .await
-                        .map_err(|e| e.to_string()),
+                        .map_err(|e| {
+                            let refusal =
+                                crate::datafusion::scheduler_write_refusal(&e).map(str::to_string);
+                            (e.to_string(), refusal)
+                        }),
                 };
-                if let Err(e) = written {
+                if let Err((e, refusal)) = written {
+                    if let Some(reason) = refusal {
+                        warn_once!(
+                            self.once_tracer,
+                            "{}",
+                            format!(
+                                "OpenTelemetry metrics store dataset '{table}' cannot store exports: {reason}"
+                            )
+                        );
+                        return StoreOutcome::Unsupported(format!(
+                            "The OpenTelemetry metrics store dataset '{table}' cannot store this export: {reason}"
+                        ));
+                    }
                     tracing::warn!(
                         "Failed to write OpenTelemetry metrics to metrics store dataset '{table}': {e}. \
                         This export falls back to per-metric datasets, so metrics without a writable \
