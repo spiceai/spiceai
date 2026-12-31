@@ -100,6 +100,7 @@ pub(crate) mod hand_over;
 pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
+pub(crate) mod key_vector_spans;
 pub(crate) mod left_keys;
 pub(crate) mod lookup_index;
 pub(crate) mod maintenance;
@@ -190,17 +191,18 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
+pub use staged_files::merged_snapshot::{HandedOutMerge, MergedSnapshot};
 pub use staged_files::{
     StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
-    check_test_settings as check_staged_test_settings,
+    StagedTextRun, StagedTextRunFile, check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
     BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
     FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
-    LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
-    SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
+    LookupIndexSnapshotHold, MergeCommitOutcome, PartlyVisibleBatch, PreparedAppendSnapshotPublish,
+    ScanViewReuse, SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -393,6 +395,13 @@ pub enum Error {
         reason: String,
     },
 
+    /// A merge that one instance runs for the dataset's writer failed, or what
+    /// they sent each other of it cannot be read.
+    #[snafu(display(
+        "Failed to merge files of dataset '{table}' on an instance that does not write it: {reason}"
+    ))]
+    HandedOutMerge { table: String, reason: String },
+
     /// Bytes that are not a staged batch this build can read.
     #[snafu(display(
         "Failed to read a staged batch sent by another instance: {reason}. Write the rows again"
@@ -430,6 +439,13 @@ pub enum Error {
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]
     Unsupported { operation: &'static str },
+
+    /// A transaction write to a dataset without a primary key that is in the
+    /// `SQLite` metastore while its data files go through an object store.
+    #[snafu(display(
+        "Failed to run the transaction on dataset '{dataset}' (cayenne): with `runtime.params.cayenne_vnext` enabled, this dataset stays in the SQLite metastore, and there a transaction can write to it only if it has a primary key. Set `acceleration.primary_key`, or run the INSERT without a transaction. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    TransactionNeedsPrimaryKey { dataset: String },
 
     /// A transaction lost an optimistic-concurrency race: the
     /// target table was committed to between this transaction's start and its

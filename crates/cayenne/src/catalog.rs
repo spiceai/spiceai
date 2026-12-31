@@ -1049,6 +1049,10 @@ pub struct CatalogPublication<'a> {
     /// The protected snapshot's data files, named in the same commit that makes
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
+    /// Whether `snapshot_id` is the table's current snapshot, which `files` join
+    /// at the commit; no protected snapshot is recorded then, and the
+    /// publication carries nothing but its files.
+    pub joins_current_snapshot: bool,
     /// Full-text runs covering the newly published data files.
     pub full_text_runs: &'a [IndexRunRecord],
     /// Lookup runs uploaded for the manifest files in this commit.
@@ -2118,6 +2122,26 @@ pub trait MetadataCatalog: Send + Sync {
         table_id: &str,
         delete_file_ids: &[String],
     ) -> CatalogResult<()>;
+
+    /// Atomically replace the key deletion vectors `replaced_ids` of a table with
+    /// `replacement`, one vector that holds each of their keys at that key's
+    /// highest delete sequence: remove them and add it in one commit.
+    ///
+    /// Conditional: returns `Ok(false)` and changes nothing when any of
+    /// `replaced_ids` is no longer live (an overwrite, a rewrite or a sweep
+    /// removed it after the caller read it), so a replacement built from a stale
+    /// list never brings back a delete that another commit removed.
+    ///
+    /// Only a catalog that keeps the retirement record
+    /// ([`Self::keeps_retirement_record`]) replaces vectors, as only it retires
+    /// the replaced files instead of deleting them at once; any other returns an
+    /// error.
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool>;
 
     /// Clear all delete files for a table.
     ///

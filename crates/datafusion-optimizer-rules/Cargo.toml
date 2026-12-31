@@ -26,6 +26,7 @@ datafusion-expr.workspace = true
 datafusion-proto.workspace = true
 flight_client = { path = "../flight_client" }
 futures.workspace = true
+indexmap.workspace = true
 itertools = { workspace = true }
 url = { workspace = true }
 snafu.workspace = true

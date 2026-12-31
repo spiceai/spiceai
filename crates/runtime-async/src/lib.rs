@@ -14,6 +14,7 @@ limitations under the License.
 use std::{
     future::Future,
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use snafu::prelude::*;
@@ -62,6 +63,26 @@ pub fn install_runtime_build_hook(hook: RuntimeBuildHook) -> Result<()> {
         .map_err(|_| Error::RuntimeBuildHookInstalled)
 }
 
+/// How long a dropped [`ManagedTokioRuntime`] waits for its blocking work. Below
+/// what `spiced` gives its main runtime at exit, one of whose workers can be the
+/// one that waits.
+const BLOCKING_WORK_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Stops `runtime`: cancels its async tasks, and waits up to `timeout` for its
+/// blocking work. Such work, a DNS lookup for example, cannot be cancelled, and
+/// takes as long as whatever it waits for stays silent.
+pub fn stop_runtime(runtime: Runtime, timeout: Duration) {
+    let started = Instant::now();
+    runtime.shutdown_timeout(timeout);
+    let waited = started.elapsed();
+    if waited >= timeout {
+        tracing::warn!(
+            "Blocking work, such as a DNS lookup or a file read, was still running after {:.1}s; shutting down without waiting for it",
+            waited.as_secs_f64()
+        );
+    }
+}
+
 /// Creates a separate Tokio [`Runtime`] to isolate latency-sensitive tasks
 ///
 /// Tokio forbids dropping `Runtime`s in async contexts, so creating a separate
@@ -69,7 +90,8 @@ pub fn install_runtime_build_hook(hook: RuntimeBuildHook) -> Result<()> {
 /// and shutdown of a separate thread.
 ///
 /// # Notes
-/// On drop, the thread will wait for all remaining tasks to complete.
+/// On drop, its async tasks are cancelled, and its blocking work has
+/// [`BLOCKING_WORK_TIMEOUT`] to end.
 ///
 /// # Credits
 /// This code is derived from code originally written for [InfluxDB 3.0]
@@ -226,7 +248,7 @@ impl ManagedTokioRuntimeBuilder {
             runtime.block_on(async move {
                 notify_shutdown_captured.notified().await;
             });
-            // Note: runtime is dropped here
+            stop_runtime(runtime, BLOCKING_WORK_TIMEOUT);
         });
 
         Ok(ManagedTokioRuntime {
