@@ -200,10 +200,12 @@ impl QueryServers {
         let Some(split) = engine.split_over_servers(&plan, self)? else {
             return Ok(plan);
         };
+        let alone = one_partition(plan);
         let split = create_distributed_plan(one_partition(split), &self.planning).await?;
         tracing::debug!("Split a query over {} servers", self.servers.len());
         Ok(Arc::new(SplitQueryExec {
             input: split,
+            alone,
             servers: self
                 .servers
                 .iter()
@@ -395,9 +397,13 @@ impl ChannelResolver for ToServerChannels {
     }
 }
 
-/// A query whose plan is split over `servers`.
+/// A query whose plan is split over `servers`. When its parts fail before it
+/// returns a row, for example because a server stopped, this server runs it
+/// alone.
 struct SplitQueryExec {
     input: Arc<dyn ExecutionPlan>,
+    /// The plan before the split, which reads the same files and rows.
+    alone: Arc<dyn ExecutionPlan>,
     servers: Arc<[Url]>,
     link: Arc<ServerLink>,
 }
@@ -455,6 +461,7 @@ impl ExecutionPlan for SplitQueryExec {
         };
         Ok(Arc::new(Self {
             input,
+            alone: Arc::clone(&self.alone),
             servers: Arc::clone(&self.servers),
             link: Arc::clone(&self.link),
         }))
@@ -474,6 +481,20 @@ impl ExecutionPlan for SplitQueryExec {
         &self,
         partition: usize,
         context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let split = self.execute_split(partition, &context);
+        let alone = Arc::clone(&self.alone);
+        Ok(split_or_alone(self.schema(), split, move || {
+            alone.execute(partition, context)
+        }))
+    }
+}
+
+impl SplitQueryExec {
+    fn execute_split(
+        &self,
+        partition: usize,
+        context: &TaskContext,
     ) -> Result<SendableRecordBatchStream> {
         let Some(runtime) = self.link.runtime.upgrade() else {
             return exec_err!("This instance is shutting down. Retry the query.");
@@ -500,6 +521,35 @@ impl ExecutionPlan for SplitQueryExec {
         );
         self.input.execute(partition, Arc::new(context))
     }
+}
+
+/// The rows of `split`, or of `alone` when `split` fails before its first row.
+/// Once rows were returned a failure is an error: `alone` would return them
+/// again.
+fn split_or_alone(
+    schema: SchemaRef,
+    split: Result<SendableRecordBatchStream>,
+    alone: impl FnOnce() -> Result<SendableRecordBatchStream> + Send + 'static,
+) -> SendableRecordBatchStream {
+    let rows = futures::stream::once(async move {
+        let failed = match split {
+            Ok(mut split) => match split.next().await {
+                Some(Err(source)) => source,
+                first => return Ok(futures::stream::iter(first).chain(split).boxed()),
+            },
+            Err(source) => source,
+        };
+        // One server needs more memory for the whole query than for its part.
+        if matches!(failed.find_root(), DataFusionError::ResourcesExhausted(_)) {
+            return Err(failed);
+        }
+        tracing::warn!(
+            "A query split over several instances failed, so this instance runs it alone: {failed}"
+        );
+        alone().map(StreamExt::boxed)
+    })
+    .try_flatten();
+    Box::pin(RecordBatchStreamAdapter::new(schema, rows))
 }
 
 /// Runs `input` on the runtime of this server's own queries: its rows are read
@@ -596,6 +646,58 @@ impl ExecutionPlan for OnCpuRuntimeExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::Int64Array;
+    use arrow::record_batch::RecordBatch;
+
+    fn rows(answers: Vec<Result<i64>>) -> SendableRecordBatchStream {
+        let batches: Vec<_> = answers
+            .into_iter()
+            .map(|answer| answer.map(batch))
+            .collect();
+        Box::pin(RecordBatchStreamAdapter::new(
+            batch(0).schema(),
+            futures::stream::iter(batches),
+        ))
+    }
+
+    fn batch(value: i64) -> RecordBatch {
+        RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![value])) as _)])
+            .expect("a batch of one row")
+    }
+
+    /// The rows returned, then whether the query failed.
+    async fn answer(split: Result<SendableRecordBatchStream>) -> (Vec<RecordBatch>, bool) {
+        let mut stream = split_or_alone(batch(0).schema(), split, || Ok(rows(vec![Ok(7)])));
+        let mut returned = Vec::new();
+        while let Some(batch) = stream.next().await {
+            match batch {
+                Ok(batch) => returned.push(batch),
+                Err(_) => return (returned, true),
+            }
+        }
+        (returned, false)
+    }
+
+    #[tokio::test]
+    async fn a_failed_split_is_run_alone_only_before_its_first_row() {
+        let lost = || DataFusionError::Execution("the server stopped".to_string());
+        assert_eq!(
+            answer(Ok(rows(vec![Ok(1), Ok(2)]))).await,
+            (vec![batch(1), batch(2)], false)
+        );
+        assert_eq!(answer(Ok(rows(vec![]))).await, (vec![], false));
+        assert_eq!(answer(Err(lost())).await, (vec![batch(7)], false));
+        assert_eq!(
+            answer(Ok(rows(vec![Err(lost())]))).await,
+            (vec![batch(7)], false)
+        );
+        assert_eq!(
+            answer(Ok(rows(vec![Ok(1), Err(lost())]))).await,
+            (vec![batch(1)], true)
+        );
+        let memory = DataFusionError::ResourcesExhausted("no memory left".to_string());
+        assert_eq!(answer(Ok(rows(vec![Err(memory)]))).await, (vec![], true));
+    }
 
     /// A server that joins takes its files from the others and moves none
     /// between them, and every server gets its part of the files.
