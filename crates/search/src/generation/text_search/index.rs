@@ -86,7 +86,7 @@ pub(crate) fn tokenized_text_options() -> TextOptions {
     text_options(Analyzer::default())
 }
 
-fn text_options(analyzer: Analyzer) -> TextOptions {
+pub(crate) fn text_options(analyzer: Analyzer) -> TextOptions {
     let tokenizer = match analyzer {
         Analyzer::English => "en_stem",
         Analyzer::Standard | Analyzer::Ascii => analyzer.name(),
@@ -96,6 +96,22 @@ fn text_options(analyzer: Analyzer) -> TextOptions {
             .set_index_option(IndexRecordOption::WithFreqsAndPositions)
             .set_tokenizer(tokenizer),
     )
+}
+
+/// Registers, on `index`, each analyzer its schema names that Tantivy does not provide.
+/// Every [`tantivy::Index`] over such a schema needs them, however it was opened: a field
+/// whose tokenizer is not registered can be neither written nor queried.
+pub(crate) fn register_analyzers(index: &tantivy::Index) {
+    for (_, field) in index.schema().fields() {
+        let analyzer = text_tokenizer(field.field_type()).and_then(Analyzer::from_name);
+        if let Some(analyzer @ (Analyzer::Standard | Analyzer::Ascii)) = analyzer
+            && index.tokenizers().get(analyzer.name()).is_none()
+        {
+            index
+                .tokenizers()
+                .register(analyzer.name(), analyzer.build());
+        }
+    }
 }
 
 /// Checks the schema a persisted index was created with against the one the current
@@ -965,16 +981,7 @@ impl FullTextDatabaseIndex {
         } else {
             tantivy::Index::create_in_ram(tantivy_schema)
         };
-        for (_, field) in index.schema().fields() {
-            let analyzer = text_tokenizer(field.field_type()).and_then(Analyzer::from_name);
-            if let Some(analyzer @ (Analyzer::Standard | Analyzer::Ascii)) = analyzer
-                && index.tokenizers().get(analyzer.name()).is_none()
-            {
-                index
-                    .tokenizers()
-                    .register(analyzer.name(), analyzer.build());
-            }
-        }
+        register_analyzers(&index);
         let reader = index.reader().context(TextSearchIndexingSnafu)?;
         let writer = index
             .writer(MEMORY_BUDGET_FOR_INDEX_WRITER)
@@ -3902,6 +3909,106 @@ mod tests {
             Err(super::super::Error::PersistedIndexColumnChanged { column, .. })
                 if column == "AsciiText"
         ));
+    }
+
+    /// A window's entries, prepared before the table commits and published by it, and a
+    /// replacing replay of the same rows after them, are written and found with each field's
+    /// own analyzer: the unstemmed word, the accented letter, the ASCII letters before it.
+    #[tokio::test]
+    async fn a_prepared_window_and_a_replacing_replay_use_each_fields_analyzer() {
+        async fn found(index: &FullTextDatabaseIndex, hash: &str) -> [Vec<i32>; 8] {
+            [
+                search_ids_on(index, "EnglishText", "order").await,
+                search_ids_on(index, "UnicodeText", "orders").await,
+                search_ids_on(index, "UnicodeText", "order").await,
+                search_ids_on(index, "UnicodeText", "café").await,
+                search_ids_on(index, "UnicodeText", "caf").await,
+                search_ids_on(index, "AsciiText", "caf").await,
+                search_ids_on(index, "AsciiText", "cafe").await,
+                search_ids_on(index, "AsciiText", hash).await,
+            ]
+        }
+
+        let directory = tempfile::tempdir().expect("temporary index directory");
+        let hash = "0123456789abcdef".repeat(4);
+        let texts = ["ORDERS", "café", "cafe", hash.as_str()];
+        let batch = record_batch!(
+            ("DocumentId", Int32, [1, 2, 3, 4]),
+            ("EnglishText", Utf8, texts.to_vec()),
+            ("UnicodeText", Utf8, texts.to_vec()),
+            ("AsciiText", Utf8, texts.to_vec())
+        )
+        .expect("construct documents");
+        let table: Arc<dyn TableProvider> = Arc::new(
+            MemTable::try_new(batch.schema(), vec![vec![batch.clone()]])
+                .expect("construct document table"),
+        );
+        let index = FullTextDatabaseIndex::try_new_with_analyzers(
+            table,
+            ["EnglishText", "UnicodeText", "AsciiText"]
+                .map(str::to_owned)
+                .into(),
+            Some(vec!["DocumentId".to_owned()]),
+            Some(directory.path().into()),
+            &[],
+            false,
+            &BTreeMap::from([
+                ("EnglishText".to_owned(), Analyzer::English),
+                ("UnicodeText".to_owned(), Analyzer::Standard),
+                ("AsciiText".to_owned(), Analyzer::Ascii),
+            ]),
+        )
+        .expect("create index");
+        let expected = [
+            vec![1],
+            vec![1],
+            vec![],
+            vec![2],
+            vec![],
+            vec![2],
+            vec![3],
+            vec![4],
+        ];
+
+        index
+            .on_write_start(WriteWindow::Append)
+            .await
+            .expect("open the window");
+        index
+            .compute_index(vec![batch.clone()])
+            .await
+            .expect("stage the window's documents");
+        let prepared = index
+            .prepare_publish()
+            .await
+            .expect("prepare the window")
+            .expect("an open window holds its entries back for the table");
+        assert_eq!(
+            search_ids_on(&index, "UnicodeText", "orders").await,
+            Vec::<i32>::new(),
+            "a prepared window stays hidden until the table publishes it"
+        );
+        prepared.publish().await.expect("publish the window");
+        assert_eq!(found(&index, &hash).await, expected);
+        index
+            .on_write_complete()
+            .await
+            .expect("complete the window");
+
+        index.replica_has_no_stream();
+        index
+            .on_write_start(WriteWindow::ReplaceAll)
+            .await
+            .expect("open the replacing window");
+        index
+            .compute_index(vec![batch])
+            .await
+            .expect("replay the rows");
+        index
+            .on_write_complete()
+            .await
+            .expect("complete the replay");
+        assert_eq!(found(&index, &hash).await, expected);
     }
 
     // Regression test for #12274: an index created before the runtime changed the tokenizer it

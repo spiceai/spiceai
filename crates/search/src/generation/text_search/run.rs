@@ -301,11 +301,13 @@ pub fn open_runs(schema: &Schema, settings: &IndexSettings, runs: &[OpenRun<'_>]
         payload: None,
     };
     let meta = serde_json::to_vec(&meta).context(DescribeRunsSnafu)?;
-    Index::open(RunsDirectory {
+    let index = Index::open(RunsDirectory {
         files: Arc::new(files),
         meta: Arc::new(meta),
     })
-    .context(OpenRunsSnafu)
+    .context(OpenRunsSnafu)?;
+    super::index::register_analyzers(&index);
+    Ok(index)
 }
 
 /// The bytes of the delete file Tantivy reads `alive` from, footer included, as Tantivy's own
@@ -535,6 +537,73 @@ mod tests {
                 SegmentRun::decode(&OwnedBytes::new(bytes)).expect("decode")
             })
             .collect()
+    }
+
+    /// The ids `query` finds in `field`, in order.
+    fn ids_on(index: &Index, field: &str, query: &str) -> Vec<u64> {
+        let schema = index.schema();
+        let id = schema.get_field("id").expect("id");
+        let searcher = index.reader().expect("reader").searcher();
+        let parsed = QueryParser::for_index(index, vec![schema.get_field(field).expect("field")])
+            .parse_query(query)
+            .expect("query");
+        let mut ids: Vec<u64> = searcher
+            .search(&parsed, &TopDocs::with_limit(100).order_by_score())
+            .expect("search")
+            .into_iter()
+            .map(|(_, address)| {
+                let document: TantivyDocument = searcher.doc(address).expect("stored doc");
+                document
+                    .get_first(id)
+                    .and_then(|value| value.as_u64())
+                    .expect("id")
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Runs of fields analyzed by an analyzer Tantivy does not provide answer as their index
+    /// does: the index opened over them has those analyzers too. The expected ids are what
+    /// each analyzer keeps of the text: the unstemmed word, the accented letter or the ASCII
+    /// letters before it.
+    #[test]
+    fn runs_of_fields_with_other_analyzers_answer_as_their_index() {
+        use super::super::index::{Analyzer, register_analyzers, text_options};
+
+        let mut builder = Schema::builder();
+        let id = builder.add_u64_field("id", INDEXED | STORED | FAST);
+        let standard = builder.add_text_field("standard", text_options(Analyzer::Standard));
+        let ascii = builder.add_text_field("ascii", text_options(Analyzer::Ascii));
+        let schema = builder.build();
+        let index = Index::create_in_ram(schema.clone());
+        register_analyzers(&index);
+        let mut writer: tantivy::IndexWriter = index.writer(15_000_000).expect("writer");
+        for (key, text) in [(0_u64, "ORDERS"), (1, "café"), (2, "cafe")] {
+            writer
+                .add_document(doc!(id => key, standard => text, ascii => text))
+                .expect("add");
+        }
+        writer.commit().expect("commit");
+
+        let runs = runs_of(&index);
+        let open: Vec<OpenRun<'_>> = runs.iter().map(OpenRun::from).collect();
+        let opened = open_runs(&schema, index.settings(), &open).expect("open runs");
+        for (field, query, expected) in [
+            ("standard", "orders", vec![0]),
+            ("standard", "order", vec![]),
+            ("standard", "café", vec![1]),
+            ("standard", "caf", vec![]),
+            ("ascii", "caf", vec![1]),
+            ("ascii", "cafe", vec![2]),
+        ] {
+            assert_eq!(ids_on(&index, field, query), expected, "{field}: '{query}'");
+            assert_eq!(
+                ids_on(&opened, field, query),
+                expected,
+                "{field}: '{query}' over the runs"
+            );
+        }
     }
 
     /// The runs of an index, opened together, answer every query exactly as the index does:
