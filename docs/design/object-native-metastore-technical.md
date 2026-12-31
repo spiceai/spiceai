@@ -949,6 +949,15 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     without dropping the rows, and `delete-coverage-inline-settle-unpublished`,
     which settles past a durable delete the index does not hold yet, each find a
     cleared delete bringing an inline row back.
+  - *A merge's cutoff stays below the deletes of a staged update.* An update takes
+    its delete `seq` when it is staged and publishes it later, and a later write can
+    publish first. The newest published delete is then above deletes the merge did not
+    apply, and a merge recorded there would hide them from its rows for good: both
+    versions of a key would show. So the writer keeps the delete `seq` of every staged
+    update until it publishes or fails, and a bake or a size-tier merge, its own or
+    handed out, records a cutoff below the oldest. Snapshots above that cutoff are
+    left out, and the end of the update asks for the pass that takes them. The settle
+    stops at the same place.
   - *A merge's cutoff counts deletes it no longer holds in memory.* A bake
     drops the deletes it applied from the in-memory index, while their vectors
     stay until a clear or the deletion-vector sweep removes them. A later merge
