@@ -5204,6 +5204,9 @@ pub struct CayenneTableProvider {
     /// Pauses this table's small-file pass after it runs out of memory. Shared
     /// across writer clones.
     compaction_backoff: Arc<super::compaction::CompactionBackoff>,
+    /// Pauses this table's seq-prefix bake after it runs out of memory. Shared
+    /// across writer clones.
+    bake_backoff: Arc<super::compaction::CompactionBackoff>,
     /// Monotonic *version stamp* for the current snapshot directory's file set
     /// (NOT a file count). Bumped by one on every current-dir publish in
     /// [`Self::publish_current_snapshot_files_changed_under_held_fence`]
@@ -7123,12 +7126,13 @@ impl Drop for CompactionLockWait<'_> {
 /// as stopped, a bake waits for the process-wide bake slot rather than skip it
 /// while the bake note is set. The periodic compactor runs the trigger every
 /// tick whether or not a pass is due, and the trigger bakes when a bake is
-/// owed, unless the apply's back-pressure defers it or the process-wide bake
-/// slot turns it away: a bake skips a busy slot up to
-/// [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] times in a row, then waits for it, and over
-/// the memory ceiling waits at once and is never deferred. With no periodic
-/// compactor running, a bake the pass budget stops is tried again at each such
-/// clear or release while a delete stays pending and its pass stays owed.
+/// owed, unless the apply's back-pressure defers it, it sits out the pause after
+/// a bake that ran out of memory, or the process-wide bake slot turns it away: a
+/// bake skips a busy slot up to [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] times in a row,
+/// then waits for it, and over the memory ceiling waits at once and the apply
+/// does not defer it. With no periodic compactor running, a bake the pass budget
+/// stops is tried again at each such clear or release while a delete stays pending
+/// and its pass stays owed.
 ///
 /// A compaction trigger retires the bake note it found as it began once its
 /// bake has read them, since that bake noted again whatever a delete still holds
@@ -7136,8 +7140,8 @@ impl Drop for CompactionLockWait<'_> {
 /// is below the bake's trigger, it retires the note only if no delete is in the
 /// mem tier and the index, read again after the tier, is still below it
 /// ([`CayenneTableProvider::retire_bake_note_if_answered`]). A bake that does
-/// not get its turn leaves the note. One the compaction lock turned away is
-/// asked for again by the release that leaves the lock free, if its pass is
+/// not get its turn, or runs out of memory, leaves the note. One the compaction
+/// lock turned away is asked for again by the release that leaves the lock free, if its pass is
 /// owed then; one owed with no pass due, below the memory ceiling, on a table
 /// whose periodic compactor runs is left to the next tick. One that the
 /// process-wide bake slot turned away, or that the apply's back-pressure
@@ -8602,6 +8606,24 @@ fn post_write_compaction_failed_message(
              https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}"
         )
     }
+}
+
+/// The warning for a seq-prefix bake of table `table` that ran out of memory with
+/// `error`, while the table's deletion index holds `deletes` keys, and that is not
+/// tried again for `retry_in`.
+fn bake_out_of_memory_message(
+    table: &str,
+    error: &dyn std::fmt::Display,
+    deletes: usize,
+    retry_in: Duration,
+) -> String {
+    format!(
+        "Not enough memory to remove the deleted rows from the files of table '{table}', so \
+         queries keep applying its recorded deletes ({deletes}) as they read. This is tried again \
+         with the first compaction after {} s; the table's files keep merging meanwhile. See \
+         https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {error}",
+        retry_in.as_millis().div_ceil(1000)
+    )
 }
 
 /// Select which same-size protected snapshots to consolidate this pass.
@@ -15181,10 +15203,7 @@ impl CayenneTableProvider {
                         table: table.to_owned(),
                         message: format!("Missing full-text write observation for '{name}'"),
                     })?
-                    .map_err(|message| Error::Internal {
-                        table: table.to_owned(),
-                        message,
-                    })?;
+                    .map_err(|error| error.into_table_error(table))?;
                 Ok((self.data_file_key(snapshot_id, name), captured))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -15222,10 +15241,7 @@ impl CayenneTableProvider {
                     .map(|record| StagedFullTextRun { record, files })
             }))
             .await
-            .map_err(|message| Error::Internal {
-                table: table.to_owned(),
-                message,
-            })?;
+            .map_err(|error| error.into_table_error(table))?;
         // Consecutive files, about `target_rows` rows per group; a file is never split.
         let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
         let mut group_rows = 0_usize;
@@ -15263,7 +15279,7 @@ impl CayenneTableProvider {
                             crate::full_text_index::encode_observed(&group, &pool)
                         }))
                         .unwrap_or_else(|_| {
-                            Err("Full-text index encoding task panicked".to_owned())
+                            Err("Full-text index encoding task panicked".to_owned().into())
                         });
                         let _ = send.send(result);
                     });
@@ -15275,10 +15291,7 @@ impl CayenneTableProvider {
                                 "Full-text index encoding task did not finish: {error}"
                             ),
                         })?
-                        .map_err(|message| Error::Internal {
-                            table: table.to_owned(),
-                            message,
-                        })?;
+                        .map_err(|error| error.into_table_error(table))?;
                     let record =
                         crate::full_text_index::index_run_record(&table_id, &config.column(), &run);
                     let path = crate::full_text_index::object_path(&prefix, &record);
@@ -19625,6 +19638,7 @@ impl CayenneTableProvider {
                 LastSmallFileCompactPath::None as u8,
             )),
             compaction_backoff: Arc::default(),
+            bake_backoff: Arc::default(),
             current_dir_generation: Arc::new(AtomicU64::new(0)),
             snapshot_lineage: Arc::new(AtomicU64::new(0)),
             last_moved_snapshot_files: Arc::new(ParkingMutex::new(None)),
@@ -22803,6 +22817,7 @@ impl CayenneTableProvider {
             returned_files: Arc::clone(&self.returned_files),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             compaction_backoff: Arc::clone(&self.compaction_backoff),
+            bake_backoff: Arc::clone(&self.bake_backoff),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
             snapshot_lineage: Arc::clone(&self.snapshot_lineage),
             // Shared so a writer clone's move records the published files where the
@@ -24670,10 +24685,11 @@ impl CayenneTableProvider {
     /// dropped (that resurrects deleted rows), so once it crosses this hard ceiling
     /// the seq-prefix bake — its only legitimate shrink — must run regardless of the
     /// apply-back-pressure defer, or the process drifts toward OOM (the
-    /// `runtime.query.memory_limit` contract). Cheap: one atomic pool read plus the
-    /// same O(#runs) `approx_resident_bytes()` the accounting already uses. Returns
-    /// `false` when the pool is unbounded/unknown (no host ceiling to enforce), so it
-    /// never changes behavior on an infinite pool.
+    /// `runtime.query.memory_limit` contract). Only the pause after a bake that
+    /// ran out of memory ([`Self::bake_paused`]) still holds. Cheap: one atomic pool
+    /// read plus the same O(#runs) `approx_resident_bytes()` the accounting already
+    /// uses. Returns `false` when the pool is unbounded/unknown (no host ceiling to
+    /// enforce), so it never changes behavior on an infinite pool.
     fn deletion_index_over_memory_ceiling(&self) -> bool {
         use datafusion::execution::memory_pool::MemoryPool;
         let limit = MemoryPool::memory_limit(&*self.context.runtime_env().memory_pool);
@@ -46215,6 +46231,64 @@ impl CayenneTableProvider {
             .await
     }
 
+    /// [`Self::bake_seq_prefix_protected_snapshots_on_trigger`] for a trigger whose
+    /// merges run also after a bake that runs out of memory. That bake counts as one
+    /// that declined: it is logged, the bakes after it are paused
+    /// ([`super::compaction::CompactionBackoff`]), and the note that a bake is owed
+    /// stays. A bake takes as many protected snapshots as the pass's input budget
+    /// holds, so one that does not fit in memory fails each time, while the merges,
+    /// which take fewer, can go on. Any other failure is returned, and pauses
+    /// nothing: after a commit with an unknown outcome, no merge may build on the
+    /// table as this instance sees it.
+    async fn bake_on_trigger_or_pause(&self, read_held_back: &mut bool) -> Result<bool> {
+        let started = Instant::now();
+        let outcome = self
+            .bake_seq_prefix_protected_snapshots_on_trigger(read_held_back)
+            .await;
+        match &outcome {
+            Err(error) if !error.is_resources_exhausted() => return outcome,
+            _ => self.bake_backoff.record(&outcome, started),
+        }
+        let error = match outcome {
+            Err(error) => error,
+            baked @ Ok(_) => return baked,
+        };
+        *read_held_back = false;
+        let retry_in = self
+            .bake_backoff
+            .current_pause()
+            .map_or(Duration::ZERO, |(_, left)| left);
+        let table = self.table_metadata.table_name.as_str();
+        tracing::warn!(
+            target: "cayenne::compaction",
+            table,
+            "{}",
+            bake_out_of_memory_message(
+                table,
+                &error,
+                self.pk_deletion_snapshot().delete_len(),
+                retry_in
+            )
+        );
+        Ok(false)
+    }
+
+    /// Whether the compaction trigger's bake sits out a pause after running out of
+    /// memory. The deletion index's memory ceiling does not end the pause: over it a
+    /// bake that does not fit would run, and fail, at every trigger.
+    fn bake_paused(&self) -> bool {
+        let Some((_, left)) = self.bake_backoff.current_pause() else {
+            return false;
+        };
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            left_secs = left.as_secs(),
+            "Skipping seq-prefix bake: paused after running out of memory",
+        );
+        true
+    }
+
     async fn bake_seq_prefix_protected_snapshots_accounted(
         &self,
         slot: BakeSlotWait,
@@ -46247,12 +46321,7 @@ impl CayenneTableProvider {
                     CompactionOutcome::Failed
                 },
             );
-            if matches!(
-                &result,
-                Result::Err(Error::DataFusion {
-                    source: DataFusionError::ResourcesExhausted(_)
-                })
-            ) {
+            if matches!(&result, Err(error) if error.is_resources_exhausted()) {
                 telemetry::cayenne::track_compaction_memory_exhausted(&[
                     telemetry::KeyValue::new("table", table),
                     telemetry::KeyValue::new("kind", "bake"),
@@ -49161,8 +49230,8 @@ impl CayenneTableProvider {
     /// Whether a compaction trigger would bake now: the table keeps a key
     /// deletion index the bake can prune, and the index is at the bake's trigger
     /// or over its memory ceiling. The trigger itself may still defer the bake
-    /// for the apply's back-pressure, below the ceiling, and the process-wide
-    /// bake slot may turn it away.
+    /// for the apply's back-pressure, below the ceiling, or for the pause after a
+    /// bake that ran out of memory, and the process-wide bake slot may turn it away.
     fn bake_owed_now(&self) -> bool {
         self.bake_prunes_key_deletes()
             && (self.pk_deletion_snapshot().delete_len()
@@ -71804,7 +71873,8 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
         //
         // 1. Seq-prefix bake — shrinks the merge-on-read deletion index by
         //    re-encoding protected-snapshot survivors. Key-delete mode only.
-        //    Falls through to the passes below on success.
+        //    Falls through to the passes below on success, and when it runs out of
+        //    memory.
         // 2. Current-snapshot small-file compaction — rewrites the CURRENT
         //    snapshot. Takes the subset path (re-encode the picked files,
         //    hardlink the rest) only when `subset_rewrite_eligibility` holds;
@@ -71890,7 +71960,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             );
         }
         let bake_owed = key_mode && (deletion_index_len >= bake_trigger || over_mem_ceiling);
-        if bake_owed {
+        if bake_owed && !self.bake_paused() {
             maintenance_metrics::track_trigger(
                 bake_table_name,
                 CompactionKind::Bake,
@@ -71934,7 +72004,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                     );
                 }
                 match self
-                    .bake_seq_prefix_protected_snapshots_on_trigger(&mut bake_read_held_back)
+                    .bake_on_trigger_or_pause(&mut bake_read_held_back)
                     .await
                 {
                     // Fall through to the size-tier subset pass below (same tick —
@@ -80315,6 +80385,23 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn the_bake_out_of_memory_warning_names_the_table_its_impact_and_its_cause() {
+        assert_eq!(
+            bake_out_of_memory_message(
+                "orders",
+                &"Resources exhausted: not enough memory to continue external sort",
+                55_000,
+                Duration::from_millis(59_400)
+            ),
+            "Not enough memory to remove the deleted rows from the files of table 'orders', so \
+             queries keep applying its recorded deletes (55000) as they read. This is tried again \
+             with the first compaction after 60 s; the table's files keep merging meanwhile. See \
+             https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Resources \
+             exhausted: not enough memory to continue external sort"
+        );
     }
 
     #[test]
@@ -122415,6 +122502,7 @@ mod tests {
     mod cancelled_inline_write;
     mod datalake_merge_during_manifest_read;
     mod deleted_key_conflicts;
+    mod failed_bake;
     mod final_key_append_compaction;
     mod full_rewrite_statistics;
     mod grouped_inline_checkpoint;
