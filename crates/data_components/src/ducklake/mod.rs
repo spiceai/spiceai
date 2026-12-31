@@ -219,6 +219,10 @@ pub enum Error {
     ))]
     ColumnsChanged { table: String },
     #[snafu(display(
+        "Failed to write to {table}: another client dropped or renamed it after Spice listed it. Nothing was written. The catalog lists the current tables at its next refresh"
+    ))]
+    NoLongerListed { table: String },
+    #[snafu(display(
         "Failed to read the DuckLake metadata connection string: as a {} connection string, it has {reason}. Correct `ducklake_connection_string`. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake#connection-string-formats",
         match database {
             MetadataDatabase::Postgres => "PostgreSQL",

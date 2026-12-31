@@ -341,6 +341,21 @@ steps:
   - source-exec:
       lake: DROP TABLE other.pay
 
+  # Nor does a table that replaced it under a name in another case, which a pattern can leave out.
+  - query: CREATE TABLE rw.other.swapped (id INT)
+    expect: { rows: [["Table 'rw.other.swapped' created"]] }
+  - source-exec:
+      lake: |
+        DROP TABLE other.swapped;
+        CREATE TABLE other."SWAPPED" (id INT);
+  - query: INSERT INTO rw.other.swapped VALUES (1)
+    expect-error: another client dropped or renamed it after Spice listed it
+  - source-query:
+      lake: SELECT count(*) FROM other."SWAPPED"
+    expect: { rows: [['0']] }
+  - source-exec:
+      lake: DROP TABLE other."SWAPPED"
+
   # A schema another writer replaced by one whose name differs in case is not the one named.
   - query: CREATE SCHEMA rw.casing
     expect: { rows: [["Schema 'rw.casing' created"]] }

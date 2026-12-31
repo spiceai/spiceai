@@ -30,7 +30,7 @@ use std::fmt::{self, Debug};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{DuckLakePool, execute_sql};
+use super::{DuckLakePool, execute_sql, query_connection_strings};
 use adbc_core::options::{IngestMode, OptionConnection, OptionStatement};
 use adbc_core::{Connection as _, Optionable as _, Statement as _};
 use arrow::array::{Array as _, RecordBatch, RecordBatchReader};
@@ -60,6 +60,7 @@ pub struct DuckDbFederatedTableWriter {
     read_provider: Arc<dyn TableProvider>,
     pool: Arc<DuckLakePool>,
     table_reference: TableReference,
+    listed_sql: Option<String>,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -77,11 +78,16 @@ impl DuckDbFederatedTableWriter {
     /// Extracts the `FederatedTableSource` from `read_provider` (if present)
     /// and re-wraps the writer in a `FederatedTableProviderAdaptor` so the
     /// federation optimizer can still detect it.
+    ///
+    /// `listed_sql` returns a row while the table has exactly the name a catalog listed.
+    /// `DuckDB` ignores the case of a name, so a write could otherwise reach a table that the
+    /// catalog leaves out. It is `None` for a name a user wrote, which can be in any case.
     #[must_use]
     pub fn create(
         read_provider: Arc<dyn TableProvider>,
         pool: Arc<DuckLakePool>,
         table_reference: &TableReference,
+        listed_sql: Option<String>,
         write_lock: Arc<Mutex<()>>,
     ) -> Arc<dyn TableProvider> {
         let fed_source = read_provider
@@ -92,6 +98,7 @@ impl DuckDbFederatedTableWriter {
             read_provider,
             pool,
             table_reference: table_reference.clone(),
+            listed_sql,
             write_lock,
         });
 
@@ -189,6 +196,7 @@ impl TableProvider for DuckDbFederatedTableWriter {
             pool: Arc::clone(&self.pool),
             table_reference: self.table_reference.clone(),
             schema: self.schema(),
+            listed_sql: self.listed_sql.clone(),
             write_lock: Arc::clone(&self.write_lock),
             insert_op: op,
         };
@@ -249,6 +257,7 @@ struct DuckDbFederatedDataSink {
     pool: Arc<DuckLakePool>,
     table_reference: TableReference,
     schema: SchemaRef,
+    listed_sql: Option<String>,
     write_lock: Arc<Mutex<()>>,
     insert_op: InsertOp,
 }
@@ -285,6 +294,7 @@ impl DataSink for DuckDbFederatedDataSink {
         let insert_op = self.insert_op;
         let table_reference = self.table_reference.clone();
         let planned = Arc::clone(&self.schema);
+        let listed_sql = self.listed_sql.clone();
         let schema = data.schema();
         // By name: another writer can recreate the table with its columns in another order.
         let columns = self
@@ -330,6 +340,14 @@ impl DataSink for DuckDbFederatedDataSink {
                         .map_err(|_| super::Error::StreamTerminated {
                             table: table_ref_quoted.clone(),
                         })?;
+                    if let Some(sql) = listed_sql
+                        && query_connection_strings(connection, &sql)?.is_empty()
+                    {
+                        return Err(super::Error::NoLongerListed {
+                            table: table_ref_quoted.clone(),
+                        }
+                        .into());
+                    }
                     // DuckDB casts to the types a recreated table has, which can round a value,
                     // and fills a column it added with NULL.
                     let live = connection.get_table_schema(

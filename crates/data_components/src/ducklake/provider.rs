@@ -1067,6 +1067,12 @@ impl DuckLakeSchemaProvider {
             provider,
             Arc::clone(&self.pool),
             &table_ref,
+            Some(format!(
+                "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {} AND table_name = {}",
+                literal(&self.catalog_name),
+                literal(&self.schema_name),
+                literal(table_name)
+            )),
             Arc::clone(&self.write_lock),
         ))
     }
