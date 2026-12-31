@@ -475,7 +475,7 @@ pub fn to_struct_array(values: Vec<serde_json::Value>, schema: &Schema) -> Resul
 /// other column and for a column the schema does not describe. Debezium lists
 /// the row's fields in table order, so the same position is tried first.
 ///
-/// - A timestamp or time column, or a list of them: the Debezium semantic type
+/// - A date, timestamp or time column, or a list of them: the Debezium semantic type
 ///   of its source field, or of that array's elements, in `row_fields`, the
 ///   schema's `after` struct.
 /// - A decimal column, or a list of them: the scale of the same source field,
@@ -544,11 +544,12 @@ fn is_decimal_text(connect_type: &str) -> bool {
 }
 
 /// Whether a column of `data_type` reads numbers that count in a unit the
-/// source field's type names (timestamps, times of day and decimals), or a
-/// list of them.
+/// source field's type names (dates, timestamps, times of day and decimals),
+/// or a list of them.
 fn reads_units(data_type: &DataType) -> bool {
     match data_type {
-        DataType::Timestamp(..)
+        DataType::Date32
+        | DataType::Timestamp(..)
         | DataType::Time32(_)
         | DataType::Time64(_)
         | DataType::Decimal128(..)
@@ -873,6 +874,11 @@ fn append_field_value_to_builder<const IN_ARRAY: bool>(
             }
         }
         DataType::Date32 => {
+            if let Some(found) = semantic_type.and_then(time_that_is_no_date)
+                && field_value.is_number()
+            {
+                return Err(mismatch(UnexpectedValue::JsonType(found)));
+            }
             let date_builder = downcast_builder::<Date32Builder>(builder)?;
             append_number(date_builder, field_value, integer_value::<i32>).map_err(mismatch)?;
         }
@@ -1479,6 +1485,18 @@ fn debezium_timestamp_unit(semantic_type: &str) -> Option<TimeUnit> {
         "io.debezium.time.MicroTimestamp" => Some(TimeUnit::Microsecond),
         "io.debezium.time.NanoTimestamp" => Some(TimeUnit::Nanosecond),
         _ => None,
+    }
+}
+
+/// What an integer of this Debezium semantic type is, when it counts a time and
+/// not the days of a date.
+fn time_that_is_no_date(semantic_type: &str) -> Option<&'static str> {
+    match semantic_type {
+        "io.debezium.time.Time"
+        | "io.debezium.time.MicroTime"
+        | "io.debezium.time.NanoTime"
+        | "org.apache.kafka.connect.data.Time" => Some("a time of day"),
+        _ => debezium_timestamp_unit(semantic_type).map(|_| "a timestamp"),
     }
 }
 
@@ -3585,6 +3603,47 @@ mod tests {
                 format!("[{expected}]"),
                 "array of {declared}"
             );
+        }
+    }
+
+    /// A time or a timestamp is not a count of days, so a date column refuses
+    /// one, alone and in an array. A null of any type is a null.
+    #[test]
+    fn a_time_is_not_read_as_a_date() {
+        for (name, expected) in [
+            ("io.debezium.time.Date", None),
+            ("org.apache.kafka.connect.data.Date", None),
+            ("io.debezium.time.Time", Some("a time of day")),
+            ("io.debezium.time.MicroTime", Some("a time of day")),
+            ("io.debezium.time.Timestamp", Some("a timestamp")),
+            ("io.debezium.time.NanoTimestamp", Some("a timestamp")),
+        ] {
+            let field = source("int32", name);
+            let one = |value| decode_from_source(field.clone(), Some(DataType::Date32), &value);
+            let many = |value| {
+                let declared = Some(list_of(DataType::Date32));
+                decode_from_source(array_source(&field), declared, &json!([value]))
+            };
+            let print = |batch: Result<RecordBatch>| {
+                let batch = batch.expect("decodes");
+                arrow::util::display::array_value_to_string(batch.column(0), 0).expect("printable")
+            };
+            match expected {
+                None => {
+                    assert_eq!(print(one(json!(1))), "1970-01-02", "{name}");
+                    assert_eq!(print(many(json!(1))), "[1970-01-02]", "{name}");
+                }
+                Some(what) => {
+                    for (result, place) in [
+                        (one(json!(1)), " for it."),
+                        (many(json!(1)), " in its array."),
+                    ] {
+                        let err = result.expect_err("no date").to_string();
+                        assert!(err.contains(&format!("carries {what}{place}")), "{err}");
+                    }
+                }
+            }
+            assert_eq!(print(one(Json::Null)), "", "{name}");
         }
     }
 
