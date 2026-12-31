@@ -423,11 +423,7 @@ impl Pair {
 
     /// Runs the merges handed out so far out of time.
     fn expire_all(&self) {
-        let table = &self.writer.table;
-        for assigned in table.handed_out_merges.lock().assigned.values_mut() {
-            assigned.expires_at = Instant::now();
-        }
-        table.expire_handed_out_merges();
+        self.writer.table.expire_every_handed_out_merge();
     }
 
     /// Hands out a bake that no instance returns in time.

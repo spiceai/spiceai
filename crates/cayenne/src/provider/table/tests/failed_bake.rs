@@ -25,7 +25,9 @@ limitations under the License.
 use super::*;
 use crate::full_text_index::FullTextWrite;
 use crate::metadata::{DeletionMode, ObjectStoreConfig};
-use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use crate::metastore::object_native::{
+    Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
 use crate::provider::partition_key::PartitionKeyField;
 use arrow::array::{AsArray, Int64Array, StringArray};
 use arrow::datatypes::Int64Type;
@@ -218,6 +220,35 @@ impl Table {
         }
     }
 
+    /// Another instance that serves the table, over a memory pool of its own.
+    async fn replica(&self, pool_bytes: usize) -> CayenneTableProvider {
+        let config = NativeCatalogConfig {
+            access: Access::Replica,
+            ..NativeCatalogConfig::default()
+        };
+        let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&self.bucket),
+            ObjectStorePath::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+            config,
+        )
+        .await
+        .expect("open the catalog as a replica");
+        let replica = Self::builder(
+            self.bake_memory,
+            catalog,
+            &self.bucket,
+            &self.data_url,
+            pool_bytes,
+        )
+        .open(NAME)
+        .await
+        .expect("open the replica's table");
+        replica.set_replica_view_lag(Duration::ZERO);
+        Self::give_own_bake_slot(&replica);
+        replica
+    }
+
     /// Write `ids` with values that `generation` sets apart.
     async fn write(&mut self, ids: Range<i64>, generation: i64, padded: bool) {
         let rows: Vec<(i64, i64)> = ids
@@ -271,9 +302,12 @@ impl Table {
     }
 
     async fn assert_rows(&self, when: &str) {
+        self.assert_rows_of(&self.provider, when).await;
+    }
+
+    async fn assert_rows_of(&self, provider: &CayenneTableProvider, when: &str) {
         let ctx = SessionContext::new();
-        let plan = self
-            .provider
+        let plan = provider
             .scan(&ctx.state(), Some(&[0, 1]), &[], None)
             .await
             .expect("plan the scan");
@@ -425,6 +459,91 @@ async fn a_bake_that_runs_out_of_memory_leaves_the_merges_running() {
         table.provider.bake_backoff.last_pause(),
         None,
         "a bake that commits ends the run of failures"
+    );
+    table.assert_rows("after the bake").await;
+}
+
+/// A bake that runs out of memory on the writer goes to another instance. If it runs
+/// out of memory there too, that instance keeps serving, and the bake is not handed out
+/// again while the writer's is paused, so its inputs are the writer's to merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_that_runs_out_of_memory_on_another_instance_too_is_handed_out_once() {
+    let mut table = Table::create(BakeMemory::Sort, POOL_BYTES).await;
+    table.write(0..LOADED, 0, false).await;
+    table.delete(0..DELETED).await;
+    for _ in 0..3 {
+        table.append(LARGE).await;
+    }
+    for _ in 0..8 {
+        table.append(SMALL).await;
+    }
+    assert_eq!(table.trigger().await, Ok(true), "the trigger merges");
+    let backoff = Arc::clone(&table.provider.bake_backoff);
+    let first_pause = backoff.last_pause();
+    assert!(first_pause.is_some(), "premise: the bake failed");
+    backoff.hold_pause();
+    let replica = table.replica(POOL_BYTES).await;
+    for _ in 0..8 {
+        table.append(SMALL).await;
+    }
+
+    let bake = table.provider.hand_out_merge(None, true, true).await;
+    let bake = bake.expect("hand out").expect("a bake is due");
+    assert!(bake.bake, "another instance may have the memory");
+    let error = replica
+        .run_handed_out_merge(bake)
+        .await
+        .expect_err("the bake does not fit there either");
+    assert!(error.is_resources_exhausted(), "{error}");
+    table
+        .assert_rows_of(&replica, "on the instance whose bake failed")
+        .await;
+
+    table.provider.expire_every_handed_out_merge();
+    let before = table.protected();
+    assert_eq!(table.trigger().await, Ok(true), "the writer merges");
+    assert!(
+        table.protected() + 7 <= before,
+        "{} of {before} protected snapshots left",
+        table.protected()
+    );
+    for _ in 0..8 {
+        table.append(SMALL).await;
+    }
+    for ask in 0..3 {
+        let merge = table.provider.hand_out_merge(None, true, true).await;
+        if let Some(merge) = merge.expect("hand out") {
+            assert!(!merge.bake, "ask {ask} got the bake again");
+            let merged = replica.run_handed_out_merge(merge).await;
+            let merged = merged
+                .expect("the merge fits")
+                .expect("it holds the inputs");
+            let outcome = table.provider.commit_handed_out_merge(&merged).await;
+            assert_eq!(
+                outcome.expect("a definite outcome"),
+                MergeCommitOutcome::Committed
+            );
+        }
+    }
+    table.assert_rows("while the bake is paused").await;
+    assert_eq!(backoff.last_pause(), first_pause, "no paused bake ran");
+
+    backoff.end_pause();
+    let bake = table.provider.hand_out_merge(None, true, true).await;
+    let bake = bake.expect("hand out").expect("a bake is due");
+    assert!(bake.bake, "the bake is tried again once its pause ends");
+    let larger = table.replica(1024 * 1024 * 1024).await;
+    let merged = larger.run_handed_out_merge(bake).await;
+    let merged = merged.expect("the bake fits").expect("it holds the inputs");
+    let outcome = table.provider.commit_handed_out_merge(&merged).await;
+    assert_eq!(
+        outcome.expect("a definite outcome"),
+        MergeCommitOutcome::Committed
+    );
+    assert!(
+        table.provider.deletion_index_len() < 1_000,
+        "the bake pruned the deletes it applied: {} left",
+        table.provider.deletion_index_len()
     );
     table.assert_rows("after the bake").await;
 }

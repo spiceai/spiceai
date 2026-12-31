@@ -169,6 +169,8 @@ pub(super) struct WritersOwn {
     /// The inputs of a lost bake: the next bake is the writer's to try, until it
     /// tried, put it off for its writes, or an input left the dataset.
     bake: HashSet<String>,
+    /// Whether an instance lost a bake since one last committed.
+    lost_a_bake: bool,
     /// Small files of the current snapshot.
     files: HashSet<String>,
 }
@@ -188,6 +190,7 @@ impl WritersOwn {
             self.files.extend(files.names.iter().cloned());
         } else if bake_prefix.is_some() {
             self.bake.extend(input_ids.iter().cloned());
+            self.lost_a_bake = true;
         } else {
             self.snapshots.extend(input_ids.iter().cloned());
         }
@@ -260,6 +263,10 @@ impl HandedOutMerges {
         released
     }
 
+    pub(super) fn bake_committed(&mut self) {
+        self.writers.lost_a_bake = false;
+    }
+
     fn holds_bake(&self) -> bool {
         self.assigned
             .values()
@@ -308,6 +315,15 @@ impl CayenneTableProvider {
         self.merge_hand_out_interval()
             .saturating_add(Duration::from_secs(bytes / SLOWEST_BYTES_PER_SEC))
             .min(LONGEST_CLAIM)
+    }
+
+    /// Runs the merges handed out so far out of time.
+    #[cfg(test)]
+    pub(super) fn expire_every_handed_out_merge(&self) {
+        for assigned in self.handed_out_merges.lock().assigned.values_mut() {
+            assigned.expires_at = Instant::now();
+        }
+        self.expire_handed_out_merges();
     }
 
     fn expire_handed_out_merges(&self) {
@@ -505,6 +521,12 @@ impl CayenneTableProvider {
         {
             let handed_out = self.handed_out_merges.lock();
             if handed_out.holds_bake() || !handed_out.writers.bake.is_empty() {
+                return BakeChoice::NotDue;
+            }
+            // The bake ran out of memory here, and another instance did not run it
+            // either. Its claim would keep the merges that a pause is for off its
+            // inputs again (#18570).
+            if handed_out.writers.lost_a_bake && self.bake_backoff.current_pause().is_some() {
                 return BakeChoice::NotDue;
             }
         }
@@ -1202,6 +1224,7 @@ impl CayenneTableProvider {
             return Ok(MergeCommitOutcome::Overtaken);
         }
         if let Some(prefix_cutoff) = assigned.bake_prefix {
+            self.handed_out_merges.lock().bake_committed();
             self.prune_after_returned_bake(merged, prefix_cutoff, &snapshot_at_capture)
                 .await;
         } else {
