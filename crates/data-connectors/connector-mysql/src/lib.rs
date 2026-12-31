@@ -266,7 +266,9 @@ impl DataConnectorFactory for MySQLFactory {
                 DataConnectorError::InvalidConfigurationNoSource {
                     dataconnector: "mysql".to_string(),
                     connector_component: params.component.clone(),
-                    message: error.to_string(),
+                    message: error
+                        .showing_value(|name, value| params.parameters.display_value(name, value))
+                        .to_string(),
                 }
             })?;
             let param_map = params.parameters.to_secret_map();

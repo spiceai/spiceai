@@ -108,7 +108,9 @@ impl CatalogConnector for MySQLCatalog {
         .map_err(|error| super::Error::InvalidConfigurationNoSource {
             connector: PREFIX.to_string(),
             connector_component: connector_component.clone(),
-            message: error.to_string(),
+            message: error
+                .showing_value(|name, value| self.params.parameters.display_value(name, value))
+                .to_string(),
         })?;
 
         let pool = pool::connect(

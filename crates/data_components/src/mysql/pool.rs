@@ -140,6 +140,23 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl Error {
+    /// This error with an invalid port or TLS mode shown as `show(parameter, value)` gives it,
+    /// so that a value from a secret store stays out of the message.
+    #[must_use]
+    pub fn showing_value(self, show: impl Fn(&str, &str) -> String) -> Self {
+        match self {
+            Self::InvalidPort { value } => Self::InvalidPort {
+                value: show("tcp_port", &value),
+            },
+            Self::InvalidSslMode { value } => Self::InvalidSslMode {
+                value: show("sslmode", &value),
+            },
+            error => error,
+        }
+    }
+}
+
 /// The settings as the user gave them: the Spicepod parameters the user set (`None` for one
 /// left at its default) and the connection string, if any.
 #[derive(Debug, Default, Clone, Copy)]
@@ -800,6 +817,39 @@ mod tests {
             }),
             Ok(settings)
         );
+    }
+
+    #[test]
+    fn an_invalid_value_is_shown_as_the_caller_gives_it() {
+        for (params, parameter) in [
+            (
+                PoolParams {
+                    tcp_port: Some("hidden"),
+                    ..PoolParams::default()
+                },
+                "tcp_port",
+            ),
+            (
+                PoolParams {
+                    sslmode: Some("hidden"),
+                    ..PoolParams::default()
+                },
+                "sslmode",
+            ),
+        ] {
+            let message = resolve(params)
+                .expect_err("an invalid value")
+                .showing_value(|name, value| {
+                    assert_eq!((name, value), (parameter, "hidden"));
+                    "a value from ${ secrets:x }".to_string()
+                })
+                .to_string();
+            assert!(
+                message.contains("but is 'a value from ${ secrets:x }'"),
+                "{message}"
+            );
+            assert!(!message.contains("hidden"), "{message}");
+        }
     }
 
     #[test]
