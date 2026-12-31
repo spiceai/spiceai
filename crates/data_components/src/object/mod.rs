@@ -22,8 +22,6 @@ pub mod text;
 
 use futures::{StreamExt, future, stream::BoxStream};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path};
-use regex::Regex;
-use snafu::ResultExt;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -49,10 +47,10 @@ pub(crate) struct ObjectStoreContext {
 enum Selection {
     All,
     /// The one object the URL names or, when it is a folder with a dot in its name, the objects
-    /// below it whose file name matches.
-    Object(Path, Option<Regex>),
-    /// The objects whose file name matches.
-    FileName(Regex),
+    /// below it whose file name ends with this.
+    Object(Path, Option<String>),
+    /// The objects whose file name ends with this.
+    Suffix(String),
 }
 
 impl ObjectStoreContext {
@@ -92,11 +90,7 @@ impl ObjectStoreContext {
         let lists_markers = self.lists_markers;
         let mut seen = HashSet::new();
         listed
-            .filter(move |meta| {
-                future::ready(meta.as_ref().map_or(true, |meta| {
-                    ctx.in_scan(meta) && (!lists_markers || seen.insert(meta.location.clone()))
-                }))
-            })
+            .filter(move |meta| future::ready(meta.as_ref().map_or(true, |meta| ctx.in_scan(meta))))
             .filter_map(move |meta| {
                 let store = Arc::clone(&store);
                 async move {
@@ -105,9 +99,16 @@ impl ObjectStoreContext {
                             let found = store.head(&meta.location).await;
                             resolve_empty(meta, found)
                         }
-                        meta => Some(meta),
+                        meta => Some(meta.map(Listed::File)),
                     }
                 }
+            })
+            .filter_map(move |listed| {
+                future::ready(match listed {
+                    Ok(listed) if lists_markers => listed.unless_read(&mut seen).map(Ok),
+                    Ok(Listed::File(meta) | Listed::FileOrMarker(meta)) => Some(Ok(meta)),
+                    Err(error) => Some(Err(error)),
+                })
             })
             .boxed()
     }
@@ -118,12 +119,29 @@ impl ObjectStoreContext {
         }
         match &self.selection {
             Selection::All => true,
-            Selection::Object(path, regex) => {
+            Selection::Object(path, suffix) => {
                 meta.location == *path
                     || (meta.location.prefix_matches(path)
-                        && regex.as_ref().is_none_or(|r| file_name_matches(meta, r)))
+                        && suffix.as_ref().is_none_or(|s| file_name_ends_with(meta, s)))
             }
-            Selection::FileName(regex) => file_name_matches(meta, regex),
+            Selection::Suffix(suffix) => file_name_ends_with(meta, suffix),
+        }
+    }
+}
+
+enum Listed {
+    File(ObjectMeta),
+    /// An empty object that could not be looked up.
+    FileOrMarker(ObjectMeta),
+}
+
+impl Listed {
+    /// The object, unless a file of its location is in `seen`. What can be a marker is not
+    /// added, so it never hides a file that is listed after it.
+    fn unless_read(self, seen: &mut HashSet<Path>) -> Option<ObjectMeta> {
+        match self {
+            Self::File(meta) => seen.insert(meta.location.clone()).then_some(meta),
+            Self::FileOrMarker(meta) => (!seen.contains(&meta.location)).then_some(meta),
         }
     }
 }
@@ -132,33 +150,35 @@ impl ObjectStoreContext {
 fn resolve_empty(
     listed: ObjectMeta,
     found: object_store::Result<ObjectMeta>,
-) -> Option<object_store::Result<ObjectMeta>> {
+) -> Option<object_store::Result<Listed>> {
     match found {
         Err(object_store::Error::NotFound { .. }) => None,
         // Credentials that can list but not read still answer a metadata table.
         Err(
             object_store::Error::PermissionDenied { .. }
             | object_store::Error::Unauthenticated { .. },
-        ) => Some(Ok(listed)),
+        ) => Some(Ok(Listed::FileOrMarker(listed))),
         // The listing holds the time in more digits.
         Ok(found)
             if found.size == listed.size
                 && found.last_modified.timestamp() == listed.last_modified.timestamp() =>
         {
-            Some(Ok(listed))
+            Some(Ok(Listed::File(listed)))
         }
         // A listing has no version.
-        found => Some(found.map(|found| ObjectMeta {
-            version: listed.version,
-            ..found
+        found => Some(found.map(|found| {
+            Listed::File(ObjectMeta {
+                version: listed.version,
+                ..found
+            })
         })),
     }
 }
 
-fn file_name_matches(meta: &ObjectMeta, regex: &Regex) -> bool {
+fn file_name_ends_with(meta: &ObjectMeta, suffix: &str) -> bool {
     meta.location
         .filename()
-        .is_some_and(|filename| regex.is_match(filename))
+        .is_some_and(|filename| filename.ends_with(suffix))
 }
 
 /// The path as a store lists it. `Path::from` alone percent-encodes it again: `café` would
@@ -191,22 +211,24 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
     }
 }
 
-// The Rust `regex` crate uses a finite automaton approach that guarantees
-// linear time complexity and is immune to catastrophic backtracking (ReDoS).
-// However, we still limit regex length to prevent resource exhaustion during
-// compilation and to catch obviously malicious patterns.
-const MAX_REGEX_LENGTH: usize = 100;
+const MAX_SUFFIX_LENGTH: usize = 95;
 
 fn parse_prefix_and_selection(
     url: &Url,
-    extension: Option<String>,
+    suffix: Option<String>,
 ) -> Result<(String, Selection), Box<dyn std::error::Error + Send + Sync>> {
     let path = get_prefix(url)?;
     let prefix = path.to_string_lossy().to_string();
 
-    let regex = extension
-        .map(|extension| file_name_regex(&extension))
-        .transpose()?;
+    if let Some(suffix) = &suffix
+        && suffix.len() > MAX_SUFFIX_LENGTH
+    {
+        return Err(format!(
+            "File extension too long ({} chars). Maximum allowed: {MAX_SUFFIX_LENGTH}",
+            suffix.len()
+        )
+        .into());
+    }
 
     // A folder's name can hold a dot too: `reports.v1/`.
     if !url.path().ends_with('/') && path.extension().is_some() {
@@ -215,21 +237,9 @@ fn parse_prefix_and_selection(
             .strip_suffix(filename.as_ref())
             .unwrap_or_default()
             .to_string();
-        return Ok((folder, Selection::Object(object_path(&prefix), regex)));
+        return Ok((folder, Selection::Object(object_path(&prefix), suffix)));
     }
-    Ok((prefix, regex.map_or(Selection::All, Selection::FileName)))
-}
-
-fn file_name_regex(extension: &str) -> Result<Regex, Box<dyn std::error::Error + Send + Sync>> {
-    let regex = format!(r"^.*{}$", regex::escape(extension));
-    if regex.len() > MAX_REGEX_LENGTH {
-        return Err(format!(
-            "Regex pattern too long ({} chars). Maximum allowed: {MAX_REGEX_LENGTH}",
-            regex.len()
-        )
-        .into());
-    }
-    Regex::new(&regex).boxed()
+    Ok((prefix, suffix.map_or(Selection::All, Selection::Suffix)))
 }
 
 #[cfg(test)]
@@ -246,7 +256,7 @@ mod tests {
             let selection = match selection {
                 Selection::All => "all".to_string(),
                 Selection::Object(path, _) => format!("object {path}"),
-                Selection::FileName(regex) => format!("name {regex}"),
+                Selection::Suffix(suffix) => format!("suffix {suffix}"),
             };
             (prefix, selection)
         };
@@ -255,11 +265,11 @@ mod tests {
         assert_eq!(select("file:///tmp/", None), expected("tmp", "all"));
         assert_eq!(
             select("file:///tmp/", Some(".txt")),
-            expected("tmp", r"name ^.*\.txt$")
+            expected("tmp", "suffix .txt")
         );
         assert_eq!(
             select("s3://bucket/reports.v1/", Some(".txt")),
-            expected("reports.v1", r"name ^.*\.txt$")
+            expected("reports.v1", "suffix .txt")
         );
         assert_eq!(
             select("s3://bucket/notes/report(1).txt", Some(".txt")),
@@ -275,7 +285,7 @@ mod tests {
         );
         assert_eq!(
             select("file:///tmp/", Some(".csv.gz")),
-            expected("tmp", r"name ^.*\.csv\.gz$")
+            expected("tmp", "suffix .csv.gz")
         );
         for url in ["sftp://host/a%23b/", "ftp://host/50%25.txt"] {
             let error = get_prefix(&Url::parse(url).expect("valid url")).expect_err(url);
@@ -287,7 +297,7 @@ mod tests {
                 "ftp://user:pw@ftp.example.com:21/path/to/file",
                 Some(".txt")
             ),
-            expected("path/to/file", r"name ^.*\.txt$")
+            expected("path/to/file", "suffix .txt")
         );
     }
 
@@ -406,16 +416,32 @@ mod tests {
 
         assert!(resolve_empty(listed.clone(), error(true)).is_none());
         for (found, expected) in [
-            (error(false), listed.clone()),
             (Ok(meta(0, 1_000, Some("v1"))), listed.clone()),
             (Ok(meta(0, 2_000, Some("v1"))), meta(0, 2_000, None)),
             (Ok(meta(7, 1_000, Some("v1"))), meta(7, 1_000, None)),
         ] {
-            let resolved = resolve_empty(listed.clone(), found)
-                .expect("a row")
-                .expect("no error");
+            let Some(Ok(Listed::File(resolved))) = resolve_empty(listed.clone(), found) else {
+                panic!("a file");
+            };
             assert_eq!(resolved, expected);
         }
+
+        // Refused, it can still be a marker. It hides no file, in either order.
+        let refused = || {
+            resolve_empty(listed.clone(), error(false))
+                .expect("a row")
+                .expect("no error")
+        };
+        let file = || Listed::File(meta(7, 1_000, None));
+        let read = |objects: Vec<Listed>| -> Vec<u64> {
+            let mut seen = HashSet::new();
+            let read = objects.into_iter().filter_map(|o| o.unless_read(&mut seen));
+            read.map(|meta| meta.size).collect()
+        };
+        assert_eq!(read(vec![file(), refused()]), [7]);
+        assert_eq!(read(vec![refused(), file()]), [0, 7]);
+        assert_eq!(read(vec![file(), file()]), [7]);
+
         let timeout = object_store::Error::Generic {
             store: "S3",
             source: "timed out".into(),
@@ -427,55 +453,17 @@ mod tests {
     }
 
     #[test]
-    fn test_regex_length_limit() {
+    fn refuses_a_suffix_longer_than_the_limit() {
         use super::*;
-        use std::sync::Arc;
 
-        // Create a very long regex pattern
-        let long_pattern = "a".repeat(101);
         let url = Url::parse("file:///tmp/").expect("valid url");
+        let context = |length| {
+            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            ObjectStoreContext::try_new(store, &url, Some("-".repeat(length)))
+        };
 
-        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let result = ObjectStoreContext::try_new(store, &url, Some(long_pattern));
-
-        assert!(result.is_err());
-        assert!(
-            result
-                .expect_err("should be an error")
-                .to_string()
-                .contains("too long")
-        );
-    }
-
-    #[test]
-    fn test_rust_regex_handles_complex_patterns() {
-        use regex::Regex;
-
-        // The Rust `regex` crate uses a finite automaton that guarantees linear time
-        // and is immune to catastrophic backtracking (ReDoS). These patterns would be
-        // problematic in PCRE/JavaScript regex engines but are safe here.
-        let test_cases = vec![
-            (r"^.*(abc)+xyz$", "testabcabcxyz"), // Pattern with quantifier
-            (r"^.*(a|b)+c$", "aaabbbbc"),        // Alternation with quantifier
-            (r"^.*([a-z]+)@.*$", "user@example.com"), // Character class with quantifier
-            (r"^.*(test)+.*$", "mytesttestfile.txt"), // Multiple quantifiers
-        ];
-
-        for (pattern, test_str) in test_cases {
-            let result = Regex::new(pattern);
-            assert!(
-                result.is_ok(),
-                "Pattern '{}' should compile successfully: {:?}",
-                pattern,
-                result.err()
-            );
-
-            // Verify it actually matches the test string
-            let re = result.expect("regex should compile");
-            assert!(
-                re.is_match(test_str),
-                "Pattern '{pattern}' should match '{test_str}'"
-            );
-        }
+        context(MAX_SUFFIX_LENGTH).expect("the longest suffix");
+        let error = context(MAX_SUFFIX_LENGTH + 1).expect_err("a longer suffix");
+        assert!(error.to_string().contains("too long"), "{error}");
     }
 }

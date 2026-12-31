@@ -117,7 +117,9 @@ impl ObjectStoreTextTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Vec<ObjectMeta>> {
-        let mut object_stream = self.ctx.list().ready_chunks(128);
+        // No more than the rows still wanted, so an error after them does not fail the query.
+        let chunk = limit.map_or(128, |limit| limit.clamp(1, 128));
+        let mut object_stream = self.ctx.list().ready_chunks(chunk);
 
         let mut all_metas = Vec::new();
 
