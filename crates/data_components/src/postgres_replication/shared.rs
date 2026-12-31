@@ -3877,6 +3877,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
             head: lock(&source.joined_head).take(),
             ..CatchUp::default()
         };
+        client.await_position(catch_up.head.is_some());
 
         // Reader-timing accumulators (see `BoundaryMetrics` /
         // `flush_member_metrics`): summed per decoded event, fanned out to
@@ -4307,6 +4308,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                             }
                         }
                     }
+                    client.await_position(catch_up.head.is_some());
                     client.update_applied_lsn(Lsn(source.ack.acknowledged_lsn()));
                 }
                 ReplicationEvent::Message { .. } => {}
