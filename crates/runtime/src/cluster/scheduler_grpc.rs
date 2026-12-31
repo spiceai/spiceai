@@ -109,7 +109,19 @@ impl SchedulerGrpc for ClusterSchedulerGrpc {
         if let Some(metadata) = request.get_ref().metadata.as_ref() {
             self.authorize(&request, &metadata.id, Some(metadata), "poll for work")?;
         }
-        self.scheduler.poll_work(request).await
+        if request.metadata().get(super::STORE_VERSION_HEADER)
+            != Some(&tonic::metadata::MetadataValue::from(
+                super::OBJECT_STORE_KEY_VERSION,
+            ))
+        {
+            return Err(super::incompatible_store_version());
+        }
+        let mut response = self.scheduler.poll_work(request).await?;
+        response.metadata_mut().insert(
+            super::STORE_VERSION_HEADER,
+            super::OBJECT_STORE_KEY_VERSION.into(),
+        );
+        Ok(response)
     }
 
     async fn register_executor(

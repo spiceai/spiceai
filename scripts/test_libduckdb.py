@@ -149,9 +149,12 @@ class InstallCacheTest(unittest.TestCase):
     def run_main(self, cache, extra_env=None):
         """libduckdb.main() in its own process, with the fabricated release and a download
         that counts itself and takes a moment, as concurrent runs would see it."""
-        archive = Path(self.tmp.name) / "release.tar.gz"
+        # Share the cache and download counter, but never truncate a script or archive
+        # while an earlier process may still be opening it.
+        worker = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        archive = worker / "release.tar.gz"
         archive.write_bytes(ARCHIVE)
-        helper = Path(self.tmp.name) / "run_main.py"
+        helper = worker / "run_main.py"
         helper.write_text(
             "import os, sys, time\n"
             "from pathlib import Path\n"

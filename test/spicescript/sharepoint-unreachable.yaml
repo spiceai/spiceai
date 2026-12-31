@@ -1,0 +1,40 @@
+name: sharepoint-unreachable
+duration: 5s
+description: >
+  With Microsoft Graph out of reach, a `sharepoint://` dataset is reported as
+  failed with the cause, and the runtime keeps serving. The connection fails
+  because the HTTPS proxy is a port that nothing listens on, so no request
+  leaves the machine.
+
+variants:
+  proxy-down:
+    env:
+      HTTPS_PROXY: http://127.0.0.1:9
+      https_proxy: http://127.0.0.1:9
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: sharepoint-unreachable
+  datasets:
+    - from: sharepoint://me/reports/a.csv
+      name: files
+      params:
+        sharepoint_bearer_token: not-a-token
+        file_format: csv
+    - from: sharepoint:me/root
+      name: listing
+      params:
+        sharepoint_bearer_token: not-a-token
+
+steps:
+  - start: { ready: false }
+  - assert-status:
+      dataset: files
+      status: Error
+      message-contains: 'could not connect to Microsoft Graph: '
+    eventually: 20s
+  - query: SELECT name FROM listing
+    expect-error: 'could not connect to Microsoft Graph: '
+  - query: SELECT 1 AS one
+    expect: { rows: [[1]] }

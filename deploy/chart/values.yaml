@@ -15,7 +15,12 @@ replicaCount: 1
 # A cluster is one release with `role: scheduler` and one with `role: executor`.
 role: server
 
-# Cluster settings, used only with `role: scheduler` or `role: executor`.
+# Settings of the internal port, which `role: scheduler` and `role: executor`
+# always open. With `role: server`, set `tls.secretName` (or
+# `allowInsecureConnections`) when several replicas share
+# `runtime.state.location` under `runtime.params.cayenne_vnext: enabled`, so a
+# replica can send OpenTelemetry records to the replica that writes their
+# dataset. The release then runs as a StatefulSet.
 cluster:
   # The scheduler's cluster address. Required for `role: executor`, e.g.
   # https://spice-scheduler-spiceai:50052 for a scheduler release named spice-scheduler.
@@ -39,12 +44,12 @@ cluster:
   allowInsecureConnections: false
 
 # Update strategy for the Deployment (used when stateful.enabled is false and
-# role is not scheduler or executor).
+# the internal port is closed).
 # strategy:
 #   type: Recreate
 
 # Update strategy for the StatefulSet (used when stateful.enabled is true or
-# role is scheduler or executor).
+# the internal port is open).
 # updateStrategy:
 #   type: RollingUpdate
 
