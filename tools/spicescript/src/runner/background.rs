@@ -337,7 +337,11 @@ async fn post_sql(client: &reqwest::Client, endpoint: &str, sql: &str) -> Result
         .text()
         .await
         .map_err(|e| anyhow!("connection lost while reading the answer: {e:#}"))?;
-    ensure!(code.is_success(), "{code}: {}", one_line(&body, KEPT_ERROR_CHARS));
+    ensure!(
+        code.is_success(),
+        "{code}: {}",
+        one_line(&body, KEPT_ERROR_CHARS)
+    );
     Ok(body)
 }
 
