@@ -455,9 +455,26 @@ fn compares_the_same(left: &Expr, right: &Expr, scope: &DFSchema, utc: bool) -> 
     let (Ok(from), Ok(to)) = (left.get_type(scope), right.get_type(scope)) else {
         return false;
     };
+    if from.is_integer() && is_beyond_a_bigint(right) || to.is_integer() && is_beyond_a_bigint(left)
+    {
+        return false;
+    }
     types_compare_the_same(&from, &to, utc)
         || literal_converts(left, &to)
         || literal_converts(right, &from)
+}
+
+/// Whether `expr` is a decimal constant no `BIGINT` reaches. Spark answers its comparison
+/// with an integer without looking at the integer, also when that is NULL.
+fn is_beyond_a_bigint(expr: &Expr) -> bool {
+    match literal(expr) {
+        Some(ScalarValue::Decimal128(Some(value), _, scale)) => {
+            let one = 10_i128.checked_pow(u32::try_from(scale).unwrap_or(0));
+            one.is_none_or(|one| i64::try_from(value / one).is_err())
+        }
+        Some(ScalarValue::Decimal256(..)) => true,
+        _ => false,
+    }
 }
 
 fn types_compare_the_same(left: &DataType, right: &DataType, utc: bool) -> bool {
@@ -993,6 +1010,11 @@ mod tests {
         assert!(!sent(&(k() + whole)));
         assert!(sent(&(k() + datafusion::prelude::lit(1_i64))));
         assert!(sent(&k().eq(datafusion::prelude::lit(1_i32))));
+        let decimal = |value| Expr::Literal(ScalarValue::Decimal128(Some(value), 20, 1), None);
+        assert!(!sent(&k().lt(decimal(92_233_720_368_547_758_080))));
+        assert!(!sent(&decimal(-92_233_720_368_547_758_090).lt(k())));
+        assert!(sent(&k().lt(decimal(92_233_720_368_547_758_070))));
+        assert!(sent(&k().lt(decimal(15))));
         assert!(!sent(&(r() + datafusion::prelude::lit(1.5_f32))));
         assert!(!sent(&r().gt(datafusion::prelude::lit(0.15_f32))));
         assert!(sent(&r().gt(datafusion::prelude::lit(0.15_f64))));

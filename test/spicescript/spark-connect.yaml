@@ -163,6 +163,9 @@ steps:
   - query: SELECT id, sum(v) OVER (ORDER BY id) AS s, count(*) OVER (PARTITION BY v) AS n FROM e
   - query: SELECT a.id, b.id AS other FROM e a JOIN e b ON a.v = b.v AND a.id < b.id
   - query: SELECT id FROM e WHERE k IN (SELECT max(k) FROM e)
+  - query: SELECT id FROM e WHERE k < CAST('9223372036854775808.0' AS DECIMAL(20, 1))
+  - query: SELECT v, grouping(v) AS g, count(*) AS n FROM e GROUP BY v
+  - query: SELECT DISTINCT ON (v) v, id FROM e ORDER BY v, id DESC
   - query: SELECT id FROM e WHERE v NOT IN (2, NULL)
     expect-empty: true
 

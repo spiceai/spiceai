@@ -20,7 +20,7 @@ use arrow::{array::RecordBatch, datatypes::SchemaRef};
 use async_stream::stream;
 use async_trait::async_trait;
 use datafusion::{
-    common::tree_node::TreeNodeRecursion,
+    common::tree_node::{TreeNode, TreeNodeRecursion},
     error::{DataFusionError, Result as DataFusionResult},
     execution::SendableRecordBatchStream,
     physical_plan::stream::RecordBatchStreamAdapter,
@@ -34,7 +34,7 @@ use util::sql_string_literal::refuse_variable_reference;
 
 use crate::function_support::{FunctionSupport, contains_unsupported_functions};
 use crate::spark_connect::map_error_to_datafusion_err;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
 
 use super::{
     SparkConnect, SparkConnectTableProvider, dialect::spark_sql_dialect,
@@ -153,7 +153,8 @@ fn spark_runs(plan: &LogicalPlan, function_support: &FunctionSupport) -> bool {
 
 /// The two sides of an equijoin are separate expressions of the plan, so the check of
 /// each expression does not see that they are compared. The columns of a `UNION` are no
-/// expressions, and get one type for all its inputs.
+/// expressions, and get one type for all its inputs. Two more nodes are refused here, as
+/// each holds only expressions that Spark takes elsewhere.
 fn inputs_combine_the_same(
     plan: &LogicalPlan,
     function_support: &FunctionSupport,
@@ -181,6 +182,21 @@ fn inputs_combine_the_same(
                         })
                     })
                 });
+            }
+            // Spark has no `DISTINCT ON`.
+            LogicalPlan::Distinct(Distinct::On(_)) => same = false,
+            // Spark refuses `grouping` under a plain `GROUP BY`, where it is 0.
+            LogicalPlan::Aggregate(aggregate) => {
+                same = aggregate
+                    .group_expr
+                    .iter()
+                    .any(|expr| matches!(expr, Expr::GroupingSet(_)))
+                    || !aggregate.aggr_expr.iter().any(|expr| {
+                        expr.exists(|expr| {
+                            Ok(matches!(expr, Expr::AggregateFunction(call) if call.func.name() == "grouping"))
+                        })
+                        .unwrap_or(true)
+                    });
             }
             _ => {}
         }
@@ -293,6 +309,32 @@ mod tests {
         assert!(spark_runs(&union(["k", "n", "k"]), &support));
         for columns in [["s", "k", "k"], ["k", "k", "s"]] {
             assert!(!spark_runs(&union(columns), &support), "{columns:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grouping_of_a_plain_group_and_distinct_on_are_not_sent() {
+        let context = datafusion::prelude::SessionContext::new();
+        context
+            .sql("CREATE TABLE e (id INT, v INT)")
+            .await
+            .expect("a table");
+        let support = super::super::pushdown::function_support("UTC");
+        for (sql, sent) in [
+            ("SELECT v, grouping(v), count(*) FROM e GROUP BY v", false),
+            (
+                "SELECT v, grouping(v), count(*) FROM e GROUP BY ROLLUP (v)",
+                true,
+            ),
+            ("SELECT v, count(*) FROM e GROUP BY v", true),
+            (
+                "SELECT DISTINCT ON (v) v, id FROM e ORDER BY v, id DESC",
+                false,
+            ),
+            ("SELECT DISTINCT v FROM e", true),
+        ] {
+            let plan = context.state().create_logical_plan(sql).await.expect(sql);
+            assert_eq!(spark_runs(&plan, &support), sent, "{sql}");
         }
     }
 
