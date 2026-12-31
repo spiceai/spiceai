@@ -415,6 +415,7 @@ mod composite_key_tests {
             max_sequence: 100,
             statistics_blob: blob,
             pk_bloom: None,
+            key_value_list: None,
         }
     }
 

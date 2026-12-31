@@ -52,12 +52,15 @@ limitations under the License.
 //! these files: its takeover raised the dataset log's lease, which fences every
 //! commit of this one.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow::array::RecordBatch;
+use arrow::array::{Array, AsArray, RecordBatch, downcast_dictionary_array};
+use arrow_schema::{DataType, Schema};
+use cayenne_metastore_actions::proto::KeyValueList;
 use datafusion::scalar::ScalarValue;
+use object_store::path::Path;
 use parking_lot::Mutex;
 use vortex::file::Footer;
 use vortex::session::VortexSession;
@@ -661,9 +664,144 @@ impl UncommittedFiles {
     }
 }
 
+static RECORD_KEY_VALUES: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_KEY_VALUE_LIST").as_deref() != Ok("0"));
+
+const MAX_KEY_VALUES: usize = 1024;
+
+#[derive(Debug, Default)]
+struct FileKeys {
+    rows: u64,
+    previous: Option<String>,
+    hashes: BTreeSet<u64>,
+}
+
+#[derive(Debug)]
+enum MissingKeys {
+    OverCap,
+    Unknown,
+}
+
+impl FileKeys {
+    fn extend<'a>(&mut self, values: impl Iterator<Item = &'a str>) -> Result<(), MissingKeys> {
+        // Borrow runs within a batch. Only the last value need survive into the next batch.
+        let mut previous = self.previous.as_deref();
+        for value in values {
+            if previous != Some(value) {
+                self.hashes.insert(hash_index::hash_key_bytes_oneshot(value.as_bytes()));
+                if self.hashes.len() > MAX_KEY_VALUES {
+                    return Err(MissingKeys::OverCap);
+                }
+                previous = Some(value);
+            }
+        }
+        if previous != self.previous.as_deref() {
+            self.previous = previous.map(str::to_owned);
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, column: &dyn Array) -> Result<(), MissingKeys> {
+        // Dictionary keys are local to a batch and even a valid key can name a null.
+        downcast_dictionary_array!(
+            column => {
+                let values = column.values();
+                let keys = column.keys_iter().flatten().filter(|&i| values.is_valid(i));
+                match values.data_type() {
+                    DataType::Utf8 => {
+                        let strings = values.as_string::<i32>();
+                        self.extend(keys.map(|i| strings.value(i)))
+                    }
+                    DataType::LargeUtf8 => {
+                        let strings = values.as_string::<i64>();
+                        self.extend(keys.map(|i| strings.value(i)))
+                    }
+                    DataType::Utf8View => {
+                        let strings = values.as_string_view();
+                        self.extend(keys.map(|i| strings.value(i)))
+                    }
+                    _ => Err(MissingKeys::Unknown),
+                }
+            }
+            DataType::Utf8 => self.extend(column.as_string::<i32>().iter().flatten()),
+            DataType::LargeUtf8 => self.extend(column.as_string::<i64>().iter().flatten()),
+            DataType::Utf8View => self.extend(column.as_string_view().iter().flatten()),
+            _ => Err(MissingKeys::Unknown),
+        )
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct KeyValueLists {
+    column: Option<String>,
+    files: Mutex<HashMap<Path, Result<FileKeys, MissingKeys>>>,
+}
+
+impl KeyValueLists {
+    pub(crate) fn new(sort_columns: &[String], schema: &Schema) -> Self {
+        Self {
+            column: (*RECORD_KEY_VALUES)
+                .then(|| super::file_pruning::string_sort_key(sort_columns, schema))
+                .flatten()
+                .map(str::to_owned),
+            files: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn finish(&self, path: &Path, rows: Option<u64>) -> Option<KeyValueList> {
+        let keys = self.files.lock().remove(path);
+        let (outcome, list) = match (self.column.as_ref(), keys) {
+            (Some(column), Some(Ok(keys))) if Some(keys.rows) == rows => (
+                "recorded",
+                Some(KeyValueList {
+                    column: column.clone(),
+                    hashes: keys.hashes.into_iter().collect(),
+                }),
+            ),
+            (_, Some(Err(MissingKeys::OverCap))) => ("over_cap", None),
+            _ => ("not_applicable", None),
+        };
+        telemetry::cayenne::track_key_value_list_written(outcome);
+        list
+    }
+}
+
+impl VortexWriteObserver for KeyValueLists {
+    fn batch_written(&self, path: &Path, first: u64, batch: &RecordBatch) {
+        let Some(name) = &self.column else {
+            return;
+        };
+        // One shard owns each path. Release the map lock before walking its rows.
+        let state = self.files.lock().remove(path).unwrap_or_else(|| Ok(FileKeys::default()));
+        let state = state.and_then(|mut keys| {
+            if keys.rows != first {
+                return Err(MissingKeys::Unknown);
+            }
+            let column = batch.column_by_name(name).ok_or(MissingKeys::Unknown)?;
+            keys.append(column.as_ref())?;
+            keys.rows = first.checked_add(batch.num_rows() as u64).ok_or(MissingKeys::Unknown)?;
+            Ok(keys)
+        });
+        self.files.lock().insert(path.clone(), state);
+    }
+
+    // Cold writes finish each list when the manifest pairs it with the file's row count.
+    fn file_written(
+        &self,
+        _path: &Path,
+        _size: u64,
+        _footer: &Footer,
+        _partition: Option<&[ScalarValue]>,
+        _digest: Option<u128>,
+        _e_tag: Option<&str>,
+    ) {
+    }
+}
+
 /// Records every file one write closes into [`UncommittedFiles`], with the
 /// footer statistics its commit records.
 pub(crate) struct UncommittedFilesObserver {
+    pub(crate) key_values: KeyValueLists,
     pub(crate) files: Arc<UncommittedFiles>,
     pub(crate) snapshot_id: String,
     /// The session the write's format converts types with, as its scans do.
@@ -764,6 +902,7 @@ impl UncommittedFilesObserver {
             )?),
             schema,
             dictionary_columns: Some(crate::json_shred::dictionary_columns(footer)),
+            key_value_list: None,
         })
     }
 }
@@ -784,10 +923,11 @@ fn unkeyed_file_message(table: &str, file_path: &object_store::path::Path) -> St
 impl VortexWriteObserver for UncommittedFilesObserver {
     fn batch_written(
         &self,
-        _file_path: &object_store::path::Path,
-        _first_row_position: u64,
-        _batch: &RecordBatch,
+        file_path: &object_store::path::Path,
+        first_row_position: u64,
+        batch: &RecordBatch,
     ) {
+        self.key_values.batch_written(file_path, first_row_position, batch);
     }
 
     fn file_written(
@@ -800,9 +940,15 @@ impl VortexWriteObserver for UncommittedFilesObserver {
         e_tag: Option<&str>,
     ) {
         if let Some(name) = file_path.filename() {
+            let mut statistics = self.recorded_statistics(file_path, footer);
+            let rows = statistics.as_ref().map(|_| footer.row_count());
+            let list = self.key_values.finish(file_path, rows);
+            if let Some(stats) = &mut statistics {
+                stats.key_value_list = list;
+            }
             let record = WrittenFileRecord {
                 e_tag: e_tag.map(str::to_owned),
-                statistics: self.recorded_statistics(file_path, footer),
+                statistics,
                 partition_values: self.encode_partition_values(file_path, partition),
                 sketch_pending: self.sketch.is_some(),
             };
@@ -818,6 +964,56 @@ impl VortexWriteObserver for UncommittedFilesObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_value_list_tracks_distinct_values_per_path_across_batches() {
+        use arrow::array::{DictionaryArray, Int8Array, StringArray, StringViewArray};
+        use arrow::datatypes::Int8Type;
+
+        let batch = |values: arrow::array::ArrayRef| {
+            RecordBatch::try_from_iter([("ScopeName", values)]).expect("batch")
+        };
+        let strings = batch(Arc::new(StringArray::from(vec![Some("a"), None, Some("a")])));
+        let lists = KeyValueLists::new(&["ScopeName".into()], &strings.schema());
+        let path = Path::from("one.vortex");
+        let other = Path::from("two.vortex");
+        lists.batch_written(&path, 0, &strings);
+        let nulls = batch(Arc::new(StringViewArray::from(vec![None::<&str>])));
+        lists.batch_written(&other, 0, &nulls);
+        let dictionary = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), Some(1), None, Some(2), Some(3)]),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), None, Some("c"), Some("unused")])),
+        ).expect("dictionary");
+        lists.batch_written(&path, 3, &batch(Arc::new(dictionary)));
+        let mut expected = ["a", "b", "c"].map(|s| hash_index::hash_key_bytes(&[s.as_bytes()]));
+        expected.sort_unstable();
+        let keys = lists.finish(&path, Some(8)).expect("complete list");
+        assert_eq!(keys.column, "ScopeName");
+        assert_eq!(keys.hashes, expected);
+        assert_eq!(lists.finish(&other, Some(1)).expect("all null").hashes, Vec::<u64>::new());
+
+        lists.batch_written(&path, 1, &strings);
+        assert_eq!(lists.finish(&path, Some(4)), None, "missing first row");
+        lists.batch_written(&path, 0, &strings);
+        assert_eq!(lists.finish(&path, Some(4)), None, "missing last row");
+    }
+
+    #[test]
+    fn key_value_list_stops_above_1024_distinct_values() {
+        use arrow::array::{ArrayRef, LargeStringArray};
+
+        let values = LargeStringArray::from_iter_values((0..1025).map(|i| format!("{i:04}")));
+        let batch = RecordBatch::try_from_iter([("ScopeName", Arc::new(values) as ArrayRef)])
+            .expect("batch");
+        let lists = KeyValueLists::new(&["ScopeName".into()], &batch.schema());
+        let path = Path::from("file.vortex");
+        lists.batch_written(&path, 0, &batch.slice(0, 1024));
+        lists.batch_written(&path, 1024, &batch.slice(0, 1));
+        assert_eq!(lists.finish(&path, Some(1025)).expect("at cap").hashes.len(), 1024);
+        lists.batch_written(&path, 0, &batch);
+        lists.batch_written(&path, 1025, &batch.slice(0, 1));
+        assert_eq!(lists.finish(&path, Some(1026)), None);
+    }
 
     #[test]
     fn a_closed_file_is_held_under_its_snapshot_until_forgotten() {

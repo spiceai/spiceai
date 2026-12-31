@@ -690,6 +690,7 @@ impl DatasetStateReader {
                     Some(r) => Some(self.blob(table_id, r).await?),
                     None => None,
                 },
+                key_value_list: f.key_value_list.clone(),
             });
         }
         Ok(files)
@@ -944,6 +945,7 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
             rows: f.rows,
             blob: recorded.blob.clone(),
             schema: recorded.schema,
+            key_value_list: recorded.key_value_list.clone(),
             dictionary_columns: recorded.dictionary_columns.as_ref().map(|columns| {
                 columns
                     .columns

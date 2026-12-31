@@ -236,6 +236,13 @@ mod tests {
                 Arc::new(p::FileEntry {
                     path: "file".into(),
                     rows: 2,
+                    stats: Some(p::RecordedStats {
+                        key_value_list: Some(p::KeyValueList {
+                            column: "ScopeName".into(),
+                            hashes: vec![7, 42],
+                        }),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
             );
@@ -313,6 +320,10 @@ mod tests {
             p::ColdEntry {
                 url: "url".into(),
                 bloom: Some(ObjRef::of(b"")),
+                key_value_list: Some(p::KeyValueList {
+                    column: "ScopeName".into(),
+                    hashes: vec![1, u64::MAX],
+                }),
                 ..Default::default()
             },
         );
@@ -450,7 +461,7 @@ mod tests {
         }
         let messages = messages![
             ObjRef FileEntry PartitionValues PartitionField SetPartitionSpec RecordedStats
-            DictionaryColumns DictionaryColumn DvEntry InlineDeletes ColdEntry PkSeq CreateTable
+            KeyValueList DictionaryColumns DictionaryColumn DvEntry InlineDeletes ColdEntry PkSeq CreateTable
             TableRef SetSchema SetConfig SetCurrentSnapshot AdvanceSeq AddFiles RemoveBySnapshot
             FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups RetiredFiles
             RetiredFile ReplaceFiles

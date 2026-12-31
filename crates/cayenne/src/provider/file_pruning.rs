@@ -21,17 +21,18 @@ limitations under the License.
 //! (before Arrow decode into the scan union) when a predicate is provably
 //! unsatisfiable. Conservative: any uncertainty keeps the container.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow::record_batch::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, Schema, SchemaRef};
+use cayenne_metastore_actions::proto::KeyValueList;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchema, Result, Statistics};
 use datafusion_datasource::PartitionedFile;
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, Operator};
 use datafusion_expr::utils::conjunction;
 
 use datafusion_physical_expr::execution_props::ExecutionProps;
@@ -40,6 +41,103 @@ use datafusion_physical_plan::metrics::Count;
 use datafusion_pruning::{FilePruner, build_pruning_predicate};
 
 use super::column_stats::ColumnStatsAccumulator;
+
+static PRUNE_KEY_VALUES: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_KEY_VALUE_PRUNE").as_deref() != Ok("0"));
+
+fn string_type(data_type: &DataType) -> bool {
+    data_type.is_string()
+        || matches!(data_type, DataType::Dictionary(_, values) if values.is_string())
+}
+
+pub(super) fn string_sort_key<'a>(sort_columns: &[String], schema: &'a Schema) -> Option<&'a str> {
+    let entry = sort_columns.first()?;
+    // As in sort_stream, a literal column name wins over a direction suffix.
+    let field = schema.field_with_name(entry.trim()).ok().or_else(|| {
+        let (name, _) = util::stream_utils::parse_sort_entry(entry)?;
+        schema.field_with_name(name).ok()
+    })?;
+    string_type(field.data_type()).then_some(field.name())
+}
+
+fn key_literal_hash(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Literal(value, _) if string_type(&value.data_type()) => {
+            Some(hash_index::hash_key_bytes_oneshot(value.try_as_str()??.as_bytes()))
+        }
+        // Only representation changes preserve the literal's UTF-8 bytes.
+        Expr::Cast(cast) if string_type(cast.field.data_type()) => key_literal_hash(&cast.expr),
+        _ => None,
+    }
+}
+
+fn requested_keys(expr: &Expr, column: &str) -> Option<Vec<u64>> {
+    let is_key = |expr: &Expr| matches!(expr, Expr::Column(c) if c.name == column);
+    match expr {
+        Expr::BinaryExpr(bin) if bin.op == Operator::And => {
+            requested_keys(&bin.left, column).or_else(|| requested_keys(&bin.right, column))
+        }
+        Expr::BinaryExpr(bin) if bin.op == Operator::Eq => {
+            let value = if is_key(&bin.left) {
+                &bin.right
+            } else if is_key(&bin.right) {
+                &bin.left
+            } else {
+                return None;
+            };
+            Some(vec![key_literal_hash(value)?])
+        }
+        Expr::InList(list) if !list.negated && is_key(&list.expr) && !list.list.is_empty() => {
+            list.list.iter().map(key_literal_hash).collect()
+        }
+        _ => None,
+    }
+}
+
+/// One necessary conjunct suffices. Every branch of a scan uses the same hashes.
+pub(super) struct KeyValueProbe {
+    column: String,
+    hashes: Vec<u64>,
+    skipped: u64,
+    has_value: u64,
+    no_list: u64,
+}
+
+impl KeyValueProbe {
+    pub(super) fn new(sort_columns: &[String], schema: &Schema, filters: &[Expr]) -> Option<Self> {
+        if filters.is_empty() || !*PRUNE_KEY_VALUES {
+            return None;
+        }
+        let column = string_sort_key(sort_columns, schema)?;
+        let mut hashes = filters.iter().find_map(|expr| requested_keys(expr, column))?;
+        hashes.sort_unstable();
+        hashes.dedup();
+        Some(Self {
+            column: column.to_owned(),
+            hashes,
+            skipped: 0,
+            has_value: 0,
+            no_list: 0,
+        })
+    }
+
+    pub(super) fn should_prune(&mut self, list: Option<&KeyValueList>) -> bool {
+        let Some(list) = list.filter(|list| list.column == self.column) else {
+            self.no_list += 1;
+            return false;
+        };
+        if self.hashes.iter().any(|hash| list.hashes.binary_search(hash).is_ok()) {
+            self.has_value += 1;
+            return false;
+        }
+        self.skipped += 1;
+        true
+    }
+
+    pub(super) fn report(&self, table: &str) {
+        telemetry::cayenne::track_key_value_list_files(table, self.skipped, self.has_value, self.no_list);
+    }
+}
 
 /// Build a physical conjunction from data-column scan filters for file/segment pruning.
 ///
@@ -373,6 +471,54 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::ScalarValue;
     use datafusion_expr::{col, lit};
+
+    #[test]
+    fn key_value_list_prunes_only_disjoint_bare_string_conjuncts() {
+        use datafusion_expr::{cast, ident};
+
+        let schema = Schema::new(vec![Field::new("ScopeName", DataType::Utf8View, true)]);
+        let mut hashes = ["a", "b", "c", "zzz"].map(|s| hash_index::hash_key_bytes(&[s.as_bytes()]));
+        hashes.sort_unstable();
+        let list = KeyValueList {
+            column: "ScopeName".into(),
+            hashes: hashes.to_vec(),
+        };
+        let key = ident("ScopeName");
+        let probe = |filter| KeyValueProbe::new(&["ScopeName DESC".into()], &schema, &[filter]);
+        let skip = |filter| probe(filter).is_some_and(|mut p| p.should_prune(Some(&list)));
+        let absent = key.clone().eq(lit("zz"));
+        assert!(!skip(key.clone().eq(lit("b"))));
+        assert!(skip(absent.clone()));
+        assert!(skip(lit("zz").eq(key.clone())));
+        assert!(skip(col("other").eq(lit(1)).and(absent.clone())));
+        assert!(!skip(absent.clone().or(col("other").eq(lit(1)))));
+        assert!(!skip(key.clone().in_list(vec![lit("zz"), lit("c")], false)));
+        assert!(skip(key.clone().in_list(vec![lit("zz"), lit("x")], false)));
+        assert!(!skip(key.clone().in_list(vec![lit("zz"), col("other")], false)));
+        assert!(!skip(key.clone().in_list(vec![lit("zz")], true)));
+        assert!(!skip(key.clone().not_eq(lit("zz"))));
+        assert!(!skip(key.clone().like(lit("zz"))));
+        assert!(!skip(cast(key.clone(), DataType::Utf8).eq(lit("zz"))));
+        assert!(!skip(key.clone().eq(cast(lit("01"), DataType::Int64))));
+        for value in [
+            ScalarValue::LargeUtf8(Some("zz".into())),
+            ScalarValue::Utf8View(Some("zz".into())),
+            ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(ScalarValue::from("zz"))),
+        ] {
+            assert!(skip(key.clone().eq(cast(lit(value), DataType::Utf8View))));
+        }
+        let mut probe = probe(absent).expect("an equality probe");
+        assert!(!probe.should_prune(None));
+        assert!(!probe.should_prune(Some(&KeyValueList {
+            column: "scopename".into(),
+            hashes: vec![],
+        })));
+        assert!(probe.should_prune(Some(&KeyValueList {
+            column: "ScopeName".into(),
+            hashes: vec![],
+        })));
+        assert_eq!((probe.skipped, probe.has_value, probe.no_list), (1, 0, 2));
+    }
 
     fn test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![

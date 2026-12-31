@@ -1847,6 +1847,10 @@ mod tests {
                 blob: prost::bytes::Bytes::from(format!("stats-{path}")),
                 schema: 7,
                 dictionary_columns: None,
+                key_value_list: Some(p::KeyValueList {
+                    column: "ScopeName".into(),
+                    hashes: vec![7],
+                }),
             }),
             ..entry(path, seq)
         };
@@ -1898,6 +1902,7 @@ mod tests {
             s2.values().all(|e| e.stats.is_some()),
             "the live snapshot keeps every file's statistics"
         );
+        assert_eq!(s1["b"].stats, with_stats("b", 2).stats);
         assert_eq!(s1["b"].e_tag.as_deref(), Some("etag-b"));
         assert_eq!(s2["b"].e_tag, s1["b"].e_tag);
         assert!(!super::same_file(

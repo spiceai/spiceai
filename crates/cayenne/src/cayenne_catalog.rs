@@ -5649,6 +5649,7 @@ impl MetadataCatalog for CayenneCatalog {
                         max_sequence: row.get_i64(5)?,
                         statistics_blob: row.get_blob(6)?,
                         pk_bloom: row.get_optional_blob(7)?,
+                        key_value_list: None,
                     })
                 },
             )
@@ -9171,6 +9172,7 @@ mod tests {
             max_sequence: 10,
             statistics_blob: Vec::new(),
             pk_bloom: Some(vec![1, 2, 3, 4, 5, 250, 251]),
+            key_value_list: None,
         };
         let without_bloom = ColdTierFile {
             table_id: table_id.clone(),
@@ -9181,6 +9183,7 @@ mod tests {
             max_sequence: 5,
             statistics_blob: Vec::new(),
             pk_bloom: None,
+            key_value_list: None,
         };
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
         catalog
@@ -9305,6 +9308,7 @@ mod tests {
             max_sequence: 8,
             statistics_blob: Vec::new(),
             pk_bloom: None,
+            key_value_list: None,
         };
         catalog
             .commit_overwrite_to_cold(
@@ -9479,6 +9483,7 @@ mod tests {
             max_sequence,
             statistics_blob: Vec::new(),
             pk_bloom: None,
+            key_value_list: None,
         };
         let urls = |catalog: Arc<CayenneCatalog>, table_id: String| async move {
             let mut urls: Vec<String> = catalog
@@ -9603,6 +9608,7 @@ mod tests {
             max_sequence: 1,
             statistics_blob: vec![7, 8, 9],
             pk_bloom: None,
+            key_value_list: None,
         };
         catalog
             .commit_overwrite_to_cold(

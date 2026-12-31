@@ -1567,6 +1567,8 @@ struct RecordedStatisticsRecord {
     /// Absent when the writer recorded none.
     #[prost(message, optional, tag = "4")]
     dictionary_columns: Option<DictionaryColumnsRecord>,
+    #[prost(message, optional, tag = "5")]
+    key_value_list: Option<cayenne_metastore_actions::proto::KeyValueList>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1593,6 +1595,7 @@ impl From<StagedFile> for StagedFileRecord {
                 rows: statistics.rows,
                 blob: statistics.blob,
                 schema: statistics.schema,
+                key_value_list: statistics.key_value_list,
                 dictionary_columns: statistics.dictionary_columns.map(|columns| {
                     DictionaryColumnsRecord {
                         columns: columns
@@ -1622,6 +1625,7 @@ impl From<StagedFileRecord> for StagedFile {
                 rows: statistics.rows,
                 blob: statistics.blob,
                 schema: statistics.schema,
+                key_value_list: statistics.key_value_list,
                 dictionary_columns: statistics.dictionary_columns.map(|record| {
                     record
                         .columns
@@ -4901,6 +4905,29 @@ mod tests {
             EarlierFile::decode(bytes.as_slice()).expect("older reader"),
             earlier
         );
+    }
+
+    #[test]
+    fn key_value_list_survives_staging_a_merge_output() {
+        let file = StagedFile {
+            name: "merged.vortex".into(),
+            size: 42,
+            e_tag: None,
+            partition_values: None,
+            statistics: Some(crate::metadata::RecordedFileStatistics {
+                rows: 2,
+                blob: bytes::Bytes::from_static(b"stats"),
+                schema: 3,
+                dictionary_columns: None,
+                key_value_list: Some(cayenne_metastore_actions::proto::KeyValueList {
+                    column: "ScopeName".into(),
+                    hashes: vec![0, u64::MAX],
+                }),
+            }),
+        };
+        let bytes = StagedFileRecord::from(file.clone()).encode_to_vec();
+        let decoded = StagedFileRecord::decode(bytes.as_slice()).expect("decode merged file");
+        assert_eq!(StagedFile::from(decoded), file);
     }
 
     #[test]

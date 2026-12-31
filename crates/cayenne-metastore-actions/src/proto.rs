@@ -203,6 +203,18 @@ pub struct RecordedStats {
     /// file stores none.
     #[prost(message, optional, tag = "3")]
     pub dictionary_columns: Option<DictionaryColumns>,
+    /// Absent means unknown. A present empty list covers an all-null column.
+    #[prost(message, optional, tag = "4")]
+    pub key_value_list: Option<KeyValueList>,
+}
+
+/// Sorted, distinct seeded XXH3-64 hashes of the non-null UTF-8 sort keys.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct KeyValueList {
+    #[prost(string, tag = "1")]
+    pub column: String,
+    #[prost(fixed64, repeated, tag = "2")]
+    pub hashes: Vec<u64>,
 }
 
 /// The top-level columns a data file stores as dictionaries in every chunk.
@@ -286,6 +298,8 @@ pub struct ColdEntry {
     pub stats: Option<ObjRef>,
     #[prost(message, optional, tag = "7")]
     pub bloom: Option<ObjRef>,
+    #[prost(message, optional, tag = "8")]
+    pub key_value_list: Option<KeyValueList>,
 }
 
 /// A primary key and a sequence number.
@@ -1211,6 +1225,41 @@ mod tests {
         );
     }
 
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    struct RecordedStatsWithoutKeyValueList {
+        #[prost(bytes = "bytes", tag = "1")]
+        blob: prost::bytes::Bytes,
+        #[prost(fixed64, tag = "2")]
+        schema: u64,
+        #[prost(message, optional, tag = "3")]
+        dictionary_columns: Option<DictionaryColumns>,
+    }
+
+    #[test]
+    fn key_value_list_survives_the_wire_and_older_readers_ignore_it() {
+        let older = RecordedStatsWithoutKeyValueList {
+            blob: prost::bytes::Bytes::from_static(b"stats"),
+            schema: 7,
+            dictionary_columns: Some(DictionaryColumns::default()),
+        };
+        let mut stats = RecordedStats::decode(older.encode_to_vec().as_slice())
+            .expect("decode pre-list statistics");
+        assert_eq!(stats.key_value_list, None);
+        for hashes in [vec![], vec![0, 7, u64::MAX]] {
+            stats.key_value_list = Some(super::KeyValueList {
+                column: "ScopeName".into(),
+                hashes,
+            });
+            let bytes = stats.encode_to_vec();
+            assert_eq!(RecordedStats::decode(bytes.as_slice()).expect("decode list"), stats);
+            assert_eq!(
+                RecordedStatsWithoutKeyValueList::decode(bytes.as_slice())
+                    .expect("older reader skips the list"),
+                older
+            );
+        }
+    }
+
     /// [`RecordedStats`] as a build that predates its dictionary columns reads it.
     #[derive(Clone, PartialEq, Eq, prost::Message)]
     struct RecordedStatsWithoutDictionaryColumns {
@@ -1250,6 +1299,7 @@ mod tests {
                 blob: blob.clone(),
                 schema: 7,
                 dictionary_columns,
+                key_value_list: None,
             };
             let bytes = written.encode_to_vec();
             assert_eq!(
@@ -1269,6 +1319,7 @@ mod tests {
                 blob,
                 schema: 7,
                 dictionary_columns: None,
+                key_value_list: None,
             }
         );
     }

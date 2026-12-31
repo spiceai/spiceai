@@ -55,6 +55,7 @@ pub(crate) fn add_files(
                     .map(|recorded| proto::RecordedStats {
                         blob: recorded.blob.clone(),
                         schema: recorded.schema,
+                        key_value_list: recorded.key_value_list.clone(),
                         dictionary_columns: recorded.dictionary_columns.as_deref().map(|columns| {
                             proto::DictionaryColumns {
                                 columns: columns
@@ -261,6 +262,7 @@ pub(crate) fn add_cold(
                 max_seq: f.max_sequence,
                 stats: Some(stats),
                 bloom,
+                key_value_list: f.key_value_list.clone(),
             })
             .collect(),
     }))

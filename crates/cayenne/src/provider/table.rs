@@ -183,6 +183,7 @@ use tokio::sync::OnceCell;
 use tokio::task;
 use vortex_datafusion::FileUpload;
 
+use super::file_pruning::KeyValueProbe;
 use super::sorted_runs::SortedScanOrdering;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexSource;
@@ -1799,6 +1800,33 @@ impl CapturedSnapshotFiles {
         )
     }
 
+    // Narrow only this scan, before statistics collection can open a footer. A subset
+    // must never populate the shared listing used by scans with other predicates.
+    fn prune_key_values(&mut self, probe: &mut KeyValueProbe) {
+        let mut skip = |file: &PartitionedFile| {
+            let list = file
+                .extensions
+                .get::<RecordedFileStatistics>()
+                .and_then(|stats| stats.key_value_list.as_ref());
+            probe.should_prune(list)
+        };
+        let ready = self.with_statistics.get();
+        let files = ready.map_or(&self.files, |listing| &listing.files);
+        let Some(first) = files.iter().position(&mut skip) else {
+            return;
+        };
+        let mut kept = files[..first].to_vec();
+        kept.extend(files[first + 1..].iter().filter(|file| !skip(file)).cloned());
+        let mut subset = self.narrowed_to(kept);
+        if let Some(ready) = ready {
+            subset.with_statistics = Arc::new(OnceCell::from(SnapshotFilesWithStatistics {
+                statistics_schema: Arc::clone(&ready.statistics_schema),
+                files: Arc::clone(&subset.files),
+            }));
+        }
+        *self = subset;
+    }
+
     /// `staged`, links of this capture's files under the same file names in another
     /// directory, as a [`Self::subset`] whose position deletes are keyed by the links'
     /// locations, where a scan of them looks the vectors up.
@@ -2643,6 +2671,7 @@ struct ColdManifestForSnapshot {
 /// Inputs for [`CayenneTableProvider::build_cold_tier_scan_plan`], grouped the way
 /// [`ProtectedSnapshotScan`] groups the protected-snapshot branch's.
 struct ColdTierScan<'a> {
+    key_values: Option<&'a mut KeyValueProbe>,
     state: &'a dyn Session,
     projection: Option<&'a [usize]>,
     filters: &'a [Expr],
@@ -20912,6 +20941,10 @@ impl CayenneTableProvider {
         if self.data_in_object_native_location() {
             observers.push(Arc::new(
                 super::uncommitted_files::UncommittedFilesObserver {
+                    key_values: super::uncommitted_files::KeyValueLists::new(
+                        self.context.sort_columns(),
+                        &write_schema,
+                    ),
                     files: Arc::clone(&self.uncommitted_files),
                     snapshot_id: snapshot_id.to_string(),
                     session: write_format.session().clone(),
@@ -25647,6 +25680,7 @@ impl CayenneTableProvider {
         let cold_plan = match cold_files.as_ref() {
             Some(cold_files) => self
                 .build_cold_tier_scan_plan(ColdTierScan {
+                    key_values: None,
                     state: &ctx.state(),
                     projection: Some(&pk_projection),
                     filters: &[],
@@ -42588,6 +42622,7 @@ impl CayenneTableProvider {
         shard: Option<WriteShardConfig>,
         dir_url: &str,
         stream: SendableRecordBatchStream,
+        key_values: Option<&Arc<super::uncommitted_files::KeyValueLists>>,
     ) -> Result<()> {
         let table_schema = self.table_schema();
         // As every warm write, a cold file stores its JSON key columns after the
@@ -42603,6 +42638,12 @@ impl CayenneTableProvider {
                 .into_iter()
                 .flat_map(json_shred::StoredJsonKeys::column_names),
         );
+        let write_format = match key_values {
+            Some(values) => Arc::new(
+                write_format.with_write_observer(Arc::clone(values) as Arc<dyn VortexWriteObserver>),
+            ),
+            None => write_format,
+        };
         let (file_schema, stream): (SchemaRef, SendableRecordBatchStream) = match stored_json_keys {
             Some(keys) => {
                 let file_schema = keys.file_schema(&table_schema);
@@ -42692,6 +42733,13 @@ impl CayenneTableProvider {
         }
         let session_state = Arc::new(ctx.state());
         let schema = self.table_schema();
+        // All chunks share a directory. Match each file's observed rows to its listed path.
+        let key_values = self.records_file_statistics().then(|| {
+            Arc::new(super::uncommitted_files::KeyValueLists::new(
+                self.context.sort_columns(),
+                &schema,
+            ))
+        });
 
         // Bloom-eligible (upsert) tables split output so each file stays under the
         // PK-bloom row cap (else no bloom → full cold scan on keyset rebuild). Only
@@ -42730,6 +42778,7 @@ impl CayenneTableProvider {
                     shard.clone(),
                     &cold_dir_url,
                     chunk_stream,
+                    key_values.as_ref(),
                 )
                 .await?;
                 tracing::debug!(
@@ -42753,6 +42802,7 @@ impl CayenneTableProvider {
                 shard,
                 &cold_dir_url,
                 stream,
+                key_values.as_ref(),
             )
             .await?;
         }
@@ -42848,6 +42898,12 @@ impl CayenneTableProvider {
                 max_sequence,
                 statistics_blob,
                 pk_bloom,
+                key_value_list: key_values.as_ref().and_then(|values| {
+                    values.finish(
+                        &meta.location,
+                        inferred_row_count.and_then(|rows| u64::try_from(rows).ok()),
+                    )
+                }),
             });
         }
 
@@ -43851,6 +43907,7 @@ impl CayenneTableProvider {
         let schema = self.table_schema();
         let Some(branch) = self
             .build_cold_tier_scan_plan(ColdTierScan {
+                key_values: None,
                 state: &ctx.state(),
                 projection: None,
                 filters: &[],
@@ -65236,6 +65293,7 @@ impl CayenneTableProvider {
         scan: ColdTierScan<'_>,
     ) -> datafusion_common::Result<Option<ColdTierBranch>> {
         let ColdTierScan {
+            mut key_values,
             state,
             projection,
             filters,
@@ -65308,6 +65366,11 @@ impl CayenneTableProvider {
         let mut kept: Vec<PartitionedFile> = Vec::with_capacity(cold_files.len());
         for file in cold_files {
             if file.file_size_bytes <= 0 {
+                continue;
+            }
+            if key_values.as_deref_mut().is_some_and(|probe| {
+                probe.should_prune(file.key_value_list.as_ref())
+            }) {
                 continue;
             }
             // Absolute cold URL -> (object-store URL, bucket-relative path) — the
@@ -68387,7 +68450,7 @@ impl CayenneTableProvider {
                 self.table_metadata.table_name
             )));
         }
-        let warm_files = scan_view.raw.warm_files.clone();
+        let mut warm_files = scan_view.raw.warm_files.clone();
         let mem_tier_any_rows = scan_view.raw.mem_tier_shards.iter().any(|s| !s.is_empty());
         let maintained_aggregate_epoch = scan_view.raw.maintained_aggregate_epoch;
         let protected_snapshots_left_out = matches!(
@@ -68396,7 +68459,7 @@ impl CayenneTableProvider {
                 folds_protected_snapshots: false
             }
         ) && !scan_view.raw.protected_map.is_empty();
-        let (protected_map, protected_files) = if protected_snapshots_left_out {
+        let (protected_map, mut protected_files) = if protected_snapshots_left_out {
             (Arc::default(), Arc::default())
         } else {
             (
@@ -68679,6 +68742,17 @@ impl CayenneTableProvider {
             scan_filters,
         );
         let listing_scan_start = Instant::now();
+        let mut key_values = KeyValueProbe::new(
+            self.context.sort_columns(),
+            &file_statistics_schema,
+            scan_filters,
+        );
+        if let Some(probe) = &mut key_values {
+            warm_files.prune_key_values(probe);
+            for files in Arc::make_mut(&mut protected_files).values_mut() {
+                files.prune_key_values(probe);
+            }
+        }
         let main_plan_result = self
             .create_snapshot_scan_plan_with_config(
                 state,
@@ -68753,6 +68827,7 @@ impl CayenneTableProvider {
         let cold_plan: Option<Arc<dyn ExecutionPlan>> = match cold_files.as_deref() {
             Some(cold_files) => self
                 .build_cold_tier_scan_plan(ColdTierScan {
+                    key_values: key_values.as_mut(),
                     state,
                     projection: effective_projection.as_deref(),
                     filters: scan_filters,
@@ -68777,6 +68852,10 @@ impl CayenneTableProvider {
                 .transpose()?,
             None => None,
         };
+
+        if let Some(probe) = key_values {
+            probe.report(self.table_name());
+        }
 
         // A partial aggregate may answer this scan's files from the per-file
         // aggregate cache only when the rows the main file branch reads are

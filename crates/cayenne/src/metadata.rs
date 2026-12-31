@@ -2592,6 +2592,8 @@ pub struct RecordedFileStatistics {
     /// the footer. `None` when the writer did not record them: a planner then
     /// learns them from the footer once a scan has read it.
     pub dictionary_columns: Option<Vec<DictionaryColumn>>,
+    /// The complete set for the first sort column, or unknown.
+    pub key_value_list: Option<cayenne_metastore_actions::proto::KeyValueList>,
 }
 
 /// One row of the cold-tier object-store manifest (`cayenne_cold_tier_file`).
@@ -2638,6 +2640,8 @@ pub struct ColdTierFile {
     /// the rebuild fall back to the exact cold scan. Never consulted for
     /// `DoNothing` (a false positive would wrongly drop a new row).
     pub pk_bloom: Option<Vec<u8>>,
+    /// Kept inline with the file entry so pruning needs no additional blob read.
+    pub key_value_list: Option<cayenne_metastore_actions::proto::KeyValueList>,
 }
 
 /// Table-level statistics stored as a serialized Vortex [`FileStatistics`] blob.

@@ -1519,6 +1519,7 @@ async fn datalake_catalog_contracts(
         max_sequence,
         statistics_blob: Vec::new(),
         pk_bloom: None,
+        key_value_list: None,
     };
 
     // A promotion keeping the tombstones above 10: only the key-based vector

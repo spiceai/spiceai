@@ -1006,6 +1006,38 @@ pub mod cayenne {
         .record(duration.as_secs_f64() * 1000.0, dimensions);
     }
 
+    pub fn track_key_value_list_files(table: &str, skipped: u64, has_value: u64, no_list: u64) {
+        static FILES: OnceLock<Counter<u64>> = OnceLock::new();
+        let counter = FILES.get_or_init(|| {
+            operational_meter()
+                .u64_counter("cayenne_key_value_list_files_total")
+                .with_description("Cayenne files considered for pruning by sort key value.")
+                .build()
+        });
+        for (outcome, count) in [
+            ("skipped", skipped),
+            ("kept_has_value", has_value),
+            ("kept_no_list", no_list),
+        ] {
+            counter.add(count, &[
+                KeyValue::new("dataset", table.to_owned()),
+                KeyValue::new("outcome", outcome),
+            ]);
+        }
+    }
+
+    pub fn track_key_value_list_written(outcome: &'static str) {
+        static WRITTEN: OnceLock<Counter<u64>> = OnceLock::new();
+        WRITTEN
+            .get_or_init(|| {
+                operational_meter()
+                    .u64_counter("cayenne_key_value_list_written_total")
+                    .with_description("Cayenne files written by sort key value list outcome.")
+                    .build()
+            })
+            .add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
     pub fn track_sort_check(table: &str, outcome: &'static str) {
         static CHECKS: OnceLock<Counter<u64>> = OnceLock::new();
         CHECKS

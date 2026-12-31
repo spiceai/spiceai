@@ -409,6 +409,126 @@ async fn a_deleted_key_that_is_written_again_is_read_with_moves_to_the_datalake(
     a_deleted_key_that_is_written_again_is_read(Rewrite::Datalake).await;
 }
 
+async fn sorted_string_table(datalake: bool) -> (Location, CayenneTableProvider, SchemaRef) {
+    let location = Location::new(
+        true,
+        datalake,
+        VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: DeletionMode::Key,
+            pk_conflict_detection: PkConflictDetection::None,
+            sort_columns: vec!["ScopeName".to_owned()],
+            write_concurrency: Some(1),
+            ..VortexConfig::default()
+        },
+    );
+    let (builder, base_path) = location.builder(Access::Writer).await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ScopeName", DataType::Utf8, false),
+    ]));
+    let table = builder
+        .create(CreateTableOptions {
+            table_name: TABLE.to_owned(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_owned()],
+            on_conflict: None,
+            base_path,
+            partition_column: None,
+            vortex_config: location.config.clone(),
+        })
+        .await
+        .expect("create the sorted table");
+    (location, without_own_passes(table), schema)
+}
+
+async fn planned_files(table: &CayenneTableProvider, value: &str) -> usize {
+    fn count(plan: &Arc<dyn ExecutionPlan>) -> usize {
+        if let Some(exec) = plan.downcast_ref::<datafusion_datasource::source::DataSourceExec>()
+            && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
+        {
+            return config.file_groups.iter().map(FileGroup::len).sum();
+        }
+        plan.children().into_iter().map(count).sum()
+    }
+    let ctx = SessionContext::new();
+    let filter = datafusion_expr::ident("ScopeName").eq(datafusion_expr::lit(value));
+    let plan = table
+        .scan(&ctx.state(), None, &[filter], None)
+        .await
+        .expect("plan scan");
+    count(&plan)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_value_list_prunes_inside_bounds_on_a_replica_and_after_a_warm_merge() {
+    let (location, table, schema) = sorted_string_table(false).await;
+    insert_batch(&table, id_name_batch(&schema, &[1, 2, 3], &["a", "b", "zzz"])).await;
+    let reader = location.open_follower().await;
+    assert_eq!(planned_files(&reader, "zz").await, 0);
+    assert_eq!(planned_files(&reader, "b").await, 1);
+
+    insert_batch(&table, id_name_batch(&schema, &[4, 5, 6], &["a", "zz", "zzz"])).await;
+    assert_eq!(planned_files(&reader, "zz").await, 1);
+    assert_eq!(planned_files(&reader, "a").await, 2);
+    let ctx = SessionContext::new();
+    ctx.register_table(TABLE, reader.shared_handle())
+        .expect("register replica");
+    let batches = ctx
+        .sql(r#"SELECT id FROM accounts WHERE "ScopeName" = 'zz'"#)
+        .await
+        .expect("filtered scan")
+        .collect()
+        .await
+        .expect("query result");
+    let ids: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch.column(0).as_any().downcast_ref::<Int64Array>().expect("ids").iter()
+        })
+        .collect();
+    assert_eq!(ids, [Some(5)]);
+    assert_eq!(scan_sorted_ids(&reader).await, [1, 2, 3, 4, 5, 6]);
+
+    assert!(Rewrite::Full.run(&table).await);
+    assert_eq!(planned_files(&reader, "a").await, 1);
+    assert_eq!(planned_files(&reader, "zz").await, 1);
+    assert_eq!(planned_files(&reader, "y").await, 0);
+    assert_eq!(scan_sorted_ids(&reader).await, [1, 2, 3, 4, 5, 6]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_value_list_on_a_cold_merge_contains_only_surviving_values() {
+    let (location, table, schema) = sorted_string_table(true).await;
+    for (id, value) in [(1, "a"), (2, "removed"), (3, "c"), (4, "a")] {
+        insert_batch(&table, id_name_batch(&schema, &[id], &[value])).await;
+        assert!(Rewrite::Datalake.run(&table).await);
+    }
+    DeletedBy::Client.delete(&table, 2).await;
+    assert!(
+        table
+            .compact_cold_tier()
+            .await
+            .expect("merge four generations")
+    );
+
+    let reader = location.open_follower().await;
+    assert_eq!(scan_sorted_ids(&reader).await, [1, 3, 4]);
+    assert_eq!(planned_files(&reader, "b").await, 0);
+    assert_eq!(planned_files(&reader, "a").await, 1);
+    let files = reader
+        .catalog
+        .list_cold_tier_files(reader.table_id())
+        .await
+        .expect("read the merged manifest on a new instance");
+    assert_eq!(files.len(), 1);
+    let list = files[0].key_value_list.as_ref().expect("a merged list");
+    assert_eq!(list.column, "ScopeName");
+    let mut expected = ["a", "c"].map(|value| hash_index::hash_key_bytes(&[value.as_bytes()]));
+    expected.sort_unstable();
+    assert_eq!(list.hashes, expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_the_source_deleted_and_that_is_written_again_is_read() {
     a_deleted_key_that_is_written_again_is_read_by(

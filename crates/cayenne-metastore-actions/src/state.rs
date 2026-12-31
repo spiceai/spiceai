@@ -1844,6 +1844,7 @@ impl DatasetState {
                 for url in urls {
                     if let Some(file) = cold.get_mut(&url) {
                         file.stats = Some(ObjRef::of(&[]));
+                        file.key_value_list = None;
                     }
                 }
             }
