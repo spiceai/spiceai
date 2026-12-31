@@ -1,0 +1,132 @@
+name: object-native-update-one-commit
+duration: 58s
+description: >
+  An UPDATE of an object-native Cayenne dataset without a primary key is one
+  statement, so it changes every row it matches or none of them, and a reader
+  never sees it in part. Readers poll the dataset while an UPDATE runs, and
+  while three more run as the state location stops answering for 10 s at a
+  different point of each; every answer holds every row, each UPDATE applied
+  whole or not at all.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs, latency: 250ms }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-update-one-commit
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, write_mode: acceleration }
+
+defaults:
+  single-node: a cluster scheduler refuses every UPDATE of an acceleration-only dataset, which its executors hold
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items (id integer NOT NULL, v bigint NOT NULL, pad text NOT NULL);
+        INSERT INTO items SELECT i, i * 10, md5(i::text) || md5((i + 1)::text) FROM generate_series(1, 2000000) AS i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+    expect: { rows: [['2000000']] }
+    eventually: 120s
+
+  # sum(v) is 10 * (1 + ... + 2,000,000) = 20,000,010,000,000 before the
+  # UPDATEs, and 1,000,000 more after each, which adds 1 to each of the
+  # 1,000,000 rows it matches.
+  - background:
+      id: reader
+      every: 100ms
+      query: >
+        SELECT count(*) AS n,
+               sum(v) IN (20000010000000, 20000011000000) AS whole
+        FROM items
+      expect: { n: '2000000', whole: 'true' }
+  # The UPDATE matches half the rows.
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: UPDATE items SET v = v + 1 WHERE id <= 1000000
+      background: update
+    expect: { status: 200 }
+  - stop-background: update
+  - stop-background: reader
+  - query: SELECT count(*) AS n, sum(v) AS total FROM items
+    expect: { rows: [['2000000', '20000011000000']] }
+
+  # The location stops answering for 10 s at a different point of each of
+  # three more UPDATEs, from early in writing their new versions to near their
+  # commit. Any of them may fail. Every answer
+  # holds every row; the matched rows all carry one increment, however many
+  # UPDATEs applied, and the other rows none.
+  - background:
+      id: reader-outage
+      every: 100ms
+      query: &whole >
+        SELECT count(*) AS n,
+               count(DISTINCT CASE WHEN id <= 1000000 THEN v - id * 10 END) AS increments,
+               max(CASE WHEN id > 1000000 THEN v - id * 10 END) AS untouched
+        FROM items
+      expect: { n: '2000000', increments: '1', untouched: '0' }
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: UPDATE items SET v = v + 1 WHERE id <= 1000000
+      background: update-outage-1
+  - sleep: 600ms
+  - source-exec: { lake: proxy-disable }
+  - sleep: 10s
+  - source-exec: { lake: proxy-enable }
+  - stop-background: update-outage-1
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: UPDATE items SET v = v + 1 WHERE id <= 1000000
+      background: update-outage-2
+  - sleep: 1200ms
+  - source-exec: { lake: proxy-disable }
+  - sleep: 10s
+  - source-exec: { lake: proxy-enable }
+  - stop-background: update-outage-2
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: UPDATE items SET v = v + 1 WHERE id <= 1000000
+      background: update-outage-3
+  - sleep: 1800ms
+  - source-exec: { lake: proxy-disable }
+  - sleep: 10s
+  - source-exec: { lake: proxy-enable }
+  - stop-background: update-outage-3
+  # A query is refused while the dataset reloads an UPDATE whose outcome it
+  # could not learn, and while a late lease renewal has stopped this instance
+  # writing, when it confirms the head and the location does not answer.
+  - stop-background:
+      id: reader-outage
+      allow: ['is unknown', 'reload', "the shared state location '[^']*' did not respond, so the query fails rather than return results"]
+
+  # Every row, each UPDATE applied whole or not at all; the source still
+  # holds all of them.
+  - query: *whole
+    expect: { rows: [['2000000', '1', '0']] }
+    eventually: 60s

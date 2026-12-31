@@ -14,7 +14,7 @@ All criteria must be met for the Catalog to be considered Alpha. As Alpha signif
 | DuckLake      | ✅             | @sgrebnov       |
 | Glue          | ✅             | @kczimm         |
 | Iceberg       | ✅             | @phillipleblanc |
-| MS SQL        | ➖             |                 |
+| MS SQL        | ✅             | @peasee         |
 | MySQL         | ✅             | @phillipleblanc |
 | Oracle        | ✅             | @lukekim        |
 | PostgreSQL    | ✅             | @bjchambers     |

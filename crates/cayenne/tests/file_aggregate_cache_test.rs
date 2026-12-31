@@ -58,7 +58,7 @@ use common::{BackendType, TestFixture};
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::logical_expr::{Accumulator, Volatility, create_udaf};
+use datafusion::logical_expr::{Accumulator, Volatility, create_udaf, ident};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion::scalar::ScalarValue;
 use datafusion_table_providers::util::column_reference::ColumnReference;
@@ -2183,4 +2183,300 @@ fn null_times_and_upserts_keep_a_shared_total_exact_sqlite() -> Result<(), Strin
         BackendType::Sqlite,
         null_times_and_upserts_keep_a_shared_total_exact,
     )
+}
+
+/// A staged log file contributes to the rollup only once it appears in the
+/// scan. A tenant that never queried it before can use both grouped counts
+/// and filtered totals, even as the cutoff crosses the preceding file.
+#[tokio::test]
+async fn staged_window_counts_are_maintained_across_tenants() -> TestResult {
+    use cayenne::provider::partition_key::PartitionKeyField;
+    use cayenne::provider::{StagedBatchId, StagedCommit};
+    use datafusion::functions::expr_fn::date_trunc;
+
+    let fixture = TestFixture::new(BackendType::ObjectNative).await?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "EventTime",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("Severity", DataType::Utf8, true),
+        Field::new("Service", DataType::Utf8, true),
+        Field::new("Scope", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create_with(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                shared_runtime_env(),
+                CreateTableOptions {
+                    table_name: "logs".into(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path("logs"),
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        inline_max_rows: 4,
+                        sort_columns: vec!["Scope".into(), "EventTime".into()],
+                        compaction_background_interval_ms: 0,
+                        compaction_trigger_files: 1000,
+                        ..VortexConfig::default()
+                    },
+                },
+                |builder| {
+                    builder.with_partition_key(vec![PartitionKeyField {
+                        name: "hour".into(),
+                        expression: "date_trunc('hour', \"EventTime\")".into(),
+                        expr: date_trunc(lit("hour"), ident("EventTime")),
+                    }])
+                },
+            )
+            .await?,
+    );
+    let ctx = session(true)?;
+    ctx.register_table("logs", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let logs = |start: i64, step: i64| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    TimestampNanosecondArray::from(
+                        (0..8).map(|i| start + step * i).collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from(vec![
+                    Some("WARN"),
+                    Some("ERROR"),
+                    Some("INFO"),
+                    None,
+                    Some("ERROR"),
+                    Some("ERROR"),
+                    Some("WARN"),
+                    Some("INFO"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("x"),
+                    Some("y"),
+                    None,
+                    Some("z"),
+                    Some("z"),
+                    Some("x"),
+                    Some("y"),
+                    Some("x"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("b"),
+                    Some("a"),
+                    Some("a"),
+                    Some("b"),
+                    None,
+                    Some("b"),
+                    Some("b"),
+                    Some("a"),
+                ])),
+            ],
+        )
+    };
+    let first = logs(nanos(50), 60 * NANOS_PER_SECOND)?;
+    let second = logs(nanos(60), 60 * NANOS_PER_SECOND)?;
+    common::insert_batch(table.as_ref(), first.clone()).await?;
+    let queries = |scope: &str, cutoff: &str| {
+        let from = format!(r#"FROM logs WHERE "Scope" = '{scope}' AND "EventTime" >= {cutoff}"#);
+        [
+            format!(r#"SELECT "Severity", count(*) AS cnt {from} GROUP BY 1 ORDER BY cnt DESC, 1"#),
+            format!(
+                r#"SELECT "Service", count(*) AS cnt {from} GROUP BY 1 ORDER BY cnt DESC, 1 LIMIT 20"#
+            ),
+            format!(r#"SELECT count(*) AS cnt {from} AND "Severity" IN ('ERROR','WARN')"#),
+        ]
+    };
+    for sql in queries("a", "TIMESTAMP '2026-01-01 00:49:00'") {
+        for _ in 0..2 {
+            rendered(&ctx, &sql).await?;
+        }
+    }
+    // This unbounded query has the same cache key as its bounded counterpart.
+    rendered(&ctx, r#"SELECT "Severity", count(*) AS cnt FROM logs WHERE "Scope" = 'aa' GROUP BY 1 ORDER BY cnt DESC, 1"#).await?;
+    let staged = table
+        .stage_append_files(
+            common::single_batch_stream(second.clone()),
+            StagedBatchId {
+                slice: "logs".into(),
+                number: 1,
+            },
+        )
+        .await?;
+    let oracle = session(false)?;
+    oracle.register_table(
+        "logs",
+        Arc::new(MemTable::try_new(
+            Arc::clone(&schema),
+            vec![vec![first.clone()]],
+        )?),
+    )?;
+    for sql in queries("b", "TIMESTAMP '2026-01-01 00:55:00'") {
+        counted_run(&table, &ctx, &oracle, "uncommitted", &sql).await?;
+    }
+    assert_eq!(
+        table.commit_staged_files(staged).await?,
+        StagedCommit::Committed { rows: 8 }
+    );
+    let oracle = session(false)?;
+    oracle.register_table(
+        "logs",
+        Arc::new(MemTable::try_new(
+            Arc::clone(&schema),
+            vec![vec![first, second]],
+        )?),
+    )?;
+    for tenant in ["b", "aa"] {
+        for sql in queries(tenant, "TIMESTAMP '2026-01-01 00:55:00'") {
+            let counts = counted_run(&table, &ctx, &oracle, "committed", &sql).await?;
+            assert_eq!(
+                counts,
+                (0, 0, 1),
+                "only the new file lies wholly inside the window: {sql}"
+            );
+        }
+    }
+    // The sink reports completed files in a burst. A single multi-hour
+    // write must preserve all of the counts, including those of early files.
+    let hours = (0..32)
+        .map(|hour| logs(nanos((24 + hour) * 60), NANOS_PER_SECOND))
+        .collect::<Result<Vec<_>, _>>()?;
+    let staged = table
+        .stage_append_files(
+            common::single_batch_stream(arrow::compute::concat_batches(&schema, &hours)?),
+            StagedBatchId {
+                slice: "backfill".into(),
+                number: 1,
+            },
+        )
+        .await?;
+    assert_eq!(
+        table.commit_staged_files(staged).await?,
+        StagedCommit::Committed { rows: 256 }
+    );
+    let backfill = session(false)?;
+    backfill.register_table(
+        "logs",
+        Arc::new(MemTable::try_new(Arc::clone(&schema), vec![hours])?),
+    )?;
+    for sql in queries("b", "TIMESTAMP '2026-01-02 00:00:00'") {
+        let counts = counted_run(&table, &ctx, &backfill, "backfill", &sql).await?;
+        assert_eq!(counts, (0, 0, 32), "one file per hour: {sql}");
+    }
+
+    // A deletion changes which rows of a retained file are live. A count
+    // built for the whole file would overstate every result here.
+    let delete = table
+        .delete_from(&ctx.state(), vec![ident("Scope").eq(lit("b"))])
+        .await?;
+    datafusion::physical_plan::collect(delete, ctx.task_ctx()).await?;
+    for sql in queries("b", "TIMESTAMP '2026-01-01 00:55:00'") {
+        let expected = rendered(&oracle, &sql.replace("= 'b'", "= 'aa'")).await?;
+        assert_eq!(
+            rendered(&ctx, &sql).await?,
+            expected,
+            "deleted tenant: {sql}"
+        );
+    }
+
+    // Exercise the runner's moving bounds with both stored and inline rows.
+    // Align to a minute so the staged file never spans two hour partitions.
+    let start = (chrono::Utc::now().timestamp().div_euclid(60) - 2) * 60 * NANOS_PER_SECOND;
+    let recent = logs(start, NANOS_PER_SECOND)?;
+    let inline = recent.slice(0, 2);
+    for (number, batch, form) in [
+        (2, recent.clone(), cayenne::provider::StageAs::Files),
+        (3, inline.clone(), cayenne::provider::StageAs::Rows),
+    ] {
+        let staged = table
+            .stage_append(
+                common::single_batch_stream(batch),
+                StagedBatchId {
+                    slice: "logs".into(),
+                    number,
+                },
+                form,
+                usize::MAX,
+            )
+            .await?;
+        table.commit_staged_files(staged).await?;
+    }
+    let oracle = session(false)?;
+    oracle.register_table(
+        "logs",
+        Arc::new(MemTable::try_new(schema, vec![vec![recent, inline]])?),
+    )?;
+    for (i, sql) in queries("b", "now() - INTERVAL '1 hour'").iter().enumerate() {
+        let sql = if i == 2 {
+            sql.replace("1 hour", "15 minutes")
+        } else {
+            sql.clone()
+        };
+        let counts = counted_run(&table, &ctx, &oracle, "moving window", &sql).await?;
+        assert_eq!(
+            counts,
+            (0, 0, 1),
+            "only the file can be answered by maintained counts: {sql}"
+        );
+    }
+    Ok(())
+}
+
+/// An oversized dimension must not publish a prefix of its groups or
+/// suppress the other dimension. A second provider opening the same files
+/// starts cold, even as the writer consumes its own maintained counts.
+#[tokio::test]
+async fn window_counts_fall_back_independently_per_dimension_and_provider() -> TestResult {
+    let fixture = TestFixture::new(BackendType::ObjectNative).await?;
+    let mut writer = Fixture::new(&fixture).await?;
+    writer.insert(file_rows(0)?).await?;
+    let query = |group: &str, severity: &str, since: i64| {
+        format!(
+            "SELECT {group}, COUNT(*) FROM otel_logs WHERE severity_text = '{severity}' \
+             AND timestamp >= TIMESTAMP '{}' GROUP BY 1 ORDER BY 1 NULLS FIRST",
+            at(since, 0)
+        )
+    };
+    for group in ["body", "service_name"] {
+        for _ in 0..2 {
+            rendered(&writer.ctx, &query(group, "ERROR", 0)).await?;
+        }
+    }
+    // Each body includes the row id. The service column has only five
+    // distinct non-null values across the same rows.
+    writer.insert(rows(FILE_ROWS..FILE_ROWS + 8192)?).await?;
+    let oracle = writer.oracle()?;
+    let reader = Arc::new(
+        fixture
+            .data_store
+            .open(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                shared_runtime_env(),
+                "otel_logs",
+            )
+            .await?,
+    );
+    let cold = session(true)?;
+    cold.register_table("otel_logs", Arc::clone(&reader) as Arc<dyn TableProvider>)?;
+    for (group, severity) in [("service_name", "WARN"), ("body", "ERROR")] {
+        let sql = query(group, severity, 5);
+        let (warm_counts, cold_counts) = tokio::try_join!(
+            counted_run(&writer.table, &writer.ctx, &oracle, "writer", &sql),
+            counted_run(&reader, &cold, &oracle, "reader", &sql),
+        )?;
+        assert_eq!(cold_counts, (0, 0, 0), "cold reader: {sql}");
+        if group == "service_name" {
+            assert_eq!(warm_counts, (0, 0, 1), "small view: {sql}");
+        } else {
+            assert_eq!(warm_counts, (1, 1, 0), "oversized view: {sql}");
+        }
+    }
+    Ok(())
 }
