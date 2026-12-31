@@ -1006,6 +1006,55 @@ pub mod cayenne {
         .record(duration.as_secs_f64() * 1000.0, dimensions);
     }
 
+    pub fn track_sort_check(table: &str, outcome: &'static str) {
+        static CHECKS: OnceLock<Counter<u64>> = OnceLock::new();
+        CHECKS
+            .get_or_init(|| {
+                operational_meter()
+                    .u64_counter("cayenne_sort_check_total")
+                    .with_description("Cayenne sorted scan decisions by outcome.")
+                    .build()
+            })
+            .add(
+                1,
+                &[
+                    KeyValue::new("dataset", table.to_owned()),
+                    KeyValue::new("outcome", outcome),
+                ],
+            );
+    }
+
+    pub fn track_sort_check_duration(table: &str, duration: Duration) {
+        static DURATION: OnceLock<Histogram<f64>> = OnceLock::new();
+        DURATION
+            .get_or_init(|| {
+                operational_meter()
+                    .f64_histogram("cayenne_sort_check_duration_ms")
+                    .with_description("Time spent checking sort order in Vortex footers.")
+                    .with_unit("ms")
+                    .with_boundaries(DURATION_MS_HISTOGRAM_BUCKETS.to_vec())
+                    .build()
+            })
+            .record(
+                duration.as_secs_f64() * 1000.0,
+                &[KeyValue::new("dataset", table.to_owned())],
+            );
+    }
+
+    pub fn track_footer_prefetch(outcome: &'static str) {
+        static PREFETCH: OnceLock<Counter<u64>> = OnceLock::new();
+        super::record_via_cached(
+            &PREFETCH,
+            || {
+                operational_meter()
+                    .u64_counter("cayenne_footer_prefetch_total")
+                    .with_description("Vortex footer prefetches on adoption of new data files.")
+                    .build()
+            },
+            |counter| counter.add(1, &[KeyValue::new("outcome", outcome)]),
+        );
+    }
+
     static WRITE_PHASE_DURATION_MS: OnceLock<Histogram<f64>> = OnceLock::new();
 
     pub fn track_write_phase_duration(duration: Duration, dimensions: &[KeyValue]) {

@@ -26,6 +26,7 @@ limitations under the License.
 //! what the warm tier holds of it in step with its committed state (see
 //! `CayenneTableProvider::reconcile_disk_cache`).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -73,6 +74,13 @@ const RECONCILE_WARN_PERIOD: Duration = Duration::from_secs(60);
 
 pub(crate) static FETCH_NEW_FILES: LazyLock<bool> =
     LazyLock::new(|| std::env::var("SPICED_TEST_FETCH_NEW_FILES").as_deref() != Ok("0"));
+
+pub(crate) static FOOTER_PREFETCH: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_FOOTER_PREFETCH").as_deref() != Ok("0"));
+
+pub(crate) fn prefetch_enabled() -> bool {
+    *FETCH_NEW_FILES || *FOOTER_PREFETCH
+}
 
 pub(crate) fn fetch_cutoff_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis())
@@ -716,7 +724,7 @@ impl DiskCacheBinding {
     /// location keeps its datasets under `datasets`.
     #[must_use]
     pub fn new(cache: Arc<NodeCache>, namespace: &str, datasets: Path) -> Self {
-        if *FETCH_NEW_FILES {
+        if prefetch_enabled() {
             cache.track_uploads(namespace);
         }
         Self {
@@ -795,6 +803,9 @@ pub(crate) struct TableDiskCache {
     pub binding: DiskCacheBinding,
     /// Wakes the reconciler after a reload from the catalog.
     pub wake: Arc<Notify>,
+    /// Recent live keys seen last round. An evicted footer must not be
+    /// fetched over and over as the reconciler sweeps the same files.
+    pub footer_files: Mutex<HashSet<String>>,
     /// When a failed round was last reported at WARN.
     warned: Mutex<Option<Instant>>,
 }
@@ -804,6 +815,7 @@ impl TableDiskCache {
         Self {
             binding,
             wake: Arc::new(Notify::new()),
+            footer_files: Mutex::default(),
             warned: Mutex::new(None),
         }
     }

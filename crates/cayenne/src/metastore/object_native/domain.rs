@@ -962,7 +962,7 @@ pub(super) struct RecentFiles {
 
 impl RecentFiles {
     fn observe(&mut self, before: &DatasetState, record: &Record) {
-        if !*crate::disk_cache::FETCH_NEW_FILES || record.committed_unix_ms == 0 {
+        if !crate::disk_cache::prefetch_enabled() || record.committed_unix_ms == 0 {
             return;
         }
         let cutoff = crate::disk_cache::fetch_cutoff_ms();

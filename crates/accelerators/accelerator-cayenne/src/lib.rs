@@ -1301,6 +1301,16 @@ pub fn register_cayenne_telemetry() {
         .build();
 
     register_predicate_cache_metrics(&meter);
+    let _ = meter
+        .u64_observable_counter("cayenne_file_aggregate_cache_stat")
+        .with_description("Per-file aggregate cache counters since start, by stat (test build).")
+        .with_unit("1")
+        .with_callback(|obs| {
+            for (stat, value) in cayenne::file_aggregate_cache::stats() {
+                obs.observe(value, &[opentelemetry::KeyValue::new("stat", stat)]);
+            }
+        })
+        .build();
 
     // --- Fleet-wide compaction semaphore ---
     let _ = meter

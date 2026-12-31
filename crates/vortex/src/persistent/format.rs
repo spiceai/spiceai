@@ -38,6 +38,7 @@ use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::file_sink_config::FileSinkConfig;
 use datafusion_datasource::sink::DataSinkExec;
 use datafusion_datasource::source::DataSourceExec;
+use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_expr::dml::InsertOp;
@@ -866,6 +867,63 @@ impl VortexFormat {
         }
     }
 
+    /// Returns true if this call fetched the footer, false on a cache hit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened.
+    pub async fn prefetch_footer(
+        &self,
+        cache: &Arc<FileMetadataCache>,
+        store: &Arc<dyn ObjectStore>,
+        object: ObjectMeta,
+    ) -> DFResult<bool> {
+        self.with_cached_footer(cache, store, object, "prefetch", |_, fetched| fetched)
+            .await
+    }
+
+    async fn with_cached_footer<T>(
+        &self,
+        cache: &Arc<FileMetadataCache>,
+        store: &Arc<dyn ObjectStore>,
+        object: ObjectMeta,
+        source: &'static str,
+        inspect: impl FnOnce(&Footer, bool) -> T,
+    ) -> DFResult<T> {
+        if let Some(entry) = cache.get(&object.location)
+            && entry.is_valid_for(&object)
+            && let Some(cached) = entry
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedVortexMetadata>()
+        {
+            return Ok(inspect(cached.footer(), false));
+        }
+        let reader = object_store_reader(
+            Arc::clone(store),
+            &object,
+            &self.session,
+            self.expected_etags,
+        );
+        let file = self
+            .session
+            .open_options()
+            .with_initial_read_size(self.opts.footer_initial_read_size_bytes)
+            .with_file_size(object.size)
+            .open_read(reader)
+            .await
+            .map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "Failed to open Vortex file {}: {e}",
+                    object.location
+                ))
+            })?;
+        let cached = Arc::new(CachedVortexMetadata::new(&file));
+        let result = inspect(cached.footer(), true);
+        cache_footer(cache, object, cached, source);
+        Ok(result)
+    }
+
     /// Whether every file in `files` attests, in its footer, that its rows are
     /// in `order` (see [`SortedFileOrder::attested_by`]). Reads each footer from
     /// the session's file metadata cache, opening and caching the ones it lacks,
@@ -882,46 +940,12 @@ impl VortexFormat {
         files: Vec<ObjectMeta>,
         order: &SortedFileOrder,
     ) -> DFResult<bool> {
-        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
         let mut any = false;
         let mut checks = stream::iter(files.into_iter().map(|object| {
-            let store = Arc::clone(store);
-            let session = self.session.clone();
-            let footer_initial_read_size = self.opts.footer_initial_read_size_bytes;
-            let file_metadata_cache = Arc::clone(&file_metadata_cache);
-            let order = order.clone();
-            async move {
-                let cached = file_metadata_cache
-                    .get(&object.location)
-                    .filter(|entry| entry.is_valid_for(&object))
-                    .and_then(|entry| {
-                        entry
-                            .file_metadata
-                            .as_any()
-                            .downcast_ref::<CachedVortexMetadata>()
-                            .map(|m| order.attested_by(m.footer()))
-                    });
-                if let Some(attested) = cached {
-                    return Ok(attested);
-                }
-                let reader = object_store_reader(store, &object, &session, self.expected_etags);
-                let vxf = session
-                    .open_options()
-                    .with_initial_read_size(footer_initial_read_size)
-                    .with_file_size(object.size)
-                    .open_read(reader)
-                    .await
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "Failed to open Vortex file {}: {e}",
-                            object.location
-                        ))
-                    })?;
-                let cached = Arc::new(CachedVortexMetadata::new(&vxf));
-                let attested = order.attested_by(cached.footer());
-                cache_footer(&file_metadata_cache, object, cached, "files_attest_sorted");
-                Ok::<_, DataFusionError>(attested)
-            }
+            self.with_cached_footer(&cache, store, object, "files_attest_sorted", |footer, _| {
+                order.attested_by(footer)
+            })
         }))
         .buffer_unordered(SORTED_ATTESTATION_READ_CONCURRENCY);
         while let Some(attested) = checks.next().await {

@@ -75,6 +75,45 @@ pub(crate) enum SortedScanOrdering {
     },
 }
 
+/// Poll the footer check only if its answer can change the plan. With the
+/// switch off, even the memory limit is sampled after attestation as before.
+pub(super) async fn checked_runs(
+    table: &str,
+    max_partitions: usize,
+    stats_first: bool,
+    group: impl Fn() -> (Vec<FileGroup>, usize),
+    attest: impl Future<Output = datafusion::common::Result<bool>>,
+) -> datafusion::common::Result<Option<Vec<FileGroup>>> {
+    let early = stats_first.then(&group);
+    let skip = early
+        .as_ref()
+        .is_some_and(|(groups, limit)| groups.len() > *limit);
+    if !skip && !attest.await? {
+        telemetry::cayenne::track_sort_check(table, "not_attested");
+        return Ok(None);
+    }
+    let (groups, most_runs) = early.unwrap_or_else(group);
+    if groups.len() > most_runs {
+        tracing::debug!(
+            table,
+            runs = groups.len(),
+            max_partitions,
+            "Sorted runs exceed the partitions an ordered scan may use; scanning unordered"
+        );
+        telemetry::cayenne::track_sort_check(
+            table,
+            if skip {
+                "skipped_too_many_runs"
+            } else {
+                "too_many_runs_after_check"
+            },
+        );
+        return Ok(None);
+    }
+    telemetry::cayenne::track_sort_check(table, "attested");
+    Ok(Some(groups))
+}
+
 /// `files`, every one a sorted run, grouped so that each group reads its files
 /// in `ordering`.
 ///
@@ -417,12 +456,16 @@ mod tests {
         }))
     }
 
-    fn grouped(files: Vec<PartitionedFile>) -> Vec<Vec<String>> {
+    fn run_groups(files: Vec<PartitionedFile>) -> Vec<FileGroup> {
         let schema: SchemaRef =
             Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
         let ordering =
             util::stream_utils::build_lex_ordering(&schema, &["id".to_string()]).expect("ordering");
         super::group_sorted_runs(&schema, &[FileGroup::new(files)], &ordering, 1)
+    }
+
+    fn grouped(files: Vec<PartitionedFile>) -> Vec<Vec<String>> {
+        run_groups(files)
             .iter()
             .map(|group| {
                 group
@@ -431,6 +474,20 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn too_many_sorted_runs_skip_attestation() {
+        let group = || {
+            let files = vec![run_file("a", 1, 5, 0), run_file("b", 3, 9, 0)];
+            (run_groups(files), 1)
+        };
+        let runs = super::checked_runs("test", 1, true, group, async {
+            panic!("two overlapping runs cannot fit in one partition")
+        })
+        .await
+        .expect("unordered fallback");
+        assert!(runs.is_none());
     }
 
     #[test]

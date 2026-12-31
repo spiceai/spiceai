@@ -808,6 +808,12 @@ impl Namespace {
         }
     }
 
+    fn uploaded_here(&self, path: &Path) -> bool {
+        self.uploads
+            .get()
+            .is_some_and(|uploads| uploads.lock().contains_key(path.as_ref()))
+    }
+
     pub(crate) fn is_disabled(&self) -> bool {
         self.disabled.get().is_some()
     }
@@ -2102,6 +2108,12 @@ impl NodeCache {
             .get_or_init(Mutex::default);
     }
 
+    /// Whether this node uploaded the file during the prefetch window.
+    #[must_use]
+    pub fn uploaded_here(&self, namespace: &str, path: &Path) -> bool {
+        self.core.namespace(namespace).uploaded_here(path)
+    }
+
     /// Bytes available below the low watermark, including pending admissions
     /// in the disk usage.
     #[must_use]
@@ -2126,10 +2138,7 @@ impl NodeCache {
         let ns = self.core.namespace(namespace);
         let block = self.block_bytes();
         if size == 0
-            || ns
-                .uploads
-                .get()
-                .is_some_and(|uploads| uploads.lock().contains_key(path.as_ref()))
+            || ns.uploaded_here(path)
             || self.resident_info(namespace, path).is_some_and(|info| {
                 info.meta.size == Some(size) && info.blocks == size.div_ceil(block)
             })

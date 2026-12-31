@@ -209,6 +209,9 @@ use vortex_datafusion::VortexAccessPlanProvider;
 use vortex_datafusion::VortexRuntimeAccessPlanProvider;
 use vortex_datafusion::VortexWriteObserver;
 
+static SORT_CHECK_STATS_FIRST: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_SORT_CHECK_STATS_FIRST").as_deref() != Ok("0"));
+
 pub(super) static TEST_SPLIT_UNDER_LOAD: LazyLock<bool> = LazyLock::new(|| {
     let enabled = std::env::var("SPICED_TEST_COMPACTION_SPLIT_UNDER_LOAD").as_deref() != Ok("0");
     if enabled {
@@ -16489,13 +16492,68 @@ impl CayenneTableProvider {
             evicted_bytes = evicted,
             "Reconciled the disk cache with the table's committed files"
         );
-        if *crate::disk_cache::FETCH_NEW_FILES && cache.prefetch_room() > 0 {
+        let fetch_files = *crate::disk_cache::FETCH_NEW_FILES && cache.prefetch_room() > 0;
+        if fetch_files || *crate::disk_cache::FOOTER_PREFETCH {
             let began = Instant::now();
             let mut data = files.data;
             data.retain(|file| file.prefetch.is_some());
             data.sort_unstable_by_key(|file| {
                 std::cmp::Reverse(file.prefetch.as_ref().map(|(ms, _)| *ms))
             });
+            if *crate::disk_cache::FOOTER_PREFETCH {
+                let cutoff = crate::disk_cache::fetch_cutoff_ms();
+                let recent = data.iter().map(|file| file.key.clone()).collect();
+                let previous = std::mem::replace(&mut *disk_cache.footer_files.lock(), recent);
+                let metadata = self
+                    .context
+                    .runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache();
+                let mut objects = Vec::new();
+                for file in &data {
+                    let Some((ms, tag)) = &file.prefetch else {
+                        continue;
+                    };
+                    if *ms < cutoff || file.size == 0 || previous.contains(&file.key) {
+                        continue;
+                    }
+                    let path = Self::retired_file_location(&root, &file.key);
+                    if cache.uploaded_here(namespace, &path) {
+                        continue;
+                    }
+                    let mut object = vortex_datafusion::synthetic_object_meta(path, file.size);
+                    if self.check_file_etags {
+                        object.e_tag.clone_from(tag);
+                    }
+                    objects.push(object);
+                }
+                drop(previous);
+                stream::iter(objects)
+                    .take_while(|_| std::future::ready(!self.is_maintenance_closed()))
+                    .for_each_concurrent(16, |object| async {
+                        let outcome = match self
+                            .snapshot_format
+                            .prefetch_footer(&metadata, storage.store(), object)
+                            .await
+                        {
+                            Ok(true) => "fetched",
+                            Ok(false) => "already_cached",
+                            Err(error) => {
+                                tracing::debug!(
+                                    table = table_name,
+                                    %error,
+                                    "Could not prefetch a new data file's footer"
+                                );
+                                "failed"
+                            }
+                        };
+                        telemetry::cayenne::track_footer_prefetch(outcome);
+                    })
+                    .await;
+            }
+            if !fetch_files {
+                return;
+            }
             // The reconciler runs one round at a time. Yield to a newer
             // manifest after the current pair rather than draining a stale list.
             let store = storage.store().as_ref();
@@ -28731,7 +28789,7 @@ impl CayenneTableProvider {
         // A writer also publishes files staged or merged by other nodes
         // without reloading its catalog.
         if let Some(cache) = &self.disk_cache
-            && *crate::disk_cache::FETCH_NEW_FILES
+            && crate::disk_cache::prefetch_enabled()
         {
             cache.wake.notify_one();
         }
@@ -56013,7 +56071,7 @@ impl CayenneTableProvider {
                 task::spawn(Self::run_replica_view_refresh(Arc::downgrade(self)));
                 if self.disk_cache.is_some() {
                     let round = Self::run_disk_cache_reconciler(Arc::downgrade(self));
-                    if *crate::disk_cache::FETCH_NEW_FILES {
+                    if crate::disk_cache::prefetch_enabled() {
                         drop(super::compaction::spawn_compaction(round));
                     } else {
                         task::spawn(round);
@@ -64860,25 +64918,7 @@ impl CayenneTableProvider {
             && !grouped_by_partition
             && let Some(first_output_ordering) = output_ordering.first()
         {
-            // Every file is its own sorted run, so any grouping in which a
-            // partition reads its files in order is sound: one file to a
-            // partition always is, and files whose statistics do not overlap
-            // may share one.
-            let store = state.runtime_env().object_store(&table_url)?;
-            let attested = self
-                .snapshot_format
-                .files_attest_sorted(
-                    state,
-                    &store,
-                    partitioned_file_lists
-                        .iter()
-                        .flat_map(FileGroup::iter)
-                        .map(|file| file.object_meta.clone())
-                        .collect(),
-                    order,
-                )
-                .await?;
-            if attested {
+            let group = || {
                 let groups = super::sorted_runs::group_sorted_runs(
                     &scan_schema,
                     &partitioned_file_lists,
@@ -64890,17 +64930,35 @@ impl CayenneTableProvider {
                 let most_runs = (*max_partitions).max(options.target_partitions).min(
                     util::stream_utils::max_merge_runs(state.runtime_env().memory_pool.as_ref()),
                 );
-                if groups.len() <= most_runs {
-                    partitioned_file_lists = groups;
-                    ordering_is_sound = true;
-                } else {
-                    tracing::debug!(
-                        table = %self.table_metadata.table_name,
-                        runs = groups.len(),
-                        max_partitions,
-                        "Sorted runs exceed the partitions an ordered scan may use; scanning unordered"
-                    );
-                }
+                (groups, most_runs)
+            };
+            let table = self.table_metadata.table_name.as_str();
+            let attest = async {
+                let store = state.runtime_env().object_store(&table_url)?;
+                let files = partitioned_file_lists
+                    .iter()
+                    .flat_map(FileGroup::iter)
+                    .map(|file| file.object_meta.clone())
+                    .collect();
+                let start = Instant::now();
+                let result = self
+                    .snapshot_format
+                    .files_attest_sorted(state, &store, files, order)
+                    .await;
+                telemetry::cayenne::track_sort_check_duration(table, start.elapsed());
+                result
+            };
+            if let Some(groups) = super::sorted_runs::checked_runs(
+                table,
+                *max_partitions,
+                *SORT_CHECK_STATS_FIRST,
+                group,
+                attest,
+            )
+            .await?
+            {
+                partitioned_file_lists = groups;
+                ordering_is_sound = true;
             }
         } else if matches!(sorted_ordering, SortedScanOrdering::GlobalSnapshot)
             && state

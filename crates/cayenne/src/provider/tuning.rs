@@ -376,11 +376,22 @@ pub fn set_global_memory_budget(bytes: u64) {
 /// Bound the predicate cache and the per-file aggregate cache, which together
 /// may hold `bytes`, evicting what no longer fits. The runtime sizes `bytes`
 /// from its memory and counts it in what it reserves for Cayenne. The predicate
-/// cache takes two thirds and the per-file aggregate cache one third.
+/// cache takes two thirds. The test override replaces only the aggregate third.
 pub fn set_scan_cache_budget(bytes: u64) {
+    static AGGREGATE_BYTES: LazyLock<Option<usize>> = LazyLock::new(|| {
+        let mb = std::env::var("SPICED_TEST_FILE_AGGREGATE_CACHE_MB")
+            .ok()?
+            .parse::<std::num::NonZeroUsize>()
+            .ok()?;
+        let bytes = mb.get().checked_mul(1024 * 1024)?;
+        tracing::info!(
+            "Cayenne per-file aggregate cache set to {mb} MiB by `SPICED_TEST_FILE_AGGREGATE_CACHE_MB`"
+        );
+        Some(bytes)
+    });
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     super::predicate_cache::set_budget(bytes / 3 * 2);
-    super::file_aggregate_cache::set_budget(bytes / 3);
+    super::file_aggregate_cache::set_budget(AGGREGATE_BYTES.unwrap_or(bytes / 3));
 }
 
 /// Record whether the host is a T-family burstable EC2 instance (from IMDS).

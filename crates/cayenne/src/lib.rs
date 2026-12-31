@@ -140,7 +140,7 @@ pub mod predicate_cache {
 /// data files from the cache. Not a stable API.
 #[doc(hidden)]
 pub mod file_aggregate_cache {
-    pub use crate::provider::file_aggregate_cache::FileAggregateCacheCounters;
+    pub use crate::provider::file_aggregate_cache::{FileAggregateCacheCounters, stats};
 }
 
 /// Per-file scan statistics accounting, so a check can prove concurrent cold

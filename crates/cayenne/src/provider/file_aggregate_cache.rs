@@ -186,6 +186,23 @@ const ADMIT_AFTER_RUNS: u32 = 2;
 /// range conjuncts unproven (see [`Unprovable`]).
 const MAX_UNPROVABLE_FILES: usize = 16 * 1024;
 
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static INSERTS: AtomicU64 = AtomicU64::new(0);
+static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide totals. Each lookup counts once, including a miss when
+/// another query is filling the entry. Compaction also inserts entries.
+#[must_use]
+pub fn stats() -> [(&'static str, u64); 4] {
+    [
+        ("hits", HITS.load(Ordering::Relaxed)),
+        ("misses", MISSES.load(Ordering::Relaxed)),
+        ("inserts", INSERTS.load(Ordering::Relaxed)),
+        ("evictions", EVICTIONS.load(Ordering::Relaxed)),
+    ]
+}
+
 /// Process-wide store of cached states.
 static STORE: LazyLock<Mutex<Store<EntryKey, Arc<[RecordBatch]>>>> =
     LazyLock::new(|| Mutex::new(Store::new(DEFAULT_BUDGET_BYTES)));
@@ -424,6 +441,10 @@ pub(crate) struct EntryKey {
 }
 
 impl StoreKey for EntryKey {
+    fn record_eviction() {
+        EVICTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn table(&self) -> u64 {
         self.cache
     }
@@ -665,7 +686,7 @@ impl SeenShapes {
 }
 
 /// Counts that let a check prove a run answered files from the cache rather
-/// than reading them. Process-local, never exported as metrics.
+/// than reading them. These counts belong to a single table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileAggregateCacheCounters {
     /// Runs of a cacheable partial aggregate that consulted the cache.
@@ -897,19 +918,23 @@ impl FileAggregateCache {
             shape: tracked.id,
         };
         if let Some(batches) = self.held(&key, tracked) {
+            HITS.fetch_add(1, Ordering::Relaxed);
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Lookup::Hit(batches);
         }
         let mut fills = self.fills.lock();
         if fills.contains(&key) {
+            MISSES.fetch_add(1, Ordering::Relaxed);
             return Lookup::Busy;
         }
         // Published between the lookup above and taking the lock.
         if let Some(batches) = self.store.lock().get(&key) {
+            HITS.fetch_add(1, Ordering::Relaxed);
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Lookup::Hit(batches);
         }
         fills.insert(key.clone());
+        MISSES.fetch_add(1, Ordering::Relaxed);
         self.counters.fills.fetch_add(1, Ordering::Relaxed);
         Lookup::Fill(Arc::new(Fill {
             cache: Arc::clone(self),
@@ -970,6 +995,7 @@ impl FileAggregateCache {
         };
         drop(store);
         if kept {
+            INSERTS.fetch_add(1, Ordering::Relaxed);
             self.counters.inserts.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1082,6 +1108,7 @@ impl FileAggregateCache {
                 shape,
             };
             if !fills.contains(&key) && store.insert(key, state, bytes) {
+                INSERTS.fetch_add(1, Ordering::Relaxed);
                 self.counters.carried.fetch_add(1, Ordering::Relaxed);
             }
         }

@@ -32,6 +32,8 @@ pub(crate) trait StoreKey: Clone + Eq + Hash {
     fn table(&self) -> u64;
     /// The name of the data file the entry describes.
     fn file(&self) -> &Arc<str>;
+    /// Count only entries displaced by the budget, not table drops or replacements.
+    fn record_eviction() {}
 }
 
 /// Where a store's clock starts. Uses count up from here; an entry not used
@@ -176,6 +178,7 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
             };
             if let Some(evicted) = self.unlink(&oldest) {
                 self.bytes -= evicted.bytes;
+                K::record_eviction();
             }
         }
     }
