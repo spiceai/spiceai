@@ -102,6 +102,12 @@ fn parse_prefix_and_selection(
     url: &Url,
     extension: Option<String>,
 ) -> Result<(String, Selection), Box<dyn std::error::Error + Send + Sync>> {
+    // The Rust `regex` crate uses a finite automaton approach that guarantees
+    // linear time complexity and is immune to catastrophic backtracking (ReDoS).
+    // However, we still limit regex length to prevent resource exhaustion during
+    // compilation and to catch obviously malicious patterns.
+    const MAX_REGEX_LENGTH: usize = 100;
+
     let path = get_prefix(url)?;
     let prefix = path.to_string_lossy().to_string();
 
@@ -118,11 +124,6 @@ fn parse_prefix_and_selection(
         return Ok((prefix, Selection::All));
     };
 
-    // The Rust `regex` crate uses a finite automaton approach that guarantees
-    // linear time complexity and is immune to catastrophic backtracking (ReDoS).
-    // However, we still limit regex length to prevent resource exhaustion during
-    // compilation and to catch obviously malicious patterns.
-    const MAX_REGEX_LENGTH: usize = 100;
     let regex = format!(r"^.*\{extension}$");
     if regex.len() > MAX_REGEX_LENGTH {
         return Err(format!(
