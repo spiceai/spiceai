@@ -104,7 +104,7 @@ async fn create_azurite_container(port: u16) -> Result<(), anyhow::Error> {
         "http://127.0.0.1:{port}/{AZURITE_ACCOUNT}/{AZURITE_CONTAINER}?restype=container"
     ))
     .body(HttpRequestBody::empty())?;
-    AzureAuthorizer::new(&credential, AZURITE_ACCOUNT).authorize(&mut request);
+    AzureAuthorizer::new(&credential, AZURITE_ACCOUNT).try_authorize(&mut request)?;
 
     let client =
         ReqwestConnector::default().connect(&ClientOptions::default().with_allow_http(true))?;

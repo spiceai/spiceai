@@ -1,0 +1,78 @@
+name: restart-after-failed-first-load
+duration: 20s
+description: >
+  The first load of a dataset fails while the runtime shuts down. After a restart
+  the dataset must load, not serve the empty table as if it had.
+
+matrix:
+  # An open query keeps the runtime up long enough to see the load fail.
+  open-query: ['yes', 'no']
+
+sources:
+  src: { kind: postgres, shared: true }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: restart-after-failed-first-load
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: postgres:public.held
+      name: held
+      params: ${sources.src.params}
+
+defaults: { query-timeout: 20s }
+
+steps:
+  # Reading `items` fails and reading `held` ends when their gates open, so a
+  # slow start leaves neither done before the shutdown.
+  - source-exec:
+      src: |
+        CREATE SEQUENCE failures;
+        CREATE TABLE gates (name text PRIMARY KEY, opens timestamptz NOT NULL);
+        INSERT INTO gates VALUES ('items', 'infinity'), ('held', 'infinity');
+        CREATE FUNCTION wait_for_gate(gate text) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+          WHILE clock_timestamp() < (SELECT opens FROM gates WHERE name = gate) LOOP
+            PERFORM pg_sleep(0.05);
+          END LOOP;
+          RETURN 0;
+        END;
+        $$;
+        CREATE VIEW items AS SELECT CASE WHEN i = 400 THEN (wait_for_gate('items') + nextval('failures')::int) / (400 - i) ELSE i END AS id FROM generate_series(1, 1000) i;
+        CREATE VIEW held AS SELECT CASE WHEN i = 400 THEN wait_for_gate('held') + i ELSE i END AS id FROM generate_series(1, 800) i;
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'held'
+    expect: { rows: [['1']] }
+    eventually: 4s
+    when: { open-query: 'yes' }
+  - http: { path: /v1/sql, method: POST, body: SELECT count(*) AS n FROM held, background: held }
+    expect: { status: 200, json: [{ pointer: /0/n, equals: 800 }] }
+    when: { open-query: 'yes' }
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%\"items\"%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['1']] }
+    eventually: 4s
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%\"held\"%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['1']] }
+    eventually: 4s
+    when: { open-query: 'yes' }
+  # The load fails 5 s from now, during the shutdown, which waits for the open
+  # query for 4 s more.
+  - source-exec: { src: "UPDATE gates SET opens = clock_timestamp() + CASE name WHEN 'items' THEN INTERVAL '5 s' ELSE INTERVAL '9 s' END" }
+  - stop: {}
+  - stop-background: held
+    when: { open-query: 'yes' }
+  # The load failed, and not before the shutdown, or it would have been reported.
+  - source-query: { src: SELECT is_called FROM failures }
+    expect: { rows: [[t]] }
+    when: { open-query: 'yes' }
+  - assert-log: { count: { 'Failed to load data for dataset items': 0 } }
+  - source-exec: { src: 'CREATE OR REPLACE VIEW items AS SELECT i AS id FROM generate_series(1, 1000) i' }
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+    expect: { rows: [['1000']] }

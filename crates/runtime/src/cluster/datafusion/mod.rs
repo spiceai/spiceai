@@ -68,7 +68,6 @@ mod null_aware_anti_join {
     use arrow::array::{Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use ballista_scheduler::physical_optimizer::join_selection::JoinSelection;
-    use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
     use datafusion::common::{JoinType, NullEquality};
     use datafusion::config::ConfigOptions;
     use datafusion::execution::TaskContext;
@@ -115,20 +114,16 @@ mod null_aware_anti_join {
     /// the scheduler sees it once the planner has decorrelated it: a null-aware
     /// `LeftAnti` hash join over the two sides.
     ///
-    /// Three things about the fixture decide which part of the patch the rewrite
-    /// exercises. Which side is larger: a larger build side makes a swap look
-    /// profitable, so the rule has to decline it, while a larger probe side makes it
-    /// rebuild the join in place and carry `null_aware` across that rebuild. And the
-    /// mode it arrives in: a join that reaches the scheduler already `Partitioned` has
-    /// to be lowered to `CollectLeft` over one probe partition — partitioned null-aware
-    /// state is only ever partition-local, so the NULL one partition sees would not be
-    /// seen by the others.
+    /// Which side is larger decides which part of the patch the rewrite exercises: a
+    /// larger build side makes a swap look profitable, so the rule has to decline it,
+    /// while a larger probe side makes it rebuild the join in place and carry
+    /// `null_aware` across that rebuild.
     fn not_in_join_in_mode(
         probes: &[Option<i64>],
         values: &[Option<i64>],
         mode: PartitionMode,
         partitions: usize,
-    ) -> Arc<dyn ExecutionPlan> {
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         let on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = vec![(
             Arc::new(Column::new("probe", 0)),
             Arc::new(Column::new("value", 0)),
@@ -141,24 +136,22 @@ mod null_aware_anti_join {
         } else {
             (source("probe", probes), source("value", values))
         };
-        Arc::new(
-            HashJoinExec::try_new(
-                left,
-                right,
-                on,
-                None,
-                &JoinType::LeftAnti,
-                None,
-                mode,
-                NullEquality::NullEqualsNothing,
-                true,
-            )
-            .expect("a null-aware LeftAnti join is valid"),
-        )
+        Ok(Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::LeftAnti,
+            None,
+            mode,
+            NullEquality::NullEqualsNothing,
+            true,
+        )?))
     }
 
     fn not_in_join(probes: &[Option<i64>], values: &[Option<i64>]) -> Arc<dyn ExecutionPlan> {
         not_in_join_in_mode(probes, values, PartitionMode::CollectLeft, 1)
+            .expect("a null-aware LeftAnti join is valid")
     }
 
     fn optimized(join: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
@@ -190,8 +183,7 @@ mod null_aware_anti_join {
 
     /// A NULL among the values makes every `NOT IN` UNKNOWN, so the join selects
     /// nothing — here with the build side larger, the arrangement that makes a swap
-    /// look profitable. A swapped `RightAnti` cannot carry `null_aware` at all, so
-    /// losing that half of the patch fails the plan outright.
+    /// look profitable.
     #[tokio::test]
     async fn a_null_among_the_values_leaves_no_row_selected() {
         let plan = optimized(not_in_join(&ascending(0..512), &[None, Some(7)]));
@@ -228,69 +220,27 @@ mod null_aware_anti_join {
         assert!(!selected.contains(&7));
     }
 
-    /// A null-aware join that reaches the scheduler already `Partitioned` has to run as
-    /// one task: the null-aware build state (`probe_side_has_null`) is per-partition, so
-    /// under `Partitioned` the NULL one partition sees is invisible to the others and each
-    /// answers its own slice as if no NULL existed.
-    ///
-    /// `JoinSelection` leaves the mode of such a join alone, as `DataFusion`'s rule does.
-    /// What corrects it is Ballista's distributed planner, which lowers it to a
-    /// `CollectLeft` join over a coalesced probe side while it splits the plan into
-    /// stages. So the guard plans the join into stages the way the scheduler does for a
-    /// submitted job, and asserts on the join those stages hold: `CollectLeft`, and a
-    /// single output partition — one task, which is what makes the NULL visible to the
-    /// whole probe side.
+    /// A null-aware join has to run as one task: its build state (`probe_side_has_null`) is
+    /// per-partition, so under `Partitioned` the NULL one partition sees is invisible to the
+    /// others and each answers its own slice as if no NULL existed. `DataFusion` refuses to
+    /// build such a join, so none can reach the scheduler. How the planner lowers the
+    /// `CollectLeft` one is guarded by `build_row_joins_run_in_one_task`.
     #[test]
-    fn a_partitioned_null_aware_join_is_corrected_to_collect_left() {
-        let plan = optimized(not_in_join_in_mode(
+    fn a_partitioned_null_aware_join_cannot_be_built() {
+        let error = not_in_join_in_mode(
             &ascending(0..512),
             &[None, Some(7)],
             PartitionMode::Partitioned,
             4,
-        ));
-        let stages = DefaultDistributedPlanner::new()
-            .plan_query_stages(
-                &"null-aware-not-in".to_string().into(),
-                plan,
-                &ConfigOptions::new(),
-            )
-            .expect("the null-aware join plans into stages");
-
-        let mut joins = Vec::new();
-        let mut pending: Vec<Arc<dyn ExecutionPlan>> = stages
-            .iter()
-            .map(|stage| Arc::clone(stage) as Arc<dyn ExecutionPlan>)
-            .collect();
-        while let Some(node) = pending.pop() {
-            pending.extend(node.children().into_iter().cloned());
-            if node.downcast_ref::<HashJoinExec>().is_some() {
-                joins.push(node);
-            }
-        }
-        let [join] = joins.as_slice() else {
-            panic!(
-                "expected exactly one hash join across the stages, found {}",
-                joins.len()
-            );
-        };
-        let join_exec = join
-            .downcast_ref::<HashJoinExec>()
-            .expect("collected as a hash join");
-
-        assert_eq!(
-            *join_exec.partition_mode(),
-            PartitionMode::CollectLeft,
-            "a null-aware anti join left in Partitioned mode keeps its NULL state per-partition, \
-             so each partition answers as though no NULL existed"
+        )
+        .expect_err("a partitioned null-aware join is refused");
+        assert!(
+            error.to_string().contains(
+                "null_aware joins require PartitionMode::CollectLeft, got \
+                 PartitionMode::Partitioned"
+            ),
+            "{error}"
         );
-        assert_eq!(
-            join.properties().output_partitioning().partition_count(),
-            1,
-            "the null-aware join has to run as one task, or the partitions that do not see the \
-             NULL answer as though none existed"
-        );
-        assert_eq!(*join_exec.join_type(), JoinType::LeftAnti);
-        assert!(join_exec.null_aware);
     }
 
     /// The shape behind those results: a null-aware join is only valid as `LeftAnti`,

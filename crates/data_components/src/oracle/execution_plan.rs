@@ -65,7 +65,7 @@ pub struct OracleExecPlan {
 
 impl OracleExecPlan {
     pub fn new(
-        projections: Option<&Vec<usize>>,
+        projections: Option<&[usize]>,
         schema: &SchemaRef,
         table_reference: &TableReference,
         pool: Arc<OracleConnectionPool>,
@@ -90,7 +90,7 @@ impl OracleExecPlan {
         })
     }
 
-    fn dialect() -> CustomDialect {
+    pub(super) fn dialect() -> CustomDialect {
         CustomDialectBuilder::new()
             .with_identifier_quote_style('"')
             // Oracle's `FLOAT` is a `NUMBER`: it has no NaN or infinity, and a `BINARY_FLOAT`
@@ -504,7 +504,7 @@ fn quote_table_reference(table: &TableReference) -> String {
 
 fn project_schema_safe(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> DataFusionResult<SchemaRef> {
     let schema = match projection {
         Some(columns) => {
@@ -531,7 +531,7 @@ fn to_datafusion_err(e: super::Error) -> datafusion::error::DataFusionError {
 
 #[cfg(test)]
 mod tests {
-    use super::OracleCalls;
+    use super::{OracleCalls, OracleExecPlan};
 
     #[test]
     fn a_cancelled_query_does_not_call_oracle_again() {
@@ -558,5 +558,12 @@ mod tests {
         calls.leave();
         assert!(!calls.interrupt(|| interrupts += 1));
         assert_eq!(interrupts, 2);
+    }
+
+    #[test]
+    fn a_timestamp_literal_with_a_zone_is_cast_to_timestamp() {
+        use util::sql_string_literal::test_support::assert_zoned_timestamps_are_cast_to_timestamp;
+
+        assert_zoned_timestamps_are_cast_to_timestamp(&OracleExecPlan::dialect());
     }
 }

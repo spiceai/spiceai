@@ -1,10 +1,9 @@
-# Known failing: a comparison between a decimal column with a negative scale
+# Regression test: a comparison between a decimal column with a negative scale
 # (PostgreSQL `numeric(5, -2)`, Arrow `Decimal128(5, -2)`) and a literal,
-# evaluated by DataFusion over an acceleration, panics with "attempt to divide
-# by zero" in datafusion/expr-common/src/casts.rs, and the query fails with
-# "Query driver task ended unexpectedly". Federated, PostgreSQL evaluates the
-# filter and it answers.
-# Move this script to test/spicescript/ once it passes.
+# evaluated by DataFusion over an acceleration, used to panic with "attempt to
+# divide by zero" in datafusion/expr-common/src/casts.rs, and the query failed
+# with "Query driver task ended unexpectedly". It passes since the Arrow 60 /
+# DataFusion 56.1 upgrade. Federated, PostgreSQL evaluates the filter.
 name: negative-scale-decimal-filter
 duration: 4s
 description: >
