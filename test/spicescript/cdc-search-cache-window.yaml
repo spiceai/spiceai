@@ -11,11 +11,12 @@ description: >
   otherwise), so a search asked just after a change has published can still be
   answered from before it. That answer is not kept: the search is a HIT again
   only once no read can be given such a view. The variants run with the default
-  reuse, with a 10 s reuse, where every read asked in the first six and a half
-  seconds after the change (three seconds of searches, then three of SQL
-  through `text_search`) must be answered uncached, and with none, where a
-  search asked after the change returns the row at once and is a HIT from then
-  on.
+  reuse, with a 10 s reuse, where from the first search answered uncached
+  after the change, three seconds of searches and then three seconds of SQL
+  through `text_search`, each asked every quarter second, must all be answered
+  uncached (about the first six and a half of the ten seconds), and with none,
+  where a search asked after the change returns the row at once and is a HIT
+  from then on.
 
 variants:
   default-view: {}
@@ -97,10 +98,11 @@ steps:
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: MISS } }
     eventually: 60s
-  # With a 10 s reuse, the six seconds from here end six and a half seconds
-  # after the change, inside the ten in which the table can still answer from
-  # before it: every search and every SQL read in them is answered uncached. A
-  # HIT here would be an answer kept from before the change.
+  # With a 10 s reuse, the six seconds from here end about six and a half
+  # seconds after the change, inside the ten in which the table can still
+  # answer from before it: every search and every SQL read asked in them is
+  # answered uncached. A HIT here would be an answer kept from inside that
+  # time.
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: MISS } }
     consistently: 3s
