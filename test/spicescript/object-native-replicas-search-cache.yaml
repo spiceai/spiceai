@@ -148,3 +148,9 @@ steps:
   - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'yankeeyankee', \"Body\") ORDER BY \"DocId\"" }
     expect: { status: 200, body-contains: '[{"DocId":7}]' }
     only: b
+  # And it is cached again once no replay runs: a replay that never ended its
+  # hold on the cache would leave every read a MISS.
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'yankeeyankee', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":7}]' }
+    eventually: 30s
+    only: b
