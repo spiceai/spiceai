@@ -227,8 +227,12 @@ fn url_without_query(url: &str) -> &str {
 /// links, so it is not logged.
 fn trace_statement_response(response: &Value) {
     tracing::trace!(
-        statement_id = response.get("statement_id").and_then(Value::as_str),
-        state = response.pointer("/status/state").and_then(Value::as_str),
+        statement_id = response
+            .get("statement_id")
+            .and_then(serde_json::Value::as_str),
+        state = response
+            .pointer("/status/state")
+            .and_then(serde_json::Value::as_str),
         "Parsing Databricks JSON response"
     );
 }
