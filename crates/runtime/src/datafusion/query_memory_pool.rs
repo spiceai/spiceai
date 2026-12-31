@@ -106,8 +106,10 @@ struct PoolState {
     spillable_used: usize,
     /// Held by the merges of sorts, see [`ConsumerKind::SortMerge`].
     sort_merge_used: usize,
-    /// Ids of sorts that hold no rows, only the memory their merge handed back
-    /// after a spill, for the batch that made them spill.
+    /// Ids of sorts whose merge handed memory back after a spill, for the batch
+    /// that made them spill, until they reserve more. When that memory covers the
+    /// whole batch, the pool does not see it arrive, so the sort may reserve one
+    /// more batch before it has to spill.
     spilled_sorters: HashSet<usize>,
 }
 
