@@ -1488,8 +1488,9 @@ impl Refresher {
         }
         // Until this replay ends the index answers from before the version the
         // table already shows, so a result read through it must not be kept as one
-        // read after that version.
-        let replayed = self
+        // read after that version. Dropped, and the change recorded, however the
+        // replay ends.
+        let _replayed = self
             .caching
             .as_ref()
             .and_then(Weak::upgrade)
@@ -1501,20 +1502,14 @@ impl Refresher {
             index.replica_has_no_stream();
         }
 
-        let write_guard = Arc::clone(&self.accelerator_write_mutex).lock_owned().await;
+        let _write_guard = self.accelerator_write_mutex.lock().await;
         let start = std::time::Instant::now();
         let dataset_name = self.dataset_name.clone();
         let accelerator = Arc::clone(&self.accelerator);
         let runtime_env = self.query_runtime_env.clone().unwrap_or_else(|| {
             runtime_object_store::registry::default_runtime_env(self.io_runtime.clone())
         });
-        // An index commits and reloads its reader on a blocking thread, which an
-        // abort of this future (table shutdown) does not stop. One task owns the
-        // replay, the write lock it runs under and the cache publication, so they
-        // end together when the index work has, whatever becomes of this future.
         let replace = async move {
-            let _replayed = replayed;
-            let _write_guard = write_guard;
             super::index_rebuild::replace_indexes_from_accelerator(
                 &dataset_name,
                 &accelerator,
@@ -1523,14 +1518,16 @@ impl Refresher {
             )
             .await
         };
-        let runtime = self.cpu_runtime.clone().unwrap_or_else(Handle::current);
-        let result = runtime
-            .spawn(tracing::Instrument::instrument(
-                replace,
-                tracing::Span::current(),
+        let result = match &self.cpu_runtime {
+            // Owned so that aborting the follower (table shutdown) aborts the replay
+            // too, rather than detaching it past the write guard it runs under.
+            Some(cpu_runtime) => tokio_util::task::AbortOnDropHandle::new(cpu_runtime.spawn(
+                tracing::Instrument::instrument(replace, tracing::Span::current()),
             ))
             .await
-            .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e))));
+            .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e)))),
+            None => replace.await,
+        };
 
         match result {
             Ok(Some(rows)) => {
