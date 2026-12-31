@@ -682,7 +682,12 @@ async fn create_s3_provider(
 
     dataset.from = from;
 
-    s3.read_provider(context, &dataset).await
+    let provider = s3.read_provider(context, &dataset).await?;
+    // Catalog tables are built outside the regular dataset load path. Register
+    // their store on the query runtime as well, including on cluster executors.
+    let runtime_env = context.datafusion_session_context().runtime_env();
+    s3.register_object_stores(&dataset, &runtime_env).await?;
+    Ok(provider)
 }
 
 /// `s3://` location Glue may hand to the S3 listing connector.

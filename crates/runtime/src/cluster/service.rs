@@ -382,6 +382,7 @@ impl ClusterService for ClusterServiceImpl {
             app_json,
             ddl_statements,
             ddl_version,
+            object_store_key_version: super::OBJECT_STORE_KEY_VERSION,
         }))
     }
 
@@ -517,7 +518,10 @@ impl ClusterService for ClusterServiceImpl {
         if schedulers.is_empty() {
             schedulers.push(SchedulerInstance {
                 advertise_address: self.advertise_address.clone(),
-                labels: std::collections::HashMap::new(),
+                labels: std::collections::HashMap::from([(
+                    super::OBJECT_STORE_KEY_VERSION_LABEL.to_string(),
+                    super::OBJECT_STORE_KEY_VERSION.to_string(),
+                )]),
             });
         }
 

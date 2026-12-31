@@ -17,7 +17,7 @@ limitations under the License.
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
 use aws_sdk_credential_bridge::S3CredentialProvider;
@@ -124,6 +124,71 @@ struct S3StyleState {
 static S3_STYLE_STATE: LazyLock<Mutex<S3StyleState>> =
     LazyLock::new(|| Mutex::new(S3StyleState::default()));
 
+/// The storage scheme carried by a dataset-specific registry key.
+#[must_use]
+pub fn source_scheme(scheme: &str) -> &str {
+    match scheme.split_once("+spice-") {
+        Some((source, dataset))
+            if matches!(
+                source,
+                "s3" | "abfs" | "abfss" | "gs" | "gcs" | "ftp" | "sftp" | "smb"
+            ) && !dataset.is_empty()
+                && dataset.len().is_multiple_of(2)
+                && dataset.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            source
+        }
+        _ => scheme,
+    }
+}
+
+fn scoped_dataset_name(scheme: &str) -> Option<String> {
+    if source_scheme(scheme) == scheme {
+        return None;
+    }
+    let encoded = scheme.split_once("+spice-")?.1;
+    let bytes = encoded
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|digits| {
+            let digits = std::str::from_utf8(digits).ok()?;
+            u8::from_str_radix(digits, 16).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let parts: Vec<String> = serde_json::from_slice(&bytes).ok()?;
+    match parts.as_slice() {
+        [kind, table] | [kind, table, _, _] if kind == "bare" => Some(table.clone()),
+        [kind, schema, table] | [kind, schema, table, _, _] if kind == "partial" => {
+            Some(format!("{schema}.{table}"))
+        }
+        [kind, catalog, schema, table] | [kind, catalog, schema, table, _, _] if kind == "full" => {
+            Some(format!("{catalog}.{schema}.{table}"))
+        }
+        _ => None,
+    }
+}
+
+/// Return the same URL under another scheme, including schemes that the URL
+/// parser treats specially and cannot change through `Url::set_scheme`.
+///
+/// # Errors
+///
+/// Returns a URL parse error when the requested scheme cannot represent the URL.
+pub fn replace_scheme(url: &Url, scheme: &str) -> Result<Url, url::ParseError> {
+    Url::parse(&format!("{scheme}{}", &url.as_str()[url.scheme().len()..]))
+}
+
+/// An object-store URL safe for user-facing diagnostics.
+#[must_use]
+pub fn redacted_source_url(url: &Url) -> Url {
+    let source = source_scheme(url.scheme());
+    let mut shown = replace_scheme(url, source).unwrap_or_else(|_| url.clone());
+    shown.set_fragment(None);
+    shown.set_query(None);
+    let _ = shown.set_password(None);
+    shown
+}
+
 #[derive(Debug)]
 pub struct SpiceObjectStoreRegistry {
     inner: DefaultObjectStoreRegistry,
@@ -131,6 +196,9 @@ pub struct SpiceObjectStoreRegistry {
     /// Per-key fingerprint of the configuration that built the cached store.
     /// Key matches `DataFusion`'s private `get_url_key` (`scheme://host:port`).
     configs: DashMap<String, StoreConfig>,
+    /// Scoped S3/GCS datasets on the same bucket and settings can share a
+    /// client while keeping independent DataFusion registry keys.
+    shared_scoped_stores: DashMap<(String, [u8; 32]), Weak<dyn ObjectStore>>,
 }
 
 impl SpiceObjectStoreRegistry {
@@ -140,7 +208,30 @@ impl SpiceObjectStoreRegistry {
             inner: DefaultObjectStoreRegistry::new(),
             io_runtime,
             configs: DashMap::new(),
+            shared_scoped_stores: DashMap::new(),
         }
+    }
+
+    fn scoped_feature_store(&self, url: &Url) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
+        let source = source_scheme(url.scheme());
+        if source == url.scheme() || !matches!(source, "s3" | "gs" | "gcs") {
+            return self.get_feature_store(url);
+        }
+        let origin = format!(
+            "{source}://{}",
+            &url[url::Position::BeforeHost..url::Position::AfterPort]
+        );
+        let fingerprint = *blake3::hash(url.fragment().unwrap_or("").as_bytes()).as_bytes();
+        let pool_key = (origin, fingerprint);
+        if let Some(existing) = self.shared_scoped_stores.get(&pool_key)
+            && let Some(store) = existing.upgrade()
+        {
+            return Ok(store);
+        }
+        let store = self.get_feature_store(url)?;
+        self.shared_scoped_stores
+            .insert(pool_key, Arc::downgrade(&store));
+        Ok(store)
     }
 
     /// Registry key matching `DataFusion`'s private `get_url_key`
@@ -870,6 +961,16 @@ impl SpiceObjectStoreRegistry {
     }
 
     fn get_feature_store(&self, url: &Url) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
+        let base = source_scheme(url.scheme());
+        if base != url.scheme() {
+            let source = replace_scheme(url, base).map_err(|_| {
+                DataFusionError::Execution(format!(
+                    "Failed to resolve object storage for scheme '{}'",
+                    base
+                ))
+            })?;
+            return self.get_feature_store(&source);
+        }
         if url.as_str().starts_with(ssrf::URL_TABLE_SCHEME_PREFIX) {
             if let Some(target) = url_table::anonymous_target(url) {
                 return self.prepare_url_table_anonymous_object_store(&target);
@@ -942,12 +1043,18 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
 
         if fragment.is_empty() {
             // Bare URL: return cached entry if present; never evict a configured store.
-            // Defer `url_key` until a miss so the common cache-hit path allocates nothing.
             if let Ok(store) = self.inner.get_store(url) {
                 return Ok(store);
             }
+            if url.fragment().is_none() && source_scheme(url.scheme()) != url.scheme() {
+                let name =
+                    scoped_dataset_name(url.scheme()).unwrap_or_else(|| "unknown".to_string());
+                return Err(DataFusionError::Execution(format!(
+                    "Failed to read dataset '{name}' because this executor has not loaded its object storage settings. Restart the executor with the current Spicepod and retry. See https://spiceai.org/docs/features/distributed-query#version-compatibility"
+                )));
+            }
             let key = Self::url_key(url);
-            let store = self.get_feature_store(url)?;
+            let store = self.scoped_feature_store(url)?;
             return Ok(self.register_built_store(url, key, StoreConfig::Bare, store));
         }
 
@@ -966,7 +1073,7 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
             return Ok(store);
         }
 
-        let store = self.get_feature_store(url)?;
+        let store = self.scoped_feature_store(url)?;
         Ok(self.register_built_store(url, key, wanted, store))
     }
 
@@ -986,11 +1093,7 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
 /// The URL for an error message: without its fragment, query and password, which can hold
 /// the store's credentials.
 fn shown_url(url: &Url) -> Url {
-    let mut shown = url.clone();
-    shown.set_fragment(None);
-    shown.set_query(None);
-    let _ = shown.set_password(None);
-    shown
+    redacted_source_url(url)
 }
 
 /// True when the fragment sets `allow_http` to false, after the same form
@@ -1871,6 +1974,79 @@ mod tests {
             Arc::ptr_eq(&first, &second),
             "identical fragment must reuse the cached Arc"
         );
+    }
+
+    #[tokio::test]
+    async fn same_bucket_keeps_each_datasets_store() {
+        let registry = SpiceObjectStoreRegistry::new(Handle::current());
+        let mut first = s3_url("shared-bucket", Some(&region_fragment("us-west-2")));
+        let mut second = s3_url("shared-bucket", Some(&region_fragment("eu-central-1")));
+        first
+            .set_scheme("s3+spice-5b2262617265222c2261225d")
+            .expect("first scoped scheme");
+        second
+            .set_scheme("s3+spice-5b2262617265222c2262225d")
+            .expect("second scoped scheme");
+        let first_store = registry.get_store(&first).expect("first dataset store");
+        let second_store = registry.get_store(&second).expect("second dataset store");
+        assert!(!Arc::ptr_eq(&first_store, &second_store));
+        first.set_fragment(None);
+        second.set_fragment(None);
+        assert!(Arc::ptr_eq(
+            &first_store,
+            &registry.get_store(&first).expect("first execution store")
+        ));
+        assert!(Arc::ptr_eq(
+            &second_store,
+            &registry.get_store(&second).expect("second execution store")
+        ));
+        assert_eq!(scoped_dataset_name(first.scheme()).as_deref(), Some("a"));
+        assert_eq!(scoped_dataset_name(second.scheme()).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn scoped_url_diagnostics_hide_the_internal_key_and_credentials() {
+        let scoped = Url::parse(
+            "s3+spice-5b2262617265222c2261225d://user:password@bucket/rows/?token=secret#key=secret",
+        )
+        .expect("scoped S3 URL");
+        assert_eq!(
+            redacted_source_url(&scoped).as_str(),
+            "s3://user@bucket/rows/"
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_and_scoped_stores_can_share_a_bucket() {
+        let registry = SpiceObjectStoreRegistry::new(Handle::current());
+        let bare = s3_url("shared-bucket", None);
+        let bare_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        registry.register_store(&bare, Arc::clone(&bare_store));
+        let fragment = region_fragment("us-west-2");
+        let mut first = s3_url("shared-bucket", Some(&fragment));
+        let mut second = first.clone();
+        first
+            .set_scheme("s3+spice-5b2262617265222c2261225d")
+            .expect("first key");
+        second
+            .set_scheme("s3+spice-5b2262617265222c2262225d")
+            .expect("second key");
+        registry.get_store(&first).expect("first dataset store");
+        registry.get_store(&second).expect("second dataset store");
+        assert!(Arc::ptr_eq(
+            &bare_store,
+            &registry
+                .get_store(&bare)
+                .expect("bare store alongside scoped stores")
+        ));
+        assert!(Arc::ptr_eq(
+            &registry.get_store(&first).expect("first scoped store"),
+            &registry.get_store(&second).expect("second scoped store")
+        ));
+        assert!(!Arc::ptr_eq(
+            &bare_store,
+            &registry.get_store(&first).expect("first scoped store")
+        ));
     }
 
     #[tokio::test]

@@ -85,6 +85,10 @@ message GetAppDefinitionResponse {
     // Version of the DDL log at the time of this snapshot.
     // Used by executors to request catch-up DDL via GetDdlCatchup.
     uint64 ddl_version = 3;
+
+    // Executors must support dataset-specific object-store scan keys before
+    // accepting plans from this scheduler. Zero means an older scheduler.
+    uint32 object_store_key_version = 4;
 }
 
 // Request message for GetDdlCatchup RPC.

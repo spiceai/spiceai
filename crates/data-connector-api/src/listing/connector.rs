@@ -791,10 +791,7 @@ impl TableProvider for LocationPruningListingTable {
 
         // Ensure the query runtime uses the same object store configuration (endpoint/region)
         // as the listing table, even when we bypass listing.
-        state.runtime_env().register_object_store(
-            self.object_store_url().as_ref(),
-            Arc::clone(&self.object_store),
-        );
+        state.runtime_env().object_store(&self.table_path)?;
 
         // Metadata predicates (`_location`, `_last_modified`, `_size`) are computable from each
         // object's `ObjectMeta`, so evaluate them against the head()ed metadata and skip a file
@@ -827,8 +824,26 @@ impl TableProvider for LocationPruningListingTable {
                 continue;
             };
 
+            // Compare the source URL against this dataset's private registry
+            // key. Metadata still uses the source scheme shown to users.
+            if url.scheme()
+                != runtime_object_store::registry::source_scheme(self.table_path.get_url().scheme())
+            {
+                tracing::warn!(
+                    location = loc,
+                    "Ignoring location predicate outside table prefix/object store"
+                );
+                continue;
+            }
+            let Ok(scoped) = runtime_object_store::registry::replace_scheme(
+                &url,
+                self.table_path.get_url().scheme(),
+            ) else {
+                tracing::warn!(location = loc, "Ignoring invalid location predicate URL");
+                continue;
+            };
             // Enforce that the requested location stays within the configured object store/prefix.
-            let location_listing = match ListingTableUrl::parse(&loc) {
+            let location_listing = match ListingTableUrl::parse(scoped) {
                 Ok(l) => l,
                 Err(err) => {
                     tracing::warn!(%err, location = loc, "Ignoring location predicate outside table prefix");
@@ -2414,8 +2429,7 @@ impl<T: ListingTableConnector + Display> DataConnector for T {
             },
         )?;
 
-        let mut redacted = <ListingTableUrl as AsRef<url::Url>>::as_ref(&listing_url).clone();
-        redacted.set_fragment(None);
+        let redacted = runtime_object_store::registry::redacted_source_url(listing_url.as_ref());
         tracing::debug!(
             "Configured object storage for Dataset {} ({redacted})",
             dataset.name,
@@ -2536,7 +2550,9 @@ fn add_metadata_columns_if_required(
 
 // Returns the prefix of the table URL, e.g. for "s3://mybucket/myfolder" it returns "s3://mybucket/"
 fn get_url_prefix(table_url: &Url) -> String {
-    format!("{}/", &table_url[..url::Position::BeforePath])
+    let store = &table_url[..url::Position::BeforePath];
+    let source_scheme = runtime_object_store::registry::source_scheme(table_url.scheme());
+    format!("{source_scheme}{}/", &store[table_url.scheme().len()..])
 }
 
 fn resolve_file_compression_type(
@@ -3371,9 +3387,8 @@ fn to_listing_table_url(
     Ok(SensitiveListingTableUrl::new(sensitive_url, new_url))
 }
 
-fn sanitize_url(mut url: Url) -> Url {
-    url.set_fragment(None);
-    url
+fn sanitize_url(url: Url) -> Url {
+    runtime_object_store::registry::redacted_source_url(&url)
 }
 
 /// Wrapper struct that contains a potentially sensitive URL with fragments containing secrets,
@@ -3517,7 +3532,11 @@ mod tests {
     #[test]
     fn to_listing_table_url_names_the_same_object() {
         let dataset = DatasetSpec::new("s3://bucket/t/".to_string(), TableReference::bare("t"));
-        for original in ["s3://bucket/t/#secret", "file:///data/t/"] {
+        for original in [
+            "s3://bucket/t/#secret",
+            "s3+spice-5b2262617265222c2274225d://bucket/t/#secret",
+            "file:///data/t/",
+        ] {
             let original = Url::parse(original).expect("a valid URL");
             for name in [
                 "plain.parquet",
@@ -3540,6 +3559,10 @@ mod tests {
                     original.fragment()
                 );
                 assert_eq!(url.sanitized_url().fragment(), None);
+                assert_eq!(
+                    url.sanitized_url().scheme(),
+                    runtime_object_store::registry::source_scheme(original.scheme())
+                );
             }
         }
     }
@@ -9554,6 +9577,17 @@ mod tests {
         // table path.
         assert_eq!(
             result.metadata_cols,
+            vec![ListingMetadataColumn::Location(Some(Arc::from(
+                "s3://bucket/"
+            )))]
+        );
+
+        let scoped_url = Url::parse("s3+spice-5b2262617265222c2274657374225d://bucket/prefix/")
+            .expect("parse dataset-specific table URL");
+        let scoped_result =
+            add_metadata_columns_if_required(listing_options(), &scoped_url, &schema, &dataset);
+        assert_eq!(
+            scoped_result.metadata_cols,
             vec![ListingMetadataColumn::Location(Some(Arc::from(
                 "s3://bucket/"
             )))]

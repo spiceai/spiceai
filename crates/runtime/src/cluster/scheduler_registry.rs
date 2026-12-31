@@ -205,7 +205,10 @@ pub async fn start_scheduler_registry(
         started_at_ms: now,
         ttl_ms: DEFAULT_TTL_MS,
         build_version: env!("CARGO_PKG_VERSION").to_string(),
-        labels: HashMap::new(),
+        labels: HashMap::from([(
+            super::OBJECT_STORE_KEY_VERSION_LABEL.to_string(),
+            super::OBJECT_STORE_KEY_VERSION.to_string(),
+        )]),
     };
 
     // Initialize job executor for async SQL queries. Reuses the raw
