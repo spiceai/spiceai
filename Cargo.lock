@@ -7735,9 +7735,9 @@ checksum = "aafbece59594ed57696a1a69e8bb3ca1683fbc9cdb41d5c02726070b2cd8f19d"
 
 [[package]]
 name = "delta_kernel"
-version = "0.30.1"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54126a2c4de6be3940069183355206f82bb0567fb54432dfdf54ecea9d9b8f0c"
+checksum = "c3fbda99d749bd8aaa48051c64810dd14ea80149f127580d0fc27c85283b38c9"
 dependencies = [
  "arrow",
  "bytes",
@@ -7757,6 +7757,8 @@ dependencies = [
  "rustc_version",
  "serde",
  "serde_json",
+ "serde_stacker",
+ "stacker",
  "strum 0.28.0",
  "thiserror 2.0.18",
  "tracing",
@@ -7768,9 +7770,9 @@ dependencies = [
 
 [[package]]
 name = "delta_kernel_default_engine"
-version = "0.30.1"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e15ad6ff8c6f38d0dea9dc60afd1db822625b35e29d9df85a867e6b36f0b891f"
+checksum = "5c9e4f8e533b3233d53434ecdc1ea9cfea1264c31b57c48cc40d24cb7b9ac798"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -7790,9 +7792,9 @@ dependencies = [
 
 [[package]]
 name = "delta_kernel_derive"
-version = "0.30.1"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dfb679de985e2b329db00789c7ae99914e83d18b784d0f57e1035f4d210031b"
+checksum = "2aba6a8f498dbf9bc71492e10d22dcd0e527e7c9293d5d61d758635fbe4844ef"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -20724,6 +20726,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "serde_stacker"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4936375d50c4be7eff22293a9344f8e46f323ed2b3c243e52f89138d9bb0f4a"
+dependencies = [
+ "serde",
+ "serde_core",
+ "stacker",
 ]
 
 [[package]]
