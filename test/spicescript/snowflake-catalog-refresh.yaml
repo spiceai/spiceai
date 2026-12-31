@@ -18,7 +18,8 @@ sources:
   # Each instance logs in as a user of its own, NS, with databases of its own. The server runs the
   # SQL in /tmp/NS.sql once, when a refresh of SHOP begins, so no refresh sees half of a change. It
   # refuses to list the tables of the schemas in /tmp/NS.refuse, and the columns of the tables in
-  # /tmp/NS.denied.
+  # /tmp/NS.denied. It takes /tmp/NS.refuse.next as NS.refuse when it runs the SQL, so every refusal
+  # is of a refresh that could see the change.
   sf:
     kind: docker
     image: docker.io/library/python:3.12-slim
@@ -127,6 +128,7 @@ sources:
             db = users[user]
             if '"SHOP".INFORMATION_SCHEMA.SCHEMATA' in sql and os.path.exists(f'/tmp/{user}.sql'):
                 db.execute(open(f'/tmp/{user}.sql').read())
+                if os.path.exists(f'/tmp/{user}.refuse.next'): os.rename(f'/tmp/{user}.refuse.next', f'/tmp/{user}.refuse')
                 os.remove(f'/tmp/{user}.sql')
             if sql.startswith('ALTER SESSION SET '): return result(['status'], 1, rows=[['Statement executed successfully.']])
             if m := re.fullmatch(r'SHOW COLUMNS IN "([^"]+)"\."([^"]+)"\."([^"]+)"', sql): return show_columns(db, user, *m.groups())
@@ -237,7 +239,7 @@ steps:
   # nothing changes, and both catalogs still answer.
   - source-exec:
       sf: |
-        printf 'SHOP.OLD\nEU.SALES\n' > /tmp/${sources.sf.namespace}.refuse
+        printf 'SHOP.OLD\nEU.SALES\n' > /tmp/${sources.sf.namespace}.refuse.next
         echo 'CREATE TABLE "SHOP"."SALES"."CREATED" AS SELECT 20::BIGINT AS "ID"' > /tmp/${sources.sf.namespace}.new
         mv /tmp/${sources.sf.namespace}.new /tmp/${sources.sf.namespace}.sql
   - source-query: { sf: "ls /tmp/${sources.sf.namespace}.sql 2>/dev/null | wc -l" }
@@ -284,9 +286,9 @@ steps:
   - query: *schemas
     expect: { rows: [[shop, NEW], [shop, OTHER], [shop, SALES], [eu, EAST], [eu, SALES]] }
   - query: >
-      SELECT data_type FROM information_schema.columns
-      WHERE table_catalog = 'shop' AND table_schema = 'SALES' AND table_name = 'ORDERS' AND column_name = 'TOTAL'
-    expect: { rows: [['Decimal128(12, 2)']] }
+      SELECT table_catalog, data_type FROM information_schema.columns
+      WHERE table_catalog IN ('shop', 'eu') AND table_schema = 'SALES' AND table_name = 'ORDERS' AND column_name = 'TOTAL'
+    expect: { rows: [[shop, 'Decimal128(12, 2)']] }
   - query: SELECT "ID", "NAME", "TOTAL" FROM shop."SALES"."ORDERS"
     comparison: exact
     expect: { rows: [['1', one, '9.50'], ['4', four, '9999999999.99']] }
