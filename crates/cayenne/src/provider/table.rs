@@ -210,7 +210,7 @@ use vortex_datafusion::VortexRuntimeAccessPlanProvider;
 use vortex_datafusion::VortexWriteObserver;
 
 pub(super) static TEST_SPLIT_UNDER_LOAD: LazyLock<bool> = LazyLock::new(|| {
-    let enabled = std::env::var("SPICED_TEST_COMPACTION_SPLIT_UNDER_LOAD").as_deref() == Ok("1");
+    let enabled = std::env::var("SPICED_TEST_COMPACTION_SPLIT_UNDER_LOAD").as_deref() != Ok("0");
     if enabled {
         tracing::info!(
             "Cayenne small-file merges can split under CPU load (`SPICED_TEST_COMPACTION_SPLIT_UNDER_LOAD=1`)"

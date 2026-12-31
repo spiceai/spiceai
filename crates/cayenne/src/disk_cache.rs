@@ -72,7 +72,7 @@ pub const CLOSE_AT_SHUTDOWN: Duration = Duration::from_secs(30);
 const RECONCILE_WARN_PERIOD: Duration = Duration::from_secs(60);
 
 pub(crate) static FETCH_NEW_FILES: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("SPICED_TEST_FETCH_NEW_FILES").as_deref() == Ok("1"));
+    LazyLock::new(|| std::env::var("SPICED_TEST_FETCH_NEW_FILES").as_deref() != Ok("0"));
 
 pub(crate) fn fetch_cutoff_ms() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis())

@@ -824,7 +824,7 @@ pub async fn run(
                     .ok()
                     .and_then(|value| value.parse::<i32>().ok())
                     .filter(|value| (0..=19).contains(value))
-                    .unwrap_or(10);
+                    .unwrap_or(5);
                 let compaction_runtime = ManagedTokioRuntime::builder()
                     .with_nice(nice)
                     .with_thread_name("compaction-worker")
