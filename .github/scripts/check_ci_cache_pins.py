@@ -47,13 +47,18 @@ RUSTUP_ARCHIVE = "https://static.rust-lang.org/rustup/archive/"
 # fetch its entry that way, and every target it can ask for must be pinned: a target without
 # a pin fails the job that asks for it, on the platform that asks, and nowhere else.
 FETCHED_PINS = {
-    "mc": (".github/actions/setup-minio/action.yml", ".github/actions/upload-to-minio/action.yml"),
+    "mc": (
+        ".github/actions/setup-minio/action.yml",
+        ".github/actions/upload-to-minio/action.yml",
+        ".github/actions/queue-binaries/transfer.sh",
+    ),
     "sccache": (".github/actions/setup-sccache/action.yml",),
     "protoc": (".github/actions/install-protoc/action.yml",),
     "oracle-instantclient": (".github/actions/setup-oracle-odpi/action.yml",),
     "simba-spark-odbc": (".github/actions/setup-odbc/action.yml",),
     "athena-odbc": (".github/actions/setup-odbc/action.yml",),
     "awscli": (".github/actions/install-aws-cli/action.yml",),
+    "awscli-macos": (".github/actions/install-aws-cli/action.yml",),
     "duckdb-cli": (".github/actions/setup-spicescript/action.yml", ".github/workflows/spicescript_dispatch.yml"),
     "gh": (".github/actions/install-gh-cli/action.yml",),
     "delta-spark-jar": (".github/actions/seed-cold-start-fixture/action.yml",),
