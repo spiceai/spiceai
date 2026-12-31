@@ -74,6 +74,8 @@ sources:
                 CASE data_type WHEN 'BIGINT' THEN 38 ELSE numeric_precision END AS numeric_precision,
                 numeric_scale FROM information_schema.columns WHERE table_catalog = '{}'""",
         }
+        VIEW_COLUMNS = set('''TABLE_CATALOG TABLE_SCHEMA TABLE_NAME TABLE_TYPE SCHEMA_NAME COLUMN_NAME ORDINAL_POSITION IS_NULLABLE
+            DATA_TYPE NUMERIC_PRECISION NUMERIC_SCALE COMMENT CLUSTERING_KEY'''.split())
         users, sessions, lock = {}, {}, threading.Lock()
         with open('/tmp/sf.pem', 'w') as f: f.write(os.environ['SF_CERT'] + os.environ['SF_KEY'])
         TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -89,8 +91,8 @@ sources:
         # Snowflake tells names apart by case and reads one without quotes in upper case. DuckDB does neither.
         # https://docs.snowflake.com/en/sql-reference/identifiers-syntax
         def misread_name(db, sql):
-            stored = {name for row in db.execute("SELECT table_catalog, table_schema, table_name, column_name FROM information_schema.columns "
-                                                 "WHERE table_catalog IN ('SHOP', 'EU')").fetchall() for name in row}
+            stored = VIEW_COLUMNS | {name for row in db.execute("SELECT table_catalog, table_schema, table_name, column_name FROM information_schema.columns "
+                                                                "WHERE table_catalog IN ('SHOP', 'EU')").fetchall() for name in row}
             words = re.findall(r'"([^"]*)"|(\w+)', re.sub(r"'[^']*'", '', sql))
             return next((name for name in (quoted or bare.upper() for quoted, bare in words)
                          if name not in stored and name.lower() in {s.lower() for s in stored}), None)
