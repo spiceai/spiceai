@@ -743,6 +743,18 @@ pub async fn cayenne_refused_until_renewal(
         .any(|store| store.refused_until_renewal(error))
 }
 
+/// Whether an overwrite of `table_provider` that failed with `error` may be made again
+/// ([`AcceleratedStore::overwrite_interrupted`]).
+pub(crate) async fn cayenne_overwrite_interrupted(
+    table_provider: &Arc<dyn TableProvider>,
+    error: &DataFusionError,
+) -> bool {
+    cayenne_instances(table_provider)
+        .await
+        .iter()
+        .any(|store| store.overwrite_interrupted(error))
+}
+
 /// Every Cayenne instance `table_provider` serves from: the provider itself,
 /// each partition of a partitioned table, and what a poly or upsert-dedup
 /// wrapper writes to.

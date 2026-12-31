@@ -1,0 +1,87 @@
+name: refresh-cron-cut-off
+duration: 130s
+description: >
+  `spiced` is killed while the scheduled refresh of a dataset and of a view is
+  reading the source. The restarted instance must run both refreshes at once,
+  not at their next cron time. Restarted again, with no cron time missed since
+  they succeeded, it must not read the source at all.
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+variants:
+  local: {}
+  object:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state:
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-cron-cut-off
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_cron: '0 */2 * * * *' }
+    - from: postgres:public.items
+      name: source_items
+      params: ${sources.src.params}
+  views:
+    - name: items_view
+      sql: SELECT id, ver FROM source_items
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_cron: '0 */2 * * * *' }
+defaults: { compare-variants: false }
+steps:
+  # Each read of `items` counts itself, then waits while `gate` has a row.
+  - source-exec:
+      src:
+        - CREATE TABLE gate (closed int)
+        - CREATE TABLE marks (reads bigint)
+        - CREATE TABLE cut_off (at timestamptz)
+        - CREATE SEQUENCE reads
+        - CREATE TABLE versions (id int PRIMARY KEY, ver int NOT NULL)
+        - INSERT INTO versions SELECT g, 1 FROM generate_series(1, 1000) g
+        - CREATE FUNCTION pass_gate() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN PERFORM nextval('reads'); WHILE EXISTS (SELECT 1 FROM gate) LOOP PERFORM pg_sleep(0.1); END LOOP; RETURN 1; END $$
+        - CREATE VIEW items AS SELECT v.id, v.ver FROM (SELECT pass_gate() AS g OFFSET 0) p JOIN versions v ON p.g = 1
+  - start: {}
+  - query: &rows SELECT (SELECT sum(ver) FROM items) AS items, (SELECT sum(ver) FROM items_view) AS items_view
+    expect: { rows: [['1000', '1000']] }
+    eventually: 20s
+
+  # The next cron time starts both refreshes, and they wait at the gate.
+  - source-exec: { src: [UPDATE versions SET ver = 2, INSERT INTO gate VALUES (1)] }
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%items%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['2']] }
+    eventually: 135s
+  - source-exec: { src: "INSERT INTO cut_off SELECT date_trunc('minute', now())" }
+  - kill-spiced: {}
+  - source-exec: { src: DELETE FROM gate }
+  - start: {}
+  - query: *rows
+    expect: { rows: [['2000', '2000']] }
+    eventually: 20s
+  # Before the next cron time, which would have refreshed them too.
+  - source-query: &before_next { src: "SELECT now() < at + interval '2 minutes' AS before_next FROM cut_off" }
+    expect: { rows: [['t']] }
+
+  # Both refreshes have succeeded since the last cron time.
+  - source-exec: { src: INSERT INTO marks SELECT last_value FROM reads }
+  - restart: {}
+  - sleep: 5s
+  - source-query: { src: SELECT last_value - (SELECT reads FROM marks) FROM reads }
+    expect: { rows: [['0']] }
+  - source-query: *before_next
+    expect: { rows: [['t']] }
+  - query: *rows
+    expect: { rows: [['2000', '2000']] }

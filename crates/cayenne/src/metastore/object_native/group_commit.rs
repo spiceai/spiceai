@@ -43,7 +43,7 @@ use super::{
     publish::{Sent, send_commit},
     subject,
 };
-use crate::catalog::{CatalogError, CatalogResult};
+use crate::catalog::{CatalogError, CatalogResult, Dropped};
 use cayenne_metastore_actions::Record;
 
 /// The outcome of each buffered change, by id. Ids count up for the life of
@@ -56,8 +56,8 @@ use cayenne_metastore_actions::Record;
 pub(super) struct BufferOutcomes {
     next: u64,
     /// By first id: the id past the range's last, and `None` for committed or
-    /// `Some(message)` for changes that will never commit.
-    decided: BTreeMap<u64, (u64, Option<Arc<str>>)>,
+    /// `Some` for changes that will never commit.
+    decided: BTreeMap<u64, (u64, Option<Dropped>)>,
     /// Notified whenever an outcome is recorded.
     pub(super) changed: Arc<Notify>,
 }
@@ -84,12 +84,12 @@ impl BufferOutcomes {
         self.record(ids, None.as_ref());
     }
 
-    pub(super) fn failed(&mut self, ids: impl IntoIterator<Item = u64>, why: &str) {
-        self.record(ids, Some(&Arc::from(why)));
+    pub(super) fn failed(&mut self, ids: impl IntoIterator<Item = u64>, why: &Dropped) {
+        self.record(ids, Some(why));
     }
 
     /// The outcome recorded for `id`: `None` while it has none.
-    pub(super) fn outcome(&self, id: u64) -> Option<&Option<Arc<str>>> {
+    pub(super) fn outcome(&self, id: u64) -> Option<&Option<Dropped>> {
         self.decided
             .range(..=id)
             .next_back()
@@ -99,7 +99,7 @@ impl BufferOutcomes {
 
     /// Record `outcome` for each of `ids`. An outcome once recorded is final:
     /// an id already decided keeps its first outcome.
-    fn record(&mut self, ids: impl IntoIterator<Item = u64>, outcome: Option<&Arc<str>>) {
+    fn record(&mut self, ids: impl IntoIterator<Item = u64>, outcome: Option<&Dropped>) {
         let mut any = false;
         for id in ids {
             if self.outcome(id).is_some() {
@@ -115,8 +115,8 @@ impl BufferOutcomes {
 
     /// Insert the undecided `id`, joining the ranges on either side that end
     /// or start next to it with the same outcome.
-    fn insert(&mut self, id: u64, outcome: Option<&Arc<str>>) {
-        let same = |other: &Option<Arc<str>>| other.as_deref() == outcome.map(|why| &**why);
+    fn insert(&mut self, id: u64, outcome: Option<&Dropped>) {
+        let same = |other: &Option<Dropped>| other.as_ref() == outcome;
         let mut start = id;
         if let Some((&before, (end, kept))) = self.decided.range(..id).next_back()
             && *end == id
@@ -227,11 +227,7 @@ impl Inner {
         for id in ids {
             match self.outcomes.outcome(*id) {
                 Some(None) => {}
-                Some(Some(why)) => {
-                    return Err(CatalogError::InvalidOperationNoSource {
-                        message: why.to_string(),
-                    });
-                }
+                Some(Some(why)) => return Err(why.error()),
                 None => {
                     let buffered = self.pending.iter().any(|b| b.ids.contains(id));
                     let flying = self
@@ -301,7 +297,7 @@ impl Inner {
         // made under the lock ([`Inner::publish_record`]).
         self.unconfirmed = Some(Unconfirmed {
             scopes,
-            message: self.stop_message(Stop::Unresolved),
+            why: self.stop_message(Stop::Unresolved).into(),
             attempt: None,
         });
         self.in_flight = Some(InFlight {
@@ -344,7 +340,7 @@ impl Inner {
 
     /// A commit failed: its changes, and every change buffered after them,
     /// which this node applied on top of them, will never commit.
-    pub(super) fn fail_all(&mut self, ids: Vec<u64>, why: &str) {
+    pub(super) fn fail_all(&mut self, ids: Vec<u64>, why: &Dropped) {
         let buffered: Vec<u64> = self
             .pending
             .iter()
@@ -457,6 +453,7 @@ impl Domain {
                     } else {
                         Sent::NotSaved {
                             cause: "the commit stopped before it was sent".to_string(),
+                            source: None,
                             reopen: true,
                         }
                     }
@@ -490,9 +487,8 @@ impl Domain {
 
 #[cfg(test)]
 mod tests {
-    use super::BufferOutcomes;
+    use super::{BufferOutcomes, Dropped};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     /// The ranges answer every id as a plain map of ids to their first
     /// recorded outcome does, over seeded runs of commits and failures in
@@ -508,14 +504,14 @@ mod tests {
                 state
             };
             let mut outcomes = BufferOutcomes::default();
-            let mut oracle: BTreeMap<u64, Option<Arc<str>>> = BTreeMap::new();
+            let mut oracle: BTreeMap<u64, Option<Dropped>> = BTreeMap::new();
             for _ in 0..60 {
                 let start = next() % 50 + 1;
                 let ids: Vec<u64> = (start..start + next() % 6).collect();
-                let outcome: Option<Arc<str>> = match next() % 3 {
+                let outcome: Option<Dropped> = match next() % 3 {
                     0 => None,
-                    1 => Some(Arc::from("refused")),
-                    _ => Some(Arc::from("unknown")),
+                    1 => Some("refused".to_string().into()),
+                    _ => Some("unknown".to_string().into()),
                 };
                 for id in &ids {
                     oracle.entry(*id).or_insert_with(|| outcome.clone());

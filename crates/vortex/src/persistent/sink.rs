@@ -82,6 +82,7 @@ use crate::persistent::encode_lease::EncodeLease;
 use crate::persistent::encode_lease::ShardEncoding;
 use crate::persistent::encode_lease::ShardsEncoding;
 use crate::persistent::upload::FileUpload;
+use crate::persistent::upload::FileUploadError;
 use crate::persistent::upload::StagedObjectWrite;
 use crate::persistent::upload::StagingBudget;
 
@@ -691,10 +692,8 @@ async fn publish_concurrently(
             }
             Err(e) => {
                 if first_err.is_none() {
-                    first_err = Some(exec_datafusion_err!(
-                        "Failed to publish Vortex file '{}': {e}",
-                        file.path
-                    ));
+                    first_err =
+                        Some(FileUploadError::new("publish Vortex file", &file.path, e).into());
                 }
                 if clean_failed {
                     failed.push(file);
@@ -2799,9 +2798,7 @@ fn start_file_writer(
         let mut object_writer =
             StagedObjectWrite::new(object_store, path_for_task.clone(), writer.upload)
                 .await
-                .map_err(|e| {
-                    exec_datafusion_err!("Failed to start the upload for '{}': {e}", path_for_task)
-                })?
+                .map_err(|e| FileUploadError::new("start the upload for", &path_for_task, e))?
                 .with_staging_budget(writer.staging_budget.clone())
                 .with_bytes_written(bytes_written_for_task);
 
@@ -2829,9 +2826,7 @@ fn start_file_writer(
         let summary = write_options
             .write(&mut object_writer, stream_adapter)
             .await
-            .map_err(|e| {
-                exec_datafusion_err!("Failed to write Vortex file '{}': {e}", path_for_task)
-            })?;
+            .map_err(|e| FileUploadError::new("write Vortex file", &path_for_task, e))?;
         // Encoded: what is left is the upload's last step (the one PUT of a
         // small file, or a multipart upload's remaining parts and completion).
         // The receiver may be gone; the write is then not waiting on it.
@@ -2841,9 +2836,7 @@ fn start_file_writer(
         // write succeeds (see `publish_staged_files`).
         VortexWrite::shutdown(&mut object_writer)
             .await
-            .map_err(|e| {
-                exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
-            })?;
+            .map_err(|e| FileUploadError::new("stage Vortex file", &path_for_task, e))?;
         let digest = object_writer.digest(summary.size());
         if let Some(observer) = &observer {
             observer.file_staged(&path_for_task, summary.footer());

@@ -295,6 +295,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// succeeds if sent again once the renewal lands.
     fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool;
 
+    /// Whether an overwrite of this table that failed with `error` committed nothing and
+    /// may succeed if made again: its storage failed for a while, or the renewal of this
+    /// instance's writer lease is late.
+    fn overwrite_interrupted(&self, error: &datafusion::error::DataFusionError) -> bool;
+
     async fn takes_versioned_append(&self) -> bool;
 
     async fn prepare_scan_view_for_reads(&self);

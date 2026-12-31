@@ -48,6 +48,7 @@ runtime-search = { path = "../runtime-search" }
 runtime-status = { path = "../runtime-status" }
 runtime-table-partition = { path = "../runtime-table-partition" }
 runtime-udfs-api = { path = "../runtime-udfs-api" }
+scheduler = { path = "../scheduler" }
 search = { path = "../search", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

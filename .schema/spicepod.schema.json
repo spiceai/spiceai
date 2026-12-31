@@ -3502,7 +3502,7 @@
           "const": "always"
         },
         {
-          "description": "Keep the refresh schedule across restarts: refresh at startup only when there\nis no existing acceleration, or when `refresh_check_interval` has elapsed since\nits last refresh. The refresh runs in the background while an existing\nacceleration serves queries.",
+          "description": "Keep the refresh schedule across restarts: refresh at startup only when there\nis no existing acceleration, when `refresh_check_interval` has elapsed since its\nlast refresh, or when a `refresh_cron` time has passed since then. The refresh runs in the background while an existing\nacceleration serves queries.",
           "type": "string",
           "const": "auto"
         }

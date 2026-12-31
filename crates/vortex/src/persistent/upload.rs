@@ -89,6 +89,35 @@ enum UploadState {
     Finished,
 }
 
+/// A data file that could not be written. Its source is what failed, so a caller can
+/// tell a store that did not answer from one that refused the file.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display("{message}"))]
+pub struct FileUploadError {
+    message: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl FileUploadError {
+    pub(super) fn new(
+        action: &str,
+        path: &Path,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        let source = source.into();
+        Self {
+            message: format!("Failed to {action} '{path}': {source}"),
+            source,
+        }
+    }
+}
+
+impl From<FileUploadError> for datafusion_common::DataFusionError {
+    fn from(error: FileUploadError) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 /// A [`VortexWrite`] that uploads a file but never publishes it on its own.
 ///
 /// `shutdown` only stages the file: every byte is uploaded (a multipart

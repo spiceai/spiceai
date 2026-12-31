@@ -2374,7 +2374,7 @@ pub(crate) async fn reserve_sequences_in(
     // that may not write (a replica, or one seeded before another instance
     // wrote the dataset) refuses before it changes anything.
     if !allocator.writes.allows() {
-        return Err(CatalogError::InvalidOperationNoSource {
+        return Err(CatalogError::WriteStopped {
             message: allocator.writes.refusal_during_write(table_name),
         });
     }
@@ -15222,10 +15222,10 @@ impl CayenneTableProvider {
                         config.search_config().multipart,
                     )
                     .await
-                    .map_err(|source| Error::ObjectStore {
+                    .map_err(|source| Error::IndexNotUploaded {
                         operation: "write a full-text run",
                         table: table.to_owned(),
-                        source,
+                        source: Box::new(source),
                     })?;
                     drop(run_memory);
                     Ok::<_, Error>(StagedFullTextRun { record, files })
@@ -50653,6 +50653,13 @@ impl CayenneTableProvider {
                     &self.table_metadata.table_name,
                 )
         )
+    }
+
+    /// Whether this table may write now, or once a late lease renewal lands
+    /// ([`crate::catalog::DataWriteGate::may_write_again`]).
+    #[must_use]
+    pub fn may_write_again(&self) -> bool {
+        self.table_writes.may_write_again()
     }
 
     /// Refuse a write this table may not make now, before any of it is

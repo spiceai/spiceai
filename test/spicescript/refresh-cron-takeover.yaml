@@ -1,0 +1,87 @@
+name: refresh-cron-takeover
+duration: 140s
+description: >
+  Two instances share a state location. The one that writes is killed while the
+  scheduled refresh of a dataset and of a view is reading the source. The other
+  takes both over and must run both refreshes at once, not at their next cron
+  time.
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+variants:
+  a: {}
+  b: {}
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-cron-takeover
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_cron: '0 */4 * * * *' }
+    - from: postgres:public.items
+      name: source_items
+      params: ${sources.src.params}
+  views:
+    - name: items_view
+      sql: SELECT id, ver FROM source_items
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_cron: '0 */4 * * * *' }
+defaults: { run-variants: side-by-side, compare-variants: false }
+steps:
+  # Reading `items` waits while `gate` has a row.
+  - source-exec:
+      src:
+        - CREATE TABLE gate (closed int)
+        - CREATE TABLE cut_off (at timestamptz)
+        - CREATE TABLE versions (id int PRIMARY KEY, ver int NOT NULL)
+        - INSERT INTO versions SELECT g, 1 FROM generate_series(1, 1000) g
+        - CREATE FUNCTION pass_gate() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN WHILE EXISTS (SELECT 1 FROM gate) LOOP PERFORM pg_sleep(0.1); END LOOP; RETURN 1; END $$
+        - CREATE VIEW items AS SELECT v.id, v.ver FROM (SELECT pass_gate() AS g OFFSET 0) p JOIN versions v ON p.g = 1
+    only: a
+  - start: {}
+    only: a
+  - query: &rows SELECT (SELECT sum(ver) FROM items) AS items, (SELECT sum(ver) FROM items_view) AS items_view
+    expect: { rows: [['1000', '1000']] }
+    eventually: 20s
+    only: a
+  - start: {}
+    only: b
+  - query: *rows
+    expect: { rows: [['1000', '1000']] }
+    eventually: 60s
+    only: b
+  # The next cron time starts both refreshes on the writer, and they wait at the gate.
+  - source-exec: { src: [UPDATE versions SET ver = 2, INSERT INTO gate VALUES (1)] }
+    only: a
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%items%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['2']] }
+    eventually: 255s
+    only: a
+  - source-exec: { src: "INSERT INTO cut_off SELECT date_trunc('minute', now())" }
+    only: a
+  - kill-spiced: {}
+    only: a
+  - source-exec: { src: DELETE FROM gate }
+    only: a
+  # The lease lapses within a minute.
+  - query: *rows
+    expect: { rows: [['2000', '2000']] }
+    eventually: 120s
+    only: b
+  # Before the next cron time, which would have refreshed them too.
+  - source-query: { src: "SELECT now() < at + interval '4 minutes' AS before_next FROM cut_off" }
+    expect: { rows: [['t']] }
+    only: b

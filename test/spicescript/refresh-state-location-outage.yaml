@@ -1,0 +1,110 @@
+name: refresh-state-location-outage
+duration: 75s
+description: >
+  The state location goes away while full refreshes read their source, and is
+  still away when they write. A refresh that its storage or its late writer
+  lease stopped is made again by the same instance once the location is back:
+  for a plain dataset, a partitioned one, one with indexes, and a localpod dataset that follows
+  the first. A dataset with `refresh_retry_enabled: false` fails once and keeps
+  its old rows.
+matrix:
+  # late_lease: the refreshes write once the outage has made the lease late.
+  # upload: they write at the start of the outage, while the lease is good.
+  case: [control, late_lease, upload]
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs, latency: 1ms }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-state-location-outage
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: plain
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: postgres:public.items
+      name: parted
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, partition_by: ['bucket(3, id)'] }
+    - from: postgres:public.items
+      name: indexed
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id, indexes: { ver: enabled } }
+    - from: postgres:public.items
+      name: no_retry
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_retry_enabled: false }
+    - from: localpod:plain
+      name: child
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+defaults: { compare-variants: false }
+steps:
+  # Reading `items` waits while `gate` has a row.
+  - source-exec:
+      src:
+        - CREATE TABLE gate (closed int)
+        - CREATE TABLE versions (id int PRIMARY KEY, ver int NOT NULL)
+        - INSERT INTO versions SELECT g, 1 FROM generate_series(1, 1000) g
+        - CREATE FUNCTION pass_gate() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN WHILE EXISTS (SELECT 1 FROM gate) LOOP PERFORM pg_sleep(0.1); END LOOP; RETURN 1; END $$
+        - CREATE VIEW items AS SELECT v.id, v.ver FROM (SELECT pass_gate() AS g OFFSET 0) p JOIN versions v ON p.g = 1
+  - start: {}
+  - query: &rows >
+      SELECT (SELECT sum(ver) FROM plain) AS plain, (SELECT sum(ver) FROM parted) AS parted,
+      (SELECT sum(ver) FROM child) AS child, (SELECT sum(ver) FROM indexed) AS indexed, (SELECT sum(ver) FROM no_retry) AS no_retry
+    expect: { rows: [['1000', '1000', '1000', '1000', '1000']] }
+    eventually: 20s
+  - source-exec: { src: [UPDATE versions SET ver = 2, INSERT INTO gate VALUES (1)] }
+  - refresh: { dataset: plain, wait: false }
+  - refresh: { dataset: parted, wait: false }
+  - refresh: { dataset: indexed, wait: false }
+  - refresh: { dataset: no_retry, wait: false }
+  - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%items%' AND pid <> pg_backend_pid()" }
+    expect: { rows: [['4']] }
+    eventually: 10s
+  - source-exec: { lake: proxy-disable }
+    when: { case: [late_lease, upload] }
+  - assert-log: { contains: ["Dataset 'plain' \\(cayenne\\) could not renew its writer lease before it could lapse", "Dataset 'parted' \\(cayenne\\) could not renew its writer lease before it could lapse", "Dataset 'no_retry' \\(cayenne\\) could not renew its writer lease before it could lapse"] }
+    eventually: 60s
+    when: { case: late_lease }
+  - source-exec: { src: DELETE FROM gate }
+  - assert-log: { contains: ['Failed to refresh dataset no_retry', 'Failed to load data for dataset plain', 'Failed to load data for dataset parted', 'Failed to load data for dataset indexed'] }
+    eventually: 60s
+    when: { case: late_lease }
+  # Longer than most requests are retried for; the lease is late after about 22 s.
+  - sleep: 14s
+    when: { case: upload }
+  - source-exec: { lake: proxy-enable }
+    when: { case: [late_lease, upload] }
+  # At least one refresh failed on an upload, not on the lease. The others may
+  # have outlasted the outage.
+  - assert-log: { contains: ['Failed to load data for dataset (plain|parted|indexed) .*Error performing (PUT|GET) [^ ]*/data/'] }
+    eventually: 60s
+    when: { case: upload }
+  - query: *rows
+    expect: { rows: [['2000', '2000', '2000', '2000', '2000']] }
+    eventually: 30s
+    when: { case: control }
+  - query: *rows
+    expect: { rows: [['2000', '2000', '2000', '2000', '1000']] }
+    eventually: 60s
+    when: { case: late_lease }
+  - query: SELECT (SELECT sum(ver) FROM plain) AS plain, (SELECT sum(ver) FROM parted) AS parted, (SELECT sum(ver) FROM child) AS child, (SELECT sum(ver) FROM indexed) AS indexed
+    expect: { rows: [['2000', '2000', '2000', '2000']] }
+    eventually: 60s
+    when: { case: upload }
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, json: [{ pointer: /0/name, equals: plain }, { pointer: /0/status, equals: Ready }, { pointer: /1/name, equals: parted }, { pointer: /1/status, equals: Ready }] }
+    eventually: 20s

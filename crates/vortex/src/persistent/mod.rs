@@ -54,6 +54,7 @@ pub use sink::PartitionEncoders;
 pub use sorted_file::{SortedColumn, SortedFileOrder};
 pub use source::VortexSource;
 pub use upload::FileUpload;
+pub use upload::FileUploadError;
 pub use write_observer::VortexWriteObserver;
 
 #[cfg(test)]

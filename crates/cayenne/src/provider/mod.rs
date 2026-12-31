@@ -249,6 +249,14 @@ pub enum Error {
     #[snafu(transparent)]
     IoError { source: std::io::Error },
 
+    /// An index file of a write that has not started to commit could not be uploaded.
+    #[snafu(display("Failed to {operation} for table '{table}': {source}"))]
+    IndexNotUploaded {
+        operation: &'static str,
+        table: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// Object store operation failure (list, delete, put).
     #[snafu(display("Failed to {operation} for table '{table}': {source}"))]
     ObjectStore {

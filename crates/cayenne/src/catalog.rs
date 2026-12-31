@@ -107,6 +107,18 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// A commit that is known not to have landed, and that nothing sent can land later,
+    /// because the state location did not take it.
+    #[snafu(display("Invalid operation: {message}"))]
+    NotSaved {
+        message: String,
+        source: std::sync::Arc<object_store::Error>,
+    },
+
+    /// A write this instance's [`DataWriteGate`] stopped while it ran.
+    #[snafu(display("Invalid operation: {message}"))]
+    WriteStopped { message: String },
+
     /// A read must wait for background reconciliation of an unknown commit.
     #[snafu(display("Invalid operation: {source}"))]
     StateRecoveryPending {
@@ -727,6 +739,19 @@ impl DataWriteGate {
         )
     }
 
+    /// Whether this table may write now, or once a late lease renewal lands. `false`
+    /// once another instance writes the dataset, or this one took it over since the table
+    /// opened: only a table opened again can write then.
+    #[must_use]
+    pub fn may_write_again(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.read_only
+            && self.state.phase.load(Ordering::Acquire) != GATE_CLOSED
+            && self
+                .bound
+                .is_none_or(|bound| bound == self.state.generation.load(Ordering::Acquire))
+    }
+
     /// Whether writes stop only because the lease could have lapsed before a
     /// renewal landed: suspended, or past the deadline before the suspension.
     /// A table opened before a takeover is not: it must reload whatever lands.
@@ -1236,6 +1261,54 @@ pub(crate) async fn run_after_snapshot_check_hook(check: SnapshotCheck) {
     }
 }
 
+/// Why buffered changes will never commit, as each write that waits for them learns it.
+#[derive(Clone, Debug)]
+pub(crate) struct Dropped {
+    message: Arc<str>,
+    /// The store failure that kept the commit from landing, when that is why.
+    store_failure: Option<Arc<object_store::Error>>,
+}
+
+impl Dropped {
+    /// `error` as it was reported, with its message as `message`.
+    pub(crate) fn by(error: &CatalogError, message: &str) -> Self {
+        Self {
+            message: Arc::from(message),
+            store_failure: match error {
+                CatalogError::NotSaved { source, .. } => Some(Arc::clone(source)),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn error(&self) -> CatalogError {
+        let message = self.message.to_string();
+        match &self.store_failure {
+            Some(source) => CatalogError::NotSaved {
+                message,
+                source: Arc::clone(source),
+            },
+            None => CatalogError::InvalidOperationNoSource { message },
+        }
+    }
+}
+
+impl From<String> for Dropped {
+    fn from(message: String) -> Self {
+        Self {
+            message: message.into(),
+            store_failure: None,
+        }
+    }
+}
+
+impl PartialEq for Dropped {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+            && self.store_failure.is_some() == other.store_failure.is_some()
+    }
+}
+
 /// The changes a deferred scope buffered, as the catalogs that buffered them
 /// report on them ([`with_deferred_commits`], [`with_same_record_commits`]).
 ///
@@ -1258,7 +1331,7 @@ pub(crate) async fn run_after_snapshot_check_hook(check: SnapshotCheck) {
 #[derive(Debug, Default)]
 pub struct ScopeChanges {
     changes: parking_lot::Mutex<Vec<ScopeChange>>,
-    dropped: std::sync::OnceLock<String>,
+    dropped: std::sync::OnceLock<Dropped>,
 }
 
 #[derive(Debug)]
@@ -1270,18 +1343,16 @@ struct ScopeChange {
 
 impl ScopeChanges {
     /// Record that changes buffered for this scope were dropped by a commit
-    /// that failed with `message`. The first message is kept.
-    pub(crate) fn dropped_by(&self, message: &str) {
-        let _ = self.dropped.set(message.to_string());
+    /// that failed for `why`. The first reason is kept.
+    pub(crate) fn dropped_by(&self, why: &Dropped) {
+        let _ = self.dropped.set(why.clone());
     }
 
     /// Refuse a change or an acknowledgement point of a scope whose buffered
     /// changes were dropped, with the error of the commit that dropped them.
     pub(crate) fn ensure_kept(&self) -> CatalogResult<()> {
         match self.dropped.get() {
-            Some(message) => Err(CatalogError::InvalidOperationNoSource {
-                message: message.clone(),
-            }),
+            Some(why) => Err(why.error()),
             None => Ok(()),
         }
     }
@@ -1291,8 +1362,8 @@ impl ScopeChanges {
     fn absorb(&self, other: &Self) {
         let mut changes = std::mem::take(&mut *other.changes.lock());
         self.changes.lock().append(&mut changes);
-        if let Some(message) = other.dropped.get() {
-            self.dropped_by(message);
+        if let Some(why) = other.dropped.get() {
+            self.dropped_by(why);
         }
     }
 }

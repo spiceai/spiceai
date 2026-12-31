@@ -1109,16 +1109,11 @@ impl Runtime {
                                 .await_refresh_completion(instance.clone(), Some(completion))
                                 .await
                             {
-                                DeferredRefreshOutcome::Apply => {}
+                                // The schedule is what retries a refresh that failed.
+                                DeferredRefreshOutcome::Apply | DeferredRefreshOutcome::Failed => {}
                                 DeferredRefreshOutcome::Abandoned => {
                                     tracing::debug!(
                                         "Accelerated view '{view_name}' was removed before its initial refresh completed; not creating a refresh schedule."
-                                    );
-                                    return;
-                                }
-                                DeferredRefreshOutcome::Failed => {
-                                    tracing::debug!(
-                                        "Accelerated view '{view_name}' initial refresh failed terminally; not creating a refresh schedule."
                                     );
                                     return;
                                 }
