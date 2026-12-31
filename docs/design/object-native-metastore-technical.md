@@ -385,9 +385,12 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   id with the store time of the batch that first carried it, and drop ids
   older than the evidence horizon, which bounds their size. Past it, resolution
   reports unresolved, never rejected, so any horizon is safe. That batch is
-  immutable, so a checkpoint's bytes are a function of the log: a writer that
-  stages a checkpoint again, after one that landed without being recorded,
-  finds an equal object. Nothing is lost by an attempt that stays unresolved:
+  immutable, so a checkpoint's bytes are a function of the log and of which
+  older objects the writer's version keeps: a writer that stages a checkpoint
+  again, after one that landed without being recorded, finds an equal object.
+  If a version that keeps others left it, the writer is refused there once,
+  its commits go on, and it checkpoints at a later batch end; the collector
+  deletes the object left. Nothing is lost by an attempt that stays unresolved:
   it was never acknowledged, and a CDC position commits with its data, so a
   new owner resumes from the head and the source re-delivers the rest.
 
@@ -831,7 +834,7 @@ local directory syncs each file) never queues one write per page.
   reader makes at most `MAX_PACKS` reads of checkpoint objects, and an object is
   not kept for the sake of a few pages. Which pages are written again depends
   only on the floor's checkpoint and the new root, so every attempt at `at` on
-  the same floor writes the same bytes.
+  the same floor, by a version with this rule, writes the same bytes.
 - **Readers check everything they read.** A reader reads the floor's object,
   then each other pack it lists with one ranged read, in parallel; it checks
   each index against its digest and each page against the digest and length

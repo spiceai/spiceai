@@ -385,7 +385,7 @@ pub(super) fn plan(floor: &[FloorPack<'_>], pages: &[Wanted<'_>]) -> Result<Vec<
     if dense.len() >= MAX_PACKS {
         let stays: u64 = dense.iter().map(|&slot| kept[slot].1).sum();
         let mut written = pages.iter().map(|page| page.len).sum::<u64>() - stays;
-        dense.sort_unstable_by_key(|&slot| Reverse((kept[slot].1, floor[slot].pack.at)));
+        dense.sort_unstable_by_key(|&slot| Reverse(kept[slot].1));
         while let Some(&slot) = dense.last()
             && (dense.len() >= MAX_PACKS || kept[slot].1 <= written)
         {
@@ -768,11 +768,12 @@ mod tests {
 
     /// With `MAX_PACKS` packs on the floor, the smallest is given up, and then
     /// each no larger than what the new object already takes, whatever their
-    /// age; with one pack fewer, none is.
+    /// age; with one pack fewer, none is. A page the root repeats is written
+    /// once more and counts as written.
     #[test]
     fn plan_gives_up_the_smallest_packs() {
         // One page a pack. The new page has 5 bytes.
-        let given_up = |lens: &[usize]| -> Vec<usize> {
+        let given_up = |lens: &[usize], repeated: Option<usize>| -> Vec<usize> {
             let pages: Vec<Bytes> = lens
                 .iter()
                 .enumerate()
@@ -823,8 +824,21 @@ mod tests {
                 len: 5,
                 has_bytes: true,
             });
-            plan(&view, &wanted)
-                .expect("plan")
+            wanted.extend(repeated.map(|slot| Wanted {
+                digest: &digests[slot],
+                len: pages[slot].len() as u64,
+                has_bytes: false,
+            }));
+            let mut sources = plan(&view, &wanted).expect("plan");
+            if let Some(slot) = repeated {
+                let again = Source::Repack {
+                    slot,
+                    position: 0,
+                    reason: Repack::OrderBreak,
+                };
+                assert_eq!(sources.pop(), Some(again));
+            }
+            sources
                 .iter()
                 .filter_map(|source| match source {
                     Source::Repack { slot, reason, .. } => {
@@ -838,11 +852,16 @@ mod tests {
         let mut lens = [1_000; MAX_PACKS];
         // 7 leaves room and makes 12; 12 makes 24; 25 is larger.
         (lens[3], lens[9], lens[12]) = (12, 7, 25);
-        assert_eq!(given_up(&lens), vec![3, 9]);
+        assert_eq!(given_up(&lens, None), vec![3, 9]);
         // Nothing is no larger than 5 + 20: one leaves room.
         (lens[3], lens[9], lens[12]) = (26, 20, 27);
-        assert_eq!(given_up(&lens), vec![9]);
-        assert_eq!(given_up(&lens[1..]), Vec::<usize>::new());
+        assert_eq!(given_up(&lens, None), vec![9]);
+        assert_eq!(given_up(&lens[1..], None), Vec::<usize>::new());
+        // The repeated 20 is written beside the 5, then the pack's own.
+        assert_eq!(given_up(&lens, Some(9)), vec![3, 9, 12]);
+        // An empty page leaves room and takes none.
+        lens[5] = 0;
+        assert_eq!(given_up(&lens, None), vec![5]);
     }
 
     /// A pack is kept only while at least half its pages are used: a pack of

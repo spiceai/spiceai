@@ -272,6 +272,10 @@ struct Inner {
     since_floor: Vec<(u64, Vec<Record>)>,
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
+    /// The commit of the last checkpoint refused because its object is there
+    /// with other bytes, as another version's can be. No checkpoint is staged
+    /// there again; the next one is at a later batch end.
+    refused_checkpoint: u64,
     /// Encodes each checkpoint's pages from the pages of the last one, so only
     /// the content that changed is encoded and uploaded again; reset whenever
     /// an upload fails or the floor state is replaced.
