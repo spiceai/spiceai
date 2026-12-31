@@ -348,6 +348,10 @@ impl CatalogConnector for IcebergCatalog {
         self
     }
 
+    fn writes_unsupported(&self, catalog: &Catalog) -> Option<String> {
+        storage_location_only_reads(catalog.catalog_id.as_deref())
+    }
+
     fn parameters(&self) -> Option<&Parameters> {
         Some(&self.params)
     }
@@ -1394,6 +1398,14 @@ fn get_warehouse(url: &Url) -> Option<String> {
 
 /// Whether `url` addresses object storage or the local filesystem, rather than an
 /// Iceberg REST catalog.
+/// The [`CatalogConnector::writes_unsupported`] answer for an Iceberg catalog at
+/// `catalog_id`: a warehouse read from storage has no catalog service to commit to.
+fn storage_location_only_reads(catalog_id: Option<&str>) -> Option<String> {
+    catalog_id.is_some_and(is_storage_url).then(|| {
+        "an Iceberg catalog read from a storage location (`file://`, `s3://`, `s3a://`, `gs://` or `gcs://`) has no catalog service to commit writes to. Set `access: read`, or use an Iceberg REST catalog. See: https://spiceai.org/docs/components/catalogs/iceberg".to_string()
+    })
+}
+
 pub(crate) fn is_storage_url(url: &str) -> bool {
     ["file://", "s3://", "s3a://", "gs://", "gcs://"]
         .iter()
@@ -1472,6 +1484,30 @@ pub(crate) fn build_opendal_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_catalog_read_from_storage_refuses_writes() {
+        for location in [
+            "file:///warehouse",
+            "s3://bucket/warehouse",
+            "s3a://bucket/warehouse",
+            "gs://bucket/warehouse",
+            "gcs://bucket/warehouse",
+        ] {
+            assert_eq!(
+                storage_location_only_reads(Some(location)).as_deref(),
+                Some(
+                    "an Iceberg catalog read from a storage location (`file://`, `s3://`, `s3a://`, `gs://` or `gcs://`) has no catalog service to commit writes to. Set `access: read`, or use an Iceberg REST catalog. See: https://spiceai.org/docs/components/catalogs/iceberg"
+                ),
+                "{location}"
+            );
+        }
+        assert_eq!(
+            storage_location_only_reads(Some("http://localhost:8181/v1/namespaces/ns")),
+            None
+        );
+        assert_eq!(storage_location_only_reads(None), None);
+    }
 
     #[tokio::test]
     async fn s3_endpoint_errors_distinguish_outages_from_invalid_configuration() {

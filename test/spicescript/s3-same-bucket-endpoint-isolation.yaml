@@ -1,0 +1,98 @@
+name: s3-same-bucket-endpoint-isolation
+duration: 14s
+description: >-
+  Two S3 endpoints have the same bucket and object key but different rows.
+  Each dataset, a join, and location metadata read the configured endpoint.
+sources:
+  west: { kind: rustfs }
+  east: { kind: rustfs }
+variants:
+  local: {}
+  executor: { cluster: { executors: 1 } }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: s3-same-bucket-endpoint-isolation
+  datasets:
+    - from: s3://${sources.west.bucket}/rows/
+      name: west
+      metadata: { _location: enabled }
+      params:
+        file_format: csv
+        schema_source_path: s3://${sources.west.bucket}/rows/part-00000.csv
+        s3_endpoint: ${sources.west.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.west.key}
+        s3_secret: ${sources.west.secret}
+        allow_http: 'true'
+    - from: s3://${sources.east.bucket}/rows/
+      name: east
+      metadata: { _location: enabled }
+      params:
+        file_format: csv
+        s3_endpoint: ${sources.east.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.east.key}
+        s3_secret: ${sources.east.secret}
+        allow_http: 'true'
+steps:
+  - generate:
+      west:
+        table: rows
+        rows: 2
+        seed: 1
+        primary-key: OrderId
+        format: csv
+        columns:
+          - { name: OrderId, sequence: 1 }
+          - { name: origin, choice: [west] }
+  - generate:
+      east:
+        table: rows
+        rows: 2
+        seed: 2
+        primary-key: OrderId
+        format: csv
+        columns:
+          - { name: OrderId, sequence: 1 }
+          - { name: origin, choice: [east] }
+  - start: {}
+  - query: SELECT "OrderId", origin FROM west ORDER BY "OrderId"
+    expect: { rows: [[1, west], [2, west]] }
+  - query: SELECT "OrderId", origin FROM east ORDER BY "OrderId"
+    expect: { rows: [[1, east], [2, east]] }
+  - query: SELECT "OrderId", origin FROM east WHERE _location = 's3://${sources.east.bucket}/rows/part-00000.csv' ORDER BY "OrderId"
+    expect: { rows: [[1, east], [2, east]] }
+  - query: SELECT "OrderId", origin FROM west ORDER BY "OrderId"
+    expect: { rows: [[1, west], [2, west]] }
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql":"SELECT west.\"OrderId\" AS id, west.origin AS west_origin, east.origin AS east_origin FROM west JOIN east ON west.\"OrderId\" = east.\"OrderId\" ORDER BY id"}' }
+    expect: { status: 202 }
+    capture: { distributed_join: /query_id }
+    only: executor
+  - http: { method: GET, path: '/v1/queries/${captured.distributed_join}/results' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data_array, type: array, length: 2 }
+        - { pointer: /data_array/0/id, equals: 1 }
+        - { pointer: /data_array/0/west_origin, equals: west }
+        - { pointer: /data_array/0/east_origin, equals: east }
+        - { pointer: /data_array/1/id, equals: 2 }
+        - { pointer: /data_array/1/west_origin, equals: west }
+        - { pointer: /data_array/1/east_origin, equals: east }
+    eventually: 60s
+    only: executor
+  - query: SELECT west."OrderId", west.origin, east.origin FROM west JOIN east ON west."OrderId" = east."OrderId" ORDER BY west."OrderId"
+    expect: { rows: [[1, west, east], [2, west, east]] }
+  - query: |
+      SELECT origin, _location = 's3://${sources.west.bucket}/rows/part-00000.csv' AS matches_source FROM west
+      UNION ALL
+      SELECT origin, _location = 's3://${sources.east.bucket}/rows/part-00000.csv' AS matches_source FROM east
+      ORDER BY origin
+    expect: { rows: [[east, true], [east, true], [west, true], [west, true]] }
+  - query: SELECT "OrderId", origin FROM west WHERE _location = 's3://${sources.west.bucket}/rows/part-00000.csv' ORDER BY "OrderId"
+    expect: { rows: [[1, west], [2, west]] }
+  - query: SELECT "OrderId", origin FROM east ORDER BY "OrderId"
+    expect: { rows: [[1, east], [2, east]] }

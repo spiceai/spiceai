@@ -165,6 +165,7 @@ pub fn process_directory_entries_shallow(
     ListResult {
         common_prefixes,
         objects,
+        extensions: object_store::Extensions::default(),
     }
 }
 
@@ -410,6 +411,7 @@ where
             payload: GetResultPayload::Stream(futures::stream::empty().boxed()),
             range: 0..0,
             attributes: Attributes::default(),
+            extensions: object_store::Extensions::default(),
         });
     }
 
@@ -424,6 +426,7 @@ where
         payload: GetResultPayload::Stream(stream),
         range,
         attributes: Attributes::default(),
+        extensions: object_store::Extensions::default(),
     })
 }
 

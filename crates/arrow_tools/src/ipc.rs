@@ -469,11 +469,12 @@ fn split_into(
 /// carries them.
 ///
 /// [`ArrayData::get_slice_memory_size`](arrow::array::ArrayData::get_slice_memory_size)
-/// narrows a slice's own buffers but counts a list's whole child array, so every slice of a
-/// list column would measure as large as the column. This narrows list, large list, map and
-/// fixed-size list children to the range the slice's offsets point at, and counts only the
-/// keys of a dictionary-encoded column. Anything it cannot narrow is measured the way
-/// `get_slice_memory_size` measures it, which can only overstate the size.
+/// counts a view column's value buffers and a dictionary's values whole, so every slice of
+/// such a column would measure as large as the column. This counts only the values the
+/// slice's views reference and only the keys of a dictionary-encoded column, and narrows
+/// list, large list, map and fixed-size list children to the range the slice's offsets point
+/// at. Anything it cannot narrow is measured the way `get_slice_memory_size` measures it,
+/// which can only overstate the size.
 fn referenced_bytes(data: &arrow::array::ArrayData) -> usize {
     use arrow_schema::DataType;
 

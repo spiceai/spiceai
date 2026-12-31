@@ -660,6 +660,7 @@ async fn a_bake_input_files_row_count_comes_exact_from_its_footer() {
                     id,
                     Some(&projection),
                     &captured.narrowed_to(vec![file.clone()]),
+                    SortedScanOrdering::None,
                 )
                 .await
                 .expect("key scan");

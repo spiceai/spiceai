@@ -51,8 +51,6 @@ pub enum Error {
     EnvelopeNotFound { segment: String },
     #[snafu(display("Could not find the message header in the IMAP message"))]
     HeaderNotFound,
-    #[snafu(display("Failed to parse header: {source}"))]
-    FailedToParseHeader { source: mailparse::MailParseError },
     #[snafu(display("Failed to login. Verify the username and password, and try again. {source}"))]
     FailedToLogin { source: imap::Error },
     #[snafu(display("Failed to connect to the IMAP server: {source}"))]

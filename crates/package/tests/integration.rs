@@ -123,6 +123,7 @@ impl ObjectStore for DownloadingStore {
         let meta = result.meta.clone();
         let range = result.range.clone();
         let attributes = result.attributes.clone();
+        let extensions = result.extensions.clone();
         let data = result.bytes().await?.to_vec();
         let payload = match self.chunk_bytes {
             None => {
@@ -145,6 +146,7 @@ impl ObjectStore for DownloadingStore {
             meta,
             range,
             attributes,
+            extensions,
         })
     }
 

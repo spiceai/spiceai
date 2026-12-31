@@ -25,7 +25,10 @@ use std::{
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::datatypes::{Schema, SchemaRef},
+    arrow::{
+        datatypes::{Schema, SchemaRef},
+        record_batch::RecordBatch,
+    },
     catalog::Session,
     common::{
         DFSchemaRef, Statistics,
@@ -44,7 +47,9 @@ use datafusion::{
         ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
         InputDistributionRequirements, PhysicalExpr, ReplaceChildrenOptions, StatisticsArgs,
         StatisticsContext,
-        execution_plan::{CardinalityEffect, InvariantLevel, check_default_invariants},
+        execution_plan::{
+            CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants,
+        },
         filter_pushdown::{
             ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
         },
@@ -288,6 +293,11 @@ impl UserDefinedLogicalNodeCore for IndexTableScanNode {
     }
 }
 
+/// On a versioned refresh the sink indexes the selected rows. A scan can
+/// still compute derived columns, but must leave those external stores alone.
+#[derive(Debug)]
+pub struct DeferredIndexes(pub Vec<Arc<dyn Index + Send + Sync>>);
+
 #[derive(Debug, Default)]
 pub struct IndexTableScanExtensionPlanner {}
 
@@ -306,7 +316,7 @@ impl ExtensionPlanner for IndexTableScanExtensionPlanner {
         node: &dyn UserDefinedLogicalNode,
         logical_inputs: &[&LogicalPlan],
         physical_inputs: &[Arc<dyn ExecutionPlan>],
-        _session_state: &dyn Session,
+        session_state: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(index_table_scan_node) = node.as_any().downcast_ref::<IndexTableScanNode>() else {
@@ -327,12 +337,14 @@ impl ExtensionPlanner for IndexTableScanExtensionPlanner {
             )));
         }
 
-        let physical_input = &physical_inputs[0];
-        let exec_plan = Arc::new(IndexerExec::new(
-            Arc::clone(physical_input),
-            index_table_scan_node.indexes.clone(),
-        ));
-        Ok(Some(exec_plan))
+        let input = Arc::clone(&physical_inputs[0]);
+        let mut indexes = index_table_scan_node.indexes.clone();
+        if let Some(deferred) = session_state.config().get_extension::<DeferredIndexes>() {
+            // Keep the scan's schema check before any selection or cast,
+            // even when all index writes move downstream.
+            indexes.retain(|index| !deferred.0.iter().any(|pending| Arc::ptr_eq(index, pending)));
+        }
+        Ok(Some(Arc::new(IndexerExec::new(input, indexes))))
     }
 }
 
@@ -511,9 +523,13 @@ impl ExecutionPlan for IndexerExec {
         self.with_children(children)
     }
 
-    // Allow optimizer to push limits through to inputs
     fn supports_limit_pushdown(&self) -> bool {
         true
+    }
+
+    // Allow optimizer to push limits through to inputs
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::MoveToInput
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
@@ -533,16 +549,15 @@ impl ExecutionPlan for IndexerExec {
         context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let schema = self.input_exec.schema();
-        let advertised_schema = Arc::clone(&schema);
+        let stream = self.input_exec.execute(partition, context)?;
         let indexes = self.indexes.clone();
-        let stream = self
-            .input_exec
-            .execute(partition, Arc::clone(&context))?
+        let advertised_schema = Arc::clone(&schema);
+        let stream = stream
             .and_then(move |batch| {
                 let indexes = indexes.clone();
                 let advertised_schema = Arc::clone(&advertised_schema);
                 async move {
-                    let mut b = batch;
+                    let b = batch;
 
                     // Verify the incoming batch fields match the advertised schema.
                     // Ignore field and schema-level metadata.
@@ -563,53 +578,7 @@ impl ExecutionPlan for IndexerExec {
                         )));
                     }
 
-                    // Each index consumes the record batch and produces a new record batch with
-                    // the same schema. The indexes are executed in order, with the output of the
-                    // first index becoming the input of the second, etc.
-                    for idx in &indexes {
-                        let schema_before = b.schema();
-                        let mut out = idx.compute_index(vec![b]).await?;
-
-                        match out.len() {
-                            1 => {
-                                b = out
-                                    .pop()
-                                    .unwrap_or_else(|| unreachable!("length is checked"));
-                                if let Err(e) = arrow_tools::schema::verify_schema(
-                                    schema_before.fields(),
-                                    b.schema().fields(),
-                                ) {
-                                    let exp = schema_signature(schema_before.as_ref());
-                                    let got = schema_signature(b.schema().as_ref());
-                                    return Err(DataFusionError::Execution(format!(
-                                        "Index {} changed schema ({e}). \
-                                        Expected fields ({}): {} \
-                                        Got fields ({}): {}",
-                                        idx.name(),
-                                        schema_before.fields().len(),
-                                        exp,
-                                        b.schema().fields().len(),
-                                        got,
-                                    )));
-                                }
-                            }
-                            0 => {
-                                return Err(DataFusionError::Execution(format!(
-                                    "Index {} produced no record batch",
-                                    idx.name()
-                                )));
-                            }
-                            _ => {
-                                return Err(DataFusionError::Execution(format!(
-                                    "Index {} produced {} record batches; expected 1",
-                                    idx.name(),
-                                    out.len()
-                                )));
-                            }
-                        }
-                    }
-
-                    Ok(b)
+                    index_batch(&indexes, b).await
                 }
             })
             .boxed();
@@ -682,6 +651,108 @@ impl ExecutionPlan for IndexerExec {
     fn with_new_state(&self, _state: Arc<dyn Any + Send + Sync>) -> Option<Arc<dyn ExecutionPlan>> {
         None
     }
+}
+
+impl DeferredIndexes {
+    /// Index selected versions in order. A zero-row selection still reaches
+    /// the sink, but cannot supply columns omitted by a projected refresh.
+    #[must_use]
+    pub fn index_selected(
+        self: Arc<Self>,
+        input: SendableRecordBatchStream,
+    ) -> SendableRecordBatchStream {
+        let schema = input.schema();
+        let stream = input.and_then(move |batch| {
+            let indexes = Arc::clone(&self);
+            async move {
+                if batch.num_rows() == 0 {
+                    return Ok(batch);
+                }
+                index_batch(&indexes.0, batch).await
+            }
+        });
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+
+    /// Only a complete document can restore a missing index entry. A
+    /// projected re-read may match the stored key and time while omitting
+    /// the very columns whose terms we would replace.
+    #[must_use]
+    pub fn for_replay(&self, schema: &Schema) -> Option<Arc<Self>> {
+        let indexes: Vec<_> = self
+            .0
+            .iter()
+            .filter(|index| {
+                index
+                    .required_columns()
+                    .iter()
+                    .all(|name| schema.index_of(name).is_ok())
+            })
+            .cloned()
+            .collect();
+        (!indexes.is_empty()).then(|| Arc::new(Self(indexes)))
+    }
+
+    /// Reapply stored rows to external indexes without writing them again.
+    ///
+    /// # Errors
+    ///
+    /// Returns any index computation or schema error to the refresh.
+    pub async fn replay(&self, batch: RecordBatch) -> Result<()> {
+        index_batch(&self.0, batch).await.map(|_| ())
+    }
+}
+
+async fn index_batch(
+    indexes: &[Arc<dyn Index + Send + Sync>],
+    mut b: RecordBatch,
+) -> Result<RecordBatch> {
+    // Each index consumes the record batch and produces a new record batch with
+    // the same schema. The indexes are executed in order, with the output of the
+    // first index becoming the input of the second, etc.
+    for idx in indexes {
+        let schema_before = b.schema();
+        let mut out = idx.compute_index(vec![b]).await?;
+
+        match out.len() {
+            1 => {
+                b = out
+                    .pop()
+                    .unwrap_or_else(|| unreachable!("length is checked"));
+                if let Err(e) =
+                    arrow_tools::schema::verify_schema(schema_before.fields(), b.schema().fields())
+                {
+                    let exp = schema_signature(schema_before.as_ref());
+                    let got = schema_signature(b.schema().as_ref());
+                    return Err(DataFusionError::Execution(format!(
+                        "Index {} changed schema ({e}). \
+                        Expected fields ({}): {} \
+                        Got fields ({}): {}",
+                        idx.name(),
+                        schema_before.fields().len(),
+                        exp,
+                        b.schema().fields().len(),
+                        got,
+                    )));
+                }
+            }
+            0 => {
+                return Err(DataFusionError::Execution(format!(
+                    "Index {} produced no record batch",
+                    idx.name()
+                )));
+            }
+            _ => {
+                return Err(DataFusionError::Execution(format!(
+                    "Index {} produced {} record batches; expected 1",
+                    idx.name(),
+                    out.len()
+                )));
+            }
+        }
+    }
+
+    Ok(b)
 }
 
 /// Returns a human-readable summary of schema fields for use in error messages.

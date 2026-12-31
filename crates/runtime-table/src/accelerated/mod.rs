@@ -429,6 +429,19 @@ enum SourceRows {
     None,
 }
 
+/// Which rows of a table each node of a cluster holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ClusterRows {
+    /// Each executor holds the partitions assigned to it.
+    #[default]
+    Assigned,
+    /// Only this node's own data, such as its task history. See [`Builder::node_local`].
+    NodeLocal,
+    /// One copy every executor shares through one location. See
+    /// [`Builder::executors_share`].
+    Shared,
+}
+
 // An accelerated table consists of a federated table and a local accelerator.
 //
 // The accelerator must support inserts.
@@ -499,8 +512,10 @@ pub struct AcceleratedTable {
     /// Inverse of configured retention predicates, applied to
     /// `on_zero_results: use_source` fallback scans.
     fallback_retention_keep: Option<fallback_retention::FallbackRetentionKeep>,
-    /// See [`Builder::node_local`].
-    node_local: bool,
+    /// Which rows of the table each node of a cluster holds.
+    cluster_rows: ClusterRows,
+    /// Whether the table accelerates a dataset or a view.
+    kind: ComponentKind,
     /// See [`Builder::groups_appends_by`].
     append_grouping: Option<Arc<AppendGrouping>>,
     /// See [`Builder::orders_concurrent_direct_writes`].
@@ -936,7 +951,7 @@ pub struct Builder {
     fallback_retention_keep: Option<fallback_retention::FallbackRetentionKeep>,
     /// Where an append refresh keeps the source snapshot it last loaded.
     append_cursor_store: Option<refresh_task::append_cursor::AppendCursorStore>,
-    node_local: bool,
+    cluster_rows: ClusterRows,
     append_grouping: Option<Arc<AppendGrouping>>,
     concurrent_direct_writes: bool,
     source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -1011,7 +1026,7 @@ impl Builder {
             data_update_publisher: None,
             fallback_retention_keep: None,
             append_cursor_store: None,
-            node_local: false,
+            cluster_rows: ClusterRows::Assigned,
             append_grouping: None,
             concurrent_direct_writes: false,
             source_contract: None,
@@ -1167,7 +1182,17 @@ impl Builder {
     /// Marks the table as holding only this node's own data, such as its task history.
     /// A cluster scheduler reads such a table itself; executors do not have its rows.
     pub fn node_local(&mut self) -> &mut Self {
-        self.node_local = true;
+        self.cluster_rows = ClusterRows::NodeLocal;
+        self
+    }
+
+    /// Marks the acceleration as one a cluster's executors share through one
+    /// location (`DataAccelerator::executors_share`): each executor serves any
+    /// of its partitions from the shared copy, so a scheduler reads each
+    /// partition with a filter for it, and an executor's assigned partitions
+    /// only route reads to it rather than decide what it loads.
+    pub fn executors_share(&mut self) -> &mut Self {
+        self.cluster_rows = ClusterRows::Shared;
         self
     }
 
@@ -2123,7 +2148,8 @@ impl Builder {
             cluster_role: self.cluster_role,
             user_facing_schema: self.user_facing_schema,
             fallback_retention_keep,
-            node_local: self.node_local,
+            cluster_rows: self.cluster_rows,
+            kind,
             append_grouping: self.append_grouping,
             concurrent_direct_writes: self.concurrent_direct_writes,
             source_contract: self.source_contract,
@@ -2208,7 +2234,21 @@ impl AcceleratedTable {
     /// Whether the table holds only this node's own data. See [`Builder::node_local`].
     #[must_use]
     pub fn is_node_local(&self) -> bool {
-        self.node_local
+        self.cluster_rows == ClusterRows::NodeLocal
+    }
+
+    /// Whether a cluster's executors share this acceleration. See
+    /// [`Builder::executors_share`].
+    #[must_use]
+    pub fn executors_share(&self) -> bool {
+        self.cluster_rows == ClusterRows::Shared
+    }
+
+    /// Whether the table accelerates a view rather than a dataset, so its
+    /// status is reported as the view's.
+    #[must_use]
+    pub fn serves_view(&self) -> bool {
+        self.kind == ComponentKind::View
     }
 
     /// Fence new cache work, stop producers, and drain accepted work before
@@ -2529,6 +2569,13 @@ impl AcceleratedTable {
         self.read_replica_of.as_ref()
     }
 
+    /// Whether this table takes this instance's writes to an acceleration shared through
+    /// one location, which one built as a replica never does. `None` if it is not shared.
+    #[must_use]
+    pub fn takes_shared_writes(&self) -> Option<bool> {
+        self.shared_writes.as_ref().map(|writes| *writes.borrow())
+    }
+
     fn refuse_read_replica_refresh(&self) -> Result<()> {
         if let Some(recorded_address) = &self.read_replica_of {
             return Err(Error::RefreshOnReadReplica {
@@ -2687,7 +2734,7 @@ impl AcceleratedTable {
     #[must_use]
     pub fn scheduler_write_refusal(&self, operation: &str) -> Option<String> {
         (self.is_accelerator_only()
-            && !self.node_local
+            && !self.is_node_local()
             && matches!(self.cluster_role, Some(ClusterRole::Scheduler)))
         .then(|| {
             format!(
@@ -2940,7 +2987,7 @@ impl AcceleratedTable {
         &self,
         _below: &Arc<dyn TableProvider>,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -3063,7 +3110,7 @@ impl AcceleratedTable {
             projection.map(|projection| {
                 let schema = self.accelerator.schema();
                 let mut extended = extend_projection_for_caching(Some(projection), &schema)
-                    .unwrap_or_else(|| projection.clone());
+                    .unwrap_or_else(|| projection.to_vec());
                 let required: std::collections::HashSet<_> = filters_to_reapply
                     .iter()
                     .flat_map(Expr::column_refs)
@@ -3079,7 +3126,7 @@ impl AcceleratedTable {
         } else {
             None
         };
-        let scan_projection = extended_projection.as_ref().or(projection);
+        let scan_projection = extended_projection.as_deref().or(projection);
         let input = if matches!(
             (is_caching_mode, &self.zero_results_action),
             (false, ZeroResultsAction::ReturnEmpty)
@@ -3178,7 +3225,7 @@ impl AcceleratedTable {
                     self.io_runtime.clone(),
                     restriction,
                     filters.to_vec(),
-                    projection.cloned(),
+                    projection.map(<[usize]>::to_vec),
                     limit,
                     Arc::clone(&self.accelerator_write_mutex),
                     Arc::clone(&self.in_flight_revalidations),
@@ -3270,7 +3317,7 @@ impl AcceleratedTable {
     /// build/probe swap flip the surviving values, so the rule's output schema
     /// no longer equals its input and the physical-optimizer schema invariant
     /// fails. See `data_components::inferred_schema`.
-    fn scan_output_schema(&self, projection: Option<&Vec<usize>>) -> SchemaRef {
+    fn scan_output_schema(&self, projection: Option<&[usize]>) -> SchemaRef {
         let full_schema = self.schema();
         let mut metadata = full_schema.metadata().clone();
         data_components::inferred_schema::strip_inferred_metadata(&mut metadata);
@@ -3306,7 +3353,7 @@ impl data_accelerator_api::AccelerationRead for AcceleratedTable {
     }
 
     fn scan_output_schema(&self, projection: &[usize]) -> SchemaRef {
-        AcceleratedTable::scan_output_schema(self, Some(&projection.to_vec()))
+        AcceleratedTable::scan_output_schema(self, Some(projection))
     }
 }
 
@@ -3478,6 +3525,27 @@ impl TableLayer for AcceleratedTable {
         AcceleratedTable::schema(self)
     }
 
+    /// The default an `INSERT` uses for a column it leaves out. In every write
+    /// mode but `AcceleratorOnly` the source stores the row, so the source's
+    /// answer comes first: it refuses a column whose default it applies itself.
+    fn get_column_default<'a>(
+        &'a self,
+        below: &'a Arc<dyn TableProvider>,
+        column: &str,
+    ) -> Option<&'a Expr> {
+        let source_default = match &self.write_mode {
+            WriteMode::AcceleratorOnly => None,
+            WriteMode::WriteThrough | WriteMode::WriteBack => self
+                .federated
+                .try_table_provider_sync_ref()
+                .and_then(|source| source.get_column_default(column)),
+            WriteMode::DualWrite {
+                federated_provider, ..
+            } => federated_provider.get_column_default(column),
+        };
+        source_default.or_else(|| below.get_column_default(column))
+    }
+
     fn supports_filters_pushdown(
         &self,
         _below: &Arc<dyn TableProvider>,
@@ -3585,12 +3653,19 @@ impl TableLayer for AcceleratedTable {
         let mut superseded = None;
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
-                // Writes go only to the accelerator: its source discards them (`sink`).
-                // The accelerator counts the rows the statement does not keep into
-                // the session it runs on; they are recorded once the write completes.
+                // Planning an INSERT (including EXPLAIN) must leave readiness to the
+                // initial refresh. Sources with no data to load start ready at registration.
+                // Attaching a counter clones the session and its function registries.
+                // A keyless append cannot supersede any rows.
                 let counting = state
                     .as_any()
                     .downcast_ref::<datafusion::execution::SessionState>()
+                    .filter(|_| {
+                        overwrite != InsertOp::Append
+                            || !data_accelerator_api::hooks::append_keeps_duplicates(
+                                self.accelerator.as_ref(),
+                            )
+                    })
                     .map(|state| {
                         let rows = Arc::new(util::session_state::SupersededRows::default());
                         superseded = Some(Arc::clone(&rows));
@@ -3600,12 +3675,9 @@ impl TableLayer for AcceleratedTable {
                     Some(counting) => counting,
                     None => state,
                 };
-                let accelerated_insert_plan = self
-                    .accelerator
+                self.accelerator
                     .insert_into(session, input, overwrite)
-                    .await?;
-                self.refresher().set_initial_load_completed(true);
-                accelerated_insert_plan
+                    .await?
             }
             WriteMode::WriteThrough => {
                 // Writes go to the federated source synchronously. The acceleration
@@ -3845,12 +3917,11 @@ impl TableLayer for AcceleratedTable {
         state: &dyn Session,
         args: ScanArgs<'a>,
     ) -> DataFusionResult<ScanResult> {
-        let projection = args.projection().map(<[usize]>::to_vec);
         let plan = self
             .scan_plan(
                 below,
                 state,
-                projection.as_ref(),
+                args.projection(),
                 args.filters().unwrap_or(&[]),
                 args.limit(),
             )
@@ -3868,7 +3939,7 @@ impl TableLayer for AcceleratedTable {
 /// `None` if both columns are already present (or `projection` is `None`,
 /// meaning the caller already wants the full schema).
 fn extend_projection_for_caching(
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     schema: &SchemaRef,
 ) -> Option<Vec<usize>> {
     let proj = projection?;
@@ -3884,7 +3955,7 @@ fn extend_projection_for_caching(
         if proj.contains(&idx) {
             continue;
         }
-        let target = extended.get_or_insert_with(|| proj.clone());
+        let target = extended.get_or_insert_with(|| proj.to_vec());
         if !target.contains(&idx) {
             target.push(idx);
         }

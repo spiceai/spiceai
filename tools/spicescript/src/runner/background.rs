@@ -250,7 +250,7 @@ impl OtlpExports {
         ensure!(
             code.is_success(),
             "export {n} refused: {code}: {}",
-            one_line(&text, 200)
+            one_line(&text, KEPT_ERROR_CHARS)
         );
         self.acked.lock().push(n);
         Ok(())
@@ -337,9 +337,20 @@ async fn post_sql(client: &reqwest::Client, endpoint: &str, sql: &str) -> Result
         .text()
         .await
         .map_err(|e| anyhow!("connection lost while reading the answer: {e:#}"))?;
-    ensure!(code.is_success(), "{code}: {}", one_line(&body, 200));
+    ensure!(
+        code.is_success(),
+        "{code}: {}",
+        one_line(&body, KEPT_ERROR_CHARS)
+    );
     Ok(body)
 }
+
+/// How much of each error is kept for `allow` and `known` to match. An error can
+/// name its cause last.
+const KEPT_ERROR_CHARS: usize = 16_384;
+
+/// How much of a background's first error its failed step shows.
+const SHOWN_ERROR_CHARS: usize = 1000;
 
 /// Where `${since}` goes in a `lag` sampler's query.
 const SINCE: &str = "\u{0}since\u{0}";
@@ -594,7 +605,7 @@ pub(super) async fn stop_background(
         stats.iterations,
         unexpected
             .first()
-            .map_or(String::new(), |(_, e)| one_line(e, 300)),
+            .map_or(String::new(), |(_, e)| one_line(e, SHOWN_ERROR_CHARS)),
         unexpected.first().map_or(String::new(), |(t, _)| at(t)),
         unexpected.last().map_or(String::new(), |(t, _)| at(t)),
     );
@@ -608,7 +619,7 @@ pub(super) async fn stop_background(
             stats.iterations,
             known_failures
                 .first()
-                .map_or(String::new(), |(_, e)| one_line(e, 300)),
+                .map_or(String::new(), |(_, e)| one_line(e, SHOWN_ERROR_CHARS)),
             known_failures.first().map_or(String::new(), |(t, _)| at(t)),
             known_failures.last().map_or(String::new(), |(t, _)| at(t)),
         );
@@ -989,6 +1000,33 @@ mod tests {
             state.lags.is_empty() && state.windows.is_empty(),
             "nothing refused is sampled"
         );
+    }
+
+    /// A refused query's error keeps its cause, however long the text before
+    /// it, so that `allow` can tell one cause from another.
+    #[tokio::test]
+    async fn a_refused_query_keeps_the_end_of_its_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let endpoint = format!("http://{}/v1/sql", listener.local_addr().expect("address"));
+        let body = format!("Failed to read {}: HTTP error: the cause", "x".repeat(2000));
+        let answer = format!(
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await.expect("read the request");
+            socket.write_all(answer.as_bytes()).await.expect("answer");
+        });
+        let error = post_sql(&reqwest::Client::new(), &endpoint, "SELECT 1")
+            .await
+            .expect_err("a 400 is an error");
+        server.await.expect("server");
+        assert_eq!(error.to_string(), format!("400 Bad Request: {body}"));
     }
 
     /// Every error is classified: an unexpected one after known ones is still

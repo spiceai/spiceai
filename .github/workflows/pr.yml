@@ -877,7 +877,7 @@ jobs:
       - name: Validate datafusion-table-providers commit
         run: bash .github/scripts/validate_table_providers_commit.sh
         env:
-          BRANCH: spiceai-55
+          BRANCH: spiceai-56
 
   # Run Rust linting
   lint-rust:
@@ -920,7 +920,7 @@ jobs:
       - name: Set up spiceio
         if: needs.check_changes.outputs.relevant_changes == 'true' && runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -928,6 +928,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -1064,7 +1065,7 @@ jobs:
       - name: Set up spiceio
         if: needs.check_changes.outputs.relevant_changes == 'true' && runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -1072,6 +1073,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: "true"
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           instance-id: ci-${{ github.run_id }}-${{ github.job }}
           machine: ${{ runner.name }}
 
@@ -1114,8 +1116,10 @@ jobs:
           CAYENNE_PROPTEST_SCALE: "0.25"
           CAYENNE_PROPTEST_OPS_SCALE: "0.25"
 
+      # Merge groups check all features in E2E's macOS smoke build.
+      # A manual run of this workflow can run independently of E2E.
       - name: Build testoperator
-        if: needs.check_changes.outputs.relevant_changes == 'true'
+        if: ${{ github.event_name == 'workflow_dispatch' && needs.check_changes.outputs.relevant_changes == 'true' }}
         env:
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
         run: cargo build -p testoperator --all-features --locked

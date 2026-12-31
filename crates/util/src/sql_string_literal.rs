@@ -23,7 +23,7 @@ use arrow::array::timezone::Tz;
 use arrow::datatypes::TimeUnit;
 use chrono::DateTime;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::logical_expr::{Expr, SortExpr};
+use datafusion::logical_expr::{Expr, Operator, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{
@@ -98,6 +98,9 @@ impl<D: Dialect> BackslashEscapedStrings<D> {
     }
 }
 
+/// A hook left at its default here would silently drop `inner`'s rendering, so
+/// `missing_trait_methods` makes that a compile failure.
+#[deny(clippy::missing_trait_methods)]
 impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
     fn string_literal_to_sql(&self, s: &str) -> Option<ast::Expr> {
         Some(backslash_escaped_string_literal(s, self.quote))
@@ -272,6 +275,25 @@ impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
         self.inner.string_concat_to_sql(lhs, rhs)
     }
 
+    fn is_datafusion(&self) -> bool {
+        self.inner.is_datafusion()
+    }
+
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        self.inner.array_function_is_equivalent(func_name, args)
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        self.inner.supports_any_over_nested_arrays()
+    }
+
+    fn binary_operator_to_sql(
+        &self,
+        op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        self.inner.binary_operator_to_sql(op)
+    }
+
     fn scalar_function_to_sql_overrides(
         &self,
         unparser: &Unparser,
@@ -369,10 +391,12 @@ pub mod test_support {
     use datafusion::logical_expr::expr::Like;
     use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, cast};
     use datafusion::prelude::{Expr, col, lit};
+    use datafusion::scalar::ScalarValue;
     use datafusion::sql::sqlparser::dialect::{
         BigQueryDialect, DatabricksDialect, Dialect as ParserDialect,
     };
     use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    use datafusion::sql::unparser::{Unparser, dialect::Dialect};
 
     /// Quotes and backslashes in the orders a string literal grammar treats
     /// differently: a lone and a doubled quote, a lone backslash, a backslash
@@ -420,6 +444,29 @@ pub mod test_support {
         "'${x}'",
         "'a\r\nb'",
     ];
+
+    /// Asserts that `dialect` casts a timestamp literal that has a time zone to `TIMESTAMP`.
+    ///
+    /// # Panics
+    ///
+    /// When it writes another type or value.
+    pub fn assert_zoned_timestamps_are_cast_to_timestamp(dialect: &dyn Dialect) {
+        for (value, text) in [
+            (
+                ScalarValue::TimestampSecond(Some(1_757_934_000), Some("+00:00".into())),
+                "CAST('2025-09-15T11:00:00+00:00' AS TIMESTAMP)",
+            ),
+            (
+                ScalarValue::TimestampMillisecond(Some(1_757_934_000_123), Some("+01:00".into())),
+                "CAST('2025-09-15T12:00:00.123+01:00' AS TIMESTAMP)",
+            ),
+        ] {
+            let sql = Unparser::new(dialect)
+                .expr_to_sql(&Expr::Literal(value, None))
+                .unwrap_or_else(|e| panic!("{text} does not unparse: {e}"));
+            assert_eq!(sql.to_string(), text);
+        }
+    }
 
     /// Asserts that `unparse` writes column `c` compared with each of
     /// [`VALUES`] as `<column> = <literal>`, and a `LIKE` that escapes with `\`
@@ -885,6 +932,17 @@ mod tests {
                 "{input} {input_type:?} {tz}"
             ))))
         }
+
+        fn timestamp_literal_cast_dtype(
+            &self,
+            time_unit: &TimeUnit,
+            tz: &Option<Arc<str>>,
+        ) -> ast::DataType {
+            ast::DataType::Custom(
+                ast::ObjectName::from(vec![ast::Ident::new(format!("{time_unit:?}"))]),
+                tz.iter().map(ToString::to_string).collect(),
+            )
+        }
     }
 
     #[test]
@@ -897,6 +955,25 @@ mod tests {
                 .timestamp_at_time_zone_to_sql_with_input_type(input, Some(&input_type), "UTC")
                 .map(|expr| expr.to_string()),
             Some(format!("'ts {:?} UTC'", Some(&input_type)))
+        );
+    }
+
+    #[test]
+    fn the_wrapper_keeps_its_dialects_timestamp_literal_type() {
+        let wrapped = BackslashEscapedStrings::new(TypedZoneDialect, QuoteEscape::Doubled);
+        let literal = Expr::Literal(
+            datafusion::common::ScalarValue::TimestampSecond(
+                Some(1_757_934_000),
+                Some("+00:00".into()),
+            ),
+            None,
+        );
+        assert_eq!(
+            Unparser::new(&wrapped)
+                .expr_to_sql(&literal)
+                .expect("unparse")
+                .to_string(),
+            "CAST('2025-09-15T11:00:00+00:00' AS Second(+00:00))"
         );
     }
 

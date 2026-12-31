@@ -175,6 +175,10 @@ mod tests {
             self
         }
 
+        fn writes_unsupported(&self, _catalog: &Catalog) -> Option<String> {
+            None
+        }
+
         fn user_token_client_id(&self) -> Option<&str> {
             self.client_id.as_deref()
         }

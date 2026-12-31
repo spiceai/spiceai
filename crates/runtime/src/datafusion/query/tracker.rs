@@ -46,6 +46,11 @@ pub(crate) struct QueryTracker {
     pub(crate) query_execution_duration_secs: Option<f32>,
     pub(crate) rows_produced: u64,
     pub(crate) results_cache_hit: Option<bool>,
+    /// Whether the statement runs an `INSERT`, `UPDATE`, `DELETE`, `MERGE` or
+    /// `TRUNCATE`, once its plan has said. See [`Self::counts_as_write`].
+    pub(crate) writes: Option<bool>,
+    /// The statement's text, when it was sent as text.
+    pub(crate) sql: Option<Arc<str>>,
     pub(crate) is_accelerated: Option<bool>,
     pub(crate) error_message: Option<String>,
     pub(crate) error_code: Option<ErrorCode>,
@@ -104,6 +109,10 @@ impl QueryTracker {
                 tags.push("cache-miss");
             }
             None => {}
+        }
+
+        if self.counts_as_write() {
+            tags.push("write");
         }
 
         if self.error_message.is_some() {
@@ -220,6 +229,21 @@ impl QueryTracker {
     pub(crate) fn results_cache_hit(mut self, cache_hit: bool) -> Self {
         self.results_cache_hit = Some(cache_hit);
         self
+    }
+
+    #[must_use]
+    pub(crate) fn writes(mut self, writes: bool) -> Self {
+        self.writes = Some(writes);
+        self
+    }
+
+    /// Whether this statement is counted as a write. The plan decides; a
+    /// statement that failed before it had one is read from its text, so a
+    /// write that cannot be planned is still a failed write.
+    fn counts_as_write(&self) -> bool {
+        self.writes.unwrap_or_else(|| {
+            self.error_message.is_some() && self.sql.as_deref().is_some_and(super::sql_runs_dml)
+        })
     }
 
     #[must_use]
@@ -356,6 +380,8 @@ mod tests {
             query_execution_duration_secs: None,
             rows_produced: 0,
             results_cache_hit: None,
+            writes: None,
+            sql: None,
             is_accelerated: None,
             error_message: None,
             error_code: None,

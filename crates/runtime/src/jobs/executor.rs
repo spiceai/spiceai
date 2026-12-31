@@ -1146,7 +1146,8 @@ impl JobExecutor {
             | Error::TableAccessDisallowed { .. }
             | Error::AcceleratedTableNotSupportedInDistributedQuery { .. }
             | Error::CayenneCatalogTableNotSupportedInDistributedQuery { .. }
-            | Error::TaskHistoryNotSupportedInDistributedQuery { .. } => {
+            | Error::TaskHistoryNotSupportedInDistributedQuery { .. }
+            | Error::VolatileCteNotSupportedInDistributedQuery { .. } => {
                 JobErrorCode::ExecutionFailed
             }
             Error::BindingParameters { .. } => JobErrorCode::ParameterBindingFailed,

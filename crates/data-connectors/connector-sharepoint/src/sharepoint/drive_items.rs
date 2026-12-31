@@ -75,6 +75,8 @@ pub(crate) struct DriveItem {
     c_tag: Option<String>,
     e_tag: String,
     folder: Option<Folder>,
+    /// Set for an item that is neither a file nor a folder, such as a OneNote notebook.
+    package: Option<serde_json::Value>,
     pub(crate) id: String,
     last_modified_by: LastModifiedBy,
 
@@ -86,8 +88,10 @@ pub(crate) struct DriveItem {
 }
 
 impl DriveItem {
-    pub(crate) fn is_folder(&self) -> bool {
-        self.folder.is_some()
+    /// Whether the item has bytes to download. A folder and a
+    /// [package](https://learn.microsoft.com/en-us/graph/api/resources/package) have none.
+    pub(crate) fn has_content(&self) -> bool {
+        self.folder.is_none() && self.package.is_none()
     }
 }
 

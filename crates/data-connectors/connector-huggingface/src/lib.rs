@@ -69,7 +69,7 @@ use huggingface_hub::{client as hub, location};
 use hub::{Commit, EntryKind, Hub, HubConfig};
 use location::DatasetLocation;
 use store::HuggingFaceStore;
-use table::{CommitCheck, HuggingFaceTable};
+use table::{CommitCheck, Glob, HuggingFaceTable};
 
 // `register_data_connector!` names `linkme` unqualified.
 use data_connector_api::linkme;
@@ -118,6 +118,25 @@ enum ColumnsError {
         file: String,
         reason: String,
     },
+
+    /// The Hub did not give the header, so nothing is known about the file's columns.
+    #[snafu(display(
+        "Failed to read the header of '{file}' of Hugging Face dataset '{repo}' at commit {commit}, so its columns cannot be checked against the dataset's: {source}"
+    ))]
+    Unavailable {
+        repo: location::RepoId,
+        commit: String,
+        file: String,
+        source: object_store::Error,
+    },
+}
+
+/// Why the header of a CSV or TSV file is not known.
+enum HeaderError {
+    /// The file could not be read.
+    Read(object_store::Error),
+    /// The file was read, and holds no header the CSV reader accepts.
+    Malformed(String),
 }
 
 static PARAMETERS: LazyLock<Vec<ParameterSpec>> = LazyLock::new(|| {
@@ -278,6 +297,13 @@ impl HuggingFace {
         memory_pool: &Arc<dyn MemoryPool>,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         let location = Self::location(dataset)?;
+        let glob = Glob::of(&location).map_err(|error| {
+            DataConnectorError::InvalidConfigurationNoSource {
+                dataconnector: CONNECTOR_NAME.to_string(),
+                connector_component: ConnectorComponent::from(dataset),
+                message: format!("Invalid glob '{}' in `from`: {error}", location.path()),
+            }
+        })?;
         // Resolving the revision first checks that the dataset exists and can be read, and
         // pins the schema to one commit.
         let commit = self
@@ -288,7 +314,7 @@ impl HuggingFace {
 
         let mut params = self.params.clone();
         if let Some(extension) = self
-            .inferred_file_extension(dataset, &location, &commit)
+            .inferred_file_extension(dataset, &location, glob.as_ref(), &commit)
             .await?
         {
             tracing::debug!(
@@ -327,7 +353,24 @@ impl HuggingFace {
                 message: unsupported_file_format_message(&self.params),
             });
         };
-        let files = selected_files(self.hub(), dataset, &location, &commit.sha, &extension).await?;
+        let files = selected_files(
+            self.hub(),
+            dataset,
+            &location,
+            glob.as_ref(),
+            &commit.sha,
+            &extension,
+        )
+        .await?;
+        if files.is_empty()
+            && let Some((_, pattern)) = location.glob()
+        {
+            return Err(DataConnectorError::ObjectStoreNoFilesAvailable {
+                dataconnector: CONNECTOR_NAME.to_string(),
+                connector_component: ConnectorComponent::from(dataset),
+                message: no_glob_match_message(&location, pattern, &commit.sha),
+            });
+        }
         // The repository API answers for a gated dataset without access; only its files refuse.
         // Reading a byte of one selected file now fails registration with the Hub's reason,
         // rather than a schema-inference failure that would be retried.
@@ -361,17 +404,25 @@ impl HuggingFace {
                     store: Arc::clone(&self.store),
                     dataset: dataset.clone(),
                     location: location.clone(),
+                    glob: glob.clone(),
                     extension: extension.to_string(),
                     options: csv.options().clone(),
                     columns: column_names(template.file_schema()),
                 };
-                check.verify(&commit.sha, &files).await.map_err(|error| {
-                    DataConnectorError::InvalidConfigurationNoSource {
-                        dataconnector: CONNECTOR_NAME.to_string(),
-                        connector_component: ConnectorComponent::from(dataset),
-                        message: error.to_string(),
-                    }
-                })?;
+                check
+                    .verify(&commit.sha, &files)
+                    .await
+                    .map_err(|error| match *error {
+                        // As when any other read of the files fails, so an outage is retried.
+                        ColumnsError::Unavailable { source, .. } => {
+                            listing.handle_object_store_error(dataset, source)
+                        }
+                        error => DataConnectorError::InvalidConfigurationNoSource {
+                            dataconnector: CONNECTOR_NAME.to_string(),
+                            connector_component: ConnectorComponent::from(dataset),
+                            message: error.to_string(),
+                        },
+                    })?;
                 Some(check.into_commit_check())
             }
             None => None,
@@ -380,6 +431,7 @@ impl HuggingFace {
             location,
             Arc::clone(&self.store),
             template,
+            glob,
             commit.sha,
             commit_check,
         )
@@ -407,6 +459,7 @@ impl HuggingFace {
         &self,
         dataset: &DatasetSpec,
         location: &DatasetLocation,
+        glob: Option<&Glob>,
         commit: &Commit,
     ) -> DataConnectorResult<Option<String>> {
         let named = |key: &str| {
@@ -421,19 +474,9 @@ impl HuggingFace {
             return Ok(None);
         }
 
-        let (folder, glob) = match location.glob() {
-            Some((folder, glob)) => (
-                folder,
-                Some(glob::Pattern::new(glob).map_err(|e| {
-                    DataConnectorError::InvalidConfigurationNoSource {
-                        dataconnector: CONNECTOR_NAME.to_string(),
-                        connector_component: ConnectorComponent::from(dataset),
-                        message: format!("Invalid glob '{glob}' in `from`: {e}"),
-                    }
-                })?),
-            ),
-            None => (location.path(), None),
-        };
+        let folder = location
+            .glob()
+            .map_or(location.path(), |(folder, _)| folder);
         let entries = self
             .hub()
             .list(location.repo(), &commit.sha, folder, true)
@@ -443,16 +486,8 @@ impl HuggingFace {
         // Extensions of the selected files, by whether they are a data format.
         let mut data_extensions = BTreeSet::new();
         let mut other_extensions = BTreeSet::new();
-        let folder_prefix = if folder.is_empty() {
-            String::new()
-        } else {
-            format!("{folder}/")
-        };
         for entry in entries.iter().filter(|entry| entry.kind == EntryKind::File) {
-            let Some(relative) = entry.path.strip_prefix(&folder_prefix) else {
-                continue;
-            };
-            if glob.as_ref().is_some_and(|glob| !glob.matches(relative)) {
+            if glob.is_some_and(|glob| !glob.matches(&entry.path)) {
                 continue;
             }
             let extension = detect_file_extension_from_path(&entry.path);
@@ -561,6 +596,25 @@ fn schema_dataset(
     dataset
 }
 
+/// The error for a glob that selects no data file. A glob without `**` stays within the folders
+/// it names, so the message says how to reach the ones below.
+fn no_glob_match_message(location: &DatasetLocation, pattern: &str, commit: &str) -> String {
+    let hint = if location.is_folder() || pattern.contains("**") {
+        String::new()
+    } else {
+        let subfolders = match location.path().rsplit_once('/') {
+            Some((folder, file)) => format!("{folder}/**/{file}"),
+            None => format!("**/{}", location.path()),
+        };
+        format!(" '*' matches within one folder; to read subfolders too, use '{subfolders}'.")
+    };
+    format!(
+        "No data files match '{}' in dataset '{}' at commit {commit}. Check the path in `from`.{hint} See: {DOCS_URL}",
+        location.path(),
+        location.repo()
+    )
+}
+
 /// The error for a `file_format` with no table reader here, such as a document format. It
 /// names `file_format` itself, never the listing suffix, which may come from `file_extension`:
 /// a secret-derived value appears only as its `${ store:key }` reference, and a value of
@@ -587,10 +641,11 @@ async fn selected_files(
     hub: &Hub,
     dataset: &DatasetSpec,
     location: &DatasetLocation,
+    glob: Option<&Glob>,
     commit: &str,
     extension: &str,
 ) -> DataConnectorResult<Vec<String>> {
-    if !location.is_folder() && location.glob().is_none() {
+    if !location.is_folder() && glob.is_none() {
         let entry = hub
             .entry(location.repo(), commit, location.path())
             .await
@@ -602,15 +657,9 @@ async fn selected_files(
             None => return Ok(Vec::new()),
         }
     }
-    let (folder, pattern) = match location.glob() {
-        Some((folder, glob)) => (folder, glob::Pattern::new(glob).ok()),
-        None => (location.path(), None),
-    };
-    let folder_prefix = if folder.is_empty() {
-        String::new()
-    } else {
-        format!("{folder}/")
-    };
+    let folder = location
+        .glob()
+        .map_or(location.path(), |(folder, _)| folder);
     let entries = hub
         .list(location.repo(), commit, folder, true)
         .await
@@ -618,16 +667,7 @@ async fn selected_files(
     let mut files: Vec<String> = entries
         .iter()
         .filter(|entry| entry.kind == EntryKind::File)
-        .filter(|entry| {
-            entry
-                .path
-                .strip_prefix(&folder_prefix)
-                .is_some_and(|relative| {
-                    pattern
-                        .as_ref()
-                        .is_none_or(|pattern| pattern.matches(relative))
-                })
-        })
+        .filter(|entry| glob.is_none_or(|glob| glob.matches(&entry.path)))
         .filter(|entry| {
             object_store::path::Path::parse(&entry.path)
                 .is_ok_and(|path| file_matches_extension(&path, extension))
@@ -737,6 +777,7 @@ struct PositionalCheck {
     store: Arc<HuggingFaceStore>,
     dataset: DatasetSpec,
     location: DatasetLocation,
+    glob: Option<Glob>,
     extension: String,
     options: CsvOptions,
     columns: Vec<String>,
@@ -767,12 +808,23 @@ impl PositionalCheck {
 
     /// Reads the header of `file` at `commit` and compares it with the dataset's columns.
     async fn verify_file(&self, commit: &str, file: &str) -> Result<(), Box<ColumnsError>> {
-        let found = self.header(commit, file).await.map_err(|reason| {
-            Box::new(ColumnsError::Unreadable {
-                repo: self.location.repo().clone(),
-                commit: commit.to_string(),
-                file: file.to_string(),
-                reason,
+        let found = self.header(commit, file).await.map_err(|error| {
+            let repo = self.location.repo().clone();
+            let commit = commit.to_string();
+            let file = file.to_string();
+            Box::new(match error {
+                HeaderError::Read(source) => ColumnsError::Unavailable {
+                    repo,
+                    commit,
+                    file,
+                    source,
+                },
+                HeaderError::Malformed(reason) => ColumnsError::Unreadable {
+                    repo,
+                    commit,
+                    file,
+                    reason,
+                },
             })
         })?;
         ensure!(
@@ -789,14 +841,14 @@ impl PositionalCheck {
     }
 
     /// The column names in the header of `file` at `commit`.
-    async fn header(&self, commit: &str, file: &str) -> Result<Vec<String>, String> {
+    async fn header(&self, commit: &str, file: &str) -> Result<Vec<String>, HeaderError> {
         let repo = self.location.repo();
         let path = object_store::path::Path::parse(format!(
             "{}/{}@{commit}/{file}",
             repo.owner(),
             repo.name()
         ))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| HeaderError::Malformed(e.to_string()))?;
         let read = self
             .store
             .get_opts(
@@ -807,17 +859,35 @@ impl PositionalCheck {
                 },
             )
             .await
-            .map_err(|e| e.to_string())?;
-        let stream = read.into_stream().map_err(DataFusionError::from).boxed();
+            .map_err(HeaderError::Read)?;
+        // A download that breaks off reaches `first_record` as a decoding error, so the
+        // download's own error is kept here.
+        let broken_off = Arc::new(Mutex::new(None));
+        let stream = read
+            .into_stream()
+            .map_err({
+                let broken_off = Arc::clone(&broken_off);
+                move |error| {
+                    let reported = DataFusionError::External(error.to_string().into());
+                    *broken_off.lock() = Some(error);
+                    reported
+                }
+            })
+            .boxed();
         let decoded = FileCompressionType::from(self.options.compression)
             .convert_stream(stream)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| HeaderError::Malformed(e.to_string()))?;
         let scanner = RecordScanner::new(
             self.options.quote,
             self.options.escape,
             self.options.terminator,
         );
-        let bytes = first_record(decoded, scanner).await?;
+        let bytes = first_record(decoded, scanner).await.map_err(|reason| {
+            match broken_off.lock().take() {
+                Some(error) => HeaderError::Read(error),
+                None => HeaderError::Malformed(reason),
+            }
+        })?;
         let mut format = datafusion::arrow::csv::reader::Format::default()
             .with_header(true)
             .with_delimiter(self.options.delimiter)
@@ -830,7 +900,7 @@ impl PositionalCheck {
         }
         let (schema, _) = format
             .infer_schema(std::io::Cursor::new(bytes), Some(0))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| HeaderError::Malformed(e.to_string()))?;
         Ok(column_names(&Arc::new(schema)))
     }
 
@@ -842,6 +912,7 @@ impl PositionalCheck {
                     check.store.hub(),
                     &check.dataset,
                     &check.location,
+                    check.glob.as_ref(),
                     &commit,
                     &check.extension,
                 )

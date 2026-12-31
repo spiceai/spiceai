@@ -14,27 +14,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::TcpStream, sync::Arc};
 
 use arrow::{
     array::RecordBatch,
     datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit},
 };
 use async_trait::async_trait;
+use chrono::{DateTime, FixedOffset};
 use datafusion::{
     catalog::{Session, TableProvider, streaming::StreamingTable},
     datasource::TableType,
-    error::Result as DataFusionResult,
+    error::{DataFusionError, Result as DataFusionResult},
     execution::{SendableRecordBatchStream, TaskContext},
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::{ExecutionPlan, stream::RecordBatchReceiverStream, streaming::PartitionStream},
 };
+use imap_proto::Address;
 use mailparse::{MailHeaderMap, dateparse, parse_content_type, parse_headers, parse_mail};
 use snafu::prelude::*;
 
 use super::{
-    EmailMessage, Error, FailedToLogoutSnafu, FailedToParseHeaderSnafu, FetchMessagesSnafu,
-    ImapTableProvider, SearchMessagesSnafu, search,
+    EmailMessage, Error, FailedToLogoutSnafu, FetchMessagesSnafu, ImapTableProvider,
+    SearchMessagesSnafu, search,
 };
 
 /// An authenticated IMAP session with the dataset's mailbox selected.
@@ -71,7 +73,8 @@ const PREFETCH_PAGES: usize = 2;
 /// The message attributes a scan asks the server for, given whether the table
 /// has a `content` column.
 ///
-/// `ENVELOPE` backs the nine header columns and is always needed. `BODY.PEEK[]`
+/// `ENVELOPE` backs the nine header columns and is always needed, and `INTERNALDATE` stands in for
+/// a `Date:` header that is missing or unreadable. `BODY.PEEK[]`
 /// is the *entire* raw message — every MIME part, attachments included — and is
 /// read only to populate `content`, so a table without that column does not ask
 /// for it: transferring a mailbox's attachments only to discard them dominates
@@ -85,9 +88,9 @@ const PREFETCH_PAGES: usize = 2;
 /// mailbox.
 fn fetch_query(fetch_content: bool) -> &'static str {
     if fetch_content {
-        "(ENVELOPE BODY.PEEK[])"
+        "(ENVELOPE INTERNALDATE BODY.PEEK[])"
     } else {
-        "(ENVELOPE)"
+        "(ENVELOPE INTERNALDATE)"
     }
 }
 
@@ -363,33 +366,73 @@ fn parse_date_millis(raw: &str) -> Result<i64, mailparse::MailParseError> {
     dateparse(raw).map(|seconds| seconds.saturating_mul(1000))
 }
 
-macro_rules! parse_addreses_from_envelope {
-    ($envelope:expr, $segment:ident) => {
-        $envelope
-            .$segment
-            .as_ref()
-            .map(|v| {
-                let mut froms = vec![];
-                for address in v {
-                    let mailbox = address.mailbox.as_ref().map(|v| decode(v));
-                    let host = address.host.as_ref().map(|v| decode(v));
-                    match (mailbox, host) {
-                        (Some(mailbox), Some(host)) => {
-                            froms.push(Some(format!("{mailbox}@{host}")));
-                        }
-                        (Some(_), None) | (None, Some(_)) => {
-                            return Err(Error::EnvelopeNotFound {
-                                segment: stringify!($segment).to_string(),
-                            });
-                        }
-                        (None, None) => {}
-                    }
-                }
+/// `raw` with every comment, which may hold others and stand between any two parts of a date
+/// (RFC 5322 §4.3), replaced by spaces.
+fn without_comments(raw: &str) -> String {
+    let (mut depth, mut escaped) = (0_usize, false);
+    raw.chars()
+        .map(|c| {
+            let in_comment = depth > 0;
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if in_comment => escaped = true,
+                '(' => depth += 1,
+                ')' if in_comment => depth -= 1,
+                _ => {}
+            }
+            if in_comment || depth > 0 { ' ' } else { c }
+        })
+        .collect()
+}
 
-                Ok(froms)
-            })
-            .transpose()?
-    };
+/// When a message was sent, in milliseconds since the Unix epoch, or `None` when neither its
+/// `Date:` header nor the server says.
+///
+/// A header that is missing or cannot be read gives way to `received`, the message's
+/// `INTERNALDATE`, as RFC 5256 §2.2 defines a sent date.
+fn sent_date_millis(
+    header: Option<&[u8]>,
+    received: impl FnOnce() -> Option<DateTime<FixedOffset>>,
+) -> Option<i64> {
+    header
+        .and_then(|raw| {
+            let raw = without_comments(&decode(raw));
+            // `dateparse` reads forms RFC 5322 does not allow, but it takes a time zone for the
+            // seconds when a header leaves those out, and returns 0 for text that holds no date.
+            DateTime::parse_from_rfc2822(raw.trim())
+                .map(|date| date.timestamp_millis())
+                .ok()
+                .or_else(|| parse_date_millis(&raw).ok().filter(|millis| *millis != 0))
+        })
+        .or_else(|| received().map(|date| date.timestamp_millis()))
+}
+
+/// The addresses of an envelope field.
+///
+/// A group such as `team: a@example.com, b@example.com;` arrives as its members between two
+/// markers with no host: the first holds the group's name, the last nothing (RFC 3501 §7.4.2).
+/// The members are returned and the markers are not, so `undisclosed-recipients:;` is an empty
+/// list. A name with no host that no end marker follows is an address of its own, such as `root`.
+fn addresses(list: &[Address<'_>]) -> Vec<Option<String>> {
+    list.iter()
+        .enumerate()
+        .filter_map(|(i, address)| {
+            let mailbox = address.mailbox.as_deref().map(decode);
+            match (mailbox, address.host.as_deref().map(decode)) {
+                (Some(mailbox), Some(host)) => Some(format!("{mailbox}@{host}")),
+                (None, Some(host)) => Some(format!("@{host}")),
+                (Some(mailbox), None) => {
+                    let starts_group = list[i + 1..]
+                        .iter()
+                        .find(|next| next.host.is_none())
+                        .is_some_and(|next| next.mailbox.is_none());
+                    (!starts_group).then_some(mailbox)
+                }
+                (None, None) => None,
+            }
+        })
+        .map(Some)
+        .collect()
 }
 
 impl ImapTableProvider {
@@ -405,19 +448,17 @@ impl ImapTableProvider {
                 segment: "envelope".to_string(),
             })?;
             let subject = envelope.subject.as_ref().map(|v| decode(v));
-            let date = parse_date_millis(&decode(envelope.date.as_ref().ok_or(
-                Error::EnvelopeNotFound {
+            let date = sent_date_millis(envelope.date.as_deref(), || message.internal_date())
+                .ok_or(Error::EnvelopeNotFound {
                     segment: "date".to_string(),
-                },
-            )?))
-            .context(FailedToParseHeaderSnafu)?;
+                })?;
             let message_id = envelope.message_id.as_ref().map(|v| decode(v));
             let in_reply_to = envelope.in_reply_to.as_ref().map(|v| decode(v));
-            let message_froms = parse_addreses_from_envelope!(envelope, from);
-            let message_tos = parse_addreses_from_envelope!(envelope, to);
-            let message_ccs = parse_addreses_from_envelope!(envelope, cc);
-            let message_blind_ccs = parse_addreses_from_envelope!(envelope, bcc);
-            let message_reply_tos = parse_addreses_from_envelope!(envelope, reply_to);
+            let message_froms = envelope.from.as_deref().map(addresses);
+            let message_tos = envelope.to.as_deref().map(addresses);
+            let message_ccs = envelope.cc.as_deref().map(addresses);
+            let message_blind_ccs = envelope.bcc.as_deref().map(addresses);
+            let message_reply_tos = envelope.reply_to.as_deref().map(addresses);
             let body = if self.fetch_content {
                 message.body().map(extract_text_body)
             } else {
@@ -455,9 +496,11 @@ struct MailboxScan {
 }
 
 impl MailboxScan {
-    /// Fetch pages until the consumer closes or the scan has returned its row limit.
+    /// Log in over `tcp` and fetch pages until the consumer closes or the scan has returned its
+    /// row limit. Blocks the calling thread.
     fn run(
         &self,
+        tcp: TcpStream,
         is_closed: impl Fn() -> bool,
         mut emit: impl FnMut(RecordBatch) -> bool,
     ) -> DataFusionResult<()> {
@@ -465,7 +508,7 @@ impl MailboxScan {
         if remaining == Some(0) || is_closed() {
             return Ok(());
         }
-        let mut session = self.provider.session.connect()?;
+        let mut session = self.provider.session.login(tcp)?;
         let uids = self.candidate_uids(&mut session)?;
 
         let chunk_len = if self.provider.fetch_content {
@@ -583,13 +626,21 @@ impl PartitionStream for MailboxScan {
         let tx = builder.tx();
         let scan = self.clone();
 
-        // The `imap` client is synchronous, so the scan runs on a blocking
-        // thread. A failed send means the stream was dropped, so it stops.
-        builder.spawn_blocking(move || {
-            scan.run(
-                || tx.is_closed(),
-                |batch| tx.blocking_send(Ok(batch)).is_ok(),
-            )
+        // The `imap` client blocks on its socket, so the scan runs on a blocking thread. A
+        // blocking thread outlives a dropped stream, but this task does not: dropping `_close`
+        // with it ends the connection the thread waits on. A failed send means the stream was
+        // dropped, so the scan stops.
+        builder.spawn(async move {
+            let (tcp, _close) = scan.provider.session.connect().await?;
+            tokio::task::spawn_blocking(move || {
+                scan.run(
+                    tcp,
+                    || tx.is_closed(),
+                    |batch| tx.blocking_send(Ok(batch)).is_ok(),
+                )
+            })
+            .await
+            .map_err(|source| DataFusionError::External(Box::new(source)))?
         });
 
         builder.build()
@@ -648,8 +699,8 @@ impl TableProvider for ImapTableProvider {
 
     /// Report the filters the mailbox can narrow with `SEARCH`.
     ///
-    /// Always `Inexact`: `SEARCH` matches on the calendar day of the `Date:`
-    /// header, so the server returns a superset of the rows the filter keeps and
+    /// Always `Inexact`: `SEARCH` matches on the calendar day a message was sent or
+    /// received, so the server returns a superset of the rows the filter keeps and
     /// `DataFusion` has to apply it exactly on top.
     fn supports_filters_pushdown(
         &self,
@@ -676,7 +727,7 @@ impl TableProvider for ImapTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -745,6 +796,78 @@ mod tests {
         // 1000x the raw seconds mailparse returns — not the seconds themselves.
         assert_eq!(millis, seconds * 1000);
         assert_eq!(millis, 1_057_056_757_000);
+    }
+
+    #[test]
+    fn a_message_without_a_readable_date_was_sent_when_it_was_received() {
+        // RFC 5256 §2.2.
+        let received = DateTime::parse_from_rfc2822("Sat, 5 Jul 2003 08:00:00 +0200").ok();
+        for header in [
+            None,
+            Some("yesterday"),
+            Some(""),
+            Some("1 Foo 2003"),
+            Some("1 Jul"),
+        ] {
+            assert_eq!(
+                sent_date_millis(header.map(str::as_bytes), || received),
+                Some(1_057_384_800_000),
+                "{header:?}"
+            );
+            assert_eq!(sent_date_millis(header.map(str::as_bytes), || None), None);
+        }
+        for (header, millis) in [
+            ("Tue, 1 Jul 2003 10:52:37 +0000", 1_057_056_757_000),
+            ("Thu, 1 Jan 1970 00:00:00 +0000", 0),
+            ("Tue, 1 Jul 2003 10:52 -0400", 1_057_071_120_000),
+            ("Tue, 1 Jul 2003 10:52 +0200", 1_057_049_520_000),
+            (
+                r"Tue, 1 Jul 2003 (a (b\) c) d) 10:52:37 (generated) +0200 (CEST)",
+                1_057_049_557_000,
+            ),
+            // The wrong day of the week.
+            ("Mon, 1 Jul 2003 10:52:37 +0000", 1_057_056_757_000),
+        ] {
+            assert_eq!(
+                sent_date_millis(Some(header.as_bytes()), || received),
+                Some(millis),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_group_is_read_as_its_members() {
+        let list = |entries: &[(Option<&'static str>, Option<&'static str>)]| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(mailbox, host)| Address {
+                    name: None,
+                    adl: None,
+                    mailbox: mailbox.map(|v| v.as_bytes().into()),
+                    host: host.map(|v| v.as_bytes().into()),
+                })
+                .collect();
+            addresses(&entries)
+                .into_iter()
+                .map(|address| address.expect("an address is never null"))
+                .collect::<Vec<_>>()
+        };
+        let (a, b, root) = (
+            (Some("a"), Some("x.org")),
+            (Some("b"), Some("x.org")),
+            (Some("root"), None),
+        );
+        let (start, end) = ((Some("team"), None), (None, None));
+
+        assert_eq!(list(&[start, end]), Vec::<String>::new());
+        assert_eq!(list(&[start, a, b, end]), ["a@x.org", "b@x.org"]);
+        assert_eq!(
+            list(&[a, start, b, end, start, end, root]),
+            ["a@x.org", "b@x.org", "root"]
+        );
+        assert_eq!(list(&[root, start, a, end]), ["root", "a@x.org"]);
+        assert_eq!(list(&[(None, Some("x.org")), a]), ["@x.org", "a@x.org"]);
     }
 
     #[test]
@@ -1146,8 +1269,8 @@ mod tests {
         // Regression for #12045: `BODY.PEEK[]` is the whole message — every MIME
         // part and attachment — and is read only to build `content`, so a table
         // without that column must not ask the server for it at all.
-        assert_eq!(fetch_query(true), "(ENVELOPE BODY.PEEK[])");
-        assert_eq!(fetch_query(false), "(ENVELOPE)");
+        assert_eq!(fetch_query(true), "(ENVELOPE INTERNALDATE BODY.PEEK[])");
+        assert_eq!(fetch_query(false), "(ENVELOPE INTERNALDATE)");
     }
 
     #[test]
