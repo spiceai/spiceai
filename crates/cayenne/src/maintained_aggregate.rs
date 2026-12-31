@@ -24,6 +24,8 @@ limitations under the License.
 //! [`crate::provider::CayenneAccelerationExec`], so the served batch is the
 //! aggregate of the rows that scan would read.
 
+pub(crate) mod file_counts;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;

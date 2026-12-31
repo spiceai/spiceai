@@ -5697,6 +5697,89 @@ mod tests {
         assert_eq!(current(&replayed.state), current(&written.state));
     }
 
+    /// The state can count a file as unsketched that no snapshot holds, which
+    /// an older build's checkpoint can state, until a commit that compares
+    /// every live file drops it. The table's readers and its next open never
+    /// see it.
+    #[tokio::test]
+    async fn an_unsketched_file_that_is_gone_is_reported_to_nobody() {
+        use crate::catalog::MetadataCatalog;
+        use cayenne_metastore_actions::{Action, Kind, proto};
+
+        const TABLE: &str = "t";
+        let add = |snapshot: &str, path: &str| {
+            Action::new(Kind::AddFiles(proto::AddFiles {
+                table_id: TABLE.into(),
+                snapshot_id: snapshot.into(),
+                files: vec![proto::FileEntry {
+                    path: path.into(),
+                    rows: 1,
+                    size: 10,
+                    sketch_pending: true,
+                    ..proto::FileEntry::default()
+                }],
+                upsert: false,
+            }))
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Domain::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the log");
+        for actions in [
+            vec![
+                Action::new(Kind::CreateTable(proto::CreateTable {
+                    table_id: TABLE.into(),
+                    name: TABLE.into(),
+                    path: "data".into(),
+                    current_snapshot_id: "s".into(),
+                    ..proto::CreateTable::default()
+                })),
+                add("s", "a"),
+            ],
+            vec![Action::new(Kind::MarkUnsketched(proto::FileKeys {
+                table_id: TABLE.into(),
+                keys: vec!["gone".into()],
+            }))],
+            vec![Action::new(Kind::ReplaceFiles(proto::ReplaceFiles {
+                table_id: TABLE.into(),
+                snapshot_id: "s".into(),
+                inputs: vec!["a".into()],
+                outputs: vec![proto::FileEntry {
+                    path: "merged".into(),
+                    rows: 1,
+                    size: 10,
+                    ..proto::FileEntry::default()
+                }],
+                applied_deletes: Vec::new(),
+            }))],
+        ] {
+            domain.commit_actions(actions).await.expect("commit");
+        }
+        let unsketched = |state: &DatasetState| -> Vec<String> {
+            state.tables[TABLE].unsketched.iter().cloned().collect()
+        };
+        let writer = domain.read().await.expect("the writer's state");
+        assert_eq!(unsketched(&writer.state), ["gone", "merged"]);
+        assert_eq!(
+            domain.unsketched_files(TABLE).await.expect("read"),
+            ["merged"]
+        );
+        let (_, opened) = Reader::open(store, Path::from("catalog"))
+            .await
+            .expect("open the log from storage");
+        let replayed = writer.with_state(replay_state(opened).expect("replay the log").state);
+        assert_eq!(unsketched(&replayed.state), ["gone", "merged"]);
+        assert_eq!(replayed.unsketched_files(TABLE), ["merged"]);
+    }
+
     /// Reopening a table keeps the stored settings that this build does not know:
     /// it writes nothing when no setting changes, and one record that still
     /// holds them when one does.

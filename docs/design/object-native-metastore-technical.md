@@ -578,9 +578,28 @@ A replica opens a dataset from the head, follows commits it did not write
 (scans union their files, and the PK and deletion indexes merge their state),
 and rebuilds derived sidecar indexes, such as full-text search, from the
 committed state it follows. A write on a replica is refused with an error that
-names the writer. A cluster scheduler or executor keeps the SQLite metastore:
-executors share the location, and one writer per dataset log would make each
-fence the others.
+names the writer.
+
+**Clusters.** A cluster's executors share the location as the instances
+above do, one log per dataset (decision L3): the executor holding a dataset's
+writer lease runs its refresh or change stream for all of it, and every other
+executor follows the dataset as a replica. Write units spread across the
+executors and move on takeover and handoff as they do between instances, so
+a cluster adds no lease, record or object. The scheduler's partition
+assignment only routes reads: a scheduler reads each partition from a ready
+executor with a filter for that partition, preferring the executor assigned
+it, and from any ready executor when none is, so an executor that leaves
+costs no reload from the source. A scan's filter on a partition expression
+skips the other keys' files by their recorded key. The scheduler opens no
+dataset's acceleration, in the location or in its own directory, and writes
+nothing to the location.
+
+**One query reads each executor's own commit.** Each executor follows a
+dataset's head on its own, so a query that reads a dataset's partitions from
+several executors can read them at different commits: a change that moves a
+row between partitions can show it twice or not at all (#17904). A snapshot
+token the scheduler sends with each executor scan closes this; it is an open
+question below.
 
 **PostgreSQL consumer identity.** A dataset's generated slot is named for the
 dataset and the identity recorded in its state location, so instances sharing
@@ -1572,10 +1591,14 @@ write, the object-native placement did not show the file. The same test counted
     commits under that hold. A crash after the record lands leaves the
     removal and the replacements durable together, so a restart lists
     neither the emptied file nor the rows twice.
-  - Not covered: an UPDATE of a partitioned table, memory mode, and a table
-    whose data is outside the object-native location. There the insert leg
-    renames its files into the snapshot's directory, where a listing finds
-    them before the change commits, so the legs commit one after the other.
+  - Not covered: an UPDATE of SQLite-metastore partition children,
+    memory mode, and a table whose data is outside the object-native location.
+    There the insert leg renames its files into the snapshot's directory,
+    where a listing finds them before the change commits, so the legs commit
+    one after the other. An object-native dataset with `partition_by` keeps
+    one table whose data files carry their partition key, and uses the held
+    UPDATE for a statement that needs both legs when its data is inside the
+    object-native location.
 
   Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
@@ -3282,7 +3305,7 @@ The direction document links here; this is the one list.
 | An exact-key PK index on by default for caching datasets | The caching workload of [Small writes](#small-writes); a behavior change, so an Enhancement |
 | Versioned buckets: GC removes noncurrent versions by version id once replicated (preferred), or the docs require a lifecycle rule | Design review |
 | The backfill rule alongside live CDC | Specification, before parallel loaders exist |
-| Clusters under shared state: the cluster acceleration flow, which keeps SQLite today | Mapping the current flow |
+| One snapshot for a cluster query that reads a dataset's partitions from several executors (#17904) | Specified as a snapshot token the scheduler chooses from the head; implementation follows |
 | Source-version ordering (deferred, decision C4) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
 | Multi-region readers of replicated data: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
