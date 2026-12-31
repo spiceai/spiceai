@@ -823,12 +823,16 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .as_ref()
                 .map_or_default(|prepared| prepared.removed_data_files().clone());
             // Held from before the commit through the publish when the delete takes
-            // data files out of the snapshot (see `lock_delete_publish`).
-            let removal_fences = if removed_files.is_empty() {
-                None
-            } else {
-                Some(self.table.lock_delete_publish().await)
-            };
+            // data files out of the snapshot (see `lock_delete_publish`). Inside a
+            // scope whose owner commits the record, the call below only adds the
+            // removal to that record; the owner takes the fences before its commit
+            // and runs this delete's publish under them (`removable_manifest`).
+            let removal_fences =
+                if removed_files.is_empty() || crate::catalog::commit_left_to_scope_owner() {
+                    None
+                } else {
+                    Some(self.table.lock_delete_publish().await)
+                };
             super::finish_when_dropped::commit_may_start();
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
@@ -879,8 +883,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     if let Some(prepared) = &mut prepared_file_delete {
                         prepared.catalog_commit_returned_error();
                     }
-                    self.table
-                        .release_replaced_inlined_entries(&awaiting_publish);
+                    awaiting_publish.release();
                     return Err(error);
                 }
             };
@@ -932,8 +935,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                         self.table.hide_inline_rows_of_key_delete(removal);
                     }
                 }
-                self.table
-                    .release_replaced_inlined_entries(&awaiting_publish);
+                awaiting_publish.release();
                 if !inline_rewrite.is_empty() {
                     self.table.publish_inlined_rewrite(&inline_rewrite);
                 }
@@ -1152,6 +1154,15 @@ pub(crate) struct OnConflictDeletions {
 }
 
 impl OnConflictDeletions {
+    /// Whether the write supersedes no row, so applying these changes nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.delete_specs.is_empty()
+            && self.deleted_pk_i64.is_empty()
+            && self.deleted_row_keys.is_empty()
+            && self.deleted_inlined_pk_i64.is_empty()
+            && self.deleted_inlined_row_keys.is_empty()
+    }
+
     /// Total number of existing rows superseded (deleted) by this upsert across
     /// all strategies, each superseded row counted exactly ONCE. Used to net the
     /// live row count: an upsert that replaces N existing rows adds

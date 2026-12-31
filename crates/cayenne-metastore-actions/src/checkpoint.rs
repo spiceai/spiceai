@@ -278,6 +278,10 @@ mod tests {
                 partition: Some(p::PartitionValues {
                     values: vec!["v1.ts_ns.v31".into()],
                 }),
+                layout: Some(p::FileLayout {
+                    columns: vec!["ts".into(), "Region".into()],
+                    order: p::FileOrder::Hilbert as i32,
+                }),
                 ..Default::default()
             }),
         );
@@ -449,7 +453,7 @@ mod tests {
             };
         }
         let messages = messages![
-            ObjRef FileEntry PartitionValues PartitionField SetPartitionSpec RecordedStats
+            ObjRef FileEntry FileLayout PartitionValues PartitionField SetPartitionSpec RecordedStats
             DictionaryColumns DictionaryColumn DvEntry InlineDeletes ColdEntry PkSeq CreateTable
             TableRef SetSchema SetConfig SetCurrentSnapshot AdvanceSeq AddFiles RemoveBySnapshot
             FileKeys SnapshotDelta SeqRange SeqRangeException SetGroup RemoveGroups RetiredFiles
