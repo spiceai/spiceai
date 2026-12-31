@@ -41,6 +41,7 @@ use datafusion::execution::{
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::{
     RecordBatchReceiverStreamBuilder, RecordBatchStreamAdapter,
 };
@@ -68,6 +69,9 @@ use url::Url;
 use super::datafusion::codec::spice_physical_codec::SpicePhysicalCodec;
 use super::scheduler_registry::SchedulerPeers;
 use crate::Runtime;
+use parts::{FailedServers, PATIENCE, Parts, PartsExec, is_of_the_query};
+
+mod parts;
 
 /// The largest message a peer may send: a plan with the names of its files.
 pub(super) const MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
@@ -83,8 +87,18 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// upgraded still has its old build.
 const BUILD_HEADER: HeaderName = HeaderName::from_static("spice-build");
 
-/// For end-to-end tests: `off` keeps this server from splitting its queries. It
-/// still runs its part of the others'. Not a setting.
+/// About how much longer a query takes for being split: it plans and sends the
+/// parts, waits for the last of them and adds them up.
+const SPLIT_COST: Duration = Duration::from_millis(20);
+
+/// How long a top-K runs alone before it is split. What it reads shows only then:
+/// it is done after the newest files when they hold enough matching rows, and
+/// reads every file when there are too few.
+const TOP_K_ALONE: Duration = Duration::from_millis(100);
+
+/// For end-to-end tests: with `off` this server splits none of its queries, with
+/// `always` those too that are not worth it. It runs its part of the others'
+/// either way. Not a setting.
 const TEST_SPLIT_ENV: &str = "SPICE_TEST_SPLIT_QUERY";
 
 /// Plans as `inner` does, then splits what the engine can split over the
@@ -128,10 +142,13 @@ impl QueryPlanner for SplitQueryPlanner {
             .inner
             .create_physical_plan(logical_plan, session_state)
             .await?;
-        match self.servers.get() {
-            Some(servers) => servers.split(plan, self.engine.as_ref()).await,
-            None => Ok(plan),
-        }
+        let Some(servers) = self.servers.get() else {
+            return Ok(plan);
+        };
+        let Some((split, parts)) = servers.split(&plan, self.engine.as_ref()).await? else {
+            return Ok(plan);
+        };
+        servers.run(split, plan, parts)
     }
 }
 
@@ -142,7 +159,15 @@ pub(crate) struct QueryServers {
     link: Arc<ServerLink>,
     /// Carries the library's configuration, which planning reads.
     planning: SessionState,
-    splits: bool,
+    test: TestSplit,
+}
+
+/// See [`TEST_SPLIT_ENV`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TestSplit {
+    Off,
+    Always,
+    Unset,
 }
 
 struct ServerLink {
@@ -152,6 +177,7 @@ struct ServerLink {
     this_server: Url,
     build: HeaderValue,
     channels: Arc<ServerChannels>,
+    failed: Arc<FailedServers>,
 }
 
 impl QueryServers {
@@ -178,36 +204,63 @@ impl QueryServers {
                     io_runtime: rt.df.io_runtime.clone(),
                     open: Mutex::new(HashMap::new()),
                 }),
+                failed: Arc::default(),
             }),
             planning: SessionStateBuilder::new()
                 .with_config(distributed(SessionConfig::new())?)
                 .build(),
-            splits: std::env::var(TEST_SPLIT_ENV).as_deref() != Ok("off"),
+            test: match std::env::var(TEST_SPLIT_ENV).as_deref() {
+                Ok("off") => TestSplit::Off,
+                Ok("always") => TestSplit::Always,
+                _ => TestSplit::Unset,
+            },
         };
         Ok((servers, worker))
     }
 
+    /// `plan` split over the servers, and its parts, or `None` when it runs here
+    /// alone.
     async fn split(
         &self,
-        plan: Arc<dyn ExecutionPlan>,
+        plan: &Arc<dyn ExecutionPlan>,
         engine: &dyn DataAccelerator,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        if !self.splits {
-            return Ok(plan);
+    ) -> Result<Option<(Arc<dyn ExecutionPlan>, Arc<Parts>)>> {
+        if self.test == TestSplit::Off {
+            return Ok(None);
         }
-        let Some(servers) = Servers::of(&*self.listed.read().await, &self.link.this_server) else {
-            return Ok(plan);
+        let Some(mut servers) = Servers::of(
+            &*self.listed.read().await,
+            &self.link.this_server,
+            &self.link.failed,
+        ) else {
+            return Ok(None);
         };
-        let Some(split) = engine.split_over_servers(&plan, &servers)? else {
-            return Ok(plan);
+        servers.always = self.test == TestSplit::Always;
+        let Some(split) = engine.split_over_servers(plan, &servers)? else {
+            return Ok(None);
         };
-        let alone = one_partition(plan);
-        let split = one_partition(run_collection(split, &self.planning).await?);
-        tracing::debug!("Split a query over {} servers", servers.0.len());
+        tracing::debug!("Split a query over {} servers", servers.list.len());
+        let parts = Parts::new(
+            servers.list.into_iter().map(|server| server.url).collect(),
+            self.link.this_server.clone(),
+            Arc::clone(&self.link.failed),
+        );
+        let split = run_collection(split, &parts, &self.planning).await?;
+        Ok(Some((split, parts)))
+    }
+
+    fn run(
+        &self,
+        split: Arc<dyn ExecutionPlan>,
+        alone: Arc<dyn ExecutionPlan>,
+        parts: Arc<Parts>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let top_k = self.test != TestSplit::Always && split.exists(collects_top_k)?;
         Ok(Arc::new(SplitQueryExec {
-            input: split,
-            alone,
-            servers: servers.0.into_iter().map(|server| server.url).collect(),
+            input: one_partition(split),
+            alone: one_partition(alone),
+            alone_for: top_k.then_some(TOP_K_ALONE),
+            parts,
             link: Arc::clone(&self.link),
         }))
     }
@@ -219,6 +272,7 @@ impl QueryServers {
 /// fails the query before its first row, which [`split_or_alone`] makes up for.
 async fn run_collection(
     plan: Arc<dyn ExecutionPlan>,
+    parts: &Arc<Parts>,
     planning: &SessionState,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut collection = None;
@@ -232,7 +286,8 @@ async fn run_collection(
     let Some(collection) = collection else {
         return internal_err!("A plan split over servers does not collect their rows");
     };
-    let run = create_distributed_plan(one_partition(collection), planning).await?;
+    let collection = one_partition(Arc::new(PartsExec::new(collection, Arc::clone(parts))));
+    let run = create_distributed_plan(collection, planning).await?;
     plan.transform_down(|node| {
         Ok(if node.is::<NetworkCoalesceExec>() {
             Transformed::new(Arc::clone(&run), true, TreeNodeRecursion::Jump)
@@ -243,8 +298,21 @@ async fn run_collection(
     .map(|plan| plan.data)
 }
 
+/// Whether `node` collects the rows of a top-K that each server runs.
+fn collects_top_k(node: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+    let parts = node.children().into_iter();
+    let mut parts = parts.filter(|_| node.is::<NetworkCoalesceExec>());
+    parts.try_fold(false, |found, part| {
+        Ok(found || part.exists(|node| Ok(node.is::<SortExec>() && node.fetch().is_some()))?)
+    })
+}
+
 /// The servers one query is split over.
-struct Servers(Vec<Server>);
+struct Servers {
+    list: Vec<Server>,
+    /// Splits whatever a query costs.
+    always: bool,
+}
 
 struct Server {
     url: Url,
@@ -253,8 +321,9 @@ struct Server {
 
 impl Servers {
     /// The servers in `listed` that run the build `this_server` runs, which
-    /// alone is sure to read its plans. `None` unless it and another are listed.
-    fn of(listed: &SchedulerPeers, this_server: &Url) -> Option<Self> {
+    /// alone is sure to read its plans, without those in `failed`. `None` unless
+    /// it and another are left.
+    fn of(listed: &SchedulerPeers, this_server: &Url, failed: &FailedServers) -> Option<Self> {
         let address = |url: &Url| Some((url.host_str()?.to_string(), url.port_or_known_default()));
         let this_address = address(this_server)?;
         let mut build = None;
@@ -271,23 +340,35 @@ impl Servers {
                 Some((entry.build_version.as_str(), Server { url, seed }))
             })
             .collect();
-        servers.retain(|(version, _)| Some(*version) == build);
+        servers
+            .retain(|(version, server)| Some(*version) == build && !failed.contains(&server.url));
         servers.sort_by(|(_, a), (_, b)| a.url.cmp(&b.url));
         servers.dedup_by(|(_, a), (_, b)| a.url == b.url);
-        (servers.len() > 1).then(|| Self(servers.into_iter().map(|(_, server)| server).collect()))
+        (servers.len() > 1).then(|| Self {
+            list: servers.into_iter().map(|(_, server)| server).collect(),
+            always: false,
+        })
     }
 }
 
 impl ServerSplit for Servers {
     fn servers(&self) -> usize {
-        self.0.len()
+        self.list.len()
+    }
+
+    /// Whether the time it saves, all but one server's share, is more than
+    /// splitting takes.
+    fn worth(&self, alone: Duration) -> bool {
+        let servers = u32::try_from(self.list.len()).unwrap_or(u32::MAX);
+        let worth = alone.saturating_sub(alone / servers) > SPLIT_COST;
+        worth || self.always
     }
 
     /// The server with the highest score for the name (rendezvous hashing): a
     /// server that joins or leaves moves only the files it gains or had.
     fn home(&self, file_name: &str) -> usize {
         let file = XxHash3_64::oneshot(file_name.as_bytes());
-        self.0
+        self.list
             .iter()
             .enumerate()
             .max_by_key(|(_, server)| score(file, server.seed))
@@ -305,7 +386,7 @@ impl ServerSplit for Servers {
     fn collect(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(NetworkCoalesceExec::try_new(
             one_partition(plan),
-            self.0.len(),
+            self.list.len(),
             1,
         )?))
     }
@@ -400,22 +481,42 @@ fn part_session(runtime: &Weak<Runtime>, query: WorkerQueryContext) -> Result<Se
 
 /// Sends the part with number N to the server at position N, the one whose
 /// files it names.
-struct ToServers(Arc<[Url]>);
+struct ToServers(Arc<Parts>);
 
 #[async_trait]
 impl RouteTaskHandler for ToServers {
     async fn handle(&self, event: RouteTaskEvent<'_>) -> Option<Result<RouteTaskEventResponse>> {
         let part = event.task_key.task_number;
-        let Some(server) = self.0.get(part) else {
+        let Some(server) = self.0.servers().get(part) else {
             return Some(internal_err!("Part {part} of a query has no server"));
         };
-        Some(event.dialer.dial(server.clone()).await)
+        let sent = tokio::time::timeout(PATIENCE, event.dialer.dial(server.clone())).await;
+        let sent = sent.unwrap_or_else(|_| {
+            exec_err!(
+                "The instance at '{server}' did not take its part within {} seconds",
+                PATIENCE.as_secs()
+            )
+        });
+        let parts = Arc::clone(&self.0);
+        Some(match sent {
+            Ok(mut response) => {
+                response.worker_to_coordinator_stream = response
+                    .worker_to_coordinator_stream
+                    .inspect_err(move |error| parts.failed(part, error))
+                    .boxed();
+                Ok(response)
+            }
+            Err(error) => {
+                parts.failed(part, &error);
+                Err(error)
+            }
+        })
     }
 }
 
 impl WorkerResolver for ToServers {
     fn get_urls(&self) -> Result<Vec<Url>> {
-        Ok(self.0.to_vec())
+        Ok(self.0.servers().to_vec())
     }
 }
 
@@ -477,11 +578,14 @@ impl ChannelResolver for ToServerChannels {
 /// A query whose plan is split over `servers`. When its parts fail before it
 /// returns a row, for example because a server stopped, this server runs it
 /// alone.
+#[derive(Clone)]
 struct SplitQueryExec {
     input: Arc<dyn ExecutionPlan>,
-    /// The plan before the split, which reads the same files and rows.
+    /// The plan that was not split.
     alone: Arc<dyn ExecutionPlan>,
-    servers: Arc<[Url]>,
+    /// How long `alone` runs before the parts are sent, if it does.
+    alone_for: Option<Duration>,
+    parts: Arc<Parts>,
     link: Arc<ServerLink>,
 }
 
@@ -489,14 +593,18 @@ impl fmt::Debug for SplitQueryExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SplitQueryExec")
             .field("input", &self.input)
-            .field("servers", &self.servers)
+            .field("parts", &self.parts)
             .finish_non_exhaustive()
     }
 }
 
 impl DisplayAs for SplitQueryExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SplitQueryExec: servers={}", self.servers.len())
+        write!(f, "SplitQueryExec: servers={}", self.parts.servers().len())?;
+        match self.alone_for {
+            Some(alone_for) => write!(f, ", alone_for={alone_for:?}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -538,9 +646,7 @@ impl ExecutionPlan for SplitQueryExec {
         };
         Ok(Arc::new(Self {
             input,
-            alone: Arc::clone(&self.alone),
-            servers: Arc::clone(&self.servers),
-            link: Arc::clone(&self.link),
+            ..self.as_ref().clone()
         }))
     }
 
@@ -559,11 +665,15 @@ impl ExecutionPlan for SplitQueryExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let split = self.execute_split(partition, &context);
-        let alone = Arc::clone(&self.alone);
-        Ok(split_or_alone(self.schema(), split, move || {
-            alone.execute(partition, context)
-        }))
+        let (split, alone) = (self.clone(), Arc::clone(&self.alone));
+        let split_context = Arc::clone(&context);
+        Ok(split_or_alone(
+            self.schema(),
+            self.alone_for,
+            move || split.execute_split(partition, &split_context),
+            move || alone.execute(partition, Arc::clone(&context)),
+            Arc::clone(&self.parts),
+        ))
     }
 }
 
@@ -578,8 +688,8 @@ impl SplitQueryExec {
         };
         let config = distributed(context.session_config().clone())?
             .with_distributed_user_codec_arc(SpicePhysicalCodec::without_ballista(runtime))
-            .with_distributed_worker_resolver(ToServers(Arc::clone(&self.servers)))
-            .with_distributed_route_task_handler(ToServers(Arc::clone(&self.servers)))
+            .with_distributed_worker_resolver(ToServers(Arc::clone(&self.parts)))
+            .with_distributed_route_task_handler(ToServers(Arc::clone(&self.parts)))
             .with_distributed_channel_resolver(ToServerChannels(Arc::clone(&self.link.channels)))
             .with_distributed_local_worker_context(
                 self.link
@@ -604,30 +714,48 @@ impl SplitQueryExec {
     }
 }
 
-/// The rows of `split`, or of `alone` when `split` fails before its first row.
-/// Once rows were returned a failure is an error: `alone` would return them
-/// again.
+/// The rows of `alone` when it returns the first within `alone_for`, else of
+/// `split`, or again of `alone` when `split` fails before its first row for a
+/// reason that is not the query's own. Once rows were returned a failure is an
+/// error: `alone` would return them again.
 fn split_or_alone(
     schema: SchemaRef,
-    split: Result<SendableRecordBatchStream>,
-    alone: impl FnOnce() -> Result<SendableRecordBatchStream> + Send + 'static,
+    alone_for: Option<Duration>,
+    split: impl FnOnce() -> Result<SendableRecordBatchStream> + Send + 'static,
+    alone: impl Fn() -> Result<SendableRecordBatchStream> + Send + 'static,
+    parts: Arc<Parts>,
 ) -> SendableRecordBatchStream {
     let rows = futures::stream::once(async move {
-        let failed = match split {
+        // Stopped, not dropped, when its time is up: should the parts fail, it goes
+        // on from there.
+        let mut started = None;
+        if let Some(alone_for) = alone_for {
+            let mut rows = alone()?;
+            if let Ok(first) = tokio::time::timeout(alone_for, rows.next()).await {
+                return Ok(futures::stream::iter(first).chain(rows).boxed());
+            }
+            started = Some(rows);
+        }
+        let failed = match split() {
             Ok(mut split) => match split.next().await {
                 Some(Err(source)) => source,
                 first => return Ok(futures::stream::iter(first).chain(split).boxed()),
             },
             Err(source) => source,
         };
-        // One server needs more memory for the whole query than for its part.
-        if matches!(failed.find_root(), DataFusionError::ResourcesExhausted(_)) {
+        if is_of_the_query(&failed) {
             return Err(failed);
         }
-        tracing::warn!(
+        tracing::debug!(
             "A query split over several instances failed, so this instance runs it alone: {failed}"
         );
-        alone().map(StreamExt::boxed)
+        let mut alone = match started {
+            Some(rows) => rows,
+            None => alone()?,
+        };
+        let first = alone.next().await.transpose()?;
+        parts.made_up_for(&failed);
+        Ok(futures::stream::iter(first.map(Ok)).chain(alone).boxed())
     })
     .try_flatten();
     Box::pin(RecordBatchStreamAdapter::new(schema, rows))
@@ -729,9 +857,11 @@ mod tests {
     use super::*;
     use crate::cluster::cluster_state::SchedulerEntry;
     use arrow::array::Int64Array;
+    use arrow::error::ArrowError;
     use arrow::record_batch::RecordBatch;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::limit::LocalLimitExec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn rows(answers: Vec<Result<i64>>) -> SendableRecordBatchStream {
         let batches: Vec<_> = answers
@@ -749,9 +879,25 @@ mod tests {
             .expect("a batch of one row")
     }
 
-    /// The rows returned, then whether the query failed.
+    /// The parts of a query over this server and another.
+    fn parts(failed: &Arc<FailedServers>) -> Arc<Parts> {
+        let servers = ["this", "other"].map(server);
+        Parts::new(servers.to_vec(), server("this"), Arc::clone(failed))
+    }
+
+    fn server(name: &str) -> Url {
+        parse_url(&format!("https://{name}:50052")).expect("a URL")
+    }
+
+    /// The rows returned, then whether the query failed. Alone it returns 7.
     async fn answer(split: Result<SendableRecordBatchStream>) -> (Vec<RecordBatch>, bool) {
-        let mut stream = split_or_alone(batch(0).schema(), split, || Ok(rows(vec![Ok(7)])));
+        let mut stream = split_or_alone(
+            batch(0).schema(),
+            None,
+            move || split,
+            || Ok(rows(vec![Ok(7)])),
+            parts(&Arc::default()),
+        );
         let mut returned = Vec::new();
         while let Some(batch) = stream.next().await {
             match batch {
@@ -779,8 +925,74 @@ mod tests {
             answer(Ok(rows(vec![Ok(1), Err(lost())]))).await,
             (vec![batch(1)], true)
         );
-        let memory = DataFusionError::ResourcesExhausted("no memory left".to_string());
-        assert_eq!(answer(Ok(rows(vec![Err(memory)]))).await, (vec![], true));
+        for of_the_query in [
+            DataFusionError::ResourcesExhausted("no memory left".to_string()),
+            ArrowError::DivideByZero.into(),
+        ] {
+            assert_eq!(
+                answer(Ok(rows(vec![Err(of_the_query)]))).await,
+                (vec![], true)
+            );
+        }
+    }
+
+    /// A query that fails alone too says nothing about the servers.
+    #[tokio::test]
+    async fn a_server_is_at_fault_when_the_query_runs_alone() {
+        let failure = || DataFusionError::Execution("no such key".to_string());
+        for (alone, at_fault) in [(Some(7), true), (None, false)] {
+            let failed = Arc::default();
+            let parts = parts(&failed);
+            parts.failed(1, &failure());
+            let split = move || Ok(rows(vec![Err(failure())]));
+            let alone = move || match alone {
+                Some(value) => Ok(rows(vec![Ok(value)])),
+                None => Err(failure()),
+            };
+            let answers = split_or_alone(batch(0).schema(), None, split, alone, parts);
+            assert_eq!(answers.collect::<Vec<_>>().await[0].is_ok(), at_fault);
+            assert_eq!(failed.contains(&server("other")), at_fault);
+        }
+    }
+
+    /// A top-K that takes long alone is split, and goes on alone, from where it
+    /// was, when the split fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_run_alone_for_a_while_is_split_when_it_takes_longer() {
+        let limit = Duration::from_millis(100);
+        for (takes, split_fails, returned, splits) in [
+            (limit / 2, false, 7, 0),
+            (limit * 2, false, 1, 1),
+            (limit * 2, true, 7, 1),
+        ] {
+            let (starts, sent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let split = {
+                let sent = Arc::clone(&sent);
+                move || {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                    let lost = DataFusionError::Execution("the server stopped".to_string());
+                    Ok(rows(vec![if split_fails { Err(lost) } else { Ok(1) }]))
+                }
+            };
+            let alone = {
+                let starts = Arc::clone(&starts);
+                move || {
+                    starts.fetch_add(1, Ordering::Relaxed);
+                    let rows = futures::stream::once(async move {
+                        tokio::time::sleep(takes).await;
+                        Ok(batch(7))
+                    });
+                    Ok(Box::pin(RecordBatchStreamAdapter::new(batch(0).schema(), rows)) as _)
+                }
+            };
+            let parts = parts(&Arc::default());
+            let answers = split_or_alone(batch(0).schema(), Some(limit), split, alone, parts);
+            let answers: Vec<_> = answers.collect().await;
+            assert_eq!(answers.len(), 1);
+            assert_eq!(*answers[0].as_ref().expect("a row"), batch(returned));
+            assert_eq!(starts.load(Ordering::Relaxed), 1);
+            assert_eq!(sent.load(Ordering::Relaxed), splits);
+        }
     }
 
     #[tokio::test]
@@ -791,7 +1003,9 @@ mod tests {
         let planning = SessionStateBuilder::new()
             .with_config(distributed(SessionConfig::new()).expect("a configuration"))
             .build();
-        let plan = run_collection(above, &planning).await.expect("a plan");
+        let plan = run_collection(above, &parts(&Arc::default()), &planning)
+            .await
+            .expect("a plan");
         let mut nodes = Vec::new();
         plan.apply(|node| {
             nodes.push(node.name().to_string());
@@ -799,11 +1013,12 @@ mod tests {
         })
         .expect("a walk");
         assert_eq!(
-            nodes[..4],
+            nodes[..5],
             [
                 "LocalLimitExec",
                 "DistributedExec",
                 "CoalescePartitionsExec",
+                "PartsExec",
                 "NetworkCoalesceExec"
             ]
         );
@@ -832,10 +1047,11 @@ mod tests {
     #[test]
     fn a_query_is_split_over_listed_servers_of_the_same_build() {
         let this_server = parse_url("https://[::1]:50052").expect("a URL");
+        let failed = Arc::default();
         let servers = |entries: &[(&str, &str, &str)]| {
-            Servers::of(&listed(entries), &this_server).map(|servers| {
+            Servers::of(&listed(entries), &this_server, &failed).map(|servers| {
                 servers
-                    .0
+                    .list
                     .iter()
                     .map(|server| server.url.to_string())
                     .collect::<Vec<_>>()
@@ -850,6 +1066,10 @@ mod tests {
             ])
         );
         assert_eq!(servers(&[this]), None);
+        let lost = DataFusionError::External(Box::new(tonic::Status::unavailable("gone")));
+        let b = parse_url("https://b.internal:50052").expect("a URL");
+        Parts::new(vec![b], this_server.clone(), Arc::clone(&failed)).failed(0, &lost);
+        assert_eq!(servers(&[this, other]), None);
         assert_eq!(servers(&[other, ("c", "c.internal:50052", "1")]), None);
     }
 
@@ -862,19 +1082,34 @@ mod tests {
         assert!(from_same_build(&HeaderMap::new(), &build("2.5.0+a")).is_err());
     }
 
+    fn servers_named(count: usize) -> Servers {
+        let list = (0..count).map(|server| Server {
+            url: self::server(&format!("server-{server}")),
+            seed: XxHash3_64::oneshot(format!("server-{server}").as_bytes()),
+        });
+        Servers {
+            list: list.collect(),
+            always: false,
+        }
+    }
+
+    #[test]
+    fn a_query_is_split_when_that_saves_more_than_it_costs() {
+        for (servers, worth_from) in [(2, SPLIT_COST * 2), (5, SPLIT_COST * 5 / 4)] {
+            let mut servers = servers_named(servers);
+            assert!(!servers.worth(worth_from));
+            assert!(servers.worth(worth_from + Duration::from_micros(10)));
+            servers.always = true;
+            assert!(servers.worth(Duration::ZERO));
+        }
+    }
+
     /// A server that joins takes its files from the others and moves none
     /// between them, and every server gets its part of the files.
     #[test]
     fn a_new_server_only_takes_files() {
         let homes = |servers: usize| -> Vec<usize> {
-            let servers = Servers(
-                (0..servers)
-                    .map(|server| Server {
-                        url: parse_url(&format!("https://server-{server}:50052")).expect("a URL"),
-                        seed: XxHash3_64::oneshot(format!("server-{server}").as_bytes()),
-                    })
-                    .collect(),
-            );
+            let servers = servers_named(servers);
             (0..10_000)
                 .map(|file| servers.home(&format!("{file}.vortex")))
                 .collect()

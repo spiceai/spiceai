@@ -52,7 +52,7 @@ use datafusion::common::TableReference;
 use object_store_occ::cleanup;
 use runtime_metrics::cluster as cluster_metrics;
 
-const DEFAULT_TTL_MS: u64 = 30_000;
+pub(super) const DEFAULT_TTL_MS: u64 = 30_000;
 
 /// Upper bound on the deadline for the membership read that gates a heartbeat.
 /// The effective deadline is derived from the scheduler's own heartbeat
