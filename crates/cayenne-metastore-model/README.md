@@ -64,6 +64,13 @@ Retirement graphs have a 30-minute watchdog for the combined scan, restore-point
 and retention-clock interleavings; other graphs keep the 9-minute watchdog.
 A watchdog timeout is incomplete, never an exhaustive safety result.
 
+Some runs explore one state for each `representative`, which joins states that
+behave alike and have the same properties. In the `standby-reads*` and
+`lifecycle-composed` models, most witness flags also last only for the state
+whose step set them. The `representative_tests` unit tests check both on part of
+each graph; a change to what a step or a property reads may need a change to the
+representative.
+
 ## Exploring runs in the Stateright Explorer
 
 `serve <run> [address]` checks a run as `run` does, then serves the
@@ -181,8 +188,8 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `cold-promotion` | Atomically remove live warm inputs and add cold outputs, checkpoint plus tail recovery, delayed duplicate publication; multiplicity and I8/I9 | 2 valid initial placements, 1 staged record, 2 deliveries, 1 checkpoint; tombstone-free inputs |
 | `dataset-lifecycle` | One dataset (parent and child), buffered per-table upserts/deletes, acknowledgement commits, arbitrary warm subsets, promotion-only cold rewrites, coverage, commit naming, checkpoint PK collection and tail recovery, log collection that keeps running queries' states, removal retirement, two queries within retention, takeover, a fresh-named upload, orphan collection and a late fenced upload; I4/I7/I8/I9 | Exhaustive 2 total accepted records, 2 total buffered operations, 2 keys per table, 2 initial files in each of 2 tier placements, one checkpoint, one takeover and one upload; samples 4 records, seeds 7, 42, 20261024 |
 | `dataset-prepare-*` | Lifecycle file/deletion state and prepared keyed deletes/upserts, external decision and logged Resolve; I4/I6/I8/I9; cutoff cap with ordinary-write reservations | 6 accepted records, 2 buffered operations on parent table, 1 arbitrary warm subset, 1 cold promotion, 1 standalone clear, 1 checkpoint; no lease/staging actions |
-| `dataset-query-expiry*` | Lifecycle maintenance/checkpoint/log collection with a query whose retention expires, delayed GET and GC selection/deletion; rows or error | 2 accepted records, 2 clock advances, 1 query, scan in key/file order |
-| `dataset-prepare-query-expiry*` | Prepared actions, maintenance and checkpoint/log collection with a query that may start during a prepared transaction and whose retention expires; the `-byte-window` sibling adds byte batches, sealing and floor publication | 3 accepted records (5 with the byte window's 2-record metadata prefix), 2 clock advances, 1 query |
+| `dataset-query-expiry*` | Lifecycle maintenance/checkpoint/log collection with a query whose retention expires, delayed GET and GC selection/deletion; rows or error | 2 accepted records, 1 query, 1 clock advance while it runs, scan in key/file order |
+| `dataset-prepare-query-expiry*` | Prepared actions, maintenance and checkpoint/log collection with a query that may start during a prepared transaction and whose retention expires; the `-byte-window` sibling adds byte batches, sealing and floor publication | 3 accepted records (5 with the byte window's 2-record metadata prefix), 1 query, 1 clock advance while it runs |
 | `dataset-byte-window-metadata-prefix*` | Lifecycle actions in shared byte-window Store, delayed sealing, aligned floors, checkpoint PK pages and retention of every running query's state | 5 total records including 2 initial metadata records, 2 buffered operations, 2 warm rewrites, 1 promotion, 1 metadata removal, 2 checkpoint pages, 1 storage collection; early-floor controls use 3 total records |
 | `source-positions` | Numbered append stream, buffered/grouped data and positions, ambiguous CAS, identical retry, acknowledgement, crash reacquisition, takeover, redelivery and skip; I10/I2 | 2 source changes, 4 attempt identities, 1 crash and 1 external takeover, up to 2 generation advances |
 | `source-positions-idle` | The `source-positions` graph plus source positions with nothing to apply (a shared replication slot carrying WAL for other tables): the writer credits its volatile applied floor past an idle position at once, a separate record pass commits the applied floor as the source position, the pump acknowledges the source at the applied floor capped at the recorded position, and a replication connection reconnects at the acknowledged position, seeding its acknowledgement from that start and never lowering it; a crash or takeover resets the applied floor to the recorded position. I10/I2 over data positions only; witness: a recorded idle position acknowledged | 3 source positions, each data or idle |
@@ -1296,7 +1303,7 @@ declarations.
 The exhaustive `data-files*` set runs in CI's nightly model job, which records
 each declaration's state count and time.
 
-The longest completed checker on 2026-10-31 was
+The longest completed checker on 2026-10-31, before that graph was reduced, was
 `dataset-prepare-query-expiry-byte-window` at 268.241 s. All exhaustive declarations completed below the 540-second watchdog.
 The original four-selection statement, three-selection delivery and two-selection
 unknown-as-loss budget probes remain incomplete evidence at their captured source;
