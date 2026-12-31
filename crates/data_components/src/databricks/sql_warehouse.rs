@@ -769,3 +769,320 @@ impl crate::Read for DatabricksSqlWarehouse {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        sync::{Mutex, PoisonError, mpsc},
+    };
+    use token_provider::StaticTokenProvider;
+
+    /// The path of the fake presigned result URL the tests request.
+    const PRESIGNED_PATH: &str = "/redaction-probe/presigned-result-chunk-0.arrow";
+
+    /// The query string of a fake presigned object storage URL. No value is a real credential.
+    const PRESIGNED_QUERY: &str = "X-Amz-Algorithm=AWS4-HMAC-SHA256\
+        &X-Amz-Credential=FAKEACCESSKEYID%2F20260101%2Fus-west-2%2Fs3%2Faws4_request\
+        &X-Amz-Date=20260101T000000Z\
+        &X-Amz-Expires=900\
+        &X-Amz-Security-Token=FAKE-SECURITY-TOKEN-NOT-A-SECRET\
+        &X-Amz-SignedHeaders=host\
+        &X-Amz-Signature=0000fake0signature0000";
+
+    /// Parts of [`PRESIGNED_QUERY`] that no log line or returned error may contain.
+    const PRESIGNED_QUERY_PARTS: [&str; 7] = [
+        "X-Amz-Security-Token",
+        "Signature",
+        "FAKE-SECURITY-TOKEN-NOT-A-SECRET",
+        "0000fake0signature0000",
+        "X-Amz-",
+        "FAKEACCESSKEYID",
+        "20260101T000000Z",
+    ];
+
+    fn presigned_link(origin: &str) -> String {
+        format!("{origin}{PRESIGNED_PATH}?{PRESIGNED_QUERY}")
+    }
+
+    /// Asserts that the captured text names no part of [`PRESIGNED_QUERY`].
+    fn assert_no_presigned_query(captured: &[String]) {
+        assert!(!captured.is_empty(), "nothing was captured");
+        let text = captured.join("\n");
+        for part in PRESIGNED_QUERY_PARTS {
+            assert!(
+                PRESIGNED_QUERY.contains(part),
+                "`{part}` is not in the requested URL, so its absence proves nothing"
+            );
+            assert!(
+                !text.contains(part),
+                "the captured text names `{part}` from the URL's query string:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains(&format!("{PRESIGNED_PATH}?")),
+            "the captured text names the URL's query string:\n{text}"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Runs `future` with a subscriber that records this crate's events at every level, and
+    /// returns its output with the recorded lines, which it also prints.
+    ///
+    /// The subscriber is the thread's default, so the test must run on a current-thread
+    /// runtime.
+    async fn capture_logs<F: Future>(future: F) -> (F::Output, Vec<String>) {
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_env_filter(tracing_subscriber::EnvFilter::new("data_components=trace"))
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let output = future.await;
+        drop(guard);
+
+        let captured = sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let lines: Vec<String> = String::from_utf8_lossy(&captured)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for line in &lines {
+            println!("captured log: {line}");
+        }
+        (output, lines)
+    }
+
+    fn test_api() -> Arc<SqlWarehouseApi> {
+        Arc::new(SqlWarehouseApi {
+            client: Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("client should build"),
+            host: "redaction-probe.invalid".to_string(),
+            sql_warehouse_id: "redaction-probe-warehouse".to_string(),
+            token_provider: Arc::new(StaticTokenProvider::new("fake-token".into())),
+        })
+    }
+
+    /// A statement result whose only chunk is at `link`.
+    fn chunk_result(link: &str) -> Value {
+        json!({
+            "external_links": [{
+                "chunk_index": 0,
+                "external_link": link,
+                "next_chunk_internal_link": null,
+            }]
+        })
+    }
+
+    /// Reads `result`, which must fail, and returns the error with the captured log lines
+    /// followed by the `Display` and `Debug` output of the error and each of its sources.
+    async fn read_failure(result: Value) -> (Error, Vec<String>) {
+        let (result, mut captured) = capture_logs(test_api().fetch_external_links(result)).await;
+        let Err(error) = result else {
+            panic!("the statement result read should fail");
+        };
+        let texts: Vec<String> = std::iter::successors(
+            Some(&error as &(dyn std::error::Error + 'static)),
+            |current| current.source(),
+        )
+        .flat_map(|current| [current.to_string(), format!("{current:?}")])
+        .collect();
+        for text in &texts {
+            println!("error text: {text}");
+        }
+        captured.extend(texts);
+        (error, captured)
+    }
+
+    /// Asserts that the chunk download was traced once, by the link's path.
+    fn assert_fetch_logged(captured: &[String]) {
+        let fetches: Vec<&String> = captured
+            .iter()
+            .filter(|line| line.contains("Fetching chunk 0 from"))
+            .collect();
+        assert_eq!(fetches.len(), 1, "expected one `Fetching chunk` event");
+        assert!(
+            fetches[0].contains(PRESIGNED_PATH),
+            "the event should name the link's path: {}",
+            fetches[0]
+        );
+    }
+
+    /// Answers one connection with `response`, written as is, then closes it. Returns the
+    /// server's origin and a receiver for the request head it read.
+    fn serve_once(response: &'static str) -> (String, mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("should bind to a port");
+        let origin = format!(
+            "http://{}",
+            listener.local_addr().expect("should have a local address")
+        );
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request: Vec<u8> = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (origin, receiver)
+    }
+
+    /// Asserts that the server was asked for the link's full path and query string.
+    fn assert_full_link_requested(request: &mpsc::Receiver<String>) {
+        let request = request
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the server should receive the chunk request");
+        assert!(
+            request.starts_with(&format!(
+                "GET {PRESIGNED_PATH}?{PRESIGNED_QUERY} HTTP/1.1\r\n"
+            )),
+            "the download should request the full link: {request}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_chunk_connect_error() {
+        // A bound socket that never listens: a connection to it is refused, and no other
+        // socket can take its port while it lives.
+        let socket = tokio::net::TcpSocket::new_v4().expect("should create a socket");
+        socket
+            .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("should bind to a port");
+        let port = socket
+            .local_addr()
+            .expect("should have a local address")
+            .port();
+        let link = presigned_link(&format!("http://127.0.0.1:{port}"));
+
+        let (error, captured) = read_failure(chunk_result(&link)).await;
+
+        assert!(
+            matches!(&error, Error::HttpRequestFailed { source } if source.is_connect()),
+            "unexpected error: {error}"
+        );
+        assert_fetch_logged(&captured);
+        assert_no_presigned_query(&captured);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_chunk_status_error() {
+        let (origin, request) =
+            serve_once("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+        let (error, captured) = read_failure(chunk_result(&presigned_link(&origin))).await;
+
+        assert!(
+            matches!(
+                &error,
+                Error::HttpRequestFailed { source }
+                    if source.status() == Some(reqwest::StatusCode::FORBIDDEN)
+            ),
+            "unexpected error: {error}"
+        );
+        assert_full_link_requested(&request);
+        assert_fetch_logged(&captured);
+        assert_no_presigned_query(&captured);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_chunk_body_error() {
+        // The response declares more body than it sends.
+        let (origin, request) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\npartial body",
+        );
+
+        let (error, captured) = read_failure(chunk_result(&presigned_link(&origin))).await;
+
+        assert!(
+            matches!(
+                &error,
+                Error::HttpRequestFailed { source } if source.is_body() || source.is_decode()
+            ),
+            "unexpected error: {error}"
+        );
+        assert_full_link_requested(&request);
+        assert_fetch_logged(&captured);
+        assert_no_presigned_query(&captured);
+    }
+
+    /// A malformed result chunk link fails the read with an error whose message, `Debug`
+    /// output, and source chain all omit the presigned URL found in its place.
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_malformed_link_errors() {
+        let link = presigned_link("https://bucket.s3.us-west-2.amazonaws.com");
+
+        for malformed in [
+            json!(link),
+            json!({"chunk_index": link, "external_link": link}),
+            json!({"chunk_index": 0, "external_link": [link]}),
+            json!({"chunk_index": 0, "external_link": link, "next_chunk_internal_link": [link]}),
+        ] {
+            let (error, captured) = read_failure(json!({ "external_links": [malformed] })).await;
+
+            assert!(
+                matches!(&error, Error::DeserializeExternalLinkFailed { .. }),
+                "unexpected error: {error}"
+            );
+            assert_no_presigned_query(&captured);
+        }
+    }
+
+    #[test]
+    fn presigned_query_redaction_external_link_debug() {
+        let link = ExternalLink {
+            chunk_index: 0,
+            external_link: presigned_link("https://bucket.s3.us-west-2.amazonaws.com"),
+            next_chunk_internal_link: None,
+        };
+
+        let debug = format!("{link:?}");
+        println!("debug output: {debug}");
+        assert!(
+            debug.contains(PRESIGNED_PATH),
+            "the output should still name the link's path: {debug}"
+        );
+        assert_no_presigned_query(&[debug]);
+    }
+}
