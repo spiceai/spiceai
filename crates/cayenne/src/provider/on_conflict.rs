@@ -997,6 +997,8 @@ pub(crate) struct BatchValidationResult {
     /// Count of reinsert-over-tombstone resurrections among the keys above; see
     /// [`OnConflictDeletions::reinserted_over_tombstone`].
     pub(crate) reinserted_over_tombstone: usize,
+    /// See [`OnConflictDeletions::superseded_in_both_lists`].
+    pub(crate) superseded_in_both_lists: usize,
 }
 
 pub(crate) struct PreparedInsertStream {
@@ -1149,6 +1151,9 @@ pub(crate) struct OnConflictDeletions {
     /// live-row delta. Counted ONCE per resurrected key even though the key is
     /// pushed to both a file and an inline list. See `apply_on_conflict_to_batch`.
     pub(crate) reinserted_over_tombstone: usize,
+    /// How many keys are in both a file and an inline list above for the one row
+    /// they replace ([`super::pk_index::RowLocation::FileOrInlined`]).
+    pub(crate) superseded_in_both_lists: usize,
 }
 
 impl OnConflictDeletions {
@@ -1192,7 +1197,8 @@ impl OnConflictDeletions {
             (self.deleted_pk_i64.len() + self.deleted_row_keys.len()).saturating_sub(reinserts);
         let inline_key_deletes = (self.deleted_inlined_pk_i64.len()
             + self.deleted_inlined_row_keys.len())
-        .saturating_sub(reinserts);
+        .saturating_sub(reinserts)
+        .saturating_sub(self.superseded_in_both_lists);
         file_key_deletes + position_deletes.saturating_sub(file_key_deletes) + inline_key_deletes
     }
 }
@@ -1595,6 +1601,7 @@ pub(crate) struct OnConflictValidationStream {
     pub(crate) deleted_inlined_pk_i64: Vec<i64>,
     pub(crate) deleted_inlined_row_keys: Vec<Box<[u8]>>,
     reinserted_over_tombstone: usize,
+    superseded_in_both_lists: usize,
     post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
     /// The checkout window `existing_keys` was taken under, held for the whole
     /// (lazily consumed) stream and closed by the restore that stores the keyset
@@ -1652,6 +1659,7 @@ impl OnConflictValidationStream {
             deleted_inlined_pk_i64: Vec::new(),
             deleted_inlined_row_keys: Vec::new(),
             reinserted_over_tombstone: 0,
+            superseded_in_both_lists: 0,
             post_validation,
             pk_checkout,
             repeats_resolved_after_write: false,
@@ -1743,6 +1751,7 @@ impl OnConflictValidationStream {
             deleted_inlined_pk_i64,
             deleted_inlined_row_keys,
             reinserted_over_tombstone,
+            superseded_in_both_lists,
         } = validation_result.map_err(datafusion_common::DataFusionError::from)?;
 
         for (file_path, rows) in batch_delete_specs {
@@ -1755,6 +1764,7 @@ impl OnConflictValidationStream {
         self.deleted_inlined_row_keys
             .extend(deleted_inlined_row_keys);
         self.reinserted_over_tombstone += reinserted_over_tombstone;
+        self.superseded_in_both_lists += superseded_in_both_lists;
 
         self.incoming_keys.extend(kept_keys.digests());
         self.kept_keys.absorb(kept_keys);
@@ -1814,6 +1824,7 @@ impl OnConflictValidationStream {
                 deleted_inlined_pk_i64: std::mem::take(&mut self.deleted_inlined_pk_i64),
                 deleted_inlined_row_keys: std::mem::take(&mut self.deleted_inlined_row_keys),
                 reinserted_over_tombstone: self.reinserted_over_tombstone,
+                superseded_in_both_lists: self.superseded_in_both_lists,
             },
             validated_keys: std::mem::take(&mut self.kept_keys),
         };

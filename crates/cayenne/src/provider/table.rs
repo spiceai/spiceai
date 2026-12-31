@@ -987,16 +987,9 @@ impl CayenneCdcWrite {
             }
             record_cayenne_write_phase(self.table.table_name(), "publish", publish_start);
             let retention_requested = self.table.has_retention_delete_filters();
-            if retention_requested {
-                // Match the non-pipelined path: retention's delete outcome is
-                // not yet known, so clear conservatively. See the comment in
-                // `AppendMutationWriter::write_prepared_stream`.
-                self.table.clear_cached_pk_keyset();
-            } else {
-                let record_seq = self.table.sequence_high_water().await;
-                self.table
-                    .record_file_pk_keys(&self.validated_file_keys, record_seq);
-            }
+            let record_seq = self.table.sequence_high_water().await;
+            self.table
+                .record_published_staged_pk_keys(&self.validated_file_keys, record_seq);
             // Live `num_rows` delta is inserted rows minus upsert replacements.
             // The staged path has no standalone deletes, so this remains a pure
             // append delta when `superseded_rows` is 0.
@@ -1046,11 +1039,7 @@ impl CayenneCdcWrite {
         let rows = prepared_append.finish().await?;
         record_cayenne_write_phase(table.table_name(), "publish", publish_start);
         let retention_requested = table.has_retention_delete_filters();
-        if retention_requested {
-            table.clear_cached_pk_keyset();
-        } else {
-            table.record_file_pk_keys(&self.validated_file_keys, record_seq);
-        }
+        table.record_published_staged_pk_keys(&self.validated_file_keys, record_seq);
         let stats = self.stats.take();
         let run = {
             let table = table.clone_for_write_operations();
@@ -1187,11 +1176,7 @@ impl CayenneCdcWrite {
             // A later write of the scope reads this one from the writer view:
             // its keys are in the keyset now, the keys it tombstones count as
             // tombstoned, and a delete need not wait for its publish.
-            if table.has_retention_delete_filters() {
-                table.clear_cached_pk_keyset();
-            } else {
-                table.record_file_pk_keys(&publish.validated_file_keys, record_seq);
-            }
+            table.record_published_staged_pk_keys(&publish.validated_file_keys, record_seq);
             publish.held = Some((
                 table.hold_unpublished(
                     scope,
@@ -1319,6 +1304,23 @@ async fn commit_one_record(
         .await
 }
 
+/// Settles the cached primary-key index when a retention pass ends, under the
+/// `write_lock` the pass holds. A pass that fails or is dropped may have deleted
+/// rows it did not count, so it clears the index.
+struct PkIndexExpiry<'a> {
+    table: &'a CayenneTableProvider,
+    deleted: Option<u64>,
+}
+
+impl Drop for PkIndexExpiry<'_> {
+    fn drop(&mut self) {
+        match self.deleted {
+            Some(deleted) => self.table.expire_pk_index_keys(deleted),
+            None => self.table.clear_cached_pk_keyset(),
+        }
+    }
+}
+
 /// The in-memory half of [`CayenneCdcWrite::finish_in_one_record`]: what makes
 /// a committed keyed write's rows visible.
 struct OneRecordPublish {
@@ -1373,12 +1375,8 @@ impl OneRecordPublish {
         }
         record_cayenne_write_phase(table.table_name(), "publish", publish_start);
         let retention_requested = table.has_retention_delete_filters();
-        if retention_requested {
-            table.clear_cached_pk_keyset();
-        } else {
-            let record_seq = table.sequence_high_water().await;
-            table.record_file_pk_keys(&validated_file_keys, record_seq);
-        }
+        let record_seq = table.sequence_high_water().await;
+        table.record_published_staged_pk_keys(&validated_file_keys, record_seq);
         let live_rows_delta = i64::try_from(rows)
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
@@ -4632,6 +4630,10 @@ pub struct CayenneTableProvider {
     /// re-armed by `clear_cached_pk_keyset`. Shared across clones so every
     /// writer observes the same probe state.
     pk_warm_probe_done: Arc<AtomicBool>,
+    /// Rows retention deleted whose keys the cached primary-key index may still
+    /// hold, and how many keys it held at the first of those deletes; see
+    /// [`Self::expire_pk_index_keys`].
+    pk_index_expired: Arc<ParkingMutex<Option<(u64, u64)>>>,
     /// Resident-byte components of the two PK caches, published as their SUM
     /// through `table_memory.set_keyset_bytes` (a single slot — writing one
     /// cache's size alone would under-account the other by up to a full budget
@@ -19690,6 +19692,7 @@ impl CayenneTableProvider {
             pk_keyset_pending: Arc::new(ParkingMutex::new(PendingPkKeys::default())),
             sharded_pk_keyset_pending: Arc::new(ParkingMutex::new(PendingPkKeys::default())),
             pk_warm_probe_done: Arc::new(AtomicBool::new(false)),
+            pk_index_expired: Arc::new(ParkingMutex::new(None)),
             pk_keyset_bytes_single: Arc::new(AtomicUsize::new(0)),
             pk_keyset_bytes_sharded: Arc::new(AtomicUsize::new(0)),
             pk_keyset_publish_lock: Arc::new(ParkingMutex::new(())),
@@ -22942,6 +22945,7 @@ impl CayenneTableProvider {
             pk_keyset_pending: Arc::clone(&self.pk_keyset_pending),
             sharded_pk_keyset_pending: Arc::clone(&self.sharded_pk_keyset_pending),
             pk_warm_probe_done: Arc::clone(&self.pk_warm_probe_done),
+            pk_index_expired: Arc::clone(&self.pk_index_expired),
             pk_keyset_bytes_single: Arc::clone(&self.pk_keyset_bytes_single),
             pk_keyset_bytes_sharded: Arc::clone(&self.pk_keyset_bytes_sharded),
             pk_keyset_publish_lock: Arc::clone(&self.pk_keyset_publish_lock),
@@ -23792,6 +23796,7 @@ impl CayenneTableProvider {
             // `write_lock`.
             *guard = None;
             drop(guard);
+            *self.pk_index_expired.lock() = None;
             self.track_pk_index_discard(
                 "table_keyset",
                 index.bloom_density().is_some(),
@@ -24251,6 +24256,47 @@ impl CayenneTableProvider {
         // the caches also emptied the table (delete-all/TRUNCATE), the next
         // write re-installs warm empty caches instead of paying a rebuild.
         self.pk_warm_probe_done.store(false, Ordering::Release);
+        *self.pk_index_expired.lock() = None;
+    }
+
+    /// Bring the cached primary-key index in line with a retention pass that
+    /// deleted `deleted` rows, whose keys it does not name. The caller holds
+    /// `write_lock`.
+    ///
+    /// On an upsert table a deleted key left in the index costs one redundant
+    /// delete when the key is written again (see
+    /// [`super::pk_index::PkBloom`]), and a transaction learns of the delete
+    /// from [`Self::left_keys`]. So the index is kept until about half its keys
+    /// have expired: rows that expire continuously then neither rebuild it on
+    /// every pass nor grow it without bound. Any other table drops a new row
+    /// whose key the index still holds, and a table in memory keeps no tombstone
+    /// that tells such a row from an update, so both clear the index.
+    fn expire_pk_index_keys(&self, deleted: u64) {
+        if deleted == 0 {
+            return;
+        }
+        if self.upsert_bloom_eligible() && !self.is_memory_resident_mode() {
+            let mut expired = self.pk_index_expired.lock();
+            // Counted once per index: counting a Bloom filter's keys reads it whole.
+            let (deleted_so_far, keys) = expired.get_or_insert_with(|| {
+                let table_wide = self
+                    .pk_keyset_cache
+                    .lock()
+                    .as_ref()
+                    .map_or(0, CachedPkIndex::distinct_keys);
+                let sharded = self
+                    .sharded_pk_keyset_cache
+                    .lock()
+                    .as_ref()
+                    .map_or(0, ShardedPkIndex::distinct_keys);
+                (0, table_wide.max(sharded) as u64)
+            });
+            *deleted_so_far = deleted_so_far.saturating_add(deleted);
+            if *deleted_so_far < keys.div_ceil(2) {
+                return;
+            }
+        }
+        self.clear_cached_pk_keyset();
     }
 
     /// Single funnel for (re)setting `cold_pk_existence`: keeps the view's
@@ -24624,6 +24670,33 @@ impl CayenneTableProvider {
 
     pub(crate) fn record_file_pk_keys(&self, keys: &PkDigestSet, sequence: i64) {
         self.record_pk_keys_with_location(keys, &RowLocation::FileUnlocated, sequence);
+    }
+
+    /// Record the keys of a write that has staged but not published.
+    pub(crate) fn record_staged_pk_keys(&self, keys: &PkDigestSet, sequence: i64) {
+        self.record_pk_keys_with_location(keys, &RowLocation::FileOrInlined, sequence);
+    }
+
+    /// Bring the cached primary-key index in line with a finished write of `keys`
+    /// to files. A retention pass may delete rows of these keys at any time, and
+    /// only an upsert table tolerates an index that still holds them (see
+    /// [`Self::expire_pk_index_keys`]), so any other table with retention clears it.
+    pub(crate) fn record_written_file_pk_keys(&self, keys: &PkDigestSet, sequence: i64) {
+        self.record_written_pk_keys(keys, &RowLocation::FileUnlocated, sequence);
+    }
+
+    /// [`Self::record_written_file_pk_keys`] for a write that recorded its keys
+    /// when it staged, before later writes that may have finished already.
+    fn record_published_staged_pk_keys(&self, keys: &PkDigestSet, sequence: i64) {
+        self.record_written_pk_keys(keys, &RowLocation::FileOrInlined, sequence);
+    }
+
+    fn record_written_pk_keys(&self, keys: &PkDigestSet, location: &RowLocation, sequence: i64) {
+        if self.has_retention_delete_filters() && !self.upsert_bloom_eligible() {
+            self.clear_cached_pk_keyset();
+        } else {
+            self.record_pk_keys_with_location(keys, location, sequence);
+        }
     }
 
     /// Record keys a mem-tier append just published; see
@@ -25161,7 +25234,11 @@ impl CayenneTableProvider {
                     && self.should_capture_positions()
                 {
                     for (key, position) in entries {
-                        if let Some(location) = keyset.location_mut(&key) {
+                        // The live version of a key that may be inline is not this
+                        // file's, so its location must keep saying so.
+                        if let Some(location) = keyset.location_mut(&key)
+                            && !location.may_be_inlined()
+                        {
                             *location = RowLocation::FilePositioned {
                                 file_path: Arc::clone(&file_path),
                                 position,
@@ -26018,7 +26095,8 @@ impl CayenneTableProvider {
     ///
     /// Exactly the shape of [`Self::fold_mem_tier_keys_into_keyset`], and safe
     /// for the same reasons: keys already present from the durable scan keep
-    /// their `RowLocation`, and an over-approximation only removes false
+    /// their `RowLocation`, widened to [`RowLocation::FileOrInlined`] if it was
+    /// inline, and an over-approximation only removes false
     /// negatives — a key whose append later aborts costs a redundant, correct
     /// upsert tombstone. `staged_keys` MUST be captured under the same listing
     /// fence as the snapshot list (see the caller).
@@ -26028,8 +26106,7 @@ impl CayenneTableProvider {
     ) {
         for keys in staged_keys {
             for key in keys.iter() {
-                // Single hash lookup, preserving any durable-scan `RowLocation`.
-                keyset.insert_if_absent(key.clone(), RowLocation::FileUnlocated);
+                keyset.insert_staged(key.clone());
             }
         }
     }
@@ -27102,6 +27179,7 @@ impl CayenneTableProvider {
         // key so `total_superseded` can exclude them from the live-row delta (a
         // resurrection adds a live row, it does not supersede one).
         let mut reinserted_over_tombstone: usize = 0;
+        let mut superseded_in_both_lists: usize = 0;
 
         // Re-insert-over-tombstone probe (upsert correctness): a key may be ABSENT
         // from the visible existence index yet still carry a pending DELETE
@@ -27217,19 +27295,22 @@ impl CayenneTableProvider {
              deleted_pk_i64: &mut Vec<i64>,
              deleted_inlined_pk_i64: &mut Vec<i64>,
              deleted_row_keys: &mut Vec<Box<[u8]>>,
-             deleted_inlined_row_keys: &mut Vec<Box<[u8]>>| {
+             deleted_inlined_row_keys: &mut Vec<Box<[u8]>>,
+             superseded_in_both_lists: &mut usize| {
                 match &self.pk_deletion_strategy {
                     PkDeletionStrategyWithCache::Int64Pk { .. } => {
                         if let Some(arr) = int64_pk_array {
                             let value = arr.value(row_idx);
                             deleted_pk_i64.push(value);
                             deleted_inlined_pk_i64.push(value);
+                            *superseded_in_both_lists += 1;
                         }
                     }
                     PkDeletionStrategyWithCache::RowConverterBased { .. } => {
                         let row_key = bytes_key(key);
                         deleted_row_keys.push(row_key.clone());
                         deleted_inlined_row_keys.push(row_key);
+                        *superseded_in_both_lists += 1;
                     }
                     PkDeletionStrategyWithCache::PositionBased { .. } => {}
                 }
@@ -27340,13 +27421,16 @@ impl CayenneTableProvider {
                                 true
                             }
                             OnConflict::Upsert(_) => {
-                                let is_inlined_conflict = matches!(existing, RowLocation::Inlined);
+                                if matches!(existing, RowLocation::FileOrInlined) {
+                                    superseded_in_both_lists += 1;
+                                }
                                 match &self.pk_deletion_strategy {
                                     PkDeletionStrategyWithCache::Int64Pk { .. } => {
                                         if let Some(arr) = int64_pk_array {
-                                            if is_inlined_conflict {
+                                            if existing.may_be_inlined() {
                                                 deleted_inlined_pk_i64.push(arr.value(row_idx));
-                                            } else {
+                                            }
+                                            if existing.may_be_in_file() {
                                                 deleted_pk_i64.push(arr.value(row_idx));
                                             }
                                         }
@@ -27355,9 +27439,10 @@ impl CayenneTableProvider {
                                         // Delete lists retain their own copy of the encoded key
                                         // until the catalog commit.
                                         let row_key = bytes_key(key.as_ref());
-                                        if is_inlined_conflict {
-                                            deleted_inlined_row_keys.push(row_key);
-                                        } else {
+                                        if existing.may_be_inlined() {
+                                            deleted_inlined_row_keys.push(row_key.clone());
+                                        }
+                                        if existing.may_be_in_file() {
                                             deleted_row_keys.push(row_key);
                                         }
                                     }
@@ -27417,6 +27502,7 @@ impl CayenneTableProvider {
                             &mut deleted_inlined_pk_i64,
                             &mut deleted_row_keys,
                             &mut deleted_inlined_row_keys,
+                            &mut superseded_in_both_lists,
                         );
                         true
                     } else {
@@ -27457,21 +27543,15 @@ impl CayenneTableProvider {
                         pending.is_incomplete() || pending.location_by_digest(digest).is_some()
                     });
                     if bloom.maybe_contains(key.as_ref()) || pending_hit {
-                        match &self.pk_deletion_strategy {
-                            PkDeletionStrategyWithCache::Int64Pk { .. } => {
-                                if let Some(arr) = int64_pk_array {
-                                    let value = arr.value(row_idx);
-                                    deleted_pk_i64.push(value);
-                                    deleted_inlined_pk_i64.push(value);
-                                }
-                            }
-                            PkDeletionStrategyWithCache::RowConverterBased { .. } => {
-                                let row_key = bytes_key(key.as_ref());
-                                deleted_row_keys.push(row_key.clone());
-                                deleted_inlined_row_keys.push(row_key);
-                            }
-                            PkDeletionStrategyWithCache::PositionBased { .. } => {}
-                        }
+                        push_key_supersede(
+                            row_idx,
+                            key.as_ref(),
+                            &mut deleted_pk_i64,
+                            &mut deleted_inlined_pk_i64,
+                            &mut deleted_row_keys,
+                            &mut deleted_inlined_row_keys,
+                            &mut superseded_in_both_lists,
+                        );
                     } else if cold_existence
                         .as_ref()
                         .is_some_and(|c| c.maybe_contains(key.as_ref()))
@@ -27486,6 +27566,7 @@ impl CayenneTableProvider {
                             &mut deleted_inlined_pk_i64,
                             &mut deleted_row_keys,
                             &mut deleted_inlined_row_keys,
+                            &mut superseded_in_both_lists,
                         );
                     } else {
                         // Bloom MISS ⇒ key is definitely not live (blooms have no
@@ -27527,6 +27608,7 @@ impl CayenneTableProvider {
             deleted_inlined_pk_i64,
             deleted_inlined_row_keys,
             reinserted_over_tombstone,
+            superseded_in_both_lists,
         })
     }
 
@@ -27683,6 +27765,7 @@ impl CayenneTableProvider {
         let mut deleted_inlined_pk_i64: Vec<i64> = Vec::new();
         let mut deleted_inlined_row_keys: Vec<Box<[u8]>> = Vec::new();
         let mut reinserted_over_tombstone: usize = 0;
+        let mut superseded_in_both_lists: usize = 0;
         let mut kept_keys: PkDigestSet = PkDigestSet::default();
         let mut filtered_batches: Vec<RecordBatch> = Vec::new();
 
@@ -27776,6 +27859,7 @@ impl CayenneTableProvider {
             deleted_inlined_pk_i64.extend(result.deleted_inlined_pk_i64);
             deleted_inlined_row_keys.extend(result.deleted_inlined_row_keys);
             reinserted_over_tombstone += result.reinserted_over_tombstone;
+            superseded_in_both_lists += result.superseded_in_both_lists;
             incoming_keys.extend(result.kept_keys.digests());
             kept_keys.absorb(result.kept_keys);
             if let Some(fb) = result.filtered_batch
@@ -27796,6 +27880,7 @@ impl CayenneTableProvider {
                 deleted_inlined_pk_i64,
                 deleted_inlined_row_keys,
                 reinserted_over_tombstone,
+                superseded_in_both_lists,
             },
             kept_keys,
         ))
@@ -28170,6 +28255,8 @@ impl CayenneTableProvider {
             combined
                 .deleted_inlined_row_keys
                 .append(&mut deletions.deleted_inlined_row_keys);
+            combined.reinserted_over_tombstone += deletions.reinserted_over_tombstone;
+            combined.superseded_in_both_lists += deletions.superseded_in_both_lists;
         }
 
         // 6. Resync the resident-keyset byte accounting: the under-lock per-shard
@@ -29563,6 +29650,7 @@ impl CayenneTableProvider {
             deleted_inlined_row_keys,
             // Already folded into `superseded` above; not needed past this point.
             reinserted_over_tombstone: _,
+            superseded_in_both_lists: _,
         } = on_conflict_deletions;
 
         // Inline-bearing batches now STAGE inert (Option D): the tombstone is
@@ -30252,6 +30340,7 @@ impl CayenneTableProvider {
             // Live-row-delta accounting only (see `total_superseded`); the actual
             // delete/reinsert I/O below works off the key lists.
             reinserted_over_tombstone: _,
+            superseded_in_both_lists: _,
         } = on_conflict_deletions;
 
         let has_file_key_deletions = !deleted_pk_i64.is_empty() || !deleted_row_keys.is_empty();
@@ -49327,6 +49416,10 @@ impl CayenneTableProvider {
         // before the durable delete for the reason documented on it.
         let sink = self.taint_row_count_exactness(Arc::new(sink));
 
+        let mut index_expiry = PkIndexExpiry {
+            table: self,
+            deleted: None,
+        };
         let unknown = self.left_keys().note_unknown();
         let file_deleted = sink
             .delete_from(Arc::new(util::session_state::task_context()))
@@ -49359,18 +49452,16 @@ impl CayenneTableProvider {
             .map_err(|err| retention_failed(Box::new(err)))?;
 
         let deleted_count = file_deleted.saturating_add(mem_tier_deleted);
-        // Cleared INSIDE the hold. A key this pass just removed stays in the existence
-        // cache until something clears it, and on a `DoNothing` table a concurrent insert
-        // that takes `write_lock` in that window is dropped as a duplicate of a row that
-        // no longer exists. Clearing after the fact cannot undo a conflict decision
-        // already taken.
+        // Settled INSIDE the hold. A key this pass just removed stays in the existence
+        // cache, and on a `DoNothing` table a concurrent insert that takes `write_lock`
+        // before the cache is cleared is dropped as a duplicate of a row that no longer
+        // exists. Clearing after the fact cannot undo a conflict decision already taken.
         //
         // The in-memory deletion index needs no reload: the sink published its deletes
         // to it. A reload outside this hold could drop a delete published meanwhile, so
         // a row an upsert has just replaced would show again.
-        if deleted_count > 0 {
-            self.clear_cached_pk_keyset();
-        }
+        index_expiry.deleted = Some(deleted_count);
+        drop(index_expiry);
         drop(write_guard);
 
         maintenance_metrics::track_maintenance(
@@ -62957,6 +63048,11 @@ impl CayenneTableProvider {
             .commit_pending_for(&self.table_metadata.table_id)
             .await?;
         self.clear_flushed_inline_state(&capture);
+        if !capture.partial {
+            // No row is inline, so an index that says one may be would have every
+            // later update of its key write an inline tombstone.
+            self.flip_inlined_keyset_entries_to_file_unlocated();
+        }
         Ok(InlineFlushCaptured::NoRows(InlineFlushOutcome {
             removed: true,
             partial: capture.partial,
@@ -109539,16 +109635,6 @@ mod tests {
             "precondition: the rows must be in the metastore inline corpus"
         );
 
-        // Recording the inlined keys here would leave the cache naming rows retention is
-        // about to delete, and a later `DoNothing` insert validating against one of them
-        // would be dropped as a duplicate of a row that no longer exists. The durable and
-        // staged paths clear instead of record for exactly this reason.
-        assert!(
-            provider.sharded_pk_keyset_cache.lock().is_none(),
-            "arming retention must clear the PK keyset rather than record keys the \
-             pass may remove"
-        );
-
         provider
             .flush_pending_maintenance()
             .await
@@ -123229,6 +123315,7 @@ mod tests {
     mod partitioned_encode_budget;
     mod repeated_keys;
     mod replica_read_deadline;
+    mod retention_pk_index;
     mod retention_staged_appends;
     mod retired_segment_release;
     mod rows_written_after_delete;

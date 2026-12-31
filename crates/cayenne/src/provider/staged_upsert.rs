@@ -618,12 +618,8 @@ impl PreparedTxnCommit {
             live_rows_delta,
             published_live_rows_delta,
         );
-        if retention_requested {
-            self.table.clear_cached_pk_keyset();
-        } else {
-            self.table
-                .record_file_pk_keys(&self.validated_keys, sequence);
-        }
+        self.table
+            .record_written_file_pk_keys(&self.validated_keys, sequence);
         Ok(self.row_count)
     }
 
