@@ -176,11 +176,20 @@ impl OptimizerRule for CayenneCteMaterialization {
         RULE_NAME
     }
 
+    #[expect(
+        clippy::only_used_in_recursion,
+        reason = "OptimizerConfig is forwarded to the input of Analyze"
+    )]
     fn rewrite(
         &self,
         plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
+        config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        // `DataFusion` plans `Analyze` only as the root of the plan.
+        if matches!(plan, LogicalPlan::Analyze(_)) {
+            return plan.map_children(|input| self.rewrite(input, config));
+        }
+
         let Some(candidate) = self.find_candidate(&plan)? else {
             return Ok(Transformed::no(plan));
         };
@@ -1402,6 +1411,26 @@ mod tests {
             1,
             "GROUP BY aggregate should run once:\n{}",
             rewritten.data
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explain_analyze_of_a_materialized_cte_runs() -> Result<()> {
+        let ctx = session_with_rule();
+        register_i64(&ctx, "t", "x", &[1, 1, 2])?;
+        let batches = collect_sql(
+            &ctx,
+            "EXPLAIN ANALYZE WITH expensive AS (SELECT x, count(*) AS n FROM t GROUP BY x) \
+             SELECT a.x, b.n FROM expensive a JOIN expensive b ON a.x = b.x",
+        )
+        .await?;
+        let plan = utf8_col(&batches, 1);
+        assert!(
+            plan.iter()
+                .flatten()
+                .any(|text| text.contains("MaterializedCteExec: name=expensive")),
+            "{plan:?}"
         );
         Ok(())
     }

@@ -5,7 +5,7 @@ description: >
   once, with those filters joined by OR. A filter may only move there if no
   operator in between needs the rows it drops, such as an outer join, an
   aggregate, a limit or a window, and only as a filter on the same columns.
-  Each query returns DuckDB's rows.
+  Each query returns DuckDB's rows, and `EXPLAIN ANALYZE` runs.
 
 sources:
   ref: { kind: duckdb }
@@ -45,6 +45,9 @@ steps:
       WITH staff AS (SELECT id, manager_id, active FROM emp)
       SELECT e.id FROM staff e LEFT JOIN staff m ON e.manager_id = m.id WHERE e.active AND m.id IS NULL
   - explain: *left-where
+    contains: ['MaterializedCteExec: name=staff']
+  - explain: *left-where
+    analyze: true
     contains: ['MaterializedCteExec: name=staff']
   - query: |
       WITH staff AS (SELECT id, manager_id, active FROM emp)
