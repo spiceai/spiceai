@@ -1,0 +1,385 @@
+name: huggingface-types-and-width
+duration: 8s
+description: >
+  A Hugging Face dataset returns every value of its files as DuckDB holds them,
+  federated and accelerated. The Parquet file has a column of each core type
+  (boolean, signed and unsigned integers, floats, date, time, timestamps with and
+  without a time zone, text, binary, decimals, an enum (which DuckDB writes as text), a list and a struct) with
+  its limits and NULL; the CSV, TSV and JSON Lines files have the types those
+  formats can carry. A Parquet, a CSV and a JSON Lines file of 1,000 columns each
+  load with all of them, and every value comes back under its own column. The
+  server answers as the Hub's API does.
+
+sources:
+  want: { kind: duckdb }
+  hub:
+    kind: docker
+    image: docker.io/library/python:3.14-slim
+    ports: [8000]
+    command:
+      - python
+      - -c
+      - |
+        import hashlib, json, lzma
+        from base64 import b64decode
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        # Written by DuckDB 2.0.1: `COPY types TO 'types.parquet'`, and the table `wide`.
+        FILES = {"types.parquet": lzma.decompress(b64decode(
+            "/Td6WFoAAATm1rRGBMCxCeIZIQEcAAAAAAAAACzzLGPgDOEEqV0AKBBGiEySWHZefsoAzQEHFMZ9WKoAPANRLXDXTwTdsGlpAUAsEKyN9LFejr"
+            "p/PkyJ/qYJEpA7PhAzGwtDXqyURt8ETh5Rpgg5D9ooxqIMspxvygQsL4gfhBM+GQdCMHy2Dz0Pa2rvw5v9RUJcgDi1TAFQNrf7gnLEwteEPWBF"
+            "+QG6jSoPSW5JfxaksxcGbXxo9ywP5StBFBmAsNZENuN7QvhTTQI6kBUwL7fE3LZMHsTnHcWid5cw4+qtryacNY4NcrzvJpW4n09fA45gzMMmuD"
+            "Ue6rVr+nUOZuYGawpBmgX/StOBuUBMivlaRAvM/w9BPewZxtJv7Q3cxSnxUJ7CAdbMu+wvH0M2UlThTQs5+LKrCdS1vTW2ORyUCJVHas9BAh1D"
+            "gKFH06AeUo32xFLIiQ2Uti+vSsq5rN/rkPbXtbcz13piZ0T81t2bnwLCQS9HhyVPJwiFXzKtliNd2YG7xM4unQ6meQN5NIadQLNjoNaPz5V7Kh"
+            "L2esn4VwX5E0GP4XjPFXm8jd8+LrZeXLCKoXekE424+ba4zVohJAu4fIpo0CZP1dcCE4P6OzF2Fxtl+rvzNMGgMh8oZja+Mi7cjRjxU/CMpoy3"
+            "Z6Sb4VNLncUDXaeD1PsV222MahVO1bVaMnpcX51uAjab74D9nJMNkfvqcRd+qg+6gECnitlE2GSvCC758KpoT2eGwtOljniu3EwNEzA7X4jKsr"
+            "3oOdTQT2u1Fyk3KHQV28MNpfStEPVEm3O2tlbJTjcoOremNh6z6g8TqQ2BxmvPhkxRXdcpYes9uD/psLojcmTP5g9OyVeMTYbK61PjGzyCKZtJ"
+            "EaSmVt1N+8/MbtggxqNeJhQHMn8hrJw6ntdfdP1ba6R3jHZdBTS3joIQBGh/hh2fxxjBiXieAsFOcNbhcOKmoYy/zEvTl6UlZGnA7yta+Oop4M"
+            "z10Klkbv111zftmlTtuZMlh/Kjl0c++4d+liSTU6aFqXL5aFlUWniz9pLGbCLX7vWGDY7rFFYFlmtQ/PydyWUC+kriU+IVQtO+hNhjTfwIhkEf"
+            "FlPIFvBD0fsmdfTzq0U6Pd5SyTUdyryxLxuM4mGqzj9on22AQevIN2w0W9ci/e4n8Y1fh6Vezszp3ncc1UnmtK149SMLfHJoZfc/WZhSCE8B/X"
+            "VXECYF4VlasVdmcjcAHErWH+L4sALNW7kwLSSci+NDXMp84Y3HOBThHIo7v1J//JsccpZnyaWFiIFfNUifdbzmM1ps7PhO6iGJx2jw7m87+Yr9"
+            "HI/KFbYgWSXLnaHIe5p390kgaP9ojnbTe6cJDTBl3WBtPyvRXTCw4kFHSsNPWAy4PAyZjpwPLgf3BayVbAGyo6WZPrhXA0SCKN6lHrOwE3q+oy"
+            "CjFZWc5NEc0Z2VKZn67d49uMs0gZ1W/mA4GyiHkiwM2PAxBdOBhAt6moim7LRiHTR/kkBchYQYrABizyurZd8opHrZLWzUmU5D2zTy/y0OoGQm"
+            "dd8NjSBXTwRH+foo9FarBr8yrBu+NLp3es2vLn/RJmxYfI0Cq/2XDSlqPR0G19QCkYmA+TIPdWQTvd3CnGd6xsNoE9wOn3TIH6QvlnQAAAAApX"
+            "RJCyBpf6QAAc0J4hkAAIqqsgyxxGf7AgAAAAAEWVo="
+        )), "wide.parquet": lzma.decompress(b64decode(
+            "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"
+            "scRn+wIAAAAABFla"
+        ))}
+        SHA = "1" * 40
+        NAMES = ["Id", "c_bool", "c_i32", "c_i64", "c_f64", "c_date", "c_ts", "C_Text", "c_d5"]
+        ROWS = [
+            [1, True, 2147483647, 9223372036854775807, 2.25, "2026-12-30", "2026-12-30 01:02:03.123456", "日本語 😀", 9999.9],
+            [2, False, -2147483648, -9223372036854775808, -2.25, "0001-01-01", "0001-01-01 00:00:00.000001", "a,\"b\"", -9999.9],
+            [3] + [None] * 8,
+        ]
+        WIDE = ["id"] + ["c%03d" % i for i in range(999)]
+        WIDE_ROWS = [[g] + [None if g == i % 3 + 1 else g * 10000 + i for i in range(999)] for g in (1, 2, 3)]
+
+        def cell(value, comma):
+            if value is None:
+                return ""
+            text = str(value).lower() if isinstance(value, bool) else str(value)
+            return '"%s"' % text.replace('"', '""') if '"' in text or comma in text else text
+
+        def text(names, rows, comma):
+            return "".join(comma.join(cell(v, comma) for v in row) + "\n" for row in [names] + rows).encode()
+
+        def lines(names, rows):
+            return "".join(json.dumps(dict(zip(names, row))) + "\n" for row in rows).encode()
+
+        FILES["types.csv"], FILES["types.tsv"] = text(NAMES, ROWS, ","), text(NAMES, ROWS, "\t")
+        FILES["types.jsonl"] = lines(NAMES, ROWS)
+        FILES["wide.csv"], FILES["wide.jsonl"] = text(WIDE, WIDE_ROWS, ","), lines(WIDE, WIDE_ROWS)
+
+        def entry(name):
+            return {"type": "file", "path": name, "size": len(FILES[name]), "oid": hashlib.sha1(FILES[name]).hexdigest()}
+
+        class Hub(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body, headers={}):
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if urlparse(self.path).path != f"/api/datasets/o/r/paths-info/{SHA}":
+                    return self.answer(404, b"", {"x-error-code": "RevisionNotFound"})
+                self.answer(200, json.dumps([entry(p) for p in form["paths"] if p in FILES]).encode())
+
+            def do_GET(self):
+                if "%2F" in urlparse(self.path).path.upper():
+                    return self.answer(404, b"", {"x-error-code": "EntryNotFound"})
+                path = unquote(urlparse(self.path).path)
+                if path == "/ready":
+                    return self.answer(200, b"")
+                if path in ("/api/datasets/o/r/revision/main", f"/api/datasets/o/r/revision/{SHA}"):
+                    return self.answer(200, json.dumps({"sha": SHA, "lastModified": "2026-01-01T00:00:00.000Z"}).encode())
+                if path.rstrip("/") == f"/api/datasets/o/r/tree/{SHA}":
+                    return self.answer(200, json.dumps([entry(name) for name in FILES]).encode())
+                data = FILES.get(path.removeprefix(f"/datasets/o/r/resolve/{SHA}/"))
+                if data is None:
+                    return self.answer(404, b"", {"x-error-code": "EntryNotFound"})
+                if "Range" not in self.headers:
+                    return self.answer(200, data)
+                if not self.headers["Range"].startswith("bytes="):
+                    return self.answer(400, b"")
+                first, last = self.headers["Range"].removeprefix("bytes=").split("-")
+                first, last = (max(0, len(data) - int(last)), len(data) - 1) if first == "" else (int(first), min(int(last or len(data) - 1), len(data) - 1))
+                self.answer(206, data[first : last + 1], {"Content-Range": f"bytes {first}-{last}/{len(data)}"})
+
+        ThreadingHTTPServer(("0.0.0.0", 8000), Hub).serve_forever()
+    ready: python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready')"
+
+variants:
+  federated: {}
+  cayenne: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: huggingface-types-and-width
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: hf://datasets/o/r/types.parquet
+      name: types_parquet
+      params: &hub { hf_endpoint: 'http://127.0.0.1:${sources.hub.port.8000}', hf_token: hf_test }
+    - { from: 'hf://datasets/o/r/types.csv', name: types_csv, params: *hub }
+    - { from: 'hf://datasets/o/r/types.tsv', name: types_tsv, params: *hub }
+    - { from: 'hf://datasets/o/r/types.jsonl', name: types_jsonl, params: *hub }
+    - { from: 'hf://datasets/o/r/wide.parquet', name: wide_parquet, params: *hub }
+    - { from: 'hf://datasets/o/r/wide.csv', name: wide_csv, params: *hub }
+    - { from: 'hf://datasets/o/r/wide.jsonl', name: wide_jsonl, params: *hub }
+
+steps:
+  # Row 1 holds the largest values, row 2 the smallest, and row 3 NULL. Column n (c000 to c998)
+  # of row id of `wide` is id * 10000 + n, and NULL where id is n % 3 + 1.
+  - source-exec:
+      want: |
+        CREATE TABLE types AS SELECT * FROM (VALUES
+         (1,true,127::TINYINT,32767::SMALLINT,2147483647,9223372036854775807::BIGINT,255::UTINYINT,18446744073709551615::UBIGINT,1.5::FLOAT,2.25::DOUBLE,DATE '2026-12-30',TIME '23:59:59.999999',TIMESTAMP '2026-12-30 01:02:03.123456',TIMESTAMP_MS '1969-12-31 23:59:59.999',TIMESTAMPTZ '2026-12-30 01:02:03.123456+00','日本語 😀','\xAB\xCD'::BLOB,9999.9::DECIMAL(5,1),9999999999999999999999999999.9999999999::DECIMAL(38,10),[1,2,3],{'A':1,'b':'x'},'happy'),
+         (2,false,-128,-32768,-2147483648,-9223372036854775808,0,0,-1.5,-2.25,DATE '0001-01-01',TIME '00:00:00',TIMESTAMP '0001-01-01 00:00:00.000001',TIMESTAMP_MS '0001-01-01 00:00:00.001',TIMESTAMPTZ '1900-01-01 00:00:00+00','','\x00\xFF'::BLOB,-9999.9,-9999999999999999999999999999.9999999999,[-1,NULL],{'A':NULL,'b':NULL},'sad'),
+         (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
+        ) v("Id",c_bool,c_i8,c_i16,c_i32,c_i64,c_u8,c_u64,c_f32,c_f64,c_date,c_time,c_ts,c_tsms,c_tstz,"C_Text",c_bin,c_d5,c_d38,c_list,c_struct,c_en);
+        CREATE TABLE text_types AS SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, CASE "Id" WHEN 2 THEN 'a,"b"' ELSE "C_Text" END AS "C_Text", c_d5::DOUBLE AS c_d5 FROM types;
+        CREATE TABLE wide AS PIVOT (
+          SELECT g AS id, printf('c%03d', i) AS k, CASE WHEN g = i % 3 + 1 THEN NULL ELSE g * 10000 + i END AS v
+          FROM range(1, 4) a(g), range(999) b(i)
+        ) ON k USING first(v) GROUP BY id;
+  - start: {}
+  # The types the Parquet format defines for the columns DuckDB wrote. Spice holds text and
+  # binary in the Large types, whose offsets are 64 bits wide.
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_parquet'
+    expect:
+      rows:
+        - [Id, 'Int32']
+        - [c_bool, 'Boolean']
+        - [c_i8, 'Int8']
+        - [c_i16, 'Int16']
+        - [c_i32, 'Int32']
+        - [c_i64, 'Int64']
+        - [c_u8, 'UInt8']
+        - [c_u64, 'UInt64']
+        - [c_f32, 'Float32']
+        - [c_f64, 'Float64']
+        - [c_date, 'Date32']
+        - [c_time, 'Time64(µs)']
+        - [c_ts, 'Timestamp(µs)']
+        - [c_tsms, 'Timestamp(ms)']
+        - [c_tstz, 'Timestamp(µs, "UTC")']
+        - [C_Text, 'LargeUtf8']
+        - [c_bin, 'LargeBinary']
+        - [c_d5, 'Decimal128(5, 1)']
+        - [c_d38, 'Decimal128(38, 10)']
+        - [c_list, "List(Int32, field: 'element')"]
+        - [c_struct, 'Struct("A": Int32, "b": Utf8)']
+        - [c_en, 'LargeUtf8']
+  # A comparison cannot tell these milliseconds before 1970 from those a second later.
+  - query: SELECT "Id", CAST(c_tsms AS BIGINT) AS ms FROM types_parquet ORDER BY "Id"
+    expect: { rows: [['1', '-1'], ['2', '-62135596799999'], ['3', null]] }
+  - query: SELECT "Id", c_bool, c_i8, c_i16, c_i32, c_i64, c_u8, c_u64, c_f32, c_f64, c_date, c_time, c_ts, c_tsms, c_tstz, "C_Text", c_d5, c_d38, c_en, encode(c_bin, 'hex') AS c_bin FROM types_parquet ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_bool, c_i8, c_i16, c_i32, c_i64, c_u8, c_u64, c_f32, c_f64, c_date, c_time, c_ts, c_tsms, c_tstz AT TIME ZONE 'UTC' AS c_tstz, "C_Text", c_d5, c_d38, c_en::VARCHAR AS c_en, lower(hex(c_bin)) AS c_bin FROM types ORDER BY "Id"
+    comparison: exact
+    expect: { oracle: want }
+  - query: SELECT "Id", c_list IS NULL AS no_list, array_length(c_list) AS n, c_list[1] AS l1, c_list[2] AS l2, c_list[3] AS l3, c_struct IS NULL AS no_struct, c_struct['A'] AS a, c_struct['b'] AS b FROM types_parquet ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_list IS NULL AS no_list, len(c_list) AS n, c_list[1] AS l1, c_list[2] AS l2, c_list[3] AS l3, c_struct IS NULL AS no_struct, c_struct['A'] AS a, c_struct['b'] AS b FROM types ORDER BY "Id"
+    expect: { oracle: want }
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_csv'
+    expect: { rows: [[Id, Int64], [c_bool, Boolean], [c_i32, Int64], [c_i64, Int64], [c_f64, Float64], [c_date, Date32], [c_ts, Timestamp(µs)], [C_Text, Utf8], [c_d5, Float64]] }
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_tsv'
+    expect: { rows: [[Id, Int64], [c_bool, Boolean], [c_i32, Int64], [c_i64, Int64], [c_f64, Float64], [c_date, Date32], [c_ts, Timestamp(µs)], [C_Text, Utf8], [c_d5, Float64]] }
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_jsonl'
+    expect: { rows: [[Id, Int64], [c_bool, Boolean], [c_i32, Int64], [c_i64, Int64], [c_f64, Float64], [c_date, Utf8], [c_ts, Utf8], [C_Text, Utf8], [c_d5, Float64]] }
+  # The accelerated answers come from Cayenne.
+  - explain: SELECT * FROM types_parquet
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM types_csv
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM types_tsv
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM types_jsonl
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM wide_parquet
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM wide_csv
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM wide_jsonl
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - query: SELECT arrow_typeof(c_list[1]) AS item, arrow_typeof(c_struct) AS struct FROM types_parquet WHERE "Id" = 1
+    expect: { rows: [[Int32, 'Struct("A": Int32, "b": Utf8)']] }
+  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_csv ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
+    comparison: exact
+    expect: { oracle: want }
+  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_tsv ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
+    comparison: exact
+    expect: { oracle: want }
+  # JSON has no timestamp or date, so both are text there.
+  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_jsonl ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date::VARCHAR AS c_date, strftime(c_ts, '%Y-%m-%d %H:%M:%S.%f') AS c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
+    comparison: exact
+    expect: { oracle: want }
+  - query: SELECT column_name, data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_parquet'
+    oracle-sql: SELECT column_name, 'Int32' AS data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
+    expect: { oracle: want }
+  - query: SELECT * FROM wide_parquet ORDER BY id
+    oracle-sql: SELECT * FROM wide ORDER BY id
+    expect: { oracle: want }
+  - query: SELECT c998, c000, id FROM wide_parquet WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    oracle-sql: SELECT c998, c000, id FROM wide WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    expect: { oracle: want }
+  - query: SELECT column_name, data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_csv'
+    oracle-sql: SELECT column_name, 'Int64' AS data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
+    expect: { oracle: want }
+  - query: SELECT * FROM wide_csv ORDER BY id
+    oracle-sql: SELECT * FROM wide ORDER BY id
+    expect: { oracle: want }
+  - query: SELECT c998, c000, id FROM wide_csv WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    oracle-sql: SELECT c998, c000, id FROM wide WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    expect: { oracle: want }
+  - query: SELECT column_name, data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_jsonl'
+    oracle-sql: SELECT column_name, 'Int64' AS data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
+    expect: { oracle: want }
+  - query: SELECT * FROM wide_jsonl ORDER BY id
+    oracle-sql: SELECT * FROM wide ORDER BY id
+    expect: { oracle: want }
+  - query: SELECT c998, c000, id FROM wide_jsonl WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    oracle-sql: SELECT c998, c000, id FROM wide WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    expect: { oracle: want }
