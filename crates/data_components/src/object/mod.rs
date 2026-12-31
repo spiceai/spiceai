@@ -98,6 +98,14 @@ fn object_path(path: &str) -> Path {
     Path::parse(path).unwrap_or_else(|_| Path::from(path))
 }
 
+/// Whether `url` names a whole SharePoint drive. The id of a user or a site can hold a dot:
+/// `sharepoint://users/ann@example.com`.
+fn is_drive_root(url: &Url) -> bool {
+    url.scheme() == "sharepoint"
+        && url.host_str() != Some("me")
+        && !url.path().trim_start_matches('/').contains('/')
+}
+
 fn parse_prefix_and_selection(
     url: &Url,
     extension: Option<String>,
@@ -112,7 +120,7 @@ fn parse_prefix_and_selection(
     let prefix = path.to_string_lossy().to_string();
 
     // A folder's name can hold a dot too: `reports.v1/`.
-    if !url.path().ends_with('/') && path.extension().is_some() {
+    if !url.path().ends_with('/') && !is_drive_root(url) && path.extension().is_some() {
         let filename = path.file_name().unwrap_or_default().to_string_lossy();
         let folder = prefix
             .strip_suffix(filename.as_ref())
@@ -186,6 +194,20 @@ mod tests {
         assert_eq!(
             select("sharepoint://me/notes/n.txt", None),
             expected("notes/", "object notes/n.txt")
+        );
+        assert_eq!(
+            select("sharepoint://me/n.txt", None),
+            expected("", "object n.txt")
+        );
+        for root in ["", "/"] {
+            assert_eq!(
+                select(&format!("sharepoint://users/ann@example.com{root}"), None),
+                expected("ann@example.com", "all")
+            );
+        }
+        assert_eq!(
+            select("sharepoint://users/ann@example.com/n.txt", None),
+            expected("ann@example.com/", "object ann@example.com/n.txt")
         );
     }
 

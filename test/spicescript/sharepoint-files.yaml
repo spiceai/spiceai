@@ -5,10 +5,11 @@ description: >
   accelerated, and a refresh loads a file added later. SharePoint's eTags hold a
   comma, as this server's do. Two drives read with different tokens each return
   their own rows. A file replaced between two reads of one scan fails the query,
-  whichever of the scan's downloads it is replaced before.
+  whichever of the scan's downloads it is replaced before, as CSV and as Parquet.
   Of two CSV datasets that read one drive form with different tokens, one is
   refused. Two text datasets with different tokens each return their own text.
-  A dataset on one file reads that file, also when names hold `#` or `%`.
+  A dataset on one file reads that file, also when names hold `#` or `%`. One on
+  the root of a drive reads the drive, also when the drive's id holds a dot.
   The server stands in for Microsoft Graph behind an HTTPS proxy; `spiced` trusts
   its certificate through `SSL_CERT_FILE`, which macOS does not read, so run this
   script on Linux.
@@ -42,15 +43,22 @@ sources:
       - python
       - -c
       - |
-        import hashlib, http.server, json, os, re, ssl, time, urllib.parse
+        import base64, hashlib, http.server, json, os, re, ssl, time, urllib.parse
         ROOT = '/srv/graph'
-        TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1']}
-        for path, text in {'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
+        TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1'], 'users/ann@example.com': ['token-ann']}
+        # Written by DuckDB from the row x = 1, y = 2, with the columns in the order x, y and then y, x.
+        # The footer of the first over the data of the second reads as x = 2, y = 1.
+        XY = base64.b64decode('UEFSMRUAFQgVCCwVAhUAFQYVBgAAAQAAABUAFQgVCCwVAhUAFQYVBgAAAgAAABUCGTw1ABgNZHVja2RiX3NjaGVtYRUEABUCJQAYAXglIgAVAiUAGAF5JSIAFgIZHBksJgAcFQIZFQAZGAF4FQAWAhYqFiomCDwYBAEAAAAYBAEAAAAWACgEAQAAABgEAQAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZGAF5FQAWAhYqFiomMjwYBAIAAAAYBAIAAAAWACgEAgAAABgEAgAAABERABkcFQAVABUCAAAAFlQWAiYIFlQAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGSwcAAAcAAAA7AAAAFBBUjE=')
+        YX = base64.b64decode('UEFSMRUAFQgVCCwVAhUAFQYVBgAAAgAAABUAFQgVCCwVAhUAFQYVBgAAAQAAABUCGTw1ABgNZHVja2RiX3NjaGVtYRUEABUCJQAYAXklIgAVAiUAGAF4JSIAFgIZHBksJgAcFQIZFQAZGAF5FQAWAhYqFiomCDwYBAIAAAAYBAIAAAAWACgEAgAAABgEAgAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZGAF4FQAWAhYqFiomMjwYBAEAAAAYBAEAAAAWACgEAQAAABgEAQAAABERABkcFQAVABUCAAAAFlQWAiYIFlQAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGSwcAAAcAAAA7AAAAFBBUjE=')
+        for path, text in {'users/ann@example.com/root.txt': 'drive root', 'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
                            'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes.v1-old/z.txt': 'another folder',
                            'me/50% #1/plan#1.txt': 'number sign', 'me/50% #1/plan%231.txt': 'percent sign',
                            'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes.v1/n.txt': 'first account', 'me-2/notes.v1/n.txt': 'second account', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
             os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
             with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
+        os.makedirs(f'{ROOT}/me/table')
+        for path in [f'{ROOT}/me/table/t.parquet', '/srv/xy.parquet']:
+            with open(path, 'wb') as f: f.write(XY)
         with open('/tmp/graph.pem', 'w') as f: f.write(os.environ['GRAPH_CERT'] + os.environ['GRAPH_KEY'])
         TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         TLS.load_cert_chain('/tmp/graph.pem')
@@ -82,7 +90,7 @@ sources:
                 self.close_connection = False
             def do_GET(self):
                 path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
-                m = re.fullmatch(r'/v1.0/(me/drive|drives/[^/]+)/root(?::/(.*?):?)?(/content|/children)?', path)
+                m = re.fullmatch(r'/v1.0/(me/drive|drives/[^/]+|users/[^/]+/drive)/root(?::/(.*?):?)?(/content|/children)?', path)
                 if not m: return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
                 drive = m[1].removesuffix('/drive')
                 if (self.headers['Authorization'] or '').removeprefix('Bearer ') not in TOKENS.get(drive, []):
@@ -94,11 +102,11 @@ sources:
                     return self.answer(200, {'value': [item(f'{target}/{name}') for name in sorted(os.listdir(target))]})
                 if m[3] is None: return self.answer(200, item(target))
                 # /tmp/swap holds N: the file changes right before its Nth download from now.
-                if target.endswith('/p.csv') and os.path.exists('/tmp/swap'):
+                if target.endswith(('/p.csv', '/t.parquet')) and os.path.exists('/tmp/swap'):
                     with open('/tmp/swap') as f: left = int(f.read()) - 1
                     with open('/tmp/swap', 'w') as f: f.write(str(left))
                     if left == 0:
-                        with open(target, 'w') as f: f.write('y,x\n2,1\n')
+                        with open(target, 'wb') as f: f.write(YX if target.endswith('.parquet') else b'y,x\n2,1\n')
                 with open(target, 'rb') as f: body = f.read()
                 r = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers['Range'] or '')
                 if not r: return self.answer(200, body)
@@ -135,6 +143,21 @@ variants:
         - from: sharepoint://me/50%25%20%231/plan%25231.txt
           name: percent_sign
           params: { sharepoint_bearer_token: token-me, file_format: txt }
+  replaced-parquet:
+    env: *graph
+    spicepod:
+      datasets:
+        - from: sharepoint://me/table/
+          name: table_file
+          params: { sharepoint_bearer_token: token-me, file_format: parquet }
+  drive-root:
+    env: *graph
+    spicepod:
+      datasets:
+        - from: sharepoint://users/ann@example.com
+          name: drive_root
+          has_metadata_table: true
+          params: { sharepoint_bearer_token: token-ann, file_format: txt }
   # Text datasets read through stores of their own, so an executor starts with two accounts.
   text-accounts-cluster:
     cluster: { executors: 1 }
@@ -239,6 +262,46 @@ steps:
   - query: SELECT x, y FROM pair WHERE x < 20
     expect: { rows: [[1, 2]] }
     only: files
+  - start: {}
+    only: replaced-parquet
+  - query: SELECT x, y FROM table_file
+    expect: { rows: [[1, 2]] }
+    only: replaced-parquet
+  - source-exec:
+      graph: cp /srv/xy.parquet /srv/graph/me/table/t.parquet; echo 1 > /tmp/swap
+    only: replaced-parquet
+  - query: SELECT x, y FROM table_file WHERE x < 11
+    expect: { rows: [[1, 2]] }
+    only: replaced-parquet
+  - source-exec:
+      graph: cat /tmp/swap; rm -f /tmp/swap
+    only: replaced-parquet
+  - source-exec:
+      graph: cp /srv/xy.parquet /srv/graph/me/table/t.parquet; echo 2 > /tmp/swap
+    only: replaced-parquet
+  - query: SELECT x, y FROM table_file WHERE x < 12
+    expect: { rows: [[1, 2]] }
+    only: replaced-parquet
+  - source-exec:
+      graph: cat /tmp/swap; rm -f /tmp/swap
+    only: replaced-parquet
+  - source-exec:
+      graph: cp /srv/xy.parquet /srv/graph/me/table/t.parquet; echo 3 > /tmp/swap
+    only: replaced-parquet
+  - query: SELECT x, y FROM table_file WHERE x < 13
+    expect: { rows: [[1, 2]] }
+    only: replaced-parquet
+  - source-exec:
+      graph: cat /tmp/swap; rm -f /tmp/swap
+    only: replaced-parquet
+  - start: {}
+    only: drive-root
+  - query: SELECT content FROM drive_root
+    expect: { rows: [[drive root]] }
+    only: drive-root
+  - query: SELECT size FROM metadata.drive_root
+    expect: { rows: [[10]] }
+    only: drive-root
   - start: { ready: false }
     only: two-accounts
   - assert-log: { count: { 'already registered under': 1 } }

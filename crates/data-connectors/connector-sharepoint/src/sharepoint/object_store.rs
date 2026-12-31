@@ -417,7 +417,7 @@ impl ObjectStore for SharepointObjectStore {
         // Microsoft Graph cannot make a download conditional on a version
         // (https://learn.microsoft.com/en-us/graph/api/driveitem-get-content#request-headers),
         // so the file must still be the requested one once its download has started.
-        if options.if_match.is_some() {
+        if options.if_match.is_some() || options.version.is_some() {
             let after = with_original_location(
                 head_drive_item(&self.client, &drive, &in_drive).await,
                 location,
@@ -426,6 +426,7 @@ impl ObjectStore for SharepointObjectStore {
                 &options,
                 &ObjectMeta {
                     e_tag: after.e_tag,
+                    version: after.version,
                     ..object_meta
                 },
             )?;
@@ -558,7 +559,21 @@ impl ObjectStore for SharepointObjectStore {
 /// That method splits a condition at every comma, and each SharePoint eTag holds one
 /// (`"{GUID},2"`), so it never finds the object's own tag. A condition that is exactly
 /// that tag is replaced with `*`, which matches any object.
+///
+/// It does not compare `version` either. Microsoft Graph serves only the current version of
+/// a file, so a read of another one is refused.
 fn check_preconditions(options: &GetOptions, meta: &ObjectMeta) -> ObjectStoreResult<()> {
+    if options.version.is_some() && options.version != meta.version {
+        return Err(object_store::Error::Precondition {
+            path: meta.location.to_string(),
+            source: format!(
+                "the file changed: version {} was requested, and it is now {}",
+                options.version.as_deref().unwrap_or_default(),
+                meta.version.as_deref().unwrap_or("unknown")
+            )
+            .into(),
+        });
+    }
     let mut options = options.clone();
     for condition in [&mut options.if_match, &mut options.if_none_match] {
         if condition.is_some() && *condition == meta.e_tag {
@@ -1379,6 +1394,23 @@ mod tests {
         ));
         check_preconditions(&if_none_match, &meta_tagged(replaced))
             .expect("another version is a modified one");
+    }
+
+    #[test]
+    fn preconditions_compare_the_version() {
+        let read = GetOptions::new().with_version(Some("c1"));
+        let meta = |version: Option<&str>| ObjectMeta {
+            version: version.map(str::to_string),
+            ..meta_tagged("e1")
+        };
+
+        check_preconditions(&read, &meta(Some("c1"))).expect("the same version matches");
+        for other in [Some("c2"), None] {
+            assert!(matches!(
+                check_preconditions(&read, &meta(other)),
+                Err(object_store::Error::Precondition { .. })
+            ));
+        }
     }
 
     #[test]
