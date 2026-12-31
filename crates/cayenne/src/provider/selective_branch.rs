@@ -368,12 +368,6 @@ impl ExecutionPlan for SelectiveFilterExec {
         ExecutionPlan::with_fetch(self.filter.as_ref(), fetch).map(Self::over)
     }
 
-    fn with_preserve_order(&self, preserve_order: bool) -> Option<Arc<dyn ExecutionPlan>> {
-        self.filter
-            .with_preserve_order(preserve_order)
-            .map(Self::over)
-    }
-
     /// Sent as the stock filter: the instance that runs a received plan does
     /// not plan it again, so nothing there would repartition its input.
     fn try_to_proto(&self, ctx: &ExecutionPlanEncodeCtx<'_>) -> Result<Option<PhysicalPlanNode>> {

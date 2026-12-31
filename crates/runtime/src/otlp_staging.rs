@@ -433,7 +433,7 @@ pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
 /// SQL, so the text is one that reads back as `table`: the name as it is displayed when
 /// that does, and with what SQL would fold or split in quotes otherwise. `"Mixed"` stays
 /// the table it is, and is never read as `mixed`, another table.
-fn staged_name(table: &TableReference) -> String {
+pub(crate) fn staged_name(table: &TableReference) -> String {
     let shown = table.to_string();
     if TableReference::parse_str(&shown) == *table {
         shown
@@ -1414,6 +1414,7 @@ impl Lane {
         let slice = self.slice();
         let form = staged.form;
         let staged = staged.bytes;
+        let rows = exports.iter().map(|export| export.rows as u64).sum();
         tracing::debug!(
             "Staged batch {number} of staged slice '{slice}' of dataset '{}' {}",
             self.dataset,
@@ -1460,6 +1461,7 @@ impl Lane {
                     number,
                     encoded: staged,
                     form,
+                    rows,
                 },
                 RESEND_DEADLINE,
                 committed,
@@ -1618,6 +1620,7 @@ struct StagedBatch {
     number: u64,
     encoded: Vec<u8>,
     form: StagedBatchForm,
+    rows: u64,
 }
 
 /// How a batch staged in `form` ends when its writer answers, for `cause`,
@@ -1649,6 +1652,7 @@ async fn send_until_definite(
         number,
         encoded: staged,
         form,
+        rows,
     } = batch;
     let started = tokio::time::Instant::now();
     let deadline = started + deadline;
@@ -1680,8 +1684,12 @@ async fn send_until_definite(
         let writer_takes_no_rows = sent
             .as_ref()
             .is_ok_and(|answer| answer.publisher_takes_no_rows);
+        let forwarded = sent.as_ref().is_ok_and(|answer| answer.forwarded);
         let cause = match sent.map(|answer| answer.sent) {
             Ok(Sent::Committed { .. } | Sent::AlreadyCommitted { .. }) => {
+                if forwarded {
+                    staged_ingest::count_forwarded(&dataset.get(), signal, rows);
+                }
                 return Outcome::Committed {
                     writer_takes_no_rows,
                 };
@@ -2861,6 +2869,7 @@ mod tests {
                     number: 1,
                     encoded: b"declaration".to_vec(),
                     form: StagedBatchForm::Files,
+                    rows: 1,
                 },
                 SHORT_DEADLINE,
                 watching,

@@ -28,7 +28,7 @@ use datafusion::{
         SendableRecordBatchStream,
         memory_pool::{MemoryConsumer, MemoryPool},
     },
-    logical_expr::LogicalPlan,
+    logical_expr::{LogicalPlan, ShowKind, logical_plan::information_schema::ColumnsDetail},
     physical_plan::{ExecutionPlan, stream::RecordBatchStreamAdapter},
 };
 
@@ -464,14 +464,42 @@ pub fn get_logical_plan_input_tables(plan: &LogicalPlan) -> HashSet<TableReferen
 
     // The closure is infallible, so the returned Result cannot be an error.
     let _ = plan.apply_with_subqueries(|current_plan| {
-        if let LogicalPlan::TableScan(source, ..) = current_plan {
-            // Clones of TableReferences are cheap - all fields are Arcs
-            table_names.insert(source.table_name.clone());
+        match current_plan {
+            LogicalPlan::TableScan(source) => {
+                // Clones of TableReferences are cheap - all fields are Arcs
+                table_names.insert(source.table_name.clone());
+            }
+            LogicalPlan::Show(show) => table_names.extend(
+                information_schema_tables(&show.kind)
+                    .iter()
+                    .map(|table| TableReference::partial("information_schema", *table)),
+            ),
+            _ => {}
         }
         Ok(TreeNodeRecursion::Continue)
     });
 
     table_names
+}
+
+/// The `information_schema` tables a `SHOW` statement answers from.
+///
+/// `SHOW` plans to a node of its own instead of a scan of these tables, and a table allowlist
+/// checks only the tables a plan names, so a `SHOW` that named none would answer a caller that may
+/// not read them. `DESCRIBE` reads only a schema that planning resolved.
+fn information_schema_tables(kind: &ShowKind) -> &'static [&'static str] {
+    match kind {
+        ShowKind::Describe { .. }
+        | ShowKind::Columns {
+            detail: ColumnsDetail::Describe,
+            ..
+        } => &[],
+        ShowKind::Tables => &["tables"],
+        ShowKind::Columns { .. } => &["columns"],
+        ShowKind::CreateTable { .. } => &["views"],
+        ShowKind::Variables { .. } => &["df_settings"],
+        ShowKind::Functions { .. } => &["routines", "parameters"],
+    }
 }
 
 /// `input_tables` with each table `plan` reads through a search table function
@@ -979,7 +1007,7 @@ pub(crate) mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[datafusion::prelude::Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {

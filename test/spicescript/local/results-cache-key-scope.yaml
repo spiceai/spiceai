@@ -1,0 +1,486 @@
+name: results-cache-key-scope
+duration: 60s
+tags: [long]
+description: >
+  Which requests share a results-cache entry, for each key mode. Under the plan
+  key a query shares its entry with the same query in other whitespace and
+  case, with a trailing semicolon or a comment; under the SQL key and under a
+  client `Spice-Cache-Key` it does not (the client key is an extra partition and
+  never the whole key). In every mode the bound parameter values and their
+  types, another table, another limit, and a literal in place of a parameter
+  each have an entry of their own. A client key is case-sensitive; a key of 128
+  word characters or dashes is a partition of its own, while one of 129, or
+  with another character, is ignored and the request uses the shared entry.
+
+variants:
+  plan: {}
+  sql: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: sql } } } } }
+  client: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-key-scope
+  runtime:
+    caching:
+      sql_results:
+        enabled: true
+        item_ttl: 120s
+  views:
+    - name: v
+      sql: SELECT * FROM (VALUES (1), (2), (3)) AS t(id)
+    - name: w
+      sql: SELECT * FROM (VALUES (10), (20)) AS t(id)
+
+steps:
+  - start: {}
+
+  # The same request again.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+
+  # Whitespace and case.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 2 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 2 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 2 AS n FROM v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'select   count(*) + 2   as n    from   v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: 'select   count(*) + 2   as n    from   v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'select   count(*) + 2   as n    from   v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+
+  # A trailing semicolon.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v;' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v;' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 3 AS n FROM v;', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+
+  # A comment.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 4 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 4 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 4 AS n FROM v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) /* c */ + 4 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) /* c */ + 4 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) /* c */ + 4 AS n FROM v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+
+  # Another table.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM w' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM w' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM w', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM w' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM w' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 5 AS n FROM w', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+
+  # Another parameter value.
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [7]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [7]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [7]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [8]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [8]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [8]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [7]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [7]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [7]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [8]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [8]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 6 AS v", "parameters": [8]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+
+  # Parameter types.
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1.5]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1.5]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1.5]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [2]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [2]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [2]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1.5]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1.5]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 + 7 AS v", "parameters": [1.5]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+
+  # Parameter kinds of one value.
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1.0]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1.0]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1.0]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": ["1"]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": ["1"]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": ["1"]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [true]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [true]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [true]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [null]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [null]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [null]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1.0]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1.0]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [1.0]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": ["1"]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": ["1"]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": ["1"]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [true]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [true]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [true]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [null]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [null]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [null]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+
+  # Two parameters in the other order.
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [1, 2]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [1, 2]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [1, 2]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [2, 1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [2, 1]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [2, 1]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [1, 2]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [1, 2]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS a, $2 AS b", "parameters": [1, 2]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+
+  # A literal and a parameter (one plan, two texts).
+  - http: { path: /v1/sql, body: 'SELECT 77 AS v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT 77 AS v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT 77 AS v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [77]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [77]}', headers: { content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: '{"sql": "SELECT $1 AS v", "parameters": [77]}', headers: { Spice-Cache-Key: scope-k, content-type: application/json } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT 77 AS v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT 77 AS v' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT 77 AS v', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+
+  # A limit.
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 1' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 1' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 1', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 2' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 2' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 2', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 1' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: plan
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 1' }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: sql
+  - http: { path: /v1/sql, body: 'SELECT id FROM v ORDER BY id LIMIT 1', headers: { Spice-Cache-Key: scope-k } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+
+  # The client key: case-sensitive, 128 characters at most, word characters and dashes.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  # a valid key is a partition of its own.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'scope-k' } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'scope-k' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  # keys are case-sensitive.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'Scope-K' } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'Scope-K' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  # underscores and digits are allowed.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'scope_k-1' } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'scope_k-1' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  # 128 characters are allowed.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk' } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  # a key of 129 characters is ignored: the unkeyed entry serves it.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  # a dot is not allowed, so the key is ignored.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'a.b' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'a.b' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  # a colon is not allowed, so the key is ignored.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'a:b' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'a:b' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  # a space is not allowed, so the key is ignored.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'a b' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'a b' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  # a dollar sign is not allowed, so the key is ignored.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'a$$' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 100 AS n FROM v', headers: { Spice-Cache-Key: 'a$$' } }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: client
