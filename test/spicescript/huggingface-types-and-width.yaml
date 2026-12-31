@@ -1,5 +1,5 @@
 name: huggingface-types-and-width
-duration: 6s
+duration: 8s
 description: >
   A Hugging Face dataset returns every value of its files as DuckDB holds them,
   federated and accelerated. The Parquet file has a column of each core type
@@ -297,12 +297,22 @@ steps:
   - query: SELECT "Id", CAST(c_tsms AS BIGINT) AS ms FROM types_parquet ORDER BY "Id"
     expect: { rows: [['1', '-1'], ['2', '-62135596799999'], ['3', null]] }
   - query: SELECT "Id", c_bool, c_i8, c_i16, c_i32, c_i64, c_u8, c_u64, c_f32, c_f64, c_date, c_time, c_ts, c_tsms, c_tstz, "C_Text", c_d5, c_d38, c_en, encode(c_bin, 'hex') AS c_bin FROM types_parquet ORDER BY "Id"
-    oracle-sql: SELECT "Id", c_bool, c_i8, c_i16, c_i32, c_i64, c_u8, c_u64, c_f32, c_f64, c_date, c_time, c_ts, c_tsms, c_tstz, "C_Text", c_d5, c_d38, c_en::VARCHAR AS c_en, lower(hex(c_bin)) AS c_bin FROM types ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_bool, c_i8, c_i16, c_i32, c_i64, c_u8, c_u64, c_f32, c_f64, c_date, c_time, c_ts, c_tsms, c_tstz AT TIME ZONE 'UTC' AS c_tstz, "C_Text", c_d5, c_d38, c_en::VARCHAR AS c_en, lower(hex(c_bin)) AS c_bin FROM types ORDER BY "Id"
     comparison: exact
     expect: { oracle: want }
   - query: SELECT "Id", c_list IS NULL AS no_list, array_length(c_list) AS n, c_list[1] AS l1, c_list[2] AS l2, c_list[3] AS l3, c_struct IS NULL AS no_struct, c_struct['A'] AS a, c_struct['b'] AS b FROM types_parquet ORDER BY "Id"
     oracle-sql: SELECT "Id", c_list IS NULL AS no_list, len(c_list) AS n, c_list[1] AS l1, c_list[2] AS l2, c_list[3] AS l3, c_struct IS NULL AS no_struct, c_struct['A'] AS a, c_struct['b'] AS b FROM types ORDER BY "Id"
     expect: { oracle: want }
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_csv'
+    expect: { rows: [[Id, Int64], [c_bool, Boolean], [c_i32, Int64], [c_i64, Int64], [c_f64, Float64], [c_date, Date32], [c_ts, Timestamp(µs)], [C_Text, Utf8], [c_d5, Float64]] }
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_tsv'
+    expect: { rows: [[Id, Int64], [c_bool, Boolean], [c_i32, Int64], [c_i64, Int64], [c_f64, Float64], [c_date, Date32], [c_ts, Timestamp(µs)], [C_Text, Utf8], [c_d5, Float64]] }
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_jsonl'
+    expect: { rows: [[Id, Int64], [c_bool, Boolean], [c_i32, Int64], [c_i64, Int64], [c_f64, Float64], [c_date, Utf8], [c_ts, Utf8], [C_Text, Utf8], [c_d5, Float64]] }
+  # The accelerated answers come from Cayenne.
+  - explain: SELECT * FROM types_parquet
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
   - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_csv ORDER BY "Id"
     oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
     comparison: exact
