@@ -183,7 +183,8 @@ struct TableCoverage {
     /// Per executor, the partitions it has reported loaded.
     loaded: HashMap<String, LoadedPartitions>,
     /// The partitions of the table when a query last found every partition
-    /// loaded on a ready executor.
+    /// loaded on a ready executor, and those reported loaded since. Empty when
+    /// the table had none at that query.
     last_complete: Option<HashSet<PartitionKey>>,
 }
 
@@ -1443,16 +1444,23 @@ impl ExecutorRegistry {
     /// Records, for an accelerated table, the partitions each executor process
     /// has reported loaded. A query reads a partition only from an executor
     /// whose current process reported it loaded.
+    ///
+    /// Once a query has read the whole table, a partition reported loaded here
+    /// is part of what later queries must read: when no executor serves it any
+    /// more, they fail instead of leaving its rows out.
     pub fn set_loaded_partitions(
         &self,
         table: &TableReference,
         loaded: HashMap<String, LoadedPartitions>,
     ) {
-        self.coverage
-            .write()
-            .entry(normalized_table_name(table))
-            .or_default()
-            .loaded = loaded;
+        let mut coverage = self.coverage.write();
+        let coverage = coverage.entry(normalized_table_name(table)).or_default();
+        if let Some(complete) = &mut coverage.last_complete
+            && !complete.is_empty()
+        {
+            complete.extend(loaded.values().flat_map(|l| l.partitions.iter().cloned()));
+        }
+        coverage.loaded = loaded;
     }
 
     /// The process registered last under `executor_id`; empty when it sent none.
@@ -1634,9 +1642,9 @@ impl LoadGate<'_> {
         (self.current.get(executor_id) == Some(&loaded.process_id)).then_some(&loaded.partitions)
     }
 
-    /// Whether every partition of the last set read whole is still `covered`,
-    /// so a query reads that complete set while the partitions added since
-    /// load. A partition of that set that was removed or is no longer loaded
+    /// Whether every partition of the last set read whole, and every one loaded
+    /// since, is still `covered`, so a query reads those while the partitions
+    /// added since load. One of them that was removed or is no longer loaded
     /// means the rows it held may now be in a partition that has not loaded.
     /// After discovery listed no partition, the executors may still hold rows
     /// that any partition listed since can hold, so none is skipped.
@@ -1961,10 +1969,10 @@ fn share_of_statistics(statistics: Statistics, read: usize, total: usize) -> Sta
 /// reported it loaded, and only from an executor that has not loaded a partition
 /// the table assigns to another executor (its scan would return those rows too).
 /// A partition no ready executor has loaded fails the query, unless it is newer
-/// than the last time the whole table was loaded: the query then reads that
-/// complete set, as a single node reads its last refresh while the next one
-/// loads. A complete set with no partition (discovery listed none) lets no
-/// partition be skipped.
+/// than the last complete set a query read and has not been reported loaded
+/// since: the query then reads what has loaded, as a single node reads its last
+/// refresh while the next one loads. A complete set with no partition
+/// (discovery listed none) lets no partition be skipped.
 ///
 /// # Errors
 ///
@@ -4203,6 +4211,46 @@ mod tests {
         let error = registry
             .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("a partition of the complete set is no longer loaded");
+        assert!(
+            error
+                .to_string()
+                .contains("no ready executor serves 1 of its 2 partitions"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A partition that loaded after the whole table was last read is part of
+    /// the table before a query reads it: without its executor the query fails
+    /// instead of leaving its rows out.
+    #[tokio::test]
+    async fn a_new_partition_that_loaded_and_was_lost_is_not_skipped() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let table = seed_assigned(&registry, &["executor-1"]).await;
+        let first = ("executor-1".to_string(), loaded("", &[0]));
+        registry.set_loaded_partitions(&table, HashMap::from([first.clone()]));
+        registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("the whole table is loaded");
+
+        let store = registry.accelerations_partition_store();
+        store
+            .apply_discovery(&table, &["bucket(2, id)".to_string()], &[bucket(1)], &[])
+            .await
+            .expect("discover a partition");
+        store
+            .assign_partition(&table, &bucket(1), "executor-2")
+            .await
+            .expect("assign partition");
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([first.clone(), ("executor-2".to_string(), loaded("", &[1]))]),
+        );
+        registry.set_loaded_partitions(&table, HashMap::from([first]));
+        let error = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect_err("the new partition was loaded and is lost");
         assert!(
             error
                 .to_string()

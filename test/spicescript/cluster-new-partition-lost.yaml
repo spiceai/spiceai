@@ -1,0 +1,67 @@
+name: cluster-new-partition-lost
+duration: 60s
+description: >
+  Two tables of a cluster get a new partition, which loads on a second
+  executor, and that executor is killed before a query reads the partition.
+  A query of either table is then refused, never answered without the
+  partition's rows, whether or not the table was queried before the partition
+  was discovered. Once the executor is back, both answer in full.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  # Logs each partition report the scheduler receives.
+  cayenne: { env: { SPICED_LOG: 'info,runtime::cluster::service=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-new-partition-lost
+  runtime:
+    scheduler:
+      # Executor 0 is full with each table's first partition.
+      max_partitions_per_executor: 2
+  datasets:
+    - { from: postgres:public.asked, name: asked, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, partition_by: [part] } }
+    - { from: postgres:public.unasked, name: unasked, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, partition_by: [part] } }
+
+defaults:
+  cluster: { executors: 1, spare: 1 }
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: >-
+        CREATE TABLE asked (id int PRIMARY KEY, part int); INSERT INTO asked SELECT i, 1 FROM generate_series(1, 100) i;
+        CREATE TABLE unasked (id int PRIMARY KEY, part int); INSERT INTO unasked SELECT i, 1 FROM generate_series(1, 100) i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM asked
+
+  - source-exec:
+      src: >-
+        INSERT INTO asked SELECT i, 2 FROM generate_series(101, 200) i;
+        INSERT INTO unasked SELECT i, 2 FROM generate_series(101, 200) i;
+  - add-executor: {}
+  - assert-log:
+      contains:
+        - 'Received PartitionsLoaded ack .*executor-1" .*\basked partitions=1$'
+        - 'Received PartitionsLoaded ack .*executor-1" .*\bunasked partitions=1$'
+    eventually: 60s
+  - http: { path: /v1/ready, query: { min_ready_executors: '2' } }
+    eventually: 60s
+  - kill-executor: 1
+  # Refused only once the scheduler has seen it leave.
+  - http: { path: /v1/ready, query: { min_ready_executors: '2' } }
+    expect: { status: 503 }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM asked
+    expect-error: 'no ready executor serves 1 of its 2 partitions'
+  - query: SELECT count(*) AS n FROM unasked
+    expect-error: 'no ready executor serves 1 of its 2 partitions'
+
+  - start-executors: {}
+  - query: SELECT * FROM asked
+    eventually: 60s
+  - query: SELECT * FROM unasked
+    eventually: 60s
