@@ -95,7 +95,7 @@ use super::file_aggregate_exec::{
     CayenneFileAggregateExec, DeletedRows, deleted_rows, vortex_scan,
 };
 use super::scan::{CayenneAccelerationExec, SharedTable, SnapshotScanRef};
-use super::scan_cost::scan_time;
+use super::scan_cost::time_saved;
 use super::table::CayenneTableProvider;
 use crate::json_shred::{computes_json_key, reads_memory};
 use crate::optimizer_rules::{CayenneFileAggregateCacheRewriter, CayenneTopKFileOrder};
@@ -106,7 +106,7 @@ pub struct SplitOver<'a> {
     pub servers: usize,
     /// Which server, below [`Self::servers`], reads the data file of a name.
     pub home: &'a dyn Fn(&str) -> usize,
-    /// Whether a scan that takes one server about this long is worth splitting.
+    /// Whether a split that ends a scan sooner by about this much is worth it.
     pub worth: &'a dyn Fn(Duration) -> bool,
     /// The node every server runs its own share of: `whole`, or by server the
     /// plans in `shares`, which together read each row of `whole` once.
@@ -216,7 +216,7 @@ fn split_aggregate(
         return Ok(None);
     };
     scan.cached = cached;
-    if !(over.worth)(scan_time(aggregate.input())?) {
+    if !(over.worth)(time_saved(aggregate.input(), over.servers)?) {
         return Ok(None);
     }
     let Some(Parts {
@@ -264,7 +264,7 @@ fn split_top_k(
     scan.top_k = filter(plan)
         .and_then(|filter| filter.expression_id())
         .zip(filter(&part));
-    if !(over.worth)(scan_time(sort.input())?) {
+    if !(over.worth)(time_saved(sort.input(), over.servers)?) {
         return Ok(None);
     }
     let Some(Parts {

@@ -5098,7 +5098,7 @@ impl DataAccelerator for CayenneAccelerator {
             &cayenne::provider::split_scan::SplitOver {
                 servers: split.servers(),
                 home: &|file_name| split.home(file_name),
-                worth: &|alone| split.worth(alone),
+                worth: &|saved| split.worth(saved),
                 shares: &|whole, shares| split.shares(whole, shares),
                 collect: &|plan| split.collect(plan),
             },

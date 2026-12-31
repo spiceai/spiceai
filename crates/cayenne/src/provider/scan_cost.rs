@@ -17,6 +17,7 @@ limitations under the License.
 //! What a scan of data files costs, from the files its plan names and the
 //! columns it reads of them.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,15 +34,16 @@ use super::file_aggregate_exec::vortex_scan;
 
 /// CPU time of opening a data file, whatever is read of it.
 const PER_FILE_NANOS: f64 = 3_000_000.0;
-/// CPU time of reading, filtering and aggregating a byte of a column, before
-/// compression.
+/// CPU time of reading and aggregating a byte of a column, before compression.
 const PER_BYTE_NANOS: f64 = 1.0;
+/// CPU time of a byte of a column that the scan only filters by.
+const PER_FILTERED_BYTE_NANOS: f64 = 0.3;
 
-/// About how long the scans of data files in `plan` take one server that has the
-/// files in its cache, with a core for each partition of `plan` or of a scan in
-/// it.
-pub(super) fn scan_time(plan: &Arc<dyn ExecutionPlan>) -> Result<Duration> {
-    let (mut files, mut bytes) = (0.0, 0.0);
+/// About how much sooner `servers` servers end the scans of data files in `plan`
+/// than one that has the files in its cache, each with a core for each partition
+/// of `plan` or of a scan in it. A file is read by one server.
+pub(super) fn time_saved(plan: &Arc<dyn ExecutionPlan>, servers: usize) -> Result<Duration> {
+    let (mut files, mut nanos) = (0.0, 0.0);
     let mut cores = plan.output_partitioning().partition_count().max(1);
     plan.apply(|node| {
         if let Some((config, source)) = vortex_scan(node) {
@@ -50,36 +52,41 @@ pub(super) fn scan_time(plan: &Arc<dyn ExecutionPlan>) -> Result<Duration> {
             for file in config.file_groups.iter().flat_map(FileGroup::iter) {
                 let share = share_of_file(file);
                 files += share;
-                bytes += share * bytes_of(file, &columns);
+                nanos += share * (PER_FILE_NANOS + read_nanos(file, &columns));
             }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    let nanos = (files * PER_FILE_NANOS + bytes * PER_BYTE_NANOS) / as_f64(cores);
-    let time = Duration::try_from_secs_f64(nanos / 1e9).unwrap_or(Duration::MAX);
+    let alone = Duration::try_from_secs_f64(nanos / as_f64(cores) / 1e9).unwrap_or(Duration::MAX);
+    let saved = saved_of(alone, files, servers);
     tracing::debug!(
-        "Reading {bytes:.0} bytes of {files:.1} data files on {cores} cores takes about {time:?}"
+        "Reading {files:.1} data files on {cores} cores takes about {alone:?}, and {saved:?} less on {servers} instances"
     );
-    Ok(time)
+    Ok(saved)
 }
 
-/// The columns `source` returns or filters by, by their place in the table.
-fn columns_read(source: &dyn FileSource) -> Vec<usize> {
-    let mut columns: Vec<usize> = source
-        .projection()
-        .into_iter()
-        .flat_map(ProjectionExprs::column_indices)
-        .chain(
-            source
-                .filter()
-                .iter()
-                .flat_map(collect_columns)
-                .map(|column| column.index()),
-        )
+/// What `servers` servers save of the time `alone`, each reading whole files.
+fn saved_of(alone: Duration, files: f64, servers: usize) -> Duration {
+    alone.mul_f64(1.0 - 1.0 / as_f64(servers).min(files.round()).max(1.0))
+}
+
+/// The columns `source` returns or filters by, by their place in the table, and
+/// what a byte of each costs.
+fn columns_read(source: &dyn FileSource) -> Vec<(usize, f64)> {
+    let mut columns: BTreeMap<usize, f64> = source
+        .filter()
+        .iter()
+        .flat_map(collect_columns)
+        .map(|column| (column.index(), PER_FILTERED_BYTE_NANOS))
         .collect();
-    columns.sort_unstable();
-    columns.dedup();
-    columns
+    columns.extend(
+        source
+            .projection()
+            .into_iter()
+            .flat_map(ProjectionExprs::column_indices)
+            .map(|column| (column, PER_BYTE_NANOS)),
+    );
+    columns.into_iter().collect()
 }
 
 /// The part of `file` that a scan split into byte ranges reads.
@@ -93,20 +100,21 @@ fn share_of_file(file: &PartitionedFile) -> f64 {
     }
 }
 
-/// The bytes of `columns` in `file`, or its size when they are not known.
-fn bytes_of(file: &PartitionedFile, columns: &[usize]) -> f64 {
+/// CPU time of reading `columns` of `file`: of their bytes, or of the file's when
+/// they are not known.
+fn read_nanos(file: &PartitionedFile, columns: &[(usize, f64)]) -> f64 {
     file.statistics
         .as_ref()
         .and_then(|statistics| {
             columns
                 .iter()
-                .map(|column| {
+                .map(|(column, byte_nanos)| {
                     let column = statistics.column_statistics.get(*column)?;
-                    column.byte_size.get_value().copied()
+                    Some(as_f64(*column.byte_size.get_value()?) * byte_nanos)
                 })
-                .sum::<Option<usize>>()
+                .sum::<Option<f64>>()
         })
-        .map_or_else(|| as_f64(file.object_meta.size), as_f64)
+        .unwrap_or_else(|| as_f64(file.object_meta.size) * PER_BYTE_NANOS)
 }
 
 #[expect(
@@ -124,21 +132,33 @@ mod tests {
     use datafusion_common::{ColumnStatistics, Statistics};
 
     #[test]
+    fn no_more_servers_save_time_than_there_are_files() {
+        let saved = |files, servers| saved_of(Duration::from_secs(12), files, servers).as_secs();
+        assert_eq!(saved(0.0, 3), 0);
+        assert_eq!(saved(1.0, 3), 0);
+        assert_eq!(saved(2.0, 3), 6);
+        assert_eq!(saved(20.0, 3), 8);
+    }
+
+    #[test]
     fn a_file_costs_the_columns_read_of_the_range_read() {
         let sized = |bytes| ColumnStatistics {
             byte_size: Precision::Exact(bytes),
             ..ColumnStatistics::new_unknown()
         };
         let mut file = PartitionedFile::new("a.vortex", 1_000);
-        assert!((bytes_of(&file, &[0]) - 1_000.0).abs() < f64::EPSILON);
+        let costs = |file: &PartitionedFile, columns: &[(usize, f64)], nanos: f64| {
+            assert!((read_nanos(file, columns) - nanos).abs() < 1e-9);
+        };
+        costs(&file, &[(0, 1.0)], 1_000.0);
         file.statistics = Some(Arc::new(Statistics {
             num_rows: Precision::Exact(10),
             total_byte_size: Precision::Absent,
             column_statistics: vec![sized(80), sized(5_000), ColumnStatistics::new_unknown()],
         }));
-        assert!((bytes_of(&file, &[0]) - 80.0).abs() < f64::EPSILON);
-        assert!((bytes_of(&file, &[0, 1]) - 5_080.0).abs() < f64::EPSILON);
-        assert!((bytes_of(&file, &[0, 2]) - 1_000.0).abs() < f64::EPSILON);
+        costs(&file, &[(0, 1.0)], 80.0);
+        costs(&file, &[(0, 1.0), (1, 0.5)], 2_580.0);
+        costs(&file, &[(0, 0.5), (2, 1.0)], 1_000.0);
         let half = file.with_range(500, 1_000);
         assert!((share_of_file(&half) - 0.5).abs() < f64::EPSILON);
     }

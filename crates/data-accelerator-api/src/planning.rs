@@ -357,8 +357,8 @@ pub trait ServerSplit: Send + Sync {
     /// Which server, below [`Self::servers`], reads the data file of a name.
     fn home(&self, file_name: &str) -> usize;
 
-    /// Whether to split a scan that takes one server about `alone`.
-    fn worth(&self, alone: std::time::Duration) -> bool;
+    /// Whether a split that ends a scan sooner by about `saved` is worth it.
+    fn worth(&self, saved: std::time::Duration) -> bool;
 
     /// The node each server runs its own plan of: `shares` by server, which
     /// together read each row of `whole` once.

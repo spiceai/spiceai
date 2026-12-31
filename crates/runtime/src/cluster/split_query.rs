@@ -94,7 +94,7 @@ const SPLIT_COST: Duration = Duration::from_millis(20);
 /// How long a top-K runs alone before it is split. What it reads shows only then:
 /// it is done after the newest files when they hold enough matching rows, and
 /// reads every file when there are too few.
-const TOP_K_ALONE: Duration = Duration::from_millis(100);
+const TOP_K_ALONE: Duration = Duration::from_millis(50);
 
 /// For end-to-end tests: with `off` this server splits none of its queries, with
 /// `always` those too that are not worth it. It runs its part of the others'
@@ -356,12 +356,8 @@ impl ServerSplit for Servers {
         self.list.len()
     }
 
-    /// Whether the time it saves, all but one server's share, is more than
-    /// splitting takes.
-    fn worth(&self, alone: Duration) -> bool {
-        let servers = u32::try_from(self.list.len()).unwrap_or(u32::MAX);
-        let worth = alone.saturating_sub(alone / servers) > SPLIT_COST;
-        worth || self.always
+    fn worth(&self, saved: Duration) -> bool {
+        saved > SPLIT_COST || self.always
     }
 
     /// The server with the highest score for the name (rendezvous hashing): a
@@ -1096,13 +1092,11 @@ mod tests {
 
     #[test]
     fn a_query_is_split_when_that_saves_more_than_it_costs() {
-        for (servers, worth_from) in [(2, SPLIT_COST * 2), (5, SPLIT_COST * 5 / 4)] {
-            let mut servers = servers_named(servers);
-            assert!(!servers.worth(worth_from));
-            assert!(servers.worth(worth_from + Duration::from_micros(10)));
-            servers.always = true;
-            assert!(servers.worth(Duration::ZERO));
-        }
+        let mut servers = servers_named(2);
+        assert!(!servers.worth(SPLIT_COST));
+        assert!(servers.worth(SPLIT_COST + Duration::from_micros(10)));
+        servers.always = true;
+        assert!(servers.worth(Duration::ZERO));
     }
 
     /// A server that joins takes its files from the others and moves none
