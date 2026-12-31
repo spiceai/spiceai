@@ -876,9 +876,11 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   still the expected one), so a racing or stale writer has no effect.
   `AdvanceSeq` moves the high-water mark forward only.
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
-  digest, optional ETag from the write, and the footer statistics its writer
-  recorded (`FileEntry`). Reads use `If-Match` when the ETag is present, except
-  on read-only copies or with `cayenne_integrity_checksums: false`.
+  digest, optional ETag from the write, the footer statistics its writer
+  recorded, and the order a compaction wrote it in ([Compaction in
+  place](#compaction-in-place)) (`FileEntry`). Reads use `If-Match` when the
+  ETag is present, except on read-only copies or with
+  `cayenne_integrity_checksums: false`.
   `AddFiles` adds them under a snapshot, `RemoveFiles` removes a snapshot's
   files, and `ReplaceFiles` swaps a compaction's inputs for its outputs in the
   current snapshot ([Compaction in place](#compaction-in-place)). A file's
@@ -1679,15 +1681,52 @@ A table with a primary key that holds position deletes does not compact in place
 its key tombstones and position deletes cannot be retired apart.
 
 **Which pass runs.** The small-file pass rewrites the files it picked, in place, and
-takes the full rewrite only for a table clustered or sorted as a whole, for a keyed
-table with position deletes, and for a pick of every file of a keyed table while key
-deletes are pending: the full rewrite encodes the same rows and drops those deletes.
+takes the full rewrite only for a table with `cayenne_cluster_by`, for a table sorted
+by inferred columns that has no primary key, for a keyed table with position deletes,
+and for a pick of every file of a keyed table while key deletes are pending, other than
+to lay the table out: the full rewrite encodes the same rows and drops those deletes.
 The full rewrite also runs on its own trigger, to drop the key deletes of rows in the
 current snapshot, which no bake reaches and no pass in place frees: once their vectors
 pile up, or once they hold more than a quarter of the query memory pool. On a
 `deletion_mode: key` table those runs take at most a tenth of the time, except that an
 index over its share of the pool waits only after a run that left it there. A pass in
 place leaves the protected snapshots, so the trigger that ran it goes on to merge them.
+
+**Layout.** An unpartitioned keyed table whose sort columns are inferred is laid out in
+place too, so a steady append does not discard the pass. One pass over every file writes
+the table by the columns its queries filter on; later merges write their outputs in the
+same order. Each file's entry records the order its compaction wrote it in
+(`FileEntry.layout`: the columns, and whether they sort the rows or place them on a
+Hilbert curve), and the table's layout is the one most of its bytes record. So it commits
+with the files, survives a restart, and is right whichever pass wrote them, a full
+rewrite included; an entry without one, as an append or an older build writes it, counts
+as in no order.
+
+- *It is advisory.* A compaction reads it to choose the order it writes, and nothing
+  else does: a scan never takes it as evidence of a file's order, and a build that does
+  not know the field skips it, which costs a pass and no rows. So it needs no `format`
+  or `features` change ([Encoding](#encoding)), and adds no guard to any action.
+- *It is in the entry, not the file's footer.* A compaction needs the layout of every
+  file to know the table's, and after a restart it would read every footer to learn it;
+  the statistics are in the entry for the same reason. It takes 48 bytes for two
+  20-character column names, beside an entry of about 1.1 KB for a table of 10 numeric
+  columns, most of it statistics. The files only a replaced snapshot names keep neither.
+- *It changes on evidence.* A layout prunes on some columns: the first of a sort, all of a
+  curve's. It is replaced only for a column it does not prune on, with at least 64 filtered
+  scans in this process, and more than twice those of the coldest column it prunes on, or,
+  where the new layout prunes on all of its columns too, half those of the hottest. A table
+  whose files record none takes the filtered columns at once. Filter counts are not stored:
+  after a restart they start at zero, and the layout stands until they pass that floor.
+- *It is paced.* A small-file pass that has files to merge may lay the whole table out
+  instead. Those passes take at most a tenth of a table provider's time, so alternating
+  filters cannot keep the table rewriting. One is also due once less than half of the
+  table's bytes are in its layout, unless that is the inferred order, which only merges
+  bring files into. After one fails, the picker's own choice of files is merged first, so
+  a table too large to sort whole still merges some of its files. A full rewrite, which
+  runs for its own reasons, picks the layout by the same evidence and is not counted.
+- *It does not wait for key deletes.* The pass runs while they are pending and keeps them;
+  their own trigger drops them. Otherwise a table with steady upserts would never be laid
+  out.
 
 **Index runs.** A full-text search reads every run its scan captured and fails
 when a live file has no run covering it, so the record that makes the outputs

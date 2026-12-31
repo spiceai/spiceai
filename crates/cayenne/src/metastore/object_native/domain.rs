@@ -3600,6 +3600,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         }
     }
 
@@ -5679,6 +5680,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         let counters = slice_counters(1, 1_000);
         let groups: Vec<(&str, &[(String, i64)])> = counters

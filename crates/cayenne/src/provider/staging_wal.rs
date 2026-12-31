@@ -885,6 +885,7 @@ impl PreparedStagedAppend {
                         recorded_statistics: record.statistics,
                         partition_values: record.partition_values,
                         sketch_pending: record.sketch_pending,
+                        layout: record.layout,
                     }
                 }),
         );
@@ -907,6 +908,7 @@ impl PreparedStagedAppend {
                         recorded_statistics: record.statistics,
                         partition_values: record.partition_values,
                         sketch_pending: record.sketch_pending,
+                        layout: record.layout,
                     }
                 }),
         );
@@ -992,6 +994,7 @@ impl PreparedStagedAppend {
                 recorded_statistics: record.statistics,
                 partition_values: record.partition_values,
                 sketch_pending: record.sketch_pending,
+                layout: record.layout,
             });
         }
         manifest.sort_unstable_by(|left, right| left.file_path.cmp(&right.file_path));
