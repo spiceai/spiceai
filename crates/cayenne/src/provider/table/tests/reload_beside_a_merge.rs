@@ -268,3 +268,61 @@ async fn a_reload_puts_no_snapshot_back_that_a_bake_replaced() {
     assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
     assert_eq!(table.protected_snapshot_ids(), left);
 }
+
+/// Runs one merge each time a reload has read the snapshots, until none is due.
+fn merge_after_each_read(table: Arc<CayenneTableProvider>, merges: Arc<AtomicU64>) {
+    let hook = Arc::clone(&table.test_reload_before_publish_hook);
+    *hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let least = table.context.compaction_trigger_protected_snapshots();
+            while table.protected_snapshots.load().len() >= least {
+                if table
+                    .compact_protected_snapshots_subset(least)
+                    .await
+                    .expect("a merge")
+                {
+                    merges.fetch_add(1, Ordering::Relaxed);
+                    merge_after_each_read(table, merges);
+                    return;
+                }
+                // A reclaim of deletes the writes asked for holds the compaction lock.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    }));
+}
+
+/// A reload reads again for each merge that lands beside it, and ends once none does:
+/// it holds the write lock, so nothing adds a snapshot to merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_ends_after_merges_replaced_each_of_its_reads() {
+    let name = "reload_across_merges";
+    let (_dir, catalog, table) = table(name).await;
+    append(&catalog, &table, 0..100, 0, true).await;
+    for v in 1..30 {
+        append(&catalog, &table, 50..100, v, true).await;
+    }
+    let merges = Arc::new(AtomicU64::new(0));
+    merge_after_each_read(Arc::clone(&table), Arc::clone(&merges));
+    tokio::time::timeout(Duration::from_secs(60), table.refresh(&table))
+        .await
+        .expect("the reload ends")
+        .expect("reload");
+
+    let merges = merges.load(Ordering::Relaxed);
+    assert!(merges > 1, "premise: {merges} merges ran beside the reload");
+    let expected: Vec<(i64, i64)> = (0..100)
+        .map(|id| (id, if id < 50 { 0 } else { 29 }))
+        .collect();
+    let ctx = SessionContext::new();
+    assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
+    let kept = CayenneTableProvider::load_protected_snapshots(
+        Arc::clone(&table.catalog),
+        &table.table_metadata.table_id,
+        &table.pk_deletion_strategy,
+        false,
+    )
+    .await
+    .expect("the catalog's snapshots");
+    assert_eq!(**table.protected_snapshots.load(), kept);
+}
