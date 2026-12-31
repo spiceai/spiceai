@@ -79,6 +79,29 @@ async fn execute_rt_sql(rt: &Arc<Runtime>, sql: &str) -> Result<Vec<RecordBatch>
         .map_err(|e| anyhow::anyhow!("Failed to collect results: {e}"))
 }
 
+/// Rows of `sql`, each as its values joined by commas (`NULL` for a null), in
+/// result order.
+async fn rows_of(rt: &Arc<Runtime>, sql: &str) -> Result<Vec<String>, anyhow::Error> {
+    let mut rows = Vec::new();
+    for batch in execute_rt_sql(rt, sql).await? {
+        for row in 0..batch.num_rows() {
+            let values = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    if column.is_null(row) {
+                        Ok("NULL".to_string())
+                    } else {
+                        arrow::util::display::array_value_to_string(column, row)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.push(values.join(","));
+        }
+    }
+    Ok(rows)
+}
+
 /// Get the physical plan for a query
 async fn get_physical_plan(
     rt: &Arc<Runtime>,
@@ -411,16 +434,15 @@ async fn test_cayenne_partition_by_multiple_expressions() -> Result<(), anyhow::
             let count = result.iter().map(RecordBatch::num_rows).sum::<usize>();
             assert_eq!(count, 10, "Should have 10 rows total");
 
-            let plan = get_physical_plan(&rt, "SELECT * FROM multi_partition_test").await?;
-            let plan_str = displayable(plan.as_ref()).indent(true).to_string();
-            let sanitized_plan = sanitize_plan(&plan_str);
+            let sanitized_plan =
+                sanitized_plan_when_persisted(&rt, "SELECT * FROM multi_partition_test").await?;
             insta::assert_snapshot!("multi_partition_full_scan", sanitized_plan);
 
             // Test 2: Filter on first partition column (id)
-            let result =
-                execute_rt_sql(&rt, "SELECT * FROM multi_partition_test WHERE id = 1").await?;
-            let count = result.iter().map(RecordBatch::num_rows).sum::<usize>();
-            assert_eq!(count, 1, "Should have 1 row for id=1");
+            assert_eq!(
+                rows_of(&rt, "SELECT * FROM multi_partition_test WHERE id = 1 ORDER BY id").await?,
+                ["1,John Doe,28,New York,85"],
+            );
 
             let plan =
                 get_physical_plan(&rt, "SELECT * FROM multi_partition_test WHERE id = 1").await?;
@@ -429,13 +451,19 @@ async fn test_cayenne_partition_by_multiple_expressions() -> Result<(), anyhow::
             insta::assert_snapshot!("multi_partition_id_filter", sanitized_plan);
 
             // Test 3: Filter on second partition column (score range)
-            let result = execute_rt_sql(
-                &rt,
-                "SELECT * FROM multi_partition_test WHERE score >= 80 AND score < 90 ORDER BY id",
-            )
-            .await?;
-            let count = result.iter().map(RecordBatch::num_rows).sum::<usize>();
-            assert_eq!(count, 4, "Should have 4 rows in score range [80, 90)");
+            assert_eq!(
+                rows_of(
+                    &rt,
+                    "SELECT * FROM multi_partition_test WHERE score >= 80 AND score < 90 ORDER BY id",
+                )
+                .await?,
+                [
+                    "1,John Doe,28,New York,85",
+                    "4,Emily Brown,31,Houston,89",
+                    "7,Tom Anderson,52,San Antonio,81",
+                    "8,Lisa Taylor,29,San Diego,88",
+                ],
+            );
 
             let plan = get_physical_plan(
                 &rt,
@@ -447,13 +475,14 @@ async fn test_cayenne_partition_by_multiple_expressions() -> Result<(), anyhow::
             insta::assert_snapshot!("multi_partition_score_range_filter", sanitized_plan);
 
             // Test 4: Filter on both partition columns
-            let result = execute_rt_sql(
-                &rt,
-                "SELECT * FROM multi_partition_test WHERE id = 1 AND score >= 80",
-            )
-            .await?;
-            let count = result.iter().map(RecordBatch::num_rows).sum::<usize>();
-            assert_eq!(count, 1, "Should have 1 row matching both filters");
+            assert_eq!(
+                rows_of(
+                    &rt,
+                    "SELECT * FROM multi_partition_test WHERE id = 1 AND score >= 80 ORDER BY id",
+                )
+                .await?,
+                ["1,John Doe,28,New York,85"],
+            );
 
             let plan = get_physical_plan(
                 &rt,
@@ -727,15 +756,13 @@ async fn test_cayenne_partition_by_bucket_numeric_nulls() -> Result<(), anyhow::
             insta::assert_snapshot!("numeric_null_partition_score_is_null_filter", sanitized_plan);
 
             // Test 3: Query rows with specific score range (non-NULL)
-            let result = execute_rt_sql(
-                &rt,
-                "SELECT id, score FROM numeric_null_partition_test WHERE score >= 85 AND score < 95 ORDER BY id",
-            )
-            .await?;
-            let count = result.iter().map(RecordBatch::num_rows).sum::<usize>();
             assert_eq!(
-                count, 5,
-                "Should have 5 rows with scores in range [85, 95)"
+                rows_of(
+                    &rt,
+                    "SELECT id, score FROM numeric_null_partition_test WHERE score >= 85 AND score < 95 ORDER BY id",
+                )
+                .await?,
+                ["1,85", "2,92", "4,89", "8,88", "10,90"],
             );
 
             let plan = get_physical_plan(
@@ -860,14 +887,17 @@ async fn test_cayenne_partition_by_date_part() -> Result<(), anyhow::Error> {
             insta::assert_snapshot!("date_partition_full_scan", sanitized_plan);
 
             // Test 2: Query with filter on underlying date column
-            // This should NOT enable partition pruning because filter is on order_date, not date_part
-            let result = execute_rt_sql(
-                &rt,
-                "SELECT * FROM date_partition_test WHERE order_date >= '2024-03-01' AND order_date < '2024-04-01' ORDER BY id",
-            )
-            .await?;
-            let count = result.iter().map(RecordBatch::num_rows).sum::<usize>();
-            assert_eq!(count, 2, "Should have 2 rows in March");
+            // The files' listed `order_date` bounds prune the other months and prove both
+            // conjuncts for the March file, so its scan carries no predicate; the
+            // `FilterExec` above still applies it.
+            assert_eq!(
+                rows_of(
+                    &rt,
+                    "SELECT * FROM date_partition_test WHERE order_date >= '2024-03-01' AND order_date < '2024-04-01' ORDER BY id",
+                )
+                .await?,
+                ["5,Eve,2024-03-05,225", "6,Frank,2024-03-18,300"],
+            );
 
             let plan = get_physical_plan(
                 &rt,

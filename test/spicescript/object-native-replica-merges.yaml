@@ -8,8 +8,8 @@ description: >
   deletes rows. B is killed while it holds a merge: A takes the merge back and
   merges the files itself. Started again, B merges and A commits the results.
   B merges for a dataset whose name needs quotes as well.
-  When B loses the location it says once that A merges the files. Both
-  instances answer as the source does.
+  When B loses the location it says once for each dataset that A merges the
+  files. Both instances answer as the source does.
 
 sources:
   src: { kind: postgres, shared: true }
@@ -166,7 +166,7 @@ steps:
     oracle-sql: SELECT id, v FROM quoted ORDER BY id
     eventually: 60s
 
-  # B says once that it cannot merge, and A's writes go on.
+  # B says once for each dataset that it cannot merge, and A's writes go on.
   - background:
       id: churn_warn
       source-exec: { src: "INSERT INTO orders SELECT 2000000 + ${round} * 20 + i, 'W', i FROM generate_series(1, 20) AS i" }
@@ -182,5 +182,5 @@ steps:
     only: a
   - *same_rows
   - assert-log:
-      count: { "could not merge files for instance": 1 }
+      count: { "Dataset 'orders' \\(cayenne\\) could not merge files for instance": 1, "Dataset 'Quoted' \\(cayenne\\) could not merge files for instance": '<=1' }
     only: b

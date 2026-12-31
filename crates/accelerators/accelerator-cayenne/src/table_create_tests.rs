@@ -1768,6 +1768,38 @@ async fn a_partitioned_dataset_in_the_location_keeps_its_key_until_reloaded() {
     );
 }
 
+/// The planner must recognize a keyless write through the registration
+/// layers, and keep counting superseded rows for a keyed write.
+#[tokio::test]
+async fn append_duplicate_handling_matches_the_opened_table() {
+    use datafusion_table_providers::util::column_reference::ColumnReference;
+
+    for (key, expected_ids) in [(None, vec![1, 1]), (Some("id"), vec![1])] {
+        let base = tempfile::tempdir().expect("directory");
+        let mut source = dataset(base.path(), "orders", "disabled", Mode::File);
+        let mut acceleration = source.acceleration().expect("acceleration").clone();
+        acceleration.primary_key = key.map(|name| ColumnReference::new(vec![name.to_string()]));
+        source.set_acceleration(acceleration);
+        let (_accelerator, table) = start(&source).await;
+        assert_eq!(
+            data_accelerator_api::hooks::append_keeps_duplicates(table.as_ref()),
+            key.is_none(),
+            "key {key:?}"
+        );
+
+        let ctx = SessionContext::new();
+        ctx.register_table("orders", Arc::clone(&table))
+            .expect("register");
+        ctx.sql("INSERT INTO orders VALUES (1, 10), (1, 11)")
+            .await
+            .expect("plan the insert")
+            .collect()
+            .await
+            .expect("append two copies of the key");
+        assert_eq!(scanned_ids(&table).await, expected_ids, "key {key:?}");
+    }
+}
+
 /// regression test: an `UPDATE` of a partitioned table's primary key, planned
 /// before an `INSERT` creates another partition, checks its new key against
 /// that partition when it runs. Partitioned by `v`, so the row inserted after

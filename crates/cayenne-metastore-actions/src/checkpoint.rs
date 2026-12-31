@@ -407,6 +407,33 @@ mod tests {
         }
     }
 
+    /// A checkpoint that states a live key retired is refused when it is read,
+    /// whole or in pages, so no state holds one: a replace checks only the
+    /// keys it makes live against the retired ones.
+    #[test]
+    fn a_checkpoint_with_a_live_key_retired_is_refused() {
+        let table = full_table();
+        let live = table.live_keys();
+        assert!(live.contains("file") && live.contains("blobs/schema"));
+        for key in live {
+            let mut table = table.clone();
+            table.retired.insert(key.clone(), 1);
+            let whole = DatasetState {
+                tables: std::iter::once(("id".to_string(), table)).collect(),
+                ..DatasetState::default()
+            };
+            let pages: Vec<u8> = state_as_root_pages(&whole, 64).concat();
+            for root in [state_as_root(&whole), decode(&pages)] {
+                let refused = DatasetState::default().apply(&root);
+                assert!(
+                    matches!(&refused, Err(crate::ApplyError::Guard { action: "RetireFiles", guard, .. })
+                        if *guard == format!("file {key} is not live")),
+                    "{key}: {refused:?}"
+                );
+            }
+        }
+    }
+
     /// `bytes` as a length-delimited field at `tag`.
     fn field(tag: u32, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
