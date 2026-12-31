@@ -31,7 +31,7 @@ const PRINT_DEPTH: usize = 20;
 
 /// Start the process-wide profiler once, after the startup banner.
 pub fn start() {
-    if env::var("SPICED_TEST_CPU_PROFILE").as_deref() == Ok("0") {
+    if env::var("SPICED_TEST_CPU_PROFILE").as_deref() != Ok("1") {
         return;
     }
     if let Err(err) = thread::Builder::new().name("cpu-profile".into()).spawn(|| {
