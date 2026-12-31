@@ -794,11 +794,6 @@ impl TableState {
     }
 }
 
-/// The last segment of a table-relative key.
-fn file_name(key: &str) -> &str {
-    key.rsplit('/').next().unwrap_or(key)
-}
-
 /// The state of every table one metastore holds, plus source positions.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct DatasetState {
