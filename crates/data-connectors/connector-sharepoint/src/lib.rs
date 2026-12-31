@@ -49,6 +49,7 @@ use crate::sharepoint::table::SharepointTableProvider;
 use crate::sharepoint::url::DriveRef;
 use app::App;
 use async_trait::async_trait;
+use data_components::object::is_drive_root;
 use data_connector_api::ConnectorContext;
 use data_connector_api::listing::{
     LISTING_TABLE_PARAMETERS, ListingTableConnector, ObjectVersionType,
@@ -314,8 +315,11 @@ impl TableLayer for StoreRegistrationLayer {
 /// scheme and the legacy `sharepoint:driveId:{id}/path:foo/bar.pdf`
 /// compact form — we just look at the last `.` after the last `/`. Returns
 /// `None` when the trailing segment has no extension (e.g. a folder URL
-/// or a name with no dot).
+/// or a name with no dot) or is the id of a drive.
 fn url_extension(from: &str) -> Option<String> {
+    if Url::parse(from).is_ok_and(|url| url.has_host() && is_drive_root(&url)) {
+        return None;
+    }
     let last_segment = from.rsplit('/').next()?;
     let dot = last_segment.rfind('.')?;
     let ext = &last_segment[dot + 1..];
@@ -1124,6 +1128,15 @@ mod tests {
     fn url_extension_none_when_no_dot() {
         assert!(url_extension("sharepoint://me/Documents/folder").is_none());
         assert!(url_extension("sharepoint://drives/id").is_none());
+        assert!(url_extension("sharepoint://users/ann@example.com").is_none());
+        assert_eq!(
+            url_extension("sharepoint://users/ann@example.com/n.txt").as_deref(),
+            Some("txt")
+        );
+        assert_eq!(
+            url_extension("sharepoint://me/n.txt").as_deref(),
+            Some("txt")
+        );
     }
 }
 

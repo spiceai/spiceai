@@ -222,9 +222,10 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
     }
 }
 
-/// Whether `url` names a whole SharePoint drive. The id of a user or a site can hold a dot:
+/// Whether `url` names a whole `SharePoint` drive. The id of a user or a site can hold a dot:
 /// `sharepoint://users/ann@example.com`.
-fn is_drive_root(url: &Url) -> bool {
+#[must_use]
+pub fn is_drive_root(url: &Url) -> bool {
     url.scheme() == "sharepoint"
         && url.host_str() != Some("me")
         && !url.path().trim_start_matches('/').contains('/')
