@@ -201,6 +201,9 @@ impl Domain {
             return false;
         }
         self.data_writes.set(false);
+        if let Some(recipient) = handoff.recipient() {
+            util::instance_id::expect_instance_endpoint(recipient);
+        }
         self.name_writer(handoff.recipient().map(Arc::from));
         if let Err(error) = inner.flush().await {
             tracing::warn!(

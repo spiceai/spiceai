@@ -107,9 +107,11 @@ pub fn names_no_endpoint(id: &str) -> bool {
     matches!(ENDPOINTS.read().get(id), Some(None))
 }
 
-/// Forget where instance `id` is reached, until a lease it holds names it.
-pub fn forget_instance_endpoint(id: &str) {
-    if ENDPOINTS.read().contains_key(id) {
+/// Forget that a lease instance `id` held named no endpoint for it, as it was
+/// handed one it has not taken yet, which may name one. An endpoint recorded for
+/// it is kept.
+pub fn expect_instance_endpoint(id: &str) {
+    if names_no_endpoint(id) {
         ENDPOINTS.write().remove(id);
     }
 }

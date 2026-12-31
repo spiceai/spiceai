@@ -834,11 +834,18 @@ impl AppendAgain {
     }
 }
 
-/// Whether `dataset` has a primary key, of which its acceleration keeps one row.
+/// Whether `dataset`'s acceleration has a primary key, of which it keeps one row.
 fn keeps_one_row_per_key(df: &DataFusion, dataset: &str) -> bool {
     df.get_table_sync(&TableReference::parse_str(dataset))
-        .is_some_and(|provider| {
-            provider.constraints().is_some_and(|constraints| {
+        .and_then(|provider| {
+            spice_table::find_layer::<AcceleratedTable>(
+                provider.as_ref(),
+                spice_table::LayerWalk::Read,
+            )
+            .map(AcceleratedTable::get_accelerator)
+        })
+        .is_some_and(|accelerator| {
+            accelerator.constraints().is_some_and(|constraints| {
                 constraints.iter().any(|constraint| {
                     matches!(
                         constraint,
@@ -899,15 +906,7 @@ pub(crate) async fn append(
     loop {
         if append_elsewhere(df, &dataset, &batches, Some(signal), deadline)
             .await
-            .map_err(|cause| {
-                AppendFailure::Elsewhere(if may_be_stored {
-                    format!(
-                        "this instance stopped writing it while it stored the rows, which may have been stored; {cause}"
-                    )
-                } else {
-                    cause
-                })
-            })?
+            .map_err(|cause| AppendFailure::Elsewhere(after_attempt(may_be_stored, cause)))?
             .is_some()
         {
             return Ok(());
@@ -923,7 +922,12 @@ pub(crate) async fn append(
                 let Some(again) = AppendAgain::of(df, &dataset, &error)
                     .filter(|_| tokio::time::Instant::now() < deadline)
                 else {
-                    return Err(error.into());
+                    return Err(match error.into() {
+                        AppendFailure::Here(cause) => {
+                            AppendFailure::Here(after_attempt(may_be_stored, cause))
+                        }
+                        other => other,
+                    });
                 };
                 may_be_stored |= again == AppendAgain::Keyed;
                 tokio::time::sleep(WRITER_POLL).await;
@@ -1006,6 +1010,17 @@ async fn append_elsewhere(
     Ok(Some(committed))
 }
 
+/// `cause`, why an append failed, after an earlier attempt that `may_be_stored`.
+fn after_attempt(may_be_stored: bool, cause: String) -> String {
+    if may_be_stored {
+        format!(
+            "the rows may have been stored by an instance that then stopped writing the dataset, and were sent again: {cause}"
+        )
+    } else {
+        cause
+    }
+}
+
 /// Append one request's `rows` where `dataset` is written, waiting for its
 /// writer until `deadline` ([`append_elsewhere`]). An append that waits holds
 /// `size` of [`WAITING_MIB`] in `waiting` until it ends.
@@ -1019,6 +1034,32 @@ async fn append_request(
     waiting: &mut Option<tokio::sync::SemaphorePermit<'static>>,
 ) -> std::result::Result<u64, String> {
     let mut may_be_stored = false;
+    append_until(
+        df,
+        dataset,
+        rows,
+        signal,
+        deadline,
+        size,
+        waiting,
+        &mut may_be_stored,
+    )
+    .await
+    .map_err(|cause| after_attempt(may_be_stored, cause))
+}
+
+/// [`append_request`], noting whether an attempt `may_be_stored`.
+#[expect(clippy::too_many_arguments)]
+async fn append_until(
+    df: &DataFusion,
+    dataset: &str,
+    rows: Vec<u8>,
+    signal: Option<OtlpSignal>,
+    deadline: tokio::time::Instant,
+    size: u32,
+    waiting: &mut Option<tokio::sync::SemaphorePermit<'static>>,
+    may_be_stored: &mut bool,
+) -> std::result::Result<u64, String> {
     loop {
         let not_sent = match append_to(df, dataset) {
             AppendTo::Here => match append_inline_rows(df, dataset, &rows, signal).await {
@@ -1029,7 +1070,7 @@ async fn append_request(
                 Ok(PublishOutcome::Refused { reason }) => return Err(reason),
                 Ok(other) => return Err(format!("this instance answered {other:?}")),
                 Err(status) if AppendAgain::is_keyed(&status) => {
-                    may_be_stored = true;
+                    *may_be_stored = true;
                     status.message().to_string()
                 }
                 Err(status) => {
@@ -1081,7 +1122,7 @@ async fn append_request(
                     }
                     Err(Error::NotSent { cause, .. }) => cause,
                     Err(Error::WriterChanged { cause, .. }) => {
-                        may_be_stored = true;
+                        *may_be_stored = true;
                         cause
                     }
                     Err(Error::OutcomeUnknown { cause, .. }) => {
@@ -1093,19 +1134,14 @@ async fn append_request(
                 }
             }
         };
-        let outcome = if may_be_stored {
-            "the rows may have been stored"
-        } else {
-            "the rows were not sent"
-        };
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return Err(format!("{outcome}: {not_sent}"));
+            return Err(format!("the rows were not sent: {not_sent}"));
         }
         if waiting.is_none() {
             let Ok(permit) = WAITING_MIB.try_acquire_many(size) else {
                 return Err(format!(
-                    "{outcome}, and this instance already holds {MAX_WAITING_MIB} MiB of rows that wait for a new writer: {not_sent}"
+                    "the rows were not sent, and this instance already holds {MAX_WAITING_MIB} MiB of rows that wait for a new writer: {not_sent}"
                 ));
             };
             *waiting = Some(permit);
@@ -2189,7 +2225,7 @@ async fn test_hook_send(df: &DataFusion, dataset: &str, batch: &[u8]) -> serde_j
         Err(Error::NotSent { cause, .. }) => {
             serde_json::json!({ "outcome": "not_sent", "cause": cause })
         }
-        Err(Error::OutcomeUnknown { cause, .. }) => {
+        Err(Error::OutcomeUnknown { cause, .. } | Error::WriterChanged { cause, .. }) => {
             serde_json::json!({ "outcome": "outcome_unknown", "cause": cause })
         }
         Err(error @ Error::ClusterChannelRequired { .. }) => {
