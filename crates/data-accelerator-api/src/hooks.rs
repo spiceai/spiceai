@@ -47,6 +47,8 @@ pub struct EngineHooks {
     pub find_store: fn(&dyn TableProvider, LayerWalk) -> Option<Arc<dyn AcceleratedStore>>,
     /// Whether `provider` is itself one of the engine's tables.
     pub is_engine_table: fn(&dyn TableProvider) -> bool,
+    /// Whether the write target is known to retain duplicate rows on append.
+    pub append_keeps_duplicates: fn(&dyn TableProvider) -> bool,
     /// Whether `creator` is the engine's partition creator.
     pub is_engine_partition_creator: fn(&dyn Any) -> bool,
     /// The read lag of the partitions `creator` creates when it is the engine's
@@ -110,6 +112,15 @@ pub fn is_engine_table(provider: &dyn TableProvider) -> bool {
     ENGINE_HOOKS
         .iter()
         .any(|hooks| (hooks.is_engine_table)(provider))
+}
+
+/// Only skip superseded-row accounting when the engine can rule out a
+/// conflict. Missing constraints on a wrapper do not imply a keyless table.
+#[must_use]
+pub fn append_keeps_duplicates(provider: &dyn TableProvider) -> bool {
+    ENGINE_HOOKS
+        .iter()
+        .any(|hooks| (hooks.append_keeps_duplicates)(provider))
 }
 
 #[must_use]

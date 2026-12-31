@@ -231,14 +231,14 @@ impl PreparedResolvedAppend {
             delta,
             published_delta,
         );
-        if retention || self.into_empty_table {
+        if self.into_empty_table {
             self.table.clear_cached_pk_keyset();
             if let Some(filter) = self.first_load_pk_bloom.take() {
                 filter.install(&self.table);
             }
         } else {
             self.table
-                .record_file_pk_keys(&self.validated_keys, sequence);
+                .record_written_file_pk_keys(&self.validated_keys, sequence);
         }
         record_cayenne_write_phase(self.table.table_name(), "publish_cas", cas_start);
         record_cayenne_write_phase(self.table.table_name(), "publish", publish_start);

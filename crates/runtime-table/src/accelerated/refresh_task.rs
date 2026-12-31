@@ -67,6 +67,7 @@ use datafusion_table_providers::util::retriable_error::{
     check_and_mark_retriable_error, is_retriable_error,
 };
 use futures::{StreamExt, stream};
+use object_store::client::{HttpError, HttpErrorKind};
 use opentelemetry::KeyValue;
 use runtime_acceleration::dataupdate::{DataUpdatePublisher, StreamingDataUpdate, UpdateType};
 use runtime_acceleration::{SnapshotPoll, SnapshotPollOutcome};
@@ -4927,6 +4928,11 @@ pub(crate) fn retry_from_df_error(error: DataFusionError) -> RetryError<super::E
             source: find_datafusion_root(error),
         });
     }
+    if is_transient_object_store_error(&error) {
+        return RetryError::transient(super::Error::FailedToRefreshDataset {
+            source: find_datafusion_root(error),
+        });
+    }
     RetryError::permanent(super::Error::FailedToRefreshDataset {
         source: find_datafusion_root(error),
     })
@@ -5067,6 +5073,35 @@ pub fn refresh_error_reason_from_message(message: &str) -> &'static str {
 /// rather than a decoder error. Relisting and re-planning is the recovery.
 fn is_object_generation_changed_error(error: &DataFusionError) -> bool {
     error_chain_matches(error, looks_like_generation_change)
+}
+
+/// An object-store request that failed in a way a later attempt can get past: a
+/// throttle (`429`, `503 SlowDown`), another `5xx`, or a connection that failed,
+/// was reset or timed out. The client's own retries end within seconds, which a
+/// throttling store outlasts, so the refresh retries too; without that, a failed
+/// write to the store waits for the next scheduled refresh. A `4xx` such as `403`
+/// or `404` is not transient.
+fn is_transient_object_store_error(error: &DataFusionError) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(status) = err
+            .downcast_ref::<object_store::RetryError>()
+            .and_then(object_store::RetryError::status)
+        {
+            return status.as_u16() == 429 || status.is_server_error();
+        }
+        if let Some(http) = err.downcast_ref::<HttpError>() {
+            return matches!(
+                http.kind(),
+                HttpErrorKind::Connect
+                    | HttpErrorKind::Request
+                    | HttpErrorKind::Timeout
+                    | HttpErrorKind::Interrupted
+            );
+        }
+        current = err.source();
+    }
+    false
 }
 
 fn looks_like_generation_change(text: &str) -> bool {
@@ -5489,6 +5524,108 @@ mod tests {
             matches!(classified, RetryError::Permanent(_)),
             "{classified:?}"
         );
+    }
+
+    /// The error an S3 client returns when the store answers the start of an
+    /// upload with `status` and `body`, or drops the connection when `status` is
+    /// `None`.
+    async fn s3_upload_error(status: Option<&str>, body: &str) -> object_store::Error {
+        use object_store::ObjectStoreExt;
+        use object_store::aws::AmazonS3Builder;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let response = status.map(|status| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0; 64 * 1024];
+                let _ = socket.read(&mut request).await;
+                if let Some(response) = &response {
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+        let store = AmazonS3Builder::new()
+            .with_endpoint(format!("http://{address}"))
+            .with_bucket_name("state")
+            .with_region("us-east-1")
+            .with_access_key_id("key")
+            .with_secret_access_key("secret")
+            .with_allow_http(true)
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .expect("store");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            store.put_multipart(&object_store::path::Path::from("data/file.vortex")),
+        )
+        .await
+        .expect("the store answers")
+        .expect_err("the upload fails")
+    }
+
+    /// The Vortex sink's upload error: it keeps the `io::Error` the upload
+    /// returned as its source, and that error's `source()` skips the store error
+    /// it wraps.
+    #[derive(Debug)]
+    struct UploadFailed(std::io::Error);
+
+    impl std::fmt::Display for UploadFailed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "Failed to write Vortex file 'data/file.vortex': {}",
+                self.0
+            )
+        }
+    }
+
+    impl std::error::Error for UploadFailed {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// A refresh whose write to the store meets a throttle or a dropped
+    /// connection is retried; one the store refuses is not.
+    #[tokio::test]
+    async fn transient_object_store_write_error_is_retried() {
+        for (status, body, transient) in [
+            (
+                Some("503 Service Unavailable"),
+                "<Error><Code>SlowDown</Code></Error>",
+                true,
+            ),
+            (Some("429 Too Many Requests"), "", true),
+            (None, "", true),
+            (
+                Some("403 Forbidden"),
+                "<Error><Code>AccessDenied</Code></Error>",
+                false,
+            ),
+        ] {
+            let error = s3_upload_error(status, body).await;
+            let message = error.to_string();
+            let write_error =
+                DataFusionError::External(Box::new(UploadFailed(std::io::Error::from(error))));
+            let classified = retry_from_df_error(write_error);
+            assert_eq!(
+                matches!(classified, RetryError::Transient { .. }),
+                transient,
+                "{message}: {classified:?}"
+            );
+        }
     }
 
     #[test]
