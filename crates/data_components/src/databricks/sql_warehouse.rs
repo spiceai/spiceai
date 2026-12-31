@@ -2123,8 +2123,12 @@ impl<'a> AsyncDbConnection<Arc<SqlWarehouseApi>, &'a dyn Sync> for SqlWarehouseC
 
         // The response can hold presigned result links, so it is not logged.
         tracing::trace!(
-            statement_id = response.get("statement_id").and_then(Value::as_str),
-            state = response.pointer("/status/state").and_then(Value::as_str),
+            statement_id = response
+                .get("statement_id")
+                .and_then(serde_json::Value::as_str),
+            state = response
+                .pointer("/status/state")
+                .and_then(serde_json::Value::as_str),
             "Parsing Databricks JSON response"
         );
 
@@ -5719,12 +5723,13 @@ mod tests {
                     debug = ?error,
                     "caller failed to read the statement result"
                 );
-                std::iter::successors(
-                    Some(&error as &(dyn std::error::Error + 'static)),
-                    |current| current.source(),
-                )
-                .flat_map(|current| [current.to_string(), format!("{current:?}")])
-                .collect::<Vec<_>>()
+                let mut error_text = Vec::new();
+                let mut chain = Some(&error as &(dyn std::error::Error + 'static));
+                while let Some(current) = chain {
+                    error_text.extend([current.to_string(), format!("{current:?}")]);
+                    chain = current.source();
+                }
+                error_text
             })
             .await;
 
@@ -5826,12 +5831,12 @@ mod tests {
                     debug = ?error,
                     "caller failed to read the statement result"
                 );
-                let error_text = std::iter::successors(
-                    Some(&error as &(dyn std::error::Error + 'static)),
-                    |current| current.source(),
-                )
-                .flat_map(|current| [current.to_string(), format!("{current:?}")])
-                .collect::<Vec<_>>();
+                let mut error_text = Vec::new();
+                let mut chain = Some(&error as &(dyn std::error::Error + 'static));
+                while let Some(current) = chain {
+                    error_text.extend([current.to_string(), format!("{current:?}")]);
+                    chain = current.source();
+                }
                 (error, error_text)
             })
             .await;
