@@ -1878,7 +1878,7 @@
       "who": "federated",
       "key": "query: SELECT b, min(s), max(s) FROM t WHERE s IN ('apple', 'banana') GROUP BY b",
       "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"min(t.s)\", row_number: 1, expected: \"\\\"apple\\\"\", actual: \"\\\"Apple\\\"\" }",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"min(t.s)\", row_number: 1, expected: \"\\\"apple\\\"\", actual: \"\\\"APPLE\\\"\" }",
       "group": "federation-mysql"
     },
     {
