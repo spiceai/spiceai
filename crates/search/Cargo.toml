@@ -16,6 +16,7 @@ arrow-json.workspace = true
 arrow-schema.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
+cayenne-text-search = { path = "../cayenne-text-search", optional = true }
 chunking = { path = "../chunking" }
 data_components = { path = "../data_components", optional = true }
 datafusion.workspace = true
@@ -47,7 +48,7 @@ default = ["text_search", "s3_vectors"]
 elasticsearch = ["data_components/elasticsearch", "dep:elasticsearch", "llms"]
 llms = ["dep:llms", "dep:runtime-datafusion-udfs"]
 s3_vectors = ["data_components/s3_vectors", "dep:s3_vectors", "llms"]
-text_search = ["dep:tantivy", "dep:tantivy-common", "dep:tantivy_datafusion_filter"]
+text_search = ["dep:cayenne-text-search", "dep:tantivy", "dep:tantivy-common", "dep:tantivy_datafusion_filter"]
 
 [dev-dependencies]
 runtime-datafusion-index = { path = "../runtime-datafusion-index" }
