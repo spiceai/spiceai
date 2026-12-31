@@ -23,57 +23,7 @@
       "who": "default",
       "key": "query: SELECT id, ts FROM t",
       "kind": "error",
-      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nFailed to convert query result to Arrow.\\nInteger overflow when converting u128 to i64: number too large to fit in target type\\nReport a bug to request support: https://github.com",
-      "group": "federation-postgres"
-    }
-  ],
-  "postgres-timestamp-before-epoch": [
-    {
-      "run": "postgres-timestamp-before-epoch",
-      "who": "cayenne",
-      "key": "query: SELECT id, ts FROM p",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for p: Acceleration not ready; loading initial data for p",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-timestamp-before-epoch",
-      "who": "cayenne",
-      "key": "query: SELECT id, ts FROM p WHERE ts < TIMESTAMP '1970-01-01 00:00:00'",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for p: Acceleration not ready; loading initial data for p",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-timestamp-before-epoch",
-      "who": "federated",
-      "key": "query: SELECT id, ts FROM p",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nFailed to convert query result to Arrow.\\nFailed to build record batch: Invalid argument error: all columns in a record batch mus",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-timestamp-before-epoch",
-      "who": "federated",
-      "key": "query: SELECT id, ts FROM p WHERE ts < TIMESTAMP '1970-01-01 00:00:00'",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nFailed to convert query result to Arrow.\\nFailed to build record batch: Invalid argument error: all columns in a record batch mus",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-timestamp-before-epoch",
-      "who": "cayenne-object-native",
-      "key": "query: SELECT id, ts FROM p",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for p: Acceleration not ready; loading initial data for p",
-      "group": "federation-postgres"
-    },
-    {
-      "run": "postgres-timestamp-before-epoch",
-      "who": "cayenne-object-native",
-      "key": "query: SELECT id, ts FROM p WHERE ts < TIMESTAMP '1970-01-01 00:00:00'",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for p: Acceleration not ready; loading initial data for p",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to execute query.\\nFailed to read column 'ts': the timestamp 2263-01-01 00:00:00 is outside 1677-09-21 00:12:43.145225 to 2262-04-11 23:47:16.854775, the range of a nanosecond timestamp. Exclude the",
       "group": "federation-postgres"
     }
   ],

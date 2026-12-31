@@ -93,6 +93,7 @@ limitations under the License.
 
 #![deny(missing_docs)]
 
+pub mod analyzer;
 mod dictionary;
 mod listing;
 pub mod query;

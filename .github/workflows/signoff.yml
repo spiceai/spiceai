@@ -475,7 +475,7 @@ jobs:
       - name: Set up spiceio
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && github.ref != 'refs/heads/trunk'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -483,6 +483,7 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: 'true'
+          sccache-defaults: "false" # setup-sccache sets the compile defaults
           # Cap spiceio's machine-wide disk spill (/var/tmp/spiceio-cache, on the
           # same volume as the work dir) at 8 GiB. spiceio's own default is 64 GiB,
           # clamped to half the space above 10 GiB free: ~27 GiB on a 64 GiB

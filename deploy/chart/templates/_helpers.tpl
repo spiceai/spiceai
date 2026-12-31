@@ -100,13 +100,32 @@ Whether the role joins a cluster: a scheduler or an executor.
 {{- end -}}
 
 {{/*
+Whether the pods reach each other on the internal port: cluster nodes always, and servers that
+share `runtime.state.location` under `runtime.params.cayenne_vnext: enabled` when `cluster.tls.secretName` or `cluster.allowInsecureConnections`
+is set. Such a server sends the OpenTelemetry records of a dataset to the server that writes it.
+Each pod needs its own stable DNS name, as a cluster node does.
+*/}}
+{{- define "spiceai.internalPort" -}}
+{{- if include "spiceai.clusterNode" . -}}
+true
+{{- else if and (eq (include "spiceai.role" .) "server") (or .Values.cluster.tls.secretName (eq (toString .Values.cluster.allowInsecureConnections) "true")) -}}
+{{- $runtime := .Values.spicepod.runtime | default dict -}}
+{{- $state := $runtime.state | default dict -}}
+{{- $params := $runtime.params | default dict -}}
+{{- if and $state.location (eq (toString $params.cayenne_vnext) "enabled") -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Cluster nodes (schedulers and executors) run as a StatefulSet behind a headless
 Service, so each pod has a stable DNS name its certificate can cover with one
 wildcard SAN (see https://spiceai.org/docs/features/distributed-query). A
 StatefulSet is also used when `stateful.enabled` requests one for any role.
 */}}
 {{- define "spiceai.useStatefulSet" -}}
-{{- if or .Values.stateful.enabled (include "spiceai.clusterNode" .) -}}true{{- end -}}
+{{- if or .Values.stateful.enabled (include "spiceai.internalPort" .) -}}true{{- end -}}
 {{- end -}}
 
 {{/*
@@ -172,8 +191,8 @@ certificate `*.<headless-service>.<namespace>.svc.cluster.local` covers.
 {{- end -}}
 
 {{/*
-The `spiced` arguments that select the role, after the command. A server takes
-none, so its pods start exactly as before the chart had a role.
+The `spiced` arguments that select the role and open the internal port, after the
+command. A server without the internal port takes none.
 */}}
 {{- define "spiceai.roleArgs" -}}
 {{- $role := include "spiceai.role" . -}}
@@ -181,7 +200,7 @@ none, so its pods start exactly as before the chart had a role.
 - --role
 - {{ $role }}
 {{- end }}
-{{- if include "spiceai.clusterNode" . }}
+{{- if include "spiceai.internalPort" . }}
 {{- $cluster := .Values.cluster }}
 {{- if eq $role "scheduler" }}
 {{- $runtime := .Values.spicepod.runtime | default dict }}
@@ -204,7 +223,7 @@ none, so its pods start exactly as before the chart had a role.
 - /etc/spice/cluster-tls/tls.crt
 - --node-mtls-key-file
 - /etc/spice/cluster-tls/tls.key
-{{- else if $cluster.allowInsecureConnections }}
+{{- else if eq (toString $cluster.allowInsecureConnections) "true" }}
 - --allow-insecure-connections
 {{- else }}
 {{- fail (printf "role: %s requires cluster mTLS: set `cluster.tls.secretName` to a Secret holding ca.crt, tls.crt and tls.key, or set `cluster.allowInsecureConnections: true` for development and testing." $role) }}

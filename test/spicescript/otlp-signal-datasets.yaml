@@ -468,6 +468,9 @@ steps:
   - http: { method: GET, path: /v1/datasets }
     expect: { body-contains: '"name":"logs_store"' }
     eventually: 30s
+  # The store can be listed before it accepts log exports.
+  - assert-status: { dataset: logs_store, status: Ready }
+    eventually: 30s
   - assert-status:
       dataset: otel_spans
       status: Error
