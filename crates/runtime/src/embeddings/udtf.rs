@@ -512,14 +512,17 @@ impl VectorSearchTableFunc {
                 args.query.as_str(),
                 args.limit,
             )?
-            .with_udtf_source(UdtfSource::VectorSearch {
-                table: args.tbl.to_string(),
-                query: args.query.clone(),
-                column: args.column.clone(),
-                limit: args.limit,
-                include_score: args.include_score,
-                distance_metric: args.distance_metric.map(|m| m.as_str().to_string()),
-            })
+            .with_udtf_source(
+                UdtfSource::VectorSearch {
+                    table: args.tbl.to_string(),
+                    query: args.query.clone(),
+                    column: args.column.clone(),
+                    limit: args.limit,
+                    include_score: args.include_score,
+                    distance_metric: args.distance_metric.map(|m| m.as_str().to_string()),
+                },
+                args.tbl.clone(),
+            )
             .with_include_score(args.include_score.unwrap_or(true))
             .call_on_scan(Arc::new(|| {
                 async {

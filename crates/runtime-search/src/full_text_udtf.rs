@@ -249,7 +249,7 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
                 args.query.as_str(),
                 args.limit,
             )?
-            .with_udtf_source(udtf_source)
+            .with_udtf_source(udtf_source, args.tbl.clone())
             .with_include_score(args.include_score.unwrap_or(true))
             .call_on_scan(Arc::new(|| {
                 async {
@@ -571,7 +571,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TextSearchTableFunc<E> {
                         args.query.as_str(),
                         args.limit,
                     )?
-                    .with_udtf_source(udtf_source)
+                    .with_udtf_source(udtf_source, args.tbl.clone())
                     .with_include_score(args.include_score.unwrap_or(true))
                     .call_on_scan(Arc::new(|| {
                         async {
@@ -685,7 +685,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TextSearchTableFunc<E> {
                 args.query.as_str(),
                 args.limit,
             )?
-            .with_udtf_source(udtf_source)
+            .with_udtf_source(udtf_source, args.tbl.clone())
             .with_include_score(args.include_score.unwrap_or(true))
             .call_on_scan(Arc::new(|| {
                 async {
