@@ -36,7 +36,10 @@ use crate::function_support::{FunctionSupport, contains_unsupported_functions};
 use crate::spark_connect::map_error_to_datafusion_err;
 use datafusion::logical_expr::LogicalPlan;
 
-use super::{SparkConnect, SparkConnectTableProvider, dialect::spark_sql_dialect};
+use super::{
+    SparkConnect, SparkConnectTableProvider, dialect::spark_sql_dialect,
+    pushdown::columns_combine_the_same,
+};
 
 impl SparkConnectTableProvider {
     fn create_federated_table_source(self: Arc<Self>) -> Arc<dyn FederatedTableSource> {
@@ -145,23 +148,41 @@ fn spark_query_to_stream(
 fn spark_runs(plan: &LogicalPlan, function_support: &FunctionSupport) -> bool {
     !contains_unsupported_functions(plan, function_support).unwrap_or(true)
         && !holds_refused_array(plan, &spark_sql_dialect())
-        && join_keys_compare_the_same(plan, function_support).unwrap_or(false)
+        && inputs_combine_the_same(plan, function_support).unwrap_or(false)
 }
 
 /// The two sides of an equijoin are separate expressions of the plan, so the check of
-/// each expression does not see that they are compared.
-fn join_keys_compare_the_same(
+/// each expression does not see that they are compared. The columns of a `UNION` are no
+/// expressions, and get one type for all its inputs.
+fn inputs_combine_the_same(
     plan: &LogicalPlan,
     function_support: &FunctionSupport,
 ) -> DataFusionResult<bool> {
     let mut same = true;
     plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::Join(join) = node {
-            let scope = join.left.schema().join(join.right.schema())?;
-            same = join.on.iter().all(|(left, right)| {
-                let compared = left.clone().eq(right.clone());
-                function_support.supports_expression(&compared, Some(&scope))
-            });
+        match node {
+            LogicalPlan::Join(join) => {
+                let scope = join.left.schema().join(join.right.schema())?;
+                same = join.on.iter().all(|(left, right)| {
+                    let compared = left.clone().eq(right.clone());
+                    function_support.supports_expression(&compared, Some(&scope))
+                });
+            }
+            LogicalPlan::Union(union) => {
+                same = union.inputs.iter().enumerate().all(|(i, left)| {
+                    union.inputs[i + 1..].iter().all(|right| {
+                        let (left, right) = (left.schema().fields(), right.schema().fields());
+                        left.iter().zip(right).all(|(left, right)| {
+                            columns_combine_the_same(
+                                left.data_type(),
+                                right.data_type(),
+                                function_support,
+                            )
+                        })
+                    })
+                });
+            }
+            _ => {}
         }
         Ok(if same {
             TreeNodeRecursion::Continue
@@ -244,6 +265,35 @@ mod tests {
         let support = super::super::pushdown::function_support("UTC");
         assert!(!spark_runs(&join("r.s").expect("a join"), &support));
         assert!(spark_runs(&join("r.n").expect("a join"), &support));
+    }
+
+    /// Spark reads a text beside an integer as an integer, so `UNION` drops `'05'` for `5`.
+    #[test]
+    fn a_union_of_columns_of_two_types_is_not_sent() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::{LogicalPlan, Union, col, table_scan};
+        use std::sync::Arc;
+
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("n", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let union = |columns: [&str; 3]| {
+            let inputs = columns.map(|column| {
+                table_scan(Some("t"), &schema, None)
+                    .and_then(|scan| scan.project([col(column).alias("x")]))
+                    .and_then(|scan| scan.build())
+                    .map(Arc::new)
+                    .expect("an input")
+            });
+            LogicalPlan::Union(Union::try_new_with_loose_types(inputs.to_vec()).expect("a union"))
+        };
+        let support = super::super::pushdown::function_support("UTC");
+        assert!(spark_runs(&union(["k", "n", "k"]), &support));
+        for columns in [["s", "k", "k"], ["k", "k", "s"]] {
+            assert!(!spark_runs(&union(columns), &support), "{columns:?}");
+        }
     }
 
     /// Spark has `= ANY` only over a subquery, so Spice evaluates one over an array.

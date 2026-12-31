@@ -177,6 +177,7 @@ steps:
 
   # The values written above.
   - query: SELECT id, b, i8, i16, i64, f32, dec, encode(bin, 'hex') AS bin, c, vc FROM scalars
+    comparison: exact
     expect:
       rows:
         - ['1', 'true', '-128', '-32768', '-9223372036854775808', '1.5', '1234567890123456789012345678.0123456789', '00ff', 'ab  ', xyz]

@@ -23,9 +23,10 @@ limitations under the License.
 use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
-use arrow::datatypes::{DataType, TimeUnit};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use chrono::TimeZone;
 use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::logical_expr::col;
 use datafusion::logical_expr::expr::{AggregateFunction, Cast, ScalarFunction, WindowFunction};
 use datafusion::logical_expr::{
     BinaryExpr, Expr, ExprSchemable, Operator, WindowFunctionDefinition,
@@ -96,8 +97,11 @@ pub(super) fn function_support(time_zone: &str) -> FunctionSupport {
             AGGREGATE_FUNCTIONS.contains(&call.func.name())
         }))
         .window_call(Arc::new(|call: &WindowFunction| match &call.fun {
+            // Spark refuses `DISTINCT` and `FILTER` over a window.
             WindowFunctionDefinition::AggregateUDF(aggregate) => {
                 AGGREGATE_FUNCTIONS.contains(&aggregate.name())
+                    && !call.params.distinct
+                    && call.params.filter.is_none()
             }
             WindowFunctionDefinition::WindowUDF(window) => {
                 UNFRAMED_WINDOW_FUNCTIONS.contains(&window.name())
@@ -179,7 +183,16 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
             | Operator::Modulo => arithmetic_reads_the_same(binary, scope),
             Operator::StringConcat => reads_as_text(left, scope) && reads_as_text(right, scope),
             Operator::And | Operator::Or => true,
-            _ => same(left, right),
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom => same(left, right),
+            // Spark shifts an `INT` in 32 bits, and has no `~` between two texts.
+            _ => false,
         },
         Expr::InList(list) => same_as_each(&list.expr, &list.list.iter().collect::<Vec<_>>()),
         Expr::Between(between) => same_as_each(&between.expr, &[&between.low, &between.high]),
@@ -212,7 +225,10 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
         Expr::TryCast(_) => false,
         // Spark has no unsigned type. It reads a number beyond a `BIGINT` as a decimal.
         Expr::Literal(value, _) => {
-            holds_whole_microseconds(value) && !value.data_type().is_unsigned_integer()
+            holds_whole_microseconds(value)
+                && !value.data_type().is_unsigned_integer()
+                && !matches!(value.data_type(), DataType::Interval(_))
+                || is_interval_spark_takes(value)
         }
         Expr::AggregateFunction(call) => {
             !averages_a_decimal(call.func.name(), &call.params.args, scope)
@@ -222,6 +238,35 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether an interval can be written as months, or as days and a time of day. One sign
+/// stands for the whole of `INTERVAL '1 02:03:04.005' DAY TO SECOND`.
+fn is_interval_spark_takes(value: &ScalarValue) -> bool {
+    const DAY: i64 = 86_400_000_000_000;
+    matches!(
+        value,
+        ScalarValue::IntervalMonthDayNano(Some(v))
+            if v.days == 0 && v.nanoseconds == 0 && v.months >= 0
+                || v.months == 0 && v.nanoseconds == 0
+                || v.months == 0
+                    && v.days >= 0
+                    && (0..DAY).contains(&v.nanoseconds)
+                    && v.nanoseconds % 1_000_000 == 0
+    )
+}
+
+/// Whether both engines give the first type that holds a value of each type the same meaning.
+pub(super) fn columns_combine_the_same(
+    left: &DataType,
+    right: &DataType,
+    function_support: &FunctionSupport,
+) -> bool {
+    let columns = [("l", left), ("r", right)]
+        .map(|(name, data_type)| Field::new(name, data_type.clone(), true));
+    DFSchema::try_from(Schema::new(columns.to_vec())).is_ok_and(|scope| {
+        function_support.supports_expression(&col("l").eq(col("r")), Some(&scope))
+    })
 }
 
 /// Whether both engines answer the same for `left op right`, or both fail.
@@ -592,7 +637,6 @@ fn string_literal(expr: &Expr) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::{Field, Schema};
     use datafusion::prelude::SessionContext;
 
     use super::super::expr_to_sql;
@@ -728,6 +772,18 @@ mod tests {
             "b BETWEEN m AND f",
             "d % 2",
             "m / 2",
+            "k << 1",
+            "b >> 1",
+            "k & 1",
+            "k | 1",
+            "s ~ 'a'",
+            "s !~* 'a'",
+            "count(DISTINCT v) OVER ()",
+            "sum(k) FILTER (WHERE k > 1) OVER ()",
+            "tsn + INTERVAL '1 microsecond'",
+            "tsn + INTERVAL '1 month 1 day'",
+            "tsn + INTERVAL '-1 hour'",
+            "tsn + INTERVAL '36 hours'",
         ]
         .into_iter()
         .filter_map(sent)
@@ -793,6 +849,12 @@ mod tests {
             ("nullif(k, v)", "nullif(`k`, `v`)"),
             ("avg(k)", "avg(`k`)"),
             ("sum(d)", "sum(`d`)"),
+            ("count(DISTINCT k)", "count(DISTINCT `k`)"),
+            (
+                "tsn + INTERVAL '1 millisecond'",
+                "(`tsn` + INTERVAL '0 0:0:0.001' DAY TO SECOND)",
+            ),
+            ("s IS DISTINCT FROM 'a'", "(`s` IS DISTINCT FROM 'a')"),
         ] {
             let sql_sent = sent(sql).unwrap_or_else(|| panic!("{sql} stayed in Spice"));
             assert_eq!(sql_sent, expected, "{sql}");
