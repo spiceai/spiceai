@@ -597,44 +597,55 @@ fn row_columns_to_json<'a>(
 }
 
 /// Rewrites `json`, the JSON of a time or timestamp `value`, or of an array of
-/// them, in the unit a column of `data_type` counts in. The Avro type names the
-/// unit of the value, its JSON does not, and the decoder reads an integer
-/// without one in the column's own unit. The error says whether the value that
-/// does not fit is an element of the column's array.
+/// them, in the unit a time or timestamp column of `data_type` counts in. The
+/// Avro type names the unit of the value, its JSON does not, and the decoder
+/// reads an integer without one in the column's own unit. So a date, time or
+/// timestamp for a column of another kind is refused here too. The error says
+/// whether the value is an element of the column's array.
 fn to_column_unit(
     value: &AvroValue,
     json: &mut serde_json::Value,
     data_type: &DataType,
 ) -> Result<(), (UnexpectedValue, bool)> {
-    let (json, count) = match (through_unions(value), json, data_type) {
-        (AvroValue::Array(items), serde_json::Value::Array(jsons), DataType::List(item)) => {
-            return items.iter().zip(jsons).try_for_each(|(value, json)| {
-                to_column_unit(value, json, item.data_type()).map_err(|(found, _)| (found, true))
-            });
-        }
-        (value, json, DataType::Time32(unit) | DataType::Time64(unit)) => {
-            let (count, from) = match value {
-                AvroValue::TimeMillis(count) => (i64::from(*count), TimeUnit::Millisecond),
-                AvroValue::TimeMicros(count) => (*count, TimeUnit::Microsecond),
-                _ => return Ok(()),
-            };
-            (json, convert_time_unit(count, from, *unit))
-        }
-        (value, json, DataType::Timestamp(unit, _)) => {
-            let (count, from) = match value {
-                AvroValue::TimestampMillis(count) | AvroValue::LocalTimestampMillis(count) => {
-                    (*count, TimeUnit::Millisecond)
-                }
-                AvroValue::TimestampMicros(count) | AvroValue::LocalTimestampMicros(count) => {
-                    (*count, TimeUnit::Microsecond)
-                }
-                _ => return Ok(()),
-            };
-            (json, convert_time_unit(count, from, *unit))
-        }
+    let value = through_unions(value);
+    if let (AvroValue::Array(items), serde_json::Value::Array(jsons), DataType::List(item)) =
+        (value, &mut *json, data_type)
+    {
+        return items.iter().zip(jsons).try_for_each(|(value, json)| {
+            to_column_unit(value, json, item.data_type()).map_err(|(found, _)| (found, true))
+        });
+    }
+    let (is_time, to) = match data_type {
+        DataType::Time32(unit) | DataType::Time64(unit) => (true, *unit),
+        DataType::Timestamp(unit, _) => (false, *unit),
         _ => return Ok(()),
     };
-    *json = serde_json::json!(count.ok_or((UnexpectedValue::IntegerOutOfRange, false))?);
+    let refuse = |found| Err((UnexpectedValue::JsonType(found), false));
+    let (count, from) = match value {
+        AvroValue::Date(_) => return refuse("a date"),
+        AvroValue::TimeMillis(_) | AvroValue::TimeMicros(_) if !is_time => {
+            return refuse("a time of day");
+        }
+        AvroValue::TimestampMillis(_)
+        | AvroValue::TimestampMicros(_)
+        | AvroValue::LocalTimestampMillis(_)
+        | AvroValue::LocalTimestampMicros(_)
+            if is_time =>
+        {
+            return refuse("a timestamp");
+        }
+        AvroValue::TimeMillis(count) => (i64::from(*count), TimeUnit::Millisecond),
+        AvroValue::TimestampMillis(count) | AvroValue::LocalTimestampMillis(count) => {
+            (*count, TimeUnit::Millisecond)
+        }
+        AvroValue::TimeMicros(count)
+        | AvroValue::TimestampMicros(count)
+        | AvroValue::LocalTimestampMicros(count) => (*count, TimeUnit::Microsecond),
+        _ => return Ok(()),
+    };
+    let count =
+        convert_time_unit(count, from, to).ok_or((UnexpectedValue::IntegerOutOfRange, false))?;
+    *json = serde_json::json!(count);
     Ok(())
 }
 
@@ -1233,6 +1244,61 @@ mod tests {
             decode(table(true), &[], "u", nan_row, finite_row).await,
             Err(not_finite.to_string())
         );
+    }
+
+    /// A date, time or timestamp is a count the decoder cannot tell from any
+    /// other, so one of another kind than its column is refused, alone and in an
+    /// array. An integer without a logical type stays as it is.
+    #[test]
+    fn an_avro_time_of_another_kind_than_its_column_is_refused() {
+        let time = DataType::Time64(TimeUnit::Microsecond);
+        let stamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let kind = |found| Err(UnexpectedValue::JsonType(found));
+        for (value, column, expected) in [
+            (AvroValue::Date(1_000), &time, kind("a date")),
+            (AvroValue::Date(1_000), &stamp, kind("a date")),
+            (AvroValue::TimeMillis(1_000), &stamp, kind("a time of day")),
+            (AvroValue::TimeMicros(1_000), &stamp, kind("a time of day")),
+            (
+                AvroValue::TimestampMillis(1_000),
+                &time,
+                kind("a timestamp"),
+            ),
+            (
+                AvroValue::LocalTimestampMicros(1_000),
+                &time,
+                kind("a timestamp"),
+            ),
+            (
+                AvroValue::TimestampMillis(i64::MAX),
+                &stamp,
+                Err(UnexpectedValue::IntegerOutOfRange),
+            ),
+            (AvroValue::TimeMillis(1_000), &time, Ok(1_000_000)),
+            (AvroValue::TimestampMillis(-1), &stamp, Ok(-1_000)),
+            (AvroValue::Long(1_000), &time, Ok(1_000)),
+            (AvroValue::Date(1_000), &DataType::Date32, Ok(1_000)),
+            (AvroValue::TimeMillis(1_000), &DataType::Int64, Ok(1_000)),
+        ] {
+            let convert = |value: &AvroValue, column: &DataType| {
+                let mut json = super::avro_to_json(value).expect("JSON");
+                super::to_column_unit(value, &mut json, column).map(|()| json)
+            };
+            let one = convert(&AvroValue::Union(1, Box::new(value.clone())), column);
+            let list = DataType::List(Arc::new(Field::new("item", column.clone(), true)));
+            let null = AvroValue::Union(0, Box::new(AvroValue::Null));
+            let many = convert(&AvroValue::Array(vec![null, value.clone()]), &list);
+            match expected {
+                Ok(count) => {
+                    assert_eq!(one, Ok(serde_json::json!(count)), "{value:?} in {column}");
+                    assert_eq!(many, Ok(serde_json::json!([null, count])));
+                }
+                Err(found) => {
+                    assert_eq!(one, Err((found, false)), "{value:?} in {column}");
+                    assert_eq!(many, Err((found, true)), "{value:?} in {column}[]");
+                }
+            }
+        }
     }
 
     /// An Avro time or timestamp counts in the unit of its Avro type, whatever

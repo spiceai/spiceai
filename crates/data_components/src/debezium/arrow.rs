@@ -479,7 +479,8 @@ pub fn to_struct_array(values: Vec<serde_json::Value>, schema: &Schema) -> Resul
 ///   of its source field, or of that array's elements, in `row_fields`, the
 ///   schema's `after` struct.
 /// - A decimal column, or a list of them: the scale of the same source field,
-///   which is not in the value itself.
+///   which is not in the value itself, or its Connect type when a string from
+///   it is text ([`is_decimal_text`]).
 /// - A float column, or a list of floats: the Connect type of a source field
 ///   that is known to carry no float for it ([`source_type_that_is_no_float`]),
 ///   so [`append_float`] reads no string of it. A float is read from either
@@ -525,10 +526,21 @@ fn column_source_type<'a>(source: &'a ChangeEventField, data_type: &DataType) ->
     match data_type {
         DataType::List(item) => column_source_type(source.items.as_deref()?, item.data_type()),
         DataType::Decimal128(..) | DataType::Decimal256(..) => {
+            if is_decimal_text(&source.field_type) {
+                return Some(&source.field_type);
+            }
             source.parameters.as_ref()?.get("scale").map(String::as_str)
         }
         _ => source.name.as_deref(),
     }
+}
+
+/// Whether a string from a source field of this Connect type is text, which
+/// Debezium sends for a decimal under `decimal.handling.mode=string` (`1234`)
+/// and for a double that is not finite, and not the base64 of a decimal's
+/// bytes. `1234` and `Infinity` are base64 too, of other numbers.
+fn is_decimal_text(connect_type: &str) -> bool {
+    matches!(connect_type, "string" | "float" | "double")
 }
 
 /// Whether a column of `data_type` reads numbers that count in a unit the
@@ -1239,7 +1251,8 @@ fn append_array_of_column_values(
 }
 
 /// Appends a decimal, read at the scale its source field declares
-/// (`source_scale`): a base64 string does not carry one. A string with more
+/// (`source_scale`): a base64 string does not carry one. A string from a source
+/// field of text is refused. A string with more
 /// digits than the column's scale holds is refused, since two keys that differ
 /// in those digits would become one. So is any other form in an array
 /// (`exact`).
@@ -1278,6 +1291,10 @@ fn append_decimal(
 
     let mut at_source_scale = None;
     if let (Json::String(unscaled), Some(source_scale)) = (value, source_scale) {
+        if is_decimal_text(source_scale) {
+            let found = UnexpectedValue::JsonType(json_kind(value));
+            return Err(column_mismatch(field, found, false));
+        }
         let source_scale: i8 = source_scale.parse().context(UnableToParseScaleSnafu)?;
         if source_scale != *scale {
             at_source_scale = Some(serde_json::json!({ "scale": source_scale, "value": unscaled }));
@@ -3568,6 +3585,37 @@ mod tests {
                 format!("[{expected}]"),
                 "array of {declared}"
             );
+        }
+    }
+
+    /// `1234` and `Infinity` are base64 of other numbers, so a string from a
+    /// field whose Connect type is no decimal's is refused, not decoded. A
+    /// number from the same field is read.
+    #[test]
+    fn text_is_not_read_as_the_bytes_of_a_decimal() {
+        for (connect_type, text) in [("string", "1234"), ("double", "Infinity")] {
+            let field = json!({"type": connect_type, "optional": true, "field": "c"});
+            for declared in [DataType::Decimal128(20, 0), DataType::Decimal256(50, 0)] {
+                let err = decode_from_source(field.clone(), Some(declared.clone()), &json!(text))
+                    .expect_err("text is not base64");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "column 'c' is declared `{declared}`, but a change event carries a string for it. Send a JSON number, or a decimal as Debezium encodes it (a base64 string, or an object with `scale` and `value`), or declare the column with the type of the values the source sends. See: https://spiceai.org/docs/features/cdc/debezium-ingest"
+                    )
+                );
+                let err = decode_from_source(
+                    array_source(&field),
+                    Some(list_of(declared.clone())),
+                    &json!([text]),
+                )
+                .expect_err("text is not base64");
+                assert_eq!(err.kind(), "column_type_mismatch");
+                let batch = decode_from_source(field.clone(), Some(declared), &json!(1234))
+                    .expect("a number is read");
+                let printed = arrow::util::display::array_value_to_string(batch.column(0), 0);
+                assert_eq!(printed.expect("printable"), "1234");
+            }
         }
     }
 
