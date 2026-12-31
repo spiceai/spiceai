@@ -36232,6 +36232,7 @@ impl CayenneTableProvider {
         if self.reload_incomplete() {
             drop(unpublished);
             lost("a reload of the table has not completed");
+            self.retry_small_file_pass_after_concurrent_change();
             drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;

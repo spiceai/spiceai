@@ -905,6 +905,39 @@ async fn a_merge_in_place_that_commits_during_a_reload_stays_published(
     assert_eq!(reopened.count("count(id + 0)").await, 300, "after a reopen");
 }
 
+/// A merge in place that meets a cancelled reload commits nothing. Its retry
+/// finishes the reload and merges the files, with no further query or write. The
+/// table has no key: a reload clears the count of new files a keyed table goes by.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_in_place_that_meets_a_cancelled_reload_is_retried() {
+    let table = Arc::new(Table::create(false).await);
+    table.insert(&[(1, 100), (101, 200), (201, 300)]).await;
+    let provider = &table.provider;
+    let sizes = provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot");
+    assert_eq!(sizes.len(), 3, "precondition: one file for each insert");
+    let bytes: u64 = sizes.iter().map(|(_, size)| *size).sum();
+    provider
+        .context
+        .set_compaction_picker(2, i64::try_from(bytes * 4).expect("fits"));
+    let reloading = Arc::clone(&table);
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move { cancel_a_reload(&reloading).await })
+    }));
+    let merged = provider.compact_current_snapshot_small_files().await;
+    assert!(!merged.expect("the pass runs"), "the merge does not commit");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while current_files(&table).await.len() > 1 {
+        assert!(Instant::now() < deadline, "no pass followed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!provider.reload_incomplete(), "the reload is finished");
+    assert_eq!(table.count("count(id + 0)").await, 300);
+    assert_eq!(table.count("count(DISTINCT id)").await, 300);
+}
+
 /// Another instance merges the files of the current snapshot in place, which
 /// changes the files and not the snapshot's id. A table that follows it reads
 /// the files the merge wrote, with the deletes the merge applied gone, and
