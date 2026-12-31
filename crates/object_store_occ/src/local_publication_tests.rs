@@ -790,7 +790,8 @@ fn a_final_outcome_leaves_no_staged_file_while_its_request_is_alive() {
             published,
             Ok(PutResult {
                 e_tag: None,
-                version: None
+                version: None,
+                extensions: _,
             })
         ),
         "an immutable create publishes without a tag or a version: {published:?}"
@@ -851,7 +852,8 @@ fn a_retry_keeps_its_staged_file_and_publishes_it() {
             published,
             Ok(PutResult {
                 e_tag: Some(_),
-                version: None
+                version: None,
+                extensions: _,
             })
         ),
         "the retry publishes and reports the object's tag: {published:?}"
