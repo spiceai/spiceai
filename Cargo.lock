@@ -21415,7 +21415,7 @@ dependencies = [
 [[package]]
 name = "spiceai"
 version = "5.1.0"
-source = "git+https://github.com/spiceai/spice-rs.git?rev=e4b7280ec01526e679e84a6ef0481ccb04ccdc64#e4b7280ec01526e679e84a6ef0481ccb04ccdc64"
+source = "git+https://github.com/spiceai/spice-rs.git?rev=4032dd47cb6c83ee2402c349cbd8895d51d24fc6#4032dd47cb6c83ee2402c349cbd8895d51d24fc6"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -22412,7 +22412,7 @@ dependencies = [
 [[package]]
 name = "system-adapter-protocol"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/spicebench.git?rev=fd65da90c436dc107669e62a7c3501c444d7729e#fd65da90c436dc107669e62a7c3501c444d7729e"
+source = "git+https://github.com/spiceai/spicebench.git?rev=78fc3a9e468256603b8d5ef9868ce81d57b7852d#78fc3a9e468256603b8d5ef9868ce81d57b7852d"
 dependencies = [
  "arrow-schema",
  "async-trait",
