@@ -363,6 +363,8 @@ fn arithmetic_reads_the_same(binary: &BinaryExpr, scope: &DFSchema) -> bool {
         return false;
     }
     match (&from, &to) {
+        // Spice counts rows without a sign, and Spark in an `INT`.
+        (l, r) if l.is_unsigned_integer() || r.is_unsigned_integer() => false,
         // Spark's `DIV` answers with a `BIGINT`, whatever it divides.
         (l, r) if l.is_integer() && r.is_integer() => {
             *op != Operator::Divide || answer == DataType::Int64
@@ -470,7 +472,11 @@ fn is_beyond_a_bigint(expr: &Expr) -> bool {
     match literal(expr) {
         Some(ScalarValue::Decimal128(Some(value), _, scale)) => {
             let one = 10_i128.checked_pow(u32::try_from(scale).unwrap_or(0));
-            one.is_none_or(|one| i64::try_from(value / one).is_err())
+            one.is_none_or(|one| {
+                let reaches = |bound: i64| i128::from(bound).checked_mul(one);
+                reaches(i64::MIN).is_some_and(|low| value < low)
+                    || reaches(i64::MAX).is_some_and(|high| value > high)
+            })
         }
         Some(ScalarValue::Decimal256(..)) => true,
         _ => false,
@@ -899,6 +905,7 @@ mod tests {
             "s LIKE s",
             "f < 1e309",
             "greatest(k)",
+            "row_number() OVER (ORDER BY k) + k",
             "count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '12 hours' PRECEDING AND CURRENT ROW)",
             "lag(ts, 1, '2024-11-03 01:30:00') OVER (ORDER BY k)",
         ]
@@ -1013,7 +1020,10 @@ mod tests {
         let decimal = |value| Expr::Literal(ScalarValue::Decimal128(Some(value), 20, 1), None);
         assert!(!sent(&k().lt(decimal(92_233_720_368_547_758_080))));
         assert!(!sent(&decimal(-92_233_720_368_547_758_090).lt(k())));
+        assert!(!sent(&k().lt(decimal(92_233_720_368_547_758_071))));
+        assert!(!sent(&k().gt(decimal(-92_233_720_368_547_758_081))));
         assert!(sent(&k().lt(decimal(92_233_720_368_547_758_070))));
+        assert!(sent(&k().gt(decimal(-92_233_720_368_547_758_080))));
         assert!(sent(&k().lt(decimal(15))));
         assert!(!sent(&(r() + datafusion::prelude::lit(1.5_f32))));
         assert!(!sent(&r().gt(datafusion::prelude::lit(0.15_f32))));

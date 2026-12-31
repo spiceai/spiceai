@@ -24,7 +24,7 @@ sources:
            TIMESTAMP_NTZ'2024-03-02 05:00:00', 2.00, 2, '1970-01-01T00:30:00+01:00');
         CREATE TABLE autumn (id INT, ts TIMESTAMP) USING parquet;
         CREATE TABLE greek (id INT, s STRING) USING parquet;
-        INSERT INTO greek VALUES (1, 'σ'), (2, 'ς'), (3, 'Σ');
+        INSERT INTO greek VALUES (1, 'σ'), (2, 'ς'), (3, 'Σ'), (4, 'b%c'), (5, 'bXc');
         INSERT INTO autumn VALUES (1, TIMESTAMP'2024-11-03 08:30:00Z'), (2, TIMESTAMP'2024-11-03 09:30:00Z');
     command:
       - bash
@@ -131,6 +131,8 @@ steps:
     expect-error: 'Timestamp out of range'
   - query: SELECT (ts - INTERVAL '2 hours') + INTERVAL '9 days' AS x FROM t WHERE id = 1
     expect-error: 'Timestamp out of range'
+  - query: SELECT id FROM greek WHERE s LIKE 'b\%c'
+    expect: { rows: [['4']] }
   - query: SELECT id FROM t WHERE s LIKE '\a%'
     expect: { rows: [['1']] }
   - query: SELECT id, sum(big) OVER (ORDER BY big GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM t WHERE id < 3 ORDER BY id
