@@ -94,6 +94,48 @@ async fn append(
     prepared.finish().await.expect("finish");
 }
 
+/// A keyed table whose merges run only when a test asks for them.
+async fn table(
+    name: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<CayenneCatalog>,
+    Arc<CayenneTableProvider>,
+) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let catalog = Arc::new(
+        CayenneCatalog::new(format!("sqlite://{}", dir.path().join("c.db").display()))
+            .expect("a catalog"),
+    );
+    catalog.init().await.expect("init the catalog");
+    let table = CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        SessionContext::new().runtime_env(),
+    )
+    .create(CreateTableOptions {
+        table_name: name.to_string(),
+        schema: upsert(0..1, 0).schema(),
+        primary_key: vec!["id".to_string()],
+        on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+            "id".to_string(),
+        ]))),
+        base_path: dir.path().join("data").to_string_lossy().into_owned(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            deletion_mode: DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+    })
+    .await
+    .expect("create the table");
+    let table = Arc::new(table);
+    table
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    (dir, catalog, table)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
     for bake in [true, false] {
@@ -102,37 +144,7 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
         } else {
             "reload_beside_a_merge"
         };
-        let dir = tempfile::tempdir().expect("a directory");
-        let catalog = Arc::new(
-            CayenneCatalog::new(format!("sqlite://{}", dir.path().join("c.db").display()))
-                .expect("a catalog"),
-        );
-        catalog.init().await.expect("init the catalog");
-        let table = CayenneTableProviderBuilder::new(
-            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
-            SessionContext::new().runtime_env(),
-        )
-        .create(CreateTableOptions {
-            table_name: name.to_string(),
-            schema: upsert(0..1, 0).schema(),
-            primary_key: vec!["id".to_string()],
-            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-                "id".to_string(),
-            ]))),
-            base_path: dir.path().join("data").to_string_lossy().into_owned(),
-            partition_column: None,
-            vortex_config: VortexConfig {
-                deletion_mode: DeletionMode::Key,
-                compaction_background_interval_ms: 0,
-                ..VortexConfig::default()
-            },
-        })
-        .await
-        .expect("create the table");
-        let table = Arc::new(table);
-        table
-            .post_write_compaction_state
-            .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+        let (_dir, catalog, table) = table(name).await;
         append(&catalog, &table, 0..100, 0, true).await;
         for v in 2..9 {
             if v == 6 {
@@ -200,4 +212,59 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
     }
+}
+
+/// A reload that read the snapshots before a bake replaced some puts none of them back
+/// once the bake pruned the deletes that hid their rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_puts_no_snapshot_back_that_a_bake_replaced() {
+    let name = "reload_across_a_bake";
+    let (_dir, catalog, table) = table(name).await;
+    append(&catalog, &table, 0..100, 0, true).await;
+    append(&catalog, &table, 50..100, 1, true).await;
+    for v in 2..8 {
+        append(&catalog, &table, v * 100..v * 100 + 10, v, true).await;
+    }
+    let deletes = table.deletion_index_len();
+
+    let (planned, plan_ends) = tokio::sync::oneshot::channel();
+    let (bake, bake_waits) = tokio::sync::oneshot::channel::<()>();
+    *table.test_bake_input_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            planned.send(()).expect("the test waits");
+            bake_waits.await.expect("the test goes on");
+        })
+    }));
+    let (loaded, load_ends) = tokio::sync::oneshot::channel();
+    let (publish, reload_waits) = tokio::sync::oneshot::channel::<()>();
+    *table.test_reload_before_publish_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            loaded.send(()).expect("the test waits");
+            reload_waits.await.expect("the test goes on");
+        })
+    }));
+    let baking = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { table.bake_seq_prefix_protected_snapshots().await }
+    });
+    plan_ends.await.expect("the bake chose its inputs");
+    let reloading = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { table.refresh(&table).await }
+    });
+    load_ends.await.expect("the reload read the snapshots");
+    bake.send(()).expect("the bake waits");
+    let baked = tokio::time::timeout(Duration::from_secs(20), baking).await;
+    let baked = baked.expect("the bake ends").expect("join").expect("bake");
+    assert!(baked, "premise: the bake merged");
+    assert!(table.deletion_index_len() < deletes, "premise: it pruned");
+    let left = table.protected_snapshot_ids();
+    publish.send(()).expect("the reload waits");
+    reloading.await.expect("join").expect("reload");
+
+    let mut expected: Vec<(i64, i64)> = (0..100).map(|id| (id, i64::from(id >= 50))).collect();
+    expected.extend((2..8).flat_map(|v| (v * 100..v * 100 + 10).map(move |id| (id, v))));
+    let ctx = SessionContext::new();
+    assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
+    assert_eq!(table.protected_snapshot_ids(), left);
 }

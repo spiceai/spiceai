@@ -52183,55 +52183,57 @@ impl CayenneTableProvider {
         // This picks up any deletions committed by writes that completed after the
         // source provider was opened.
         let current_snapshot_id = self.get_current_snapshot_id();
-        let staged_deletes = self.staged_key_deletes.committed();
-        let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
-            &self.table_metadata.table_id,
-            &current_snapshot_id,
-            Arc::clone(&self.catalog),
-            self.pk_deletion_strategy.strategy(),
-            self.table_metadata.vortex_config.cold_tier_enabled(),
-            self.dataset_storage.as_ref(),
-        )
-        .await
-        .map_err(|e| Error::Internal {
+        let failed = |what: &str, error: &dyn std::fmt::Display| Error::Internal {
             table: self.table_metadata.table_name.clone(),
-            message: format!("Failed to reload deletion vectors during refresh: {e}"),
-        })?;
-        self.key_vector_spans.lock().extend(spans);
+            message: format!("Failed to reload {what} during refresh: {error}"),
+        };
+        // A merge or bake can replace snapshots meanwhile, as for
+        // `publish_recovered_visibility`: the read is then taken again.
+        loop {
+            let read_against = self.protected_snapshots.load_full();
+            let staged_deletes = self.staged_key_deletes.committed();
+            let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
+                &self.table_metadata.table_id,
+                &current_snapshot_id,
+                Arc::clone(&self.catalog),
+                self.pk_deletion_strategy.strategy(),
+                self.table_metadata.vortex_config.cold_tier_enabled(),
+                self.dataset_storage.as_ref(),
+            )
+            .await
+            .map_err(|e| failed("deletion vectors", &e))?;
+            self.key_vector_spans.lock().extend(spans);
+            let fresh_protected_snapshots = Self::load_protected_snapshots(
+                Arc::clone(&self.catalog),
+                &self.table_metadata.table_id,
+                &fresh_strategy,
+                self.table_metadata.primary_key.is_empty(),
+            )
+            .await
+            .map_err(|e| failed("protected snapshots", &e))?;
+            #[cfg(test)]
+            {
+                let hook = self.test_reload_before_publish_hook.lock().take();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
+            }
 
-        self.left_keys().note_unknown();
-        {
             // A merge reads the deletes and the oldest unpublished one under it.
             let _fence = self.listing_fence.write().await;
+            if !Arc::ptr_eq(&read_against, &*self.protected_snapshots.load()) {
+                continue;
+            }
+            self.left_keys().note_unknown();
             self.pk_deletion_strategy
                 .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
             self.record_reloaded_tombstones(&fresh_strategy);
             self.staged_key_deletes.release_loaded(&staged_deletes);
+            self.protected_snapshots
+                .store(Arc::new(fresh_protected_snapshots));
+            break;
         }
         self.clear_cached_pk_keyset();
-
-        // Reload protected snapshots from the catalog.
-        let fresh_protected_snapshots = Self::load_protected_snapshots(
-            Arc::clone(&self.catalog),
-            &self.table_metadata.table_id,
-            &self.pk_deletion_strategy,
-            self.table_metadata.primary_key.is_empty(),
-        )
-        .await
-        .map_err(|e| Error::Internal {
-            table: self.table_metadata.table_name.clone(),
-            message: format!("Failed to reload protected snapshots during refresh: {e}"),
-        })?;
-        #[cfg(test)]
-        {
-            let hook = self.test_reload_before_publish_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
-
-        self.protected_snapshots
-            .store(Arc::new(fresh_protected_snapshots));
 
         // Reload the current snapshot ID from the catalog.
         let fresh_metadata = self
