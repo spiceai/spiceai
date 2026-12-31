@@ -20832,6 +20832,13 @@ impl CayenneTableProvider {
         }
         observers.extend(write_observer);
         observers.extend(self.context.predicate_cache().write_observer());
+        if self.data_in_object_native_location() && self.table_metadata.primary_key.is_empty() {
+            observers.extend(
+                self.context
+                    .file_aggregate_cache()
+                    .write_observer(&self.context.runtime_env().memory_pool),
+            );
+        }
         // A local data file's digest is taken as it is written, so the commit
         // that records it reads nothing back. An object-store table that
         // records digests reads its uploads back instead.
