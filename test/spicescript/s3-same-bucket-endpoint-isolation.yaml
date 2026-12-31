@@ -1,5 +1,5 @@
 name: s3-same-bucket-endpoint-isolation
-duration: 90s
+duration: 14s
 description: >-
   Two S3 endpoints have the same bucket and object key but different rows.
   Each dataset, a join, and location metadata read the configured endpoint.
@@ -19,6 +19,7 @@ spicepod:
       metadata: { _location: enabled }
       params:
         file_format: csv
+        schema_source_path: s3://${sources.west.bucket}/rows/part-00000.csv
         s3_endpoint: ${sources.west.endpoint}
         s3_region: us-east-1
         s3_auth: key
@@ -85,13 +86,12 @@ steps:
     only: executor
   - query: SELECT west."OrderId", west.origin, east.origin FROM west JOIN east ON west."OrderId" = east."OrderId" ORDER BY west."OrderId"
     expect: { rows: [[1, west, east], [2, west, east]] }
-  - query: SELECT origin, _location FROM west UNION ALL SELECT origin, _location FROM east ORDER BY origin
-    expect:
-      rows:
-        - [east, 's3://${sources.east.bucket}/rows/part-00000.csv']
-        - [east, 's3://${sources.east.bucket}/rows/part-00000.csv']
-        - [west, 's3://${sources.west.bucket}/rows/part-00000.csv']
-        - [west, 's3://${sources.west.bucket}/rows/part-00000.csv']
+  - query: |
+      SELECT origin, _location = 's3://${sources.west.bucket}/rows/part-00000.csv' AS matches_source FROM west
+      UNION ALL
+      SELECT origin, _location = 's3://${sources.east.bucket}/rows/part-00000.csv' AS matches_source FROM east
+      ORDER BY origin
+    expect: { rows: [[east, true], [east, true], [west, true], [west, true]] }
   - query: SELECT "OrderId", origin FROM west WHERE _location = 's3://${sources.west.bucket}/rows/part-00000.csv' ORDER BY "OrderId"
     expect: { rows: [[1, west], [2, west]] }
   - query: SELECT "OrderId", origin FROM east ORDER BY "OrderId"

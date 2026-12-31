@@ -156,13 +156,14 @@ mod tests {
         assert_eq!(prefix, "/path/to/file");
         assert_eq!(regex, Some(r"^.*\txt$".to_string()));
 
-        let url = Url::parse("s3+spice-5b2262617265222c2274657874225d://bucket/path/to/file.txt")?;
+        let url =
+            Url::parse("s3+spice-5b2262617265222c2274657874225d-aa://bucket/path/to/file.txt")?;
         let (prefix, regex) = parse_prefix_and_regex(&url, None)?;
         assert_eq!(prefix, "path/to/");
         assert_eq!(regex, Some("file.txt".to_string()));
 
         let url =
-            Url::parse("ftp+spice-5b2262617265222c2274657874225d://localhost/path/to/file.txt")?;
+            Url::parse("ftp+spice-5b2262617265222c2274657874225d-aa://localhost/path/to/file.txt")?;
         let (prefix, regex) = parse_prefix_and_regex(&url, None)?;
         assert_eq!(prefix, "/path/to/");
         assert_eq!(regex, Some("file.txt".to_string()));

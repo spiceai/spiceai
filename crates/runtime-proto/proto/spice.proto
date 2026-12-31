@@ -71,6 +71,8 @@ service PublisherService {
 // Request message for GetAppDefinition RPC.
 message GetAppDefinitionRequest {
     string executor_id = 1;
+    // A scheduler must reject executors that do not understand its scan keys.
+    uint32 object_store_key_version = 2;
 }
 
 // Response message for GetAppDefinition RPC.

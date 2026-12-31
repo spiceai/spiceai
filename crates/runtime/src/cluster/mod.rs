@@ -62,8 +62,7 @@ use runtime_datafusion::config::request_context_config::SpiceRequestContextConfi
 use runtime_object_store::registry::default_runtime_env;
 use runtime_proto::cluster_service_client::ClusterServiceClient;
 use runtime_proto::{
-    GetAppDefinitionRequest, GetDdlCatchupRequest, GetSchedulersRequest, SchedulerInstance,
-    TaskCancelInfo,
+    GetAppDefinitionRequest, GetDdlCatchupRequest, GetSchedulersRequest, TaskCancelInfo,
 };
 use runtime_secrets::Secrets;
 use runtime_status::ComponentStatus;
@@ -89,27 +88,34 @@ const SCHEDULER_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 /// when it reads the certificate the scheduler presents there.
 const OBSERVE_SCHEDULER_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEDULER_BACKOFF_MAX: Duration = Duration::from_secs(5);
-const OBJECT_STORE_KEY_VERSION: u32 = 1;
-const OBJECT_STORE_KEY_VERSION_LABEL: &str = "spice.object_store_key_version";
 
-fn compatible_scheduler_addresses(
-    schedulers: Vec<SchedulerInstance>,
-) -> (Vec<String>, HashSet<String>) {
-    let required = OBJECT_STORE_KEY_VERSION.to_string();
-    let mut compatible = Vec::new();
-    let mut incompatible = HashSet::new();
-    for scheduler in schedulers {
-        if scheduler.labels.get(OBJECT_STORE_KEY_VERSION_LABEL) == Some(&required) {
-            compatible.push(scheduler.advertise_address);
-        } else {
-            tracing::warn!(
-                "Ignoring scheduler '{}' because its object-store key version is incompatible. Run the same Spice release on all schedulers and executors.",
-                scheduler.advertise_address
-            );
-            incompatible.insert(scheduler.advertise_address);
-        }
+const OBJECT_STORE_KEY_VERSION: u32 = 1;
+const STORE_VERSION_HEADER: &str = "x-spice-object-store-key-version";
+
+fn incompatible_store_version() -> tonic::Status {
+    tonic::Status::failed_precondition(
+        "Incompatible object-store key version. Run the same Spice release on all schedulers and executors.",
+    )
+}
+
+// A channel can reconnect to a different scheduler without reloading the
+// app. Check each reply before Ballista can decode and run the returned work.
+fn check_poll_response(
+    response: tonic::codegen::http::Response<tonic::body::Body>,
+) -> tonic::codegen::http::Response<tonic::body::Body> {
+    let headers = response.headers();
+    if !response.status().is_success()
+        || headers
+            .get("grpc-status")
+            .is_some_and(|status| status != "0")
+        || headers.get(STORE_VERSION_HEADER)
+            == Some(&tonic::codegen::http::HeaderValue::from(
+                OBJECT_STORE_KEY_VERSION,
+            ))
+    {
+        return response;
     }
-    (compatible, incompatible)
+    incompatible_store_version().into_http()
 }
 
 fn require_object_store_key_version(version: u32) -> crate::Result<()> {
@@ -502,7 +508,18 @@ fn spawn_scheduler_poll_loop(
             };
 
             backoff.reset();
-            let scheduler = SchedulerGrpcClient::new(scheduler_connection)
+            let poll_channel = tower::ServiceBuilder::new()
+                .map_request(
+                    |mut request: tonic::codegen::http::Request<tonic::body::Body>| {
+                        request
+                            .headers_mut()
+                            .insert(STORE_VERSION_HEADER, OBJECT_STORE_KEY_VERSION.into());
+                        request
+                    },
+                )
+                .map_response(check_poll_response)
+                .service(scheduler_connection);
+            let scheduler = SchedulerGrpcClient::new(poll_channel)
                 .max_encoding_message_size(usize::MAX)
                 .max_decoding_message_size(usize::MAX);
 
@@ -569,7 +586,7 @@ async fn fetch_scheduler_membership(
     scheduler_url: &Url,
     client_tls_config: Option<ClientTlsConfig>,
     grpc_client: &ClusterGrpcClientConfig,
-) -> Option<(Vec<String>, HashSet<String>)> {
+) -> Option<Vec<String>> {
     let mut cluster_client =
         match create_cluster_service_client(scheduler_url, client_tls_config.clone(), grpc_client)
             .await
@@ -584,7 +601,11 @@ async fn fetch_scheduler_membership(
     match cluster_client.get_schedulers(GetSchedulersRequest {}).await {
         Ok(response) => {
             let schedulers = response.into_inner().schedulers;
-            Some(compatible_scheduler_addresses(schedulers))
+            let scheduler_addresses = schedulers
+                .iter()
+                .map(|scheduler| scheduler.advertise_address.clone())
+                .collect::<Vec<_>>();
+            Some(scheduler_addresses)
         }
         Err(status) => {
             tracing::warn!("Failed to get scheduler membership from scheduler: {status}");
@@ -1611,7 +1632,10 @@ pub async fn initialize_cluster_executor(
         match cluster_client.get_schedulers(GetSchedulersRequest {}).await {
             Ok(response) => {
                 let schedulers = response.into_inner().schedulers;
-                let (scheduler_addresses, _) = compatible_scheduler_addresses(schedulers);
+                let scheduler_addresses = schedulers
+                    .iter()
+                    .map(|scheduler| scheduler.advertise_address.clone())
+                    .collect::<Vec<_>>();
                 tracing::info!("Scheduler membership: {:?}", scheduler_addresses);
                 scheduler_addresses
             }
@@ -1633,6 +1657,7 @@ pub async fn initialize_cluster_executor(
     }
 
     let app_definition_request = GetAppDefinitionRequest {
+        object_store_key_version: OBJECT_STORE_KEY_VERSION,
         executor_id: executor_id.clone(),
     };
 
@@ -2005,31 +2030,17 @@ pub async fn initialize_cluster_executor(
                     break;
                 }
                 _ = refresh.tick() => {
-                    if let Some((addresses, incompatible)) = fetch_scheduler_membership(
+                    if let Some(addresses) = fetch_scheduler_membership(
                         &scheduler_url_for_manager,
                         client_tls_config_for_manager.clone(),
                         &scheduler_grpc_client_for_manager,
                     )
                     .await
                     {
-                        for address in &incompatible {
-                            if let Some(handle) = pollers.remove(address) {
-                                handle.cancel.cancel();
-                                tokio::spawn(async move {
-                                    let _ = handle.task.await;
-                                });
-                            }
-                            known_schedulers.remove(address);
-                            scheduler_missing_since.remove(address);
-                        }
                         if addresses.is_empty() {
-                            if !incompatible.is_empty() {
-                                control_stream_manager.update_schedulers(Vec::new());
-                            } else {
-                                tracing::warn!(
-                                    "Scheduler membership refresh returned empty list; keeping existing schedulers"
-                                );
-                            }
+                            tracing::warn!(
+                                "Scheduler membership refresh returned empty list; keeping existing schedulers"
+                            );
                             continue;
                         }
                         // Before a new scheduler learns this executor's endpoint,
@@ -3058,25 +3069,21 @@ mod tests {
     }
 
     #[test]
-    fn executor_ignores_incompatible_scheduler_peers() {
-        use runtime_proto::SchedulerInstance;
-        let current = SchedulerInstance {
-            advertise_address: "new:5000".to_string(),
-            labels: std::collections::HashMap::from([(
-                super::OBJECT_STORE_KEY_VERSION_LABEL.to_string(),
-                super::OBJECT_STORE_KEY_VERSION.to_string(),
-            )]),
-        };
-        let old = SchedulerInstance {
-            advertise_address: "old:5000".to_string(),
-            labels: std::collections::HashMap::new(),
-        };
-        let (compatible, incompatible) = super::compatible_scheduler_addresses(vec![current, old]);
-        assert_eq!(compatible, vec!["new:5000"]);
-        assert_eq!(
-            incompatible,
-            std::collections::HashSet::from(["old:5000".to_string()])
+    fn poll_rejects_unversioned_work_after_reconnect() {
+        use tonic::codegen::http::Response;
+        let legacy = super::check_poll_response(Response::new(tonic::body::Body::empty()));
+        assert_eq!(legacy.headers()["grpc-status"], "9");
+        let mut current = Response::new(tonic::body::Body::empty());
+        current.headers_mut().insert(
+            super::STORE_VERSION_HEADER,
+            super::OBJECT_STORE_KEY_VERSION.into(),
         );
+        let accepted = super::check_poll_response(current);
+        assert_eq!(accepted.headers()[super::STORE_VERSION_HEADER], "1");
+        assert!(!accepted.headers().contains_key("grpc-status"));
+        let denied =
+            super::check_poll_response(tonic::Status::permission_denied("forbidden").into_http());
+        assert_eq!(denied.headers()["grpc-status"], "7");
     }
 
     #[test]

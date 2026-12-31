@@ -127,29 +127,32 @@ static S3_STYLE_STATE: LazyLock<Mutex<S3StyleState>> =
 /// The storage scheme carried by a dataset-specific registry key.
 #[must_use]
 pub fn source_scheme(scheme: &str) -> &str {
-    match scheme.split_once("+spice-") {
-        Some((source, dataset))
-            if matches!(
-                source,
-                "s3" | "abfs" | "abfss" | "gs" | "gcs" | "ftp" | "sftp" | "smb"
-            ) && !dataset.is_empty()
-                && dataset.len().is_multiple_of(2)
-                && dataset.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            source
-        }
-        _ => scheme,
-    }
+    scoped_parts(scheme).map_or(scheme, |(source, _)| source)
 }
 
-fn scoped_dataset_name(scheme: &str) -> Option<String> {
-    if source_scheme(scheme) == scheme {
-        return None;
-    }
-    let encoded = scheme.split_once("+spice-")?.1;
+fn scoped_parts(scheme: &str) -> Option<(&str, &str)> {
+    let (source, suffix) = scheme.split_once("+spice-")?;
+    let (name, route) = suffix.split_once('-')?;
+    (matches!(
+        source,
+        "s3" | "abfs" | "abfss" | "gs" | "gcs" | "ftp" | "sftp" | "smb"
+    ) && !name.is_empty()
+        && name.len().is_multiple_of(2)
+        && !route.is_empty()
+        && name
+            .bytes()
+            .chain(route.bytes())
+            .all(|byte| byte.is_ascii_hexdigit()))
+    .then_some((source, name))
+}
+
+fn scoped_dataset_name(scoped: &str) -> Option<String> {
+    let (_, encoded) = scoped_parts(scoped)?;
     let bytes = encoded
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|digits| {
             let digits = std::str::from_utf8(digits).ok()?;
             u8::from_str_radix(digits, 16).ok()
@@ -157,11 +160,9 @@ fn scoped_dataset_name(scheme: &str) -> Option<String> {
         .collect::<Option<Vec<_>>>()?;
     let parts: Vec<String> = serde_json::from_slice(&bytes).ok()?;
     match parts.as_slice() {
-        [kind, table] | [kind, table, _, _] if kind == "bare" => Some(table.clone()),
-        [kind, schema, table] | [kind, schema, table, _, _] if kind == "partial" => {
-            Some(format!("{schema}.{table}"))
-        }
-        [kind, catalog, schema, table] | [kind, catalog, schema, table, _, _] if kind == "full" => {
+        [kind, table] if kind == "bare" => Some(table.clone()),
+        [kind, schema, table] if kind == "partial" => Some(format!("{schema}.{table}")),
+        [kind, catalog, schema, table] if kind == "full" => {
             Some(format!("{catalog}.{schema}.{table}"))
         }
         _ => None,
@@ -190,6 +191,20 @@ pub fn redacted_source_url(url: &Url) -> Url {
 }
 
 #[derive(Debug)]
+struct DatasetStore {
+    key: String,
+    config: StoreConfig,
+    store: Arc<dyn ObjectStore>,
+}
+
+fn missing_dataset_store(url: &Url) -> DataFusionError {
+    let name = scoped_dataset_name(url.scheme()).unwrap_or_else(|| "unknown".to_string());
+    DataFusionError::Execution(format!(
+        "Failed to read dataset '{name}' because its object storage settings are missing or have changed. Reload the dataset on all nodes and retry. See https://spiceai.org/docs/features/distributed-query#version-compatibility"
+    ))
+}
+
+#[derive(Debug)]
 pub struct SpiceObjectStoreRegistry {
     inner: DefaultObjectStoreRegistry,
     io_runtime: Handle,
@@ -197,8 +212,11 @@ pub struct SpiceObjectStoreRegistry {
     /// Key matches `DataFusion`'s private `get_url_key` (`scheme://host:port`).
     configs: DashMap<String, StoreConfig>,
     /// Scoped S3/GCS datasets on the same bucket and settings can share a
-    /// client while keeping independent DataFusion registry keys.
+    /// client while keeping independent `DataFusion` registry keys.
     shared_scoped_stores: DashMap<(String, [u8; 32]), Weak<dyn ObjectStore>>,
+    /// A single binding per structured dataset name. Replacing it leaves
+    /// the previous client alive only while existing readers hold it.
+    scoped_routes: DashMap<String, DatasetStore>,
 }
 
 impl SpiceObjectStoreRegistry {
@@ -209,29 +227,74 @@ impl SpiceObjectStoreRegistry {
             io_runtime,
             configs: DashMap::new(),
             shared_scoped_stores: DashMap::new(),
+            scoped_routes: DashMap::new(),
         }
     }
 
-    fn scoped_feature_store(&self, url: &Url) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
+    fn share_client(&self, url: &Url, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
         let source = source_scheme(url.scheme());
-        if source == url.scheme() || !matches!(source, "s3" | "gs" | "gcs") {
-            return self.get_feature_store(url);
+        if !matches!(source, "s3" | "gs" | "gcs") || url.fragment().is_none() {
+            return store;
         }
         let origin = format!(
             "{source}://{}",
             &url[url::Position::BeforeHost..url::Position::AfterPort]
         );
-        let fingerprint = *blake3::hash(url.fragment().unwrap_or("").as_bytes()).as_bytes();
-        let pool_key = (origin, fingerprint);
-        if let Some(existing) = self.shared_scoped_stores.get(&pool_key)
-            && let Some(store) = existing.upgrade()
-        {
-            return Ok(store);
+        let fingerprint = *blake3::hash(url.fragment().unwrap_or_default().as_bytes()).as_bytes();
+        let slot = self.shared_scoped_stores.entry((origin, fingerprint));
+        let mut slot = match slot {
+            Entry::Occupied(entry) => entry.into_ref(),
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::downgrade(&store));
+                return store;
+            }
+        };
+        if let Some(existing) = slot.upgrade() {
+            return existing;
+        }
+        *slot = Arc::downgrade(&store);
+        store
+    }
+
+    // Only provider publication or executor binding can replace a live route.
+    // Inference also uses temporary registries, which can lazily install their
+    // first client from the connector URL. A plan never contains that fragment.
+    fn dataset_store(
+        &self,
+        name: &str,
+        url: &Url,
+    ) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
+        let key = Self::url_key(url);
+        let lookup = |entry: &DatasetStore| {
+            if entry.key == key
+                && url
+                    .fragment()
+                    .is_none_or(|fragment| entry.config == StoreConfig::from_fragment(fragment))
+            {
+                Ok(Arc::clone(&entry.store))
+            } else {
+                Err(missing_dataset_store(url))
+            }
+        };
+        if let Some(entry) = self.scoped_routes.get(name) {
+            return lookup(&entry);
+        }
+        if url.fragment().is_none() {
+            return Err(missing_dataset_store(url));
         }
         let store = self.get_feature_store(url)?;
-        self.shared_scoped_stores
-            .insert(pool_key, Arc::downgrade(&store));
-        Ok(store)
+        match self.scoped_routes.entry(name.to_owned()) {
+            Entry::Occupied(entry) => lookup(entry.get()),
+            Entry::Vacant(entry) => {
+                let store = self.share_client(url, store);
+                entry.insert(DatasetStore {
+                    key,
+                    config: StoreConfig::from_fragment(url.fragment().unwrap_or_default()),
+                    store: Arc::clone(&store),
+                });
+                Ok(store)
+            }
+        }
     }
 
     /// Registry key matching `DataFusion`'s private `get_url_key`
@@ -965,8 +1028,7 @@ impl SpiceObjectStoreRegistry {
         if base != url.scheme() {
             let source = replace_scheme(url, base).map_err(|_| {
                 DataFusionError::Execution(format!(
-                    "Failed to resolve object storage for scheme '{}'",
-                    base
+                    "Failed to resolve object storage for scheme '{base}'"
                 ))
             })?;
             return self.get_feature_store(&source);
@@ -1030,6 +1092,22 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
         let key = Self::url_key(url);
+        if let Some((_, name)) = scoped_parts(url.scheme()) {
+            let store = self.share_client(url, store);
+            let replaced = self.scoped_routes.insert(
+                name.to_owned(),
+                DatasetStore {
+                    key,
+                    config: StoreConfig::from_fragment(url.fragment().unwrap_or_default()),
+                    store,
+                },
+            );
+            if replaced.is_some() {
+                self.shared_scoped_stores
+                    .retain(|_, client| client.strong_count() != 0);
+            }
+            return replaced.map(|old| old.store);
+        }
         // Hold the configs entry while updating the inner store so concurrent
         // rebuilds can't leave the two maps disagreeing.
         let entry = self.configs.entry(key);
@@ -1039,6 +1117,9 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
     }
 
     fn get_store(&self, url: &Url) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
+        if let Some((_, name)) = scoped_parts(url.scheme()) {
+            return self.dataset_store(name, url);
+        }
         let fragment = url.fragment().unwrap_or("");
 
         if fragment.is_empty() {
@@ -1046,15 +1127,8 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
             if let Ok(store) = self.inner.get_store(url) {
                 return Ok(store);
             }
-            if url.fragment().is_none() && source_scheme(url.scheme()) != url.scheme() {
-                let name =
-                    scoped_dataset_name(url.scheme()).unwrap_or_else(|| "unknown".to_string());
-                return Err(DataFusionError::Execution(format!(
-                    "Failed to read dataset '{name}' because this executor has not loaded its object storage settings. Restart the executor with the current Spicepod and retry. See https://spiceai.org/docs/features/distributed-query#version-compatibility"
-                )));
-            }
             let key = Self::url_key(url);
-            let store = self.scoped_feature_store(url)?;
+            let store = self.get_feature_store(url)?;
             return Ok(self.register_built_store(url, key, StoreConfig::Bare, store));
         }
 
@@ -1073,12 +1147,19 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
             return Ok(store);
         }
 
-        let store = self.scoped_feature_store(url)?;
+        let store = self.get_feature_store(url)?;
         Ok(self.register_built_store(url, key, wanted, store))
     }
 
     fn deregister_store(&self, url: &Url) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
         let key = Self::url_key(url);
+        if let Some((_, name)) = scoped_parts(url.scheme()) {
+            return self
+                .scoped_routes
+                .remove_if(name, |_, active| active.key == key)
+                .map(|(_, active)| active.store)
+                .ok_or_else(|| missing_dataset_store(url));
+        }
         // Hold the configs entry while updating the inner store so the lock
         // order matches `register_store` / `register_built_store`.
         let entry = self.configs.entry(key);
@@ -1982,10 +2063,10 @@ mod tests {
         let mut first = s3_url("shared-bucket", Some(&region_fragment("us-west-2")));
         let mut second = s3_url("shared-bucket", Some(&region_fragment("eu-central-1")));
         first
-            .set_scheme("s3+spice-5b2262617265222c2261225d")
+            .set_scheme("s3+spice-5b2262617265222c2261225d-aa")
             .expect("first scoped scheme");
         second
-            .set_scheme("s3+spice-5b2262617265222c2262225d")
+            .set_scheme("s3+spice-5b2262617265222c2262225d-aa")
             .expect("second scoped scheme");
         let first_store = registry.get_store(&first).expect("first dataset store");
         let second_store = registry.get_store(&second).expect("second dataset store");
@@ -2007,12 +2088,78 @@ mod tests {
     #[test]
     fn scoped_url_diagnostics_hide_the_internal_key_and_credentials() {
         let scoped = Url::parse(
-            "s3+spice-5b2262617265222c2261225d://user:password@bucket/rows/?token=secret#key=secret",
+            "s3+spice-5b2262617265222c2261225d-aa://user:password@bucket/rows/?token=secret#key=secret",
         )
         .expect("scoped S3 URL");
         assert_eq!(
             redacted_source_url(&scoped).as_str(),
             "s3://user@bucket/rows/"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_provider_cannot_restore_rotated_settings() {
+        let registry = SpiceObjectStoreRegistry::new(Handle::current());
+        let mut original = s3_url(
+            "shared-bucket",
+            Some("region=us-west-2&auth=key&key=original&secret=first"),
+        );
+        original
+            .set_scheme("s3+spice-5b2262617265222c2261225d-aa")
+            .expect("scoped key");
+        let mut rotated = original.clone();
+        rotated.set_fragment(Some("region=us-west-2&auth=key&key=rotated&secret=second"));
+        let first = registry.get_store(&original).expect("first client");
+        let replacement = registry.build_store(&rotated).expect("rotated client");
+        registry.register_store(&rotated, Arc::clone(&replacement));
+        assert!(!Arc::ptr_eq(&first, &replacement));
+        let error = registry
+            .get_store(&original)
+            .expect_err("stale credentials cannot restore an old binding");
+        assert!(error.to_string().contains("Failed to read dataset 'a'"));
+        rotated.set_fragment(None);
+        assert!(Arc::ptr_eq(
+            &registry.get_store(&rotated).expect("active binding"),
+            &replacement
+        ));
+    }
+
+    #[tokio::test]
+    async fn reload_retires_the_old_route_without_invalidating_open_readers() {
+        let registry = SpiceObjectStoreRegistry::new(Handle::current());
+        let mut previous = s3_url("shared-bucket", Some(&region_fragment("us-west-2")));
+        previous
+            .set_scheme("s3+spice-5b2262617265222c2261225d-aa")
+            .expect("first route");
+        let reader = registry.get_store(&previous).expect("original client");
+        let weak = Arc::downgrade(&reader);
+        let mut replacement = s3_url("shared-bucket", Some(&region_fragment("eu-central-1")));
+        replacement
+            .set_scheme("s3+spice-5b2262617265222c2261225d-bb")
+            .expect("new route");
+        let new = registry
+            .build_store(&replacement)
+            .expect("replacement client");
+        registry.register_store(&replacement, Arc::clone(&new));
+        let stale = registry
+            .get_store(&previous)
+            .expect_err("a stale provider cannot rebind a retired route");
+        assert!(stale.to_string().contains("Failed to read dataset 'a'"));
+        previous.set_fragment(None);
+        replacement.set_fragment(None);
+        let error = registry
+            .get_store(&previous)
+            .expect_err("old route must fail closed");
+        assert!(error.to_string().contains("Failed to read dataset 'a'"));
+        assert!(!Arc::ptr_eq(&reader, &new));
+        assert!(Arc::ptr_eq(
+            &new,
+            &registry.get_store(&replacement).expect("active route")
+        ));
+        drop(reader);
+        assert!(
+            weak.upgrade().is_none(),
+            "the retired client must be released"
         );
     }
 
@@ -2026,10 +2173,10 @@ mod tests {
         let mut first = s3_url("shared-bucket", Some(&fragment));
         let mut second = first.clone();
         first
-            .set_scheme("s3+spice-5b2262617265222c2261225d")
+            .set_scheme("s3+spice-5b2262617265222c2261225d-aa")
             .expect("first key");
         second
-            .set_scheme("s3+spice-5b2262617265222c2262225d")
+            .set_scheme("s3+spice-5b2262617265222c2262225d-aa")
             .expect("second key");
         registry.get_store(&first).expect("first dataset store");
         registry.get_store(&second).expect("second dataset store");

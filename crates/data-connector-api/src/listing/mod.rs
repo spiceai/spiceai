@@ -33,7 +33,7 @@ pub use connector::{
 };
 pub use parquet_nan::listing_parquet_format;
 
-/// Give each dataset its own object-store registry key. DataFusion removes URL
+/// Give each dataset its own object-store registry key. `DataFusion` removes URL
 /// fragments when it looks up a store during execution, so credentials and
 /// endpoints in those fragments cannot distinguish two datasets on one bucket.
 /// The structured table reference is encoded so a bare name containing a dot
@@ -47,6 +47,7 @@ pub fn scope_dataset_store_url(
     dataset: &DatasetSpec,
     dataconnector: &str,
 ) -> crate::DataConnectorResult<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let scheme = url.scheme();
     if !matches!(
         scheme,
@@ -54,45 +55,48 @@ pub fn scope_dataset_store_url(
     ) {
         return Ok(());
     }
-    // The source path is part of the key: on BlobFS, the container lives in
-    // URL userinfo, which DataFusion omits from its registry key. A reload to
-    // another container must not reuse the old client.
-    // A URL password or query can change the client settings on reload. Keep
-    // them out of the scheme while including them in its fingerprint.
-    let mut source = url.clone();
-    source.set_fragment(None);
-    let source_hash = blake3::hash(source.as_str().as_bytes())
-        .to_hex()
-        .to_string();
-    let config_hash = blake3::hash(url.fragment().unwrap_or("").as_bytes())
-        .to_hex()
-        .to_string();
+    // The container can be in URL userinfo. Include it and routing options,
+    // but keep credential material out of keys that travel in query plans.
+    let mut source = runtime_object_store::registry::redacted_source_url(url);
+    source.set_path("/");
+    let mut routing = form_urlencoded::Serializer::new(String::new());
+    routing.append_pair("source", source.as_str());
+    // Each connector builds its fragment in a fixed order.
+    for (key, value) in form_urlencoded::parse(url.fragment().unwrap_or_default().as_bytes()) {
+        match key.as_ref() {
+            "endpoint" | "msi_endpoint" => {
+                if let Ok(endpoint) = Url::parse(&value) {
+                    let endpoint = runtime_object_store::registry::redacted_source_url(&endpoint);
+                    routing.append_pair(&key, endpoint.as_str());
+                } else {
+                    // Some clients accept a host without a scheme.
+                    routing.append_pair(&key, &value);
+                }
+            }
+            "user"
+            | "region"
+            | "url_style"
+            | "port"
+            | "account"
+            | "container_name"
+            | "use_fabric_endpoint"
+            | "use_emulator" => {
+                routing.append_pair(&key, &value);
+            }
+            _ => {}
+        }
+    }
+    let route = blake3::hash(routing.finish().as_bytes());
     let identity = match &dataset.name {
-        TableReference::Bare { table } => serde_json::to_string(&[
-            "bare",
-            table.as_ref(),
-            source_hash.as_str(),
-            config_hash.as_str(),
-        ]),
-        TableReference::Partial { schema, table } => serde_json::to_string(&[
-            "partial",
-            schema.as_ref(),
-            table.as_ref(),
-            source_hash.as_str(),
-            config_hash.as_str(),
-        ]),
+        TableReference::Bare { table } => serde_json::to_string(&["bare", table.as_ref()]),
+        TableReference::Partial { schema, table } => {
+            serde_json::to_string(&["partial", schema.as_ref(), table.as_ref()])
+        }
         TableReference::Full {
             catalog,
             schema,
             table,
-        } => serde_json::to_string(&[
-            "full",
-            catalog.as_ref(),
-            schema.as_ref(),
-            table.as_ref(),
-            source_hash.as_str(),
-            config_hash.as_str(),
-        ]),
+        } => serde_json::to_string(&["full", catalog.as_ref(), schema.as_ref(), table.as_ref()]),
     }
     .map_err(|source| crate::DataConnectorError::InvalidConfiguration {
         dataconnector: dataconnector.to_string(),
@@ -104,11 +108,12 @@ pub fn scope_dataset_store_url(
         source: source.into(),
     })?;
     let mut scoped = format!("{scheme}+spice-");
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for &byte in identity.as_bytes() {
         scoped.push(char::from(HEX[usize::from(byte >> 4)]));
         scoped.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
+    scoped.push('-');
+    scoped.push_str(route.to_hex().as_str());
     *url = runtime_object_store::registry::replace_scheme(url, &scoped).map_err(|source| {
         crate::DataConnectorError::InvalidConfiguration {
             dataconnector: dataconnector.to_string(),
@@ -146,21 +151,36 @@ mod scoped_store_tests {
         assert!(first.as_str().ends_with("://data/orders/#endpoint=one"));
         assert!(second.as_str().ends_with("://data/orders/#endpoint=two"));
 
+        let mut other_name = Url::parse("s3://data/orders/#endpoint=one").expect("S3 URL");
+        scope_dataset_store_url(&mut other_name, &b, "s3").expect("other dataset key");
+        assert_ne!(first.scheme(), other_name.scheme());
+        let mut object = Url::parse("s3://data/orders/part.csv#endpoint=one").expect("object URL");
+        scope_dataset_store_url(&mut object, &a, "s3").expect("object lookup");
+        assert_eq!(first.scheme(), object.scheme());
+        let mut home_a = Url::parse("ftp://files/rows/#user=alice&pass=a").expect("FTP URL");
+        let mut home_b = Url::parse("ftp://files/rows/#user=bob&pass=a").expect("FTP URL");
+        scope_dataset_store_url(&mut home_a, &a, "ftp").expect("first home");
+        scope_dataset_store_url(&mut home_b, &a, "ftp").expect("second home");
+        assert_ne!(home_a.scheme(), home_b.scheme());
         let mut changed_config = Url::parse("s3://data/orders/#endpoint=other").expect("S3 URL");
         scope_dataset_store_url(&mut changed_config, &a, "s3").expect("changed endpoint key");
         assert_ne!(first.scheme(), changed_config.scheme());
         let mut changed_secret =
             Url::parse("s3://data/orders/#endpoint=one&secret=rotated").expect("S3 URL");
         scope_dataset_store_url(&mut changed_secret, &a, "s3").expect("changed credentials key");
-        assert_ne!(first.scheme(), changed_secret.scheme());
+        assert_eq!(first.scheme(), changed_secret.scheme());
+        let mut original_password =
+            Url::parse("s3://user:initial@data/orders/#endpoint=one").expect("S3 URL");
         let mut changed_password =
             Url::parse("s3://user:rotated@data/orders/#endpoint=one").expect("S3 URL");
+        scope_dataset_store_url(&mut original_password, &a, "s3")
+            .expect("original URL password key");
         scope_dataset_store_url(&mut changed_password, &a, "s3").expect("changed URL password key");
-        assert_ne!(first.scheme(), changed_password.scheme());
+        assert_eq!(original_password.scheme(), changed_password.scheme());
         let mut changed_query =
             Url::parse("s3://data/orders/?version=rotated#endpoint=one").expect("S3 URL");
         scope_dataset_store_url(&mut changed_query, &a, "s3").expect("changed URL query key");
-        assert_ne!(first.scheme(), changed_query.scheme());
+        assert_eq!(first.scheme(), changed_query.scheme());
         let mut same_source = Url::parse("s3://data/orders/#endpoint=one").expect("S3 URL");
         scope_dataset_store_url(&mut same_source, &a, "s3").expect("same source key");
         assert_eq!(first.scheme(), same_source.scheme());

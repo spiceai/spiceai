@@ -457,7 +457,7 @@ mod tests {
         assert!(!display.contains('#'), "fragment remained in {display}");
         assert!(display.contains("s3://bucket/facts"), "{display}");
         let scoped = ListingTableUrl::parse(
-            "s3+spice-5b2262617265222c2261225d://bucket/facts/#key=fixture&secret=fixture-secret",
+            "s3+spice-5b2262617265222c2261225d-aa://bucket/facts/#key=fixture&secret=fixture-secret",
         )
         .expect("scoped URL");
         assert_eq!(redacted_listing_url(&scoped).as_str(), "s3://bucket/facts/");
