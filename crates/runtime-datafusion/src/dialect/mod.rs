@@ -560,8 +560,9 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
 /// `MySQL` reads as an escape; [`is_missing_from_mysql`] refuses syntax it does
 /// not have; [`writes_a_value_as_other_text`] refuses a float, a timestamp or a
 /// boolean read as text; [`calculates_as_another_type`] refuses bitwise operators,
-/// arithmetic on an unsigned integer or a time of day, and the difference of two dates
-/// or times;
+/// arithmetic on an unsigned integer or a time of day, the difference of two dates
+/// or times, and a product with too many digits;
+/// [`defaults_to_another_type`] refuses a `lag` whose default is of another type;
 /// [`reads_another_type_as_a_number`] refuses `s = 5`; and [`picks_text_by_collation`] refuses `min` and
 /// `max` over text.
 #[must_use]
@@ -578,6 +579,30 @@ pub fn mysql_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> b
         && !calculates_as_another_type(expr, scope)
         && !reads_another_type_as_a_number(expr, scope)
         && !picks_text_by_collation(expr, scope)
+        && !defaults_to_another_type(expr, scope)
+}
+
+/// Whether `expr` is a `lag` or `lead` whose default has another type than its value.
+/// `DataFusion` casts the default to the type of the value: `lag(s, 1, true)` is `true`,
+/// and `1` in `MySQL`.
+fn defaults_to_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let Expr::WindowFunction(call) = expr else {
+        return false;
+    };
+    let ("lag" | "lead", [value, _, default]) = (call.fun.name(), call.params.args.as_slice())
+    else {
+        return false;
+    };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    match (operand_type(value, scope), operand_type(default, scope)) {
+        (Some(value), Some(default)) => {
+            !(default.is_null()
+                || value == default
+                || (is_text(&value) && is_text(&default))
+                || (value.is_signed_integer() && default.is_signed_integer()))
+        }
+        _ => true,
+    }
 }
 
 pub(crate) fn is_text(data_type: &DataType) -> bool {
@@ -626,7 +651,9 @@ pub(crate) fn is_written_alike_in_mysql(data_type: &DataType) -> bool {
 ///   and `u % 2 - 1` fail for a `u` of 7 or 8. `DataFusion` divides a `BIGINT UNSIGNED` by a signed
 ///   integer as a decimal, so `u / 2` is `3.5000`;
 /// * a span added to a time of day, which passes midnight: `23:59:59` and a second
-///   is `24:00:00`.
+///   is `24:00:00`;
+/// * a product of decimals with more than 30 digits after the point, which `MySQL`
+///   rounds to 30.
 fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     let Expr::BinaryExpr(binary) = expr else {
         return false;
@@ -656,8 +683,20 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
                     && ![&binary.left, &binary.right]
                         .into_iter()
                         .any(|operand| is_a_span_of_whole_days(operand)))
+                || (binary.op == Operator::Multiply
+                    && operand_types.iter().map(decimal_scale).sum::<i16>()
+                        > MYSQL_MAX_DECIMAL_SCALE)
         }
         _ => false,
+    }
+}
+
+const MYSQL_MAX_DECIMAL_SCALE: i16 = 30;
+
+fn decimal_scale(data_type: &DataType) -> i16 {
+    match data_type {
+        DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) => i16::from(*scale),
+        _ => 0,
     }
 }
 
@@ -797,7 +836,7 @@ fn is_missing_from_mysql(expr: &Expr) -> bool {
 fn mysql_casts_to(data_type: &DataType) -> bool {
     match data_type {
         DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
-            *precision <= 65 && (0..=30).contains(scale)
+            *precision <= 65 && (0..=MYSQL_MAX_DECIMAL_SCALE).contains(&i16::from(*scale))
         }
         DataType::Int8
         | DataType::Int32
@@ -885,13 +924,28 @@ fn compared_types(expr: &Expr, scope: Option<&DFSchema>) -> Option<Vec<DataType>
         Expr::InList(in_list) => std::iter::once(in_list.expr.as_ref())
             .chain(in_list.list.iter())
             .collect(),
+        Expr::InSubquery(in_subquery) => vec![in_subquery.expr.as_ref()],
+        Expr::SetComparison(comparison) => vec![comparison.expr.as_ref()],
         _ => return None,
+    };
+    let subquery = match expr {
+        Expr::InSubquery(in_subquery) => Some(&in_subquery.subquery),
+        Expr::SetComparison(comparison) => Some(&comparison.subquery),
+        _ => None,
     };
     let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
     Some(
         operands
             .into_iter()
             .filter_map(|operand| operand_type(operand, scope))
+            .chain(subquery.into_iter().flat_map(|subquery| {
+                subquery
+                    .subquery
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.data_type().clone())
+            }))
             .collect(),
     )
 }

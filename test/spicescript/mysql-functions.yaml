@@ -21,6 +21,7 @@ spicepod:
   name: mysql-functions
   datasets:
     - { from: 'mysql:t', name: t, params: '${sources.src.params}' }
+    - { from: 'mysql:p', name: p, params: '${sources.src.params}' }
   catalogs:
     - from: mysql
       name: my
@@ -43,6 +44,11 @@ steps:
             (4, 2, 'Foo', 1234567, 100.126, 100.126, '2023-12-31 12:00:00.000001', '2023-12-31', 4294967296, 'é', '12:00:00'),
             (5, 2, 'éa', 42, 0.285, 0.285, '2024-01-01 06:07:08', '2024-01-01', 5, 'x', '06:07:08'),
             (6, 3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+        - CREATE TABLE p (id INT PRIMARY KEY, i BIGINT, s VARCHAR(40), a DECIMAL(18, 15), b DECIMAL(18, 16), d DECIMAL(12, 3), f DOUBLE)
+        - |
+          INSERT INTO p VALUES
+            (1, 1, '1', 0.000000000000001, 0.0000000000000001, NULL, 1e-16),
+            (2, 9223372036854775806, '9223372036854775807', 1, 1, 2.5, 1)
   - start: {}
   - corpus: corpus/mysql-functions.sql
   # Spice does not run this one itself.
@@ -62,3 +68,17 @@ steps:
     expect-error: Cannot cast string
   - query: SELECT id, substr(s, -1, 3), greatest(i, 3), date_trunc('month', ts) FROM my.${sources.src.namespace}.t
     oracle-sql: SELECT id, substr(s, 1, 1), CASE WHEN i > 3 THEN i ELSE 3 END, CAST(date_format(ts, '%Y-%m-01') AS DATETIME) FROM t
+  # MySQL compares a number with text as DOUBLE, where both long numbers are one.
+  - query: SELECT id FROM p WHERE i IN (SELECT s FROM p)
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM p WHERE i NOT IN (SELECT s FROM p)
+    expect: { rows: [['2']] }
+  # MySQL keeps 30 digits after the point, and the first product is 1e-31.
+  - query: SELECT id FROM p WHERE a * b > 0
+    expect: { rows: [['1'], ['2']] }
+  # The decimal that holds both types has no digit for 1e-16.
+  - query: SELECT id FROM p WHERE coalesce(d, f) > 0
+    expect: { rows: [['2']] }
+  # MySQL writes true as 1.
+  - query: SELECT id, lag(s, 1, true) OVER (ORDER BY id) AS x FROM p
+    expect: { rows: [['1', 'true'], ['2', '1']] }

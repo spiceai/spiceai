@@ -665,7 +665,8 @@ fn is_an_integer_from(expr: &Expr, least: i64) -> bool {
 ///   reason [`crate::dialect::mysql_can_evaluate_expression`] gives for a cast.
 /// * `nullif` compares text in the column's collation, and text with a number, or
 ///   a decimal with a float, as `DOUBLE`.
-/// * `coalesce` of text and a number is text there.
+/// * `coalesce` of text and a number is text there, and of a decimal and a float a
+///   `DOUBLE`, where `DataFusion` answers a decimal.
 /// * `date_part` of the difference of two timestamps reads a number there.
 fn mysql_can_translate(
     call: &datafusion::logical_expr::expr::ScalarFunction,
@@ -707,7 +708,12 @@ fn mysql_can_translate(
         ("coalesce", args) => {
             let is_text_or_null =
                 |arg: &Expr| operand_is(arg, |data_type| is_text(data_type) || data_type.is_null());
-            args.iter().all(is_text_or_null) || !args.iter().any(text)
+            args.iter().all(is_text_or_null)
+                || !(args.iter().any(text)
+                    || (args.iter().any(|arg| operand_is(arg, DataType::is_decimal))
+                        && args
+                            .iter()
+                            .any(|arg| operand_is(arg, DataType::is_floating))))
         }
         ("date_part", [Expr::Literal(field, _), source]) => {
             field
@@ -2568,7 +2574,20 @@ mod tests {
             ("row_number() OVER (ORDER BY id)", true),
             ("lag(i) OVER (ORDER BY id)", true),
             ("lag(i, 1, 0) OVER (ORDER BY id)", true),
+            ("lag(i, 1, NULL) OVER (ORDER BY id)", true),
+            ("lag(s, 1, 'x') OVER (ORDER BY id)", true),
+            ("lag(s, 1, true) OVER (ORDER BY id)", false),
             ("lead(i, -1) OVER (ORDER BY id)", false),
+            ("i IN (SELECT id FROM t)", true),
+            ("d * d", true),
+            (
+                "CAST(d AS DECIMAL(30, 15)) * CAST(d AS DECIMAL(30, 15))",
+                true,
+            ),
+            (
+                "CAST(d AS DECIMAL(30, 15)) * CAST(d AS DECIMAL(31, 16))",
+                false,
+            ),
             ("nth_value(i, 2) OVER (ORDER BY id)", true),
             ("nth_value(i, -1) OVER (ORDER BY id)", false),
             ("ntile(2) OVER (ORDER BY id)", true),
@@ -2604,6 +2623,11 @@ mod tests {
             "CAST(ts AS DATE) - INTERVAL '1 second'",
             "CAST(ts AS DATE) + 1",
             "coalesce(i, s)",
+            "coalesce(d, f)",
+            "lag(i, 1, 0e0) OVER (ORDER BY id)",
+            "i IN (SELECT s FROM t)",
+            "i NOT IN (SELECT s FROM t)",
+            "d = ANY (SELECT f FROM t)",
         ] {
             let plan = ctx
                 .sql(&format!("SELECT {select} FROM t"))
