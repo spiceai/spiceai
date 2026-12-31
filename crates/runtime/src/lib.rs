@@ -1477,6 +1477,11 @@ impl Runtime {
         // step so the planner's view of executor partitions never gets ahead
         // of what the AcceleratedTables actually know about.
         *partition_assignments.write().await = prospective.clone();
+        // A table of this update may have reported its load already, and the
+        // statistics reporter lists the tables of this map.
+        if let Some(broadcaster) = self.executor_outbound_broadcaster() {
+            broadcaster.request_statistics();
+        }
 
         for resolved in repeated_tables {
             self.repair_partition_load(resolved, &prospective).await?;

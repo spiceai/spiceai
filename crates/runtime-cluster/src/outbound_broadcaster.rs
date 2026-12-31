@@ -554,10 +554,15 @@ impl ExecutorOutboundBroadcaster {
         sent
     }
 
-    /// Resolves when `PartitionsLoaded` has been sent to a scheduler since the
-    /// previous call. A scheduler marks a loaded table `Ready` only once an
-    /// executor has reported statistics for it, so the reporter must follow with
-    /// them instead of waiting for its next interval.
+    /// Asks the reporter for a pass over the tables this executor serves.
+    pub fn request_statistics(&self) {
+        self.inner.statistics_request.notify_one();
+    }
+
+    /// Resolves when statistics were requested since the previous call. A
+    /// scheduler marks a loaded table with partitions `Ready` only once an
+    /// executor has reported statistics for it, so the reporter follows a load
+    /// report with them instead of waiting for its next interval.
     pub async fn statistics_requested(&self) {
         self.inner.statistics_request.notified().await;
     }
@@ -668,9 +673,9 @@ mod tests {
         }
     }
 
-    /// A scheduler marks a loaded table `Ready` only once it has statistics for
-    /// it, so a load report that reaches a scheduler, first or replayed, asks
-    /// the reporter for them.
+    /// A scheduler marks a loaded table with partitions `Ready` only once it has
+    /// statistics for it, so a load report queued for a scheduler, first or
+    /// replayed, asks the reporter for them.
     #[tokio::test]
     async fn a_load_report_requests_statistics() {
         let requested = async |broadcaster: &ExecutorOutboundBroadcaster| {
@@ -699,7 +704,7 @@ mod tests {
 
         report().await;
         assert!(requested(&broadcaster).await, "after a load");
-        assert!(!requested(&broadcaster).await, "one request per report");
+        assert!(!requested(&broadcaster).await, "without another report");
     }
 
     /// Regression test for the small-dataset readiness race (#11152): a

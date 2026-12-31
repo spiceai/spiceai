@@ -36,7 +36,7 @@ spicepod:
     - from: duckdb:empty
       name: empty
       params: ${sources.duck.params}
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, partition_by: ['bucket(4, id)'] }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, partition_by: [id] }
 
 defaults:
   cluster: { executors: 2 }

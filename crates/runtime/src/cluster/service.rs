@@ -75,7 +75,7 @@ use tonic::{
 
 use crate::cluster::peer::{Advertised, authorize_executor_claim, registered_elsewhere_message};
 use crate::cluster::{
-    ExecutorRegistry, TablePartitions,
+    AcceleratedPartitionProvider, ExecutorRegistry, TablePartitions,
     {SchedulerPeers, partition::partition_value_to_bytes},
 };
 use crate::datafusion::{
@@ -84,6 +84,7 @@ use crate::datafusion::{
 use crate::task_history::{DEFAULT_TASK_HISTORY_TABLE, LOCAL_TASK_HISTORY_TABLE};
 use runtime_cluster::peer::PeerCertificate;
 use runtime_cluster::{ExecutorRegistration, GpuReport, Registered};
+use runtime_datafusion::analyzer_rule::TablePartitionProvider;
 use telemetry::metrics_reader::MetricsReader;
 
 /// How long a scheduler waits for any message on an executor's control stream
@@ -1639,10 +1640,11 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
         // builds the small side of a hash join rather than the large one); a
         // table marked `Ready` before stats arrive can plan a query that
         // exhausts the memory pool. The executor always reports per served
-        // table (unknown stats when unavailable — see
-        // `local_executor_table_statistics`), so a loaded table can't hang
-        // here. A table without partitions has no rows to size and no executor
-        // reports on it. Only gates distributed mode: single-node has no registry.
+        // table it is assigned (unknown stats when unavailable — see
+        // `local_executor_table_statistics`), after its load report and
+        // periodically. A table without partitions has no rows to size and no
+        // executor reports on it. Only gates distributed mode: single-node has
+        // no registry.
         if let Some(registry) = registry
             && !metadata.partitions.is_empty()
             && !registry.has_statistics_for(table)
@@ -1651,6 +1653,11 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
                 table = %table,
                 "All assigned partitions loaded but awaiting first executor statistics report before marking Ready"
             );
+            return;
+        }
+        if let Some(registry) = registry
+            && !queries_can_read(datafusion, registry, table).await
+        {
             return;
         }
         tracing::info!(
@@ -1669,6 +1676,29 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
             }
         }
     }
+}
+
+/// Whether a query of `table` finds an executor for each of its partitions. The
+/// recorded acks alone do not say so: queries route by the coverage published
+/// from them. The set found is also what queries read while partitions
+/// discovered later load. False for a table that is not registered.
+async fn queries_can_read(
+    datafusion: &DataFusion,
+    registry: &Arc<ExecutorRegistry>,
+    table: &TableReference,
+) -> bool {
+    let Some(provider) = datafusion.get_table(table).await else {
+        return false;
+    };
+    let app = datafusion
+        .partition_service
+        .as_ref()
+        .map(|service| Arc::clone(&service.app));
+    update_table_coverage(datafusion, table).await;
+    AcceleratedPartitionProvider::from_registry(Arc::clone(registry), app)
+        .get_partitions(table, &provider.schema())
+        .inspect_err(|err| tracing::debug!("Not marking {table} Ready yet: {err}"))
+        .is_ok()
 }
 
 /// Re-evaluates readiness for every table with at least one recorded executor
