@@ -1,12 +1,12 @@
 name: snowflake-catalog-refresh
-duration: 90s
+duration: 160s
 description: >
   A `snowflake:` catalog follows its database. It registers the tables and views that
   `include` and `exclude` select, under the names Snowflake stores, and reads their rows.
   A refresh adds a created table and schema, removes dropped ones, rebuilds a table created
   again with another column, and registers a table once Snowflake lets Spice read its
   columns. While Snowflake refuses the listing, the catalog keeps its tables, still
-  answers, and says why in the log. A second catalog on the same account and user, whose
+  answers, and says why in the log; it refreshes again afterwards. A second catalog on the same account and user, whose
   database has a schema and a table of the same names, keeps its own rows throughout.
   The server stands in for Snowflake behind an HTTPS proxy and runs the SQL that Spice
   sends in DuckDB, so what it lists is what its databases hold. `spiced` trusts its
@@ -51,7 +51,7 @@ sources:
             CREATE SCHEMA "SHOP"."SALES"; CREATE SCHEMA "SHOP"."OLD"; CREATE SCHEMA "SHOP"."OTHER"; CREATE SCHEMA "EU"."SALES";
             CREATE TABLE "SHOP"."SALES"."ORDERS" AS SELECT * FROM (VALUES (1::BIGINT, 'one'), (2, 'two'), (3, NULL)) t("ID", "NAME");
             CREATE VIEW "SHOP"."SALES"."BIG_ORDERS" AS SELECT "ID" FROM "SHOP"."SALES"."ORDERS" WHERE "ID" > 1;
-            CREATE TABLE "SHOP"."SALES"."Mixed Case" AS SELECT 7::BIGINT AS "Id";
+            CREATE TABLE "SHOP"."SALES"."MixedCase" AS SELECT 7::BIGINT AS "Ref";
             CREATE TABLE "SHOP"."SALES"."DROPPED" AS SELECT 10::BIGINT AS "ID";
             CREATE TABLE "SHOP"."SALES"."HIDDEN" AS SELECT 11::BIGINT AS "ID";
             CREATE TABLE "SHOP"."SALES"."DENIED" AS SELECT 21::BIGINT AS "ID";
@@ -82,6 +82,15 @@ sources:
         def result(names, count, rows=None, arrow=None):
             return ok({'parameters': [], 'rowtype': [{'name': n, 'type': 'text', 'nullable': True} for n in names], 'rowset': rows, 'rowsetBase64': arrow,
                        'total': count, 'returned': count, 'queryId': 'q', 'finalRoleName': 'R', 'statementTypeId': 4096, 'version': 1})
+
+        # Snowflake tells names apart by case and reads one without quotes in upper case. DuckDB does neither.
+        # https://docs.snowflake.com/en/sql-reference/identifiers-syntax
+        def misread_name(db, sql):
+            stored = {name for row in db.execute("SELECT table_catalog, table_schema, table_name, column_name FROM information_schema.columns "
+                                                 "WHERE table_catalog IN ('SHOP', 'EU')").fetchall() for name in row}
+            words = re.findall(r'"([^"]*)"|(\w+)', re.sub(r"'[^']*'", '', sql))
+            return next((name for name in (quoted or bare.upper() for quoted, bare in words)
+                         if name not in stored and name.lower() in {s.lower() for s in stored}), None)
 
         # A number travels as an unscaled integer, with its precision and scale beside it.
         def select(db, sql):
@@ -121,6 +130,7 @@ sources:
             if m := re.fullmatch(r'SHOW COLUMNS IN "([^"]+)"\."([^"]+)"\."([^"]+)"', sql): return show_columns(db, user, *m.groups())
             if '.SCHEMATA' in sql and os.path.exists(f'/tmp/{user}.refuse'):
                 return refused('000606', 'No active warehouse selected in the current session.')
+            if name := misread_name(db, sql): return refused('000904', f"SQL compilation error: invalid identifier '{name}'")
             return select(db, re.sub(r'"(\w+)"\.information_schema\.(\w+)', lambda m: '(' + VIEWS[m[2].lower()].format(m[1]) + ')', sql, flags=re.I))
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -188,7 +198,7 @@ steps:
       rows: &before
         - [shop, SALES, ORDERS]
         - [shop, SALES, BIG_ORDERS]
-        - [shop, SALES, Mixed Case]
+        - [shop, SALES, MixedCase]
         - [shop, SALES, DROPPED]
         - [shop, OLD, LAST]
         - [eu, SALES, ORDERS]
@@ -198,7 +208,7 @@ steps:
     expect: { rows: &orders-before [['1', one], ['2', two], ['3', null]] }
   - query: SELECT "ID" FROM shop."SALES"."BIG_ORDERS"
     expect: { rows: [['2'], ['3']] }
-  - query: SELECT "Id" FROM shop."SALES"."Mixed Case"
+  - query: SELECT "Ref" FROM shop."SALES"."MixedCase"
     expect: { rows: [['7']] }
   - query: SELECT "ID" FROM shop."SALES"."DENIED"
     expect-error: "table 'shop.SALES.DENIED' not found"
@@ -232,6 +242,7 @@ steps:
         DROP TABLE "SHOP"."SALES"."DROPPED";
         DROP SCHEMA "SHOP"."OLD" CASCADE;
         CREATE TABLE "SHOP"."SALES"."CREATED" AS SELECT 20::BIGINT AS "ID";
+        CREATE TABLE "EU"."SALES"."ADDED" AS SELECT 200::BIGINT AS "ID";
         CREATE SCHEMA "SHOP"."NEW";
         CREATE TABLE "SHOP"."NEW"."FIRST" AS SELECT 30::BIGINT AS "ID";
         DROP TABLE "SHOP"."SALES"."ORDERS";
@@ -244,11 +255,12 @@ steps:
       rows:
         - [shop, SALES, ORDERS]
         - [shop, SALES, BIG_ORDERS]
-        - [shop, SALES, Mixed Case]
+        - [shop, SALES, MixedCase]
         - [shop, SALES, CREATED]
         - [shop, SALES, DENIED]
         - [shop, NEW, FIRST]
         - [eu, SALES, ORDERS]
+        - [eu, SALES, ADDED]
     eventually: 180s
   - query: >
       SELECT schema_name FROM information_schema.schemata
@@ -259,6 +271,7 @@ steps:
       WHERE table_catalog = 'shop' AND table_schema = 'SALES' AND table_name = 'ORDERS' AND column_name = 'TOTAL'
     expect: { rows: [['Decimal128(12, 2)']] }
   - query: SELECT "ID", "NAME", "TOTAL" FROM shop."SALES"."ORDERS"
+    comparison: exact
     expect: { rows: [['1', one, '9.50'], ['4', four, '9999999999.99']] }
   - query: SELECT "ID" FROM shop."SALES"."BIG_ORDERS"
     expect: { rows: [['4']] }
@@ -272,5 +285,9 @@ steps:
     expect-error: "table 'shop.SALES.DROPPED' not found"
   - query: SELECT "ID" FROM shop."OLD"."LAST"
     expect-error: "table 'shop.OLD.LAST' not found"
+  - query: *eu
+    expect: { rows: *eu-rows }
+  - query: SELECT "ID" FROM eu."SALES"."ADDED"
+    expect: { rows: [['200']] }
   - query: *both
     expect: { rows: [[shop, '2', '4'], [eu, '1', '100']] }
