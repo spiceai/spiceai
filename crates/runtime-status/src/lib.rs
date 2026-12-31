@@ -137,6 +137,11 @@ pub struct RuntimeStatus {
     /// [`Self::clear_changes_decode_degraded`] (a successful full refresh or
     /// snapshot) or process restart, so a later valid event cannot hide the gap.
     changes_decode_degraded: Arc<RwLock<HashSet<String>>>,
+    /// Datasets whose change stream stopped at a change their storage did not
+    /// take, with how often in a row that happened. [`ComponentStatus::Ready`]
+    /// is ignored for these until [`Self::clear_change_not_stored`], so a
+    /// dataset that reloads to try again does not report `Ready` in between.
+    changes_not_stored: Arc<RwLock<HashMap<String, u32>>>,
 }
 
 /// Which instance writes a shared acceleration, by instance ID; `None` while
@@ -283,6 +288,7 @@ impl Default for RuntimeStatus {
             dataset_ready_hold: Arc::new(RwLock::new(None)),
             management: Arc::new(RwLock::new(None)),
             changes_decode_degraded: Arc::new(RwLock::new(HashSet::new())),
+            changes_not_stored: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -572,9 +578,11 @@ impl RuntimeStatus {
         }
     }
 
-    /// Forgets `dataset`'s refresh times, when it is unloaded, so a dataset later
-    /// registered under the same name starts from its own.
+    /// Forgets `dataset`'s refresh times, writer and unstored change, when it is
+    /// unloaded, so a dataset later registered under the same name starts from its
+    /// own.
     pub fn remove_dataset_freshness(&self, dataset: &TableReference) {
+        self.clear_change_not_stored(dataset);
         self.dataset_writers
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -654,7 +662,9 @@ impl RuntimeStatus {
 
     /// Apply a dataset status without consulting [`Self::dataset_ready_hold`].
     fn apply_dataset_status_now(&self, dataset: &TableReference, status: ComponentStatus) {
-        if status == ComponentStatus::Ready && self.is_changes_decode_degraded(dataset) {
+        if status == ComponentStatus::Ready
+            && (self.is_changes_decode_degraded(dataset) || self.is_change_not_stored(dataset))
+        {
             return;
         }
         let ds_name = dataset.to_string();
@@ -685,6 +695,47 @@ impl RuntimeStatus {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&dataset.to_string());
+    }
+
+    /// Record that the change stream of `dataset` stopped at a change its storage
+    /// did not take, and ignore later `Ready` updates until
+    /// [`Self::clear_change_not_stored`]. Returns how often in a row that
+    /// happened, this time included.
+    pub fn mark_change_not_stored(&self, dataset: &TableReference) -> u32 {
+        let mut not_stored = self
+            .changes_not_stored
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let times = not_stored.entry(dataset.to_string()).or_default();
+        *times = times.saturating_add(1);
+        *times
+    }
+
+    /// Allow `dataset` to become [`ComponentStatus::Ready`] again: a change was
+    /// stored, its source has none left to store, or this instance no longer
+    /// stores its changes. Returns whether [`Self::mark_change_not_stored`] had
+    /// held it back. Does not set `Ready`.
+    pub fn clear_change_not_stored(&self, dataset: &TableReference) -> bool {
+        // Called for every stored group of changes, so the common case takes
+        // only the read lock.
+        self.is_change_not_stored(dataset)
+            && self
+                .changes_not_stored
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&dataset.to_string())
+                .is_some()
+    }
+
+    /// Whether the change stream of `dataset` stopped at a change its storage did
+    /// not take, and no change was stored since.
+    #[must_use]
+    pub fn is_change_not_stored(&self, dataset: &TableReference) -> bool {
+        let not_stored = self
+            .changes_not_stored
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !not_stored.is_empty() && not_stored.contains_key(&dataset.to_string())
     }
 
     /// Whether `dataset` is holding a sticky CDC decode-error condition.
@@ -2423,6 +2474,56 @@ mod tests {
             status.get_dataset_status(&dataset),
             Some(ComponentStatus::Ready)
         );
+    }
+
+    /// Between two attempts to store a change, a dataset that reloaded reports
+    /// what it does, but not `Ready`: neither from the reload nor from a held
+    /// `Ready` that is released. The count starts again once a change is stored.
+    #[test]
+    fn a_dataset_is_not_ready_until_the_change_is_stored() {
+        let status = RuntimeStatus::new();
+        let dataset = TableReference::bare("orders");
+        let other = TableReference::bare("lines");
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+
+        for attempt in 1..=3 {
+            assert_eq!(status.mark_change_not_stored(&dataset), attempt);
+            status.update_dataset(&dataset, ComponentStatus::error_with_message("not stored"));
+            status.update_dataset(&dataset, ComponentStatus::Ready);
+            assert!(
+                status
+                    .get_dataset_status(&dataset)
+                    .is_some_and(|status| status.is_error()),
+                "Ready does not replace the error of a change that is not stored"
+            );
+            status.update_dataset(&dataset, ComponentStatus::Refreshing);
+            status.hold_dataset_ready();
+            status.update_dataset(&dataset, ComponentStatus::Ready);
+            status.release_dataset_ready();
+            assert_eq!(
+                status.get_dataset_status(&dataset),
+                Some(ComponentStatus::Refreshing),
+                "a reload does not make it Ready"
+            );
+        }
+        status.update_dataset(&other, ComponentStatus::Ready);
+        assert_eq!(
+            status.get_dataset_status(&other),
+            Some(ComponentStatus::Ready),
+            "another dataset is not held back"
+        );
+        assert!(!status.clear_change_not_stored(&other));
+
+        assert!(status.clear_change_not_stored(&dataset));
+        assert!(!status.clear_change_not_stored(&dataset), "once");
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        assert_eq!(
+            status.get_dataset_status(&dataset),
+            Some(ComponentStatus::Ready)
+        );
+        assert_eq!(status.mark_change_not_stored(&dataset), 1);
+        status.remove_dataset_freshness(&dataset);
+        assert!(!status.is_change_not_stored(&dataset), "removed with it");
     }
 
     #[test]

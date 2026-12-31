@@ -785,6 +785,35 @@ async fn catch_up_replica_indexes(
     }
 }
 
+/// Let the dataset of a replica be `Ready` once another instance writes it. This
+/// instance stopped at a change its storage did not take
+/// ([`status::RuntimeStatus::mark_change_not_stored`]) and no longer writes the
+/// dataset, so the instance that does stores that change.
+async fn ready_once_another_instance_writes(
+    mut writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
+    refresher: Arc<refresh::Refresher>,
+    runtime_status: Arc<status::RuntimeStatus>,
+    dataset_name: TableReference,
+) {
+    let own_instance = util::instance_id::instance_id();
+    if writer
+        .wait_for(|writer| {
+            writer
+                .as_deref()
+                .is_some_and(|writer| *writer != *own_instance)
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
+    runtime_status.clear_change_not_stored(&dataset_name);
+    // A load that completes later reports `Ready` itself.
+    if refresher.initial_load_completed() {
+        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+    }
+}
+
 /// Record, once this instance has loaded an acceleration other instances
 /// share, that its initial load completed, so they serve the dataset from it.
 async fn record_initial_load(
@@ -1820,6 +1849,17 @@ impl Builder {
         // Whether the writer of this dataset takes manual refreshes, which a
         // replica then refuses by naming that writer.
         let manually_refreshed = refresh_trigger.is_some();
+        // Only a change stream stores the change it stopped at. A replica waits for
+        // the instance that writes the dataset instead.
+        if !matches!(
+            acceleration_refresh_mode,
+            refresh::AccelerationRefreshMode::Changes(..)
+        ) && !matches!(self.shared, Some(SharedAcceleration::Replica { .. }))
+        {
+            self.runtime_status
+                .clear_change_not_stored(&self.dataset_name);
+        }
+
         let (refresh_handle, refresh_trigger) = if replica || loaded_by_executors {
             // A replica starts no refresh: the instance that writes the
             // acceleration refreshes it, and the replica is ready once that
@@ -1873,7 +1913,10 @@ impl Builder {
             handlers.push(refresh_handle);
         }
         match &self.shared {
-            Some(SharedAcceleration::Replica { initial_load, .. }) => {
+            Some(SharedAcceleration::Replica {
+                initial_load,
+                writer,
+            }) => {
                 handlers.push(tokio::spawn(wait_for_writer_load(
                     Arc::clone(initial_load),
                     Arc::clone(&refresher),
@@ -1881,6 +1924,14 @@ impl Builder {
                     self.dataset_name.clone(),
                     kind,
                 )));
+                if self.runtime_status.is_change_not_stored(&self.dataset_name) {
+                    handlers.push(tokio::spawn(ready_once_another_instance_writes(
+                        writer.clone(),
+                        Arc::clone(&refresher),
+                        Arc::clone(&self.runtime_status),
+                        self.dataset_name.clone(),
+                    )));
+                }
             }
             Some(SharedAcceleration::Writer { initial_load, .. }) => {
                 handlers.push(tokio::spawn(record_initial_load(
@@ -2310,8 +2361,8 @@ impl AcceleratedTable {
                         }
                         result => result,
                     };
-                    // A change this table could not store, while its lease
-                    // could not be confirmed or after this instance took the
+                    // A change this table could not store, because its location
+                    // could not be reached or after this instance took the
                     // dataset over again, failed its change stream: the
                     // close returns that failure without saving what the
                     // table buffered. In the object-native location those
@@ -2321,14 +2372,15 @@ impl AcceleratedTable {
                     // holds every change that committed. Its source resumes
                     // from the position committed with them: nothing it had
                     // not saved was acknowledged. Elsewhere, for a failure
-                    // while the lease stayed confirmed, or while the state
-                    // stays unreadable, the failure keeps the dataset fenced.
+                    // that is not the location's, or while the state stays
+                    // unreadable, the failure keeps the dataset fenced.
                     // At shutdown nothing replaces it, so it does not wait.
                     let storage_result = match storage_result {
                         Err(error)
                             if !runtime_status.is_shutdown()
                                 && write::dual_write::cayenne_settle_before_replacement(
                                 &accelerator,
+                                &error,
                             )
                             .await =>
                         {

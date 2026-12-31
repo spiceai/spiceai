@@ -93,6 +93,8 @@ struct InstanceState {
     /// Whether only requests that write count against the budget: reads run
     /// concurrently in an order that varies between runs, writes do not.
     writes_only: AtomicBool,
+    /// Whether a request that is not sent failed because the store refused it.
+    refuses: AtomicBool,
     /// Every request sent, as `<op> <path>`.
     steps: parking_lot::Mutex<Vec<String>>,
     /// A put that waits before it is sent, as a slow request does.
@@ -156,6 +158,12 @@ impl InstanceState {
             || (counted && self.budget.fetch_sub(1, Ordering::SeqCst) <= 0)
         {
             self.dead.store(true, Ordering::SeqCst);
+            if self.refuses.load(Ordering::SeqCst) {
+                return Err(object_store::Error::PermissionDenied {
+                    path: path.to_string(),
+                    source: "the credentials have expired".into(),
+                });
+            }
             return Err(object_store::Error::Generic {
                 store: "Instance",
                 source: format!("the process is dead: {op} {path} was never sent").into(),
@@ -180,6 +188,7 @@ impl Instance {
                 budget: AtomicI64::new(i64::MAX),
                 dead: AtomicBool::new(false),
                 writes_only: AtomicBool::new(false),
+                refuses: AtomicBool::new(false),
                 steps: parking_lot::Mutex::new(Vec::new()),
                 held: parking_lot::Mutex::new(None),
             }),
@@ -681,6 +690,61 @@ impl Location {
         (location, process)
     }
 
+    /// A table with no primary key, with [`cdc_config`]: the file keys at round
+    /// 0, and the process that wrote them.
+    async fn keyless() -> (Self, Process) {
+        let bottom = Arc::new(InMemory::new());
+        let (instance, store) = stack(&bottom);
+        let catalog = Arc::new(
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                Arc::clone(&store),
+                Path::from(CATALOG),
+                LOCATION,
+                crash_catalog_config(),
+            )
+            .await
+            .expect("create the object-native catalog"),
+        );
+        catalog.init().await.expect("init");
+        let data_prefix = format!(
+            "{}/{}/data",
+            catalog.datasets_prefix(),
+            new_dataset_folder(NAME)
+        );
+        let mut location = Self {
+            bottom,
+            data_url: format!("s3://bucket/{data_prefix}"),
+            data_prefix,
+        };
+        let ctx = SessionContext::new();
+        let table = Arc::new(
+            location
+                .builder(store, &catalog, &ctx, &cdc_config())
+                .create(CreateTableOptions {
+                    table_name: NAME.to_string(),
+                    schema: schema(),
+                    primary_key: Vec::new(),
+                    on_conflict: None,
+                    base_path: location.data_url.clone(),
+                    partition_column: None,
+                    vortex_config: cdc_config(),
+                })
+                .await
+                .expect("create the table"),
+        );
+        location.created(&table);
+        ctx.register_table(NAME, Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("register");
+        insert(&table, &ctx, rows_batch(&FILE_KEYS.collect::<Vec<_>>(), 0)).await;
+        let process = Process {
+            instance,
+            catalog,
+            table,
+            ctx,
+        };
+        (location, process)
+    }
+
     /// A new process over this location, as a restart opens it.
     async fn open(&self) -> Process {
         self.open_with(&cdc_config()).await
@@ -946,15 +1010,24 @@ async fn run_until_killed(
     process: &Process,
     acknowledged: &Arc<Acknowledged>,
 ) -> Option<std::result::Result<(), String>> {
-    let task = tokio::spawn(run_pair(
+    let pair = run_pair(
         Arc::clone(&process.table),
         Arc::clone(&process.catalog),
         Arc::clone(acknowledged),
-    ));
+    );
+    until_killed(process, pair).await
+}
+
+/// [`run_until_killed`], for any `work` in `process`.
+async fn until_killed(
+    process: &Process,
+    work: impl Future<Output = std::result::Result<(), String>> + Send + 'static,
+) -> Option<std::result::Result<(), String>> {
+    let task = tokio::spawn(work);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         if task.is_finished() {
-            return Some(task.await.expect("the pair does not panic"));
+            return Some(task.await.expect("the work does not panic"));
         }
         if process.instance.is_dead() {
             task.abort();
@@ -962,7 +1035,7 @@ async fn run_until_killed(
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the pair neither finished nor was killed within 60 s"
+            "the work neither finished nor was killed within 60 s"
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -1412,24 +1485,33 @@ fn durable_sink(table: &Arc<CayenneTableProvider>) -> (ChangeSink, WriteOptions)
     (sink, options)
 }
 
-/// Submit `batch` with `position` and wait until its rows are published.
+/// [`store_changes`], with its failure as text.
 async fn apply_burst(
     sink: &ChangeSink,
     options: WriteOptions,
     batch: ChangeBatch,
     position: PositionWrite,
 ) -> std::result::Result<(), String> {
-    sink.reserve()
-        .await
-        .map_err(|error| error.to_string())?
-        .submit_with_position(batch, options, Some(position))
-        .map_err(|error| error.to_string())?
-        .wait()
-        .await
-        .map_err(|error| error.to_string())?
-        .published()
+    store_changes(sink, options, batch, Some(position))
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Submit `batch` with `position`, if it has one, and wait until its rows are
+/// published.
+async fn store_changes(
+    sink: &ChangeSink,
+    options: WriteOptions,
+    batch: ChangeBatch,
+    position: Option<PositionWrite>,
+) -> Result<()> {
+    sink.reserve()
+        .await?
+        .submit_with_position(batch, options, position)?
+        .wait()
+        .await?
+        .published()
+        .await
 }
 
 fn is_head_write(step: &str) -> bool {
@@ -1887,55 +1969,7 @@ async fn an_inline_burst_read_while_its_record_is_buffered_is_visible_once_ackno
 /// scan caches while the record is held must not outlive the record's commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_appended_burst_read_while_its_record_is_buffered_is_visible_once_acknowledged() {
-    let bottom = Arc::new(InMemory::new());
-    let (instance, store) = stack(&bottom);
-    let catalog = Arc::new(
-        ObjectNativeCatalog::open_or_create_at_with_config(
-            Arc::clone(&store),
-            Path::from(CATALOG),
-            LOCATION,
-            crash_catalog_config(),
-        )
-        .await
-        .expect("create the object-native catalog"),
-    );
-    catalog.init().await.expect("init");
-    let data_prefix = format!(
-        "{}/{}/data",
-        catalog.datasets_prefix(),
-        new_dataset_folder(NAME)
-    );
-    let mut location = Location {
-        bottom,
-        data_url: format!("s3://bucket/{data_prefix}"),
-        data_prefix,
-    };
-    let ctx = SessionContext::new();
-    let table = Arc::new(
-        location
-            .builder(store, &catalog, &ctx, &cdc_config())
-            .create(CreateTableOptions {
-                table_name: NAME.to_string(),
-                schema: schema(),
-                primary_key: Vec::new(),
-                on_conflict: None,
-                base_path: location.data_url.clone(),
-                partition_column: None,
-                vortex_config: cdc_config(),
-            })
-            .await
-            .expect("create the table"),
-    );
-    location.created(&table);
-    ctx.register_table(NAME, Arc::clone(&table) as Arc<dyn TableProvider>)
-        .expect("register");
-    insert(&table, &ctx, rows_batch(&FILE_KEYS.collect::<Vec<_>>(), 0)).await;
-    let process = Process {
-        instance,
-        catalog,
-        table,
-        ctx,
-    };
+    let (location, process) = Location::keyless().await;
     let rows_before = process.rows().await;
     let bottom = Arc::clone(&location.bottom) as Arc<dyn ObjectStore>;
     let head_before = head_commit(&bottom).await;
@@ -1992,6 +2026,217 @@ async fn an_appended_burst_read_while_its_record_is_buffered_is_visible_once_ack
         "once acknowledged, every row of the burst is visible"
     );
     process.table.quiesce().await;
+}
+
+/// The rows burst `round` appends to a table with no primary key.
+fn appended(round: i64) -> Vec<i64> {
+    (round * 1_000..round * 1_000 + 100).collect()
+}
+
+/// Append the bursts after `saved` up to the second, each with its position.
+async fn append_bursts_after(
+    table: Arc<CayenneTableProvider>,
+    catalog: Arc<ObjectNativeCatalog>,
+    saved: i64,
+) -> std::result::Result<(), String> {
+    let (sink, options) = durable_sink(&table);
+    for round in saved + 1..=2 {
+        let batch = changes(&appended(round), round);
+        apply_burst(&sink, options, batch, save_position(&catalog, round)).await?;
+    }
+    Ok(())
+}
+
+/// Two bursts appended to a table with no primary key, cut off before each
+/// storage request in turn, then replayed by the source after the position the
+/// table saved. No key can hide a row that is replayed after it was stored, and
+/// a request that landed without its answer looks to the next opening like a cut
+/// just after it. The table holds every row of the source once.
+#[tokio::test(flavor = "multi_thread")]
+async fn appended_bursts_cut_at_any_storage_request_and_replayed_are_held_once() {
+    let (_location, process) = Location::keyless().await;
+    process.table.quiesce().await;
+    process.instance.clear_steps();
+    append_bursts_after(Arc::clone(&process.table), Arc::clone(&process.catalog), 0)
+        .await
+        .expect("the clean run");
+    let requests = process.instance.steps();
+    let source = process.rows().await;
+    assert_eq!(source.len(), 300, "the seed and both bursts");
+    process.table.quiesce().await;
+    drop(process);
+
+    let mut saved_at_reopen = BTreeSet::new();
+    for cut_before in 0..=requests.len() {
+        let (location, process) = Location::keyless().await;
+        process.table.quiesce().await;
+        process.instance.die_after(cut_before);
+        let work = append_bursts_after(Arc::clone(&process.table), Arc::clone(&process.catalog), 0);
+        let _outcome = until_killed(&process, work).await;
+        process.instance.kill();
+        process.table.quiesce().await;
+        drop(process);
+
+        let next = location.open().await;
+        let saved = match next.saved_position().await.as_deref() {
+            None => 0,
+            Some("lsn 1") => 1,
+            Some("lsn 2") => 2,
+            Some(other) => panic!("an unknown saved position {other:?}"),
+        };
+        saved_at_reopen.insert(saved);
+        append_bursts_after(Arc::clone(&next.table), Arc::clone(&next.catalog), saved)
+            .await
+            .expect("replay the bursts");
+        assert_eq!(
+            next.rows().await,
+            source,
+            "cut before request {cut_before} ({:?}), replayed after position {saved}",
+            requests.get(cut_before)
+        );
+        next.table.quiesce().await;
+    }
+    assert_eq!(
+        saved_at_reopen,
+        BTreeSet::from([0, 1, 2]),
+        "the cuts fall before, between and after the commits of the bursts"
+    );
+}
+
+/// What the cuts of [`cut_at_each_storage_request`] came to.
+#[derive(Default)]
+struct Cuts {
+    /// Without those after which the table refuses all work until its reload.
+    asked_for_a_reload: Vec<String>,
+    /// Those of `asked_for_a_reload` whose commit may have landed.
+    unconfirmed: usize,
+    asked_for_none: Vec<String>,
+}
+
+/// Store a change that updates, deletes and inserts rows, while the location
+/// fails every request from each storage request of the change in turn, for each
+/// way the change is stored: rows and deletion files as objects, and either of
+/// them in the record; committed in one record with its source position, or group
+/// by group without one. The location does not answer, or, when it `refuses`,
+/// answers that the credentials have expired.
+async fn cut_at_each_storage_request(refuses: bool) -> Cuts {
+    /// No layout takes this many requests.
+    const CUTS: usize = 10;
+    let mut ops: Vec<(&str, i64)> = (0..60).map(|id| ("c", id)).collect();
+    ops.extend((60..70).map(|id| ("d", id)));
+    ops.push(("d", INLINE_KEYS[0]));
+    ops.push(("c", INLINE_KEYS[1]));
+    ops.extend((2_000..2_060).map(|id| ("c", id)));
+    let vectors = [
+        ("inline", InlineDeletionVectors::default()),
+        ("in files", InlineDeletionVectors::Never),
+    ];
+    let mut layouts = Vec::new();
+    for (rows, config) in [("in files", cdc_config()), ("inline", inline_config())] {
+        for (deletes, vectors) in vectors {
+            for with_position in [true, false] {
+                let layout =
+                    format!("rows {rows}, deletes {deletes}, with a position: {with_position}");
+                layouts.push((layout, config.clone(), vectors, with_position));
+            }
+        }
+    }
+    // At the same time, as a commit whose outcome stays unknown is read back for a minute.
+    let ops = &ops;
+    let cuts = layouts
+        .iter()
+        .flat_map(|layout| (0..CUTS).map(move |cut| (layout, cut)));
+    let cuts = futures::future::join_all(cuts.map(
+        |((layout, config, vectors, with_position), cut_before)| async move {
+            let mut cuts = Cuts::default();
+            let (location, seeded) = Location::seeded().await;
+            seeded.table.quiesce().await;
+            drop(seeded);
+            let process = location
+                .open_with_options(config, Vec::new(), *vectors)
+                .await;
+            process.table.quiesce().await;
+            process.instance.clear_steps();
+            process
+                .instance
+                .state
+                .refuses
+                .store(refuses, Ordering::SeqCst);
+            process.instance.die_after(cut_before);
+            let (sink, options) = durable_sink(&process.table);
+            let position = with_position.then(|| save_position(&process.catalog, 1));
+            let stored = store_changes(&sink, options, mixed_changes(ops, 1), position).await;
+            let reached = process.instance.is_dead();
+            if let Err(error) = &stored {
+                let asked = process
+                    .table
+                    .reload_after_failed_change(error, Duration::ZERO);
+                let cut = format!(
+                    "{layout}, cut before request {cut_before}, after {:?}: {error:?}",
+                    process.instance.steps().last()
+                );
+                if !asked {
+                    cuts.asked_for_none.push(cut);
+                } else if !process.table.refuses_work_until_reload() {
+                    let unconfirmed = object_store_occ::is_caused_by(
+                        error,
+                        |error: &cayenne::catalog::CatalogError| {
+                            matches!(error, cayenne::catalog::CatalogError::Unconfirmed { .. })
+                        },
+                    );
+                    cuts.unconfirmed += usize::from(unconfirmed);
+                    cuts.asked_for_a_reload.push(cut);
+                }
+            }
+            process.instance.kill();
+            drop(sink);
+            process.table.quiesce().await;
+            assert!(
+                cut_before > 1 || reached,
+                "premise: {layout}: the change was cut"
+            );
+            assert!(
+                cut_before + 1 < CUTS || (stored.is_ok() && !reached),
+                "premise: {layout}: the change was cut at each request"
+            );
+            cuts
+        },
+    ))
+    .await;
+    cuts.into_iter().fold(Cuts::default(), |mut all, cuts| {
+        all.asked_for_a_reload.extend(cuts.asked_for_a_reload);
+        all.unconfirmed += cuts.unconfirmed;
+        all.asked_for_none.extend(cuts.asked_for_none);
+        all
+    })
+}
+
+/// Whichever request of a change the location does not answer, the failure asks
+/// for the reload that resumes the change stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_cut_at_any_storage_request_asks_for_a_reload() {
+    let missed = cut_at_each_storage_request(false).await.asked_for_none;
+    assert!(
+        missed.is_empty(),
+        "{} cuts ask for no reload:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+}
+
+/// A change the location refuses would be refused again after a reload, so the
+/// failure asks for none, unless its commit may have landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_location_refuses_asks_for_a_reload_only_after_its_commit_was_sent() {
+    let cuts = cut_at_each_storage_request(true).await;
+    let asked = cuts.asked_for_a_reload;
+    assert!(
+        cuts.unconfirmed == asked.len() && !asked.is_empty(),
+        "of {} refused changes that ask for a reload, {} may have committed:\n{}",
+        asked.len(),
+        cuts.unconfirmed,
+        asked.join("\n")
+    );
 }
 
 /// A keyed CDC burst small enough to be written inline, which replaces an

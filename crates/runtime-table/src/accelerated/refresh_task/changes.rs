@@ -296,6 +296,7 @@ impl DurabilityObserver for SourceDurabilityObserver {
         };
 
         if !ready.is_empty() {
+            report_changes_stored(&self.runtime_status, &self.dataset_name);
             *drain = Some(Box::pin(commit_deferred_prefix(
                 Arc::clone(&self.queue),
                 Arc::clone(&self.pending_count),
@@ -451,12 +452,27 @@ impl<'a> CdcFlushTrace<'a> {
     }
 }
 
+/// Ends the wait of a dataset whose storage did not take a change, now that it
+/// holds every change its source sent.
+fn report_changes_stored(runtime_status: &status::RuntimeStatus, dataset_name: &TableReference) {
+    if runtime_status.clear_change_not_stored(dataset_name) {
+        tracing::info!("Dataset {dataset_name}: changes are stored again.");
+    }
+}
+
+/// Why changes stayed queued behind their storage's durability.
+struct Unflushed {
+    message: String,
+    /// The storage's failure, when it reported one.
+    error: Option<DataFusionError>,
+}
+
 async fn flush_pending_source_commits(
     sink: &ChangeSink,
     observer: &SourceDurabilityObserver,
     dataset_name: &TableReference,
     runtime_status: &status::RuntimeStatus,
-) -> Option<String> {
+) -> Option<Unflushed> {
     // Bounded checkpoint retries before a still-non-empty queue is declared
     // fatal (declared before the first statement to satisfy pedantic
     // `items_after_statements`).
@@ -500,7 +516,10 @@ async fn flush_pending_source_commits(
                 } else {
                     tracing::error!("{error_message}");
                 }
-                return Some(error_message);
+                return Some(Unflushed {
+                    message: error_message,
+                    error: Some(e),
+                });
             }
         }
     }
@@ -509,7 +528,10 @@ async fn flush_pending_source_commits(
         "Failed to checkpoint in-memory CDC tier for {dataset_name}: deferred source commits remain after {MAX_CHECKPOINT_ATTEMPTS} durable checkpoints"
     );
     tracing::error!("{error_message}");
-    Some(error_message)
+    Some(Unflushed {
+        message: error_message,
+        error: None,
+    })
 }
 
 struct ApplyContext<'a> {
@@ -535,6 +557,27 @@ struct ApplyContext<'a> {
     pending_commit: &'a mut Option<tokio::task::JoinHandle<Result<(), String>>>,
     /// Source acknowledgement gated by the target's deferred durability fences.
     deferred_commits: Option<&'a Arc<SourceDurabilityObserver>>,
+    /// The failure of the storage to take a change, which stops the stream.
+    not_stored: Option<DataFusionError>,
+}
+
+impl ApplyContext<'_> {
+    /// Keep `error` as the reason the storage did not take a change, and return
+    /// it for the stream to stop with.
+    fn change_not_stored(&mut self, error: DataFusionError) -> DataFusionError {
+        let error = Arc::new(error);
+        self.not_stored = Some(DataFusionError::Shared(Arc::clone(&error)));
+        DataFusionError::Shared(error)
+    }
+
+    /// Keep the failure of a flush like [`Self::change_not_stored`], and return
+    /// its message.
+    fn unflushed(&mut self, unflushed: Unflushed) -> String {
+        if let Some(error) = unflushed.error {
+            self.not_stored = Some(error);
+        }
+        unflushed.message
+    }
 }
 
 #[cfg(test)]
@@ -1183,6 +1226,21 @@ impl RefreshTask {
         .await
     }
 
+    /// Record that the storage holds every change up to here, published with
+    /// `durability`: a dataset held back for a change it did not take
+    /// ([`status::RuntimeStatus::mark_change_not_stored`]) may be `Ready` again.
+    /// Changes that are only in memory do not count.
+    fn changes_are_stored(&self, context: &ApplyContext<'_>, durability: StorageDurability) {
+        if matches!(durability, StorageDurability::Deferred(_))
+            || context
+                .deferred_commits
+                .is_some_and(|observer| observer.pending_count() > 0)
+        {
+            return;
+        }
+        report_changes_stored(&self.runtime_status, context.dataset_name);
+    }
+
     /// Signal the dataset Ready: flip `initial_load_completed`, wake readiness
     /// waiters, then publish the `Ready` component status — in that order, so a
     /// waiter woken by the completion observes the completed flag. The single
@@ -1432,7 +1490,7 @@ impl RefreshTask {
                 observer.enqueue(fence, committers).await;
             } else {
                 if let Some(observer) = context.deferred_commits
-                    && let Some(error_message) = flush_pending_source_commits(
+                    && let Some(unflushed) = flush_pending_source_commits(
                         self.change_sink().await,
                         observer,
                         context.dataset_name,
@@ -1440,6 +1498,7 @@ impl RefreshTask {
                     )
                     .await
                 {
+                    let error_message = context.unflushed(unflushed);
                     self.set_refresh_status(
                         context.refresh_sql,
                         status::ComponentStatus::error_with_message(error_message),
@@ -1481,6 +1540,7 @@ impl RefreshTask {
         }
         let sink = self.change_sink().await;
         if let Err(error) = sink.flush().await {
+            let error = context.change_not_stored(error);
             self.set_refresh_status(
                 context.refresh_sql,
                 status::ComponentStatus::error_with_message(format_datafusion_error(&error)),
@@ -1489,7 +1549,7 @@ impl RefreshTask {
             return false;
         }
         if let Some(observer) = context.deferred_commits
-            && let Some(error_message) = flush_pending_source_commits(
+            && let Some(unflushed) = flush_pending_source_commits(
                 sink,
                 observer,
                 context.dataset_name,
@@ -1497,6 +1557,7 @@ impl RefreshTask {
             )
             .await
         {
+            let error_message = context.unflushed(unflushed);
             self.set_refresh_status(
                 context.refresh_sql,
                 status::ComponentStatus::error_with_message(error_message),
@@ -1778,7 +1839,7 @@ impl RefreshTask {
             );
         if requires_durable_cdc_path
             && let Some(observer) = context.deferred_commits
-            && let Some(error_message) = flush_pending_source_commits(
+            && let Some(unflushed) = flush_pending_source_commits(
                 sink,
                 observer,
                 context.dataset_name,
@@ -1786,6 +1847,7 @@ impl RefreshTask {
             )
             .await
         {
+            let error_message = context.unflushed(unflushed);
             self.set_refresh_status(
                 context.refresh_sql,
                 status::ComponentStatus::error_with_message(error_message),
@@ -5909,6 +5971,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
 
         assert!(
@@ -6177,6 +6240,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
 
         let applied = task
@@ -6242,6 +6306,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
 
         let applied = task
@@ -6505,6 +6570,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
 
         let applied = task
@@ -6808,6 +6874,93 @@ mod tests {
             .expect("a ready envelope must release a waiter taken before the stream ran");
     }
 
+    /// A dataset that reloaded because its storage did not take a change is
+    /// held back until its stream stored a change, or showed that none is left
+    /// to store. The first change ends that, and the dataset is `Ready` again
+    /// once the source says that it has caught up.
+    #[tokio::test]
+    async fn a_reloaded_dataset_is_ready_once_its_stream_has_caught_up() {
+        let log = CommitLog::new();
+        let change = |ready| Ok(make_tracked_envelope(1, Arc::clone(&log), ready));
+        let ready = Some(status::ComponentStatus::Ready);
+        let refreshing = Some(status::ComponentStatus::Refreshing);
+        let cases: Vec<(&str, Vec<_>, bool, Option<status::ComponentStatus>)> = vec![
+            ("nothing arrived", vec![], true, refreshing.clone()),
+            (
+                "the source is not caught up",
+                vec![Ok(make_heartbeat_envelope(false))],
+                true,
+                refreshing.clone(),
+            ),
+            (
+                "nothing is left to store",
+                vec![Ok(make_heartbeat_envelope(true))],
+                false,
+                ready.clone(),
+            ),
+            (
+                "a change is stored, with more to come",
+                vec![change(false)],
+                false,
+                refreshing,
+            ),
+            (
+                "the last change is stored",
+                vec![change(true)],
+                false,
+                ready,
+            ),
+        ];
+        for (case, envelopes, held_back, expected) in cases {
+            let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
+            task.runtime_status
+                .mark_change_not_stored(&task.dataset_name);
+            run_changes_stream(
+                &task,
+                make_changes_stream(envelopes),
+                None,
+                Arc::new(AtomicBool::new(true)),
+            )
+            .await
+            .expect("the stream runs");
+            assert_eq!(
+                task.runtime_status.is_change_not_stored(&task.dataset_name),
+                held_back,
+                "{case}"
+            );
+            assert_eq!(
+                task.runtime_status.get_dataset_status(&task.dataset_name),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    /// A change that an engine without a reload could not store leaves the
+    /// dataset stopped with its error, and holds back no later load.
+    #[tokio::test]
+    async fn a_failed_change_that_reloads_nothing_holds_nothing_back() {
+        let task = make_refresh_task(Arc::new(FailFirstWriteProvider {
+            inner: make_mem_table() as Arc<dyn TableProvider>,
+            failures_remaining: Arc::new(AtomicUsize::new(1)),
+        }) as Arc<dyn TableProvider>);
+        let log = CommitLog::new();
+        run_changes_stream(
+            &task,
+            make_changes_stream(vec![Ok(make_tracked_envelope(1, log, true))]),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .expect("the stream ends");
+        assert!(
+            task.runtime_status
+                .get_dataset_status(&task.dataset_name)
+                .is_some_and(|status| status.is_error())
+        );
+        assert!(!task.runtime_status.is_change_not_stored(&task.dataset_name));
+    }
+
     // -- Correctness: readiness heartbeats bypass the write/durability path ---
 
     /// Build a zero-row readiness heartbeat envelope over the unit-test data
@@ -6895,6 +7048,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
 
         assert_eq!(
@@ -7032,6 +7186,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
 
         let listing = id_name_batch(&[1], &["existing"]);
@@ -7131,6 +7286,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
 
         assert_eq!(
@@ -7265,6 +7421,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
         let listing = id_name_batch(&[1, 2], &["kept", "also kept"]);
         let signal = cdc::ChangeEnvelope::from_parts(
@@ -7491,6 +7648,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
         let rows_of = |ids: &[i32], names: &[&str]| -> Vec<(i32, String)> {
             ids.iter()
@@ -7608,6 +7766,7 @@ mod tests {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: None,
+            not_stored: None,
         };
 
         let log = CommitLog::new();

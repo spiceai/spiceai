@@ -28,7 +28,7 @@ use super::{
     unit::{Handoff, OpenAs, Units},
 };
 use crate::{
-    catalog::{CatalogError, CatalogResult},
+    catalog::{CatalogError, CatalogResult, Dropped},
     metadata::{CreateTableOptions, InlinedData, SnapshotFile, TableStatistics},
 };
 use arrow_schema::SchemaRef;
@@ -179,7 +179,10 @@ impl Domain {
         if !matches!(inner.head, Head::Writer(_)) {
             return;
         }
-        match inner.reload_committed(fenced_message(&self.name)).await {
+        match inner
+            .reload_committed(&Dropped::refused(&fenced_message(&self.name)))
+            .await
+        {
             Ok(()) => {
                 tracing::info!("{}", super::handed_over_message(&self.name, holder));
             }
@@ -212,7 +215,7 @@ impl Domain {
             Handoff::Transfer(_) => fenced_message(&self.name),
             Handoff::Shutdown => super::shutting_down_message(&self.name),
         };
-        let reloaded = inner.reload_committed(refusal).await;
+        let reloaded = inner.reload_committed(&Dropped::refused(&refusal)).await;
         if reloaded.is_err() {
             inner.stop = Some(Stop::Fenced);
         }
@@ -2584,8 +2587,8 @@ impl Inner {
                 // The lease's takeover settles the attempt: it moves the head
                 // to a new generation, so a copy of it can no longer land.
                 self.unresolved_attempt = None;
-                self.reload_committed(self.stop_message(Stop::Unresolved))
-                    .await?;
+                let why = Dropped::unconfirmed(&self.stop_message(Stop::Unresolved));
+                self.reload_committed(&why).await?;
                 tracing::info!(
                     "{} read its state back after an unconfirmed change, and resumes writing once its writer lease takes it over again.",
                     subject(&self.dataset)
@@ -2633,8 +2636,8 @@ impl Inner {
                         // The reopen took the log over at a new generation, so
                         // the unknown commit can no longer land, and the
                         // history it replayed tells whether it did.
-                        let message = self.stop_message(Stop::Unresolved);
-                        self.drop_unconfirmed(message, carried_landed);
+                        let why = Dropped::unconfirmed(&self.stop_message(Stop::Unresolved));
+                        self.drop_unconfirmed(&why, carried_landed);
                         self.hand_outcomes_to(&mut reopened);
                         *self = reopened;
                         // A prepared transaction whose decision cannot be read
@@ -2661,12 +2664,16 @@ impl Inner {
                     {
                         self.stop = Some(Stop::Fenced);
                         tracing::info!("{}", fenced_message(&self.dataset));
-                        self.reload_committed(fenced_message(&self.dataset)).await
+                        self.reload_committed(&Dropped::refused(&fenced_message(&self.dataset)))
+                            .await
                     }
                     Err(error) => Err(error),
                 }
             }
-            Some(Stop::Fenced) => self.reload_committed(fenced_message(&self.dataset)).await,
+            Some(Stop::Fenced) => {
+                self.reload_committed(&Dropped::refused(&fenced_message(&self.dataset)))
+                    .await
+            }
             _ => Ok(()),
         }
     }
@@ -2765,9 +2772,9 @@ impl Inner {
     }
     /// Replace the state with the log's committed state, without taking the log
     /// over: a fenced log's reads then show only what committed. A scope whose
-    /// buffered change is dropped learns it with `message`, unless the commit
+    /// buffered change is dropped learns it with `why`, unless the commit
     /// that carried it tells it more.
-    pub(super) async fn reload_committed(&mut self, message: String) -> CatalogResult<()> {
+    pub(super) async fn reload_committed(&mut self, why: &Dropped) -> CatalogResult<()> {
         // Another instance writes the log: send no further data write, then
         // follow its commits from what is committed now.
         self.data_writes.set(false);
@@ -2777,7 +2784,7 @@ impl Inner {
         // does not show landed may still land: nothing took the log over here.
         // Its scopes are told it did not, which changes nothing for them: this
         // log, now a replica, refuses their acknowledgement points either way.
-        self.drop_unconfirmed(message, carried_landed);
+        self.drop_unconfirmed(why, carried_landed);
         self.stop = Some(Stop::Replica);
         self.config.access = Access::Replica;
         Ok(())
@@ -2795,10 +2802,10 @@ impl Inner {
             .collect();
         self.outcomes.failed(
             dropped,
-            &format!(
+            &Dropped::refused(&format!(
                 "{} read its state back from what committed, so a change that had not committed was not saved; retry it.",
                 subject(&self.dataset)
-            ),
+            )),
         );
         next.outcomes = std::mem::take(&mut self.outcomes);
     }
@@ -2831,7 +2838,10 @@ impl Inner {
         // The takeover moved the head to a new generation, so a commit whose
         // outcome is unknown can no longer land, and the history it replayed
         // tells whether it did.
-        self.drop_unconfirmed(not_writer_message(&self.dataset), carried_landed);
+        self.drop_unconfirmed(
+            &Dropped::refused(&not_writer_message(&self.dataset)),
+            carried_landed,
+        );
         self.hand_outcomes_to(&mut writer);
         *self = writer;
         self.resolve_decided_transactions().await
@@ -2849,7 +2859,7 @@ impl Inner {
     /// carried, telling each deferred scope that buffered any of them
     /// ([`crate::catalog::ScopeChanges`]): the log goes on from what committed.
     /// A scope learns it with the error the carrying commit's caller got, or
-    /// with `message` when no commit carried its changes.
+    /// with `why` when no commit carried its changes.
     ///
     /// `carried_landed` is whether the history the log goes on from shows the
     /// commit whose outcome is unknown landed ([`carried_landed`]): one that
@@ -2857,34 +2867,38 @@ impl Inner {
     /// nothing. Otherwise its scopes learn their changes were dropped, as they
     /// do when the history no longer holds the evidence. Nothing here waits,
     /// so the scopes are told in the same step that installs that history.
-    pub(super) fn drop_unconfirmed(&mut self, message: String, carried_landed: bool) {
+    pub(super) fn drop_unconfirmed(&mut self, why: &Dropped, carried_landed: bool) {
         let unconfirmed = self.unconfirmed.take();
-        let pending_message = unconfirmed
+        let why_pending = unconfirmed
             .as_ref()
-            .map_or(message, |unconfirmed| unconfirmed.message.clone());
+            .map_or(why, |unconfirmed| &unconfirmed.why);
         // The writes waiting on those changes learn it too, each with the
         // same error ([`super::group_commit::BufferOutcomes`]).
         let mut dropped = Vec::new();
         for buffer in std::mem::take(&mut self.pending) {
             dropped.extend(buffer.ids);
             for scope in buffer.scopes {
-                scope.dropped_by(&pending_message);
+                scope.dropped_by(why_pending);
             }
         }
-        self.outcomes.failed(dropped, &pending_message);
+        self.outcomes.failed(dropped, why_pending);
         let Some(unconfirmed) = unconfirmed else {
             return;
         };
         if !carried_landed {
             for scope in unconfirmed.scopes {
-                scope.dropped_by(&unconfirmed.message);
+                scope.dropped_by(&unconfirmed.why);
             }
         }
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {
-        CatalogError::InvalidOperationNoSource {
-            message: self.stop_message(stop),
+        let message = self.stop_message(stop);
+        match stop {
+            Stop::Unresolved => CatalogError::Unconfirmed { message },
+            Stop::Fenced | Stop::Refused | Stop::Replica => {
+                CatalogError::InvalidOperationNoSource { message }
+            }
         }
     }
     /// What [`Self::stopped`] says.
@@ -3248,7 +3262,8 @@ impl Inner {
             return Ok(self.followed(served));
         };
         let taken_over = head.lease > writer.state().head.lease;
-        self.reload_committed(fenced_message(&self.dataset)).await?;
+        self.reload_committed(&Dropped::refused(&fenced_message(&self.dataset)))
+            .await?;
         if taken_over {
             tracing::info!("{}", super::handed_over_message(&self.dataset, None));
         }
@@ -4325,7 +4340,9 @@ mod tests {
 
         let mut inner = domain.inner.take().await;
         inner
-            .reload_committed("fenced by another writer".to_string())
+            .reload_committed(&crate::catalog::Dropped::refused(
+                "fenced by another writer",
+            ))
             .await
             .expect("read the log back");
         assert_eq!(

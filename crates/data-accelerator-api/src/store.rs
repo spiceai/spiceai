@@ -178,26 +178,32 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     fn opened_before_takeover(&self) -> bool;
 
     /// Asks for the table's dataset to be reloaded from what its catalog
-    /// committed, once that can be read, after a change the table could not
-    /// store stopped the dataset's change stream; the reloaded table resumes
-    /// the stream from the last change it committed. The table keeps serving
-    /// what committed until then. Returns whether a reload was asked for:
-    /// `false` where the engine cannot reload a dataset on its own, and for a
-    /// change that failed for a reason a reload would not change (the table
-    /// could still confirm it writes the dataset), which then stays stopped
-    /// until a restart. No default, so every wrapper forwards it.
-    fn reload_after_failed_change(&self) -> bool;
+    /// committed, once that can be read and no sooner than `pause` from now,
+    /// after `error` kept the table from storing a change and stopped the
+    /// dataset's change stream; the reloaded table resumes the stream from the
+    /// last change it committed. The table keeps serving what committed until
+    /// then. Returns whether a reload was asked for: `false` where the engine
+    /// cannot reload a dataset on its own, and for an `error` a reload would
+    /// not change (the table could still confirm it writes the dataset, and its
+    /// storage answered), which leaves the stream stopped until a restart. No
+    /// default, so every wrapper forwards it.
+    fn reload_after_failed_change(
+        &self,
+        error: &datafusion::error::DataFusionError,
+        pause: std::time::Duration,
+    ) -> bool;
 
     /// Settles every change of the table that is buffered or still in flight,
     /// committed or failed, and reads back what its catalog committed, waiting
     /// a bounded time while it cannot be read: afterwards nothing of this
     /// table can still land, and a table that replaces it holds every change
     /// that committed. Returns whether it did: `false` where the engine
-    /// cannot, where the table's failures come neither from its catalog being
-    /// out of reach nor from a takeover ([`Self::opened_before_takeover`]), or
-    /// once the catalog stays unreadable, so a failure to drain the table must
-    /// keep its dataset fenced. No default, so every wrapper forwards it.
-    async fn settle_before_replacement(&self) -> bool;
+    /// cannot, where `error`, the failure to drain the table, comes neither
+    /// from its storage or catalog being out of reach nor from a takeover
+    /// ([`Self::opened_before_takeover`]), or once the catalog stays
+    /// unreadable, so that failure must keep its dataset fenced. No default, so
+    /// every wrapper forwards it.
+    async fn settle_before_replacement(&self, error: &datafusion::error::DataFusionError) -> bool;
 
     /// Stages `data` for an atomic append.
     ///

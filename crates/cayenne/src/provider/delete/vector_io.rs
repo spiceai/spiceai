@@ -1061,9 +1061,11 @@ impl DeletionVectorReadState {
                 return Ok(());
             }
             Err(e) => {
-                return Err(datafusion_common::DataFusionError::Execution(format!(
-                    "Failed to open deletion vector file {}: {e}",
-                    path.display()
+                return Err(datafusion_common::DataFusionError::External(Box::new(
+                    crate::catalog::CatalogError::InvalidOperation {
+                        message: format!("Failed to open deletion vector file {}:", path.display()),
+                        source: Box::new(e),
+                    },
                 )));
             }
         };
@@ -1522,8 +1524,10 @@ async fn write_deletion_file(
 
     let location =
         deletion_vector_location(storage, &output_path.to_string_lossy()).map_err(|source| {
-            Error::IoError {
-                source: std::io::Error::other(source),
+            Error::ObjectStore {
+                operation: "locate a deletion file",
+                table: table_name.clone(),
+                source,
             }
         })?;
     if let Some((store, location)) = location {
@@ -1536,8 +1540,10 @@ async fn write_deletion_file(
         store
             .put(&location, bytes.into())
             .await
-            .map_err(|source| Error::IoError {
-                source: std::io::Error::other(source),
+            .map_err(|source| Error::ObjectStore {
+                operation: "write a deletion file",
+                table: table_name,
+                source,
             })?;
         return Ok(len);
     }

@@ -1646,6 +1646,9 @@ impl RefreshTask {
         if data_update.update_type == UpdateType::Overwrite {
             self.runtime_status
                 .clear_changes_decode_degraded(&self.dataset_name);
+            // The replacement holds what the source holds now.
+            self.runtime_status
+                .clear_change_not_stored(&self.dataset_name);
         }
 
         self.set_refresh_status(sql, status::ComponentStatus::Ready)
@@ -2756,6 +2759,8 @@ impl RefreshTask {
 
         self.runtime_status
             .clear_changes_decode_degraded(&self.dataset_name);
+        self.runtime_status
+            .clear_change_not_stored(&self.dataset_name);
         self.set_refresh_status(None, status::ComponentStatus::Ready)
             .await;
         Ok(RefreshOutcome::Refreshed)

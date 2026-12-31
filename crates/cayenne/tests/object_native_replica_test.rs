@@ -2936,7 +2936,7 @@ async fn copy_missing_file_and_recovery<F, Fut>(
         .split_once("/data/")
         .expect("the deleted file is in the dataset's data directory");
     let expected = format!(
-        "Execution error: Failed to open Vortex file Object at location {key} not found: Failed to query dataset 'orders' (cayenne): data file '{object}' is missing from 's3://copy/{directory}/data', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        "External error: Failed to open Vortex file Object at location {key} not found: Failed to query dataset 'orders' (cayenne): data file '{object}' is missing from 's3://copy/{directory}/data', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     );
     let error = copy_test_rows(replica)
         .await

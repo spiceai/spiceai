@@ -54,6 +54,7 @@ use crate::VortexConjunctEvaluator;
 use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
+use crate::persistent::file_error::file_error;
 use crate::persistent::opener::NaturalSplits;
 use crate::persistent::opener::bound_conjuncts;
 use crate::persistent::opener::contains_dynamic_filter;
@@ -472,9 +473,12 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
         let mut positions = RoaringTreemap::new();
         while let Some(evaluated) = evaluations.next().await {
             let (range, mask) = evaluated.map_err(|e| {
-                exec_datafusion_err!(
-                    "Failed to evaluate a filter over Vortex file {}: {e}",
-                    self.file.object_meta.location
+                file_error(
+                    format!(
+                        "Failed to evaluate a filter over Vortex file {}: {e}",
+                        self.file.object_meta.location
+                    ),
+                    e,
                 )
             })?;
             insert_true_rows(&mut positions, &range, &mask);

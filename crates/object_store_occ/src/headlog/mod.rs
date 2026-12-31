@@ -234,13 +234,16 @@ const HEAD_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How many times one call sends an attempt.
 const HEAD_WRITES: usize = 3;
 
-/// The first of `writes` to succeed, or `None` once every one has failed.
+/// The first of `writes` to succeed, or `None` once every one has failed, the last
+/// with `failure`.
 async fn first_success<E>(
     writes: &mut FuturesUnordered<impl Future<Output = std::result::Result<PutResult, E>>>,
+    failure: &mut Option<E>,
 ) -> Option<PutResult> {
     while let Some(answer) = writes.next().await {
-        if let Ok(result) = answer {
-            return Some(result);
+        match answer {
+            Ok(result) => return Some(result),
+            Err(error) => *failure = Some(error),
         }
     }
     None
@@ -633,6 +636,7 @@ impl Writer {
         let path = self.prefix.clone().join("head");
         let expected = attempt.expected();
         let mut in_flight = FuturesUnordered::new();
+        let mut failure = None;
         for _ in 0..HEAD_WRITES {
             in_flight.push(conditional_put(
                 store.as_ref(),
@@ -640,7 +644,7 @@ impl Writer {
                 attempt.head_bytes.clone().into(),
                 &expected,
             ));
-            let landed = first_success(&mut in_flight);
+            let landed = first_success(&mut in_flight, &mut failure);
             let landed = match write_wait {
                 Some(wait) => tokio::time::timeout(wait, landed).await.unwrap_or(None),
                 None => landed.await,
@@ -652,7 +656,7 @@ impl Writer {
             // settles the commit even when the read fails at the same time.
             let state = tokio::select! {
                 biased;
-                Some(result) = first_success(&mut in_flight) => {
+                Some(result) = first_success(&mut in_flight, &mut failure) => {
                     return self.accept(attempt, result);
                 }
                 state = self.read_head_back(read_wait) => state?,
@@ -661,7 +665,11 @@ impl Writer {
                 return Ok(outcome);
             }
         }
-        Err(Error::RetryExhausted)
+        Err(
+            failure.map_or(Error::RetryExhausted, |source| Error::Conditional {
+                source,
+            }),
+        )
     }
 
     /// Advance to the head `attempt` wrote, which the store accepted.

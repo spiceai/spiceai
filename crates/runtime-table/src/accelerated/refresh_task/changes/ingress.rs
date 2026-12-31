@@ -155,6 +155,26 @@ async fn next_reload(
     }
 }
 
+/// How long a dataset waits before it reloads for the `attempt`th time in a row
+/// to store a change its storage did not take. The first is made at once: the
+/// reload itself waits until the storage can be read. It never gives up, since
+/// the source keeps the changes until they are stored. The longest pause stays
+/// well below the time a shared replication slot keeps the place of a table
+/// whose dataset has not joined
+/// (`postgres_replication::shared::DEFAULT_UNCLAIMED_RESERVATION_GRACE`): past
+/// it, the dataset has to be loaded from the source again.
+fn reload_pause(attempt: u32) -> Duration {
+    Duration::from_secs(match attempt {
+        0 | 1 => 0,
+        2 => 5,
+        3 => 10,
+        4 => 20,
+        5 => 40,
+        6 => 60,
+        _ => 120,
+    })
+}
+
 async fn await_front(pending: &mut VecDeque<PendingSource>) -> Result<()> {
     match pending.front_mut() {
         Some(front) => front.published().await,
@@ -229,7 +249,13 @@ impl RefreshTask {
             pending_finalize: &mut pending_finalize,
             pending_commit: &mut pending_commit,
             deferred_commits: observer.as_ref(),
+            not_stored: None,
         };
+        // Whether a change that is sent again leaves each row in the table once.
+        // A row with a key replaces the one stored before; without a key, only
+        // a source position stored with every change keeps it from coming twice.
+        let keyed = self.accelerator_has_primary_key();
+        let mut replays_once = true;
         let mut source = AssertUnwindSafe(changes_stream).catch_unwind();
         let mut pending = VecDeque::new();
         let mut group = SourceGroup::default();
@@ -246,9 +272,6 @@ impl RefreshTask {
         let mut metadata_flush_count = 0_u64;
         let mut reload_requests = self.reload_requests.lock().take();
         let mut reloads: Vec<RefreshRequestId> = Vec::new();
-        // Set when the loop stops because the change sink could not store a
-        // change, so the dataset is reloaded from what its storage committed.
-        let mut change_not_stored = false;
         // Bound source metadata as well as storage admission. Unaccepted
         // envelopes are one held envelope, or one group built ahead while the
         // sink applies, which takes no more than this limit leaves room for.
@@ -325,8 +348,8 @@ impl RefreshTask {
                         "CDC metadata pressure flush completed"
                     );
                 }
-                if let Some(message) = flush_error {
-                    change_not_stored = true;
+                if let Some(unflushed) = flush_error {
+                    let message = context.unflushed(unflushed);
                     self.set_refresh_status(
                         sql.as_deref(),
                         status::ComponentStatus::error_with_message(message),
@@ -376,6 +399,7 @@ impl RefreshTask {
                         };
                         match self
                             .consume_snapshot(
+                                &mut context,
                                 envelope,
                                 &mut source,
                                 &mut built,
@@ -477,7 +501,7 @@ impl RefreshTask {
                     let permit = match admission {
                         Some(Ok(permit)) => permit,
                         Some(Err(error)) => {
-                            change_not_stored = true;
+                            let error = context.change_not_stored(error);
                             self.source_error(&context, &error).await;
                             break;
                         }
@@ -505,10 +529,12 @@ impl RefreshTask {
                         },
                         delete_batch_size: config.delete_subbatch_max.max(1),
                     };
+                    let position = position_write(committer.as_ref());
+                    replays_once &= keyed || position.is_some();
                     match permit.submit_with_position(
                         ChangeBatch::cdc_rows(rows, Arc::clone(&ingress)),
                         options,
-                        position_write(committer.as_ref()),
+                        position,
                     ) {
                         Ok(submission) => {
                             pending.push_back(PendingSource {
@@ -520,20 +546,14 @@ impl RefreshTask {
                             });
                             Ok(true)
                         }
-                        Err(error) => {
-                            change_not_stored = true;
-                            Err(error)
-                        }
+                        Err(error) => Err(context.change_not_stored(error)),
                     }
                 }
                 Event::Published(Ok(())) => {
                     self.consume_published(&mut context, &mut pending, &mut group)
                         .await
                 }
-                Event::Published(Err(error)) => {
-                    change_not_stored = true;
-                    Err(error)
-                }
+                Event::Published(Err(error)) => Err(context.change_not_stored(error)),
                 Event::Reload(Some(id)) => {
                     reloads.push(id);
                     Ok(true)
@@ -580,6 +600,7 @@ impl RefreshTask {
                             if let Some(last) = pending.back_mut() {
                                 last.ready = true;
                             } else {
+                                self.changes_are_stored(&context, StorageDurability::Durable);
                                 self.signal_dataset_ready(&context).await;
                             }
                         }
@@ -618,10 +639,11 @@ impl RefreshTask {
         drop(built);
         drop(carried);
         if let Some(observer) = &observer
-            && let Some(message) =
+            && let Some(unflushed) =
                 flush_pending_source_commits(sink, observer, &dataset_name, &self.runtime_status)
                     .await
         {
+            let message = context.unflushed(unflushed);
             self.set_refresh_status(
                 sql.as_deref(),
                 status::ComponentStatus::error_with_message(message),
@@ -646,21 +668,59 @@ impl RefreshTask {
         if source_ended && !self.runtime_status.is_shutdown() {
             tracing::warn!("Changes stream ended for dataset {dataset_name}");
         }
-        // Nothing restarts this stream. A dataset whose storage can reload it
-        // from what committed resumes the stream from there; elsewhere it
-        // stays stopped until spiced restarts.
-        if change_not_stored
+        // A dataset that a replay would give rows twice stays stopped, unless its
+        // table refuses all work until a reload.
+        if let Some(error) = context.not_stored.take()
             && !self.runtime_status.is_shutdown()
-            && crate::accelerated::write::dual_write::cayenne_reload_after_failed_change(
-                &self.accelerator,
-            )
-            .await
+            && (replays_once
+                || crate::accelerated::write::dual_write::cayenne_refuses_work_until_reload(
+                    &self.accelerator,
+                )
+                .await)
         {
-            tracing::debug!(
-                "Dataset '{dataset_name}' reloads from what its location committed, after a change it could not store stopped its changes stream"
-            );
+            self.reload_to_store_again(&error).await;
         }
         Ok(())
+    }
+
+    /// Whether the acceleration's table has a primary key.
+    fn accelerator_has_primary_key(&self) -> bool {
+        self.accelerator.constraints().is_some_and(|constraints| {
+            !data_accelerator_api::get_primary_keys_from_constraints(
+                constraints,
+                &self.accelerator.schema(),
+            )
+            .is_empty()
+        })
+    }
+
+    /// Nothing restarts a stream that stopped because the storage did not take
+    /// a change (`error`). A dataset whose storage can reload it from what
+    /// committed resumes the stream from there, and reports `Ready` only once
+    /// it has stored what it missed; elsewhere it stays stopped until spiced
+    /// restarts. The changes wait at the source meanwhile.
+    async fn reload_to_store_again(&self, error: &DataFusionError) {
+        // Before the request, so the reload cannot report `Ready` first.
+        let attempt = self
+            .runtime_status
+            .mark_change_not_stored(&self.dataset_name);
+        let pause = reload_pause(attempt);
+        if crate::accelerated::write::dual_write::cayenne_reload_after_failed_change(
+            &self.accelerator,
+            error,
+            pause,
+        )
+        .await
+        {
+            tracing::warn!(
+                "Dataset {}: its acceleration location did not store a change, so the dataset reloads from the last change it stored and resumes from there (attempt {attempt}, in {} seconds). Queries are served meanwhile without the changes that follow.",
+                self.dataset_name,
+                pause.as_secs()
+            );
+        } else {
+            self.runtime_status
+                .clear_change_not_stored(&self.dataset_name);
+        }
     }
 
     async fn source_error(&self, context: &ApplyContext<'_>, error: &DataFusionError) {
@@ -684,7 +744,9 @@ impl RefreshTask {
         // Preserve the error's source ordering without admitting control
         // metadata to the storage queue.
         while !pending.is_empty() {
-            await_front(pending).await?;
+            await_front(pending)
+                .await
+                .map_err(|error| context.change_not_stored(error))?;
             if !self.consume_published(context, pending, group).await? {
                 return Ok(false);
             }
@@ -755,6 +817,9 @@ impl RefreshTask {
         if let Some(callback) = &self.on_stream_batch_process_callback {
             let mut callback = callback.lock().await;
             callback().await;
+        }
+        if group.changed || group.ready {
+            self.changes_are_stored(context, receipt.durability);
         }
         if group.ready {
             self.signal_dataset_ready(context).await;
@@ -834,6 +899,7 @@ impl RefreshTask {
         }
         if no_op {
             if ready {
+                self.changes_are_stored(context, StorageDurability::Durable);
                 self.signal_dataset_ready(context).await;
             }
             return true;
@@ -850,6 +916,7 @@ impl RefreshTask {
         let permit = match sink.reserve().await {
             Ok(permit) => permit,
             Err(error) => {
+                let error = context.change_not_stored(error);
                 self.source_error(context, &error).await;
                 return false;
             }
@@ -861,6 +928,7 @@ impl RefreshTask {
         ) {
             Ok(submission) => submission,
             Err(error) => {
+                let error = context.change_not_stored(error);
                 self.source_error(context, &error).await;
                 return false;
             }
@@ -873,6 +941,7 @@ impl RefreshTask {
             source_timestamp: None,
         }]);
         if let Err(error) = await_front(&mut pending).await {
+            let error = context.change_not_stored(error);
             self.source_error(context, &error).await;
             return false;
         }

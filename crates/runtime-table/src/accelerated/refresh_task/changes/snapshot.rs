@@ -25,12 +25,12 @@ use data_components::cdc;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use futures::{Stream, StreamExt, stream};
+use futures::{Stream, StreamExt, TryFutureExt, stream};
 use snafu::Snafu;
 use tokio::sync::mpsc;
 
-use super::RefreshTask;
 use super::ingress::{ChangeStreamItem, SourceItem};
+use super::{ApplyContext, RefreshTask};
 use crate::accelerated::sink::RefreshWrite;
 
 /// A channel close is a failed producer, never permission to publish its rows.
@@ -62,6 +62,7 @@ impl RefreshTask {
     /// acknowledged here: the returned boundary stays behind the completed write.
     pub(super) async fn consume_snapshot<S>(
         &self,
+        context: &mut ApplyContext<'_>,
         first: cdc::ChangeEnvelope,
         source: &mut S,
         built: &mut VecDeque<ChangeStreamItem>,
@@ -113,8 +114,12 @@ impl RefreshTask {
                 }
                 None => append.await,
             }
+        }
+        .map_err(|error| context.change_not_stored(error));
+        // The append's own error tells why it stopped reading.
+        let ((), Some((boundary, rows))) = tokio::try_join!(write, feed)? else {
+            return Err(SnapshotError::AppendStopped.into());
         };
-        let ((), (boundary, rows)) = tokio::try_join!(write, feed)?;
         tracing::debug!(dataset = %self.dataset_name, rows,
             elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
             "Finished CDC snapshot bulk append");
@@ -122,6 +127,8 @@ impl RefreshTask {
     }
 }
 
+/// The boundary and the rows sent before it, or `None` once the append reads no
+/// more.
 async fn feed_snapshot<S>(
     first: cdc::ChangeEnvelope,
     source: &mut S,
@@ -130,7 +137,7 @@ async fn feed_snapshot<S>(
     source_ended: bool,
     schema: SchemaRef,
     sender: mpsc::Sender<SnapshotInput>,
-) -> Result<(cdc::ChangeEnvelope, u64)>
+) -> Result<Option<(cdc::ChangeEnvelope, u64)>>
 where
     S: Stream<Item = SourceItem> + Unpin + Send,
 {
@@ -145,10 +152,9 @@ where
         // row is the identity. Cast to the same schema as the CDC sink.
         let batch = try_cast_to(batch.data_batch(), Arc::clone(&schema))?;
         rows += batch.num_rows() as u64;
-        sender
-            .send(SnapshotInput::Batch(batch))
-            .await
-            .map_err(|_| DataFusionError::from(SnapshotError::AppendStopped))?;
+        if sender.send(SnapshotInput::Batch(batch)).await.is_err() {
+            return Ok(None);
+        }
         // The snapshot contract makes these safely droppable; unlike
         // the boundary's committer they acknowledge no source position.
         drop(committer);
@@ -168,11 +174,10 @@ where
             None => return Err(SnapshotError::MissingBoundary.into()),
         };
         if !envelope.is_snapshot_rows() {
-            sender
-                .send(SnapshotInput::Complete)
-                .await
-                .map_err(|_| DataFusionError::from(SnapshotError::AppendStopped))?;
-            return Ok((envelope, rows));
+            if sender.send(SnapshotInput::Complete).await.is_err() {
+                return Ok(None);
+            }
+            return Ok(Some((envelope, rows)));
         }
     }
 }

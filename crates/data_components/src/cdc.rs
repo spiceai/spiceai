@@ -258,7 +258,7 @@ type CloseStep = Box<dyn FnMut() -> bool + Send>;
 static CLOSE_AT_SHUTDOWN: Mutex<Vec<CloseStep>> = Mutex::new(Vec::new());
 
 /// How often [`close_ended_sources`] calls the steps that are not done.
-const CLOSE_STEP_INTERVAL: Duration = Duration::from_millis(20);
+pub(crate) const CLOSE_STEP_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Call `step` when a runtime shuts down, once its accelerations have closed, until it
 /// returns `true`.

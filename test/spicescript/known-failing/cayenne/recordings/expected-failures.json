@@ -971,7 +971,7 @@
       "who": "held",
       "key": "query: SELECT trace_id, CAST(timestamp AS BIGINT) AS ts FROM spans",
       "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to open Vortex file Object at location state/cayenne/v1/datasets/spans-<id>/data/<id>/<id>_00000.vortex not found: Failed to query dataset 'spans' (",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Internal error', message: \"Failed to open Vortex file Object at location state/cayenne/v1/datasets/spans-<id>/data/<id>/<id>_00000.vortex not found: Failed to query dataset 'spans' (cayenne): data file '<",
       "group": "cayenne"
     }
   ],

@@ -514,6 +514,8 @@ impl AckTable {
                 *lock(&slot.last_delivered_gtid) = None;
                 *lock(&slot.gtid) = gtid_seed;
                 lock(&slot.pending_gtids).clear();
+                *lock(&slot.recorded) = None;
+                *lock(&slot.recorded_gtid) = None;
                 slot.state.store(held, Ordering::Release);
             }
             None => {
@@ -740,13 +742,14 @@ impl CommitChange for SharedPositionCommitter {
             let _serialized = recorder.writes.lock().await;
             let gtid_set = (recorder.cursor_type == CursorType::Gtid)
                 .then(|| slot.gtid_set_through(&position));
+            // One saved before is saved again: its record may not have committed.
             let covered = match &gtid_set {
                 // After a failover the file+offset can stand still while the
                 // executed set grows, so the set decides.
                 Some(set) => slot
                     .recorded_gtid()
-                    .is_some_and(|recorded| set.is_subset_of(&recorded)),
-                None => slot.recorded().is_some_and(|recorded| recorded >= position),
+                    .is_some_and(|recorded| set.is_subset_of(&recorded) && *set != recorded),
+                None => slot.recorded().is_some_and(|recorded| recorded > position),
             };
             if covered {
                 return Ok(());
@@ -3275,6 +3278,54 @@ mod tests {
             Some(format!("{source_uuid}:1-12").as_str()),
             "the pump replaced the recorded set with the older executed set"
         );
+    }
+
+    /// A position is saved in the record of the rows it covers, and that record
+    /// may not commit. The position is saved again with the next record that holds
+    /// the rows: of a member that rejoined and was sent the transaction again, or of
+    /// one that kept the rows in memory.
+    #[tokio::test]
+    async fn a_position_whose_record_did_not_commit_is_saved_again() {
+        let source_uuid = uuid::Uuid::from_u128(0x3e11_fa47_71ca_11e1_9e33_c80a_a942_9562);
+        let key = ("db".to_string(), "orders".to_string());
+        for cursor_type in [CursorType::Gtid, CursorType::File] {
+            let test = source_with_member_positioned(&key, cursor_type);
+            let recorder = PositionRecorder::for_member(&test.member);
+            for joins in [true, false, true] {
+                if joins {
+                    let seed = GtidSet::parse(&format!("{source_uuid}:1-10")).expect("seed");
+                    test.source.ack.register_with_gtid(
+                        &key,
+                        pos("binlog.000001", 100),
+                        seed,
+                        false,
+                    );
+                    test.source.ack.promote_ready_members();
+                }
+                let slot = test.source.ack.slot(&key).expect("member slot");
+                slot.deliver(&pos("binlog.000001", 200), Some((source_uuid, 11)));
+                SharedPositionCommitter {
+                    slot,
+                    flush_to: pos("binlog.000001", 200),
+                    dataset: "orders".into(),
+                    source_commit_ts_ms: None,
+                    gtids: vec![(source_uuid, 11)],
+                    recorder: Some(recorder.clone()),
+                }
+                .record_position()
+                .expect("the member records its position")
+                .await
+                .expect("record");
+                // The record did not commit: the storage does not hold it.
+                assert_eq!(
+                    lock(&test.position_store.inner)
+                        .take()
+                        .map(|saved| saved.position),
+                    Some(pos("binlog.000001", 200)),
+                    "{cursor_type:?}, joins: {joins}"
+                );
+            }
+        }
     }
 
     fn test_schema() -> SchemaRef {

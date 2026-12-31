@@ -83,6 +83,7 @@ use crate::persistent::cache::can_cache_footer_after_open;
 use crate::persistent::conjunct_evaluator::ConjunctCaches;
 use crate::persistent::conjunct_evaluator::FileConjunctEvaluator;
 use crate::persistent::deferred_projection::DeferredProjectionReader;
+use crate::persistent::file_error::file_error;
 use crate::persistent::format::file_with_footer_bounds_for_pruning;
 use crate::persistent::key_blocks;
 use crate::persistent::proven_true::FileFacts;
@@ -658,7 +659,7 @@ impl FileOpener for VortexOpener {
                         })?
                         .await
                         .map_err(|e| {
-                            exec_datafusion_err!("Failed to evaluate Vortex zone pruning: {e}")
+                            file_error(format!("Failed to evaluate Vortex zone pruning: {e}"), e)
                         })?;
                     if pruned.all_false() {
                         return Ok(stream::empty().boxed());
@@ -912,7 +913,7 @@ pub(super) async fn open_vortex_file<R: VortexReadAt + Clone>(
     let vxf = open_opts
         .open_read(reader)
         .await
-        .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
+        .map_err(|e| file_error(format!("Failed to open Vortex file {e}"), e))?;
 
     // Keep the footer this open just read, under the listing's own
     // metadata, so the next open of the same file (another split of

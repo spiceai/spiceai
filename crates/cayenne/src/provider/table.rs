@@ -11784,7 +11784,7 @@ impl CayenneTableProvider {
     pub fn mark_publication_outcome_unknown(&self) {
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
-        self.request_reopen(false);
+        self.request_reopen(false, std::time::Duration::ZERO);
     }
 
     /// The mark [`Self::mark_publication_outcome_unknown`] sets, for a write
@@ -11820,10 +11820,11 @@ impl CayenneTableProvider {
     /// renewal, so the reopened table can write once it opens rather than be
     /// refused again; it ends without asking once the table's writes end
     /// ([`crate::catalog::DataWriteGate::after_suspension`]), and, like every
-    /// request, once the table closes (replaced, removed, or at shutdown). A
-    /// request without `wait_while_suspended` ends the wait of one already
+    /// request, once the table closes (replaced, removed, or at shutdown). The
+    /// request is made no sooner than `pause` from now. A request without
+    /// `wait_while_suspended` ends the wait, and the pause, of one already
     /// made.
-    fn request_reopen(&self, wait_while_suspended: bool) {
+    fn request_reopen(&self, wait_while_suspended: bool, pause: std::time::Duration) {
         if !self.data_in_object_native_location() {
             return;
         }
@@ -11841,6 +11842,7 @@ impl CayenneTableProvider {
         }
         let catalog = Arc::clone(&self.catalog);
         let table = self.clone_for_write();
+        let not_before = tokio::time::Instant::now() + pause;
         #[cfg(test)]
         let test_reopen_task = Arc::clone(&self.test_reopen_task);
         let task = runtime.spawn(async move {
@@ -11850,6 +11852,13 @@ impl CayenneTableProvider {
             // its need: a reopened table is a new one.
             while !table.is_maintenance_closed() {
                 if wait_while_suspended && !table.reopen_without_waiting.load(Ordering::Acquire) {
+                    // In short steps, so the wait ends with the table.
+                    let remaining =
+                        not_before.saturating_duration_since(tokio::time::Instant::now());
+                    if !remaining.is_zero() {
+                        tokio::time::sleep(remaining.min(SUSPENDED_REOPEN_POLL)).await;
+                        continue;
+                    }
                     match table.table_writes.after_suspension() {
                         crate::catalog::AfterSuspension::Suspended => {
                             tokio::time::sleep(SUSPENDED_REOPEN_POLL).await;
@@ -11901,24 +11910,48 @@ impl CayenneTableProvider {
     }
 
     /// Ask for this table's dataset to be reopened from what its location
-    /// committed, once its state can be read, after a change it could not
-    /// store stopped the dataset's change stream; the reopened table resumes
-    /// the stream from the last change it committed. Unlike
+    /// committed, once its state can be read and no sooner than `pause` from
+    /// now, after `error` kept it from storing a change and stopped the
+    /// dataset's change stream; the reopened table resumes the stream from the
+    /// last change it committed. Unlike
     /// [`Self::mark_publication_outcome_unknown`] the table keeps serving
     /// until then: a change is published into its in-memory view only once
     /// it commits, and a change whose outcome it could not learn marks the
-    /// table itself. Returns whether a reopen was asked for: `false` for a
+    /// table itself, which asks for the reopen at once. Returns whether a reopen
+    /// was asked for: `false` for a
     /// table outside the object-native location, which no reopen reaches,
-    /// and for a change that failed while this instance's lease stayed
-    /// confirmed (its writes were never suspended since the table opened),
-    /// which would fail the same way again from the reopened table.
+    /// and for a change that failed for a reason of its own (this instance's
+    /// lease stayed confirmed since the table opened, `error` is not the
+    /// location being out of reach, and the change is known not to have
+    /// committed), which would fail the same way again from the reopened table.
     #[must_use]
-    pub fn reload_after_failed_change(&self) -> bool {
-        if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
+    pub fn reload_after_failed_change(
+        &self,
+        error: &DataFusionError,
+        pause: std::time::Duration,
+    ) -> bool {
+        if !self.data_in_object_native_location()
+            || !(self.failed_by_the_location(error) || self.refuses_work_until_reload())
+        {
             return false;
         }
-        self.request_reopen(true);
+        self.request_reopen(true, pause);
         true
+    }
+
+    /// Whether `error` comes from the location this table writes to, rather than
+    /// from what it was writing: its lease could not be confirmed at some time
+    /// since the table opened, a request to the location went unanswered, or a
+    /// commit was not confirmed.
+    fn failed_by_the_location(&self, error: &DataFusionError) -> bool {
+        self.table_writes.suspended_since_bound()
+            || object_store_occ::is_transient_object_store_failure(error)
+            || object_store_occ::is_caused_by(error, |error: &CatalogError| {
+                matches!(
+                    error,
+                    CatalogError::Unconfirmed { .. } | CatalogError::StateRecoveryPending { .. }
+                )
+            })
     }
 
     /// Settle every change of this table that is buffered or in flight, and
@@ -11927,15 +11960,14 @@ impl CayenneTableProvider {
     /// ([`crate::metastore::object_native::ObjectNativeCatalog::settle_table_once_readable`]):
     /// afterwards nothing of this table can still land, and a table that
     /// replaces it holds every change that committed. Returns whether it did:
-    /// `false` for a table outside the object-native location, for one whose
-    /// writes were neither suspended for a late lease renewal nor ended by a
-    /// takeover since it opened (its failures are not the location's), and
-    /// once its state stays unreadable for a writer lease's duration: no table
-    /// can replace this one safely until then, so it stays fenced.
-    pub async fn settle_before_replacement(&self) -> bool {
+    /// `false` for a table outside the object-native location, for one that
+    /// `error` kept from closing for a reason that is neither the location's
+    /// nor a takeover since it opened, and once its state stays unreadable for
+    /// a writer lease's duration: no table can replace this one safely until
+    /// then, so it stays fenced.
+    pub async fn settle_before_replacement(&self, error: &DataFusionError) -> bool {
         if !self.data_in_object_native_location()
-            || !(self.table_writes.suspended_since_bound()
-                || self.table_writes.opened_before_takeover())
+            || !(self.failed_by_the_location(error) || self.table_writes.opened_before_takeover())
         {
             return false;
         }
@@ -12043,7 +12075,7 @@ impl CayenneTableProvider {
             self.data_in_object_native_location(),
         );
         if known.is_err() {
-            self.request_reopen(false);
+            self.request_reopen(false, std::time::Duration::ZERO);
         }
         known
     }
@@ -28789,8 +28821,9 @@ impl CayenneTableProvider {
                 None,
             )
             .await
-            .map_err(|err| CatalogError::InvalidOperationNoSource {
-                message: format!("Failed to commit deletion vectors: {err}"),
+            .map_err(|err| CatalogError::InvalidOperation {
+                message: "Failed to commit deletion vectors:".to_string(),
+                source: Box::new(err),
             })?;
 
         Ok(Some(results))
@@ -29195,10 +29228,10 @@ impl CayenneTableProvider {
         let base = self
             .reserve_sequences_local(sequence_count)
             .await
-            .map_err(|err| CatalogError::InvalidOperationNoSource {
-                message: format!(
-                    "Failed to reserve sequence numbers for staged on-conflict commit: {err}"
-                ),
+            .map_err(|err| CatalogError::InvalidOperation {
+                message: "Failed to reserve sequence numbers for staged on-conflict commit:"
+                    .to_string(),
+                source: Box::new(err),
             })?;
         record_cayenne_write_phase(
             self.table_metadata.table_name.as_str(),
@@ -29874,8 +29907,9 @@ impl CayenneTableProvider {
         let base = self
             .reserve_sequences_local(reserve_count)
             .await
-            .map_err(|err| CatalogError::InvalidOperationNoSource {
-                message: format!("Failed to reserve sequence numbers for on-conflict: {err}"),
+            .map_err(|err| CatalogError::InvalidOperation {
+                message: "Failed to reserve sequence numbers for on-conflict:".to_string(),
+                source: Box::new(err),
             })?;
         let delete_sequence = base;
 
@@ -29953,10 +29987,9 @@ impl CayenneTableProvider {
             .with_scan_input_version(Arc::clone(&self.scan_input_version));
             sink.persist_position_based_deletions(position_specs)
                 .await
-                .map_err(|err| CatalogError::InvalidOperationNoSource {
-                    message: format!(
-                        "Failed to persist position-based on-conflict deletions: {err}"
-                    ),
+                .map_err(|err| CatalogError::InvalidOperation {
+                    message: "Failed to persist position-based on-conflict deletions:".to_string(),
+                    source: Box::new(err),
                 })?;
             record_cayenne_write_phase(
                 &self.table_metadata.table_name,
@@ -54294,8 +54327,9 @@ impl CayenneTableProvider {
             .reserve_sequences_local(block_count)
             .await
             .map_err(|err| Error::Catalog {
-                source: CatalogError::InvalidOperationNoSource {
-                    message: format!("Failed to reserve sequences for inline insert: {err}"),
+                source: CatalogError::InvalidOperation {
+                    message: "Failed to reserve sequences for inline insert:".to_string(),
+                    source: Box::new(err),
                 },
             })?;
         let (delete_seq, inline_seq) = if has_file_deletions {

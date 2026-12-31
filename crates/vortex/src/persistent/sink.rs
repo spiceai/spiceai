@@ -81,6 +81,7 @@ use crate::persistent::cache::synthetic_object_meta;
 use crate::persistent::encode_lease::EncodeLease;
 use crate::persistent::encode_lease::ShardEncoding;
 use crate::persistent::encode_lease::ShardsEncoding;
+use crate::persistent::file_error::file_error;
 use crate::persistent::upload::FileUpload;
 use crate::persistent::upload::StagedObjectWrite;
 use crate::persistent::upload::StagingBudget;
@@ -691,9 +692,9 @@ async fn publish_concurrently(
             }
             Err(e) => {
                 if first_err.is_none() {
-                    first_err = Some(exec_datafusion_err!(
-                        "Failed to publish Vortex file '{}': {e}",
-                        file.path
+                    first_err = Some(file_error(
+                        format!("Failed to publish Vortex file '{}': {e}", file.path),
+                        e,
                     ));
                 }
                 if clean_failed {
@@ -2800,7 +2801,10 @@ fn start_file_writer(
             StagedObjectWrite::new(object_store, path_for_task.clone(), writer.upload)
                 .await
                 .map_err(|e| {
-                    exec_datafusion_err!("Failed to start the upload for '{}': {e}", path_for_task)
+                    file_error(
+                        format!("Failed to start the upload for '{path_for_task}': {e}"),
+                        e,
+                    )
                 })?
                 .with_staging_budget(writer.staging_budget.clone())
                 .with_bytes_written(bytes_written_for_task);
@@ -2830,7 +2834,10 @@ fn start_file_writer(
             .write(&mut object_writer, stream_adapter)
             .await
             .map_err(|e| {
-                exec_datafusion_err!("Failed to write Vortex file '{}': {e}", path_for_task)
+                file_error(
+                    format!("Failed to write Vortex file '{path_for_task}': {e}"),
+                    e,
+                )
             })?;
         // Encoded: what is left is the upload's last step (the one PUT of a
         // small file, or a multipart upload's remaining parts and completion).
@@ -2842,7 +2849,10 @@ fn start_file_writer(
         VortexWrite::shutdown(&mut object_writer)
             .await
             .map_err(|e| {
-                exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
+                file_error(
+                    format!("Failed to stage Vortex file '{path_for_task}': {e}"),
+                    e,
+                )
             })?;
         let digest = object_writer.digest(summary.size());
         if let Some(observer) = &observer {

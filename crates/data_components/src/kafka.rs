@@ -647,9 +647,18 @@ impl Drop for PendingCommit {
     }
 }
 
+/// The consumers whose last change stream has ended and which may still be in their
+/// group.
+static ENDED_CONSUMERS: parking_lot::Mutex<Vec<&'static KafkaConsumer>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// How long a consumer waits for the one it replaces to leave the group.
+const REPLACED_CONSUMER_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Held by each change stream of a consumer. A consumer that is read by a change stream
 /// is never dropped, which is what would otherwise make it leave its group, so once its
-/// last stream has ended it leaves when the runtime shuts down, after the last commit.
+/// last stream has ended it leaves, after the last commit, when another consumer replaces
+/// it ([`KafkaConsumer::close_replaced`]) or the runtime shuts down.
 struct OpenChangeStream(&'static KafkaConsumer);
 
 impl OpenChangeStream {
@@ -678,6 +687,11 @@ impl Drop for OpenChangeStream {
     fn drop(&mut self) {
         if self.0.open_change_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
             let consumer = self.0;
+            let mut ended = ENDED_CONSUMERS.lock();
+            if !ended.iter().any(|other| std::ptr::eq(*other, consumer)) {
+                ended.push(consumer);
+            }
+            drop(ended);
             cdc::close_at_shutdown(move || consumer.try_close());
         }
     }
@@ -964,6 +978,50 @@ impl KafkaConsumer {
         subscribed
     }
 
+    /// Has the consumer that read this dataset before, in the same group, leave the group.
+    /// A dataset that reloads opens a new consumer, and the group gives it no partition
+    /// while the one it replaces is a member, which nothing polls any more: only
+    /// `max.poll.interval.ms` would expel it.
+    async fn close_replaced(&self) {
+        let replaced = || -> Vec<&'static Self> {
+            ENDED_CONSUMERS
+                .lock()
+                .iter()
+                .copied()
+                .filter(|ended| {
+                    !std::ptr::eq(*ended, self)
+                        && ended.group_id == self.group_id
+                        && ended.consumer.context().dataset == self.consumer.context().dataset
+                })
+                .collect()
+        };
+        // One that has not left when the wait ends is closed further by the next consumer.
+        let closed = async {
+            loop {
+                let mut left = replaced();
+                left.retain(|ended| ended.try_close());
+                ENDED_CONSUMERS
+                    .lock()
+                    .retain(|ended| !left.iter().any(|left| std::ptr::eq(*left, *ended)));
+                if replaced().is_empty() {
+                    return;
+                }
+                tokio::time::sleep(cdc::CLOSE_STEP_INTERVAL).await;
+            }
+        };
+        if tokio::time::timeout(REPLACED_CONSUMER_CLOSE_TIMEOUT, closed)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "Dataset '{}' reads its Kafka topic again only once the broker has removed its previous consumer from consumer group '{}', because that consumer could not leave the group within {} seconds. Check that the Kafka brokers are reachable.",
+                self.consumer.context().dataset,
+                self.group_id,
+                REPLACED_CONSUMER_CLOSE_TIMEOUT.as_secs()
+            );
+        }
+    }
+
     /// One step of leaving the consumer group: returns whether nothing is left to do. The
     /// consumer finishes its commits first, and reads nothing afterwards.
     ///
@@ -1027,6 +1085,8 @@ impl KafkaConsumer {
         if refused == RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR {
             return false;
         }
+        // Not closed, so nothing waits for it to be.
+        self.open_change_streams.store(0, Ordering::Release);
         tracing::debug!(
             "Failed to close the Kafka consumer of dataset '{}', so the broker removes it from consumer group '{}' only after its session timeout: {}",
             self.consumer.context().dataset,
@@ -2405,6 +2465,7 @@ where
 {
     Box::pin(futures::StreamExt::flatten(futures::stream::once(
         async move {
+            consumer.close_replaced().await;
             // Only the instance that reads the change stream joins the consumer
             // group (see `KafkaConsumer::subscribe_on_read`).
             let opened = consumer
@@ -3284,6 +3345,66 @@ mod tests {
         assert!(!has_left_its_group(running.consumer));
         produce_ids(&cluster, 2..=2);
         assert_eq!(next_envelope(&mut running_stream).await.num_rows_hint(), 1);
+    }
+
+    /// A dataset that reloads reads on with a new consumer in the same group, while the
+    /// one it replaces, which nothing polls any more, still holds the partitions. (The
+    /// mock broker gives them to the new one only after the session timeout.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_consumer_of_a_dataset_makes_the_ended_one_leave_the_group() {
+        let cluster = cluster_holding_one_message();
+        let mut config = mock_cluster_config(&cluster);
+        config.consumer_group_id = Some("reloads".to_string());
+        let open = || {
+            let consumer =
+                KafkaConsumer::create_for_dataset("t", Some("reloads".to_string()), &config)
+                    .expect("consumer");
+            consumer.subscribe_on_read("t");
+            Kafka::new(id_schema(), consumer).with_batching((1, Duration::from_secs(1)))
+        };
+        let replaced = open();
+        let mut stream = replaced.stream_changes();
+        let first = next_envelope(&mut stream).await;
+        first.commit().await.expect("commit");
+        drop(stream);
+
+        let reloaded = open();
+        let mut stream = reloaded.stream_changes();
+        let left = async {
+            while !has_left_its_group(replaced.consumer) {
+                let _ = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), left)
+            .await
+            .expect("the ended consumer leaves the group");
+        assert!(!has_left_its_group(reloaded.consumer));
+    }
+
+    /// An ended consumer that could not leave the group while a reload waited for it,
+    /// here for an acknowledgement, leaves at the next reload.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_consumer_that_did_not_leave_in_time_leaves_later() {
+        let cluster = cluster_holding_one_message();
+        let mut config = mock_cluster_config(&cluster);
+        config.consumer_group_id = Some("reloads".to_string());
+        let open = || {
+            KafkaConsumer::create_for_dataset("late", Some("reloads".to_string()), &config)
+                .expect("consumer")
+        };
+        let ended = open();
+        ended.subscribe_on_read("t");
+        let ended = Kafka::new(id_schema(), ended).with_batching((1, Duration::from_secs(1)));
+        let mut stream = ended.stream_changes();
+        let unacknowledged = next_envelope(&mut stream).await;
+        drop(stream);
+
+        tokio::time::timeout(Duration::from_millis(200), open().close_replaced())
+            .await
+            .expect_err("the acknowledgement has not ended");
+        drop(unacknowledged);
+        open().close_replaced().await;
+        assert!(has_left_its_group(ended.consumer));
     }
 
     /// A consumer read again by a new change stream is not closed by the end of the
