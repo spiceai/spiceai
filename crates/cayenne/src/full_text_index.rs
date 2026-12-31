@@ -385,6 +385,14 @@ impl FullTextError {
             },
         }
     }
+
+    /// Keep a refused memory reservation distinct from other query failures.
+    pub(crate) fn into_datafusion_error(self) -> DataFusionError {
+        match self {
+            Self::OutOfMemory(message) => DataFusionError::ResourcesExhausted(message),
+            Self::Failed(message) => DataFusionError::Execution(message),
+        }
+    }
 }
 
 impl From<String> for FullTextError {
@@ -697,7 +705,7 @@ pub(crate) fn encode_held(
     config: &FullTextWrite,
     batches: &std::collections::BTreeMap<Path, RecordBatch>,
     pool: &Arc<dyn MemoryPool>,
-) -> Result<(EncodedRun, MemoryReservation), String> {
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
     let mut inputs = Vec::with_capacity(batches.len());
     for (name, batch) in batches {
         let column = batch

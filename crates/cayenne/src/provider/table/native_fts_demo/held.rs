@@ -92,7 +92,7 @@ impl HeldIndex {
                 &batches,
                 &table.context.runtime_env().memory_pool,
             )
-            .map_err(DataFusionError::Execution)?;
+            .map_err(crate::full_text_index::FullTextError::into_datafusion_error)?;
             Ok(Some((batches, index, memory, writes)))
         })
         .await
