@@ -49,6 +49,7 @@ enum RetryReason {
     Network,
 }
 
+/// A returned error names the request URL without its query string or fragment.
 pub async fn send_request_with_retry<F>(
     service_name: &str,
     operation_name: &str,
@@ -66,6 +67,7 @@ where
     .await
 }
 
+/// A returned error names the request URL without its query string or fragment.
 pub async fn send_request_with_retry_and_concurrency_limit<F>(
     service_name: &str,
     operation_name: &str,
@@ -158,6 +160,7 @@ where
                 return Ok(response);
             }
             Err(error) => {
+                let error = redact_error_url(error);
                 let Some(reason) = retry_reason_from_error(&error) else {
                     dec_inflight();
                     return Err(error);
@@ -258,6 +261,7 @@ async fn drain_response_body(
             Ok(Some(_)) => {}
             Ok(None) => return,
             Err(error) => {
+                let error = redact_error_url(error);
                 tracing::debug!(
                     service = service_name,
                     operation = operation_name,
@@ -270,6 +274,16 @@ async fn drain_response_body(
             }
         }
     }
+}
+
+/// Removes the query string and fragment from the URL `error` carries, which its `Display`
+/// prints. A presigned URL carries its credentials in the query string.
+fn redact_error_url(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    error
 }
 
 fn add_supported_accept_encoding_header(request: RequestBuilder) -> RequestBuilder {
