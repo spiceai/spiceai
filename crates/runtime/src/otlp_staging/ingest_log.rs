@@ -338,6 +338,13 @@ pub(super) async fn read_replica(
                     query: Some(message),
                 }
             }
+            error @ ingest_wal::Error::Inconsistent { .. } => ReplicaReadError {
+                status: format!("its ingest log could not be read: {error}"),
+                query: Some(format!(
+                    "{} Cause: {error}",
+                    runtime_datafusion::error::unrecovered_ingest_log_message(&dataset)
+                )),
+            },
             error => ReplicaReadError {
                 status: format!("its ingest log could not be read: {error}"),
                 query: None,
@@ -365,7 +372,7 @@ pub(super) async fn read_replica(
     .await
     .map_err(|error| format!("opening its ingest log stopped: {error}"))?;
     if let Err(error) = result {
-        held.set_read_error(Some(error.query.unwrap_or_else(|| {
+        held.finish_inspection(Some(error.query.unwrap_or_else(|| {
             runtime_datafusion::error::unrecovered_ingest_log_message(&query_dataset)
         })));
         return Err(error.status);
@@ -389,7 +396,7 @@ pub(super) async fn attach(
         return Ok(None);
     }
     let dataset = stager.name.get();
-    let Some(home) = staged_ingest::ingest_log(df, &dataset, signal).await? else {
+    let Some((store, home)) = staged_ingest::ingest_log(df, &dataset, signal).await? else {
         return Ok(None);
     };
     if home.follow_after.is_some() {
@@ -405,29 +412,37 @@ pub(super) async fn attach(
         }
         return Ok(None);
     }
-    let position = staged_ingest::staged_checkpoint(df, &dataset, signal, &home.checkpoint).await?;
+    let position = staged_ingest::store_checkpoint(store.as_ref(), &home.checkpoint).await?;
     let dir = home.dir;
     let required = home.recovery_required;
     let (log, replayed, seen) =
         tokio::task::spawn_blocking(move || open_with_requirement(&dir, position, required))
             .await
-            .map_err(|error| format!("opening its ingest log stopped: {error}"))??;
+            .map_err(|error| format!("opening its ingest log stopped: {error}"))?
+            .inspect_err(|cause| {
+                if required {
+                    let refusal =
+                        runtime_datafusion::error::unrecovered_ingest_log_message(&dataset);
+                    home.held
+                        .finish_inspection(Some(format!("{refusal} Cause: {cause}")));
+                }
+            })?;
     let found = log.unreadable().cloned();
     let readable = replayed.len();
     // Change the compatibility marker only while holding the directory.
     // Otherwise the preceding owner can clear it after we set it, or we
     // could clear it after a successor has already started accepting writes.
     if clustered && !keeps_left_log(readable, found.is_some()) {
-        if let Err(cause) = staged_ingest::set_ingest_log_open(df, &dataset, signal, false).await {
+        if let Err(cause) = store.set_ingest_log_open(false).await {
             tracing::debug!(
                 "Dataset '{dataset}' still records that its ingest log may hold exports, though it holds none: {cause}"
             );
         }
-        home.held.set_read_error(None);
+        home.held.finish_replay(None);
         let _ = tokio::task::spawn_blocking(move || drop(log)).await;
         return Ok(None);
     }
-    staged_ingest::set_ingest_log_open(df, &dataset, signal, true)
+    store.set_ingest_log_open(true)
         .await
         .map_err(|cause| {
             format!(
@@ -436,7 +451,7 @@ pub(super) async fn attach(
         })?;
     // A previous owner could have published a final batch while we waited
     // for its lock. Reopen at the new position before exposing any rows.
-    let current = staged_ingest::staged_checkpoint(df, &dataset, signal, &home.checkpoint).await?;
+    let current = staged_ingest::store_checkpoint(store.as_ref(), &home.checkpoint).await?;
     if current != position {
         let _ = tokio::task::spawn_blocking(move || drop(log)).await;
         return Err(format!(
@@ -447,7 +462,7 @@ pub(super) async fn attach(
         .as_ref()
         .map(|found| unreadable_query_error(&stager.name.to_string(), found));
     if let Some(error) = query_error {
-        home.held.set_read_error(Some(error.clone()));
+        home.held.finish_replay(Some(error.clone()));
         df.runtime_status().update_dataset(
             &datafusion::common::TableReference::parse_str(&dataset),
             crate::status::ComponentStatus::error_with_message(error),
@@ -505,7 +520,7 @@ pub(super) async fn attach(
         staged_ingest::forget_cached_reads(df, &dataset).await;
     }
     if found.is_none() {
-        log.held.set_read_error(None);
+        log.held.finish_replay(None);
     }
     let committer = Committer {
         df: Arc::clone(df),
@@ -1457,7 +1472,9 @@ mod tests {
 
         fn log_attached(&self) {}
 
-        fn set_read_error(&self, _error: Option<String>) {}
+        fn finish_inspection(&self, _error: Option<String>) {}
+
+        fn finish_replay(&self, _error: Option<String>) {}
     }
 
     fn ingest_log(log: ingest_wal::Log) -> (IngestLog, Arc<Held>) {
@@ -1510,7 +1527,9 @@ mod tests {
 
         fn log_attached(&self) {}
 
-        fn set_read_error(&self, _error: Option<String>) {}
+        fn finish_inspection(&self, _error: Option<String>) {}
+
+        fn finish_replay(&self, _error: Option<String>) {}
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

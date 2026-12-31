@@ -152,13 +152,18 @@ impl AcceleratedStore for CayenneStore {
     }
 
     async fn ingest_log(&self) -> Result<Option<IngestLogHome>, BoxError> {
-        let (dir, held, follow_after) = if let Some((dir, held)) = self.0.ingest_log() {
-            (dir, held, None)
-        } else {
-            let Some((dir, held, position)) = self.0.followed_ingest_log() else {
-                return Ok(None);
-            };
-            (dir, held, Some(position))
+        use cayenne::catalog::AfterSuspension;
+
+        let Some((dir, held)) = self.0.ingest_log() else {
+            return Ok(None);
+        };
+        // A late renewal can resume the same writer without a new table.
+        // Never install a replica snapshot in place of its required replay.
+        let gate = self.0.write_gate();
+        let follow_after = match gate.after_suspension() {
+            AfterSuspension::Resumed => None,
+            AfterSuspension::Ended => Some(held.published_through()),
+            AfterSuspension::Suspended => return Err(gate.refusal(self.0.table_name()).into()),
         };
         Ok(Some(IngestLogHome {
             dir,
@@ -166,7 +171,7 @@ impl AcceleratedStore for CayenneStore {
             recovery_required: self.0.ingest_log_open().await?,
             checkpoint: cayenne::provider::INGEST_LOG_CHECKPOINT.to_string(),
             held: Arc::new(Held {
-                rows: held,
+                table: held,
                 writes: self.0.write_gate().clone(),
                 name: self.0.table_name().to_owned(),
             }),
@@ -395,7 +400,7 @@ fn staged_batch_outcome(
 /// A Cayenne dataset's held rows, as a stager holds and releases them.
 #[derive(Debug)]
 struct Held {
-    rows: Arc<cayenne::provider::HeldRows>,
+    table: Arc<cayenne::provider::TableHeldRows>,
     writes: cayenne::catalog::DataWriteGate,
     name: String,
 }
@@ -403,6 +408,9 @@ struct Held {
 #[deny(clippy::missing_trait_methods)]
 impl HeldRows for Held {
     fn ensure_writes_allowed(&self) -> Result<(), String> {
+        if let Some(error) = self.table.read_error() {
+            return Err(error);
+        }
         if self.writes.allows() {
             Ok(())
         } else {
@@ -411,19 +419,23 @@ impl HeldRows for Held {
     }
 
     fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
-        self.rows.hold(position, rows);
+        self.table.rows().hold(position, rows);
     }
 
     fn release_through(&self, position: u64) {
-        self.rows.release_through(position);
+        self.table.rows().release_through(position);
     }
 
     fn log_attached(&self) {
-        self.rows.log_attached();
+        self.table.rows().log_attached();
     }
 
-    fn set_read_error(&self, error: Option<String>) {
-        self.rows.set_read_error(error);
+    fn finish_inspection(&self, error: Option<String>) {
+        self.table.finish_inspection(error);
+    }
+
+    fn finish_replay(&self, error: Option<String>) {
+        self.table.finish_replay(error);
     }
 }
 

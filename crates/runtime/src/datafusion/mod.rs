@@ -2485,14 +2485,19 @@ impl DataFusion {
                     // The acceleration already holds this dataset's rows and the schema they
                     // were written under, so there is a table to build now. Register it,
                     // rather than leaving the stored rows unqueryable until the next write.
-                    let notifier = self
-                        .register_accelerated_table(
+                    // As for a preloaded table, keep the generation permit
+                    // across replay. The checkpoint, marker and held rows
+                    // must all refer to the provider we just installed.
+                    let (notifier, _permit) = self
+                        .register_accelerated_table_with_generation(
                             dataset,
                             source,
                             federated_read_table,
                             secrets,
                             bootstrap_status,
                             initial_partition_filters,
+                            None,
+                            None,
                         )
                         .await?;
                     // A sink has nothing to load from: its rows arrive by write, so being
@@ -4525,12 +4530,7 @@ impl DataFusion {
             .fail();
         }
         crate::otlp_staging::close_ingest_log(self, dataset_name).await;
-        if let Some(cache) = self.results_cache_provider() {
-            cache.set_external_writer(dataset_name, false);
-        }
-        if let Some(cache) = self.search_cache_provider() {
-            cache.set_external_writer(dataset_name, false);
-        }
+        self.fence_ingest_cache(dataset_name, false);
 
         let resolved = resolve_table_reference(dataset_name.clone());
         withdraw_write_access(
@@ -7307,6 +7307,21 @@ impl DataFusion {
         );
     }
 
+    /// Fence both hits and in-flight stores while the local table cannot
+    /// account for every acknowledged write. A replica stays fenced until
+    /// it becomes the writer and replays the log, or is deregistered.
+    pub(crate) fn fence_ingest_cache(&self, table: &TableReference, fenced: bool) {
+        if let Some(cache) = self.results_cache_provider() {
+            cache.set_external_writer(table, fenced);
+        }
+        if let Some(cache) = self.plans_cache_provider() {
+            cache.set_external_writer(table, fenced);
+        }
+        if let Some(cache) = self.search_cache_provider() {
+            cache.set_external_writer(table, fenced);
+        }
+    }
+
     pub fn results_cache_provider(&self) -> Option<Arc<QueryResultsCacheProvider>> {
         self.caching.results.clone()
     }
@@ -7491,6 +7506,11 @@ impl DataFusion {
                 .context(UnableToDrainChangesSnafu {
                     dataset_name: dataset.name.to_string(),
                 })?;
+        // A cache hit bypasses the provider's read check. Close that path
+        // before publishing the new table, under its generation permit.
+        if self.runtime_status.dataset_recovery_pending(&dataset.name) {
+            self.fence_ingest_cache(&dataset.name, true);
+        }
         // No await or fallible bookkeeping may separate publication from ownership.
         if let Err(error) =
             self.install_acceleration_providers(&dataset.name, table_provider, metadata_provider)

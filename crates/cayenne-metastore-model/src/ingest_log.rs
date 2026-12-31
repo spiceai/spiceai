@@ -62,6 +62,7 @@ pub struct State {
     // A separate reader can hold the position file while a writer tries to
     // reopen. Callback state survives retries inside that one open call.
     cursor_held: bool,
+    takeover_blocked: bool,
     replay_callbacks: Vec<usize>,
     sent: Option<(usize, usize)>,
     retry: Option<(usize, usize)>,
@@ -152,8 +153,10 @@ impl Model for Protocol {
             }
         } else {
             actions.push(Action::Open);
-            if matches!(self.mode, "cursor-lock" | "replay-before-claim")
-                && s.marked
+            if matches!(
+                self.mode,
+                "cursor-lock" | "replay-before-claim" | "inherit-ready"
+            ) && s.marked
                 && s.synced > s.checkpoint
             {
                 actions.push(if s.cursor_held {
@@ -222,8 +225,26 @@ impl Model for Protocol {
                 s.role = Role::Follower;
             }
             Action::Open => {
-                if matches!(self.mode, "cursor-lock" | "replay-before-claim") {
+                if matches!(
+                    self.mode,
+                    "cursor-lock" | "replay-before-claim" | "inherit-ready"
+                ) {
                     if s.cursor_held {
+                        // A live replica read its suffix before the writer
+                        // acknowledged another record and exited. Its old
+                        // view cannot stand in for replay on takeover.
+                        if s.following_from.is_some()
+                            && let Some(query) = &s.query
+                            && query.complete
+                            && query.through > s.checkpoint
+                            && query.through < s.synced
+                        {
+                            s.takeover_blocked = true;
+                            if self.mode == "inherit-ready" {
+                                s.role = Role::Follower;
+                                s.visible = query.through;
+                            }
+                        }
                         if self.mode == "replay-before-claim" {
                             s.replay_callbacks.extend(s.checkpoint + 1..=s.synced);
                         }
@@ -305,6 +326,7 @@ impl Model for Protocol {
                 s.reopened = false;
                 s.replayed = false;
                 s.replay_callbacks.clear();
+                s.takeover_blocked = false;
                 s.visible = 0;
                 s.role = if matches!(action, Action::Restart) && self.mode == "early-ready" {
                     Role::Writer
@@ -352,6 +374,18 @@ impl Model for Protocol {
             Property::always("checkpoint covers the exact log prefix", |_, s: &State| {
                 s.rows.iter().copied().eq(1..=s.checkpoint)
             }),
+            Property::sometimes(
+                "a blocked replica takes over and replays the full suffix after release",
+                |model, s: &State| {
+                    model.mode != "cursor-lock"
+                        || (s.takeover_blocked
+                            && !s.cursor_held
+                            && s.role == Role::Writer
+                            && s.replayed
+                            && s.visible == s.synced
+                            && s.replay_callbacks.last() == Some(&s.synced))
+                },
+            ),
             Property::always(
                 "an open delivers each replay record once",
                 |_, s: &State| s.replay_callbacks.windows(2).all(|pair| pair[0] < pair[1]),

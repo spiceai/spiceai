@@ -1,0 +1,123 @@
+name: otlp-ingest-wal-takeover
+duration: 21s
+description: >
+  A replica reads the first export before the writer acknowledges a second.
+  On takeover its old snapshot cannot answer queries until replay succeeds.
+sources:
+  state: { kind: files, shared: true }
+  disk: { kind: sqlite }
+matrix:
+  probe: [on_load, on_registration]
+variants:
+  writer:
+    env:
+      SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '4'
+      SPICE_TEST_STAGED_INGEST_HOOK: enabled
+      SPICE_TEST_STAGED_BATCH_PAUSE: 'before_publish:1:90'
+      SPICED_LOG: 'info,runtime::otlp_staging=debug'
+  live:
+    spicepod: { runtime: { ready_state: '${matrix.probe}' } }
+    env: { SPICE_TEST_CAYENNE_WRITER_LEASE_SECS: '4', SPICED_LOG: 'info,runtime::otlp_staging=debug' }
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-takeover
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching: { sql_results: { enabled: true } }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - start: {}
+    only: writer
+  - background: { id: held, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: held
+    only: writer
+  - assert-log: { contains: "Holding the commit of batch 1 of staged slice '[^']+' to dataset 'otel_logs' at before_publish" }
+    eventually: 5s
+    only: writer
+  - start: {}
+    only: live
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1']] }
+    only: live
+    eventually: 5s
+  - background: { id: last, otlp-logs: { exports: 1, records: 2 } }
+    only: writer
+  - stop-background: last
+    only: writer
+  - kill-spiced: {}
+    only: writer
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/hold-otlp-ingest-cursor.py start '${sources.state.path}'"
+    only: live
+  - assert-log: { contains: 'its ingest log could not be opened: .*is open as a log already' }
+    only: live
+    eventually: 15s
+  - http: { path: /v1/ready, method: GET }
+    expect: { status: 503 }
+    only: live
+  - http: { path: '/v1/ready?allow_unhealthy=true', method: GET }
+    expect: { status: 503 }
+    only: live
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect-error: 'acknowledged ingest log has not been recovered'
+    protocols: [flight]
+    only: live
+  - http: { path: /v1/sql, body: SELECT body FROM otel_logs ORDER BY body }
+    expect: { status: 503, body-contains: 'acknowledged ingest log has not been recovered' }
+    only: live
+  - http: { path: /v1/sql, body: SELECT count(*) FROM otel_logs }
+    expect: { status: 503, body-contains: 'acknowledged ingest log has not been recovered' }
+    only: live
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { Content-Type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"canary"}}]}]}]}'
+    expect: { status: 503 }
+    only: live
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/hold-otlp-ingest-cursor.py release '${sources.state.path}'"
+    only: live
+  - assert-log: { contains: "Replaying 2 acknowledged OpenTelemetry log exports of dataset 'otel_logs'" }
+    only: live
+    eventually: 15s
+  - wait-ready: { timeout: 10s }
+    only: live
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['writer/held/1/0'], ['writer/held/1/1'], ['writer/last/1/0'], ['writer/last/1/1']] }
+    only: live
+    protocols: [flight, http]
+    consistently: 8s
+  - query: SELECT count(*), count(DISTINCT body) FROM otel_logs
+    expect: { rows: [[4, 4]] }
+    only: live
+  - http: { path: /v1/sql, body: SELECT count(*) FROM otel_logs }
+    expect: { status: 200, body-contains: '"count(*)":4' }
+    only: live
+  - http: { path: /v1/sql, body: SELECT count(*) FROM otel_logs }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"count(*)":4' }
+    only: live
+    eventually: 5s
+  - background: { id: resumed, otlp-logs: { exports: 1, records: 1 } }
+    only: live
+  - stop-background: resumed
+    only: live
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['live/resumed/1/0'], ['writer/held/1/0'], ['writer/held/1/1'], ['writer/last/1/0'], ['writer/last/1/1']] }
+    only: live
+    protocols: [flight, http]
+  - http: { path: /v1/sql, body: SELECT count(*) FROM otel_logs }
+    expect: { status: 200, body-contains: '"count(*)":5' }
+    only: live

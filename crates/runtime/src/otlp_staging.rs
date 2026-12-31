@@ -464,28 +464,27 @@ pub(crate) async fn replay_ingest_log(
         .await
         .map_err(|error| error.to_string())?;
     let Some(store) = crate::otlp_datasets::connector_store(&provider) else {
+        df.fence_ingest_cache(table, false);
         return Ok(());
     };
     if !stages(df, table).await {
+        df.fence_ingest_cache(table, false);
         return Ok(());
     }
     // The table is new: a log that an export opened while the table before it was going
     // away is closed, and opened for this one.
     close_ingest_log(df, table).await;
     let name = staged_name(table);
-    if let Some(home) = staged_ingest::ingest_log(df, &name, store.signal).await?
+    let home = staged_ingest::ingest_log(df, &name, store.signal)
+        .await?
+        .map(|(_, home)| home);
+    if let Some(home) = &home
         && let Some(after) = home.follow_after
     {
-        if let Some(cache) = df.results_cache_provider() {
-            cache.set_external_writer(table, true);
-        }
-        if let Some(cache) = df.search_cache_provider() {
-            cache.set_external_writer(table, true);
-        }
         let held = Arc::clone(&home.held);
-        ingest_log::read_replica(home, after, name.clone()).await?;
+        ingest_log::read_replica(home.clone(), after, name.clone()).await?;
         staged_ingest::forget_cached_reads(df, &name).await;
-        held.set_read_error(None);
+        held.finish_inspection(None);
         return Ok(());
     }
     let attached = stager(df, table, store.signal)
@@ -494,6 +493,12 @@ pub(crate) async fn replay_ingest_log(
     if let Some(error) = attached.as_ref().and_then(|log| log.unreadable()) {
         return Err(error.to_string());
     }
+    // Recheck the provider registration started with. A concurrent reopen
+    // can attach the stager to another table of the same dataset.
+    if let Some(home) = home {
+        home.held.ensure_writes_allowed()?;
+    }
+    df.fence_ingest_cache(table, false);
     Ok(())
 }
 
@@ -897,6 +902,14 @@ pub(crate) async fn store_export(
             // Keep the admission permit until this whole export commits.
             batches = whole;
         }
+    }
+    // A stager may remember that a follower had no local writer log.
+    // That observation cannot admit a new staged export while the
+    // replacement table is still replaying its acknowledged exports.
+    if df.runtime_status().dataset_recovery_pending(table) {
+        return Err(not_stored(
+            runtime_datafusion::error::unrecovered_ingest_log_message(&dataset),
+        ));
     }
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();

@@ -18,8 +18,8 @@ ready = root / "cursor-lock-ready"
 release = root / "cursor-lock-release"
 
 
-def until(predicate, description):
-    deadline = time.monotonic() + 10
+def until(predicate, description, timeout=10):
+    deadline = time.monotonic() + timeout
     while not predicate():
         if time.monotonic() >= deadline:
             raise SystemExit(f"timed out waiting for {description}")
@@ -41,7 +41,8 @@ elif mode == "hold":
     with (wal / "SNAPSHOT").open("rb") as cursor:
         fcntl.flock(cursor, fcntl.LOCK_SH)
         ready.touch()
-        until(release.exists, "release signal")
+        # Takeover can span a lease expiry and multiple writer open attempts.
+        until(release.exists, "release signal", timeout=60)
 elif mode == "wait-failed-claim":
     def writer_has_directory():
         with (wal / "LOCK").open("rb") as lock:

@@ -1292,10 +1292,15 @@ dataset until repair. The recovery reader may identify intact rows on either
 side of the gap for replay, but no query may present that incomplete set as a
 full answer. A table whose committed head says its log may hold acknowledged
 exports refuses queries from registration until the log has been inspected
-and every readable export has been installed. The read gate records its
-recovery check and error under one lock, so a replacement table cannot
-observe an unchecked state between updates. An open failure leaves that
-refusal in place. The live read-only owner publishes a cursor so replicas name the
+and every readable export has been installed. Each installed table has its
+own recovery check, shared with its write handle. A replica's earlier
+snapshot cannot satisfy the check for a new writer. A failed open keeps
+both reads and readiness blocked through registration retries. Only the
+exclusive log owner publishes a corruption error shared by all tables
+for the directory. A successful replica inspection after a repair can
+retire the specific error present when the table opened. It cannot
+clear a later failure, even one with an identical message. A failed replica inspection blocks that
+replica independently. The live read-only owner publishes a cursor so replicas name the
 same unreadable record instead of treating the absent writer as a torn cursor.
 An unsupported segment format requires an intact header checksum for that
 format. When the version field and checksum are damaged, recovery reads the
@@ -1442,6 +1447,8 @@ attempted after the stop are refused without entering the writer channel.
 The writer and follower model does not explore tail adoption. Its
 cursor-lock case holds a reader's shared position-file lock across a writer's
 failed reopen and retry. No replay callback may escape the failed owner claim.
+The `inherit-ready` control lets a blocked takeover serve the old replica
+snapshot, omitting a later acknowledgement.
 Delivering callbacks before the claim duplicates a record in the
 `replay-before-claim` control. Segment filename parsing and media damage are
 checked by real-file and engine tests. The recovery model abstracts the
@@ -1463,7 +1470,7 @@ last record's segment after a crash and checks that the preserved cursor
 refuses the shortened log; controls show that ignoring the cursor or
 acknowledging before publishing it violates this requirement.
 
-Model: `ingest-log-design-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`, `ingest-log-recovery-design-2-exhaust`, `ingest-log-recovery-refuse-read-2-exhaust`, `ingest-log-recovery-no-prefix-hash-2-exhaust`, `ingest-log-recovery-unbounded-adoption-2-exhaust`, `ingest-log-recovery-unbound-identity-2-exhaust`, `ingest-log-recovery-forget-release-2-exhaust`, `ingest-log-recovery-definite-error-2-exhaust`, `ingest-log-recovery-no-clear-marker-2-exhaust`, `ingest-log-recovery-forget-recovered-witness-2-exhaust`, `ingest-log-recovery-verify-released-prefix-2-exhaust`.
+Model: `ingest-log-design-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-inherit-ready-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`, `ingest-log-recovery-design-2-exhaust`, `ingest-log-recovery-refuse-read-2-exhaust`, `ingest-log-recovery-no-prefix-hash-2-exhaust`, `ingest-log-recovery-unbounded-adoption-2-exhaust`, `ingest-log-recovery-unbound-identity-2-exhaust`, `ingest-log-recovery-forget-release-2-exhaust`, `ingest-log-recovery-definite-error-2-exhaust`, `ingest-log-recovery-no-clear-marker-2-exhaust`, `ingest-log-recovery-forget-recovered-witness-2-exhaust`, `ingest-log-recovery-verify-released-prefix-2-exhaust`.
 Additional recovery control: `ingest-log-recovery-recopy-adopted-2-exhaust`.
 
 ## Data files

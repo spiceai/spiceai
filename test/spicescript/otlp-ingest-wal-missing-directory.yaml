@@ -69,6 +69,10 @@ steps:
     only: writer
   - start: { ready: false }
     only: writer
+  # The HTTP listener can start before the dataset has even registered.
+  - assert-log: { contains: 'its ingest log could not be (opened|read): .*required ingest log has no segment' }
+    only: writer
+    eventually: 15s
   - query: SELECT count(*) FROM otel_logs
     expect-error: 'required ingest log has no segment'
     only: writer

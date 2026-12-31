@@ -169,7 +169,7 @@ pub use compaction::{
 };
 pub use context::CayenneContext;
 pub use hand_over::WritePermit;
-pub use held_rows::{HeldRows, INGEST_LOG_CHECKPOINT};
+pub use held_rows::{HeldRows, INGEST_LOG_CHECKPOINT, TableHeldRows};
 pub use inline_flush::{InlineFlushHold, InlineFlushStep};
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{

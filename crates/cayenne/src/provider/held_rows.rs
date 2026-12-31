@@ -84,12 +84,6 @@ struct State {
     rows: usize,
 }
 
-#[derive(Debug, Default)]
-struct ReadState {
-    checked: bool,
-    error: Option<String>,
-}
-
 /// The rows a dataset's stager acknowledged and its tables have not published.
 #[derive(Debug)]
 pub struct HeldRows {
@@ -101,7 +95,7 @@ pub struct HeldRows {
     logged: AtomicBool,
     /// A damaged acknowledged record makes every table of this dataset
     /// refuse a query until the log is repaired or explicitly discarded.
-    read_state: parking_lot::RwLock<ReadState>,
+    read_error: parking_lot::RwLock<Option<Arc<str>>>,
     /// Counted with the table's rows in memory, in the pool that counts them.
     memory: MemoryReservation,
 }
@@ -113,7 +107,7 @@ impl HeldRows {
             state: parking_lot::RwLock::new(State::default()),
             released: tokio::sync::watch::Sender::new(0),
             logged: AtomicBool::new(false),
-            read_state: parking_lot::RwLock::new(ReadState::default()),
+            read_error: parking_lot::RwLock::default(),
             memory,
         }
     }
@@ -181,32 +175,6 @@ impl HeldRows {
     /// The dataset's ingest log is open: its stager acknowledges writes there from now on.
     pub fn log_attached(&self) {
         self.logged.store(true, Ordering::Release);
-    }
-
-    /// Set or clear the query refusal shared by every table of this dataset.
-    pub fn set_read_error(&self, error: Option<String>) {
-        let mut state = self.read_state.write();
-        state.checked = error.is_none();
-        state.error = error;
-    }
-
-    /// Close reads until replay checks the log. A replacement provider cannot
-    /// re-arm a log whose rows this process already installed.
-    pub(crate) fn arm_recovery(&self, error: String) {
-        let mut state = self.read_state.write();
-        if !state.checked && state.error.is_none() {
-            state.error = Some(error);
-        }
-    }
-
-    /// The query refusal while an acknowledged ingest-log record is unreadable.
-    pub(crate) fn read_error(&self) -> Option<String> {
-        self.read_state.read().error.clone()
-    }
-
-    /// Whether a recorded log must be checked before this instance serves rows.
-    pub fn recovery_required(&self) -> bool {
-        self.read_state.read().error.is_some()
     }
 
     /// How long the oldest held write has waited for its commit: zero while none is held, and
@@ -359,8 +327,14 @@ impl HeldCovered {
 
 /// One table's side of its dataset's held rows: which of them its scans read from the table.
 #[derive(Debug)]
-pub(crate) struct TableHeldRows {
+pub struct TableHeldRows {
     rows: Arc<HeldRows>,
+    /// A previous table's replica snapshot may cover only a prefix of the
+    /// exports this table must replay after acquiring the writer lease.
+    refusal: parking_lot::RwLock<Option<String>>,
+    /// A successful inspection can establish that an earlier failure was
+    /// repaired, but cannot cover a failure concurrent with the inspection.
+    prior_error: Option<Arc<str>>,
     published: parking_lot::RwLock<Published>,
     /// The position of the last write that was held when a retention pass was put off, which
     /// the next pass waits for; 0 when no pass is put off.
@@ -370,10 +344,13 @@ pub(crate) struct TableHeldRows {
 impl TableHeldRows {
     /// For a table opened on a dataset that has committed its log's writes through
     /// `committed`.
-    pub(crate) fn new(rows: Arc<HeldRows>, committed: u64) -> Self {
+    pub(crate) fn new(rows: Arc<HeldRows>, committed: u64, refusal: Option<String>) -> Self {
         rows.release_through(committed);
+        let prior_error = rows.read_error.read().clone();
         Self {
             rows,
+            prior_error,
+            refusal: parking_lot::RwLock::new(refusal),
             published: parking_lot::RwLock::new(Published {
                 through: committed,
                 committing: Vec::new(),
@@ -382,12 +359,53 @@ impl TableHeldRows {
         }
     }
 
+    /// A failed replica inspection only closes this table. A complete
+    /// snapshot can observe a repair by another process. Compare by
+    /// identity: a new failure can have exactly the same message.
+    pub fn finish_inspection(&self, error: Option<String>) {
+        if error.is_none()
+            && let Some(prior) = &self.prior_error
+        {
+            let mut shared = self.rows.read_error.write();
+            if shared
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, prior))
+            {
+                *shared = None;
+            }
+        }
+        *self.refusal.write() = error;
+    }
+
+    /// Publish the result of replay while holding the exclusive log lock.
+    /// Only its owner can establish a dataset-wide refusal. Take
+    /// the shared lock first here and in [`Self::read_error`].
+    pub fn finish_replay(&self, error: Option<String>) {
+        let mut shared = self.rows.read_error.write();
+        *shared = error.map(Arc::from);
+        *self.refusal.write() = None;
+    }
+
+    /// Queries and writes need both a readable log and this table's replay.
+    #[must_use]
+    pub fn read_error(&self) -> Option<String> {
+        self.rows
+            .read_error
+            .read()
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| self.refusal.read().clone())
+    }
+
     /// The prefix already represented by this table's listing at open.
-    pub(crate) fn published_through(&self) -> u64 {
+    #[must_use]
+    pub fn published_through(&self) -> u64 {
         self.published.read().through
     }
 
-    pub(crate) fn rows(&self) -> &Arc<HeldRows> {
+    /// The acknowledged writes shared by all providers of this dataset.
+    #[must_use]
+    pub fn rows(&self) -> &Arc<HeldRows> {
         &self.rows
     }
 
@@ -533,9 +551,40 @@ mod tests {
     }
 
     #[test]
+    fn replay_belongs_to_the_open_table_and_cannot_clear_newer_damage() {
+        let pool = pool();
+        let shared = held_in(&pool);
+        let replica = TableHeldRows::new(Arc::clone(&shared), 0, None);
+        let writer = TableHeldRows::new(shared, 0, Some("pending".into()));
+        replica.finish_inspection(None);
+        assert_eq!(writer.read_error().as_deref(), Some("pending"));
+        replica.finish_inspection(Some("busy".into()));
+        writer.finish_replay(None);
+        assert_eq!(writer.read_error(), None);
+        assert_eq!(replica.read_error().as_deref(), Some("busy"));
+        writer.finish_replay(Some("damaged".into()));
+        replica.finish_inspection(None);
+        assert_eq!(replica.read_error().as_deref(), Some("damaged"));
+        assert_eq!(writer.read_error().as_deref(), Some("damaged"));
+        let inspecting =
+            || TableHeldRows::new(Arc::clone(writer.rows()), 0, Some("pending".into()));
+        let stale = inspecting();
+        writer.finish_replay(Some("damaged".into()));
+        stale.finish_inspection(None);
+        assert_eq!(stale.read_error().as_deref(), Some("damaged"));
+        let repaired = inspecting();
+        repaired.finish_inspection(None);
+        assert_eq!(repaired.read_error(), None);
+        writer.finish_replay(None);
+        replica.finish_inspection(Some("busy".into()));
+        assert_eq!(writer.read_error(), None);
+        assert_eq!(replica.read_error().as_deref(), Some("busy"));
+    }
+
+    #[test]
     fn a_view_covers_what_is_published_and_the_committing_batches_it_lists() {
         let pool = pool();
-        let table = TableHeldRows::new(held_in(&pool), 1);
+        let table = TableHeldRows::new(held_in(&pool), 1, None);
         for position in 1..=7 {
             table.rows().hold(position, rows(&[0]));
         }
@@ -627,7 +676,7 @@ mod tests {
         );
         assert_eq!(positions(&HeldRows::of(other.path(), memory)), Vec::new());
         // A table that opens on what the dataset committed releases it for every table.
-        let reopened = TableHeldRows::new(HeldRows::of(dir.path(), memory), 1);
+        let reopened = TableHeldRows::new(HeldRows::of(dir.path(), memory), 1, None);
         assert_eq!(positions(reopened.rows()), vec![(2, 1)]);
         assert_eq!(positions(&stager), vec![(2, 1)]);
         // Once no table and no stager of the dataset has them, the directory starts again.

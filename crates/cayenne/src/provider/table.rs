@@ -12100,16 +12100,13 @@ impl CayenneTableProvider {
         // Registration exposes the table before the runtime can replay its
         // ingest log. Keep every query closed until that replay has either
         // installed all acknowledged rows or proved there are none.
-        if may_hold_exports {
-            rows.arm_recovery(runtime_datafusion::error::unrecovered_ingest_log_message(
-                self.table_name(),
-            ));
-        }
+        let refusal = may_hold_exports
+            .then(|| runtime_datafusion::error::unrecovered_ingest_log_message(self.table_name()));
         // Set once: a table opens once.
         let _ = self
             .held_rows
             .set(Some(Arc::new(super::held_rows::TableHeldRows::new(
-                rows, committed,
+                rows, committed, refusal,
             ))));
         Ok(())
     }
@@ -50846,7 +50843,7 @@ impl CayenneTableProvider {
     ///
     /// The refusal, as an execution error, when this table may not write now.
     pub fn ensure_writes_allowed(&self) -> datafusion_common::Result<()> {
-        if let Some(error) = self.held_rows().and_then(|held| held.rows().read_error()) {
+        if let Some(error) = self.held_rows().and_then(|held| held.read_error()) {
             return Err(DataFusionError::External(
                 runtime_datafusion::error::SpiceExternalError::ingest_log_unreadable(error),
             ));
@@ -69803,7 +69800,7 @@ impl CayenneTableProvider {
         state: &dyn Session,
         filters: &[Expr],
     ) -> datafusion_common::Result<QueryInput> {
-        if let Some(error) = self.held_rows().and_then(|held| held.rows().read_error()) {
+        if let Some(error) = self.held_rows().and_then(|held| held.read_error()) {
             return Err(DataFusionError::External(
                 runtime_datafusion::error::SpiceExternalError::ingest_log_unreadable(error),
             ));

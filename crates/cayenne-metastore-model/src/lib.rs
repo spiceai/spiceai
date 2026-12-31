@@ -2513,6 +2513,14 @@ pub fn runs() -> Vec<Run> {
             failure: "an intact copied export is not discarded by a second kept copy",
         },
         Run {
+            name: "ingest-log-inherit-ready-2-exhaust",
+            family: "ingest-log",
+            mode: "inherit-ready",
+            bound: 2,
+            seed: None,
+            failure: "ready reads include acknowledged records",
+        },
+        Run {
             name: "ingest-log-replay-before-claim-2-exhaust",
             family: "ingest-log",
             mode: "replay-before-claim",

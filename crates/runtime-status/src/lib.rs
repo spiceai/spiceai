@@ -888,8 +888,8 @@ impl RuntimeStatus {
     ///
     /// This function returns `true` if all components that have ever been registered
     /// have reached the `Ready` state at least once.
-    /// Once this state is reached, it will continue to return `true` regardless of the
-    /// current state of any component.
+    /// A later failure does not revoke readiness, but installing a replacement
+    /// dataset that owes replay suspends it until recovery completes.
     ///
     /// This is intentionally conservative - in the accelerated datasets case, we can
     /// continue to serve data from the acceleration layer even if the source dataset
@@ -898,6 +898,7 @@ impl RuntimeStatus {
     /// Returns `false` if:
     /// - No components have been registered yet.
     /// - There are one or more registered components that have never been in the `Ready` state.
+    /// - A newly installed dataset still has to recover its acknowledged writes.
     /// - The runtime is in the process of shutting down.
     #[must_use]
     pub fn is_ready(&self) -> bool {
@@ -913,8 +914,9 @@ impl RuntimeStatus {
     /// in that unhealthy bucket until its first `Ready`, including while a retry
     /// puts it in `Refreshing` or `Initializing`. A component still on its first
     /// load (`Initializing`, or `Refreshing` before any failure) still blocks.
-    /// Under `OnRegistration` this is the same as [`Self::is_ready`], which
-    /// already treats `Error` as ready-enough.
+    /// Under `OnRegistration`, an incomplete takeover can be tolerated only
+    /// when another dataset is available. An ordinary load error already
+    /// counts as ready enough in this mode.
     ///
     /// One guard: under `OnLoad`, when the Spicepod has at least one (non-disabled)
     /// dataset and every dataset is unhealthy in this sense (`Error`, or retrying
@@ -949,13 +951,15 @@ impl RuntimeStatus {
 
         // Warmup (and similar) holds Ready until release; `/v1/ready` must stay
         // false for both OnLoad and OnRegistration while that hold is active.
-        let hold_active = self
+        let hold = self
             .dataset_ready_hold
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .warmup
-            .is_some();
-        if hold_active {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A predecessor's Ready cannot cover an incomplete takeover. Keep
+        // the opt-in probe available for other, healthy datasets.
+        if hold.warmup.is_some()
+            || (unhealthy == UnhealthyComponents::Block && !hold.recovering.is_empty())
+        {
             return false;
         }
 
@@ -971,6 +975,27 @@ impl RuntimeStatus {
 
         if statuses.is_empty() {
             return false; // No components registered yet
+        }
+
+        // The runtime's own metrics and task history stay Ready during
+        // takeover. Only a different, serving dataset can make the opt-in
+        // probe useful while this instance owes replay.
+        if !hold.recovering.is_empty()
+            && !statuses.iter().any(|(key, state)| {
+                key.starts_with("dataset:")
+                    && state.status == ComponentStatus::Ready
+                    && state.table.as_ref().is_some_and(|table| {
+                        !matches!(
+                            (table.catalog(), table.schema()),
+                            (
+                                None | Some("spice"),
+                                Some("runtime" | "metadata" | "eval" | "scp")
+                            )
+                        ) && !hold.recovering.contains_key(table)
+                    })
+            })
+        {
+            return false;
         }
 
         match ready_state {
@@ -2303,6 +2328,44 @@ mod tests {
             status.get_dataset_status(&logs),
             Some(ComponentStatus::Ready)
         );
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn takeover_cannot_inherit_the_previous_tables_readiness() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        for table in ["metrics", "task_history"] {
+            status.update_dataset(
+                &TableReference::partial("runtime", table),
+                ComponentStatus::Ready,
+            );
+        }
+        status.update_view(&TableReference::bare("report"), ComponentStatus::Ready);
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        assert!(status.is_ready());
+        let old = status.begin_dataset_recovery(&logs);
+        let current = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        old.finish();
+        assert!(!status.is_ready());
+        assert!(!status.is_ready_allowing_unhealthy());
+        status.set_ready_state(RuntimeReadyState::OnRegistration);
+        assert!(!status.is_ready());
+        assert!(!status.is_ready_allowing_unhealthy());
+        let peer = TableReference::bare("healthy");
+        for state in [ComponentStatus::Initializing, ComponentStatus::Refreshing] {
+            status.update_dataset(&peer, state);
+            assert!(!status.is_ready_allowing_unhealthy());
+        }
+        status.update_dataset(&peer, ComponentStatus::Ready);
+        assert!(status.is_ready_allowing_unhealthy());
+        assert!(!status.is_ready());
+        drop(current);
+        assert!(!status.is_ready());
+        let retry = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, ComponentStatus::Ready);
+        retry.finish();
         assert!(status.is_ready());
     }
 

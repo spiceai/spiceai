@@ -12684,6 +12684,7 @@ async fn held_rows_remain_readable_while_the_writer_gate_is_suspended() {
     let provider = &disk.provider;
     insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
     let (_, held) = provider.ingest_log().expect("local log");
+    let held = held.rows();
     held.hold(1, held_write(&[2, 3]));
     let gate = provider.write_gate();
     assert!(gate.suspend());
@@ -12715,6 +12716,7 @@ async fn acknowledged_rows_are_read_once_before_and_after_their_batch_commits() 
     let (dir, held) = provider
         .ingest_log()
         .expect("a table that writes a dataset in a local directory keeps an ingest log");
+    let held = held.rows();
     assert_eq!(
         dir,
         disk.data
@@ -12814,7 +12816,7 @@ async fn acknowledged_rows_are_read_once_before_and_after_their_batch_commits() 
         .ingest_log()
         .expect("the reopened table keeps the log");
     assert!(
-        Arc::ptr_eq(&held, &shared),
+        Arc::ptr_eq(held, shared.rows()),
         "the tables of a dataset read the same held rows"
     );
     assert_eq!(
@@ -12877,6 +12879,7 @@ async fn a_count_reads_the_acknowledged_rows_the_statistics_do_not_hold() {
     let (_, held) = provider
         .ingest_log()
         .expect("the table keeps an ingest log");
+    let held = held.rows();
     held.hold(1, held_write(&[10, 11, 12]));
     assert!(
         !matches!(row_count(), Precision::Exact(_)),
@@ -12921,6 +12924,7 @@ async fn a_delete_waits_for_the_rows_acknowledged_before_it() {
     let (_, held) = provider
         .ingest_log()
         .expect("the table keeps an ingest log");
+    let held = held.rows();
     held.hold(1, held_write(&[101, 2]));
     let batch = holding(
         stage_as(provider, &[101, 2], "a", 1).await,
@@ -12999,6 +13003,7 @@ async fn a_retention_pass_runs_once_the_rows_acknowledged_before_it_are_committe
     let (_, held) = provider
         .ingest_log()
         .expect("the table keeps an ingest log");
+    let held = held.rows();
     held.hold(1, held_write(&[101, 2]));
     let first = holding(
         stage_as(provider, &[101, 2], "a", 1).await,
@@ -13092,6 +13097,7 @@ async fn a_scan_is_refused_when_held_rows_were_released_past_what_the_table_publ
     let (_, held) = provider
         .ingest_log()
         .expect("the table keeps an ingest log");
+    let held = held.rows();
     held.hold(1, held_write(&[10]));
     assert_eq!(
         collect_id_value_pairs(&ctx, provider, NAME).await,
@@ -13199,7 +13205,7 @@ async fn the_dataset_head_lists_the_ingest_log_while_it_may_hold_writes() {
         "a table opened again keeps what the dataset recorded"
     );
     let held = reopened.held_rows().expect("reopened table tracks the log");
-    let refusal = held.rows().read_error().expect("recovery gates reads");
+    let refusal = held.read_error().expect("recovery gates reads");
     assert!(refusal.contains("has not been recovered"), "{refusal}");
     let third = id_value_batch(schema(), &[3], &[30]);
     let plan = MemorySourceConfig::try_new_exec(&[vec![third.clone()]], third.schema(), None)
@@ -13224,7 +13230,7 @@ async fn the_dataset_head_lists_the_ingest_log_while_it_may_hold_writes() {
             .is_empty(),
         "the recorded log holds no acknowledged exports"
     );
-    held.rows().set_read_error(None);
+    held.finish_replay(None);
     insert_batch(&reopened, third).await;
     assert_eq!(listed_head_features(&disk).await, vec!["ingest-log"]);
     assert!(reopened.ingest_log_open().await.expect("read the head"));
@@ -13452,13 +13458,17 @@ mod text_runs {
         table
             .writer
             .held_rows
-            .set(Some(Arc::new(TableHeldRows::new(Arc::clone(&rows), 0))))
+            .set(Some(Arc::new(TableHeldRows::new(
+                Arc::clone(&rows),
+                0,
+                None,
+            ))))
             .expect("attach the log to the indexed fixture");
         let staged = table.stage(&[(1, "red apple")], "s", 1).await;
         table.commit(&staged).await.expect("commit");
         assert_eq!(table.matching(&ctx, "red").await, vec![1]);
 
-        let _other = TableHeldRows::new(rows, 1);
+        let _other = TableHeldRows::new(rows, 1, None);
         let matches = table
             .writer
             .local_text_match("red")

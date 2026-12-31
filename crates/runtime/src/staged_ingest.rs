@@ -974,9 +974,15 @@ pub(crate) async fn ingest_log(
     df: &DataFusion,
     dataset: &str,
     signal: OtlpSignal,
-) -> std::result::Result<Option<IngestLogHome>, String> {
+) -> std::result::Result<Option<(Arc<dyn AcceleratedStore>, IngestLogHome)>, String> {
     match staging_store(df, dataset, Some(signal)).await {
-        Ok(store) => store.ingest_log().await.map_err(|error| error.to_string()),
+        Ok(store) => {
+            let home = store
+                .ingest_log()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(home.map(|home| (store, home)))
+        }
         Err(StoreLookup::Unsupported(_)) => Ok(None),
         Err(StoreLookup::NotLoaded(cause) | StoreLookup::Replaced(cause)) => Err(cause),
     }
@@ -1028,6 +1034,15 @@ pub(crate) async fn staged_checkpoint(
             | StoreLookup::Replaced(cause),
         ) => return Err(cause),
     };
+    store_checkpoint(store.as_ref(), name).await
+}
+
+/// Read the checkpoint on the same store that supplied the ingest log.
+/// A second lookup by name could follow a concurrent dataset replacement.
+pub(crate) async fn store_checkpoint(
+    store: &dyn AcceleratedStore,
+    name: &str,
+) -> std::result::Result<u64, String> {
     let positions = store
         .staged_checkpoints()
         .await

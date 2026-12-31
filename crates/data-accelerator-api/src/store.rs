@@ -188,9 +188,13 @@ pub trait HeldRows: std::fmt::Debug + Send + Sync {
     /// the dataset reports how long the oldest held write has waited for its commit.
     fn log_attached(&self);
 
-    /// Refuse reads while an acknowledged ingest-log record is unreadable.
-    /// Clearing this after repair lets all tables sharing the dataset read again.
-    fn set_read_error(&self, error: Option<String>);
+    /// Complete a replica inspection or report an unsuccessful writer
+    /// open. A failure here affects only the provider being installed.
+    fn finish_inspection(&self, error: Option<String>);
+
+    /// Publish the result of replay while holding the exclusive log lock.
+    /// Damage found by the writer prevents every provider serving partial rows.
+    fn finish_replay(&self, error: Option<String>);
 }
 
 /// The part of a source that a staged batch holds

@@ -218,7 +218,7 @@ use snafu::ensure;
 
 use super::column_stats::ColumnStatsAccumulator;
 use super::delta_encoding::WritePolicy;
-use super::held_rows::{HeldRows, INGEST_LOG_CHECKPOINT};
+use super::held_rows::{INGEST_LOG_CHECKPOINT, TableHeldRows};
 use super::table::{
     CayenneTableProvider, EncodeFanOut, RecordedInlineAppend, record_cayenne_write_phase,
 };
@@ -4502,36 +4502,12 @@ impl CayenneTableProvider {
         Some(folder.join(INGEST_LOG_DIR))
     }
 
-    /// The dataset's ingest write-ahead log, on the instance that writes the
-    /// dataset: its directory, and where the rows of the writes acknowledged
-    /// from it are held for queries until they commit. A stager appends a
-    /// write to the log and holds its rows by its position there before it
-    /// answers it, then commits it in a staged batch whose checkpoint
-    /// ([`StagedCheckpoint`], named [`INGEST_LOG_CHECKPOINT`]) covers that
-    /// position.
+    /// The dataset's local ingest log and this table's view of its rows.
+    /// The caller decides from a single observation of the write gate
+    /// whether it may open the log or only inspect a follower snapshot.
     #[must_use]
-    pub fn ingest_log(&self) -> Option<(std::path::PathBuf, Arc<HeldRows>)> {
-        if !self.writes_dataset() {
-            return None;
-        }
-        let held = self.held_rows()?;
-        Some((self.ingest_log_place()?, Arc::clone(held.rows())))
-    }
-
-    /// The log a follower may inspect after the previous writer exits,
-    /// and the committed prefix of this table, before the follower takes
-    /// over the lease. Inspection never authorizes appends or cleanup.
-    #[must_use]
-    pub fn followed_ingest_log(&self) -> Option<(std::path::PathBuf, Arc<HeldRows>, u64)> {
-        if self.writes_dataset() {
-            return None;
-        }
-        let held = self.held_rows()?;
-        Some((
-            self.ingest_log_place()?,
-            Arc::clone(held.rows()),
-            held.published_through(),
-        ))
+    pub fn ingest_log(&self) -> Option<(std::path::PathBuf, Arc<TableHeldRows>)> {
+        Some((self.ingest_log_place()?, Arc::clone(self.held_rows()?)))
     }
 
     /// Record in the dataset's location whether its ingest log may hold writes the dataset has
