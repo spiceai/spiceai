@@ -1122,10 +1122,11 @@ async fn served(table: &AcceleratedTable) -> Vec<i64> {
         .collect()
 }
 
-/// Rows a client writes are not the source's: the table answers with them, and
-/// replicas still wait for the load itself.
+/// Rows a client writes are not the source's. Written to the acceleration alone, they
+/// leave the table not ready. Written to the source too, they are served, and replicas
+/// still wait for the load itself.
 #[tokio::test(start_paused = true)]
-async fn a_direct_write_is_served_and_not_recorded_as_the_initial_load() {
+async fn a_direct_write_is_not_recorded_as_the_initial_load() {
     let (_writes, writes) = tokio::sync::watch::channel(true);
     let (table, initial_load) = writer_table(1, writes).await;
     assert!(!table.refresher().initial_load_completed());
@@ -1141,14 +1142,16 @@ async fn a_direct_write_is_served_and_not_recorded_as_the_initial_load() {
     assert_eq!(initial_load.recorded().as_deref(), Some("loaded"));
 }
 
-/// The writes to a dataset with no source are its load.
+/// A dataset with nothing to load is recorded as loaded from its registration on, so
+/// a replica serves it before anything is written.
 #[tokio::test(start_paused = true)]
-async fn a_write_to_a_dataset_with_no_source_is_recorded() {
+async fn a_dataset_with_nothing_to_load_is_recorded_before_any_write() {
     let (_writes, writes) = tokio::sync::watch::channel(true);
     let (mut builder, initial_load) = writer_table_builder(1, writes);
     builder.source_reads_no_rows();
+    builder.initial_load_complete(true);
     let table = builder.build().await.expect("table");
-    assert_eq!(write_directly(&table).await, 1);
+    assert_eq!(served(&table).await, Vec::<i64>::new());
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(initial_load.recorded().as_deref(), Some("loaded"));
 }
@@ -1159,6 +1162,7 @@ async fn a_table_that_closes_after_only_a_direct_write_records_nothing() {
     let (_writes, writes) = tokio::sync::watch::channel(true);
     let (table, initial_load) = writer_table(1, writes).await;
     assert_eq!(write_directly(&table).await, 1);
+    table.refresher().set_written_directly();
     let closing = tokio::time::Instant::now();
     table.drain_changes().await.expect("the table closes");
     assert_eq!(closing.elapsed(), Duration::ZERO);
