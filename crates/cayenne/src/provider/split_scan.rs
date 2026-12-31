@@ -130,6 +130,15 @@ pub fn split_scan(
     plan: &Arc<dyn ExecutionPlan>,
     over: &SplitOver<'_>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    split_beneath(plan, None, over)
+}
+
+/// [`split_scan`] for a `plan` that `scan` is above, if any is.
+fn split_beneath(
+    plan: &Arc<dyn ExecutionPlan>,
+    scan: Option<&CayenneAccelerationExec>,
+    over: &SplitOver<'_>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let cached = plan.downcast_ref::<CayenneFileAggregateExec>();
     let plan = cached.map_or(plan, CayenneFileAggregateExec::input);
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>()
@@ -139,7 +148,7 @@ pub fn split_scan(
         return Ok(Some(split));
     }
     if let Some(sort) = plan.downcast_ref::<SortExec>()
-        && let Some(split) = split_top_k(plan, sort, over)?
+        && let Some(split) = split_top_k(plan, sort, scan, over)?
     {
         return Ok(Some(split));
     }
@@ -149,7 +158,8 @@ pub fn split_scan(
     let [input] = plan.children()[..] else {
         return Ok(None);
     };
-    split_scan(input, over)?
+    let scan = plan.downcast_ref::<CayenneAccelerationExec>().or(scan);
+    split_beneath(input, scan, over)?
         .map(|input| over_input(plan, input))
         .transpose()
 }
@@ -179,6 +189,8 @@ fn combines_states(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<GlobalLimitExec>()
         || plan.is::<LocalLimitExec>()
         || plan.is::<CooperativeExec>()
+        || plan.is::<SchemaCastScanExec>()
+        || plan.is::<CayenneAccelerationExec>()
 }
 
 fn split_aggregate(
@@ -222,16 +234,18 @@ fn split_aggregate(
 }
 
 /// `sort`, over what the same top-K keeps of each server's files and the rows in
-/// memory.
+/// memory. The optimizer moves a top-K beneath the node of the scan, which is
+/// `above` then, to the union of the files and the rows in memory.
 fn split_top_k(
     plan: &Arc<dyn ExecutionPlan>,
     sort: &SortExec,
+    above: Option<&CayenneAccelerationExec>,
     over: &SplitOver<'_>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if sort.fetch().is_none() || plan.output_partitioning().partition_count() > 1 {
         return Ok(None);
     }
-    let Some(mut scan) = Scan::find(sort.input()) else {
+    let Some(mut scan) = above.map_or_else(|| Scan::find(sort.input()), Scan::of) else {
         return Ok(None);
     };
     let top_k = |input| {
@@ -264,8 +278,11 @@ fn split_top_k(
         }
     }
     let collected = (over.collect)(over_input(&part, files)?)?;
-    let mut rows: Vec<Arc<dyn ExecutionPlan>> =
-        vec![Arc::new(scan.exec.holding_files_for(collected))];
+    let collected: Arc<dyn ExecutionPlan> = match above {
+        Some(_) => collected,
+        None => Arc::new(scan.exec.holding_files_for(collected)),
+    };
+    let mut rows = vec![collected];
     rows.extend(here);
     let Some(rows) = union(rows)? else {
         return Ok(None);
@@ -341,17 +358,20 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
+    fn of(exec: &'a CayenneAccelerationExec) -> Option<Self> {
+        Some(Self {
+            exec,
+            table: exec.shared_table()?,
+            cached: false,
+            top_k: None,
+        })
+    }
+
     fn find(plan: &'a Arc<dyn ExecutionPlan>) -> Option<Self> {
         let mut plan = plan;
         loop {
             if let Some(exec) = plan.downcast_ref::<CayenneAccelerationExec>() {
-                let table = exec.shared_table()?;
-                return Some(Self {
-                    exec,
-                    table,
-                    cached: false,
-                    top_k: None,
-                });
+                return Self::of(exec);
             }
             if !maps_rows(plan) {
                 return None;
