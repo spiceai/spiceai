@@ -1,0 +1,13 @@
+replicaCount: 3
+spicepod:
+  name: app
+  version: v1
+  kind: Spicepod
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 's3://bucket/state/' }
+auth:
+  apiKey:
+    existingSecret: spice-key
+cluster:
+  allowInsecureConnections: true
