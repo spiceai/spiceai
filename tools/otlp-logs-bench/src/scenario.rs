@@ -107,6 +107,7 @@ struct TenantPool {
     tenants: usize,
     names: Vec<String>,
     zipf_cdf: Vec<f64>,
+    query_endpoints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +121,32 @@ impl TenantPool {
         if args.tenant_blocks == 0 {
             anyhow::bail!("--tenant-blocks must be at least 1");
         }
+        if args.tenant_block_per_endpoint {
+            anyhow::ensure!(
+                args.tenants > 0,
+                "--tenant-block-per-endpoint requires --tenants greater than 0"
+            );
+            // The first eight characters of scope_name must identify the block.
+            anyhow::ensure!(
+                args.tenant_blocks <= 9,
+                "--tenant-block-per-endpoint supports at most 9 tenant blocks"
+            );
+            for (flag, endpoints) in [
+                ("--flight-endpoint", &args.flight_endpoint),
+                ("--query-http-endpoint", &args.query_http_endpoint),
+            ] {
+                anyhow::ensure!(
+                    endpoints.len() == args.tenant_blocks
+                        && endpoints.iter().all(|ep| !ep.trim().is_empty()),
+                    "--tenant-block-per-endpoint requires one {flag} per tenant block"
+                );
+            }
+        } else {
+            anyhow::ensure!(
+                args.query_http_endpoint.is_empty(),
+                "--query-http-endpoint requires --tenant-block-per-endpoint"
+            );
+        }
         if args.tenants == 0 {
             return Ok(None);
         }
@@ -131,8 +158,16 @@ impl TenantPool {
             .tenants
             .checked_mul(args.tenant_blocks)
             .context("--tenants × --tenant-blocks is too large")?;
-        let width = total.to_string().len().max(2);
-        let names: Vec<String> = (1..=total).map(|i| format!("tenant-{i:0width$}")).collect();
+        let names = if args.tenant_block_per_endpoint {
+            (1..=args.tenant_blocks)
+                .flat_map(|block| {
+                    (1..=args.tenants).map(move |rank| format!("tenant-{block}-{rank:02}"))
+                })
+                .collect()
+        } else {
+            let width = total.to_string().len().max(2);
+            (1..=total).map(|i| format!("tenant-{i:0width$}")).collect()
+        };
         // With one Zipf distribution across all blocks, the busiest tenant's
         // volume would grow as we scale traffic and tenant count together.
         let mut zipf_cdf = Vec::with_capacity(args.tenants);
@@ -159,17 +194,23 @@ impl TenantPool {
             tenants: args.tenants,
             names,
             zipf_cdf,
+            query_endpoints: args
+                .query_http_endpoint
+                .iter()
+                .map(|ep| ep.trim().to_string())
+                .collect(),
         }))
     }
 
     fn pick(&self, seq: u64, salt: u64) -> &str {
+        &self.names[self.pick_index(seq, salt, self.blocks)]
+    }
+
+    fn pick_index(&self, seq: u64, salt: u64, blocks: usize) -> usize {
         let h = splitmix64(seq.wrapping_add(salt));
         match self.distribution {
-            TenantDistribution::Uniform => {
-                #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
-                let idx = (h % self.names.len() as u64) as usize;
-                &self.names[idx]
-            }
+            #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+            TenantDistribution::Uniform => (h % (blocks * self.tenants) as u64) as usize,
             TenantDistribution::Zipf => {
                 #[expect(clippy::cast_precision_loss, reason = "53-bit uniform mantissa")]
                 let u = ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
@@ -178,14 +219,37 @@ impl TenantPool {
                     .partition_point(|&c| c <= u)
                     .min(self.tenants - 1);
                 #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
-                let block = if self.blocks > 1 {
-                    (splitmix64(h ^ BLOCK_SALT) % self.blocks as u64) as usize
+                let block = if blocks > 1 {
+                    (splitmix64(h ^ BLOCK_SALT) % blocks as u64) as usize
                 } else {
                     0
                 };
-                &self.names[block * self.tenants + rank]
+                block * self.tenants + rank
             }
         }
+    }
+
+    fn pick_ingest(&self, seq: u64, endpoint_idx: usize) -> &str {
+        if self.query_endpoints.is_empty() {
+            return self.pick(seq, INGEST_TENANT_SALT);
+        }
+        let rank = self.pick_index(seq, INGEST_TENANT_SALT, 1);
+        &self.names[endpoint_idx * self.tenants + rank]
+    }
+
+    fn pick_query<'a>(
+        &'a self,
+        seq: u64,
+        family: &str,
+        default_endpoint: &'a str,
+    ) -> (&'a str, &'a str) {
+        let idx = self.pick_index(seq, QUERY_TENANT_SALT, self.blocks);
+        let endpoint = if family == "search" || self.query_endpoints.is_empty() {
+            default_endpoint
+        } else {
+            &self.query_endpoints[idx / self.tenants]
+        };
+        (&self.names[idx], endpoint)
     }
 
     fn scope<'a>(&'a self, tenant: &'a str) -> TenantScope<'a> {
@@ -477,6 +541,15 @@ pub struct ScenarioArgs {
     /// distribution, so the largest tenant's volume stays fixed as traffic scales with blocks.
     #[arg(long, env = "TENANT_BLOCKS", default_value_t = 1)]
     pub tenant_blocks: usize,
+
+    /// Assign one tenant block to each Flight endpoint in list order.
+    #[arg(long, env = "TENANT_BLOCK_PER_ENDPOINT", default_value_t = false)]
+    pub tenant_block_per_endpoint: bool,
+
+    /// HTTP endpoints for non-search workload queries, comma-separated in `--flight-endpoint`
+    /// order. Required only with `--tenant-block-per-endpoint`.
+    #[arg(long, env = "QUERY_HTTP_ENDPOINT", value_delimiter = ',')]
+    pub query_http_endpoint: Vec<String>,
 
     /// `otel_logs` column used to carry tenant identity when `--tenants > 0`.
     #[arg(long, env = "SCENARIO_TENANT_COLUMN", default_value = "scope_name")]
@@ -3118,9 +3191,13 @@ async fn run_benchmark(
                         tick_windows.record_query_offered();
                         if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                             let (spec, seq) = picker.next();
-                            let chosen_tenant = tenant_pool
-                                .as_deref()
-                                .map(|p| (p.column.clone(), p.pick(seq, QUERY_TENANT_SALT).to_string()));
+                            let (chosen_tenant, endpoint) = tenant_pool.as_deref().map_or(
+                                (None, http_endpoint.as_str()),
+                                |p| {
+                                    let (tenant, endpoint) = p.pick_query(seq, spec.family, &http_endpoint);
+                                    (Some((p.column.clone(), tenant.to_string())), endpoint)
+                                },
+                            );
                             let scope = chosen_tenant
                                 .as_ref()
                                 .map(|(col, tenant)| TenantScope { column: col.as_str(), tenant: tenant.as_str() });
@@ -3147,7 +3224,7 @@ async fn run_benchmark(
                                 }
                             };
                             let sql_client = sql_client.clone();
-                            let http_endpoint = http_endpoint.clone();
+                            let http_endpoint = endpoint.to_string();
                             let read_key = read_key.clone();
                             let work_cancel = Arc::clone(&work_cancel);
                             let metrics = Arc::clone(&metrics);
@@ -3842,7 +3919,7 @@ impl IngestPool {
                 }
                 let tenant = tenant_pool
                     .as_deref()
-                    .map(|p| p.pick(idx, INGEST_TENANT_SALT));
+                    .map(|p| p.pick_ingest(idx, endpoint_idx));
                 let base_ns = ingest_timestamp_ns(
                     now_unix_nanos(),
                     idx,
@@ -6333,6 +6410,8 @@ mod tests {
             synthetic_fallback: false,
             tenants: 0,
             tenant_blocks: 1,
+            tenant_block_per_endpoint: false,
+            query_http_endpoint: Vec::new(),
             tenant_column: "scope_name".to_string(),
             tenant_distribution: TenantDistribution::Zipf,
         };
@@ -7565,6 +7644,130 @@ mod tests {
         Ok(())
     }
 
+    fn tenant_endpoint_args() -> Result<ScenarioArgs> {
+        Ok(ScenarioArgs::try_parse_from([
+            "scenario",
+            "--tenants",
+            "32",
+            "--tenant-blocks",
+            "3",
+            "--tenant-block-per-endpoint",
+            "--flight-endpoint",
+            "a:50051,b:50051,c:50051",
+            "--query-http-endpoint",
+            "http://a,http://b,http://c",
+        ])?)
+    }
+
+    #[test]
+    fn tenant_pool_ingest_keeps_single_block_ranks_on_each_endpoint() -> Result<()> {
+        let mut args = tenant_endpoint_args()?;
+        let mut single = base_scenario_config(String::new(), String::new(), 1, 1).args;
+        single.tenants = args.tenants;
+        for distribution in [TenantDistribution::Zipf, TenantDistribution::Uniform] {
+            args.tenant_distribution = distribution;
+            single.tenant_distribution = distribution;
+            let pool = TenantPool::from_args(&args)?.context("per-endpoint pool")?;
+            let reference = TenantPool::from_args(&single)?.context("single block")?;
+            for seq in 0..10_000 {
+                let rank = reference
+                    .pick(seq, INGEST_TENANT_SALT)
+                    .strip_prefix("tenant-")
+                    .context("rank")?;
+                for endpoint in 0..3 {
+                    assert_eq!(
+                        pool.pick_ingest(seq, endpoint),
+                        format!("tenant-{}-{rank}", endpoint + 1),
+                        "{distribution:?} at sequence {seq}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_pool_routes_queries_to_the_chosen_block() -> Result<()> {
+        let mut args = tenant_endpoint_args()?;
+        let mut flat = args.clone();
+        flat.tenant_block_per_endpoint = false;
+        flat.query_http_endpoint.clear();
+        for distribution in [TenantDistribution::Zipf, TenantDistribution::Uniform] {
+            args.tenant_distribution = distribution;
+            flat.tenant_distribution = distribution;
+            let pool = TenantPool::from_args(&args)?.context("per-endpoint pool")?;
+            let reference = TenantPool::from_args(&flat)?.context("flat pool")?;
+            let mut seen = [false; 3];
+            for seq in 0..1000 {
+                let name = reference.pick(seq, QUERY_TENANT_SALT);
+                let index = name
+                    .strip_prefix("tenant-")
+                    .context("tenant ID")?
+                    .parse::<usize>()?
+                    - 1;
+                let block = index / args.tenants;
+                let rank = index % args.tenants + 1;
+                let expected = format!("tenant-{}-{rank:02}", block + 1);
+                let default = args.http_endpoint.as_str();
+                let endpoint = args.query_http_endpoint[block].as_str();
+                assert_eq!(
+                    pool.pick_query(seq, "fetch", default),
+                    (expected.as_str(), endpoint)
+                );
+                assert_eq!(
+                    pool.pick_query(seq, "search", default),
+                    (expected.as_str(), default)
+                );
+                assert_eq!(reference.pick_query(seq, "fetch", default), (name, default));
+                assert_eq!(
+                    reference.pick_ingest(seq, block),
+                    reference.pick(seq, INGEST_TENANT_SALT)
+                );
+                seen[block] = true;
+            }
+            assert_eq!(seen, [true; 3]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_pool_rejects_invalid_endpoint_assignments() -> Result<()> {
+        let check = |args: &ScenarioArgs, expected: &str| {
+            let err = TenantPool::from_args(args).expect_err("invalid tenant assignment");
+            assert_eq!(err.to_string(), expected);
+        };
+        let mut args = tenant_endpoint_args()?;
+        args.tenants = 0;
+        check(
+            &args,
+            "--tenant-block-per-endpoint requires --tenants greater than 0",
+        );
+        args.tenants = 32;
+        args.tenant_blocks = 10;
+        check(
+            &args,
+            "--tenant-block-per-endpoint supports at most 9 tenant blocks",
+        );
+        let mut args = tenant_endpoint_args()?;
+        args.flight_endpoint.pop();
+        check(
+            &args,
+            "--tenant-block-per-endpoint requires one --flight-endpoint per tenant block",
+        );
+        let mut args = tenant_endpoint_args()?;
+        args.query_http_endpoint.pop();
+        check(
+            &args,
+            "--tenant-block-per-endpoint requires one --query-http-endpoint per tenant block",
+        );
+        args.tenant_block_per_endpoint = false;
+        check(
+            &args,
+            "--query-http-endpoint requires --tenant-block-per-endpoint",
+        );
+        Ok(())
+    }
+
     #[test]
     fn tenant_pool_zipf_and_uniform_and_column_validation() -> Result<()> {
         let mut cfg = base_scenario_config(
@@ -7645,6 +7848,49 @@ mod tests {
                     spec.name
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scenario_routes_ingest_and_sql_to_the_same_tenant_block() -> Result<()> {
+        let servers = [
+            start_mock_servers(true, 0).await?,
+            start_mock_servers(true, 0).await?,
+        ];
+        let mut cfg = base_scenario_config(String::new(), servers[0].http_ep.clone(), 1, 1);
+        cfg.args.flight_endpoint = servers.iter().map(|s| s.grpc_ep.clone()).collect();
+        cfg.args.query_http_endpoint = servers.iter().map(|s| s.http_ep.clone()).collect();
+        cfg.args.tenants = 32;
+        cfg.args.tenant_blocks = servers.len();
+        cfg.args.tenant_block_per_endpoint = true;
+        cfg.args.freshness_interval_seconds = 0;
+        cfg.args.query_qps = 50.0;
+        cfg.args.max_ingest_p99_ms = 100.0;
+        cfg.tenant_pool = TenantPool::from_args(&cfg.args)?;
+
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        assert_eq!(headline.query_errors, 0);
+        for (i, server) in servers.iter().enumerate() {
+            server.grpc_handle.abort();
+            server.http_handle.abort();
+            let prefix = format!("tenant-{}-", i + 1);
+            assert_eq!(server.empty_scopes.load(Ordering::Relaxed), 0);
+            let scopes = lock_unpoisoned(&server.seen_scopes);
+            assert!(
+                !scopes.is_empty() && scopes.iter().all(|s| s.starts_with(&prefix)),
+                "{prefix} got {scopes:?}"
+            );
+            let queries = lock_unpoisoned(&server.seen_queries);
+            assert!(
+                !queries.is_empty()
+                    && queries
+                        .iter()
+                        .all(|q| extract_scope_name_literal(q)
+                            .is_some_and(|s| s.starts_with(&prefix))),
+                "{prefix} got {queries:?}"
+            );
         }
         Ok(())
     }
