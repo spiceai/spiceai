@@ -4540,9 +4540,9 @@ mod tests {
     fn secret_invalid_file_extension_connector(
         format: &str,
     ) -> (TestConnector, DatasetSpec, tempfile::TempDir) {
+        const REFERENCE: &str = "${ env:SECRET }";
         // A suffix longer than the limit is refused.
         let canary = format!(".CANARYPGPW7731{}", "x".repeat(100));
-        const REFERENCE: &str = "${ env:SECRET }";
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("notes.txt"), "hello").expect("write listed object");
         let connector = TestConnector {
@@ -4620,8 +4620,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_secret_file_format_text_fallthrough_does_not_echo_value() {
-        let canary = format!("secret123{}", "x".repeat(100));
         const REFERENCE: &str = "${ env:SECRET }";
+        let canary = format!("secret123{}", "x".repeat(100));
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("notes.txt"), "hello").expect("write listed object");
         let connector = TestConnector {
