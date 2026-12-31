@@ -4540,7 +4540,8 @@ mod tests {
     fn secret_invalid_file_extension_connector(
         format: &str,
     ) -> (TestConnector, DatasetSpec, tempfile::TempDir) {
-        const CANARY: &str = ".CANARYPGPW7731[";
+        // A suffix longer than the limit is refused.
+        let canary = format!(".CANARYPGPW7731{}", "x".repeat(100));
         const REFERENCE: &str = "${ env:SECRET }";
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("notes.txt"), "hello").expect("write listed object");
@@ -4548,7 +4549,7 @@ mod tests {
             params: Parameters::new(
                 to_secret_map(HashMap::from([
                     ("file_format".to_string(), format.to_string()),
-                    ("file_extension".to_string(), CANARY.to_string()),
+                    ("file_extension".to_string(), canary),
                 ]))
                 .into_iter()
                 .collect(),
@@ -4619,18 +4620,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_secret_file_format_text_fallthrough_does_not_echo_value() {
-        const CANARY: &str = "secret123[";
+        let canary = format!("secret123{}", "x".repeat(100));
         const REFERENCE: &str = "${ env:SECRET }";
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("notes.txt"), "hello").expect("write listed object");
         let connector = TestConnector {
             params: Parameters::new(
-                to_secret_map(HashMap::from([(
-                    "file_format".to_string(),
-                    CANARY.to_string(),
-                )]))
-                .into_iter()
-                .collect(),
+                to_secret_map(HashMap::from([("file_format".to_string(), canary)]))
+                    .into_iter()
+                    .collect(),
                 "test",
                 TEST_PARAMETERS,
             )

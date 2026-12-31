@@ -33,6 +33,10 @@ spicepod:
       name: dotted_folder
       has_metadata_table: true
       params: { file_format: txt }
+    - from: 'file:${sources.lake.path}/notes.v1'
+      name: dotted_folder_without_slash
+      has_metadata_table: true
+      params: { file_format: txt }
     - from: 'file:${sources.lake.path}/café/'
       name: accented_folder
       params: { file_format: txt }
@@ -68,6 +72,10 @@ steps:
     expect: { rows: [['longer name'], ['subfolder'], ['the file'], ['with parentheses'], ['without parentheses']] }
   - query: SELECT content FROM dotted_folder ORDER BY content
     expect: { rows: [['first'], ['second']] }
+  - query: SELECT content FROM dotted_folder_without_slash ORDER BY content
+    expect: { rows: [['first'], ['second']] }
+  - query: SELECT count(*) AS files FROM metadata.dotted_folder_without_slash
+    expect: { rows: [[2]] }
   - query: SELECT content FROM accented_folder
     expect: { rows: [['accented']] }
   - query: SELECT content FROM in_accented_folder
