@@ -279,6 +279,13 @@ async fn write_and_warm(provider: &Arc<CayenneTableProvider>) -> String {
     for k in 0..WRITES {
         upsert_write(provider, k).await;
     }
+    // The maintenance after a write records the table's statistics, and a later
+    // record retires the blob of the one before it. Finished here, it retires
+    // no file while a test waits for those its merge retired.
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the writes' maintenance");
     assert_eq!(
         provider.protected_snapshots.load().len(),
         usize::try_from(WRITES).expect("writes fit usize"),
@@ -967,6 +974,230 @@ async fn a_scan_planned_before_an_in_place_compaction_holds_the_release_of_its_i
         fixture.expected.1,
         "rows after the compaction"
     );
+}
+
+/// The passes that merge the current snapshot's files.
+#[derive(Clone, Copy, Debug)]
+enum MergePass {
+    SmallFiles,
+    Tiered,
+}
+
+/// A merge that lists its files after an in-place compaction replaced two of
+/// them never reads those two, so it does not hold their release, though it
+/// pinned the snapshot, which stays current, before they were released.
+async fn a_later_merge_does_not_hold_the_release(name: &'static str, pass: MergePass) {
+    let fixture = in_place_fixture(name).await;
+    let provider = &fixture.provider;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    // Holds the release until the later merge has listed its files.
+    let (_, _, earlier) = provider.pin_current_snapshot_for_compaction();
+    fixture.compact().await;
+    provider.adopt_durable_retirements().await;
+    let retired = fixture.input_locations();
+    assert_eq!(
+        fixture.retired().await,
+        retired,
+        "premise: the compaction retired its two inputs"
+    );
+    wait_until_pins_fixed(provider).await;
+
+    // The three files left are enough for the pass to merge, which takes a
+    // quarter of the target file size.
+    let left: u64 = provider
+        .list_snapshot_files_with_sizes(&fixture.snapshot)
+        .await
+        .expect("list the files left")
+        .iter()
+        .map(|(_, size)| *size)
+        .sum();
+    provider
+        .context
+        .set_compaction_picker(2, i64::try_from(left * 4).expect("size fits i64"));
+    let (listed, has_listed) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_after_small_file_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            listed.send(()).expect("the test waits for the listing");
+            resumed.await.expect("the test resumes the merge");
+        })
+    }));
+    let table = Arc::clone(provider);
+    let merge = tokio::spawn(async move {
+        match pass {
+            MergePass::SmallFiles => table.merge_current_small_files(None).await,
+            MergePass::Tiered => table.run_one_compaction_pass().await,
+        }
+    });
+    has_listed.await.expect("the merge lists its files");
+    assert!(
+        cached_for(&retired).await > 0,
+        "premise: the retired inputs have cached segments"
+    );
+
+    drop(earlier);
+    wait_for_release(
+        &retired,
+        "while only a merge that listed its files after the retirement runs",
+    )
+    .await;
+    resume.send(()).expect("the merge still runs");
+    assert!(
+        merge.await.expect("join the merge").expect("run the merge"),
+        "the later merge commits"
+    );
+    assert_eq!(
+        scan_sum(provider).await,
+        fixture.expected.1,
+        "rows after the later merge"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_pass_does_not_hold_the_release_of_files_it_did_not_list() {
+    a_later_merge_does_not_hold_the_release("later_small_file_pass", MergePass::SmallFiles).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tiered_pass_does_not_hold_the_release_of_files_it_did_not_list() {
+    a_later_merge_does_not_hold_the_release("later_tiered_pass", MergePass::Tiered).await;
+}
+
+/// A merge that listed files an in-place compaction then replaced holds their
+/// release until it ends. The hold only saves it reads: with their segments
+/// released under it, it reads every row from the store, where only the
+/// data-file retention decides when a retired file is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_reads_files_replaced_after_it_listed_them() {
+    let fixture = in_place_fixture("delayed_merge").await;
+    let provider = &fixture.provider;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let (snapshot, _, pin) = provider.pin_current_snapshot_for_compaction();
+    let files = provider
+        .list_files_with_pin(&snapshot, Some(&pin))
+        .await
+        .expect("list the merge's files");
+    assert!(
+        matches!(provider.snapshot_scan_refs.lock().oldest_listed_at(), Some(commit) if commit > 0),
+        "premise: the merge's pin has the commit of its list"
+    );
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    let (picked, _, _) = provider
+        .committed_rows_named(&snapshot, &names, &[])
+        .await
+        .expect("read the picked files' rows")
+        .expect("the snapshot names every listed file");
+
+    fixture.compact().await;
+    provider.adopt_durable_retirements().await;
+    let retired = fixture.input_locations();
+    assert_eq!(
+        fixture.retired().await,
+        retired,
+        "premise: the compaction retired two of the merge's files"
+    );
+    wait_until_pins_fixed(provider).await;
+    let cached = cached_for(&retired).await;
+    assert!(
+        cached > 0,
+        "premise: the retired files have cached segments"
+    );
+    tokio::time::sleep(HELD_FOR).await;
+    assert_eq!(
+        cached_for(&retired).await,
+        cached,
+        "the segments stay cached while a merge that listed the files runs"
+    );
+
+    provider.invalidate_retired_paths(retired.clone()).await;
+    provider.sweep_retired_files_now().await;
+    assert_eq!(cached_for(&retired).await, 0, "premise: nothing is cached");
+    let ctx = provider.create_compaction_session_context();
+    let (mut plans, _, _) = provider
+        .plan_subset_merge_groups(
+            &ctx.state(),
+            &snapshot,
+            &SortedScanOrdering::None,
+            &provider.subset_rewrite_order(),
+            &[picked],
+        )
+        .await
+        .expect("plan the merge");
+    assert_eq!(plans.len(), 1, "premise: one group, one plan");
+    assert_eq!(
+        rows_and_sum(&ctx, plans.remove(0)).await,
+        fixture.expected,
+        "the merge reads every row once"
+    );
+
+    assert!(
+        cached_for(&retired).await > 0,
+        "premise: the merge's reads cached the files again"
+    );
+    drop(pin);
+    wait_for_release(&retired, "after the merge ended").await;
+}
+
+/// No commit covers a merge's files when one of them is unpublished, or when
+/// their snapshot was replaced, whose kept manifest can name retired files.
+/// Such a merge holds every release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_whose_files_no_commit_covers_holds_every_release() {
+    let fixture = in_place_fixture("merge_without_commit").await;
+    let provider = &fixture.provider;
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    let holds_every_release = || provider.snapshot_scan_refs.lock().oldest_listed_at() == Some(0);
+
+    let (snapshot, _, pin) = provider.pin_current_snapshot_for_compaction();
+    provider.uncommitted_files.note(
+        &snapshot,
+        "unpublished.vortex",
+        1,
+        crate::provider::uncommitted_files::WrittenFileRecord::default(),
+    );
+    let files = provider
+        .list_files_with_pin(&snapshot, Some(&pin))
+        .await
+        .expect("list with an unpublished file");
+    provider.uncommitted_files.forget(&snapshot);
+    assert_eq!(
+        files.len(),
+        fixture.files.len() + 1,
+        "premise: the listing has the unpublished file"
+    );
+    assert!(holds_every_release(), "a list with an unpublished file");
+    drop(pin);
+
+    let (_, _, pin) = provider.pin_current_snapshot_for_compaction();
+    provider
+        .list_files_with_pin(&snapshot, Some(&pin))
+        .await
+        .expect("list the live snapshot");
+    assert!(
+        matches!(provider.snapshot_scan_refs.lock().oldest_listed_at(), Some(commit) if commit > 0),
+        "premise: a list of committed files of the live snapshot has a commit"
+    );
+    drop(pin);
+
+    let (_, _, pin) = provider.pin_current_snapshot_for_compaction();
+    assert!(
+        provider
+            .rewrite_current_snapshot_for_compaction_tracked(None)
+            .await
+            .expect("rewrite the snapshot"),
+        "premise: the rewrite commits"
+    );
+    provider.evict_stale_scan_view(Instant::now() + Duration::from_secs(3_600));
+    assert_ne!(provider.get_current_snapshot_id(), snapshot);
+    let files = provider
+        .list_files_with_pin(&snapshot, Some(&pin))
+        .await
+        .expect("list the replaced snapshot");
+    assert_eq!(
+        files, fixture.files,
+        "premise: the replaced snapshot's manifest is kept"
+    );
+    assert!(holds_every_release(), "a list of a replaced snapshot");
 }
 
 /// The writer commits a compaction in place, then publishes it in memory
@@ -1825,6 +2056,52 @@ async fn a_forget_deferred_by_a_prepared_transaction_is_retried_after_it_resolve
     a_deferred_forget_is_retried("forget_deferred_reserved", Deferral::PreparedTransaction).await;
 }
 
+/// Runs the passes a merge leaves behind until one is left: the follow-up that
+/// sweeps the retired files once their retention ends. The replaced snapshots
+/// are forgotten by then, and no retired file is due.
+///
+/// The merge asks for a sweep after the cleanup grace, which this has run at
+/// once, and a pass under way may still arm a follow-up for the time it read
+/// before, so every turn ends those waits again.
+async fn leave_only_the_retention_follow_up(provider: &CayenneTableProvider) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let claim = provider.claim_file_deletions();
+        let replaced = provider
+            .catalog
+            .replaced_snapshots(&provider.table_metadata.table_id)
+            .await
+            .expect("read the replaced snapshots");
+        let forget_waits = provider.replaced_snapshot_follow_up.lock().is_some();
+        let sweep_in = provider
+            .retired_snapshot_follow_up
+            .due()
+            .map(|due| due.saturating_duration_since(tokio::time::Instant::now()));
+        let waits_for_retention =
+            sweep_in.is_some_and(|wait| wait > CayenneTableProvider::SNAPSHOT_CLEANUP_GRACE);
+        if claim.is_some()
+            && replaced.as_ref().is_some_and(Vec::is_empty)
+            && !forget_waits
+            && waits_for_retention
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "precondition: within 30s only the follow-up for the files' retention is left: deletion claim free {}, replaced {replaced:?}, follow-up for them waits {forget_waits}, next sweep in {sweep_in:?}",
+            claim.is_some()
+        );
+        drop(claim);
+        provider.elapse_replaced_snapshot_retention();
+        if !waits_for_retention {
+            provider
+                .retired_snapshot_follow_up
+                .hasten(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
     let (provider, _, _) = create_in(name, Keys::Keyed).await;
     let root = write_and_warm(&provider).await;
@@ -1845,29 +2122,7 @@ async fn a_deferred_forget_is_retried(name: &'static str, deferral: Deferral) {
     // The first pass starts the files' timers and is not due: it would run the
     // hooks with nothing deleted, so they are installed after it.
     provider.sweep_retired_files_now().await;
-    // The follow-up waiting for the replaced snapshots forgets them while the
-    // files are not due, and arms no other.
-    provider.elapse_replaced_snapshot_retention();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let replaced = provider
-            .catalog
-            .replaced_snapshots(&table_id)
-            .await
-            .expect("read the replaced snapshots");
-        let follow_up_waits = provider.replaced_snapshot_follow_up.lock().is_some();
-        if replaced.as_ref().is_some_and(Vec::is_empty)
-            && !follow_up_waits
-            && provider.claim_file_deletions().is_some()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "precondition: within 30s the replaced snapshots are forgotten, no follow-up for them waits, and no pass holds the deletion claim: replaced {replaced:?}, follow-up waits {follow_up_waits}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    leave_only_the_retention_follow_up(&provider).await;
     assert_eq!(
         retired().await,
         before,
@@ -1935,31 +2190,7 @@ async fn a_sweep_due_while_the_deletion_claim_is_held_runs_once_it_is_free() {
     // The first pass starts the files' timers and is not due, and arms the
     // follow-up for when they come due.
     provider.sweep_retired_files_now().await;
-    assert!(
-        provider.retired_snapshot_follow_up.is_running(),
-        "precondition: the first pass armed a follow-up sweep"
-    );
-    // The replaced snapshots are forgotten while the files are not due, so the
-    // follow-up sweep is the only pass left.
-    provider.elapse_replaced_snapshot_retention();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let replaced = provider
-            .catalog
-            .replaced_snapshots(&table_id)
-            .await
-            .expect("read the replaced snapshots");
-        if replaced.as_ref().is_some_and(Vec::is_empty)
-            && provider.replaced_snapshot_follow_up.lock().is_none()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "precondition: within 30s the replaced snapshots are forgotten and no follow-up for them waits: {replaced:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    leave_only_the_retention_follow_up(&provider).await;
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let held = loop {

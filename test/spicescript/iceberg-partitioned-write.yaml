@@ -1,0 +1,62 @@
+name: iceberg-partitioned-write
+duration: 10s
+description: >
+  An INSERT through Spice into a partitioned Iceberg table puts every row in its
+  partition, and a file that Spice writes with NaN among its floats keeps those
+  rows when a filter compares the floats. DuckDB reads the same tables.
+
+sources:
+  ice: { kind: iceberg }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-partitioned-write
+  datasets:
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/parted'
+      name: parted
+      access: read_write
+      params: ${sources.ice.params}
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/reserved'
+      name: reserved
+      access: read_write
+      params: ${sources.ice.params}
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/floats'
+      name: floats
+      access: read_write
+      params: ${sources.ice.params}
+
+defaults:
+  expect: { oracle: ice }
+
+steps:
+  - source-exec:
+      ice: |
+        CREATE TABLE parted (id INTEGER, region VARCHAR, v DOUBLE) PARTITIONED BY (region);
+        CREATE TABLE reserved (region VARCHAR, _partition STRUCT(region VARCHAR)) PARTITIONED BY (region);
+        CREATE TABLE floats (id INTEGER, x DOUBLE);
+  - start: {}
+
+  - spice-exec: INSERT INTO parted VALUES (1, 'eu', 1.5), (2, 'us', 2.5), (3, 'us', 3.5), (4, 'ap', 4.5), (5, 'eu', 5.5), (6, 'us', 6.5)
+  - query: SELECT id, region, v FROM parted ORDER BY id
+    expect: { rows: [[1, eu, 1.5], [2, us, 2.5], [3, us, 3.5], [4, ap, 4.5], [5, eu, 5.5], [6, us, 6.5]] }
+    eventually: 30s
+  - query: SELECT id, v FROM parted WHERE region = 'us'
+
+  # The writer finds a row's partition by this name, so the column would send rows to the partition
+  # that it names.
+  - spice-exec: INSERT INTO reserved VALUES ('eu', named_struct('region', 'us'))
+    expect-error: "Cannot write to a partitioned table that has a column named '_partition'"
+
+  # DataFusion and DuckDB order NaN above every number.
+  - spice-exec: INSERT INTO floats VALUES (1, 1.0), (2, 2.0), (3, CAST('NaN' AS DOUBLE)), (4, 3.0)
+  - query: SELECT id FROM floats WHERE x > 5
+    expect: { rows: [[3]] }
+    eventually: 30s
+  - query: SELECT id FROM floats WHERE x = CAST('NaN' AS DOUBLE)
+    expect: { rows: [[3]] }
+  - query: SELECT id FROM floats WHERE NOT (x < 2)
+    expect: { rows: [[2], [3], [4]] }
+  - query: SELECT id FROM floats WHERE x <= 2
+    expect: { rows: [[1], [2]] }
+  - query: SELECT id, x FROM floats
