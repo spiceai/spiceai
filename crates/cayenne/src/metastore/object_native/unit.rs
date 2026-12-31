@@ -3718,106 +3718,131 @@ mod tests {
             use object_store_sim::Op;
             use object_store_sim::fault::{Fault, FaultStore};
 
-            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
-            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-            let units = units(&store, "w", WriteUnits::default());
-            let a = open(&store, &units, "w", "a", true).await;
-            keep(&a).await;
-            a.inner.take().await.immediate = false;
-            faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::DropResponse);
-            faults.gate_reads(|p| p.as_ref() == "a/head");
-            let committing = tokio::spawn({
-                let a = Arc::clone(&a);
-                crate::catalog::with_deferred_commits(async move {
-                    a.set_sidecar_value("k1", Some(vec![1])).await?;
-                    a.group_flush(Some("t"), Flush::All).await
-                })
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_gated(1))
+            // Whether its unit takes the log over again before a query reads it.
+            for retaken in [false, true] {
+                let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let faults = Arc::new(FaultStore::new(Arc::clone(&objects)));
+                let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+                let units = units(&store, "w", WriteUnits::default());
+                let a = open(&store, &units, "w", "a", true).await;
+                keep(&a).await;
+                a.inner.take().await.immediate = false;
+                faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::DropResponse);
+                faults.gate_reads(|p| p.as_ref() == "a/head");
+                let mut committing = tokio::spawn({
+                    let a = Arc::clone(&a);
+                    crate::catalog::with_deferred_commits(async move {
+                        a.set_sidecar_value("k1", Some(vec![1])).await?;
+                        a.group_flush(Some("t"), Flush::All).await
+                    })
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_gated(1))
+                    .await
+                    .expect("the commit reads the head back");
+                a.data_writes.set(false);
+                let later = Domain::open_with_config(
+                    Arc::clone(&objects),
+                    Path::from("a"),
+                    NativeCatalogConfig::default(),
+                    true,
+                    None,
+                    "a",
+                    None,
+                )
                 .await
-                .expect("the commit reads the head back");
-            a.data_writes.set(false);
-            let later = Domain::open_with_config(
-                Arc::clone(&objects),
-                Path::from("a"),
-                NativeCatalogConfig::default(),
-                true,
-                None,
-                "a",
-                None,
-            )
-            .await
-            .expect("another instance takes the log over");
-            assert_eq!(
-                later.sidecar_value("k1").await.expect("read"),
-                Some(vec![1]),
-                "premise: the first commit landed"
-            );
-            later
-                .set_sidecar_value("k2", Some(vec![2]))
+                .expect("another instance takes the log over");
+                assert_eq!(
+                    later.sidecar_value("k1").await.expect("read"),
+                    Some(vec![1]),
+                    "premise: the first commit landed"
+                );
+                later
+                    .set_sidecar_value("k2", Some(vec![2]))
+                    .await
+                    .expect("the later writer commits");
+                later
+                    .set_sidecar_value("k1", Some(vec![3]))
+                    .await
+                    .expect("the later writer commits");
+                later
+                    .set_sidecar_value_and_counters(
+                        "k1",
+                        ValueChange::Keep,
+                        &[("c".to_string(), 1)],
+                    )
+                    .await
+                    .expect("the later writer commits");
+                let returned = Arc::new(tokio::sync::Notify::new());
+                let resume = Arc::new(tokio::sync::Notify::new());
+                *a.inner.after_commit_return.lock() = Some({
+                    let (returned, resume) = (Arc::clone(&returned), Arc::clone(&resume));
+                    Box::pin(async move {
+                        returned.notify_one();
+                        resume.notified().await;
+                    })
+                });
+                faults.open_reads();
+                tokio::time::timeout(std::time::Duration::from_secs(30), returned.notified())
+                    .await
+                    .expect("the commit is read back");
+                a.set_sidecar_value("k1", Some(vec![1]))
+                    .await
+                    .expect_err("a value the later writer replaced is not unchanged");
+                a.clear_sidecar_counters("k1", &["c".to_string()])
+                    .await
+                    .expect_err("a counter the later writer added is not absent");
+                let mut resume = Some(resume);
+                let mut taking = None;
+                if retaken {
+                    resume.take().expect("paused").notify_one();
+                    (&mut committing)
+                        .await
+                        .expect("join")
+                        .expect("a commit that landed is acknowledged");
+                    {
+                        let inner = a.inner.take().await;
+                        assert!(inner.overtaken(), "premise: still a writer's state");
+                    }
+                    faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::Hold);
+                    let member = Arc::clone(&a);
+                    let takeover = tokio::spawn(async move { keep(&member).await });
+                    let held = faults.wait_held(None);
+                    let write = tokio::time::timeout(std::time::Duration::from_secs(10), held)
+                        .await
+                        .expect("the takeover writes the head");
+                    taking = Some((takeover, write));
+                }
+                let view = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    a.follow_replica_view(0),
+                )
                 .await
-                .expect("the later writer commits");
-            later
-                .set_sidecar_value("k1", Some(vec![3]))
-                .await
-                .expect("the later writer commits");
-            later
-                .set_sidecar_value_and_counters("k1", ValueChange::Keep, &[("c".to_string(), 1)])
-                .await
-                .expect("the later writer commits");
-            let returned = Arc::new(tokio::sync::Notify::new());
-            let resume = Arc::new(tokio::sync::Notify::new());
-            *a.inner.after_commit_return.lock() = Some({
-                let (returned, resume) = (Arc::clone(&returned), Arc::clone(&resume));
-                Box::pin(async move {
-                    returned.notify_one();
-                    resume.notified().await;
-                })
-            });
-            faults.open_reads();
-            tokio::time::timeout(std::time::Duration::from_secs(30), returned.notified())
-                .await
-                .expect("the commit is read back");
-            a.set_sidecar_value("k1", Some(vec![1]))
-                .await
-                .expect_err("a value the later writer replaced is not unchanged");
-            a.clear_sidecar_counters("k1", &["c".to_string()])
-                .await
-                .expect_err("a counter the later writer added is not absent");
-            let view = a.follow_replica_view(0).await;
-            let seen = view.map(|view| {
-                let position = |key: &str| {
-                    let key = (key.to_string(), String::new());
-                    view.reader.state.positions.get(&key).cloned()
-                };
-                (position("k1"), position("k2"))
-            });
-            let seen = seen.map_err(|e| e.to_string());
-            resume.notify_one();
-            let committed = committing.await.expect("join").map_err(|e| e.to_string());
-            assert_eq!(committed, Ok(()), "a commit that landed is acknowledged");
-            assert_eq!(
-                seen,
-                Ok((Some(vec![3]), Some(vec![2]))),
-                "a query sees every commit acknowledged before it started"
-            );
-
-            // The unit's only member serves reads while it is taken over again.
-            faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::Hold);
-            let taking = tokio::spawn({
-                let a = Arc::clone(&a);
-                async move { keep(&a).await }
-            });
-            let write = faults.wait_held(None).await;
-            tokio::time::timeout(std::time::Duration::from_secs(3), a.follow_replica_view(0))
-                .await
-                .expect("a query does not wait for the takeover")
-                .expect("read");
-            faults.deliver(write).await.expect("apply the head write");
-            faults.answer(write).expect("answer the head write");
-            taking.await.expect("the takeover ends");
-            assert!(a.data_writes.allows(), "the unit is taken over again");
+                .expect("a query does not wait for the takeover");
+                let seen = view.map(|view| {
+                    let position = |key: &str| {
+                        let key = (key.to_string(), String::new());
+                        view.reader.state.positions.get(&key).cloned()
+                    };
+                    (position("k1"), position("k2"))
+                });
+                let seen = seen.map_err(|e| e.to_string());
+                if let Some(resume) = resume {
+                    resume.notify_one();
+                    let committed = committing.await.expect("join").map_err(|e| e.to_string());
+                    assert_eq!(committed, Ok(()), "a commit that landed is acknowledged");
+                }
+                assert_eq!(
+                    seen,
+                    Ok((Some(vec![3]), Some(vec![2]))),
+                    "a query sees every commit acknowledged before it started"
+                );
+                if let Some((takeover, write)) = taking {
+                    faults.deliver(write).await.expect("apply the head write");
+                    faults.answer(write).expect("answer the head write");
+                    takeover.await.expect("the takeover ends");
+                    assert!(a.data_writes.allows(), "the unit is taken over again");
+                }
+            }
         }
 
         /// A member a shared unit's instance opened as a replica (another
