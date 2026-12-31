@@ -189,6 +189,8 @@ impl Display for GreedyPoolWithSpillHeadroom {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use datafusion::arrow::array::{AsArray, Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
@@ -226,7 +228,6 @@ mod tests {
     #[test]
     fn memory_that_changes_its_owner_is_counted_once() {
         use std::sync::Barrier;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         const SORTS: usize = 8;
         let memory = pool(100);
@@ -314,6 +315,66 @@ mod tests {
         assert_eq!(memory.reserved(), cap + 1024);
     }
 
+    const MIB: usize = 1024 * 1024;
+
+    fn sort_context(memory: &Arc<dyn MemoryPool>) -> Arc<datafusion::execution::TaskContext> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(memory))
+            .build_arc()
+            .expect("runtime builds");
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.sort_spill_reservation_bytes = MIB;
+        Arc::new(
+            datafusion::execution::TaskContext::default()
+                .with_session_config(config)
+                .with_runtime(runtime),
+        )
+    }
+
+    /// A sort of `partitions` partitions, each holding the keys 2 and 1.
+    fn parallel_sort(
+        partitions: usize,
+        context: &datafusion::execution::TaskContext,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![2, 1]))],
+        )
+        .expect("batch");
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &vec![vec![batch]; partitions],
+            schema,
+            None,
+        )
+        .expect("source");
+        util::stream_utils::sort_plan(input, &["k".to_string()], context).expect("plan builds")
+    }
+
+    /// Parallel sorts reserve memory for their merge from the share of the pool
+    /// that spillable operators may use, so a scan still gets all the headroom.
+    /// Regression test for #17602.
+    #[tokio::test]
+    async fn a_reserved_merge_leaves_the_headroom_to_scans() {
+        let pool_size = 1032 * MIB;
+        let memory = pool(pool_size);
+        let context = sort_context(&memory);
+        let merge = parallel_sort(4, &context)
+            .execute(0, context)
+            .expect("plan executes");
+        assert_eq!(memory.reserved(), 32 * MIB, "the merge of four sorts");
+
+        let sorter = MemoryConsumer::new("ExternalSorter[0]")
+            .with_can_spill(true)
+            .register(&memory);
+        while sorter.try_grow(MIB / 2).is_ok() {}
+        let scan = MemoryConsumer::new("cayenne_scan").register(&memory);
+        scan.try_grow(spillable_headroom_bytes(pool_size))
+            .expect("the scan gets the headroom");
+        drop((merge, sorter, scan));
+        assert_eq!(memory.reserved(), 0);
+    }
+
     #[test]
     fn unspillable_can_fill_the_pool() {
         let pool_size = 4096;
@@ -346,6 +407,79 @@ mod tests {
         // The rejected grow leaves both the pool and the reservation unchanged.
         assert_eq!(memory.reserved(), pool_size);
         assert_eq!(scan.size(), pool_size);
+    }
+
+    /// A sort hands its runs to their merge with `transfer`. Another consumer
+    /// that asks for the last free byte meanwhile has to get it.
+    #[test]
+    fn a_transfer_is_never_counted_twice() {
+        let pool_size = 1024;
+        let memory = pool(pool_size);
+        let register = |name: &str| {
+            MemoryConsumer::new(name)
+                .with_can_spill(false)
+                .register(&memory)
+        };
+        let (run, merge, scan) = (register("run"), register("merge"), register("scan"));
+        run.try_grow(pool_size - 1).expect("the run fits the pool");
+
+        let (started, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let refused = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    memory.transfer(&run, &merge, pool_size - 1);
+                    memory.transfer(&merge, &run, pool_size - 1);
+                    started.store(true, Ordering::Release);
+                }
+            });
+            while !started.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let refused = (0..200_000).find_map(|_| {
+                let grown = scan.try_grow(1);
+                if grown.is_ok() {
+                    scan.shrink(1);
+                }
+                grown.err()
+            });
+            done.store(true, Ordering::Release);
+            refused
+        });
+        assert!(
+            refused.is_none(),
+            "the last byte is free during a transfer: {refused:?}"
+        );
+        assert_eq!(memory.reserved(), pool_size - 1);
+    }
+
+    #[test]
+    fn a_transfer_moves_the_spillable_count() {
+        let pool_size = 16 * 1024;
+        let memory = pool(pool_size);
+        let cap = pool_size - spillable_headroom_bytes(pool_size);
+        let sorter = MemoryConsumer::new("ExternalSorter[0]")
+            .with_can_spill(true)
+            .register(&memory);
+        let merge = MemoryConsumer::new("merge")
+            .with_can_spill(false)
+            .register(&memory);
+        sorter.try_grow(cap).expect("the sorter takes the cap");
+
+        memory.transfer(&sorter, &merge, 512);
+        assert_eq!(memory.reserved(), cap, "a transfer keeps the total");
+        sorter
+            .try_grow(512)
+            .expect("the bytes moved no longer count as spillable");
+        sorter
+            .try_grow(1)
+            .expect_err("the spillable cap still holds");
+
+        memory.transfer(&merge, &sorter, 512);
+        sorter.shrink(512);
+        sorter
+            .try_grow(1)
+            .expect_err("the bytes moved back count as spillable again");
+        assert_eq!(memory.reserved(), cap);
     }
 
     #[test]

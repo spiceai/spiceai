@@ -20,7 +20,9 @@ limitations under the License.
 //! `INFORMATION_SCHEMA` queries and provides them as `DataFusion` catalog/schema providers.
 
 use crate::catalog_filter::TableSelector;
+use crate::skipped_table::SkippedTable;
 use async_trait::async_trait;
+use bb8::RunError;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
@@ -36,12 +38,15 @@ use crate::RefreshableCatalogProvider;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("Failed to get connection from MSSQL pool: {source}"))]
-    ConnectionFailed {
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
+    #[snafu(display("Failed to connect to SQL Server: {source}"))]
+    ConnectionFailed { source: tiberius::error::Error },
 
-    #[snafu(display("Failed to execute MSSQL query: {source}"))]
+    #[snafu(display(
+        "Failed to connect to SQL Server: no connection was available within 30 seconds. If the log has a 'Failed to connect to SQL Server' warning, it gives the reason: check the server's address, the login and the encryption settings. Otherwise, the server may have stopped answering, or running queries may hold all of the catalog's connections. For details, visit: https://spiceai.org/docs/components/catalogs/mssql"
+    ))]
+    NoConnectionAvailable,
+
+    #[snafu(display("Failed to read the schemas and tables of the SQL Server database: {source}"))]
     QueryFailed { source: tiberius::error::Error },
 
     #[snafu(display("Failed to create MSSQL table provider: {source}"))]
@@ -50,12 +55,22 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl From<RunError<tiberius::error::Error>> for Error {
+    fn from(error: RunError<tiberius::error::Error>) -> Self {
+        match error {
+            RunError::User(source) => Self::ConnectionFailed { source },
+            RunError::TimedOut => Self::NoConnectionAvailable,
+        }
+    }
+}
+
 /// System schemas to exclude from discovery.
 const SYSTEM_SCHEMAS: &[&str] = &["INFORMATION_SCHEMA", "sys", "guest"];
 
 /// A catalog provider for MSSQL that discovers schemas and tables
 /// by querying `INFORMATION_SCHEMA`.
 pub struct MssqlCatalogProvider {
+    catalog_name: String,
     pool: Arc<SqlServerConnectionPool>,
     schemas: RwLock<HashMap<String, Arc<MssqlSchemaProvider>>>,
     selector: TableSelector,
@@ -70,8 +85,13 @@ impl std::fmt::Debug for MssqlCatalogProvider {
 
 impl MssqlCatalogProvider {
     #[must_use]
-    pub fn new(pool: Arc<SqlServerConnectionPool>, selector: TableSelector) -> Self {
+    pub fn new(
+        catalog_name: String,
+        pool: Arc<SqlServerConnectionPool>,
+        selector: TableSelector,
+    ) -> Self {
         Self {
+            catalog_name,
             pool,
             schemas: RwLock::new(HashMap::new()),
             selector,
@@ -84,6 +104,7 @@ impl MssqlCatalogProvider {
         let mut schemas = HashMap::new();
         for schema_name in schema_names {
             let schema_provider = MssqlSchemaProvider::new(
+                self.catalog_name.clone(),
                 Arc::clone(&self.pool),
                 schema_name.clone(),
                 self.selector.clone(),
@@ -104,12 +125,7 @@ impl MssqlCatalogProvider {
     }
 
     async fn list_schemas(&self) -> Result<Vec<String>> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-            .context(ConnectionFailedSnafu)?;
+        let mut conn = self.pool.get().await?;
         conn.start_response();
 
         let mut stream = conn
@@ -167,6 +183,7 @@ impl RefreshableCatalogProvider for MssqlCatalogProvider {
 
 /// A schema provider for MSSQL that discovers tables within a schema.
 pub struct MssqlSchemaProvider {
+    catalog_name: String,
     pool: Arc<SqlServerConnectionPool>,
     schema_name: String,
     tables: RwLock<HashMap<String, Arc<dyn TableProvider>>>,
@@ -184,11 +201,13 @@ impl std::fmt::Debug for MssqlSchemaProvider {
 impl MssqlSchemaProvider {
     #[must_use]
     pub fn new(
+        catalog_name: String,
         pool: Arc<SqlServerConnectionPool>,
         schema_name: String,
         selector: TableSelector,
     ) -> Self {
         Self {
+            catalog_name,
             pool,
             schema_name,
             tables: RwLock::new(HashMap::new()),
@@ -217,10 +236,15 @@ impl MssqlSchemaProvider {
                 }
                 Err(e) => {
                     tracing::warn!(
-                        schema = %self.schema_name,
-                        table = %table_name,
-                        error = %e,
-                        "Failed to create table provider for MSSQL table {schema_with_table}, skipping"
+                        "{}",
+                        SkippedTable {
+                            source: "SQL Server",
+                            catalog: &self.catalog_name,
+                            schema: &self.schema_name,
+                            table: &table_name,
+                            docs_page: "mssql",
+                        }
+                        .warning(&e.to_string())
                     );
                 }
             }
@@ -243,12 +267,7 @@ impl MssqlSchemaProvider {
              AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
              ORDER BY TABLE_NAME";
 
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-            .context(ConnectionFailedSnafu)?;
+        let mut conn = self.pool.get().await?;
         conn.start_response();
 
         let mut stream = conn
@@ -295,5 +314,18 @@ impl SchemaProvider for MssqlSchemaProvider {
             Err(e) => e.into_inner(),
         };
         guard.contains_key(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pool_timeout_says_where_the_reason_is_and_names_no_library() {
+        assert_eq!(
+            Error::from(RunError::TimedOut).to_string(),
+            "Failed to connect to SQL Server: no connection was available within 30 seconds. If the log has a 'Failed to connect to SQL Server' warning, it gives the reason: check the server's address, the login and the encryption settings. Otherwise, the server may have stopped answering, or running queries may hold all of the catalog's connections. For details, visit: https://spiceai.org/docs/components/catalogs/mssql"
+        );
     }
 }

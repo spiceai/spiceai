@@ -304,7 +304,8 @@ mod tests {
     use bb8::ManageConnection;
     use parking_lot::Mutex;
     use tokio::{
-        net::TcpListener,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
         time::{Instant, sleep},
     };
 
@@ -539,6 +540,92 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "the attempt should end at its own bound, not the peer's: {elapsed:?}"
         );
+    }
+
+    /// A TDS message in one packet of tabular results: type 4, end of message, and its length.
+    fn tds_message(tokens: &[&[u8]]) -> Vec<u8> {
+        let body = tokens.concat();
+        let length = u16::try_from(body.len() + 8).expect("one packet");
+        let mut message = vec![4, 1];
+        message.extend(length.to_be_bytes());
+        message.extend([0, 0, 1, 0]);
+        message.extend(body);
+        message
+    }
+
+    /// Reads one TDS message, however many packets it comes in.
+    async fn read_tds_message(stream: &mut TcpStream) {
+        loop {
+            let mut header = [0; 8];
+            stream.read_exact(&mut header).await.expect("a header");
+            let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+            let mut body = vec![0; length - header.len()];
+            stream.read_exact(&mut body).await.expect("a body");
+            if header[1] & 1 == 1 {
+                return;
+            }
+        }
+    }
+
+    /// A `VARBINARY(MAX)` value states its total length before its chunks. A server can state
+    /// one that no host can allocate and send three bytes, and the value is those bytes.
+    #[tokio::test]
+    async fn a_value_shorter_than_its_declared_length_is_read() {
+        /// `DONE` with no flags and no rows.
+        const DONE: [u8; 13] = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        /// The largest length that is neither NULL nor unknown.
+        const DECLARED: u64 = u64::MAX - 2;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback listener");
+        let addr = listener.local_addr().expect("the bound address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("the client to connect");
+            // One option, the encryption at offset 6: not supported.
+            let pre_login = [&[1, 0, 6, 0, 1, 0xFF, 2][..]];
+            // `LOGINACK` of TDS 7.4 from a program without a name.
+            let login = [&[0xAD, 10, 0, 1, 0x74, 0, 0, 4, 0, 0, 0, 0, 0][..], &DONE];
+            let rows = [
+                // `COLMETADATA`: one `VARBINARY(MAX)` column named `v`.
+                &[0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0xA5, 0xFF, 0xFF, 1, b'v', 0][..],
+                &[0xD1],
+                &DECLARED.to_le_bytes(),
+                &3_u32.to_le_bytes(),
+                b"abc",
+                &0_u32.to_le_bytes(),
+                &DONE,
+            ];
+            for answer in [&pre_login[..], &login, &rows] {
+                read_tds_message(&mut stream).await;
+                stream
+                    .write_all(&tds_message(answer))
+                    .await
+                    .expect("answers the client");
+            }
+            stream
+        });
+
+        let mut config = Config::new();
+        config.host(addr.ip().to_string());
+        config.port(addr.port());
+        config.encryption(tiberius::EncryptionLevel::NotSupported);
+        config.authentication(tiberius::AuthMethod::sql_server("user", "password"));
+        let mut client = SqlServerConnectionManager::new(config)
+            .connect()
+            .await
+            .expect("the login succeeds");
+        let rows = client
+            .simple_query("SELECT v")
+            .await
+            .expect("the query runs")
+            .into_first_result()
+            .await
+            .expect("the rows are read");
+
+        let values: Vec<Option<&[u8]>> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(values, [Some(&b"abc"[..])]);
+        server.await.expect("the server answers each message");
     }
 
     /// Collects everything a subscriber writes, so a test can count emitted events.

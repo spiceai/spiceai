@@ -26,17 +26,25 @@ use std::{path::Path, sync::Arc};
 use url::Url;
 
 use arrow::{
-    array::{ArrayRef, Int64Builder, RecordBatch, StringBuilder, TimestampMillisecondBuilder},
+    array::{
+        Array, ArrayRef, AsArray, BooleanBufferBuilder, Int64Builder, RecordBatch, StringBuilder,
+        TimestampMillisecondBuilder,
+    },
+    buffer::BooleanBuffer,
     datatypes::{DataType, Field, Schema, SchemaRef},
+    error::ArrowError,
 };
 use data_components::{arrow::write::MemTable, rate_limit::RateLimiter};
 use datafusion::{
     catalog::Session,
-    common::{Statistics, stats::Precision, tree_node::TreeNodeRecursion},
+    common::{DFSchema, Statistics, stats::Precision, tree_node::TreeNodeRecursion},
     datasource::{TableProvider, TableType},
     error::DataFusionError,
     execution::TaskContext,
-    logical_expr::{Expr, TableProviderFilterPushDown},
+    logical_expr::{
+        Between, BinaryExpr, Expr, Like, Operator, TableProviderFilterPushDown, expr::InList,
+        utils::conjunction,
+    },
     physical_expr::EquivalenceProperties,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
@@ -468,22 +476,15 @@ impl TableProvider for GitTableProvider {
         &self,
         filters: &[&Expr],
     ) -> std::result::Result<Vec<TableProviderFilterPushDown>, DataFusionError> {
-        // Path and name filters could in principle be pushed down to the tree
-        // walk. For now we report them as `Inexact` so DataFusion continues to
-        // apply them after the scan — this keeps results correct while still
-        // signalling partial filter awareness for RC criteria.
+        // `Inexact`, because a scan with Git LFS enabled returns every file.
         Ok(filters
             .iter()
-            .map(|expr| match expr {
-                Expr::BinaryExpr(binary) => match (&*binary.left, &*binary.right) {
-                    (Expr::Column(col), _) | (_, Expr::Column(col))
-                        if matches!(col.name.as_str(), "path" | "name" | "sha" | "version") =>
-                    {
-                        TableProviderFilterPushDown::Inexact
-                    }
-                    _ => TableProviderFilterPushDown::Unsupported,
-                },
-                _ => TableProviderFilterPushDown::Unsupported,
+            .map(|filter| {
+                if selects_files(filter, &self.schema) {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
             })
             .collect())
     }
@@ -491,7 +492,7 @@ impl TableProvider for GitTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -522,7 +523,7 @@ impl TableProvider for GitTableProvider {
                     .any(|&index| self.schema.field(index).name() == column)
             })
         };
-        let options = ReadOptions {
+        let mut options = ReadOptions {
             limit: Some(effective_limit),
             include: self.include.clone(),
             fetch_content: self.fetch_content && reads("content"),
@@ -531,20 +532,43 @@ impl TableProvider for GitTableProvider {
             lfs_content_root: None,
             batch_rows: state.config().batch_size(),
             blob_load_lock: blob_load_lock_for(&self.client.cache_path),
+            selected: None,
         };
-        let (commit, rows) = self
+        let filter = conjunction(
+            filters
+                .iter()
+                .filter(|filter| selects_files(filter, &self.schema))
+                .cloned(),
+        )
+        .map(|filter| {
+            state.create_physical_expr(filter, &DFSchema::try_from(Arc::clone(&self.schema))?)
+        })
+        .transpose()?;
+        if filter.is_some() {
+            // `max_files` bounds the files the walk visits, whether or not the filter selects them.
+            // The query's limit counts selected files, so it does not bound the walk.
+            options.limit = Some(self.max_files);
+        }
+        let (commit, mut rows, selected) = self
             .client
-            .resolve_commit(&options, &self.schema)
+            .resolve_commit(&options, &self.schema, filter.clone())
             .await
             .boxed()
             .map_err(DataFusionError::External)?;
+        if let Some(selected) = selected {
+            // The walk ends at the last selected file.
+            options.limit = Some(selected.set_indices().last().map_or(0, |last| last + 1));
+            rows = selected.count_set_bits();
+            options.selected = Some(selected);
+        }
         Ok(Arc::new(GitExec::try_new(
             &self.client,
             commit,
             rows,
+            filter.map(|filter| filter.to_string()),
             options,
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?))
     }
 }
@@ -565,6 +589,63 @@ struct ReadOptions {
     batch_rows: usize,
     /// See [`BLOB_LOAD_LOCKS`].
     blob_load_lock: Arc<parking_lot::Mutex<()>>,
+    /// Which of the files the walk would otherwise return to read, in the order it visits them.
+    selected: Option<BooleanBuffer>,
+}
+
+/// Whether `filter` compares only what a commit's tree says about a file with constants, so that it
+/// can be evaluated before the scan reads the file's text or history.
+///
+/// It accepts only expressions that cannot fail, because the scan evaluates them for files that
+/// another part of the query's filter might leave out.
+fn selects_files(filter: &Expr, schema: &Schema) -> bool {
+    let column_type = |expr: &Expr| match expr {
+        Expr::Column(column)
+            if !matches!(
+                column.name.as_str(),
+                "content" | "created_at" | "updated_at"
+            ) =>
+        {
+            schema
+                .field_with_name(&column.name)
+                .ok()
+                .map(|field| field.data_type().clone())
+        }
+        _ => None,
+    };
+    let compares = |column: &Expr, constant: &Expr| {
+        column_type(column).is_some_and(
+            |data_type| matches!(constant, Expr::Literal(value, _) if value.data_type() == data_type),
+        )
+    };
+    match filter {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::And | Operator::Or => {
+                selects_files(left, schema) && selects_files(right, schema)
+            }
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq => compares(left, right) || compares(right, left),
+            _ => false,
+        },
+        Expr::Not(inner) => selects_files(inner, schema),
+        Expr::Like(Like {
+            expr,
+            pattern,
+            escape_char: None,
+            ..
+        }) => compares(expr, pattern),
+        Expr::InList(InList { expr, list, .. }) => {
+            !list.is_empty() && list.iter().all(|value| compares(expr, value))
+        }
+        Expr::Between(Between {
+            expr, low, high, ..
+        }) => compares(expr, low) && compares(expr, high),
+        _ => false,
+    }
 }
 
 /// Streams the files of one commit from the local clone.
@@ -583,6 +664,8 @@ struct GitExec {
     /// gathers rows until it has a full batch of them however large they are, so it would hold the
     /// content of every file.
     rows: usize,
+    /// The filter that chose `options.selected`, as `EXPLAIN` shows it.
+    filter: Option<String>,
     options: ReadOptions,
     schema: SchemaRef,
     projection: Option<Vec<usize>>,
@@ -595,6 +678,7 @@ impl GitExec {
         client: &GitClient,
         commit: Oid,
         rows: usize,
+        filter: Option<String>,
         options: ReadOptions,
         schema: SchemaRef,
         projection: Option<Vec<usize>>,
@@ -608,6 +692,7 @@ impl GitExec {
             cache_path: client.cache_path.clone(),
             commit,
             rows,
+            filter,
             options,
             schema,
             projection,
@@ -631,6 +716,9 @@ impl DisplayAs for GitExec {
         )?;
         if let Some(limit) = self.options.limit {
             write!(f, ", limit={limit}")?;
+        }
+        if let Some(filter) = &self.filter {
+            write!(f, ", filter={filter}")?;
         }
         Ok(())
     }
@@ -1136,12 +1224,14 @@ impl GitClient {
     }
 
     /// Fetches from the remote, and returns the commit the dataset's reference names and the number
-    /// of rows a scan of it with `options` returns.
+    /// of rows a scan of it with `options` returns. With a `filter`, also returns which of those rows
+    /// it selects.
     async fn resolve_commit(
         &self,
         options: &ReadOptions,
         schema: &SchemaRef,
-    ) -> Result<(Oid, usize)> {
+        filter: Option<Arc<dyn PhysicalExpr>>,
+    ) -> Result<(Oid, usize, Option<BooleanBuffer>)> {
         self.rate_limiter.check_rate_limit().await.ok();
         let cache_guard = cache_mutex_for(&self.cache_path).lock_owned().await;
         let repo = self.get_repository().await?;
@@ -1156,11 +1246,25 @@ impl GitClient {
             let _cache_guard = cache_guard;
             let commit = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
             let mut rows = 0;
+            let mut selected = filter.as_ref().map(|_| BooleanBufferBuilder::new(0));
             Self::read_commit(&repo, commit, &count_only, &schema, &|| false, |batch| {
                 rows += batch.num_rows();
+                if let Some((filter, selected)) = filter.as_ref().zip(selected.as_mut()) {
+                    let matches = filter
+                        .evaluate(&batch)
+                        .and_then(|matches| matches.into_array(batch.num_rows()))
+                        .map_err(ArrowError::from)
+                        .context(UnableToConstructRecordBatchSnafu)?;
+                    let matches = matches.as_boolean();
+                    // A filter that is NULL for a file does not select it.
+                    match matches.nulls() {
+                        Some(nulls) => selected.append_buffer(&(matches.values() & nulls.inner())),
+                        None => selected.append_buffer(matches.values()),
+                    }
+                }
                 Ok(true)
             })?;
-            Ok((commit, rows))
+            Ok((commit, rows, selected.map(|mut selected| selected.finish())))
         })
         .await
         .context(SpawnBlockingSnafu)?
@@ -1198,6 +1302,7 @@ impl GitClient {
             lfs_content_root: self.enable_lfs.then(|| self.cache_path.clone()),
             batch_rows: DEFAULT_BATCH_ROWS,
             blob_load_lock: blob_load_lock_for(&self.cache_path),
+            selected: None,
         };
 
         task::spawn_blocking(move || {
@@ -1337,6 +1442,15 @@ impl GitClient {
                 return TreeWalkResult::Ok;
             }
 
+            let position = count;
+            count += 1;
+            if let Some(selected) = &options.selected
+                && position < selected.len()
+                && !selected.value(position)
+            {
+                return TreeWalkResult::Ok;
+            }
+
             let sha = entry.id().to_string();
             let mode = format!("{:o}", entry.filemode());
 
@@ -1421,7 +1535,6 @@ impl GitClient {
                 content,
             });
 
-            count += 1;
             if entries.len() < options.batch_rows && content_bytes < MAX_BATCH_CONTENT_BYTES {
                 return TreeWalkResult::Ok;
             }
@@ -3033,7 +3146,7 @@ mod tests {
         let ctx = one_row_batches();
         let state = ctx.state();
         let schema = provider.schema();
-        let read = async |projection: Option<&Vec<usize>>, limit| {
+        let read = async |projection: Option<&[usize]>, limit| {
             let plan = provider
                 .scan(&state, projection, &[], limit)
                 .await
@@ -3061,7 +3174,7 @@ mod tests {
         }
 
         for index in 0..schema.fields().len() {
-            let one = read(Some(&vec![index]), None).await;
+            let one = read(Some(&[index]), None).await;
             assert_eq!(one, all.project(&[index]).expect("project the full scan"));
         }
         let reversed: Vec<usize> = (0..schema.fields().len()).rev().collect();
@@ -3069,7 +3182,7 @@ mod tests {
             read(Some(&reversed), None).await,
             all.project(&reversed).expect("project the full scan")
         );
-        assert_eq!(read(Some(&vec![]), None).await.num_rows(), 7);
+        assert_eq!(read(Some(&[]), None).await.num_rows(), 7);
         assert_eq!(read(None, Some(3)).await, all.slice(0, 3));
     }
 
@@ -3088,10 +3201,11 @@ mod tests {
             lfs_content_root: None,
             batch_rows: DEFAULT_BATCH_ROWS,
             blob_load_lock: Arc::default(),
+            selected: None,
         };
-        let (commit, rows) = provider
+        let (commit, rows, _) = provider
             .client
-            .resolve_commit(&options, &provider.schema)
+            .resolve_commit(&options, &provider.schema, None)
             .await
             .expect("resolve the commit");
         assert_eq!(rows, 12);
@@ -3159,6 +3273,145 @@ mod tests {
                 .await
                 .expect("read the scan");
             assert_eq!(read.iter().map(RecordBatch::num_rows).sum::<usize>(), rows);
+        }
+    }
+
+    /// A filter on what the tree says about a file returns the rows `DataFusion` keeps when it
+    /// filters every row, and the scan reads only those files.
+    #[tokio::test]
+    async fn a_filter_reads_only_the_files_it_selects() {
+        let mut files = numbered_files(10);
+        files.push(("Mixed.TXT".to_string(), "upper".to_string()));
+        let (provider, _directories) = provider_of(&files).await;
+        let provider = Arc::new(provider);
+        // One row per batch, so the positions of the selected files span batches.
+        let ctx = one_row_batches();
+        let state = ctx.state();
+        let every_row = provider
+            .scan(&state, None, &[], None)
+            .await
+            .expect("plan the full scan");
+        let every_row = datafusion::physical_plan::collect(every_row, ctx.task_ctx())
+            .await
+            .expect("read the full scan");
+        let sha = every_row
+            .iter()
+            .flat_map(|batch| {
+                strings(batch, "path")
+                    .into_iter()
+                    .zip(strings(batch, "sha"))
+            })
+            .find_map(|(path, sha)| (path == "f03.txt").then(|| sha.to_string()))
+            .expect("the full scan has f03.txt");
+        let copy = datafusion::datasource::MemTable::try_new(provider.schema(), vec![every_row])
+            .expect("copy the full scan");
+        ctx.register_table("files", Arc::<GitTableProvider>::clone(&provider))
+            .expect("register the dataset");
+        ctx.register_table("copy", Arc::new(copy))
+            .expect("register the copy");
+
+        // (filter, files the scan reads, rows of the query). `README.md`, `src/lib.rs`,
+        // `Mixed.TXT` and the 10 numbered files make 13.
+        let cases = [
+            ("path = 'f03.txt'".to_string(), 1, 1),
+            ("'f03.txt' = path".to_string(), 1, 1),
+            (format!("sha = '{sha}'"), 1, 1),
+            ("name = 'lib.rs'".to_string(), 1, 1),
+            ("path = 'missing'".to_string(), 0, 0),
+            ("path <> 'f03.txt'".to_string(), 12, 12),
+            ("path LIKE 'f0%'".to_string(), 10, 10),
+            ("path NOT LIKE 'f0%'".to_string(), 3, 3),
+            ("path ILIKE '%.txt'".to_string(), 11, 11),
+            ("path IN ('f01.txt', 'f09.txt', 'no')".to_string(), 2, 2),
+            ("path BETWEEN 'f02.txt' AND 'f04.txt'".to_string(), 3, 3),
+            ("size = 5".to_string(), 1, 1),
+            ("path = 'f01.txt' OR name = 'lib.rs'".to_string(), 2, 2),
+            ("path > 'f05.txt' AND size > 10".to_string(), 4, 4),
+            // Only the part on the path chooses files. The rest needs their text or history.
+            (
+                "path LIKE 'f0%' AND content = 'content of file 3'".to_string(),
+                10,
+                1,
+            ),
+            (
+                "path = 'f03.txt' OR content = 'content of file 4'".to_string(),
+                13,
+                2,
+            ),
+            ("content = 'content of file 3'".to_string(), 13, 1),
+            ("updated_at IS NOT NULL".to_string(), 13, 13),
+        ];
+        for (filter, read, rows) in cases {
+            let query = async |table: &str| {
+                let plan = ctx
+                    .sql(&format!(
+                        "SELECT * FROM {table} WHERE {filter} ORDER BY path"
+                    ))
+                    .await
+                    .expect("plan the query")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan the query's execution");
+                let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+                    .await
+                    .expect("run the query");
+                let batch = arrow::compute::concat_batches(&plan.schema(), &batches)
+                    .expect("one schema for every batch");
+                (plan, batch)
+            };
+            let (plan, answer) = query("files").await;
+            let (_, expected) = query("copy").await;
+            assert_eq!(answer, expected, "{filter}");
+            assert_eq!(answer.num_rows(), rows, "{filter}");
+            assert_eq!(rows_scanned(&plan), Some(read), "{filter}");
+        }
+    }
+
+    /// The rows the `GitExec` of an executed plan returned.
+    fn rows_scanned(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        if plan.name() == "GitExec" {
+            return plan.metrics().and_then(|metrics| metrics.output_rows());
+        }
+        plan.children().into_iter().find_map(rows_scanned)
+    }
+
+    /// `max_files` bounds the files a scan visits and a query's limit the rows it returns, so a
+    /// filter does not reach a file past `max_files`, and a limit does not hide one that matches.
+    #[tokio::test]
+    async fn a_filter_keeps_max_files_and_the_limit() {
+        use datafusion::prelude::{col, lit};
+        let (mut provider, _directories) = provider_of(&numbered_files(10)).await;
+        let ctx = one_row_batches();
+        let state = ctx.state();
+        // (max_files, file, limit, rows). The walk visits `README.md`, then `f00.txt` and on.
+        let cases = [
+            (100, "f03.txt", None, 1),
+            (100, "f03.txt", Some(1), 1),
+            (5, "f03.txt", None, 1),
+            (4, "f03.txt", None, 0),
+        ];
+        for (max_files, file, limit, rows) in cases {
+            provider.max_files = max_files;
+            let plan = provider
+                .scan(&state, None, &[col("path").eq(lit(file))], limit)
+                .await
+                .expect("plan the scan");
+            let statistics = datafusion::physical_plan::statistics::StatisticsContext::new()
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+                .expect("compute the statistics");
+            assert_eq!(statistics.num_rows, Precision::Exact(rows));
+            let read = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .expect("read the scan");
+            let paths: Vec<_> = read
+                .iter()
+                .flat_map(|batch| strings(batch, "path"))
+                .collect();
+            assert_eq!(
+                paths,
+                vec![file; rows],
+                "max_files {max_files}, limit {limit:?}"
+            );
         }
     }
 

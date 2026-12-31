@@ -16,6 +16,7 @@ limitations under the License.
 
 pub mod provider;
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -66,6 +67,11 @@ pub enum Error {
         "Unable to retrieve schema: table '{table}' does not exist in the SQL Server database"
     ))]
     SchemaRetrievalTableNotFound { table: String },
+
+    #[snafu(display(
+        "Unable to retrieve schema: Spice supports none of the column types of table '{table}' ({data_types}). For the supported types, visit: https://spiceai.org/docs/components/data-connectors/mssql"
+    ))]
+    NoSupportedColumns { table: String, data_types: String },
 
     #[snafu(display("Unsupported SQL Server data type: {data_type}"))]
     UnsupportedType { data_type: String },
@@ -166,6 +172,7 @@ impl SqlServerTableProvider {
 
         let mut fields = Vec::new();
         let mut source_columns = SourceColumns::default();
+        let mut unsupported_types = BTreeSet::new();
 
         while let Some(row_result) = query_res.next().await {
             let row = row_result.context(QuerySnafu)?;
@@ -180,6 +187,7 @@ impl SqlServerTableProvider {
                 tracing::warn!(
                     "Column '{column_name}' of table '{table_name}' has unsupported data type '{data_type}' and will be ignored"
                 );
+                unsupported_types.insert(data_type.to_string());
                 continue;
             };
 
@@ -200,9 +208,7 @@ impl SqlServerTableProvider {
         conn.finish_response();
 
         if fields.is_empty() {
-            return Err(Error::SchemaRetrievalTableNotFound {
-                table: table.to_string(),
-            });
+            return Err(no_columns(table, unsupported_types));
         }
 
         tracing::trace!("Retrieved dataset {table_name} schema: {fields:?}");
@@ -221,6 +227,20 @@ fn columns_query(table: &TableReference) -> String {
         "SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE, IS_NULLABLE \
          FROM {database}INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @P1 AND TABLE_SCHEMA = @P2"
     )
+}
+
+/// A table without a usable column: one SQL Server does not list, or one whose types are all
+/// unsupported.
+fn no_columns(table: &TableReference, unsupported_types: BTreeSet<String>) -> Error {
+    if unsupported_types.is_empty() {
+        return Error::SchemaRetrievalTableNotFound {
+            table: table.to_string(),
+        };
+    }
+    Error::NoSupportedColumns {
+        table: table.to_string(),
+        data_types: Vec::from_iter(unsupported_types).join(", "),
+    }
 }
 
 #[async_trait]
@@ -252,7 +272,7 @@ impl TableProvider for SqlServerTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -269,7 +289,7 @@ impl TableProvider for SqlServerTableProvider {
 
 pub fn project_schema(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> datafusion::error::Result<SchemaRef> {
     let schema = match projection {
         Some(columns) => {
@@ -501,6 +521,20 @@ mod tests {
             source.insert(column, data_type);
         }
         classify_mssql_filter(filter, &schema, &source)
+    }
+
+    #[test]
+    fn a_table_of_unsupported_types_is_not_reported_as_missing() {
+        let table = TableReference::partial("dbo", "variants");
+        assert_eq!(
+            no_columns(&table, BTreeSet::new()).to_string(),
+            "Unable to retrieve schema: table 'dbo.variants' does not exist in the SQL Server database"
+        );
+        let types = BTreeSet::from(["sql_variant".to_string(), "geography".to_string()]);
+        assert_eq!(
+            no_columns(&table, types).to_string(),
+            "Unable to retrieve schema: Spice supports none of the column types of table 'dbo.variants' (geography, sql_variant). For the supported types, visit: https://spiceai.org/docs/components/data-connectors/mssql"
+        );
     }
 
     #[test]
