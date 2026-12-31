@@ -89,7 +89,7 @@ limitations under the License.
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use arrow::array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::{FieldRef, Schema};
@@ -494,8 +494,7 @@ impl SeenConjuncts {
     }
 }
 
-/// Counts that let a check prove a scan used the cache rather than silently
-/// evaluating the conjunct. Process-local, never exported as metrics.
+/// Process-local accounting for a table's predicate cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PredicateCacheCounters {
     /// Scans whose predicate held at least one cacheable conjunct.
@@ -601,6 +600,43 @@ fn parked(fill: &Fill) -> bool {
     fill.strong_count() == Some(1)
 }
 
+/// A partitioned dataset shares one cache across its children. Weak references
+/// let the cache and its entries go when the dataset closes.
+static CACHES: Mutex<Vec<(String, Weak<PredicateCache>)>> = Mutex::new(Vec::new());
+
+/// One reading per dataset, collected independently by each instrument.
+#[derive(Clone, Copy)]
+pub enum PredicateCacheMetric {
+    /// Cached entries that decided a conjunct when a file was opened.
+    Hits,
+    /// Input rows answered by partial entries.
+    RowsReused,
+    /// Input rows newly evaluated for cached predicates.
+    RowsEvaluated,
+    /// Entries the cache holds now.
+    ResidentEntries,
+}
+
+impl PredicateCacheMetric {
+    /// The newest live cache answers while a replaced dataset is still open.
+    pub fn readings(self) -> impl Iterator<Item = (String, u64)> {
+        let caches: std::collections::BTreeMap<_, _> = CACHES
+            .lock()
+            .iter()
+            .filter_map(|(name, cache)| Some((name.clone(), cache.upgrade()?)))
+            .collect();
+        caches.into_iter().map(move |(dataset, cache)| {
+            let value = match self {
+                Self::Hits => cache.counters.hits.load(Ordering::Relaxed),
+                Self::RowsReused => cache.counters.rows_reused.load(Ordering::Relaxed),
+                Self::RowsEvaluated => cache.counters.rows_evaluated.load(Ordering::Relaxed),
+                Self::ResidentEntries => cache.resident_entries(),
+            };
+            (dataset, value)
+        })
+    }
+}
+
 /// One table's predicate cache: its admission state and in-flight fills, and
 /// its entries in the process-wide store.
 pub(crate) struct PredicateCache {
@@ -646,6 +682,14 @@ impl Drop for PredicateCache {
 }
 
 impl PredicateCache {
+    pub(crate) fn for_dataset(dataset: &str) -> Arc<Self> {
+        let cache = Arc::new(Self::default());
+        let mut caches = CACHES.lock();
+        caches.retain(|(_, cache)| cache.strong_count() > 0);
+        caches.push((dataset.to_owned(), Arc::downgrade(&cache)));
+        cache
+    }
+
     pub(crate) fn use_eager_fills_for_test(&self) {
         self.eager.get_or_init(|| ());
     }
@@ -732,11 +776,14 @@ impl PredicateCache {
         drop(entries);
     }
 
+    fn resident_entries(&self) -> u64 {
+        self.store.lock().table_keys(self.id).count() as u64
+    }
+
     pub(crate) fn counters(&self) -> PredicateCacheCounters {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let resident_entries = self.store.lock().table_keys(self.id).count() as u64;
         PredicateCacheCounters {
-            resident_entries,
+            resident_entries: self.resident_entries(),
             scans_observed: load(&self.counters.scans_observed),
             conjuncts_admitted: load(&self.counters.conjuncts_admitted),
             hits: load(&self.counters.hits),

@@ -338,7 +338,7 @@ impl CayenneContext {
                 .with_spill_compression(config.spill_compression),
             upload_semaphore: Arc::new(Semaphore::new(config.upload_concurrency.max(1))),
             overwrite_inline_admission: Arc::new(Semaphore::new(1)),
-            predicate_cache: Arc::default(),
+            predicate_cache: super::predicate_cache::PredicateCache::for_dataset(dataset),
             file_aggregate_cache: Arc::default(),
             full_text_index: Arc::new(crate::full_text_index::FullTextIndexState::new(
                 crate::full_text_index::FullTextIndexConfig::default(),

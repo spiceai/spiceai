@@ -1037,6 +1037,52 @@ mod disk_cache_metrics_tests {
     }
 }
 
+fn register_predicate_cache_metrics(meter: &opentelemetry::metrics::Meter) {
+    use cayenne::predicate_cache::PredicateCacheMetric;
+
+    for (metric, name, description, unit) in [
+        (
+            PredicateCacheMetric::Hits,
+            "cayenne_predicate_cache_hits",
+            "Cached entries that decided a predicate conjunct when opening a file.",
+            "{hit}",
+        ),
+        (
+            PredicateCacheMetric::RowsReused,
+            "cayenne_predicate_cache_rows_reused",
+            "Input rows answered by partial predicate cache entries, counted once per entry.",
+            "{row}",
+        ),
+        (
+            PredicateCacheMetric::RowsEvaluated,
+            "cayenne_predicate_cache_rows_evaluated",
+            "Input rows newly evaluated for cached predicates, including non-matches.",
+            "{row}",
+        ),
+    ] {
+        let _ = meter
+            .u64_observable_counter(name)
+            .with_description(description)
+            .with_unit(unit)
+            .with_callback(move |obs| {
+                for (dataset, value) in metric.readings() {
+                    obs.observe(value, &[opentelemetry::KeyValue::new("dataset", dataset)]);
+                }
+            })
+            .build();
+    }
+    let _ = meter
+        .u64_observable_gauge("cayenne_predicate_cache_resident_entries")
+        .with_description("Predicate cache entries currently held for the dataset.")
+        .with_unit("{entry}")
+        .with_callback(|obs| {
+            for (dataset, value) in PredicateCacheMetric::ResidentEntries.readings() {
+                obs.observe(value, &[opentelemetry::KeyValue::new("dataset", dataset)]);
+            }
+        })
+        .build();
+}
+
 /// Reads Cayenne's test-only settings at startup, so one that is set but
 /// ignored is logged once, before any write.
 pub fn check_test_settings() {
@@ -1178,6 +1224,8 @@ pub fn register_cayenne_telemetry() {
             }
         })
         .build();
+
+    register_predicate_cache_metrics(&meter);
 
     // --- Fleet-wide compaction semaphore ---
     let _ = meter

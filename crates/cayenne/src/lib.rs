@@ -133,7 +133,7 @@ pub mod lookup_index {
 /// expensive conjunct from the cache. Not a stable API.
 #[doc(hidden)]
 pub mod predicate_cache {
-    pub use crate::provider::predicate_cache::PredicateCacheCounters;
+    pub use crate::provider::predicate_cache::{PredicateCacheCounters, PredicateCacheMetric};
 }
 
 /// Per-file aggregate cache accounting, so a check can prove a query answered
