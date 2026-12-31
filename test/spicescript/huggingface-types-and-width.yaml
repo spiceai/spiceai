@@ -166,6 +166,7 @@ sources:
             "8KOln9c425f51vz1O7/TUL0HrSchWEoNwMX3AL9Fjw9sF2oAD34Yw7OYpVBh/xW2ZeQG1fmI3iuohJwAAAABxNwe5F4hiyAAGUTZX0CADiXEsV"
             "scRn+wIAAAAABFla"
         ))}
+        SHA = "1" * 40
         NAMES = ["Id", "c_bool", "c_i32", "c_i64", "c_f64", "c_date", "c_ts", "C_Text", "c_d5"]
         ROWS = [
             [1, True, 2147483647, 9223372036854775807, 2.25, "2026-12-30", "2026-12-30 01:02:03.123456", "日本語 😀", 9999.9],
@@ -210,17 +211,19 @@ sources:
 
             def do_POST(self):
                 form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if urlparse(self.path).path != f"/api/datasets/o/r/paths-info/{SHA}":
+                    return self.answer(404, b"", {"x-error-code": "RevisionNotFound"})
                 self.answer(200, json.dumps([entry(p) for p in form["paths"] if p in FILES]).encode())
 
             def do_GET(self):
                 path = unquote(urlparse(self.path).path)
                 if path == "/ready":
                     return self.answer(200, b"")
-                if path.startswith("/api/datasets/o/r/revision/"):
-                    return self.answer(200, json.dumps({"sha": "1" * 40, "lastModified": "2026-01-01T00:00:00.000Z"}).encode())
-                if path.startswith("/api/datasets/o/r/tree/"):
+                if path in ("/api/datasets/o/r/revision/main", f"/api/datasets/o/r/revision/{SHA}"):
+                    return self.answer(200, json.dumps({"sha": SHA, "lastModified": "2026-01-01T00:00:00.000Z"}).encode())
+                if path.rstrip("/") == f"/api/datasets/o/r/tree/{SHA}":
                     return self.answer(200, json.dumps([entry(name) for name in FILES]).encode())
-                data = FILES.get(path.rsplit("/", 1)[1]) if path.startswith("/datasets/o/r/resolve/") else None
+                data = FILES.get(path.removeprefix(f"/datasets/o/r/resolve/{SHA}/"))
                 if data is None:
                     return self.answer(404, b"", {"x-error-code": "EntryNotFound"})
                 if "Range" not in self.headers:
@@ -263,36 +266,70 @@ steps:
          (2,false,-128,-32768,-2147483648,-9223372036854775808,0,0,-1.5,-2.25,DATE '0001-01-01',TIME '00:00:00',TIMESTAMP '0001-01-01 00:00:00.000001',TIMESTAMP_MS '0001-01-01 00:00:00.001',TIMESTAMPTZ '1900-01-01 00:00:00+00','','\x00\xFF'::BLOB,-9999.9,-9999999999999999999999999999.9999999999,[-1,NULL],{'A':NULL,'b':NULL},'sad'),
          (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
         ) v("Id",c_bool,c_i8,c_i16,c_i32,c_i64,c_u8,c_u64,c_f32,c_f64,c_date,c_time,c_ts,c_tsms,c_tstz,"C_Text",c_bin,c_d5,c_d38,c_list,c_struct,c_en);
-        CREATE TABLE text_types AS SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, CASE "Id" WHEN 2 THEN 'a,"b"' ELSE "C_Text" END AS "C_Text" FROM types;
+        CREATE TABLE text_types AS SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, CASE "Id" WHEN 2 THEN 'a,"b"' ELSE "C_Text" END AS "C_Text", c_d5::DOUBLE AS c_d5 FROM types;
         CREATE TABLE wide AS PIVOT (
           SELECT g AS id, printf('c%03d', i) AS k, CASE WHEN g = i % 3 + 1 THEN NULL ELSE g * 10000 + i END AS v
           FROM range(1, 4) a(g), range(999) b(i)
         ) ON k USING first(v) GROUP BY id;
   - start: {}
+  # The types the Parquet format defines for the columns DuckDB wrote.
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_parquet' AND column_name NOT IN ('C_Text', 'c_bin', 'c_en', 'c_list', 'c_struct')
+    expect:
+      rows:
+        - [Id, 'Int32']
+        - [c_bool, 'Boolean']
+        - [c_i8, 'Int8']
+        - [c_i16, 'Int16']
+        - [c_i32, 'Int32']
+        - [c_i64, 'Int64']
+        - [c_u8, 'UInt8']
+        - [c_u64, 'UInt64']
+        - [c_f32, 'Float32']
+        - [c_f64, 'Float64']
+        - [c_date, 'Date32']
+        - [c_time, 'Time64(µs)']
+        - [c_ts, 'Timestamp(µs)']
+        - [c_tsms, 'Timestamp(ms)']
+        - [c_tstz, 'Timestamp(µs, "UTC")']
+        - [c_d5, 'Decimal128(5, 1)']
+        - [c_d38, 'Decimal128(38, 10)']
+  # A comparison cannot tell these milliseconds before 1970 from those a second later.
+  - query: SELECT "Id", CAST(c_tsms AS BIGINT) AS ms FROM types_parquet ORDER BY "Id"
+    expect: { rows: [['1', '-1'], ['2', '-62135596799999'], ['3', null]] }
   - query: SELECT "Id", c_bool, c_i8, c_i16, c_i32, c_i64, c_u8, c_u64, c_f32, c_f64, c_date, c_time, c_ts, c_tsms, c_tstz, "C_Text", c_d5, c_d38, c_en, encode(c_bin, 'hex') AS c_bin FROM types_parquet ORDER BY "Id"
     oracle-sql: SELECT "Id", c_bool, c_i8, c_i16, c_i32, c_i64, c_u8, c_u64, c_f32, c_f64, c_date, c_time, c_ts, c_tsms, c_tstz, "C_Text", c_d5, c_d38, c_en::VARCHAR AS c_en, lower(hex(c_bin)) AS c_bin FROM types ORDER BY "Id"
     comparison: exact
     expect: { oracle: want }
-  - query: SELECT "Id", c_list IS NULL AS no_list, c_list[1] AS l1, c_list[2] AS l2, c_list[3] AS l3, c_struct IS NULL AS no_struct, c_struct['A'] AS a, c_struct['b'] AS b FROM types_parquet ORDER BY "Id"
-    oracle-sql: SELECT "Id", c_list IS NULL AS no_list, c_list[1] AS l1, c_list[2] AS l2, c_list[3] AS l3, c_struct IS NULL AS no_struct, c_struct['A'] AS a, c_struct['b'] AS b FROM types ORDER BY "Id"
+  - query: SELECT "Id", c_list IS NULL AS no_list, array_length(c_list) AS n, c_list[1] AS l1, c_list[2] AS l2, c_list[3] AS l3, c_struct IS NULL AS no_struct, c_struct['A'] AS a, c_struct['b'] AS b FROM types_parquet ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_list IS NULL AS no_list, len(c_list) AS n, c_list[1] AS l1, c_list[2] AS l2, c_list[3] AS l3, c_struct IS NULL AS no_struct, c_struct['A'] AS a, c_struct['b'] AS b FROM types ORDER BY "Id"
     expect: { oracle: want }
-  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text" FROM types_csv ORDER BY "Id"
-    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text" FROM text_types ORDER BY "Id"
+  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_csv ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
+    comparison: exact
     expect: { oracle: want }
-  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text" FROM types_tsv ORDER BY "Id"
-    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text" FROM text_types ORDER BY "Id"
+  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_tsv ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
+    comparison: exact
     expect: { oracle: want }
   # JSON has no timestamp or date, so both are text there.
-  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text" FROM types_jsonl ORDER BY "Id"
-    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date::VARCHAR AS c_date, strftime(c_ts, '%Y-%m-%d %H:%M:%S.%f') AS c_ts, "C_Text" FROM text_types ORDER BY "Id"
+  - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_jsonl ORDER BY "Id"
+    oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date::VARCHAR AS c_date, strftime(c_ts, '%Y-%m-%d %H:%M:%S.%f') AS c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
+    comparison: exact
     expect: { oracle: want }
-  - query: SELECT table_name, count(*) AS n FROM information_schema.columns WHERE table_name LIKE 'wide%' GROUP BY table_name
-    expect: { rows: [[wide_parquet, '1000'], [wide_csv, '1000'], [wide_jsonl, '1000']] }
+  - query: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_parquet'
+    oracle-sql: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
+    expect: { oracle: want }
   - query: SELECT * FROM wide_parquet ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
     expect: { oracle: want }
+  - query: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_csv'
+    oracle-sql: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
+    expect: { oracle: want }
   - query: SELECT * FROM wide_csv ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
+    expect: { oracle: want }
+  - query: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_jsonl'
+    oracle-sql: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
     expect: { oracle: want }
   - query: SELECT * FROM wide_jsonl ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
