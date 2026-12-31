@@ -666,6 +666,7 @@ fn manifest_row(table_id: &str, snapshot_id: &str, file: &str) -> cayenne::metad
         recorded_statistics: None,
         partition_values: None,
         sketch_pending: false,
+        layout: None,
     }
 }
 

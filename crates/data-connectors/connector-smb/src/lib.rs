@@ -146,6 +146,8 @@ impl ListingTableConnector for SMB {
             vec!["user", "pass", "client_timeout"],
         )));
 
+        listing::scope_dataset_store_url(&mut smb_url, dataset, CONNECTOR_NAME)?;
+
         Ok(smb_url)
     }
 }

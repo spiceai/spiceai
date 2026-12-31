@@ -1,0 +1,19 @@
+# BM25 top-k search bench at 100m rows: the 21 queries of `search/searchbench_bm25.yaml` on the
+# first 100,000,000 rows of `s3://benchmarks/searchbench/otel_logs_100m/`, with the Tantivy index
+# and with the native Cayenne index. Runs daily with `searchbench-bm25.yaml`. Like
+# `hippodrome-100m.yaml`, both arms run on an xlarge runner, because a dev runner can lose contact
+# while it builds the 100m Tantivy index.
+tests:
+  bench:
+    - spicepod_path: search/hippodrome/otel_logs_100m-full_text_search-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/searchbench_bm25.yaml
+      runner_type: spiceai-dev-xlarge-runners
+      ready_wait: 7200
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_100m-full_text_search-cayenne[file]-object-native.yaml
+      query_set: scenario
+      scenario_query_file: search/searchbench_bm25.yaml
+      runner_type: spiceai-dev-xlarge-runners
+      ready_wait: 7200
+      validate_results: false
