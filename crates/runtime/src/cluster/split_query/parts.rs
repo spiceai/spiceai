@@ -179,7 +179,7 @@ impl Parts {
         futures::stream::poll_fn(move |cx| {
             let next = match rows.poll_next_unpin(cx) {
                 Poll::Pending => overdue.poll_unpin(cx).map(|late| Some(Err(late))),
-                ready => ready,
+                ready @ Poll::Ready(_) => ready,
             };
             match &next {
                 Poll::Pending => {}

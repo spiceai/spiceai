@@ -26,6 +26,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
+use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::collect_columns;
 
 use super::file_aggregate_exec::vortex_scan;
@@ -67,7 +68,7 @@ fn columns_read(source: &dyn FileSource) -> Vec<usize> {
     let mut columns: Vec<usize> = source
         .projection()
         .into_iter()
-        .flat_map(|projection| projection.column_indices())
+        .flat_map(ProjectionExprs::column_indices)
         .chain(
             source
                 .filter()
