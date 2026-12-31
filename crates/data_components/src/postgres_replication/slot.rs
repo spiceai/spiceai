@@ -937,10 +937,14 @@ async fn advance_slot_for_rebootstrap(
 
 /// The source's current WAL position, with the time just before it was read:
 /// every change durably committed at the source before then is at or below it.
-/// The server is asked to make it streamable (see [`make_streamable`]).
 /// `None` if the source takes longer than `timeout` to answer.
+///
+/// Unless it is at or below `streamed`, the server is asked to make it streamable
+/// (see [`make_streamable`]). That is not waited for, as the wait would count as
+/// lag.
 pub async fn read_source_head(
     params: &ReplicationParams,
+    streamed: u64,
     timeout: Duration,
 ) -> Result<Option<(u64, Instant)>> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -949,23 +953,24 @@ pub async fn read_source_head(
     };
     let (client, conn_task) = connected?;
     let read_at = Instant::now();
-    let lsn = tokio::time::timeout_at(deadline, current_wal_lsn(&client)).await;
-    let answered = match &lsn {
-        Ok(Ok(_)) => tokio::time::timeout_at(deadline, make_streamable(&client))
-            .await
-            .is_ok(),
-        Ok(Err(_)) => true,
-        Err(_) => false,
-    };
-    if !answered {
-        // Dropping the client does not close a connection with a query that is
-        // still unanswered.
-        conn_task.abort();
+    if let Ok(lsn) = tokio::time::timeout_at(deadline, current_wal_lsn(&client)).await {
+        let lsn = lsn?;
+        if lsn > streamed {
+            tokio::spawn(async move {
+                if tokio::time::timeout(timeout, make_streamable(&client))
+                    .await
+                    .is_err()
+                {
+                    conn_task.abort();
+                }
+            });
+        }
+        return Ok(Some((lsn, read_at)));
     }
-    match lsn {
-        Ok(lsn) => Ok(Some((lsn?, read_at))),
-        Err(_) => Ok(None),
-    }
+    // Dropping the client does not close a connection with a query that is
+    // still unanswered.
+    conn_task.abort();
+    Ok(None)
 }
 
 /// Have the server soon stream past any WAL position read before this call.

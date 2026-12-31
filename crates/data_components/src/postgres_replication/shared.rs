@@ -3622,9 +3622,9 @@ impl CatchUp {
             && self.tried_at.is_none_or(|at| at.elapsed() >= every)
     }
 
-    /// Read the source's WAL position.
-    async fn read_head(&mut self, params: &ReplicationParams) {
-        let error = match slot::read_source_head(params, SOURCE_HEAD_TIMEOUT).await {
+    /// Read the source's WAL position. Everything below `wal_end` has been sent.
+    async fn read_head(&mut self, params: &ReplicationParams, wal_end: u64) {
+        let error = match slot::read_source_head(params, wal_end, SOURCE_HEAD_TIMEOUT).await {
             Ok(Some(head)) => {
                 self.head = Some(head);
                 None
@@ -4177,7 +4177,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                             && catch_up.needs_head(source.least_ready_lag(), heartbeat_every)
                         {
                             tokio::select! {
-                                () = catch_up.read_head(&params) => {}
+                                () = catch_up.read_head(&params, wal_end.0) => {}
                                 () = crate::cdc::shutdown_signalled(shutdown_epoch) => {
                                     continue 'recv;
                                 }
