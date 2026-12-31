@@ -2761,9 +2761,22 @@ async fn executor_bind_app(
             .map(|state| state.location.clone()),
     );
     let secret_store_names: Vec<String> = app_def.secrets.iter().map(|s| s.name.clone()).collect();
-    *rt.app.write().await = Some(app_def);
-    rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
-
+    // On a `file://` state location the executors keep their own copies on
+    // SQLite, so neither the object-native metastore's features nor the
+    // location's check apply to them.
+    let state = app_def
+        .runtime
+        .state
+        .clone()
+        .filter(crate::state_location::executors_share_location);
+    rt.set_cayenne_vnext(
+        state.is_some()
+            && app_def
+                .runtime
+                .params
+                .get(crate::builder::CAYENNE_VNEXT_PARAM)
+                .is_some_and(|value| value == "enabled"),
+    );
     // Create a cluster client for secrets. This channel outlives every secret
     // resolution on the executor, so it is the one that most needs the keepalive
     // settings the app's `cluster_grpc_*` params carry.
@@ -2780,6 +2793,17 @@ async fn executor_bind_app(
     let expander = Box::new(ClusterSecretExpanderImpl::new(secrets_cluster_client));
     *rt.secrets.write().await =
         Secrets::new_for_cluster_executor(expander, executor_id, secret_store_names);
+
+    // Datasets that keep state in `runtime.state.location` wait for its check,
+    // which reads the location through the secrets bound above.
+    // It is installed before the Spicepod is published, so no dataset a
+    // concurrent load builds from the Spicepod misses it.
+    if let Some(state) = &state {
+        crate::state_location::install_executor_check(rt, state);
+    }
+    *rt.app.write().await = Some(app_def);
+    rt.search_primary_keys.update(Arc::clone(&rt.app)).await;
+    rt.declare_location_state().await;
 
     // Published once the scheduler's secrets are bound, which the log exporter
     // resolves its header templates through, and before the components below
