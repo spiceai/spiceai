@@ -198,7 +198,7 @@ use super::deletion_strategy::{
     PositionDeletionVector, RowConverterDeletionSnapshot,
 };
 use super::memory_account::CayenneMemoryAccount;
-use super::on_conflict::StagedInlineTombstones;
+use super::on_conflict::{StagedInlineTombstones, StagedKeyDeletes};
 use super::staging_wal::PreparedStagedAppend;
 use super::utils::{bytes_key, i64_key};
 use super::vortex_format::{
@@ -237,9 +237,10 @@ const INLINE_SETTLE_WAIT: Duration = Duration::from_secs(4);
 /// that may hide an inline row.
 const INLINE_SETTLE_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
-/// How long the writer's bake waits for the compaction lock once it has settled the
-/// inline rows, so that a pass of milliseconds does not waste the settle.
-const SETTLED_BAKE_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// How long the writer's bake tries for the compaction lock once it has settled the
+/// inline rows: the writes that ran meanwhile leave a manifest rebuild, which holds it
+/// for as long as the rebuild's metastore requests take.
+const SETTLED_BAKE_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// How many times a seq-prefix bake splices its off-fence deletion-index prune
 /// over the live index and tries to swap it in, before splicing under the fence
@@ -4817,6 +4818,8 @@ pub struct CayenneTableProvider {
     /// high and the next inline insert reschedules the checkpoint, by which time
     /// the fast backgrounded finalize has published and decremented this.
     staged_inline_tombstones: Arc<ArcSwap<StagedInlineTombstones>>,
+    /// Key deletes of upserts staged but not yet published. Shared across writer clones.
+    staged_key_deletes: Arc<StagedKeyDeletes>,
     /// Serialized bytes held in `cayenne_inlined_delete` for this table.
     ///
     /// Tombstones are written for EVERY superseded PK — including one whose prior
@@ -19441,6 +19444,7 @@ impl CayenneTableProvider {
                 crate::provider::structural_version::StructuralVersion::new(),
             ),
             staged_inline_tombstones: Arc::new(ArcSwap::default()),
+            staged_key_deletes: Arc::default(),
             inlined_tombstone_bytes: Arc::new(AtomicI64::new(
                 inlined_stats.tombstone_metastore_bytes(),
             )),
@@ -22616,6 +22620,7 @@ impl CayenneTableProvider {
             scan_input_version: Arc::clone(&self.scan_input_version),
             structural_version: Arc::clone(&self.structural_version),
             staged_inline_tombstones: Arc::clone(&self.staged_inline_tombstones),
+            staged_key_deletes: Arc::clone(&self.staged_key_deletes),
             inlined_tombstone_bytes: Arc::clone(&self.inlined_tombstone_bytes),
             published_inlined_seq: Arc::clone(&self.published_inlined_seq),
             inline_appends_in_flight: Arc::clone(&self.inline_appends_in_flight),
@@ -29172,6 +29177,14 @@ impl CayenneTableProvider {
             (None, None, base)
         };
 
+        #[cfg(test)]
+        assert!(self.write_lock.try_lock().is_err(), "EXP: staged without write_lock");
+        // Before any later write can publish: the caller holds `write_lock`. A write
+        // whose catalog commit is not deferred is on the SQLite metastore.
+        let staged_key_delete = delete_sequence
+            .filter(|_| defer_catalog_commit)
+            .map(|sequence| self.staged_key_deletes.hold(sequence));
+
         let position_sequence = delete_sequence.unwrap_or(snapshot_sequence);
         let (mut delete_files, position_deletions) = self
             .write_position_deletion_vectors_for_staged_on_conflict(delete_specs, position_sequence)
@@ -29359,6 +29372,7 @@ impl CayenneTableProvider {
             cleanup_armed: defer_catalog_commit,
             pending_inline_tombstone_owned: defer_catalog_commit && counted_in.is_some(),
             counted_in,
+            staged_key_delete,
             table: self.clone_for_write(),
             publish_as_protected_snapshot: !defer_catalog_commit,
             target_snapshot_id,
@@ -29634,6 +29648,11 @@ impl CayenneTableProvider {
             if let Some(counts) = prepared.counted_in.take() {
                 self.release_pending_inline_tombstone(&counts);
             }
+        }
+
+        // After the index holds the deletes, under the fence a merge reads both under.
+        if prepared.release_staged_key_delete() {
+            self.pending_delete_left();
         }
 
         // Threshold = the snapshot's OWN allocated `sequence_number` (reserved in
@@ -31600,6 +31619,19 @@ impl CayenneTableProvider {
     async fn compaction_lock_exclusive(&self) -> CompactionLockGuard<'_> {
         self.wait_for_compaction_lock(CompactionLockMode::Alone)
             .await
+    }
+
+    /// Wait until no guard holds the compaction lock, for at most `wait` or until
+    /// maintenance closes. Does not queue for it, which would hold up merges that share
+    /// the lock.
+    async fn wait_for_free_compaction_lock(&self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        while self.compaction_lock.is_held()
+            && self.maintenance_still_admitted()
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Wait for the compaction lock in `mode`, counted as waiting until the lock
@@ -37184,19 +37216,18 @@ impl CayenneTableProvider {
 
     /// [`Self::settle_inline_rows`] for a bake this instance is about to run, before it
     /// takes the compaction lock: the settle can wait seconds for writes, and merges
-    /// other instances return share that lock. Skipped, returning `None`, when the bake
-    /// would find the lock busy or too few snapshots; else returns the newest key delete
-    /// published before the settle.
-    async fn settle_inline_rows_before_own_bake(&self) -> Option<i64> {
+    /// other instances return share that lock. Skipped, returning `false`, when the bake
+    /// would find the lock busy or too few snapshots.
+    async fn settle_inline_rows_before_own_bake(&self) -> bool {
         let will_decline = self.compaction_lock.is_held()
             || self.leaves_bake_to_its_holder()
             || self.protected_snapshots.load().len() < self.bake_keep_recent_snapshots() + 2;
         if will_decline || !self.maintenance_still_admitted() {
-            return None;
+            return false;
         }
         let newest_delete = self.protected_merge_delete_fence(&self.pk_deletion_snapshot());
         self.settle_inline_rows(newest_delete).await;
-        Some(newest_delete)
+        true
     }
 
     /// `cutoff`, lowered to what the inline rows allow as they are settled now.
@@ -37269,7 +37300,11 @@ impl CayenneTableProvider {
         let started = Instant::now();
         // Read before the rewrite reads the index, so the rewrite has judged every
         // tombstone up to it.
-        let newest_delete = self.protected_merge_delete_fence(&self.pk_deletion_snapshot());
+        let newest_delete = {
+            let _fence = self.listing_fence.read().await;
+            let newest = self.protected_merge_delete_fence(&self.pk_deletion_snapshot());
+            self.protected_snapshot_merge_fence_and_floor(newest).0
+        };
         let stored = self
             .catalog
             .get_inlined_data_stats(&self.table_metadata.table_id)
@@ -46018,15 +46053,12 @@ impl CayenneTableProvider {
     /// Chooses the inputs of a seq-prefix bake, or says why none is due. With
     /// `hand_out`, for a bake another instance runs, the prefix ends before the
     /// first run in the claims and within the bytes that instance can read.
-    /// `fence_cap` is the newest key delete the bake may count as applied: one published
-    /// while it waited can be newer than the deletes of an update still staged (#18647).
     async fn plan_bake(
         &self,
         hand_out: Option<(
             &super::protected_merge_claims::ProtectedMergeClaimsView,
             Option<u64>,
         )>,
-        fence_cap: Option<i64>,
         read_held_back: &mut bool,
     ) -> std::result::Result<BakePlan, CompactionOutcome> {
         let keep_recent = self.bake_keep_recent_snapshots();
@@ -46043,7 +46075,6 @@ impl CayenneTableProvider {
             thresholds,
             fence_max_delete_seq,
             pending_floor,
-            fence_capped,
             clears_before_floor,
             deletion_snapshot,
             snapshot_at_capture,
@@ -46072,16 +46103,15 @@ impl CayenneTableProvider {
             // pending delete below the durable max is never tagged as baked; the
             // floor also gates the prefix eligibility stop below.
             let clears_before_floor = self.mem_tier_clear_count();
-            let newest_delete = self.protected_merge_delete_fence(&deletion_snapshot);
-            let uncapped_fence = fence_cap.map_or(newest_delete, |cap| newest_delete.min(cap));
-            let (fence_max_delete_seq, pending_floor) =
-                self.protected_snapshot_merge_fence_and_floor(uncapped_fence);
+            let (fence_max_delete_seq, pending_floor) = self
+                .protected_snapshot_merge_fence_and_floor(
+                    self.protected_merge_delete_fence(&deletion_snapshot),
+                );
             (
                 ids,
                 thresholds,
                 fence_max_delete_seq,
                 pending_floor,
-                pending_floor.is_some() || uncapped_fence < newest_delete,
                 clears_before_floor,
                 deletion_snapshot,
                 snapshot_at_capture,
@@ -46138,7 +46168,7 @@ impl CayenneTableProvider {
                 .unwrap_or_default();
             let threshold = thresholds.get(id).copied().unwrap_or(0);
             // Same eligibility rule as the size-tier subset pass: while a pending
-            // mem-tier delete or `fence_cap` caps the fence, an input tagged above it must not
+            // mem-tier or staged delete caps the fence, an input tagged above it must not
             // be folded — the output is retagged at the fence, and scans would
             // re-apply the `(fence, threshold]` deletions to its rows, masking a
             // key's live version. Thresholds are allocated sequences in creation
@@ -46146,7 +46176,7 @@ impl CayenneTableProvider {
             // stopping at the first above-fence input keeps the maximal sound
             // prefix; the rest become eligible when a clear of the tier lifts
             // the cap, and that clear asks for the pass.
-            if fence_capped && threshold > fence_max_delete_seq {
+            if pending_floor.is_some() && threshold > fence_max_delete_seq {
                 stopped_early = Some("above_fence");
                 break;
             }
@@ -46312,16 +46342,11 @@ impl CayenneTableProvider {
             return Ok(false);
         }
 
-        // Writes that ran during the settle may have left a short pass holding the lock.
-        let fence_cap = Box::pin(self.settle_inline_rows_before_own_bake()).await;
-        let waited = if fence_cap.is_some() {
-            tokio::time::timeout(SETTLED_BAKE_LOCK_WAIT, self.compaction_lock_exclusive())
-                .await
-                .ok()
-        } else {
-            None
-        };
-        let Some(_guard) = waited.or_else(|| self.try_compaction_lock_exclusive()) else {
+        if Box::pin(self.settle_inline_rows_before_own_bake()).await {
+            self.wait_for_free_compaction_lock(SETTLED_BAKE_LOCK_WAIT)
+                .await;
+        }
+        let Some(_guard) = self.try_compaction_lock_exclusive() else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::Bake,
@@ -46347,7 +46372,7 @@ impl CayenneTableProvider {
         }
 
         let compaction_start = std::time::Instant::now();
-        let plan = match Box::pin(self.plan_bake(None, fence_cap, read_held_back)).await {
+        let plan = match Box::pin(self.plan_bake(None, read_held_back)).await {
             Ok(plan) => plan,
             Err(declined) => {
                 maintenance_metrics::track_compaction(table_name, CompactionKind::Bake, declined);
@@ -48478,6 +48503,22 @@ impl CayenneTableProvider {
             .min()
     }
 
+    /// The oldest key delete the deletion index does not hold yet: one in the mem tier,
+    /// or one of an upsert that is staged and not published (#18647).
+    fn oldest_unpublished_delete(&self) -> Option<i64> {
+        self.min_pending_mem_tier_delete_sequence()
+            .into_iter()
+            .chain(self.staged_key_deletes.oldest())
+            .min()
+    }
+
+    /// A delete left the mem tier or its upsert published: asks for the pass it held
+    /// back ([`Self::note_held_back_by_pending_delete`]).
+    pub(crate) fn pending_delete_left(&self) {
+        self.mem_tier_clears.fetch_add(1, Ordering::SeqCst);
+        self.schedule_pass_held_back_by_pending_delete();
+    }
+
     /// The delete fence a protected-snapshot merge starts from, before
     /// [`Self::protected_snapshot_merge_fence_and_floor`] caps it below a pending
     /// mem-tier delete: the newest tombstone in `deletion_snapshot`, raised to the
@@ -48546,7 +48587,7 @@ impl CayenneTableProvider {
     /// no pending mem-tier delete it is the uncapped fence unchanged.
     #[must_use]
     fn protected_snapshot_merge_fence_and_floor(&self, uncapped_fence: i64) -> (i64, Option<i64>) {
-        let pending_floor = self.min_pending_mem_tier_delete_sequence();
+        let pending_floor = self.oldest_unpublished_delete();
         let fence = pending_floor.map_or(uncapped_fence, |floor| uncapped_fence.min(floor - 1));
         (fence, pending_floor)
     }
@@ -48635,7 +48676,7 @@ impl CayenneTableProvider {
 
     /// For [`Self::retire_bake_note_if_answered`], with no bake owed as the
     /// trigger read the index: whether the bake note is answered. It is if it is
-    /// not set, or if no delete is in the mem tier and then the deletion index is
+    /// not set, or if no delete is in the mem tier or staged and then the deletion index is
     /// still below `bake_trigger` and the memory ceiling. The tier is read first:
     /// a delete's checkpoint publishes its tombstones before it empties the tier,
     /// so an index read after the tier is seen empty counts them, while one read
@@ -48644,7 +48685,7 @@ impl CayenneTableProvider {
         if !self.bake_held_back_by_pending_delete.is_set() {
             return true;
         }
-        if self.mem_tier_holds_a_delete() {
+        if self.mem_tier_holds_a_delete() || self.staged_key_deletes.oldest().is_some() {
             return false;
         }
         #[cfg(test)]
@@ -60445,8 +60486,7 @@ impl CayenneTableProvider {
             drop(guards);
         }
         // The clear may have lifted the cap a pending delete put on a merge's fence.
-        self.mem_tier_clears.fetch_add(1, Ordering::SeqCst);
-        self.schedule_pass_held_back_by_pending_delete();
+        self.pending_delete_left();
         // Release the flushed bytes of every shard back to the process-global budget
         // once; survivor bytes stay resident. Bump the structural epoch once.
         crate::provider::mem_tier_budget::release_bytes(released_total);

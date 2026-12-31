@@ -1281,6 +1281,108 @@ async fn a_returned_bake_applies_the_deletes_of_an_overtaken_update() {
     }
 }
 
+/// The writer's bake that finds the compaction lock held once it settled gives up, and
+/// the next trigger runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_that_gives_up_on_the_lock_runs_on_the_next_trigger() {
+    let name = "own_bake_gives_up";
+    let mut pair = Pair::with_inline_rows(name, NativeCatalogConfig::default()).await;
+    pair.drain_writes_maintenance().await;
+    let table = Arc::clone(&pair.writer.table);
+    // No other instance asks for merges, so the writer bakes.
+    table.handed_out_merges.lock().last_asked = None;
+    let update = pair.stage_inline_update().await;
+    let held = pair.deletes_held();
+    let mut trigger = Box::pin(pair.trigger());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut trigger)
+            .await
+            .is_err(),
+        "the bake waits to settle"
+    );
+    let running_merge = table.compaction_lock_shared().await;
+    update.finish().await.expect("publish the update");
+    trigger.await;
+    assert!(pair.deletes_held() >= held, "the bake did not run");
+    assert!(table.bake_owed_now(), "the bake stays owed");
+    drop(running_merge);
+    pair.trigger().await;
+    assert!(pair.deletes_held() < held, "the next trigger bakes");
+    pair.assert_rows().await;
+}
+
+/// An update staged when a merge or bake is handed out, and overtaken by a later write,
+/// still replaces its rows in what comes back (#18647).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_handed_out_beside_an_overtaken_update_leaves_its_deletes() {
+    for (name, bake) in [
+        ("handed_out_merge_beside_staged", false),
+        ("handed_out_bake_beside_staged", true),
+    ] {
+        let config = VortexConfig {
+            compaction_background_interval_ms: 600_000,
+            compaction_trigger_protected_snapshots: 5,
+            bake_deletion_index_trigger: if bake { 100 } else { 1_000_000 },
+            ..VortexConfig::default()
+        };
+        let mut pair = Pair::configured(name, 9, config).await;
+        pair.drain_writes_maintenance().await;
+        let overtaken = pair.stage_update(100..200).await;
+        pair.upsert(300, 340, 3).await;
+        let merge = pair.hand_out().await;
+        assert_eq!(merge.bake, bake);
+        let merged = pair.merge(&merge).await;
+        assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
+        overtaken.finish().await.expect("publish the overtaken one");
+        pair.assert_rows().await;
+    }
+}
+
+/// A bake leaves out the snapshots above a staged update's deletes. A pass takes them
+/// once the update publishes, or fails, without another write or trigger (#18647).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_takes_what_a_staged_update_held_back_once_it_ends() {
+    for (name, publishes) in [("held_back_published", true), ("held_back_failed", false)] {
+        let mut pair = Pair::with_a_bake_due(name, 600_000).await;
+        pair.drain_writes_maintenance().await;
+        let table = Arc::clone(&pair.writer.table);
+        table.handed_out_merges.lock().last_asked = None;
+        let before = pair.live();
+        let without_the_update = pair.expected.clone();
+        let staged = pair.stage_update(100..200).await;
+        if !publishes {
+            pair.expected = without_the_update;
+        }
+        for batch in 0..5 {
+            pair.upsert(1000 + batch * 50, 1099 + batch * 50, 3).await;
+        }
+        let above: BTreeSet<String> = pair.live().difference(&before).cloned().collect();
+        assert_eq!(above.len(), 5);
+        assert!(
+            table
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake"),
+            "the bake takes the snapshots below the update"
+        );
+        assert!(pair.live().is_superset(&above), "it leaves those above");
+        if publishes {
+            staged.finish().await.expect("publish the update");
+        } else {
+            drop(staged);
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while pair.live().is_superset(&above) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a later pass takes them");
+        assert!(table.staged_key_deletes.oldest().is_none());
+        pair.assert_rows().await;
+    }
+}
+
 /// The record that settles the inline rows for a returned bake can land with its
 /// answer lost. The bake is then not committed, its return is not refused, and its
 /// files are kept for another return.

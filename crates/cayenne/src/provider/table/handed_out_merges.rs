@@ -514,14 +514,14 @@ impl CayenneTableProvider {
         }
         let claimed = self.protected_merge_claims.lock().view();
         if can_bake {
-            match Box::pin(self.plan_bake(Some((&claimed, max_bytes)), None, &mut false)).await {
+            match Box::pin(self.plan_bake(Some((&claimed, max_bytes)), &mut false)).await {
                 Ok(plan) => return BakeChoice::Due(plan.into()),
                 Err(CompactionOutcome::DeclinedLockBusy) => return BakeChoice::Blocked,
                 Err(CompactionOutcome::DeclinedOverPassBudget) => {}
                 Err(_) => return BakeChoice::NotDue,
             }
         }
-        match Box::pin(self.plan_bake(Some((&claimed, None)), None, &mut false)).await {
+        match Box::pin(self.plan_bake(Some((&claimed, None)), &mut false)).await {
             Ok(plan) => BakeChoice::Reserved(plan.selected_set),
             Err(CompactionOutcome::DeclinedLockBusy) => BakeChoice::Blocked,
             Err(_) => BakeChoice::NotDue,
@@ -1285,7 +1285,7 @@ impl CayenneTableProvider {
         };
         let cutoff = merged.cutoff;
         if self
-            .min_pending_mem_tier_delete_sequence()
+            .oldest_unpublished_delete()
             .is_some_and(|pending| pending <= newest_input.max(cutoff))
         {
             return Ok(true);
