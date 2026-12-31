@@ -4364,6 +4364,7 @@ impl CayenneTableProvider {
                     statistics: file.statistics.clone(),
                     partition_values: file.partition_values.clone(),
                     sketch_pending: true,
+                    layout: None,
                 },
             );
         }

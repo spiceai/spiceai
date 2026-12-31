@@ -6,8 +6,10 @@ those downloads can fail for reasons that have nothing to do with the change und
 `.github/scripts/cached_fetch.sh` fetches a file whose SHA-256 is pinned here, trying in
 order:
 
-1. `CI_CACHE_DIR`, a directory on the runner's host that outlives the job. Used on the
-   self-hosted Macs, which keep their disks between jobs.
+1. `CI_CACHE_DIR`, a local directory of verified downloads. For pinned tools in Actions,
+   `fetch_pinned.sh` defaults to `$HOME/Library/Caches/spice-ci/downloads` across jobs
+   on macOS and `$RUNNER_TEMP/spice-ci/downloads` within a Linux job. Set
+   `CI_CACHE_DIR` explicitly to override that choice or to an empty string to disable it.
 2. `CI_CACHE_URL`, the `ci-cache` bucket of the CI object store, read anonymously over
    HTTP at `<CI_CACHE_URL>/sha256/<sha256>`. Two attempts (one retry); a 404 or a 403 is a
    miss and is not retried, because the store answers 403 for a missing file to a reader
@@ -138,6 +140,13 @@ entry itself as `(Get-Content … | ConvertFrom-Json).'<name>'`, names its targe
   zip's `.sig` verifies with the AWS CLI team's key (fingerprint
   `FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC 4672 475C`, as AWS's install guide lists it); to
   bump it, verify the new zip the same way, in a throwaway `GNUPGHOME`, and pin its SHA-256.
+- **`awscli-macos`** pins the matching AWS CLI v2 package for Apple silicon. Before
+  updating its SHA-256, check the versioned package with `pkgutil --check-signature`
+  for Amazon's AMZN Mobile LLC identity (`94KV3E626L`) and Apple notarization.
+  `install-aws-cli` expands it under the job's temporary directory without running
+  the system installer. SpiceIO downloads use that executable with unsigned S3
+  requests to the loopback proxy and standard AWS retries. Only the pinned tools
+  belong in this cache. Queue binaries and test archives stay in their run's store.
 - **`duckdb-cli`**: the DuckDB CLI v1.5.5 zip for Linux x86_64 that `setup-spicescript` and
   `spicescript_dispatch.yml` install. DuckDB publishes no checksum files; the pin is the
   digest GitHub records for the release asset, checked against a download.

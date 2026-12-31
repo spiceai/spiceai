@@ -133,10 +133,11 @@ steps:
     eventually: 180s
   # Every key the source holds, and no other: a lost key fails here on its
   # own, apart from any extra row. Not `SELECT DISTINCT id`: on a duplicated
-  # key it returns both rows.
+  # key it returns both rows. The rows from before the outage pass the count
+  # above, so the wait for the source's current keys is here.
   - query: SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY id) AS copy FROM orders) WHERE copy = 1 ORDER BY id
     comparison: exact
-    eventually: 30s
+    eventually: 180s
   - query: SELECT id, amount, status FROM orders ORDER BY id
     comparison: exact
     eventually: 30s

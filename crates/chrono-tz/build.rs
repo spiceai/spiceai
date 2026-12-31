@@ -20,7 +20,7 @@ limitations under the License.
 //! This is the code generator of chrono-tz-build 0.5.0 (the crate that produced the
 //! tables chrono-tz 0.10.4 ships), without its `filter-by-regex` and `case-insensitive`
 //! modes. It writes `timezones.rs` (the `Tz` enum, its name lookup and its transitions)
-//! and `directory.rs` (the `Europe::London`-style constants and `IANA_TZDB_VERSION`, which
+//! and `directory.rs` (`IANA_TZDB_VERSION`, and the `Europe::London`-style constants, which
 //! only the tests use) to `OUT_DIR`, where `src/lib.rs` includes them.
 
 use std::collections::BTreeSet;
