@@ -20,8 +20,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use async_openai::config::AzureConfig;
-use async_openai::config::{Config, OPENAI_API_BASE};
+use async_openai::config::{AzureConfig, Config, OPENAI_API_BASE};
 use async_openai::{Client, config::OpenAIConfig, error::OpenAIError};
 use governor::Quota;
 use runtime_rate_control::{JitterConfig, RateController};
@@ -189,6 +188,8 @@ impl From<UsageTier> for Arc<RateController> {
 pub struct Openai<C: Config + Clone> {
     client: Client<C>,
     model: String,
+    /// The name an Azure `OpenAI` resource serves the model under, when it is not `model`.
+    deployment: Option<String>,
 
     rate_controller: Arc<RateController>,
     chat_backend: ChatBackend,
@@ -221,7 +222,7 @@ fn refusal_client<C: Config>(cfg: C) -> Client<C> {
 /// # Errors
 ///
 /// Returns an error when the HTTP client cannot be built (see
-/// [`crate::provider::client_without_retry`]).
+/// [`crate::provider::client_without_retry`]), or a credential cannot be sent in a header.
 pub fn new_azure_client(
     model: String,
     api_base: Option<&str>,
@@ -229,7 +230,7 @@ pub fn new_azure_client(
     deployment_name: Option<&str>,
     entra_token: Option<&str>,
     api_key: Option<&str>,
-) -> Result<Openai<AzureConfig>, OpenAIError> {
+) -> Result<Openai<AzureKeyConfig>, OpenAIError> {
     new_azure_client_with_chat_backend(
         model,
         api_base,
@@ -246,7 +247,7 @@ pub fn new_azure_client(
 /// # Errors
 ///
 /// Returns an error when the HTTP client cannot be built (see
-/// [`crate::provider::client_without_retry`]).
+/// [`crate::provider::client_without_retry`]), or a credential cannot be sent in a header.
 pub fn new_azure_client_with_chat_backend(
     model: String,
     api_base: Option<&str>,
@@ -255,20 +256,27 @@ pub fn new_azure_client_with_chat_backend(
     entra_token: Option<&str>,
     api_key: Option<&str>,
     chat_backend: ChatBackend,
-) -> Result<Openai<AzureConfig>, OpenAIError> {
-    let mut cfg = azure_config(&model, api_base, api_version, deployment_name);
+) -> Result<Openai<AzureKeyConfig>, OpenAIError> {
+    let mut azure = azure_config(&model, api_base, api_version, deployment_name);
 
     if let Some(api_key) = api_key {
-        cfg = cfg.with_api_key(api_key);
+        ensure_header_value("API key", api_key)?;
+        azure = azure.with_api_key(api_key);
     }
 
     if let Some(entra_token) = entra_token {
-        cfg = cfg.with_entra_token(entra_token);
+        ensure_header_value("Microsoft Entra token", entra_token)?;
+        azure = azure.with_entra_token(entra_token);
     }
 
+    let credential = entra_token.or(api_key).unwrap_or_default();
     Ok(Openai {
-        client: refusal_client(cfg),
+        client: refusal_client(AzureKeyConfig {
+            azure,
+            credential: Arc::new(secrecy::SecretString::from(credential)),
+        }),
         model,
+        deployment: deployment_name.map(str::to_string),
         rate_controller: default_rate_controller(),
         chat_backend,
         endpoint: Endpoint::Azure(AzureApiVersion::parse(api_version)),
@@ -285,12 +293,64 @@ fn azure_config(
 ) -> AzureConfig {
     let mut cfg = AzureConfig::new().with_deployment_id(deployment_name.unwrap_or(model));
     if let Some(api_base) = api_base {
-        cfg = cfg.with_api_base(api_base);
+        cfg = cfg.with_api_base(api_base.trim_end_matches('/'));
     }
     if let Some(api_version) = api_version {
         cfg = cfg.with_api_version(api_version);
     }
     cfg
+}
+
+/// The URL of `path` on an Azure `OpenAI` resource. The Responses API belongs to the resource and
+/// reads the deployment from the request's `model`, unlike the operations under
+/// `/openai/deployments/{deployment}`.
+/// <https://learn.microsoft.com/azure/ai-services/openai/how-to/responses>
+fn azure_url(azure: &AzureConfig, path: &str) -> String {
+    if path.starts_with("/responses") {
+        format!("{}/openai{path}", azure.api_base())
+    } else {
+        azure.url(path)
+    }
+}
+
+/// Refuses a credential that an HTTP header cannot carry, which the client would panic on.
+fn ensure_header_value(name: &str, value: &str) -> Result<(), OpenAIError> {
+    if reqwest::header::HeaderValue::from_str(value).is_ok() {
+        return Ok(());
+    }
+    Err(OpenAIError::InvalidArgument(format!(
+        "The {name} has a character that an HTTP header cannot carry, such as a line break at its end. Remove it from the parameter or secret that holds the {name}."
+    )))
+}
+
+/// The config of an Azure `OpenAI` client that authenticates with an API key or a Microsoft Entra
+/// token that does not change.
+#[derive(Clone, Debug)]
+pub struct AzureKeyConfig {
+    azure: AzureConfig,
+    credential: Arc<secrecy::SecretString>,
+}
+
+impl Config for AzureKeyConfig {
+    fn headers(&self) -> reqwest::header::HeaderMap {
+        self.azure.headers()
+    }
+
+    fn url(&self, path: &str) -> String {
+        azure_url(&self.azure, path)
+    }
+
+    fn query(&self) -> Vec<(&str, &str)> {
+        self.azure.query()
+    }
+
+    fn api_base(&self) -> &str {
+        self.azure.api_base()
+    }
+
+    fn api_key(&self) -> Arc<secrecy::SecretString> {
+        Arc::clone(&self.credential)
+    }
 }
 
 /// The config of an Azure `OpenAI` client that authenticates every request with the current
@@ -321,7 +381,7 @@ impl Config for AzureTokenConfig {
     }
 
     fn url(&self, path: &str) -> String {
-        self.azure.url(path)
+        azure_url(&self.azure, path)
     }
 
     fn query(&self) -> Vec<(&str, &str)> {
@@ -359,6 +419,7 @@ pub fn new_azure_client_with_token_provider(
     Ok(Openai {
         client: refusal_client(AzureTokenConfig { azure, token }),
         model,
+        deployment: deployment_name.map(str::to_string),
         rate_controller: default_rate_controller(),
         chat_backend,
         endpoint: Endpoint::Azure(AzureApiVersion::parse(api_version)),
@@ -396,7 +457,7 @@ pub fn new_openai_client(
 /// # Errors
 ///
 /// Returns an error when the HTTP client cannot be built (see
-/// [`crate::provider::client_without_retry`]).
+/// [`crate::provider::client_without_retry`]), or a credential cannot be sent in a header.
 pub fn new_openai_client_with_chat_backend(
     model: String,
     api_base: Option<&str>,
@@ -410,14 +471,17 @@ pub fn new_openai_client_with_chat_backend(
     let mut cfg = OpenAIConfig::new().with_api_key("");
 
     if let Some(org_id) = org_id {
+        ensure_header_value("organization ID", org_id)?;
         cfg = cfg.with_org_id(org_id);
     }
 
     if let Some(project_id) = project_id {
+        ensure_header_value("project ID", project_id)?;
         cfg = cfg.with_project_id(project_id);
     }
 
     if let Some(api_key) = api_key {
+        ensure_header_value("API key", api_key)?;
         cfg = cfg.with_api_key(api_key);
     }
     if let Some(api_base) = api_base {
@@ -427,6 +491,7 @@ pub fn new_openai_client_with_chat_backend(
     Ok(Openai {
         client: refusal_client(cfg),
         model,
+        deployment: None,
         rate_controller: usage_tier.map_or_else(default_rate_controller, Into::into),
         chat_backend,
         endpoint: Endpoint::OpenAiCompatible,
@@ -467,6 +532,7 @@ pub fn new_openai_client_with_token_provider(
     Ok(Openai {
         client: refusal_client(cfg),
         model,
+        deployment: None,
         rate_controller: usage_tier.map_or_else(default_rate_controller, Into::into),
         chat_backend,
         endpoint: Endpoint::OpenAiCompatible,
@@ -503,6 +569,7 @@ fn openai_with_client<C: Config + Clone>(model: String, client: Client<C>) -> Op
     Openai {
         client,
         model,
+        deployment: None,
         rate_controller: default_rate_controller(),
         chat_backend: ChatBackend::ChatCompletions,
         endpoint: Endpoint::OpenAiCompatible,
@@ -511,6 +578,11 @@ fn openai_with_client<C: Config + Clone>(model: String, client: Client<C>) -> Op
 }
 
 impl<C: Config + Clone> Openai<C> {
+    /// The `model` of a Responses API request: on Azure `OpenAI`, the deployment.
+    fn responses_model(&self) -> &str {
+        self.deployment.as_deref().unwrap_or(&self.model)
+    }
+
     /// Returns true if the `OpenAI` compatible model supports [structured outputs](https://platform.openai.com/docs/guides/structured-outputs/).
     /// This is only supported for GPT-4o models from `OpenAI` (i.e not any other compatible servers).
     fn supports_structured_output(&self) -> bool {

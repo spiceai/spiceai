@@ -35,7 +35,7 @@ impl<C: Config + Send + Sync + Clone> Responses for Openai<C> {
 
         let mut req = CreateResponseArgs::default()
             .input("ping")
-            .model(self.model.clone())
+            .model(self.responses_model())
             .build()
             .boxed()
             .context(FailedToLoadModelSnafu)?;
@@ -57,7 +57,7 @@ impl<C: Config + Send + Sync + Clone> Responses for Openai<C> {
 
     async fn responses_stream(&self, req: CreateResponse) -> Result<ResponseStream, OpenAIError> {
         let mut inner_req = req.clone();
-        inner_req.model = Some(self.model.clone());
+        inner_req.model = Some(self.responses_model().to_string());
 
         let permit = self
             .rate_controller
@@ -74,7 +74,7 @@ impl<C: Config + Send + Sync + Clone> Responses for Openai<C> {
 
     async fn responses_request(&self, req: CreateResponse) -> Result<Response, OpenAIError> {
         let mut inner_req = req.clone();
-        inner_req.model = Some(self.model.clone());
+        inner_req.model = Some(self.responses_model().to_string());
 
         let permit = self
             .rate_controller

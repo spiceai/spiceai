@@ -1473,7 +1473,7 @@ fn validate_temperature(
 /// `azure_entra_token` builds. `component_name` is the model's name in the Spicepod.
 pub(crate) enum AzureClient {
     Federated(llms::openai::Openai<llms::openai::AzureTokenConfig>),
-    Key(llms::openai::Openai<llms::openai::AzureConfig>),
+    Key(llms::openai::Openai<llms::openai::AzureKeyConfig>),
 }
 
 pub(crate) async fn azure_client(
