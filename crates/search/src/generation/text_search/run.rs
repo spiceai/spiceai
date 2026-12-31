@@ -246,6 +246,10 @@ impl<'a> From<&'a SegmentRun> for OpenRun<'a> {
 /// Opens `runs` as one read-only index with `schema` and `settings`: one segment per run,
 /// showing the documents each run's alive set keeps.
 ///
+/// `schema` must be the one the runs were written with, each field's tokenizer included: a
+/// run does not carry it, and one opened with another analyzer is searched for terms it
+/// does not hold.
+///
 /// # Errors
 ///
 /// Fails if two runs hold the same segment, an alive set does not match its segment, or
@@ -595,6 +599,7 @@ mod tests {
             ("standard", "café", vec![1]),
             ("standard", "caf", vec![]),
             ("ascii", "caf", vec![1]),
+            ("ascii", "café", vec![1]),
             ("ascii", "cafe", vec![2]),
         ] {
             assert_eq!(ids_on(&index, field, query), expected, "{field}: '{query}'");

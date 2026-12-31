@@ -3912,8 +3912,9 @@ mod tests {
     }
 
     /// A window's entries, prepared before the table commits and published by it, and a
-    /// replacing replay of the same rows after them, are written and found with each field's
-    /// own analyzer: the unstemmed word, the accented letter, the ASCII letters before it.
+    /// replacing replay of all but the last row after them, are written and found with each
+    /// field's own analyzer: the unstemmed word, the accented letter, the ASCII letters
+    /// before it. The row the replay leaves out is gone.
     #[tokio::test]
     async fn a_prepared_window_and_a_replacing_replay_use_each_fields_analyzer() {
         async fn found(index: &FullTextDatabaseIndex, hash: &str) -> [Vec<i32>; 8] {
@@ -4001,14 +4002,16 @@ mod tests {
             .await
             .expect("open the replacing window");
         index
-            .compute_index(vec![batch])
+            .compute_index(vec![batch.slice(0, 3)])
             .await
-            .expect("replay the rows");
+            .expect("replay the first three rows");
         index
             .on_write_complete()
             .await
             .expect("complete the replay");
-        assert_eq!(found(&index, &hash).await, expected);
+        let mut replayed = expected;
+        replayed[7] = vec![];
+        assert_eq!(found(&index, &hash).await, replayed);
     }
 
     // Regression test for #12274: an index created before the runtime changed the tokenizer it
