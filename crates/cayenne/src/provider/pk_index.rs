@@ -204,6 +204,12 @@ pub(crate) enum RowLocation {
     /// `file_path` `Arc` is shared across all rows in the same file, so the
     /// per-entry cost is one pointer + the `u64` position.
     FilePositioned { file_path: Arc<str>, position: u64 },
+    /// Row lives in a file or in the inline memtable; tombstoned in both. Set
+    /// for a key of a staged write whose entry says [`RowLocation::Inlined`]: the
+    /// inline version the write replaces stays visible until the write publishes,
+    /// and a newer one may be there when it finishes.
+    /// Recorded over any other entry it becomes `FileUnlocated`.
+    FileOrInlined,
 }
 
 impl RowLocation {
@@ -213,6 +219,25 @@ impl RowLocation {
     /// and in the file a checkpoint or spill moves it to, and the mem-tier append
     /// folds both key lists into its own tombstones.
     pub(crate) const MEM_TIER: Self = Self::FileUnlocated;
+
+    /// Whether the row may be in the inline memtable.
+    pub(crate) fn may_be_inlined(&self) -> bool {
+        matches!(self, Self::Inlined | Self::FileOrInlined)
+    }
+
+    /// Whether the row may be outside the inline memtable.
+    pub(crate) fn may_be_in_file(&self) -> bool {
+        !matches!(self, Self::Inlined)
+    }
+
+    /// The location to keep when `self` is recorded over `existing`.
+    fn recorded_over(self, existing: Option<&Self>) -> Self {
+        match (&self, existing) {
+            (Self::FileOrInlined, Some(existing)) if existing.may_be_inlined() => self,
+            (Self::FileOrInlined, _) => Self::FileUnlocated,
+            _ => self,
+        }
+    }
 }
 
 /// Outcome of [`CachedPkKeyset::try_insert_with_digest`].
@@ -323,7 +348,8 @@ impl CachedPkKeyset {
         );
         match self.keys.entry(digest) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
-                self.may_hold_inlined |= matches!(location, RowLocation::Inlined);
+                let location = location.recorded_over(Some(&entry.get().location));
+                self.may_hold_inlined |= location.may_be_inlined();
                 entry.get_mut().location = location;
                 PkKeysetInsertOutcome::Updated
             }
@@ -332,7 +358,8 @@ impl CachedPkKeyset {
                 if self.approx_bytes.saturating_add(entry_bytes) > max_bytes {
                     return PkKeysetInsertOutcome::OverBudget;
                 }
-                self.may_hold_inlined |= matches!(location, RowLocation::Inlined);
+                let location = location.recorded_over(None);
+                self.may_hold_inlined |= location.may_be_inlined();
                 self.approx_bytes = self.approx_bytes.saturating_add(entry_bytes);
                 entry.insert(PkKeysetEntry {
                     row: key.clone(),
@@ -351,7 +378,7 @@ impl CachedPkKeyset {
     /// with `FileUnlocated`.
     pub(crate) fn insert_if_absent(&mut self, key: OwnedRow, location: RowLocation) {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.keys.entry(pk_digest(&key)) {
-            self.may_hold_inlined |= matches!(location, RowLocation::Inlined);
+            self.may_hold_inlined |= location.may_be_inlined();
             self.approx_bytes = self
                 .approx_bytes
                 .saturating_add(approx_pk_keyset_entry_bytes(&key));
@@ -360,6 +387,18 @@ impl CachedPkKeyset {
                 location,
                 sequence: 0,
             });
+        }
+    }
+
+    /// Add a key of a write that has staged but not published. The version it
+    /// replaces may still be inline, so an entry that says so covers both.
+    pub(crate) fn insert_staged(&mut self, key: OwnedRow) {
+        match self.keys.get_mut(&pk_digest(&key)) {
+            Some(entry) if entry.location.may_be_inlined() => {
+                entry.location = RowLocation::FileOrInlined;
+            }
+            Some(_) => {}
+            None => self.insert_if_absent(key, RowLocation::FileUnlocated),
         }
     }
 
@@ -439,7 +478,7 @@ impl CachedPkKeyset {
 
     /// Record a location about to be written into the keyset.
     fn note_location(&mut self, location: &RowLocation) {
-        self.may_hold_inlined |= matches!(location, RowLocation::Inlined);
+        self.may_hold_inlined |= location.may_be_inlined();
     }
 
     /// Forget every captured row position: relabel each `FilePositioned` entry
@@ -833,6 +872,43 @@ impl PkBloom {
             u64::try_from(self.inserted_keys).unwrap_or(u64::MAX),
             u64::try_from(self.size_bytes()).unwrap_or(u64::MAX / 8) * 8,
         )
+    }
+
+    /// The number of distinct keys inserted, estimated from the share of bits
+    /// set in a sample of the filter. At most one key per four bits: a filter
+    /// that full tells keys apart too poorly to count them.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "an estimate, and the cast saturates for a full filter"
+    )]
+    pub(crate) fn distinct_keys(&self) -> usize {
+        const SAMPLE_BITS: usize = 1 << 20;
+        let (set, bits_per_key): (u32, u32) = match &self.repr {
+            PkBloomRepr::Scattered { bits, .. } => (
+                bits.iter()
+                    .take(SAMPLE_BITS / 64)
+                    .map(|word| word.count_ones())
+                    .sum(),
+                PK_BLOOM_NUM_HASHES,
+            ),
+            PkBloomRepr::SplitBlock { blocks, .. } => (
+                blocks
+                    .iter()
+                    .take(SAMPLE_BITS / SPLIT_BLOCK_BITS)
+                    .flatten()
+                    .map(|lane| lane.count_ones())
+                    .sum(),
+                8,
+            ),
+        };
+        let bits = self.size_bytes() * 8;
+        let share = f64::from(set) / bits.min(SAMPLE_BITS) as f64;
+        let keys = -(-share).ln_1p() * bits as f64 / f64::from(bits_per_key);
+        (keys.round() as usize)
+            .min(bits / 4)
+            .min(self.inserted_keys)
     }
 
     /// The frame version this filter serializes as.
@@ -1327,6 +1403,14 @@ impl CachedPkIndex {
         }
     }
 
+    /// The keys held, each counted once; see [`PkBloom::distinct_keys`].
+    pub(crate) fn distinct_keys(&self) -> usize {
+        match self {
+            Self::Exact(keyset) => keyset.len(),
+            Self::Bloom(bloom) => bloom.distinct_keys(),
+        }
+    }
+
     /// Approximate resident bytes for memory accounting: the exact keyset's
     /// running byte tally, or the bloom's fixed bit-array size.
     pub(crate) fn approx_bytes(&self) -> usize {
@@ -1576,7 +1660,8 @@ impl PendingPkKeys {
         // its most recent commit put it.
         for batch in &self.batches {
             for (digest, _) in batch.keys.iter_with_digest() {
-                locations.insert(digest, batch.location.clone());
+                let location = batch.location.clone().recorded_over(locations.get(&digest));
+                locations.insert(digest, location);
             }
         }
         Some(PendingPkExistence {
@@ -1737,11 +1822,10 @@ enum InlineFlush {
 }
 
 /// The location a key lives at after a checkpoint moved every inline row into a
-/// file: an `Inlined` entry now names a file row whose position is unknown.
-/// Everything else is unchanged.
-/// Returns whether it was `Inlined`.
+/// file: an entry that may be inline now names a file row whose position is
+/// unknown. Everything else is unchanged. Returns whether it may have been inline.
 fn relocate_inlined(location: &mut RowLocation) -> bool {
-    let inlined = matches!(location, RowLocation::Inlined);
+    let inlined = location.may_be_inlined();
     if inlined {
         *location = RowLocation::FileUnlocated;
     }
@@ -1896,6 +1980,18 @@ impl BoundedShardedPkIndexBuilder {
         self.degrade_if_over_budget();
     }
 
+    /// [`CachedPkKeyset::insert_staged`]. In bloom mode a plain bloom insert.
+    pub(crate) fn insert_staged(&mut self, key: OwnedRow) {
+        if let Some(blooms) = &mut self.blooms {
+            let s = shard_of_pk(key.as_ref(), blooms.len());
+            blooms[s].insert(key.as_ref());
+            return;
+        }
+        let s = self.shard_of(&key);
+        self.shards[s].insert_staged(key);
+        self.degrade_if_over_budget();
+    }
+
     /// Raise every retained entry's OCC sequence to at least `sequence` (the
     /// end-of-scan high-water; see `CachedPkKeyset::stamp_all_sequences_min`).
     /// No-op once degraded — bloomed tables fall back to per-table OCC.
@@ -2033,6 +2129,17 @@ impl ShardedPkIndex {
             Self::Bloom(blooms) => blooms
                 .iter()
                 .map(PkBloom::size_bytes)
+                .fold(0, usize::saturating_add),
+        }
+    }
+
+    /// The keys held, each counted once; see [`PkBloom::distinct_keys`].
+    pub(crate) fn distinct_keys(&self) -> usize {
+        match self {
+            Self::Exact(_) => self.key_count(),
+            Self::Bloom(blooms) => blooms
+                .iter()
+                .map(PkBloom::distinct_keys)
                 .fold(0, usize::saturating_add),
         }
     }
@@ -2762,6 +2869,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn distinct_keys_ignores_repeated_inserts() {
+        for keys in [1_000_usize, 40_000, 400_000] {
+            // The scattered layout's hash collides more, so it reads as fewer keys.
+            for (mut bloom, percent) in [
+                (
+                    PkBloom::with_expected_keys(keys, COLD_PK_BLOOM_PER_FILE_MAX_BYTES),
+                    5,
+                ),
+                (
+                    PkBloom::scattered_with_expected_keys(keys, COLD_PK_BLOOM_PER_FILE_MAX_BYTES),
+                    10,
+                ),
+            ] {
+                assert_eq!(bloom.distinct_keys(), 0);
+                for key in (0..keys).cycle().take(keys * 5) {
+                    bloom.insert(&(key as u64).to_be_bytes());
+                }
+                assert_eq!(bloom.inserted_keys, keys * 5);
+                let distinct = bloom.distinct_keys();
+                assert!(
+                    distinct.abs_diff(keys) <= keys * percent / 100,
+                    "{distinct} is not within {percent}% of {keys}"
+                );
+            }
+        }
+        let mut full = PkBloom::with_expected_keys(10, COLD_PK_BLOOM_PER_FILE_MAX_BYTES);
+        for key in 0..100_000_u64 {
+            full.insert(&key.to_be_bytes());
+        }
+        assert_eq!(full.distinct_keys(), full.size_bytes() * 2);
     }
 
     /// `with_expected_keys` must round the bit count UP.

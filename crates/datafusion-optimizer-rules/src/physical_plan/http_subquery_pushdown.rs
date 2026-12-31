@@ -21,7 +21,6 @@ limitations under the License.
 //! subqueries against HTTP datasets to produce one HTTP request per subquery
 //! value.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -58,6 +57,7 @@ use datafusion::{
 };
 use datafusion_expr::JoinType;
 use futures::TryStreamExt;
+use indexmap::IndexSet;
 
 use data_components::http::provider::HttpExec;
 
@@ -722,22 +722,45 @@ impl ExecutionPlan for HttpWithDeferredParamsExec {
     }
 }
 
-/// Execute the build-side plan asynchronously and collect all unique non-null,
-/// deduplicated string values from the specified column. NULLs are skipped
-/// (SQL `IN` never matches NULL), but empty strings are preserved — they are
-/// valid SQL values and downstream `HttpExec`/provider validation decides
-/// whether they are acceptable for the target column. Returns an error if the
-/// subquery produces more than [`MAX_MATERIALIZED_VALUES`] unique values.
 async fn materialize_string_values(
     plan: &Arc<dyn ExecutionPlan>,
     context: &Arc<TaskContext>,
     col_index: usize,
 ) -> Result<Vec<String>, DataFusionError> {
-    let batches = datafusion::physical_plan::collect(Arc::clone(plan), Arc::clone(context)).await?;
+    try_materialize_string_values(plan, context, col_index, |count, _| {
+        if count >= MAX_MATERIALIZED_VALUES {
+            return Err(DataFusionError::Plan(format!(
+                "HttpWithDeferredParamsExec: subquery produced more than {MAX_MATERIALIZED_VALUES} unique values, aborting pushdown"
+            )));
+        }
+        Ok(())
+    }).await
+}
 
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut values = Vec::new();
-    for (batch_index, batch) in batches.iter().enumerate() {
+/// Execute the build-side plan asynchronously and collect all unique non-null,
+/// deduplicated string values from the specified column. NULLs are skipped
+/// (SQL `IN` never matches NULL), but empty strings are preserved — they are
+/// valid SQL values and downstream `HttpExec`/provider validation decides
+/// whether they are acceptable for the target column. Before allocating each
+/// distinct string, call `reserve` with the current count and the new value.
+///
+/// # Errors
+///
+/// Returns an error if execution fails, the requested column is missing or
+/// not a string, or the caller refuses the next value.
+pub async fn try_materialize_string_values(
+    plan: &Arc<dyn ExecutionPlan>,
+    context: &Arc<TaskContext>,
+    col_index: usize,
+    mut reserve: impl FnMut(usize, &str) -> Result<(), DataFusionError>,
+) -> Result<Vec<String>, DataFusionError> {
+    // Retain distinct parameters in arrival order, without retaining each
+    // source batch (including duplicates) for the life of the request.
+    let mut batches =
+        datafusion::physical_plan::execute_stream(Arc::clone(plan), Arc::clone(context))?;
+    let mut values = IndexSet::new();
+    let mut batch_index = 0;
+    while let Some(batch) = batches.try_next().await? {
         if batch.num_columns() <= col_index {
             return Err(DataFusionError::Internal(format!(
                 "HttpWithDeferredParamsExec: build-side batch {batch_index} is missing column index {col_index}; batch has {} columns",
@@ -745,6 +768,11 @@ async fn materialize_string_values(
             )));
         }
         let array = batch.column(col_index);
+        // A prepared IN (SELECT NULL) can have an untyped NULL array. Like
+        // a nullable string array containing only NULLs it supplies no keys.
+        if array.data_type() == &DataType::Null {
+            continue;
+        }
 
         let string_iter: Box<dyn Iterator<Item = Option<&str>>> =
             if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
@@ -761,18 +789,15 @@ async fn materialize_string_values(
             };
 
         for val in string_iter.flatten() {
-            if seen.insert(val) {
-                if values.len() >= MAX_MATERIALIZED_VALUES {
-                    return Err(DataFusionError::Plan(format!(
-                        "HttpWithDeferredParamsExec: subquery produced more than {MAX_MATERIALIZED_VALUES} unique values, aborting pushdown"
-                    )));
-                }
-                values.push(val.to_string());
+            if !values.contains(val) {
+                reserve(values.len(), val)?;
+                values.insert(val.to_string());
             }
         }
+        batch_index += 1;
     }
 
-    Ok(values)
+    Ok(values.into_iter().collect())
 }
 
 /// Walk the `plan` tree, find the `HttpExec` leaf, and replace it with a new
