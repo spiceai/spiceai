@@ -32,6 +32,7 @@ use object_store::{
     GetOptions, GetResult, GetResultPayload, ObjectMeta, ObjectStore, PutOptions, PutResult,
     path::Path,
 };
+use snafu::Snafu;
 use suppaftp::tokio::AsyncFtpStream;
 use suppaftp::types::FileType;
 use suppaftp::{FtpError, Status};
@@ -55,6 +56,48 @@ const DEFAULT_POOL_SIZE: u32 = 4;
 /// calls even once the server recovers. 20s leaves the attempt failing inside the
 /// window the pool is already willing to wait.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to wait for a server after login: for one reply, for the next bytes of a transfer, or
+/// for a transfer to open (the data port, the connection to it and the first reply together).
+///
+/// The same as curl's default for a server's reply (`CURLOPT_SERVER_RESPONSE_TIMEOUT`). A
+/// `client_timeout` above it raises it; a lower one bounds only the connection attempt, as
+/// documented.
+const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+/// How long a pooled session may take to answer `NOOP` before it is replaced.
+///
+/// Under the 30s `Pool::get` waits, so that it can still open another session.
+const POOL_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// The server stopped answering a session that had logged in.
+#[derive(Debug, Snafu)]
+#[snafu(display(
+    "{action}: the server did not answer within {limit:?}. If it is only slow, set `client_timeout` to a longer time"
+))]
+struct ServerSilentError {
+    action: String,
+    limit: Duration,
+}
+
+/// Fail `reply`, one wait for the server, when nothing arrives within `limit`.
+async fn within_silence_limit<T>(
+    limit: Duration,
+    action: impl FnOnce() -> String,
+    reply: impl Future<Output = T>,
+) -> object_store::Result<T> {
+    tokio::time::timeout(limit, reply).await.map_err(|_| {
+        generic_error(
+            STORE_NAME,
+            ServerSilentError {
+                action: action(),
+                limit,
+            },
+        )
+    })
+}
+
+fn is_server_silent(error: &object_store::Error) -> bool {
+    matches!(error, object_store::Error::Generic { source, .. } if source.is::<ServerSilentError>())
+}
 
 /// Apply a connection deadline to `attempt`, reporting expiry against `addr`.
 async fn with_connect_deadline<T>(
@@ -119,6 +162,25 @@ async fn connect_and_login(
     with_connect_deadline(&addr, bound, attempt).await
 }
 
+/// A pooled session, which leaves the pool when a command on it was given up without its reply.
+/// The next command would wait for the same silent server, or read that reply as its own.
+struct PooledSession {
+    client: AsyncFtpStream,
+    awaits_reply: bool,
+}
+
+impl PooledSession {
+    async fn run<T>(
+        &mut self,
+        commands: impl AsyncFnOnce(&mut AsyncFtpStream) -> object_store::Result<T>,
+    ) -> object_store::Result<T> {
+        self.awaits_reply = true;
+        let result = commands(&mut self.client).await;
+        self.awaits_reply = result.as_ref().is_err_and(is_server_silent);
+        result
+    }
+}
+
 /// Connection manager for bb8 connection pool.
 #[derive(Clone)]
 struct FTPConnectionManager {
@@ -142,7 +204,7 @@ impl std::fmt::Debug for FTPConnectionManager {
 }
 
 impl bb8::ManageConnection for FTPConnectionManager {
-    type Connection = AsyncFtpStream;
+    type Connection = PooledSession;
     type Error = object_store::Error;
 
     fn connect(&self) -> impl Future<Output = Result<Self::Connection, Self::Error>> + Send {
@@ -152,15 +214,31 @@ impl bb8::ManageConnection for FTPConnectionManager {
         let port = self.port.clone();
         let timeout = self.timeout;
 
-        Box::pin(async move { connect_and_login(&host, &port, &user, &password, timeout).await })
+        Box::pin(async move {
+            let client = connect_and_login(&host, &port, &user, &password, timeout).await?;
+            Ok(PooledSession {
+                client,
+                awaits_reply: false,
+            })
+        })
     }
 
     fn is_valid(
         &self,
         conn: &mut Self::Connection,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        let noop_future = conn.noop();
-        Box::pin(async move { noop_future.await.map_err(|e| generic_error(STORE_NAME, e)) })
+        Box::pin(async move {
+            conn.run(async |client| {
+                within_silence_limit(
+                    POOL_CHECK_TIMEOUT,
+                    || "checking an open session".to_string(),
+                    client.noop(),
+                )
+                .await?
+                .map_err(|e| generic_error(STORE_NAME, e))
+            })
+            .await
+        })
     }
 
     fn has_broken(&self, conn: &mut Self::Connection) -> bool {
@@ -170,9 +248,12 @@ impl bb8::ManageConnection for FTPConnectionManager {
         // an async lock that is uncontended here (the pool holds the only
         // reference); if it cannot be taken without waiting, discard the
         // connection rather than block.
-        conn.get_ref()
-            .now_or_never()
-            .is_none_or(|socket| socket.peer_addr().is_err())
+        conn.awaits_reply
+            || conn
+                .client
+                .get_ref()
+                .now_or_never()
+                .is_none_or(|socket| socket.peer_addr().is_err())
     }
 }
 
@@ -183,6 +264,7 @@ struct FTPClientConfig {
     host: String,
     port: String,
     timeout: Option<Duration>,
+    silence_limit: Duration,
 }
 
 impl std::fmt::Debug for FTPClientConfig {
@@ -193,6 +275,7 @@ impl std::fmt::Debug for FTPClientConfig {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("timeout", &self.timeout)
+            .field("silence_limit", &self.silence_limit)
             .finish()
     }
 }
@@ -211,6 +294,7 @@ impl FTPClientConfig {
             host,
             port,
             timeout,
+            silence_limit: timeout.map_or(SILENCE_LIMIT, |timeout| timeout.max(SILENCE_LIMIT)),
         }
     }
 
@@ -313,11 +397,10 @@ impl FTPObjectStore {
     async fn directory_names(
         conn: &mut AsyncFtpStream,
         dir_path: &str,
+        silence_limit: Duration,
     ) -> object_store::Result<Vec<String>> {
-        let path = (!dir_path.is_empty()).then_some(dir_path);
-        let list = conn
-            .nlst(path)
-            .await
+        let list = list_names(conn, dir_path, silence_limit)
+            .await?
             .map_err(|e| listing_error(dir_path, &e))?;
 
         // Asked for a file, `NLST` answers with that file's path or name. A directory whose only
@@ -327,7 +410,7 @@ impl FTPObjectStore {
         if let [only] = list.as_slice()
             && !dir_path.is_empty()
             && (only == dir_path || only == name)
-            && !matches!(conn.nlst(Some(&child)).await, Ok(entry) if !entry.is_empty())
+            && !matches!(list_names(conn, &child, silence_limit).await?, Ok(entry) if !entry.is_empty())
         {
             return Err(generic_error(
                 STORE_NAME,
@@ -347,8 +430,9 @@ impl FTPObjectStore {
     async fn list_directory(
         conn: &mut AsyncFtpStream,
         dir_path: &str,
+        silence_limit: Duration,
     ) -> object_store::Result<Vec<DirEntry>> {
-        let list = Self::directory_names(conn, dir_path).await?;
+        let list = Self::directory_names(conn, dir_path, silence_limit).await?;
         let mut entries = Vec::with_capacity(list.len());
 
         for item in list {
@@ -358,19 +442,20 @@ impl FTPObjectStore {
             }
             let full_path = build_full_path(dir_path, name);
 
-            let size = match conn.size(&full_path).await {
-                Ok(size) => size,
-                Err(FtpError::UnexpectedResponse(response))
-                    if response.status == Status::FileUnavailable =>
-                {
-                    entries.push(DirEntry::directory(name.to_string()));
-                    continue;
-                }
-                Err(e) => return Err(listing_error(&full_path, &e)),
-            };
-            let last_modified = conn
-                .mdtm(&full_path)
-                .await
+            let action = || format!("listing '/{full_path}'");
+            let size =
+                match within_silence_limit(silence_limit, action, conn.size(&full_path)).await? {
+                    Ok(size) => size,
+                    Err(FtpError::UnexpectedResponse(response))
+                        if response.status == Status::FileUnavailable =>
+                    {
+                        entries.push(DirEntry::directory(name.to_string()));
+                        continue;
+                    }
+                    Err(e) => return Err(listing_error(&full_path, &e)),
+                };
+            let last_modified = within_silence_limit(silence_limit, action, conn.mdtm(&full_path))
+                .await?
                 .map_err(|e| listing_error(&full_path, &e))?;
 
             entries.push(DirEntry::file(
@@ -387,7 +472,8 @@ impl FTPObjectStore {
     ///
     /// Every directory is listed on the same connection, one at a time. The server may have
     /// closed it since the last directory, so a directory that fails is tried once more on a
-    /// new one.
+    /// new one. A server that stops answering fails the listing: leaving the directory out would
+    /// return a part of the rows.
     async fn list_all_files(
         &self,
         location: Option<Path>,
@@ -396,15 +482,16 @@ impl FTPObjectStore {
         let mut queue = VecDeque::from([path.unwrap_or_default()]);
         let mut results = Vec::new();
 
+        let silence_limit = self.inner.config.silence_limit;
         let mut client = self.inner.config.get_fresh_client().await?;
 
         while let Some(dir_path) = queue.pop_front() {
-            let mut listed = Self::list_directory(&mut client, &dir_path).await;
-            if listed.is_err() {
+            let mut listed = Self::list_directory(&mut client, &dir_path, silence_limit).await;
+            if listed.as_ref().is_err_and(|e| !is_server_silent(e)) {
                 // Frees its slot on a server that limits sessions.
                 drop(client);
                 client = self.inner.config.get_fresh_client().await?;
-                listed = Self::list_directory(&mut client, &dir_path).await;
+                listed = Self::list_directory(&mut client, &dir_path, silence_limit).await;
             }
             match listed {
                 Ok(entries) => {
@@ -412,6 +499,7 @@ impl FTPObjectStore {
                     results.extend(files);
                     queue.extend(dirs);
                 }
+                Err(e) if is_server_silent(&e) => return Err(e),
                 Err(e) => {
                     tracing::warn!("Failed to list directory {dir_path}: {e}");
                 }
@@ -428,13 +516,62 @@ impl FTPObjectStore {
     ) -> object_store::Result<ListResult> {
         let mut conn = self.inner.get_connection().await?;
         let prefix_str = prefix.map_or(String::new(), Path::to_string);
+        let silence_limit = self.inner.config.silence_limit;
 
-        let entries = Self::list_directory(&mut conn, &prefix_str).await?;
-        for entry in entries.iter().filter(|entry| entry.is_dir) {
-            Self::directory_names(&mut conn, &build_full_path(&prefix_str, &entry.name)).await?;
-        }
+        let entries = conn
+            .run(async |client| {
+                let entries = Self::list_directory(client, &prefix_str, silence_limit).await?;
+                for entry in entries.iter().filter(|entry| entry.is_dir) {
+                    let dir_path = build_full_path(&prefix_str, &entry.name);
+                    Self::directory_names(client, &dir_path, silence_limit).await?;
+                }
+                Ok(entries)
+            })
+            .await?;
         Ok(process_directory_entries_shallow(&prefix_str, entries))
     }
+}
+
+/// `NLST`, with `silence_limit` on each wait instead of on the whole answer, which may be long.
+async fn list_names(
+    conn: &mut AsyncFtpStream,
+    dir_path: &str,
+    silence_limit: Duration,
+) -> object_store::Result<Result<Vec<String>, FtpError>> {
+    let action = || format!("listing '/{dir_path}'");
+    let command = if dir_path.is_empty() {
+        "NLST".to_string()
+    } else {
+        format!("NLST {dir_path}")
+    };
+    let opened = within_silence_limit(
+        silence_limit,
+        action,
+        conn.custom_data_command(command, &[Status::AboutToSend, Status::AlreadyOpen]),
+    )
+    .await?;
+    let mut stream = match opened {
+        Ok((_, stream)) => stream,
+        Err(e) => return Ok(Err(e)),
+    };
+
+    let mut listing = Vec::new();
+    let read = loop {
+        match within_silence_limit(silence_limit, action, stream.read_buf(&mut listing)).await? {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(e) => break Err(FtpError::ConnectionError(e)),
+        }
+    };
+    let finished = within_silence_limit(silence_limit, action, stream.finish()).await?;
+    Ok(finished.and(read).map(|()| {
+        listing
+            .split(|byte| *byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .filter(|line| !line.is_empty())
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect()
+    }))
 }
 
 fn listing_error(path: &str, error: &FtpError) -> object_store::Error {
@@ -451,8 +588,8 @@ fn listing_error(path: &str, error: &FtpError) -> object_store::Error {
 /// have arrived; those bytes already hold the whole range, so a failed abort is only
 /// logged. So is a download that turns out longer than `read_size` (the file grew after
 /// its size was read): it is cut at `read_size`, the size the object reports.
-/// Both replies are awaited for at most `reply_timeout`, so an unresponsive server
-/// cannot hold the read.
+/// Both replies are awaited for at most `reply_timeout`, and the reply to `RETR` and each part
+/// of the file for at most `silence_limit`, so an unresponsive server cannot hold the read.
 async fn read_ftp_data(
     mut client: AsyncFtpStream,
     location: String,
@@ -460,15 +597,16 @@ async fn read_ftp_data(
     read_size: usize,
     read_to_eof: bool,
     reply_timeout: Duration,
+    silence_limit: Duration,
 ) -> object_store::Result<Vec<u8>> {
+    let action = || format!("reading '{location}'");
     client
         .resume_transfer(start)
         .await
         .map_err(|e| generic_error(STORE_NAME, e))?;
 
-    let mut stream = client
-        .retr_as_stream(&location)
-        .await
+    let mut stream = within_silence_limit(silence_limit, action, client.retr_as_stream(&location))
+        .await?
         .map_err(|e| generic_error(STORE_NAME, e))?;
 
     let mut result = Vec::with_capacity(read_size);
@@ -481,9 +619,8 @@ async fn read_ftp_data(
             break;
         }
 
-        let n = stream
-            .read(&mut buf)
-            .await
+        let n = within_silence_limit(silence_limit, action, stream.read(&mut buf))
+            .await?
             .map_err(|e| generic_error(STORE_NAME, e))?;
 
         if n == 0 {
@@ -570,17 +707,24 @@ impl ObjectStore for FTPObjectStore {
         // Get metadata using pooled connection
         let mut meta_client = self.inner.get_connection().await?;
 
-        let size: u64 = u64::try_from(meta_client.size(&location_string).await.map_err(|e| {
-            object_store::Error::NotFound {
+        let silence_limit = self.inner.config.silence_limit;
+        let action = || format!("reading '{location_string}'");
+        let size = meta_client
+            .run(async |client| {
+                within_silence_limit(silence_limit, action, client.size(&location_string)).await
+            })
+            .await?
+            .map_err(|e| object_store::Error::NotFound {
                 path: location_string.clone(),
                 source: e.into(),
-            }
-        })?)
-        .unwrap_or(0);
+            })?;
+        let size = u64::try_from(size).unwrap_or(0);
 
         let last_modified = meta_client
-            .mdtm(&location_string)
-            .await
+            .run(async |client| {
+                within_silence_limit(silence_limit, action, client.mdtm(&location_string)).await
+            })
+            .await?
             .map_err(|e| object_store::Error::NotFound {
                 path: location_string.clone(),
                 source: e.into(),
@@ -610,6 +754,7 @@ impl ObjectStore for FTPObjectStore {
             data_to_read as usize,
             end == size,
             self.inner.config.timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+            silence_limit,
         )
         .await?;
 
@@ -707,6 +852,7 @@ mod tests {
             host: "localhost".to_string(),
             port: "21".to_string(),
             timeout: Some(Duration::from_secs(30)),
+            silence_limit: SILENCE_LIMIT,
         };
         let cloned = config;
         assert_eq!(cloned.host, "localhost");
@@ -867,6 +1013,7 @@ mod tests {
             start,
             read_size,
             read_to_eof,
+            Duration::from_secs(5),
             Duration::from_secs(5),
         )
         .await;
@@ -1085,6 +1232,194 @@ mod tests {
                 .expect("a directory is listed");
             assert_eq!(listing.common_prefixes, [Path::from(expected)]);
             assert_eq!(listing.objects, []);
+        }
+    }
+
+    /// A server with one folder of two files that stops answering at `stall`: a command, or
+    /// `NLST+` and `RETR+` for halfway through the data. With `slow` it sends each transfer in
+    /// five parts, 300 ms apart.
+    async fn stalling_server(stall: &'static str) -> (FTPObjectStore, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        async fn session(socket: tokio::net::TcpStream, stall: &str) -> std::io::Result<()> {
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let mut data = None;
+            write.write_all(b"220 ready\r\n").await?;
+            while let Some(line) = lines.next_line().await? {
+                let (verb, path) = line.split_once(' ').unwrap_or((&line, ""));
+                if verb == stall {
+                    std::future::pending::<()>().await;
+                }
+                let reply = match (verb, path) {
+                    ("USER", _) => "331 password required".to_string(),
+                    ("PASS", _) => "230 logged in".to_string(),
+                    ("TYPE" | "NOOP", _) => "200 ok".to_string(),
+                    ("SIZE", "d/a.csv" | "d/b.csv") => "213 10000".to_string(),
+                    ("MDTM", _) => "213 20260102030405".to_string(),
+                    ("PASV", _) => {
+                        let listener = TcpListener::bind("127.0.0.1:0").await?;
+                        let port = listener.local_addr()?.port();
+                        data = Some(listener);
+                        format!(
+                            "227 Entering Passive Mode (127,0,0,1,{},{})",
+                            port >> 8,
+                            port & 0xff
+                        )
+                    }
+                    ("NLST", "" | "d") | ("RETR", _) => {
+                        write.write_all(b"150 sending\r\n").await?;
+                        let (mut stream, _) = data
+                            .take()
+                            .expect("PASV before a transfer")
+                            .accept()
+                            .await?;
+                        let body = match (verb, path) {
+                            ("RETR", _) => file_bytes(10_000),
+                            (_, "") => b"d\r\n".to_vec(),
+                            _ => b"d/a.csv\r\nd/b.csv\r\n".to_vec(),
+                        };
+                        for part in body.chunks(body.len().div_ceil(5)) {
+                            stream.write_all(part).await?;
+                            if stall.strip_suffix('+') == Some(verb) {
+                                std::future::pending::<()>().await;
+                            }
+                            if stall == "slow" {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                        }
+                        "226 done".to_string()
+                    }
+                    _ => "550 unavailable".to_string(),
+                };
+                write.write_all(format!("{reply}\r\n").as_bytes()).await?;
+            }
+            Ok(())
+        }
+
+        let control = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the control listener");
+        let port = control
+            .local_addr()
+            .expect("control listener address")
+            .port();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = control.accept().await {
+                tokio::spawn(session(socket, stall));
+            }
+        });
+        let mut config = FTPClientConfig::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "127.0.0.1".to_string(),
+            port.to_string(),
+            Some(Duration::from_secs(5)),
+        );
+        config.silence_limit = Duration::from_secs(1);
+        let store = FTPObjectStore {
+            inner: Arc::new(FTPInner::new(Arc::new(config))),
+        };
+        (store, server)
+    }
+
+    /// The paths a full listing returns, and the bytes of one file.
+    async fn list_and_read(
+        store: &FTPObjectStore,
+    ) -> (
+        object_store::Result<Vec<String>>,
+        object_store::Result<Bytes>,
+    ) {
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+
+        let listed = store
+            .list(None)
+            .map_ok(|file| file.location.to_string())
+            .try_collect()
+            .await;
+        let read = match store.get(&Path::from("d/a.csv")).await {
+            Ok(file) => file.bytes().await,
+            Err(e) => Err(e),
+        };
+        (listed, read)
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_fails_the_listing_and_the_read() {
+        // (stops at, the listing fails, the read fails)
+        for (stall, listing_fails, read_fails) in [
+            ("slow", false, false),
+            ("NLST", true, false),
+            ("NLST+", true, false),
+            ("SIZE", true, true),
+            ("MDTM", true, true),
+            ("RETR", false, true),
+            ("RETR+", false, true),
+        ] {
+            let (store, server) = stalling_server(stall).await;
+            let (listed, read) =
+                tokio::time::timeout(Duration::from_secs(20), list_and_read(&store))
+                    .await
+                    .unwrap_or_else(|_| panic!("{stall}: a silent server was waited on"));
+            server.abort();
+
+            if listing_fails {
+                let error = listed.expect_err("no part of a listing may be returned");
+                assert!(is_server_silent(&error), "{stall}: {error}");
+            } else {
+                assert_eq!(listed.expect("the listing"), ["d/a.csv", "d/b.csv"]);
+            }
+            if read_fails {
+                let error = read.expect_err("the read fails");
+                assert!(is_server_silent(&error), "{stall}: {error}");
+            } else {
+                assert_eq!(read.expect("the file"), file_bytes(10_000));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_without_its_reply_leaves_the_pool() {
+        for (stall, kept) in [("NOOP", 0), ("SIZE", 0), ("MDTM", 0), ("NLST", 0), ("", 1)] {
+            let (store, server) = stalling_server(stall).await;
+            let pool = store.inner.get_pool().await.expect("the pool");
+            // Given up by the store at its limit of 1 s, and by the caller before that.
+            for given_up_after in [Duration::from_secs(20), Duration::from_millis(500)] {
+                let (folder, file) = (Path::from("d"), Path::from("d/a.csv"));
+                let used = tokio::time::timeout(given_up_after, async {
+                    if stall == "NOOP" {
+                        let check = Duration::from_millis(700);
+                        let session = tokio::time::timeout(check, store.inner.get_connection());
+                        return session.await.is_ok();
+                    }
+                    let read = store.get_opts(&file, GetOptions::default());
+                    let list = store.list_with_delimiter(Some(&folder));
+                    if stall == "NLST" {
+                        list.await.is_ok()
+                    } else {
+                        read.await.is_ok()
+                    }
+                });
+                assert_eq!(used.await.unwrap_or(false), kept == 1, "{stall}");
+                assert_eq!(pool.state().connections, kept, "{stall} {given_up_after:?}");
+            }
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn client_timeout_can_only_raise_the_silence_limit() {
+        for (client_timeout, limit) in [(None, 60), (Some(3), 60), (Some(120), 120)] {
+            let config = FTPClientConfig::new(
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                client_timeout.map(Duration::from_secs),
+            );
+            assert_eq!(config.silence_limit, Duration::from_secs(limit));
         }
     }
 }
