@@ -90,6 +90,14 @@ jobs:
     # merge_group checks out the queue merge commit, which contains the queued
     # pull request, so the job gets no object-store credentials.
     runs-on: spiceai-macos-large
+    # Pushes to a branch are analyzed one at a time: a newer push replaces the analysis still
+    # waiting, never the one running. The gate's baseline is the nearest ancestor whose push
+    # analysis succeeded, so with `cancel-in-progress: true` a steady stream of merges could
+    # leave the merge queue without one. Every merge-queue run has a group of its own, and so
+    # has a re-run, which would otherwise replace the waiting analysis of a newer push.
+    concurrency:
+      group: codeql-analyze-${{ matrix.language }}-${{ github.event_name == 'push' && github.run_attempt == 1 && github.ref || github.run_id }}
+      cancel-in-progress: false
     environment: ci
     env:
       HAS_SPICEIO_SECRET: ${{ secrets.SMB_PASSWORD != '' }}

@@ -1,0 +1,45 @@
+# Guards that Cache-Control directive names are matched without regard to
+# case (RFC 9111 section 5.2): `No-Cache` and `NO-CACHE` are `no-cache`,
+# `Only-If-Cached` is `only-if-cached`, and `MIN-FRESH` is `min-fresh`.
+name: results-cache-directive-case
+duration: 15s
+description: >
+  A request's Cache-Control directive names match without regard to case:
+  `No-Cache` and `NO-CACHE` bypass the cache, `Only-If-Cached` on a query with
+  no entry is a 504, and `MIN-FRESH=100` does not serve an entry that is fresh
+  for less than 100 s.
+
+variants:
+  plan-key: {}
+  sql-key: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: sql } } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-directive-case
+  runtime:
+    caching:
+      sql_results:
+        enabled: true
+        item_ttl: 30s
+  views:
+    - name: v
+      sql: SELECT * FROM (VALUES (1), (2), (3)) AS t(id)
+
+steps:
+  - start: {}
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v' }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+  # The lower-case spelling, which works.
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v', headers: { Cache-Control: no-cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v', headers: { Cache-Control: No-Cache } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v', headers: { Cache-Control: NO-CACHE } }
+    expect: { status: 200, headers: { results-cache-status: BYPASS } }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 2 AS n FROM v', headers: { Cache-Control: Only-If-Cached } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 2 AS n FROM v', headers: { Cache-Control: ONLY-IF-CACHED } }
+    expect: { status: 504, lacks-headers: [results-cache-status] }
+  - http: { path: /v1/sql, body: 'SELECT count(*) + 1 AS n FROM v', headers: { Cache-Control: MIN-FRESH=100 } }
+    expect: { status: 200, headers: { results-cache-status: MISS } }

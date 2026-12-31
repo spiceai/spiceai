@@ -53,7 +53,7 @@ use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -990,8 +990,9 @@ pub struct Refresher {
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
     accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
-    /// Shared with the drain so it waits only for this generation's refresh saves.
-    pub(super) refresh_write: Arc<Mutex<()>>,
+    /// Saves and the drain are exclusive. Sibling copies can take their
+    /// initial snapshots concurrently, ordered against this generation's saves.
+    pub(super) refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -1655,6 +1656,7 @@ impl Refresher {
         let checkpoint_schema =
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
+        let full_refresh = matches!(acceleration_refresh_mode, AccelerationRefreshMode::Full(_));
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
             (AccelerationRefreshMode::Disabled, _) => {
                 // No refresh will checkpoint this acceleration, so its schema is recorded
@@ -1786,8 +1788,21 @@ impl Refresher {
                 .with_in_flight_revalidations(Arc::clone(in_flight_revalidations));
         }
 
-        let mut refresh_task_runner =
-            refresh_task_runner.build_with_refresh_write(Arc::clone(&self.refresh_write));
+        // The completion loop owns the handoff. Cancelling the loop must
+        // release the parent even if the child provider is still referenced.
+        let initial_copy = self
+            .synchronize_with
+            .as_ref()
+            .filter(|_| full_refresh)
+            .map(|copy| {
+                Arc::new(super::refresh_task::InitialCopy::new(
+                    &copy.refresher().refresh_write,
+                ))
+            });
+        let mut refresh_task_runner = refresh_task_runner.build_with_refresh_write(
+            Arc::clone(&self.refresh_write),
+            initial_copy.as_ref().map(Arc::downgrade),
+        );
 
         let (start_refresh, mut on_refresh_complete) = refresh_task_runner.start()?;
         // Handle for the refresh-completion handler below: cache invalidation
@@ -2089,6 +2104,8 @@ impl Refresher {
                                 .refresher()
                                 .add_synchronized_table(synchronize_with.clone())
                                 .await;
+                            // A later parent save will now select this copy.
+                            drop(initial_copy);
                             return;
                         }
 
@@ -2201,7 +2218,7 @@ impl Refresher {
         let refresh_completion = self.refresh_completion.clone();
         let refresh_write = Arc::clone(&self.refresh_write);
         let changes_task = async move {
-            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write);
+            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write, None);
             if let Err(err) = refresh_task
                 .start_changes_stream(
                     refresh,

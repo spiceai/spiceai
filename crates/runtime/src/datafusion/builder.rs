@@ -25,6 +25,7 @@ use super::{
     SPICE_RUNTIME_SCHEMA,
 };
 use crate::accelerated::AcceleratedTable;
+use crate::accelerated::caching::subquery::RequestSubqueries;
 use crate::cluster::ExecutorRegistry;
 use crate::cluster::ResolvedClusterConfig;
 use crate::{
@@ -1131,6 +1132,7 @@ impl DataFusionBuilder {
 
 
                 // Rules only for distributed query
+                ctx.add_analyzer_rule(Arc::new(RequestSubqueries));
                 // Accelerated tables
                 ctx.add_analyzer_rule(Arc::new(PartitionedTableScanRewrite::new(
                     Arc::new(AcceleratedPartitionProvider::from_registry(
@@ -1300,6 +1302,13 @@ fn with_spice_logical_optimizers(
         .take()
         .map_or_else(|| Optimizer::new().rules, |optimizer| optimizer.rules);
 
+    // Prune constant branches before binding HTTP parameters, but bind
+    // before decorrelation turns the remaining subqueries into joins.
+    let before_decorrelation = optimizer_rules
+        .iter()
+        .position(|rule| rule.name() == "decorrelate_predicate_subquery")
+        .unwrap_or(0);
+    optimizer_rules.insert(before_decorrelation, Arc::new(RequestSubqueries));
     insert_regexp_match_null_check_rewrite(&mut optimizer_rules);
     if let Some(engine) = accelerator_engine {
         engine.install_logical_rules(
@@ -1825,6 +1834,7 @@ pub(crate) fn default_extension_planners(
     accelerator_engine: Option<&Arc<dyn DataAccelerator>>,
 ) -> Vec<Arc<dyn ExtensionPlanner + Send + Sync>> {
     let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
+        Arc::new(RequestSubqueries),
         Arc::new(IndexTableScanExtensionPlanner::new()),
         Arc::new(FederatedPlanner::new()),
         Arc::new(CacheInvalidationExtensionPlanner::new()),

@@ -45,10 +45,16 @@ runs:
         duration-seconds: '900'
         export-env: 'false'
 
+    - name: Install the pinned S3 client for SpiceIO downloads
+      id: aws
+      if: runner.os == 'macOS' && inputs.operation == 'get'
+      uses: $/.github/actions/install-aws-cli
+
     - name: Transfer and check binaries
       id: transfer
       shell: bash
       env:
+        AWS_CLI: ${{ steps.aws.outputs.executable }}
         OPERATION: ${{ inputs.operation }}
         BINARIES: ${{ inputs.binaries }}
         SPICED_SHA: ${{ inputs.spiced }}
