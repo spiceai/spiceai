@@ -300,8 +300,8 @@ async fn a_bake_prunes(fixture: TestFixture, small_write: bool) -> TestResult {
     assert_eq!(
         i64::try_from(table.provider.deletion_index_len())?,
         // The oldest kept snapshot holds no row its own delete hides, so the sweep
-        // removes that delete too, unless a row inline is older than it.
-        (KEPT_RECENT - i64::from(!small_write)) * LARGE,
+        // removes that delete too.
+        (KEPT_RECENT - 1) * LARGE,
         "the sweep removed the vectors of the pruned deletes"
     );
     Ok(())
@@ -328,10 +328,17 @@ impl Table {
         impl std::future::Future<Output = TestResult> + use<>,
         Vec<(i64, i64)>,
     )> {
-        let rows: Vec<(i64, i64)> = (0..LARGE)
-            .map(|i| (2_000_000 + i, 7))
-            .chain([(INLINE_KEY, 7)])
-            .collect();
+        let rows = (0..LARGE).map(|i| (2_000_000 + i, 7));
+        self.stage(rows.chain([(INLINE_KEY, 7)]).collect()).await
+    }
+
+    async fn stage(
+        &self,
+        rows: Vec<(i64, i64)>,
+    ) -> TestResult<(
+        impl std::future::Future<Output = TestResult> + use<>,
+        Vec<(i64, i64)>,
+    )> {
         let write = self
             .provider
             .write_cdc_append_stream(
@@ -406,17 +413,13 @@ async fn a_bake_waits_for_a_staged_update(fixture: TestFixture) -> TestResult {
     let before = table.protected_snapshots().await?;
     let provider = Arc::clone(&table.provider);
     let bake = tokio::spawn(async move { provider.bake_seq_prefix_protected_snapshots().await });
-    // The bake has published its merge once fewer snapshots are protected, and
-    // then waits for the update.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while table.protected_snapshots().await? >= before {
-        assert!(!bake.is_finished(), "the bake waits for the staged update");
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the bake never merges"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!bake.is_finished(), "the bake waits for the staged update");
+    assert_eq!(
+        table.protected_snapshots().await?,
+        before,
+        "the bake waits before it merges, so it holds up no other merge"
+    );
     let other: Vec<(i64, i64)> = (0..LARGE).map(|i| (3_000_000 + i, 8)).collect();
     let other_write = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -446,6 +449,33 @@ async fn a_bake_waits_for_a_staged_update(fixture: TestFixture) -> TestResult {
 #[test]
 fn a_bake_waits_for_a_staged_update_of_an_inline_row() -> Result<(), String> {
     on_both_metastores(a_bake_waits_for_a_staged_update)
+}
+
+/// An update staged while a bake waits to settle the inline rows, and overtaken by a
+/// later write, still replaces its rows in the bake's output (#18647).
+async fn a_bake_waits_beside_an_overtaken_update(fixture: TestFixture) -> TestResult {
+    let mut table = load_then_churn(fixture, true).await?;
+    let (awaited, awaited_rows) = table.stage_update().await?;
+    let provider = Arc::clone(&table.provider);
+    let bake = tokio::spawn(async move { provider.bake_seq_prefix_protected_snapshots().await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let overtaken = (LARGE..2 * LARGE).map(|id| (id, 20)).collect();
+    let (overtaken, overtaken_rows) = table.stage(overtaken).await?;
+    table.model.extend(awaited_rows);
+    table.model.extend(overtaken_rows);
+    table.upsert([(2 * LARGE, 21)].into_iter()).await?;
+    assert!(!bake.is_finished(), "the bake waits for the staged update");
+    awaited.await?;
+    assert!(bake.await??, "the bake commits");
+    overtaken.await?;
+    table.assert_rows("after the bake").await?;
+    let table = table.reopen().await?;
+    table.assert_rows("after a reopen").await
+}
+
+#[test]
+fn a_bake_that_waited_applies_the_deletes_of_an_overtaken_update() -> Result<(), String> {
+    on_both_metastores(a_bake_waits_beside_an_overtaken_update)
 }
 
 /// On the SQLite metastore an update dropped before it publishes leaves its

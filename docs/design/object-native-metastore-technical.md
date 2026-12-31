@@ -928,15 +928,16 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     finds a cleared delete bringing an inline row back.
   - *A bake settles the inline rows before it prunes.* The inline tier flushes
     by its size, so one small write followed only by writes too large to be
-    inline would hold every later prune below its `seq`. Once its merge is
-    published, a bake whose cutoff is above the floor takes the table's write
+    inline would hold every later prune below its `seq`. Before a bake takes the
+    compaction lock, which returned merges share, it takes the table's write
     lock while no change to the inline rows is unpublished. If the deletion index
     hides any inline row, one record drops those rows from the inline entries. The
-    visible rows stay inline at their `seq`. The cutoff is at most the newest published
-    delete, and an inline write takes its `seq` under the same lock, so an inline
-    row written after the settle is above the cutoff. No vector at or below it then
-    hides an inline row, and the prune, the sweep and the cold tier's clear may
-    pass the rows left. The writer keeps the settled `seq` in memory only: a
+    visible rows stay inline at their `seq`. The rows are then settled through the
+    newest published delete, and an inline write takes its `seq` under the same lock,
+    so an inline row written after the settle is above it. No vector at or below it
+    then hides an inline row, and the prune, the sweep and the cold tier's clear may
+    pass the rows left. The prune goes no higher than the settled `seq` or the
+    floor. The writer keeps the settled `seq` in memory only: a
     reopened table starts again from the floor. A bake does not advance
     it while the mem tier or a seal's shadow is in use (their
     deletes are not all in the deletion index), after a write whose outcome is
@@ -2903,9 +2904,9 @@ the writer prunes.
   lowest of the prefix, the merge's cutoff, the oldest datalake file and what the
   inline rows allow. If they do not, the merge stands and nothing is pruned.
 - **Inline rows.** The other instance does not merge them, so the writer settles
-  them (*A bake settles the inline rows before it prunes*). It does so before it
-  takes the compaction lock for the commit, since the settle can wait for writes,
-  and other returned merges commit meanwhile. If it cannot settle them, the bake
+  them (*A bake settles the inline rows before it prunes*) before it takes the
+  compaction lock for the commit, as before a bake of its own. The settle can wait
+  for writes, and other returned merges commit meanwhile. If it cannot settle them, the bake
   commits all the same and the prune stays below the oldest inline row.
 - **When none comes back.** The writer leaves a due bake while an instance runs
   it, and otherwise for one interval, as for a merge. Then it bakes itself.

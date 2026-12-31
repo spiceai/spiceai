@@ -66,14 +66,22 @@ struct Pair {
 }
 
 async fn open_catalog(bucket: &Arc<dyn ObjectStore>, access: Access) -> Arc<ObjectNativeCatalog> {
+    let config = NativeCatalogConfig {
+        access,
+        ..NativeCatalogConfig::default()
+    };
+    open_catalog_with(bucket, config).await
+}
+
+async fn open_catalog_with(
+    bucket: &Arc<dyn ObjectStore>,
+    config: NativeCatalogConfig,
+) -> Arc<ObjectNativeCatalog> {
     let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
         Arc::clone(bucket),
         Path::from("state/cayenne/v1/catalog"),
         LOCATION,
-        NativeCatalogConfig {
-            access,
-            ..NativeCatalogConfig::default()
-        },
+        config,
     )
     .await
     .expect("open the object-native catalog");
@@ -205,9 +213,19 @@ impl Pair {
     }
 
     async fn laid_out(name: &'static str, batches: i64, config: VortexConfig) -> Self {
+        Self::laid_out_with(name, batches, config, NativeCatalogConfig::default()).await
+    }
+
+    /// `native` configures the writer's catalog.
+    async fn laid_out_with(
+        name: &'static str,
+        batches: i64,
+        config: VortexConfig,
+        native: NativeCatalogConfig,
+    ) -> Self {
         let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
         let bucket = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-        let catalog = open_catalog(&bucket, Access::Writer).await;
+        let catalog = open_catalog_with(&bucket, native).await;
         let data_url = format!(
             "s3://bucket/{}/{}/data",
             catalog.datasets_prefix(),
@@ -1018,16 +1036,9 @@ async fn a_returned_bake_prunes_past_the_rows_stored_inline() {
         };
         let mut pair = Pair::laid_out(name, 2, config).await;
         let table = Arc::clone(&pair.writer.table);
-        let key_delete = async |ids: std::ops::Range<i64>| {
-            let ids = ids.map(datafusion_expr::lit).collect();
-            let hides = datafusion_expr::col("id").in_list(ids, false);
-            let deleted = table.delete_from_cdc_fast(&[hides]).await.expect("delete");
-            assert!(deleted.is_some(), "a key delete");
-        };
         if small_write {
             pair.upsert(10_000, 10_005, 1).await;
-            key_delete(10_000..10_002).await;
-            pair.expected.retain(|id, _| !(10_000..10_002).contains(id));
+            pair.key_delete(10_000..10_002).await;
             assert_eq!(pair.inline_rows().await, 6, "the delete hides two of them");
         }
         for batch in 2..9 {
@@ -1038,8 +1049,7 @@ async fn a_returned_bake_prunes_past_the_rows_stored_inline() {
         let merged = pair.merge(&merge).await;
         if small_write {
             // Newer than what the bake applied, so this delete stays.
-            key_delete(10_002..10_003).await;
-            pair.expected.remove(&10_002);
+            pair.key_delete(10_002..10_003).await;
         }
         assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
         left.push(pair.deletes_held() - usize::from(small_write));
@@ -1055,24 +1065,110 @@ async fn a_returned_bake_prunes_past_the_rows_stored_inline() {
     );
 }
 
+impl Pair {
+    /// A table with six rows of one small write stored inline, from which a bake is due.
+    async fn with_inline_rows(name: &'static str, native: NativeCatalogConfig) -> Self {
+        let config = VortexConfig {
+            compaction_background_interval_ms: 600_000,
+            compaction_trigger_protected_snapshots: 5,
+            bake_deletion_index_trigger: 100,
+            inline_max_rows: 20,
+            inline_max_bytes: 1 << 20,
+            ..VortexConfig::default()
+        };
+        let mut pair = Self::laid_out_with(name, 2, config, native).await;
+        pair.upsert(10_000, 10_005, 1).await;
+        for batch in 2..9 {
+            pair.upsert(batch * 50, batch * 50 + 99, batch).await;
+        }
+        assert_eq!(pair.inline_rows().await, 6, "the small write is inline");
+        pair
+    }
+
+    /// Deletes rows by key, which leaves those stored inline where they are.
+    async fn key_delete(&mut self, ids: std::ops::Range<i64>) {
+        let keys = ids.clone().map(datafusion_expr::lit).collect();
+        let filter = datafusion_expr::col("id").in_list(keys, false);
+        let deleted = self.writer.table.delete_from_cdc_fast(&[filter]).await;
+        assert!(deleted.expect("delete").is_some(), "a key delete");
+        self.expected.retain(|id, _| !ids.contains(id));
+    }
+
+    /// Stages an update of the inline row 10005, which a settle waits for.
+    async fn stage_inline_update(&mut self) -> crate::provider::table::CayenneCdcWrite {
+        let update = self.stage_update(10_005..10_105).await;
+        assert!(
+            self.writer.table.inline_changes_unpublished(),
+            "the settle has to wait for the update"
+        );
+        update
+    }
+
+    /// Stages an update of `ids` that no reader sees until it is finished.
+    async fn stage_update(
+        &mut self,
+        ids: std::ops::Range<i64>,
+    ) -> crate::provider::table::CayenneCdcWrite {
+        let table = Arc::clone(&self.writer.table);
+        let ids: Vec<i64> = ids.collect();
+        let rows = RecordBatch::try_new(
+            table.table_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(Int64Array::from(vec![2; ids.len()])),
+            ],
+        )
+        .expect("a batch");
+        let rows =
+            RecordBatchStreamAdapter::new(table.table_schema(), futures::stream::iter([Ok(rows)]));
+        let update = table
+            .write_cdc_append_stream(Box::pin(rows), &SessionContext::new().task_ctx())
+            .await
+            .expect("stage an update");
+        self.expected.extend(ids.into_iter().map(|id| (id, 2)));
+        update
+    }
+
+    /// Commits `bake` until it waits for a staged update to publish.
+    async fn commit_until_it_settles(
+        &mut self,
+        bake: &MergedSnapshot,
+    ) -> (
+        crate::provider::table::CayenneCdcWrite,
+        tokio::task::JoinHandle<Result<MergeCommitOutcome>>,
+    ) {
+        let update = self.stage_inline_update().await;
+        let table = Arc::clone(&self.writer.table);
+        let commit = tokio::spawn({
+            let (table, bake) = (Arc::clone(&table), bake.clone());
+            async move { table.commit_handed_out_merge(&bake).await }
+        });
+        let committing = || {
+            let handed_out = table.handed_out_merges.lock();
+            handed_out.assigned.get(&bake.id).map(|it| it.committing)
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while committing() != Some(true) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the bake's commit starts");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (update, commit)
+    }
+}
+
 /// A returned bake that waits for a staged update to publish, to settle the inline
-/// rows, keeps no other returned merge waiting, and then commits.
+/// rows, keeps no other returned merge waiting, of its dataset or of another, and
+/// then commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_returned_bake_settles_inline_rows_beside_other_merges() {
-    let config = VortexConfig {
-        compaction_background_interval_ms: 600_000,
-        compaction_trigger_protected_snapshots: 5,
-        bake_deletion_index_trigger: 100,
-        inline_max_rows: 20,
-        inline_max_bytes: 1 << 20,
-        ..VortexConfig::default()
-    };
-    let mut pair = Pair::laid_out("handed_out_bake_settles", 2, config).await;
-    let table = Arc::clone(&pair.writer.table);
-    pair.upsert(10_000, 10_005, 1).await;
-    for batch in 2..9 {
-        pair.upsert(batch * 50, batch * 50 + 99, batch).await;
-    }
+    let trio = Trio::with_batches("small_files_beside_a_settle", 8).await;
+    let small_files = trio.hand_out().await.expect("a merge is due");
+    let small_files = trio.merge(0, &small_files).await;
+    let mut pair =
+        Pair::with_inline_rows("handed_out_bake_settles", NativeCatalogConfig::default()).await;
     let bake = pair.hand_out().await;
     assert!(bake.bake);
     for batch in 0..6 {
@@ -1082,56 +1178,168 @@ async fn a_returned_bake_settles_inline_rows_beside_other_merges() {
     let other = pair.hand_out().await;
     assert!(!other.bake);
     let (bake, other) = (pair.merge(&bake).await, pair.merge(&other).await);
-
-    let ids: Vec<i64> = (10_005..10_105).collect();
-    let rows = RecordBatch::try_new(
-        table.table_schema(),
-        vec![
-            Arc::new(Int64Array::from(ids.clone())),
-            Arc::new(Int64Array::from(vec![2; ids.len()])),
-        ],
-    )
-    .expect("a batch");
-    let rows =
-        RecordBatchStreamAdapter::new(table.table_schema(), futures::stream::iter([Ok(rows)]));
-    let update = table
-        .write_cdc_append_stream(Box::pin(rows), &SessionContext::new().task_ctx())
-        .await
-        .expect("stage an update of an inline row");
-    assert!(
-        table.inline_changes_unpublished(),
-        "the settle has to wait for the update"
-    );
-    let commit = tokio::spawn({
-        let (table, bake) = (Arc::clone(&table), bake.clone());
-        async move { table.commit_handed_out_merge(&bake).await }
+    let (update, commit) = pair.commit_until_it_settles(&bake).await;
+    let beside = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(trio.commit(&small_files), pair.commit(&other))
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !table
-            .handed_out_merges
-            .lock()
-            .assigned
-            .get(&bake.id)
-            .is_some_and(|assigned| assigned.committing)
-        {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the bake's commit starts");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let beside = tokio::time::timeout(Duration::from_secs(3), pair.commit(&other)).await;
     assert_eq!(
-        beside.expect("the waiting bake holds up another merge"),
-        MergeCommitOutcome::Committed
+        beside
+            .await
+            .expect("the waiting bake holds up another merge"),
+        (MergeCommitOutcome::Committed, MergeCommitOutcome::Committed)
     );
     assert!(!commit.is_finished(), "the bake waits for the update");
     update.finish().await.expect("publish the update");
-    pair.expected.extend(ids.into_iter().map(|id| (id, 2)));
     let held = pair.deletes_held();
     let outcome = commit.await.expect("join").expect("a definite outcome");
     assert_eq!(outcome, MergeCommitOutcome::Committed);
     assert!(pair.deletes_held() < held, "the writer pruned");
+    pair.assert_rows().await;
+    trio.assert_rows().await;
+}
+
+/// The writer's own bake that waits for a staged update to publish, to settle the
+/// inline rows, keeps no returned merge of its dataset waiting, and then prunes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writers_bake_settles_inline_rows_beside_returned_merges() {
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 5,
+        bake_deletion_index_trigger: 100_000,
+        inline_max_rows: 20,
+        inline_max_bytes: 1 << 20,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::laid_out("own_bake_settles", 2, config).await;
+    pair.upsert(10_000, 10_005, 1).await;
+    for batch in 2..9 {
+        pair.upsert(batch * 50, batch * 50 + 99, batch).await;
+    }
+    pair.key_delete(10_000..10_002).await;
+    let returned = pair.hand_out().await;
+    assert!(!returned.bake);
+    let returned = pair.merge(&returned).await;
+    for batch in 0..8 {
+        pair.upsert(batch * 50, batch * 50 + 99, 20 + batch).await;
+    }
+    pair.drain_writes_maintenance().await;
+
+    let update = pair.stage_inline_update().await;
+    let table = Arc::clone(&pair.writer.table);
+    let bake = tokio::spawn(async move { table.bake_seq_prefix_protected_snapshots().await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let committed = tokio::time::timeout(Duration::from_secs(3), pair.commit(&returned)).await;
+    assert_eq!(
+        committed.expect("the waiting bake holds up a returned merge"),
+        MergeCommitOutcome::Committed
+    );
+    assert!(!bake.is_finished(), "the bake waits for the update");
+    update.finish().await.expect("publish the update");
+    let held = pair.deletes_held();
+    assert!(bake.await.expect("join").expect("bake"), "the bake commits");
+    assert_eq!(
+        pair.inline_rows().await,
+        4,
+        "only the rows of the key delete leave the inline entry"
+    );
+    assert!(pair.deletes_held() < held, "the bake pruned");
+    pair.assert_rows().await;
+}
+
+/// An update staged once a bake is handed out, and overtaken by a later write, still
+/// replaces its rows in the bake: staged while the other instance merges, or while the
+/// returned bake waits to settle the inline rows (#18647).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_bake_applies_the_deletes_of_an_overtaken_update() {
+    for (name, in_settle) in [
+        ("handed_out_bake_overtaken", false),
+        ("handed_out_bake_overtaken_settle", true),
+    ] {
+        let mut pair = Pair::with_inline_rows(name, NativeCatalogConfig::default()).await;
+        pair.drain_writes_maintenance().await;
+        let bake = pair.hand_out().await;
+        assert!(bake.bake);
+        let (awaited, overtaken) = if in_settle {
+            let merged = pair.merge(&bake).await;
+            let awaited = pair.commit_until_it_settles(&merged).await;
+            (Some(awaited), pair.stage_update(100..200).await)
+        } else {
+            (None, pair.stage_update(100..200).await)
+        };
+        pair.upsert(300, 340, 3).await;
+        let outcome = if let Some((update, commit)) = awaited {
+            assert!(!commit.is_finished(), "the bake waits for the update");
+            update.finish().await.expect("publish the awaited update");
+            commit.await.expect("join").expect("a definite outcome")
+        } else {
+            let merged = pair.merge(&bake).await;
+            pair.commit(&merged).await
+        };
+        assert_eq!(outcome, MergeCommitOutcome::Committed, "{name}");
+        overtaken.finish().await.expect("publish the overtaken one");
+        pair.assert_rows().await;
+    }
+}
+
+/// The record that settles the inline rows for a returned bake can land with its
+/// answer lost. The bake is then not committed, its return is not refused, and its
+/// files are kept for another return.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_whose_settle_has_an_unknown_outcome_commits_when_sent_again() {
+    // Short waits, so that the lost answer is given up on within the test.
+    let native = NativeCatalogConfig {
+        retry_delay: Duration::from_millis(1),
+        read_back_wait: Duration::from_millis(500),
+        ..NativeCatalogConfig::default()
+    };
+    let mut pair = Pair::with_inline_rows("handed_out_bake_settle_lost", native).await;
+    pair.key_delete(10_000..10_002).await;
+    let bake = pair.hand_out().await;
+    assert!(bake.bake);
+    let bake = pair.merge(&bake).await;
+    pair.drain_writes_maintenance().await;
+    let is_head = |path: &Path| path.filename() == Some("head");
+    pair.faults.arm(Op::Cas, is_head, Fault::DropResponse);
+    pair.faults.fail_while(Op::Get, is_head);
+    let table = Arc::clone(&pair.writer.table);
+    let error = table
+        .commit_handed_out_merge(&bake)
+        .await
+        .expect_err("no definite answer");
+    assert!(
+        error.to_string().contains("whose outcome is unknown"),
+        "{error}"
+    );
+    assert!(!pair.live().contains(&bake.id));
+    // The bake is the writer's now. Keep it from running it before the second return.
+    let no_bake = Arc::new(tokio::sync::Semaphore::new(0));
+    *table.compaction_lock.bake_slot_override.lock() = Some(no_bake);
+    let no_merge = table.hold_compaction().await;
+    pair.faults.clear_rules();
+    let native = table
+        .catalog()
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("the object-native catalog");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while native.is_reading_back(pair.name) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the log reads its state back");
+    assert_eq!(pair.inline_rows().await, 4, "the record landed");
+    pair.assert_rows().await;
+    let data = table.data_files_prefix(&bake.id);
+    let data = data.expect("a data prefix").expect("in a store");
+    for file in &bake.outputs {
+        let file = crate::object_child(&data, &file.name);
+        pair.bucket.head(&file).await.expect("the merged file");
+    }
+    drop(no_merge);
+    assert_eq!(pair.commit(&bake).await, MergeCommitOutcome::Committed);
+    pair.assert_rows().await;
+    pair.upsert(10_000, 10_003, 9).await;
     pair.assert_rows().await;
 }
 

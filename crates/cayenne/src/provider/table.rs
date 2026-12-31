@@ -237,6 +237,10 @@ const INLINE_SETTLE_WAIT: Duration = Duration::from_secs(4);
 /// that may hide an inline row.
 const INLINE_SETTLE_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
+/// How long the writer's bake waits for the compaction lock once it has settled the
+/// inline rows, so that a pass of milliseconds does not waste the settle.
+const SETTLED_BAKE_LOCK_WAIT: Duration = Duration::from_secs(1);
+
 /// How many times a seq-prefix bake splices its off-fence deletion-index prune
 /// over the live index and tries to swap it in, before splicing under the fence
 /// instead ([`CayenneTableProvider::prune_deletion_index_after_bake`]). A lost
@@ -6908,6 +6912,12 @@ impl CompactionLock {
             }
         }
         held
+    }
+
+    /// Whether a guard holds the lock.
+    fn is_held(&self) -> bool {
+        let record = self.record.lock();
+        record.alone || record.shared > 0
     }
 
     /// Counts a pass that is about to wait for the lock.
@@ -37156,12 +37166,12 @@ impl CayenneTableProvider {
             }
         };
         match self.drop_hidden_inline_rows().await {
-            Ok(true) => {
+            Ok(Some(newest_delete)) => {
                 self.inline_rows_settled_through
-                    .fetch_max(cutoff, Ordering::AcqRel);
-                cutoff
+                    .fetch_max(newest_delete, Ordering::AcqRel);
+                cutoff.min(newest_delete)
             }
-            Ok(false) => {
+            Ok(None) => {
                 self.log_inline_rows_not_settled(&"they cannot be rewritten now");
                 floor
             }
@@ -37170,6 +37180,23 @@ impl CayenneTableProvider {
                 floor
             }
         }
+    }
+
+    /// [`Self::settle_inline_rows`] for a bake this instance is about to run, before it
+    /// takes the compaction lock: the settle can wait seconds for writes, and merges
+    /// other instances return share that lock. Skipped, returning `None`, when the bake
+    /// would find the lock busy or too few snapshots; else returns the newest key delete
+    /// published before the settle.
+    async fn settle_inline_rows_before_own_bake(&self) -> Option<i64> {
+        let will_decline = self.compaction_lock.is_held()
+            || self.leaves_bake_to_its_holder()
+            || self.protected_snapshots.load().len() < self.bake_keep_recent_snapshots() + 2;
+        if will_decline || !self.maintenance_still_admitted() {
+            return None;
+        }
+        let newest_delete = self.protected_merge_delete_fence(&self.pk_deletion_snapshot());
+        self.settle_inline_rows(newest_delete).await;
+        Some(newest_delete)
     }
 
     /// `cutoff`, lowered to what the inline rows allow as they are settled now.
@@ -37192,12 +37219,13 @@ impl CayenneTableProvider {
         );
     }
 
-    /// Commit the inline entries without the rows key tombstones hide. `false` when
-    /// the tombstones that may hide one must stay: the mem tier's deletes are not
-    /// all in the deletion index, a change to the inline rows stays unpublished, the
-    /// rows are too many to read without a memory reservation (a flush of them is
-    /// due then), or this instance no longer maintains the table.
-    async fn drop_hidden_inline_rows(&self) -> Result<bool> {
+    /// Commit the inline entries without the rows key tombstones hide, and return the
+    /// newest key delete that covers. `None` when the tombstones that may hide one must
+    /// stay: the mem tier's deletes are not all in the deletion index, a change to the
+    /// inline rows stays unpublished, the rows are too many to read without a memory
+    /// reservation (a flush of them is due then), or this instance no longer maintains
+    /// the table.
+    async fn drop_hidden_inline_rows(&self) -> Result<Option<i64>> {
         let cannot_settle = || {
             self.is_cdc_mem_tier_armed()
                 || !self.mem_tier.is_empty()
@@ -37208,7 +37236,7 @@ impl CayenneTableProvider {
                 || crate::catalog::commits_deferred()
         };
         if cannot_settle() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut closed = self.maintenance_close.subscribe();
         let write = tokio::select! {
@@ -37217,14 +37245,14 @@ impl CayenneTableProvider {
             write = self.lock_write_to_settle_inline_rows() => write,
         };
         let Some(write) = write else {
-            return Ok(false);
+            return Ok(None);
         };
         let Ok(checkpoint) = self.mem_checkpoint_lock_for_writer().try_lock_owned() else {
-            return Ok(false);
+            return Ok(None);
         };
         self.ensure_publication_outcome_known()?;
         if cannot_settle() {
-            return Ok(false);
+            return Ok(None);
         }
         let table = self.clone_for_write();
         super::finish_when_dropped::run(async move {
@@ -37237,15 +37265,18 @@ impl CayenneTableProvider {
     }
 
     /// [`Self::drop_hidden_inline_rows`], under `write_lock` and the checkpoint lock.
-    async fn drop_hidden_inline_rows_locked(&self) -> Result<bool> {
+    async fn drop_hidden_inline_rows_locked(&self) -> Result<Option<i64>> {
         let started = Instant::now();
+        // Read before the rewrite reads the index, so the rewrite has judged every
+        // tombstone up to it.
+        let newest_delete = self.protected_merge_delete_fence(&self.pk_deletion_snapshot());
         let stored = self
             .catalog
             .get_inlined_data_stats(&self.table_metadata.table_id)
             .await
             .map_err(|source| Error::Catalog { source })?;
         if self.inline_view_over_admitted_caps(stored) {
-            return Ok(false);
+            return Ok(None);
         }
         let entries = self
             .catalog
@@ -37280,7 +37311,7 @@ impl CayenneTableProvider {
             write_lock_ms = started.elapsed().as_millis(),
             "Dropped the inline rows key tombstones hide"
         );
-        Ok(true)
+        Ok(Some(newest_delete))
     }
 
     /// `write_lock` for [`Self::drop_hidden_inline_rows`], or `None` after a bounded
@@ -45987,12 +46018,15 @@ impl CayenneTableProvider {
     /// Chooses the inputs of a seq-prefix bake, or says why none is due. With
     /// `hand_out`, for a bake another instance runs, the prefix ends before the
     /// first run in the claims and within the bytes that instance can read.
+    /// `fence_cap` is the newest key delete the bake may count as applied: one published
+    /// while it waited can be newer than the deletes of an update still staged (#18647).
     async fn plan_bake(
         &self,
         hand_out: Option<(
             &super::protected_merge_claims::ProtectedMergeClaimsView,
             Option<u64>,
         )>,
+        fence_cap: Option<i64>,
         read_held_back: &mut bool,
     ) -> std::result::Result<BakePlan, CompactionOutcome> {
         let keep_recent = self.bake_keep_recent_snapshots();
@@ -46009,6 +46043,7 @@ impl CayenneTableProvider {
             thresholds,
             fence_max_delete_seq,
             pending_floor,
+            fence_capped,
             clears_before_floor,
             deletion_snapshot,
             snapshot_at_capture,
@@ -46037,15 +46072,16 @@ impl CayenneTableProvider {
             // pending delete below the durable max is never tagged as baked; the
             // floor also gates the prefix eligibility stop below.
             let clears_before_floor = self.mem_tier_clear_count();
-            let (fence_max_delete_seq, pending_floor) = self
-                .protected_snapshot_merge_fence_and_floor(
-                    self.protected_merge_delete_fence(&deletion_snapshot),
-                );
+            let newest_delete = self.protected_merge_delete_fence(&deletion_snapshot);
+            let uncapped_fence = fence_cap.map_or(newest_delete, |cap| newest_delete.min(cap));
+            let (fence_max_delete_seq, pending_floor) =
+                self.protected_snapshot_merge_fence_and_floor(uncapped_fence);
             (
                 ids,
                 thresholds,
                 fence_max_delete_seq,
                 pending_floor,
+                pending_floor.is_some() || uncapped_fence < newest_delete,
                 clears_before_floor,
                 deletion_snapshot,
                 snapshot_at_capture,
@@ -46102,7 +46138,7 @@ impl CayenneTableProvider {
                 .unwrap_or_default();
             let threshold = thresholds.get(id).copied().unwrap_or(0);
             // Same eligibility rule as the size-tier subset pass: while a pending
-            // mem-tier delete caps the fence, an input tagged above it must not
+            // mem-tier delete or `fence_cap` caps the fence, an input tagged above it must not
             // be folded — the output is retagged at the fence, and scans would
             // re-apply the `(fence, threshold]` deletions to its rows, masking a
             // key's live version. Thresholds are allocated sequences in creation
@@ -46110,7 +46146,7 @@ impl CayenneTableProvider {
             // stopping at the first above-fence input keeps the maximal sound
             // prefix; the rest become eligible when a clear of the tier lifts
             // the cap, and that clear asks for the pass.
-            if pending_floor.is_some() && threshold > fence_max_delete_seq {
+            if fence_capped && threshold > fence_max_delete_seq {
                 stopped_early = Some("above_fence");
                 break;
             }
@@ -46276,7 +46312,16 @@ impl CayenneTableProvider {
             return Ok(false);
         }
 
-        let Some(_guard) = self.try_compaction_lock_exclusive() else {
+        // Writes that ran during the settle may have left a short pass holding the lock.
+        let fence_cap = Box::pin(self.settle_inline_rows_before_own_bake()).await;
+        let waited = if fence_cap.is_some() {
+            tokio::time::timeout(SETTLED_BAKE_LOCK_WAIT, self.compaction_lock_exclusive())
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let Some(_guard) = waited.or_else(|| self.try_compaction_lock_exclusive()) else {
             maintenance_metrics::track_compaction(
                 table_name,
                 CompactionKind::Bake,
@@ -46302,7 +46347,7 @@ impl CayenneTableProvider {
         }
 
         let compaction_start = std::time::Instant::now();
-        let plan = match Box::pin(self.plan_bake(None, read_held_back)).await {
+        let plan = match Box::pin(self.plan_bake(None, fence_cap, read_held_back)).await {
             Ok(plan) => plan,
             Err(declined) => {
                 maintenance_metrics::track_compaction(table_name, CompactionKind::Bake, declined);
@@ -46532,8 +46577,7 @@ impl CayenneTableProvider {
         }
         let clean_prefix_holds = prune.clean_prefix_holds;
         if clean_prefix_holds {
-            // Boxed as the prune below is.
-            prune.cutoff = Box::pin(self.settle_inline_rows(prune.cutoff)).await;
+            prune.cutoff = self.cutoff_the_inline_rows_allow(prune.cutoff).await;
         }
         Box::pin(self.prune_after_bake(
             &prune,

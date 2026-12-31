@@ -429,12 +429,16 @@ impl CayenneTableProvider {
     /// Takes the writer's turn to bake, with the compaction lock held alone. `false`
     /// when another instance took the bake while this one waited for its slot.
     pub(super) fn begin_own_bake(&self) -> bool {
-        if self.handed_out_merges.lock().holds_bake() && !self.deletion_index_over_memory_ceiling()
-        {
+        if self.leaves_bake_to_its_holder() {
             return false;
         }
         self.end_bake_turn();
         true
+    }
+
+    /// Whether another instance runs the bake, and this one can wait for it.
+    pub(super) fn leaves_bake_to_its_holder(&self) -> bool {
+        self.handed_out_merges.lock().holds_bake() && !self.deletion_index_over_memory_ceiling()
     }
 
     /// How long ago another instance last asked for a merge. `None` when none
@@ -510,14 +514,14 @@ impl CayenneTableProvider {
         }
         let claimed = self.protected_merge_claims.lock().view();
         if can_bake {
-            match Box::pin(self.plan_bake(Some((&claimed, max_bytes)), &mut false)).await {
+            match Box::pin(self.plan_bake(Some((&claimed, max_bytes)), None, &mut false)).await {
                 Ok(plan) => return BakeChoice::Due(plan.into()),
                 Err(CompactionOutcome::DeclinedLockBusy) => return BakeChoice::Blocked,
                 Err(CompactionOutcome::DeclinedOverPassBudget) => {}
                 Err(_) => return BakeChoice::NotDue,
             }
         }
-        match Box::pin(self.plan_bake(Some((&claimed, None)), &mut false)).await {
+        match Box::pin(self.plan_bake(Some((&claimed, None)), None, &mut false)).await {
             Ok(plan) => BakeChoice::Reserved(plan.selected_set),
             Err(CompactionOutcome::DeclinedLockBusy) => BakeChoice::Blocked,
             Err(_) => BakeChoice::NotDue,
