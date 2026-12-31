@@ -1068,9 +1068,18 @@ async fn a_returned_bake_prunes_past_the_rows_stored_inline() {
 impl Pair {
     /// A table with six rows of one small write stored inline, from which a bake is due.
     async fn with_inline_rows(name: &'static str, native: NativeCatalogConfig) -> Self {
+        Self::with_inline_rows_merging_at(name, native, 5).await
+    }
+
+    /// A size-tier merge is due at `runs` snapshots.
+    async fn with_inline_rows_merging_at(
+        name: &'static str,
+        native: NativeCatalogConfig,
+        runs: usize,
+    ) -> Self {
         let config = VortexConfig {
             compaction_background_interval_ms: 600_000,
-            compaction_trigger_protected_snapshots: 5,
+            compaction_trigger_protected_snapshots: runs,
             bake_deletion_index_trigger: 100,
             inline_max_rows: 20,
             inline_max_bytes: 1 << 20,
@@ -1281,39 +1290,50 @@ async fn a_returned_bake_applies_the_deletes_of_an_overtaken_update() {
     }
 }
 
-/// The writer's bake that finds the compaction lock held once it settled gives up, and
-/// the next trigger runs it.
+/// The writer's bake that finds the compaction lock held once it settled runs when the
+/// lock is freed soon. If it is not, the bake gives up, and the next trigger runs it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bake_that_gives_up_on_the_lock_runs_on_the_next_trigger() {
-    let name = "own_bake_gives_up";
-    let mut pair = Pair::with_inline_rows(name, NativeCatalogConfig::default()).await;
-    pair.drain_writes_maintenance().await;
-    let table = Arc::clone(&pair.writer.table);
-    // No other instance asks for merges, so the writer bakes.
-    table.handed_out_merges.lock().last_asked = None;
-    let update = pair.stage_inline_update().await;
-    let held = pair.deletes_held();
-    let mut trigger = Box::pin(pair.trigger());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), &mut trigger)
-            .await
-            .is_err(),
-        "the bake waits to settle"
-    );
-    let running_merge = table.compaction_lock_shared().await;
-    update.finish().await.expect("publish the update");
-    trigger.await;
-    assert!(pair.deletes_held() >= held, "the bake did not run");
-    assert!(table.bake_owed_now(), "the bake stays owed");
-    drop(running_merge);
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while pair.deletes_held() >= held {
+async fn a_settled_bake_tries_for_a_held_compaction_lock() {
+    for (name, freed_soon) in [("own_bake_retries", true), ("own_bake_gives_up", false)] {
+        // No size-tier merge, which would take the snapshots before the bake.
+        let native = NativeCatalogConfig::default();
+        let mut pair = Pair::with_inline_rows_merging_at(name, native, 1_000_000).await;
+        pair.drain_writes_maintenance().await;
+        let table = Arc::clone(&pair.writer.table);
+        // No other instance asks for merges, so the writer bakes.
+        table.handed_out_merges.lock().last_asked = None;
+        let update = pair.stage_inline_update().await;
+        let mut trigger = Box::pin(pair.trigger());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut trigger)
+                .await
+                .is_err(),
+            "the bake waits to settle"
+        );
+        let running_merge = table.compaction_lock_shared().await;
+        update.finish().await.expect("publish the update");
+        let held = pair.deletes_held();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut trigger)
+                .await
+                .is_err(),
+            "the bake tries for the lock"
+        );
+        if freed_soon {
+            drop(running_merge);
+            trigger.await;
+        } else {
+            tokio::time::timeout(Duration::from_secs(10), trigger)
+                .await
+                .expect("the bake gives up");
+            assert_eq!(pair.deletes_held(), held, "the bake did not run");
+            assert!(table.bake_owed_now(), "the bake stays owed");
+            drop(running_merge);
             pair.trigger().await;
         }
-    })
-    .await
-    .expect("a later trigger bakes");
-    pair.assert_rows().await;
+        assert!(pair.deletes_held() < held, "{name}: the bake prunes");
+        pair.assert_rows().await;
+    }
 }
 
 /// An update staged when a merge or bake is planned, and overtaken by a later write,

@@ -45586,8 +45586,10 @@ impl CayenneTableProvider {
     ///
     /// ## Cutoff `T` and which snapshots are selected
     ///
-    /// Protected-snapshot ids are `UUIDv7` (lexical == creation order); under CDC
-    /// append, creation order tracks commit sequence. We keep the newest
+    /// Snapshots are ordered by the delete sequence they are clean through. An earlier
+    /// pass's output is not ordered by its creation: while an update is staged, it can be
+    /// clean only through a sequence below snapshots created before it, and left out of
+    /// the prefix it would block the prune. We keep the newest
     /// [`Self::bake_keep_recent_snapshots`] (`K`) snapshots UNBAKED so the active
     /// delete stream is not re-merged every pass, and consider the older prefix.
     /// `T` is the highest per-file `max_sequence` over that older prefix's
@@ -46095,7 +46097,7 @@ impl CayenneTableProvider {
                 return Err(CompactionOutcome::DeclinedNoCandidates);
             }
             let mut ids: Vec<String> = protected.keys().cloned().collect();
-            ids.sort();
+            ids.sort_by_cached_key(|id| (protected.get(id).copied().unwrap_or(0), id.clone()));
             let thresholds: std::collections::HashMap<String, i64> = ids
                 .iter()
                 .map(|id| (id.clone(), protected.get(id).copied().unwrap_or(0)))
