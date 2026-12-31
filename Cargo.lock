@@ -6456,6 +6456,7 @@ dependencies = [
  "arrow_tools",
  "async-trait",
  "aws-sdk-credential-bridge",
+ "blake3",
  "bytes",
  "chrono",
  "data-connector-types",
