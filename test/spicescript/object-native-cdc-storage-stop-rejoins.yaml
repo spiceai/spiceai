@@ -105,8 +105,10 @@ steps:
 
   # Every answer has one row per key, loses no loaded key, and holds for each
   # row the source's row for its key or the version before its one update.
-  # (These checks bound each row, not which commits an answer includes.) While the location does not answer, a query may
-  # fail only as documented, saying so.
+  # (These checks bound each row, not which commits an answer includes.)
+  # A query may fail only as documented, saying so: while the location does not
+  # answer, and, if the outage kept a change from learning whether it
+  # committed, until the dataset reopens from what did.
   - background:
       id: orders_reads_outage
       every: 500ms
@@ -141,9 +143,16 @@ steps:
   - assert-log: { contains: ["Dataset 'lines' \\(cayenne\\) could not renew its writer lease before it could lapse"] }
     eventually: 40s
   - start-source: lake
-  - stop-background: { id: orders_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results"] }
-  - stop-background: { id: lines_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results"] }
-  # Once the location answers, every query answers, through the reload that
+  # Both datasets answer again without a restart.
+  - query: SELECT count(*) > 0 AS answers FROM orders
+    expect: { rows: [[true]] }
+    eventually: 30s
+  - query: SELECT count(*) > 0 AS answers FROM lines
+    expect: { rows: [[true]] }
+    eventually: 30s
+  - stop-background: { id: orders_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results", "an earlier write could not confirm whether it committed"] }
+  - stop-background: { id: lines_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results", "an earlier write could not confirm whether it committed"] }
+  # From the first answer on, every query answers, through a reload that
   # follows, and every answer still meets the same row checks. The longest
   # iteration this reader prints is the longest the dataset went without
   # answering.
