@@ -17,6 +17,7 @@ limitations under the License.
 use super::composite_flight_service::CompositeFlightService;
 use super::peer::ClusterPeerLayer;
 use super::scheduler_grpc::ClusterSchedulerGrpc;
+use super::scheduler_registry::start_query_server_registry;
 use super::split_query::{self, QueryServers};
 use crate::Runtime;
 use crate::auth::EndpointAuth;
@@ -35,6 +36,7 @@ use runtime_proto::publisher_service_server::PublisherServiceServer;
 use runtime_tls::flight_incoming::tls_incoming;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -42,6 +44,9 @@ use tonic::Status;
 use tonic::service::{Interceptor, InterceptorLayer};
 use tonic::transport::Server;
 use tower::layer::util::{Identity, Stack};
+
+/// How often a server that is loading its datasets looks whether it is ready.
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 type ClusterServerResult<T> = std::result::Result<T, Error>;
 
@@ -271,22 +276,71 @@ pub async fn start_internal_publisher_server(
             "Serving staged batches from other instances in plaintext on internal port {bind_address}, because `--allow-insecure-connections` is set. Use it only on a trusted network, and do not expose this port publicly."
         );
     }
-    let query_parts = match QueryServers::of(&rt) {
-        Ok(Some((servers, worker))) => {
-            let installed = rt.df.query_servers.set(servers);
-            debug_assert!(installed.is_ok(), "the servers of split queries are set");
-            Some(worker)
-        }
-        Ok(None) => None,
-        Err(source) => {
-            return Err(Error::InsecureConfiguration {
-                message: source.to_string(),
-            });
-        }
+    let Some(endpoint) = rt.publisher_endpoint() else {
+        return serve_publisher(Arc::clone(&rt.df), None, listener, shutdown_signal).await;
     };
-    serve_publisher(Arc::clone(&rt.df), query_parts, listener, shutdown_signal).await?;
+    let listed = Arc::new(RwLock::new(SchedulerPeers::new()));
+    let (servers, query_parts) =
+        QueryServers::new(&rt, &endpoint, Arc::clone(&listed)).map_err(|source| {
+            Error::InsecureConfiguration {
+                message: source.to_string(),
+            }
+        })?;
+    let installed = rt.df.query_servers.set(servers);
+    debug_assert!(installed.is_ok(), "the servers of split queries are set");
+    let leave_list = shutdown_signal.child_token();
+    let serve = async {
+        let served = serve_publisher(
+            Arc::clone(&rt.df),
+            Some(query_parts),
+            listener,
+            shutdown_signal,
+        )
+        .await;
+        leave_list.cancel();
+        served
+    };
+    let (served, ()) = tokio::join!(
+        serve,
+        join_query_servers(Arc::clone(&rt), &endpoint, listed, leave_list.clone())
+    );
+    served?;
     tracing::debug!("Spice Runtime internal publisher server stopped");
     Ok(())
+}
+
+/// Lists this server among those that split queries over each other, once its
+/// datasets are loaded, until `cancel`. Without the list it runs its queries
+/// alone.
+async fn join_query_servers(
+    rt: Arc<Runtime>,
+    endpoint: &str,
+    listed: Arc<RwLock<SchedulerPeers>>,
+    cancel: CancellationToken,
+) {
+    while !rt.status.is_ready() {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(READY_POLL_INTERVAL) => {}
+        }
+    }
+    let Some(state) = rt
+        .read_app()
+        .await
+        .and_then(|app| app.runtime.scheduler_state())
+    else {
+        return;
+    };
+    let address = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, address)| address)
+        .to_string();
+    if let Err(source) = start_query_server_registry(rt, &state, address, cancel, listed).await {
+        tracing::warn!(
+            "This instance runs its queries alone, as it could not join the list of instances that share '{}': {source}",
+            state.location
+        );
+    }
 }
 
 /// Serves `PublisherService`, and `query_parts` when this server takes part in

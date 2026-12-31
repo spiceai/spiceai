@@ -27,6 +27,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use data_accelerator_api::{DataAccelerator, ServerSplit};
 use datafusion::catalog::Session;
@@ -40,7 +41,9 @@ use datafusion::execution::{
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
+use datafusion::physical_plan::stream::{
+    RecordBatchReceiverStreamBuilder, RecordBatchStreamAdapter,
+};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
     PlanProperties, ReplaceChildrenOptions,
@@ -52,15 +55,17 @@ use datafusion_distributed::{
     WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse, WorkerQueryContext, WorkerResolver,
     create_distributed_plan, grpc,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use tokio::runtime::Handle;
+use tokio::sync::RwLock;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use twox_hash::XxHash3_64;
 use url::Url;
 
 use super::datafusion::codec::spice_physical_codec::SpicePhysicalCodec;
+use super::scheduler_registry::SchedulerPeers;
 use crate::Runtime;
 
 /// The largest message a peer may send: a plan with the names of its files.
@@ -73,9 +78,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// For end-to-end tests: the internal addresses of the servers a query is split
-/// over, separated by commas. Not a setting.
-const TEST_SERVERS_ENV: &str = "SPICE_TEST_SPLIT_QUERY_SERVERS";
+/// For end-to-end tests: `off` keeps this server from splitting its queries. It
+/// still runs its part of the others'. Not a setting.
+const TEST_SPLIT_ENV: &str = "SPICE_TEST_SPLIT_QUERY";
 
 /// Plans as `inner` does, then splits what the engine can split over the
 /// servers in `servers`, which is set once this one serves its part.
@@ -125,18 +130,14 @@ impl QueryPlanner for SplitQueryPlanner {
     }
 }
 
-/// The servers a query can be split over, this one among them, and how this one
-/// reaches the others.
+/// The servers this one can split a query over, and how it reaches them.
 pub(crate) struct QueryServers {
-    servers: Vec<Server>,
+    /// The live servers in the shared list, this one among them once it joined.
+    listed: Arc<RwLock<SchedulerPeers>>,
     link: Arc<ServerLink>,
     /// Carries the library's configuration, which planning reads.
     planning: SessionState,
-}
-
-struct Server {
-    url: Url,
-    seed: u64,
+    splits: bool,
 }
 
 struct ServerLink {
@@ -148,37 +149,20 @@ struct ServerLink {
 }
 
 impl QueryServers {
-    /// The servers queries of `rt` are split over, and the service that runs its
-    /// part of theirs. `None` when there is no other server.
-    pub(super) fn of(rt: &Arc<Runtime>) -> Result<Option<(Self, Worker)>> {
-        let Some(this_server) = rt.publisher_endpoint() else {
-            return Ok(None);
-        };
-        let Ok(urls) = std::env::var(TEST_SERVERS_ENV) else {
-            return Ok(None);
-        };
-        let this_server = parse_url(&this_server)?;
-        let mut urls = urls.split(',').map(parse_url).collect::<Result<Vec<_>>>()?;
-        urls.sort();
-        urls.dedup();
-        if urls.len() < 2 || !urls.contains(&this_server) {
-            return exec_err!(
-                "{TEST_SERVERS_ENV} must name this server ({this_server}) and at least one other"
-            );
-        }
+    /// The servers in `listed` as this one, at `endpoint`, reaches them, and the
+    /// service that runs its part of their queries.
+    pub(super) fn new(
+        rt: &Arc<Runtime>,
+        endpoint: &str,
+        listed: Arc<RwLock<SchedulerPeers>>,
+    ) -> Result<(Self, Worker)> {
         let worker = worker(rt);
         let servers = Self {
-            servers: urls
-                .into_iter()
-                .map(|url| Server {
-                    seed: XxHash3_64::oneshot(url.as_str().as_bytes()),
-                    url,
-                })
-                .collect(),
+            listed,
             link: Arc::new(ServerLink {
                 runtime: Arc::downgrade(rt),
                 worker: worker.clone(),
-                this_server,
+                this_server: parse_url(endpoint)?,
                 channels: Arc::new(ServerChannels {
                     tls: rt.df.cluster_config.client_tls_config(),
                     io_runtime: rt.df.io_runtime.clone(),
@@ -188,8 +172,9 @@ impl QueryServers {
             planning: SessionStateBuilder::new()
                 .with_config(distributed(SessionConfig::new())?)
                 .build(),
+            splits: std::env::var(TEST_SPLIT_ENV).as_deref() != Ok("off"),
         };
-        Ok(Some((servers, worker)))
+        Ok((servers, worker))
     }
 
     async fn split(
@@ -197,35 +182,72 @@ impl QueryServers {
         plan: Arc<dyn ExecutionPlan>,
         engine: &dyn DataAccelerator,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let Some(split) = engine.split_over_servers(&plan, self)? else {
+        if !self.splits {
+            return Ok(plan);
+        }
+        let Some(servers) = Servers::of(&*self.listed.read().await, &self.link.this_server) else {
+            return Ok(plan);
+        };
+        let Some(split) = engine.split_over_servers(&plan, &servers)? else {
             return Ok(plan);
         };
         let alone = one_partition(plan);
         let split = create_distributed_plan(one_partition(split), &self.planning).await?;
-        tracing::debug!("Split a query over {} servers", self.servers.len());
+        tracing::debug!("Split a query over {} servers", servers.0.len());
         Ok(Arc::new(SplitQueryExec {
             input: split,
             alone,
-            servers: self
-                .servers
-                .iter()
-                .map(|server| server.url.clone())
-                .collect(),
+            servers: servers.0.into_iter().map(|server| server.url).collect(),
             link: Arc::clone(&self.link),
         }))
     }
 }
 
-impl ServerSplit for QueryServers {
+/// The servers one query is split over.
+struct Servers(Vec<Server>);
+
+struct Server {
+    url: Url,
+    seed: u64,
+}
+
+impl Servers {
+    /// The servers in `listed` that run the build `this_server` runs, which
+    /// alone is sure to read its plans. `None` unless it and another are listed.
+    fn of(listed: &SchedulerPeers, this_server: &Url) -> Option<Self> {
+        let address = |url: &Url| Some((url.host_str()?.to_string(), url.port_or_known_default()));
+        let this_address = address(this_server)?;
+        let mut build = None;
+        let mut servers: Vec<_> = listed
+            .values()
+            .filter_map(|entry| {
+                let url = format!("{}://{}", this_server.scheme(), entry.advertise_address);
+                let mut url = parse_url(&url).ok()?;
+                if address(&url).as_ref() == Some(&this_address) {
+                    build = Some(entry.build_version.as_str());
+                    url = this_server.clone();
+                }
+                let seed = XxHash3_64::oneshot(entry.scheduler_id.as_bytes());
+                Some((entry.build_version.as_str(), Server { url, seed }))
+            })
+            .collect();
+        servers.retain(|(version, _)| Some(*version) == build);
+        servers.sort_by(|(_, a), (_, b)| a.url.cmp(&b.url));
+        servers.dedup_by(|(_, a), (_, b)| a.url == b.url);
+        (servers.len() > 1).then(|| Self(servers.into_iter().map(|(_, server)| server).collect()))
+    }
+}
+
+impl ServerSplit for Servers {
     fn servers(&self) -> usize {
-        self.servers.len()
+        self.0.len()
     }
 
     /// The server with the highest score for the name (rendezvous hashing): a
     /// server that joins or leaves moves only the files it gains or had.
     fn home(&self, file_name: &str) -> usize {
         let file = XxHash3_64::oneshot(file_name.as_bytes());
-        self.servers
+        self.0
             .iter()
             .enumerate()
             .max_by_key(|(_, server)| score(file, server.seed))
@@ -243,7 +265,7 @@ impl ServerSplit for QueryServers {
     fn collect(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(NetworkCoalesceExec::try_new(
             one_partition(plan),
-            self.servers.len(),
+            self.0.len(),
             1,
         )?))
     }
@@ -646,6 +668,7 @@ impl ExecutionPlan for OnCpuRuntimeExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::cluster_state::SchedulerEntry;
     use arrow::array::Int64Array;
     use arrow::record_batch::RecordBatch;
 
@@ -699,21 +722,65 @@ mod tests {
         assert_eq!(answer(Ok(rows(vec![Err(memory)]))).await, (vec![], true));
     }
 
+    fn listed(servers: &[(&str, &str, &str)]) -> SchedulerPeers {
+        servers
+            .iter()
+            .map(|(id, address, build)| {
+                let entry = SchedulerEntry {
+                    scheduler_id: (*id).to_string(),
+                    instance_id: uuid::Uuid::nil(),
+                    advertise_address: (*address).to_string(),
+                    grpc_address: (*address).to_string(),
+                    http_address: (*address).to_string(),
+                    started_at_ms: 0,
+                    ttl_ms: 30_000,
+                    build_version: (*build).to_string(),
+                    labels: HashMap::new(),
+                };
+                ((*id).to_string(), entry)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_query_is_split_over_listed_servers_of_the_same_build() {
+        let this_server = parse_url("https://[::1]:50052").expect("a URL");
+        let servers = |entries: &[(&str, &str, &str)]| {
+            Servers::of(&listed(entries), &this_server).map(|servers| {
+                servers
+                    .0
+                    .iter()
+                    .map(|server| server.url.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let (this, other) = (("a", "[::1]:50052", "1"), ("b", "b.internal:50052", "1"));
+        assert_eq!(
+            servers(&[this, other, ("c", "c.internal:50052", "2")]),
+            Some(vec![
+                "https://[::1]:50052/".to_string(),
+                "https://b.internal:50052/".to_string()
+            ])
+        );
+        assert_eq!(servers(&[this]), None);
+        assert_eq!(servers(&[other, ("c", "c.internal:50052", "1")]), None);
+    }
+
     /// A server that joins takes its files from the others and moves none
     /// between them, and every server gets its part of the files.
     #[test]
     fn a_new_server_only_takes_files() {
-        let homes = |servers: u64| -> Vec<u64> {
-            (0..10_000u32)
-                .map(|file| {
-                    let file = XxHash3_64::oneshot(format!("{file}.vortex").as_bytes());
-                    (0..servers)
-                        .max_by_key(|server| {
-                            let url = format!("https://server-{server}:50052/");
-                            score(file, XxHash3_64::oneshot(url.as_bytes()))
-                        })
-                        .expect("there are servers")
-                })
+        let homes = |servers: usize| -> Vec<usize> {
+            let servers = Servers(
+                (0..servers)
+                    .map(|server| Server {
+                        url: parse_url(&format!("https://server-{server}:50052")).expect("a URL"),
+                        seed: XxHash3_64::oneshot(format!("server-{server}").as_bytes()),
+                    })
+                    .collect(),
+            );
+            (0..10_000)
+                .map(|file| servers.home(&format!("{file}.vortex")))
                 .collect()
         };
         let (three, four) = (homes(3), homes(4));
