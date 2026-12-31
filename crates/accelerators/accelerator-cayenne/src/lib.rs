@@ -778,6 +778,12 @@ const HOT: (&str, &str) = Tier::Hot.label();
 const WARM: (&str, &str) = Tier::Warm.label();
 const COLD: (&str, &str) = Tier::Cold.label();
 
+macro_rules! warm_stat {
+    ($field:ident) => {
+        (|r| r.warm.$field, &[WARM, ("stat", stringify!($field))])
+    };
+}
+
 const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
     DiskCacheInstrument {
         name: "cayenne_read_bytes",
@@ -804,6 +810,32 @@ const DISK_CACHE_INSTRUMENTS: &[DiskCacheInstrument] = &[
                 |r| r.warm.lookup_timeouts,
                 &[WARM, ("operation", "read_timeout")],
             ),
+        ],
+        published_when_holding_nothing: false,
+    },
+    DiskCacheInstrument {
+        name: "cayenne_tier_stat",
+        kind: DiskCacheInstrumentKind::Counter,
+        description: "Local disk tier counters since start, by stat (test build).",
+        unit: "1",
+        series: &[
+            warm_stat!(accesses),
+            warm_stat!(hits),
+            warm_stat!(fetched_bytes_query),
+            warm_stat!(prefetched_files),
+            warm_stat!(prefetched_bytes),
+            warm_stat!(written_through_bytes),
+            warm_stat!(fill_bytes),
+            warm_stat!(read_fill_bytes),
+            warm_stat!(evicted_bytes_size),
+            warm_stat!(evicted_bytes_unreferenced),
+            warm_stat!(evicted_bytes_corrupt),
+            warm_stat!(bypass_reads),
+            warm_stat!(dropped_bytes_queue_full),
+            warm_stat!(dropped_bytes_no_room),
+            warm_stat!(dropped_bytes_changed),
+            warm_stat!(shared_wait_timeouts),
+            warm_stat!(lookup_timeouts),
         ],
         published_when_holding_nothing: false,
     },
@@ -947,7 +979,7 @@ mod disk_cache_metrics_tests {
 
     /// Where the warm tier does not apply a scrape reports no tier series;
     /// where it holds nothing, only its capacity and resident bytes, at 0;
-    /// where it holds data, exactly the four tier families with every series
+    /// where it holds data, exactly the five tier families with every series
     /// and label value from the start, the warm tier's at 0.
     #[test]
     fn series_are_absent_without_a_cache_and_all_published_with_one() {
@@ -971,13 +1003,28 @@ mod disk_cache_metrics_tests {
                 "cayenne_tier_errors{operation=fill,tier=warm} 0",
                 "cayenne_tier_errors{operation=read,tier=warm} 0",
                 "cayenne_tier_errors{operation=read_timeout,tier=warm} 0",
+                "cayenne_tier_stat{stat=accesses,tier=warm} 0",
+                "cayenne_tier_stat{stat=bypass_reads,tier=warm} 0",
+                "cayenne_tier_stat{stat=dropped_bytes_changed,tier=warm} 0",
+                "cayenne_tier_stat{stat=dropped_bytes_no_room,tier=warm} 0",
+                "cayenne_tier_stat{stat=dropped_bytes_queue_full,tier=warm} 0",
+                "cayenne_tier_stat{stat=evicted_bytes_corrupt,tier=warm} 0",
+                "cayenne_tier_stat{stat=evicted_bytes_size,tier=warm} 0",
+                "cayenne_tier_stat{stat=evicted_bytes_unreferenced,tier=warm} 0",
+                "cayenne_tier_stat{stat=fetched_bytes_query,tier=warm} 0",
+                "cayenne_tier_stat{stat=fill_bytes,tier=warm} 0",
+                "cayenne_tier_stat{stat=hits,tier=warm} 0",
+                "cayenne_tier_stat{stat=lookup_timeouts,tier=warm} 0",
+                "cayenne_tier_stat{stat=prefetched_bytes,tier=warm} 0",
+                "cayenne_tier_stat{stat=prefetched_files,tier=warm} 0",
+                "cayenne_tier_stat{stat=read_fill_bytes,tier=warm} 0",
+                "cayenne_tier_stat{stat=shared_wait_timeouts,tier=warm} 0",
+                "cayenne_tier_stat{stat=written_through_bytes,tier=warm} 0",
             ]
         );
     }
 
-    /// Each series reads its own counter: read bytes per tier, capacity,
-    /// resident bytes and each error operation. The warm tier's block counts
-    /// and copy counters are not published.
+    /// Each series reads its own field, including the warm tier counters.
     #[test]
     fn tier_series_read_their_own_counters() {
         let series = scrape(|| {
@@ -996,6 +1043,17 @@ mod disk_cache_metrics_tests {
                 read_fill_bytes: 15,
                 written_through_bytes: 16,
                 evicted_bytes_size: 17,
+                bypass_reads: 18,
+                dropped_bytes_changed: 19,
+                dropped_bytes_no_room: 20,
+                dropped_bytes_queue_full: 21,
+                evicted_bytes_corrupt: 22,
+                evicted_bytes_unreferenced: 23,
+                fetched_bytes_query: 24,
+                fill_bytes: 25,
+                prefetched_bytes: 26,
+                prefetched_files: 27,
+                shared_wait_timeouts: 5,
                 ..object_store_cache::NodeCacheStats::default()
             })
         });
@@ -1011,6 +1069,23 @@ mod disk_cache_metrics_tests {
                 "cayenne_tier_errors{operation=fill,tier=warm} 2",
                 "cayenne_tier_errors{operation=read,tier=warm} 1",
                 "cayenne_tier_errors{operation=read_timeout,tier=warm} 3",
+                "cayenne_tier_stat{stat=accesses,tier=warm} 12",
+                "cayenne_tier_stat{stat=bypass_reads,tier=warm} 18",
+                "cayenne_tier_stat{stat=dropped_bytes_changed,tier=warm} 19",
+                "cayenne_tier_stat{stat=dropped_bytes_no_room,tier=warm} 20",
+                "cayenne_tier_stat{stat=dropped_bytes_queue_full,tier=warm} 21",
+                "cayenne_tier_stat{stat=evicted_bytes_corrupt,tier=warm} 22",
+                "cayenne_tier_stat{stat=evicted_bytes_size,tier=warm} 17",
+                "cayenne_tier_stat{stat=evicted_bytes_unreferenced,tier=warm} 23",
+                "cayenne_tier_stat{stat=fetched_bytes_query,tier=warm} 24",
+                "cayenne_tier_stat{stat=fill_bytes,tier=warm} 25",
+                "cayenne_tier_stat{stat=hits,tier=warm} 13",
+                "cayenne_tier_stat{stat=lookup_timeouts,tier=warm} 3",
+                "cayenne_tier_stat{stat=prefetched_bytes,tier=warm} 26",
+                "cayenne_tier_stat{stat=prefetched_files,tier=warm} 27",
+                "cayenne_tier_stat{stat=read_fill_bytes,tier=warm} 15",
+                "cayenne_tier_stat{stat=shared_wait_timeouts,tier=warm} 5",
+                "cayenne_tier_stat{stat=written_through_bytes,tier=warm} 16",
             ]
         );
     }
