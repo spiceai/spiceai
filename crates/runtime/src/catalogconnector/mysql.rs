@@ -207,7 +207,8 @@ impl MySQLCatalog {
             || "localhost".to_string(),
             |s| s.expose_secret().to_string(),
         );
-        let port = pool::parse_tcp_port(secret_map.get("tcp_port").map(|s| s.expose_secret()))?;
+        let port =
+            pool::parse_tcp_port(secret_map.get("tcp_port").map(ExposeSecret::expose_secret))?;
         let db = secret_map
             .get("db")
             .map_or_default(|s| s.expose_secret().to_string());
