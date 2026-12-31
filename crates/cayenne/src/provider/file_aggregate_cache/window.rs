@@ -32,6 +32,8 @@ use datafusion_common::ScalarValue;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, InListExpr, Literal};
 use datafusion_physical_expr::utils::{collect_columns, conjunction, reassign_expr_columns};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinSet;
 use vortex_datafusion::VortexWriteObserver;
 
 use super::{
@@ -204,7 +206,7 @@ impl FileAggregateCache {
     pub(crate) fn write_observer(
         self: &Arc<Self>,
         pool: &Arc<dyn MemoryPool>,
-    ) -> Option<Arc<dyn VortexWriteObserver>> {
+    ) -> Option<Arc<Observer>> {
         let views: Vec<_> = self
             .seen
             .lock()
@@ -219,24 +221,67 @@ impl FileAggregateCache {
                 view.clone()
             })
             .collect();
-        (!views.is_empty()).then(|| {
-            Arc::new(Observer {
-                cache: Arc::clone(self),
-                views,
-                memory: MemoryConsumer::new("Cayenne window counts").register(pool),
-                files: Mutex::default(),
-                staged: Mutex::default(),
-            }) as Arc<dyn VortexWriteObserver>
-        })
+        if views.is_empty() {
+            return None;
+        }
+        let mut columns: Vec<_> = views
+            .iter()
+            .flat_map(|v| v.columns.iter().cloned())
+            .collect();
+        columns.sort_unstable();
+        columns.dedup();
+        let memory = MemoryConsumer::new("Cayenne window counts").register(pool);
+        let worker = Worker {
+            cache: Arc::clone(self),
+            views,
+            memory: memory.new_empty(),
+            files: HashMap::new(),
+            staged: Staged::default(),
+        };
+        // One consumer per write. A producer never waits for a free slot.
+        // Size the queue for the burst of file completions at the end of
+        // a write, even when the consumer has yet to see a single batch.
+        // Queued arrays have a separate byte bound.
+        let (send, receive) =
+            mpsc::channel(3 * MAX_FILL_BUFFER_BYTES / super::ENTRY_OVERHEAD_BYTES);
+        let mut task = JoinSet::new();
+        task.spawn(worker.run(receive));
+        Some(Arc::new(Observer {
+            columns,
+            memory,
+            work: Mutex::new(Some((send, task))),
+            queued: Arc::new(Semaphore::new(MAX_FILL_BUFFER_BYTES)),
+        }))
     }
 }
 
-struct Observer {
+enum Event {
+    Batch(
+        Path,
+        u64,
+        RecordBatch,
+        MemoryReservation,
+        OwnedSemaphorePermit,
+    ),
+    Staged(Path, u64),
+    Written(Path, u64, u64),
+}
+
+type Work = (mpsc::Sender<Event>, JoinSet<()>);
+
+pub(crate) struct Observer {
+    columns: Vec<String>,
+    memory: MemoryReservation,
+    work: Mutex<Option<Work>>,
+    queued: Arc<Semaphore>,
+}
+
+struct Worker {
     cache: Arc<FileAggregateCache>,
     views: Vec<Candidate>,
     memory: MemoryReservation,
-    files: Mutex<HashMap<Path, Pending>>,
-    staged: Mutex<Staged>,
+    files: HashMap<Path, Pending>,
+    staged: Staged,
 }
 
 /// The writer reports file sizes only after the whole write. Keep just
@@ -261,15 +306,112 @@ struct Pending {
 impl fmt::Debug for Observer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WindowCounts")
-            .field("views", &self.views.len())
+            .field("columns", &self.columns)
             .finish_non_exhaustive()
+    }
+}
+
+impl Observer {
+    // If any batch is missed the next offset or the footer's row count
+    // rejects that file. Missing notifications can only cost cache hits.
+    fn offer(&self, event: Event) {
+        let mut work = self.work.lock();
+        if let Some((send, _)) = work.as_ref()
+            && send.try_send(event).is_err()
+        {
+            // Don't retain state waiting for a dropped end-of-file event.
+            // Dropping the JoinSet also cancels the consumer on failed writes.
+            work.take();
+        }
+    }
+
+    /// The Vortex sink has finished reporting every file. Close the queue
+    /// before waiting, and never hold its lock across the await.
+    pub(crate) async fn finish(&self) {
+        let work = self.work.lock().take();
+        if let Some((send, mut task)) = work {
+            drop(send);
+            if let Some(Err(error)) = task.join_next().await {
+                tracing::debug!(%error, "Window counts unavailable for this write");
+            }
+        }
     }
 }
 
 impl VortexWriteObserver for Observer {
     fn batch_written(&self, path: &Path, offset: u64, batch: &RecordBatch) {
-        // Each shard writes a different file. Don't serialize their deltas.
-        let previous = self.files.lock().remove(path);
+        // Retain just the grouping arrays. In particular a log's body
+        // should not stay alive while the encoder works on later batches.
+        let schema = batch.schema_ref();
+        let Ok(indices) = self
+            .columns
+            .iter()
+            .map(|name| schema.index_of(name))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return;
+        };
+        let Ok(keys) = batch.project(&indices) else {
+            return;
+        };
+        let bytes = keys.get_array_memory_size();
+        if let Ok(size) = u32::try_from(bytes)
+            && let Ok(permit) = Arc::clone(&self.queued).try_acquire_many_owned(size)
+        {
+            let memory = self.memory.new_empty();
+            if memory.try_grow(bytes).is_ok() {
+                self.offer(Event::Batch(path.clone(), offset, keys, memory, permit));
+            }
+        }
+    }
+
+    fn file_staged(&self, path: &Path, footer: &vortex::file::Footer) {
+        self.offer(Event::Staged(path.clone(), footer.row_count()));
+    }
+
+    fn file_written(
+        &self,
+        path: &Path,
+        size: u64,
+        footer: &vortex::file::Footer,
+        _: Option<&[ScalarValue]>,
+        _: Option<u128>,
+        _: Option<&str>,
+    ) {
+        self.offer(Event::Written(path.clone(), size, footer.row_count()));
+    }
+}
+
+impl Worker {
+    /// Reduce the queued batches alongside the encoder. A blocking thread
+    /// is occupied only for CPU work, never while waiting for input or I/O.
+    async fn run(mut self, mut receive: mpsc::Receiver<Event>) {
+        while let Some(event) = receive.recv().await {
+            match event {
+                Event::Batch(path, offset, keys, memory, permit) => {
+                    let work = tokio::task::spawn_blocking(move || {
+                        self.append(&path, offset, &keys);
+                        drop(keys);
+                        drop(memory);
+                        drop(permit);
+                        self
+                    });
+                    match work.await {
+                        Ok(worker) => self = worker,
+                        Err(error) => {
+                            tracing::debug!(%error, "Window counts unavailable for this batch");
+                            return;
+                        }
+                    }
+                }
+                Event::Staged(path, rows) => self.stage(&path, rows),
+                Event::Written(path, size, rows) => self.publish(&path, size, rows),
+            }
+        }
+    }
+
+    fn append(&mut self, path: &Path, offset: u64, batch: &RecordBatch) {
+        let previous = self.files.remove(path);
         let mut pending = if let Some(pending) = previous {
             pending
         } else {
@@ -305,14 +447,14 @@ impl VortexWriteObserver for Observer {
             }
         }
         pending.rows += batch.num_rows() as u64;
-        self.files.lock().insert(path.clone(), pending);
+        self.files.insert(path.clone(), pending);
     }
 
-    fn file_staged(&self, path: &Path, footer: &vortex::file::Footer) {
-        let Some(file) = self.files.lock().remove(path) else {
+    fn stage(&mut self, path: &Path, rows: u64) {
+        let Some(file) = self.files.remove(path) else {
             return;
         };
-        if file.rows != footer.row_count() {
+        if file.rows != rows {
             return;
         }
         let mut entries = Vec::new();
@@ -331,7 +473,7 @@ impl VortexWriteObserver for Observer {
             return;
         }
         file.memory.resize(bytes);
-        let mut staged = self.staged.lock();
+        let staged = &mut self.staged;
         if staged.bytes + bytes <= MAX_FILL_BUFFER_BYTES {
             staged.bytes += bytes;
             staged.entries.insert(
@@ -344,19 +486,10 @@ impl VortexWriteObserver for Observer {
         }
     }
 
-    fn file_written(
-        &self,
-        path: &Path,
-        size: u64,
-        footer: &vortex::file::Footer,
-        _: Option<&[ScalarValue]>,
-        _: Option<u128>,
-        _: Option<&str>,
-    ) {
-        // Some writers only report the completed file.
-        self.file_staged(path, footer);
+    fn publish(&mut self, path: &Path, size: u64, rows: u64) {
+        self.stage(path, rows);
         let file = {
-            let mut staged = self.staged.lock();
+            let staged = &mut self.staged;
             let Some(file) = staged.entries.remove(path) else {
                 return;
             };

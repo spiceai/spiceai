@@ -2343,6 +2343,34 @@ async fn staged_window_counts_are_maintained_across_tenants() -> TestResult {
             );
         }
     }
+    // The sink reports completed files in a burst. A single multi-hour
+    // write must preserve all of the counts, including those of early files.
+    let hours = (0..32)
+        .map(|hour| logs(nanos((24 + hour) * 60), NANOS_PER_SECOND))
+        .collect::<Result<Vec<_>, _>>()?;
+    let staged = table
+        .stage_append_files(
+            common::single_batch_stream(arrow::compute::concat_batches(&schema, &hours)?),
+            StagedBatchId {
+                slice: "backfill".into(),
+                number: 1,
+            },
+        )
+        .await?;
+    assert_eq!(
+        table.commit_staged_files(staged).await?,
+        StagedCommit::Committed { rows: 256 }
+    );
+    let backfill = session(false)?;
+    backfill.register_table(
+        "logs",
+        Arc::new(MemTable::try_new(Arc::clone(&schema), vec![hours])?),
+    )?;
+    for sql in queries("b", "TIMESTAMP '2026-01-02 00:00:00'") {
+        let counts = counted_run(&table, &ctx, &backfill, "backfill", &sql).await?;
+        assert_eq!(counts, (0, 0, 32), "one file per hour: {sql}");
+    }
+
     // A deletion changes which rows of a retained file are live. A count
     // built for the whole file would overstate every result here.
     let delete = table
