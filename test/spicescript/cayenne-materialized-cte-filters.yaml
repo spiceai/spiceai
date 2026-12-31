@@ -34,7 +34,7 @@ steps:
       ref: |
         CREATE TABLE emp AS SELECT * FROM (VALUES (1, NULL, false), (2, 1, true), (3, NULL, true), (4, 3, true), (5, 3, false), (6, 9, NULL)) t(id, manager_id, active);
         CREATE TABLE link AS SELECT i AS src, i + 3 AS dst FROM range(1, 5) t(i);
-        CREATE TABLE label AS SELECT * FROM (VALUES (1, 'N/A'), (2, '42')) t(id, raw);
+        CREATE TABLE label AS SELECT i AS id, CASE WHEN i = 2 THEN '42' ELSE 'N/A' END AS raw FROM range(1, 11) t(i);
         CREATE TABLE num AS SELECT i AS n FROM range(100000) t(i);
         COPY emp TO '${instance.dir}/emp.parquet';
         COPY link TO '${instance.dir}/link.parquet';
@@ -120,6 +120,22 @@ steps:
       WITH item AS (SELECT id, raw FROM label)
       SELECT id FROM (SELECT id, raw AS amount, 'text' AS kind FROM item) a WHERE a.kind = 'number' AND CAST(a.amount AS BIGINT) > 0
       UNION ALL SELECT id FROM item WHERE id = 2
+  - query: |
+      WITH item AS (SELECT id, raw FROM label)
+      SELECT id FROM (SELECT id, raw AS amount, raw <> 'N/A' AS ok FROM item) a WHERE a.ok AND CAST(a.amount AS BIGINT) > 0
+      UNION ALL SELECT id FROM item WHERE id = 2
+  - query: |
+      WITH item AS (SELECT id, raw FROM label)
+      SELECT id FROM item WHERE id = 2 AND CAST(raw AS BIGINT) > 0
+      UNION ALL SELECT id FROM item WHERE raw = '42' AND CAST(raw AS BIGINT) > 0
+  - query: |
+      WITH item AS (SELECT n FROM num)
+      SELECT n FROM (SELECT n, n < 100 AS ok FROM item) a WHERE a.ok AND CAST(a.n AS TINYINT) > 98
+      UNION ALL SELECT n FROM item WHERE n = 2
+  - query: |
+      WITH item AS (SELECT n % 10 AS k, sum(n % 10) AS d FROM num GROUP BY 1)
+      SELECT k FROM (SELECT k, d, d > 0 AS ok FROM item) a WHERE a.ok AND 100000 / a.d > 8
+      UNION ALL SELECT k FROM item WHERE k = 2
   # Half of the rows pass. A second draw in the CTE leaves three in eight, as in
   # DuckDB 1.4.
   - query: &volatile |

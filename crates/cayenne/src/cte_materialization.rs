@@ -88,8 +88,8 @@ use datafusion::error::Result as DFResult;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::logical_expr::{
-    Distinct, Extension, Filter, LogicalPlan, TableSource, UserDefinedLogicalNode,
-    UserDefinedLogicalNodeCore, Volatility,
+    Distinct, ExprSchemable, Extension, Filter, LogicalPlan, Operator, TableSource,
+    UserDefinedLogicalNode, UserDefinedLogicalNodeCore, Volatility,
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
@@ -477,6 +477,7 @@ fn absorb_consumer_filters(plan: &LogicalPlan, candidate: &CteCandidate) -> Opti
         &candidate.name,
         &candidate.body,
         &[],
+        false,
         &mut copy_filters,
     );
     // `find_candidate` does not count the copies in a recursive query, but
@@ -497,20 +498,21 @@ fn absorb_consumer_filters(plan: &LogicalPlan, candidate: &CteCandidate) -> Opti
 
 /// Push, for each copy of the CTE below `plan`, the conjuncts of `inherited`
 /// that hold for its rows, in the columns of `body`. `inherited` is in the
-/// columns of `plan`.
+/// columns of `plan`. `guard_lost`: a filter on a computed column did not get
+/// this far.
 fn collect_copy_filters(
     plan: &LogicalPlan,
     cte_name: &str,
     body: &LogicalPlan,
     inherited: &[Expr],
+    guard_lost: bool,
     out: &mut Vec<Option<Expr>>,
 ) {
     match plan {
         LogicalPlan::Filter(filter) => {
-            // The lower filter first: it can guard a cast in the upper one.
             let mut conjuncts = movable_conjuncts(&filter.predicate);
             conjuncts.extend_from_slice(inherited);
-            collect_copy_filters(&filter.input, cte_name, body, &conjuncts, out);
+            collect_copy_filters(&filter.input, cte_name, body, &conjuncts, guard_lost, out);
         }
         LogicalPlan::Join(join) => {
             // An outer or anti join keeps rows without a match, so a conjunct
@@ -541,19 +543,24 @@ fn collect_copy_filters(
                 let conjuncts = in_columns_of_input(&conjuncts, |column| {
                     position(input.schema(), column).map(|_| Expr::Column(column.clone()))
                 });
-                collect_copy_filters(input, cte_name, body, &conjuncts, out);
+                collect_copy_filters(input, cte_name, body, &conjuncts, guard_lost, out);
             }
         }
         LogicalPlan::SubqueryAlias(alias) => {
-            let conjuncts = in_columns_of_input(inherited, |column| {
+            let mut conjuncts = in_columns_of_input(inherited, |column| {
                 let index = position(&alias.schema, column)?;
                 Some(Expr::from(alias.input.schema().qualified_field(index)))
             });
             if alias.alias.table() == cte_name && alias.input.as_ref() == body {
+                // Another filter can be the guard of one that can fail. In the
+                // CTE the guard is missing or can run later.
+                if guard_lost || conjuncts.len() > 1 {
+                    conjuncts.retain(|expr| !can_fail(expr, body.schema()));
+                }
                 out.push(conjunction(conjuncts));
                 return;
             }
-            collect_copy_filters(&alias.input, cte_name, body, &conjuncts, out);
+            collect_copy_filters(&alias.input, cte_name, body, &conjuncts, guard_lost, out);
         }
         LogicalPlan::Projection(projection) => {
             let conjuncts = in_columns_of_input(inherited, |column| {
@@ -562,7 +569,15 @@ fn collect_copy_filters(
                 let expr = projection.expr.get(index)?.clone().unalias();
                 matches!(expr, Expr::Column(_) | Expr::Literal(..)).then_some(expr)
             });
-            collect_copy_filters(&projection.input, cte_name, body, &conjuncts, out);
+            let guard_lost = guard_lost || conjuncts.len() < inherited.len();
+            collect_copy_filters(
+                &projection.input,
+                cte_name,
+                body,
+                &conjuncts,
+                guard_lost,
+                out,
+            );
         }
         // A filter on a group key drops whole groups.
         LogicalPlan::Aggregate(aggregate)
@@ -573,25 +588,33 @@ fn collect_copy_filters(
                 let key = aggregate.group_expr.get(index)?.clone().unalias();
                 matches!(key, Expr::Column(_)).then_some(key)
             });
-            collect_copy_filters(&aggregate.input, cte_name, body, &conjuncts, out);
+            let guard_lost = guard_lost || conjuncts.len() < inherited.len();
+            collect_copy_filters(
+                &aggregate.input,
+                cte_name,
+                body,
+                &conjuncts,
+                guard_lost,
+                out,
+            );
         }
         LogicalPlan::Distinct(Distinct::All(input)) => {
-            collect_copy_filters(input, cte_name, body, inherited, out);
+            collect_copy_filters(input, cte_name, body, inherited, guard_lost, out);
         }
         LogicalPlan::Sort(sort) if sort.fetch.is_none() => {
-            collect_copy_filters(&sort.input, cte_name, body, inherited, out);
+            collect_copy_filters(&sort.input, cte_name, body, inherited, guard_lost, out);
         }
         // A filter above a window or a limit is not a filter on the rows
         // below it.
         other => {
             for input in other.inputs() {
-                collect_copy_filters(input, cte_name, body, &[], out);
+                collect_copy_filters(input, cte_name, body, &[], false, out);
             }
         }
     }
 
     let _ = plan.apply_subqueries(|subquery| {
-        collect_copy_filters(subquery, cte_name, body, &[], out);
+        collect_copy_filters(subquery, cte_name, body, &[], false, out);
         Ok(TreeNodeRecursion::Continue)
     });
 }
@@ -612,6 +635,35 @@ fn movable_conjuncts(predicate: &Expr) -> Vec<Expr> {
             !expr_contains_subquery(expr) && !expr.contains_outer() && !expr.is_volatile()
         })
         .collect()
+}
+
+/// Whether the expression can fail for one row and not for another: it reads a
+/// number or a time from text, casts to an integer that may not hold the value,
+/// or divides by a column.
+fn can_fail(expr: &Expr, schema: &DFSchema) -> bool {
+    expr.exists(|node| {
+        Ok(match node {
+            Expr::Cast(cast) if cast.expr.any_column_refs() => {
+                let (from, to) = (cast.expr.get_type(schema)?, node.get_type(schema)?);
+                let widens = from.is_integer() && from.primitive_width() <= to.primitive_width();
+                (from.is_string() && !to.is_string()) || (to.is_integer() && !widens)
+            }
+            Expr::ScalarFunction(function) if node.get_type(schema)?.is_temporal() => {
+                let mut reads_text = false;
+                for arg in &function.args {
+                    reads_text |= arg.any_column_refs() && arg.get_type(schema)?.is_string();
+                }
+                reads_text
+            }
+            Expr::BinaryExpr(binary)
+                if matches!(binary.op, Operator::Divide | Operator::Modulo) =>
+            {
+                binary.right.any_column_refs() && !node.get_type(schema)?.is_floating()
+            }
+            _ => false,
+        })
+    })
+    .unwrap_or(true)
 }
 
 /// `conjuncts` in the columns of an input, without those that name a column
@@ -1741,7 +1793,8 @@ mod tests {
         let ctx = session_with_rule();
         collect_sql(
             &ctx,
-            "CREATE TABLE emp(id BIGINT, manager_id BIGINT, active BOOLEAN) AS VALUES (1, 2, true)",
+            "CREATE TABLE emp(id BIGINT, manager_id BIGINT, active BOOLEAN, name VARCHAR) \
+             AS VALUES (1, 2, true, 'a')",
         )
         .await?;
         for (query, filter) in [
@@ -1766,6 +1819,24 @@ mod tests {
                 "emp.manager_id > Int64(3) OR emp.active",
             ),
             (
+                "SELECT e.id FROM staff e JOIN staff m ON e.manager_id = m.id \
+                 WHERE CAST(e.name AS BIGINT) > 0 AND to_date(e.name) > DATE '2024-01-01' \
+                   AND CAST(e.id AS INT) > 0 AND 6 / e.id > 1 AND e.id % 2 = 1 \
+                   AND lower(e.name) = 'a' AND m.active",
+                "emp.id % Int64(2) = Int64(1) AND lower(emp.name) = Utf8(\"a\") OR emp.active",
+            ),
+            (
+                "SELECT e.id FROM staff e JOIN staff m ON e.manager_id = m.id \
+                 WHERE 6 / e.id > 1 AND m.active",
+                "Int64(6) / emp.id > Int64(1) OR emp.active",
+            ),
+            (
+                "SELECT l.id FROM (SELECT id, 6 / id > 1 AS low, id AS n FROM staff) l \
+                 WHERE l.low AND 6 / l.n > 1 AND l.n > 3 UNION ALL \
+                 SELECT id FROM staff WHERE 6 / id > 1",
+                "emp.id > Int64(3) OR Int64(6) / emp.id > Int64(1)",
+            ),
+            (
                 "SELECT l.id FROM (SELECT id, 'a' AS kind FROM staff) l \
                  JOIN staff m ON l.id = m.id WHERE l.kind = 'b' AND l.id > 3 AND m.active",
                 "Utf8(\"a\") = Utf8(\"b\") AND emp.id > Int64(3) OR emp.active",
@@ -1782,7 +1853,8 @@ mod tests {
                 "emp.id > Int64(3) OR emp.active",
             ),
         ] {
-            let sql = format!("WITH staff AS (SELECT id, manager_id, active FROM emp) {query}");
+            let sql =
+                format!("WITH staff AS (SELECT id, manager_id, active, name FROM emp) {query}");
             let rewritten = apply_rule(unoptimized(&ctx, &sql).await?)?.data;
             let Some(LogicalPlan::Filter(producer)) = materialized_producer(&rewritten) else {
                 panic!("the producer has no filter: {rewritten}");
