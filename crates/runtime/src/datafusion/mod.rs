@@ -2491,32 +2491,12 @@ impl DataFusion {
                         )
                         .await?;
                     notifier
-                } else if crate::dataconnector::sink::registers_from_acceleration(
-                    dataset.acceleration.as_ref(),
-                    source.as_ref(),
-                ) {
-                    // The acceleration already holds this dataset's rows and the schema they
-                    // were written under, so there is a table to build now. Register it,
-                    // rather than leaving the stored rows unqueryable until the next write.
-                    let notifier = self
-                        .register_accelerated_table(
-                            dataset,
-                            source,
-                            federated_read_table,
-                            secrets,
-                            bootstrap_status,
-                            initial_partition_filters,
-                        )
-                        .await?;
-                    // A sink has nothing to load from: its rows arrive by write, so being
-                    // registered is the whole of its readiness — the same point the parked
-                    // path below reports ready at. Say so here too, or a sink whose
-                    // `refresh_mode` resolves to `disabled` (its default) starts no refresh
-                    // and so never leaves `Refreshing`.
-                    self.runtime_status
-                        .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
-                    notifier
-                } else if let Some(sink) = source.as_any().downcast_ref::<SinkConnector>() {
+                } else if let Some(sink) = source.as_any().downcast_ref::<SinkConnector>()
+                    && !crate::dataconnector::sink::registers_from_acceleration(
+                        dataset.acceleration.as_ref(),
+                        source.as_ref(),
+                    )
+                {
                     let stores = sink.stores();
                     let bootstrap_lease = bootstrap_status.borrow(&dataset_table_ref)?;
                     let _permit = if bootstrap_lease.is_none() {
@@ -2527,7 +2507,8 @@ impl DataFusion {
                     if dataset_access_mode.allows_write() {
                         self.mark_dataset_writable(&dataset_table_ref)?;
                     }
-                    // Sink connectors don't know their schema until the first data is received. Park this registration until the schema is known via the first write.
+                    // Only park a sink that needs its first write to supply the schema.
+                    // Known schemas register immediately, like other accelerations.
                     self.runtime_status
                         .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
                     let slot = Arc::new(Mutex::new(Some(PendingSinkRegistration {
@@ -5465,16 +5446,13 @@ impl DataFusion {
         // For caching mode, we always start ready since it fetches data on-demand.
         // A `sink` has nothing to load either: its rows arrive only by write, so its
         // acceleration — empty on a first start — already holds the whole dataset, and a scan
-        // must not fail while a refresh that reads no rows runs. No refresh may ever run to
-        // report it ready, so its registration does. A snapshot refresh is the exception,
-        // since its rows do arrive by refresh. Decided by the source, not the connector's
-        // type, which search and embeddings wrap.
-        let nothing_to_load =
-            runtime_acceleration::acceleration::is_sink_connector(dataset.source())
-                && !matches!(refresh_mode, RefreshMode::Snapshot);
-        let mut initial_load_complete =
-            matches!(refresh_mode, RefreshMode::Caching) || nothing_to_load;
-        let mut initial_status = nothing_to_load.then_some(status::ComponentStatus::Ready);
+        // must not fail while a refresh that reads no rows runs. A snapshot refresh is the
+        // exception, since its rows do arrive by refresh.
+        // Use the dataset source because full-text search can wrap the sink connector.
+        let is_sink = runtime_acceleration::acceleration::is_sink_connector(dataset.source());
+        let mut initial_load_complete = matches!(refresh_mode, RefreshMode::Caching)
+            || (is_sink && !matches!(refresh_mode, RefreshMode::Snapshot));
+        let mut initial_status = None;
         // An instance that holds no acceleration has no load to find.
         if !initial_load_complete
             && !self.holds_no_acceleration()
@@ -5802,8 +5780,6 @@ impl DataFusion {
 
         accelerated_table_builder.refresh_on_startup(acceleration_settings.refresh_on_startup);
 
-        accelerated_table_builder.ready_state(effective_ready_state);
-
         accelerated_table_builder.caching(Some(Arc::clone(&self.caching)));
 
         // For caching mode, set the TTL (max_age) and stale_while_revalidate from params
@@ -5968,7 +5944,6 @@ impl DataFusion {
             );
         }
 
-        accelerated_table_builder.initial_load_complete(initial_load_complete);
         if let Some(initial_status) = initial_status {
             accelerated_table_builder.initial_status(initial_status);
         }
@@ -6004,6 +5979,15 @@ impl DataFusion {
                 Some(installed.clone()),
             )
             .await?;
+        // A sink has no source rows to fall back to. A replica must wait for
+        // the writer and catch up any local indexes before serving scans.
+        if is_sink && replica {
+            accelerated_table_builder.ready_state(ReadyState::OnLoad);
+        } else {
+            accelerated_table_builder
+                .ready_state(effective_ready_state)
+                .initial_load_complete(initial_load_complete);
+        }
         if replica {
             // Never polled: the refresh that would consume it does not start.
             match refresh_mode {
@@ -6088,7 +6072,7 @@ impl DataFusion {
         }
 
         // Its rows arrive only by write, so a refresh must never replace them.
-        if runtime_acceleration::acceleration::is_sink_connector(dataset.source()) {
+        if is_sink {
             accelerated_table_builder.source_reads_no_rows();
         }
         // Recorded on the table, so what it stores is known whatever state its federated
@@ -7495,9 +7479,16 @@ impl DataFusion {
         } else {
             None
         };
-        let caching_ready = dataset.acceleration.as_ref().is_some_and(|acceleration| {
+        // A sink with no refresh has no task to publish readiness. Report it
+        // after installation. A replica still catching up publishes its own status.
+        let ready_on_install = dataset.acceleration.as_ref().is_some_and(|acceleration| {
             source.as_ref().is_some_and(|source| {
-                source.resolve_refresh_mode(acceleration.refresh_mode) == RefreshMode::Caching
+                let mode = source.resolve_refresh_mode(acceleration.refresh_mode);
+                mode == RefreshMode::Caching
+                    || (runtime_acceleration::acceleration::is_sink_connector(dataset.source())
+                        && mode != RefreshMode::Snapshot
+                        && prepared.table().scan_readiness()
+                            == accelerated::ScanReadiness::Accelerated)
             })
         });
         let bootstrap_state = prepared.bootstrap.as_ref().map(|owner| owner.state.lock());
@@ -7551,7 +7542,7 @@ impl DataFusion {
                 .set_dataset_read_replica(&dataset.name, recorded_address, None);
         }
         accelerated_tables.insert(dataset.name.clone());
-        if caching_ready || self.executors_serve_unpartitioned(dataset.acceleration.as_ref()) {
+        if ready_on_install || self.executors_serve_unpartitioned(dataset.acceleration.as_ref()) {
             self.runtime_status
                 .update_dataset(&dataset.name, status::ComponentStatus::Ready);
         }

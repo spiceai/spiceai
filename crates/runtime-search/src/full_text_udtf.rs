@@ -658,6 +658,13 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
 
         // Select single column if needed.
         let column = args.column(&fts_index.search_fields)?;
+
+        // A local index can return zero hits without ever scanning the table.
+        // Honor the scan's readiness check while a replica builds its index.
+        if let Some(error) = self.explorer.search_not_ready_error(&table_provider) {
+            return Err(error);
+        }
+
         let mut fts_index = fts_index;
         fts_index.search_fields = vec![column.clone()];
 

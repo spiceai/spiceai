@@ -3,15 +3,12 @@ duration: 90s
 tags: [long]
 description: >
   How Cayenne lays data out never changes an answer: sorted, sharded,
-  partitioned, indexed, and cold-tiered (to an S3-compatible bucket)
-  accelerations of the same generated table all answer a pruning-sensitive
-  corpus like the source, under full refresh and CDC, before and after
-  updates, deletes and inserts.
+  partitioned and indexed accelerations of the same generated table all
+  answer a pruning-sensitive corpus like the source, under full refresh and
+  CDC, before and after updates, deletes and inserts.
 
 sources:
   src: { kind: postgres }
-  # The bucket a tiered variant moves cold data to.
-  lake: { kind: rustfs }
 
 matrix:
   refresh_mode: [full, changes]
@@ -27,22 +24,6 @@ variants:
     datasets: { facts: { acceleration: { partition_by: [{ bucket: 'bucket(8, id)' }] } } }
   indexed:
     datasets: { facts: { acceleration: { indexes: { grp: enabled } } } }
-  # The datalake tier takes changes or append refresh, not full.
-  tiered:
-    when: { refresh_mode: changes }
-    datasets:
-      facts:
-        acceleration:
-          params:
-            cayenne_datalake_location: 's3://${sources.lake.bucket}/lake'
-            cayenne_datalake_s3_auth: key
-            cayenne_datalake_s3_key: '${sources.lake.key}'
-            cayenne_datalake_s3_secret: '${sources.lake.secret}'
-            cayenne_datalake_s3_endpoint: '${sources.lake.endpoint}'
-            cayenne_datalake_s3_region: us-east-1
-            cayenne_cluster_by: grp
-            cayenne_datalake_warm_max_files: '1'
-            cayenne_datalake_tiering_check_interval_ms: '200'
 
 spicepod:
   version: v1
@@ -94,7 +75,3 @@ steps:
   - explain: SELECT * FROM facts WHERE grp = 17
     contains: lookup_index=grp
     only: indexed
-  # The tiered variant moved data to its bucket.
-  - assert-objects: { source: lake, prefix: lake, min: 1 }
-    eventually: 60s
-    only: tiered

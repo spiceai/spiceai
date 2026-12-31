@@ -3695,12 +3695,19 @@ impl TableLayer for AcceleratedTable {
         let mut superseded = None;
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
-                // Writes go only to the accelerator: its source discards them (`sink`).
-                // The accelerator counts the rows the statement does not keep into
-                // the session it runs on; they are recorded once the write completes.
+                // Planning an INSERT (including EXPLAIN) must leave readiness to the
+                // initial refresh. Sources with no data to load start ready at registration.
+                // Attaching a counter clones the session and its function registries.
+                // A keyless append cannot supersede any rows.
                 let counting = state
                     .as_any()
                     .downcast_ref::<datafusion::execution::SessionState>()
+                    .filter(|_| {
+                        overwrite != InsertOp::Append
+                            || !data_accelerator_api::hooks::append_keeps_duplicates(
+                                self.accelerator.as_ref(),
+                            )
+                    })
                     .map(|state| {
                         let rows = Arc::new(util::session_state::SupersededRows::default());
                         superseded = Some(Arc::clone(&rows));
@@ -3710,17 +3717,9 @@ impl TableLayer for AcceleratedTable {
                     Some(counting) => counting,
                     None => state,
                 };
-                let accelerated_insert_plan = self
-                    .accelerator
+                self.accelerator
                     .insert_into(session, input, overwrite)
-                    .await?;
-                if matches!(self.source_rows, SourceRows::None) {
-                    // The writes are all the dataset has to load.
-                    self.refresher().set_initial_load_completed(true);
-                } else {
-                    self.refresher().set_written_directly();
-                }
-                accelerated_insert_plan
+                    .await?
             }
             WriteMode::WriteThrough => {
                 // Writes go to the federated source synchronously. The acceleration

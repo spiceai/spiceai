@@ -1130,6 +1130,8 @@ async fn a_direct_write_is_served_and_not_recorded_as_the_initial_load() {
     let (table, initial_load) = writer_table(1, writes).await;
     assert!(!table.refresher().initial_load_completed());
     assert_eq!(write_directly(&table).await, 1);
+    assert!(table.not_ready_error().is_some());
+    table.refresher().set_written_directly();
     assert_eq!(served(&table).await, vec![5000]);
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(*initial_load.began.borrow(), 0);
@@ -1173,6 +1175,7 @@ async fn a_replacement_table_records_only_a_completed_initial_load() {
         let (next, initial_load) = writer_table(1, writes).await;
         assert!(!next.refresher().continue_from(&previous.refresher()));
         assert_eq!(write_directly(&previous).await, 1);
+        previous.refresher().set_written_directly();
         previous.refresher().set_initial_load_completed(loaded);
         assert!(next.refresher().continue_from(&previous.refresher()));
         tokio::time::sleep(Duration::from_secs(10)).await;
