@@ -3051,7 +3051,7 @@ impl DataFusion {
             // the noop meter and it would never reach `/metrics`.
             tracing::info!(
                 compaction_memory_bytes = bytes,
-                "Dedicated Cayenne compaction runtime active (carved memory pool + low-priority worker threads)"
+                "Dedicated Cayenne compaction runtime active (carved memory pool)"
             );
         }
     }

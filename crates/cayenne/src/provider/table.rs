@@ -209,6 +209,16 @@ use vortex_datafusion::VortexAccessPlanProvider;
 use vortex_datafusion::VortexRuntimeAccessPlanProvider;
 use vortex_datafusion::VortexWriteObserver;
 
+pub(super) static TEST_SPLIT_UNDER_LOAD: LazyLock<bool> = LazyLock::new(|| {
+    let enabled = std::env::var("SPICED_TEST_COMPACTION_SPLIT_UNDER_LOAD").as_deref() == Ok("1");
+    if enabled {
+        tracing::info!(
+            "Cayenne small-file merges can split under CPU load (`SPICED_TEST_COMPACTION_SPLIT_UNDER_LOAD=1`)"
+        );
+    }
+    enabled
+});
+
 const POST_WRITE_MAINTENANCE_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// The post-write maintenance debounce of a table in the state location. Each
@@ -34163,8 +34173,8 @@ impl CayenneTableProvider {
         // encoded on its own writer, side by side, into this pass's snapshot. Each group
         // is a merge of its files as the whole pick was, so each file it rolls is a
         // sorted run where the pick's would be; the groups' files only overlap in key
-        // range, as the outputs of separate passes do. Groups past the first run only
-        // while the process has CPU to spare, so ingest keeps the cores it needs, and
+        // range, as the outputs of separate passes do. By default, groups past the first run
+        // only while the process has CPU to spare, so ingest keeps the cores it needs, and
         // only as many as leave each group a Mid-tier file's worth of input, so no
         // group's output lands back in the Small tier.
         // Only a pass whose catalog records its picked files' rows is split: the row
@@ -34191,7 +34201,9 @@ impl CayenneTableProvider {
                 picked_files.files.len()
                     <= util::stream_utils::max_merge_runs(runtime_env.memory_pool.as_ref())
             };
-            let max_groups = if runs_fit_one_merge && super::tuning::cpu_has_headroom() {
+            let max_groups = if runs_fit_one_merge
+                && (*TEST_SPLIT_UNDER_LOAD || super::tuning::cpu_has_headroom())
+            {
                 cpu_budget::cpu_budget().cayenne_compaction_merge_groups()
             } else {
                 1

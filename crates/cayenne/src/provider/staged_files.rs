@@ -305,10 +305,10 @@ static TEST_PAUSE: std::sync::LazyLock<Option<(TestPausePoint, u64, std::time::D
         parse_test_pause(&value)
     });
 
-/// Reads the test-only settings of staged commits now, at startup, so one set
-/// but ignored is logged before any commit.
+/// Read and log test-only settings at startup, before any write or compaction.
 pub fn check_test_settings() {
     std::sync::LazyLock::force(&TEST_PAUSE);
+    std::sync::LazyLock::force(&super::table::TEST_SPLIT_UNDER_LOAD);
 }
 
 /// Where [`TEST_PAUSE_ENV`] holds a commit.

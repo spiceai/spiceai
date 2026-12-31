@@ -722,8 +722,8 @@ pub async fn run(
             // A pod that streams CDC changes or ingests OTLP logs or traces runs its
             // analytical queries at nice 5, so on a saturated host ingest writes, key
             // lookups and the HTTP/gRPC runtime (nice 0) keep running promptly while
-            // analytics take the CPU they leave, and compaction and refresh (nice 10) still
-            // yield to analytics.
+            // analytics take the CPU they leave, and compaction and refresh (nice 10 by
+            // default) still yield to analytics.
             let ingests_otlp_records = runtime::builder::ingests_otlp_records(app.as_ref());
             if ingests_otlp_records {
                 runtime::builder::warm_global_rayon_pool();
@@ -820,14 +820,20 @@ pub async fn run(
             // (`spawn_compaction` handles an uninstalled handle), trading isolation —
             // not correctness — for not reserving a pool the pod cannot use.
             if rt.datafusion().cayenne_workload().may_compact() {
+                let nice = std::env::var("SPICED_TEST_COMPACTION_NICE")
+                    .ok()
+                    .and_then(|value| value.parse::<i32>().ok())
+                    .filter(|value| (0..=19).contains(value))
+                    .unwrap_or(10);
                 let compaction_runtime = ManagedTokioRuntime::builder()
-                    .with_low_priority()
+                    .with_nice(nice)
                     .with_thread_name("compaction-worker")
                     .build()
                     .boxed()
                     .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
 
                 rt.datafusion().set_compaction_runtime(compaction_runtime);
+                tracing::info!("Dedicated Cayenne compaction workers configured with nice {nice}");
             }
         }
         Some("disabled") => {
