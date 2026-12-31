@@ -1465,6 +1465,63 @@ impl ExecutorRegistry {
             .unwrap_or_default()
     }
 
+    /// Whether each partition of `table` is loaded on an executor a query can
+    /// be sent to: a ready one that holds no partition the table assigns only
+    /// to others. False without partition metadata, and while the executors are
+    /// changing. Unlike a query, the check does not decide which partitions
+    /// later queries may skip.
+    #[must_use]
+    pub fn serves_every_partition(&self, table: &TableReference) -> bool {
+        let (Ok(connections), Ok(flight_sql_clients)) = (
+            self.connections.try_read(),
+            self.flight_sql_clients.try_read(),
+        ) else {
+            return false;
+        };
+        let executors = ready_executors(&connections, &flight_sql_clients);
+        // Before the metadata, as a query does: metadata read first could be
+        // older than a load report it is compared with.
+        let coverage = self.coverage.read();
+        let Some(metadata) = self
+            .accelerations_partition_store
+            .get_cached_table_metadata(table)
+        else {
+            return false;
+        };
+        let owners: HashMap<PartitionKey, &[String]> = metadata
+            .partitions
+            .iter()
+            .map(|p| {
+                (
+                    partition_key(&p.partition_value),
+                    p.assigned_executors.as_slice(),
+                )
+            })
+            .collect();
+        let readable: HashMap<&String, &HashSet<PartitionKey>> = coverage
+            .get(&normalized_table_name(table))
+            .into_iter()
+            .flat_map(|coverage| &coverage.loaded)
+            .filter(|(executor_id, loaded)| {
+                executors.contains_key(*executor_id)
+                    && self.current_process(executor_id) == loaded.process_id
+                    && loaded.partitions.iter().all(|key| {
+                        owners
+                            .get(key)
+                            .is_none_or(|assigned| assigned.contains(executor_id))
+                    })
+            })
+            .map(|(executor_id, loaded)| (executor_id, &loaded.partitions))
+            .collect();
+        owners.iter().all(|(key, assigned)| {
+            assigned.iter().any(|executor_id| {
+                readable
+                    .get(executor_id)
+                    .is_some_and(|loaded| loaded.contains(key))
+            })
+        })
+    }
+
     /// The partition expression bytes of `table` that the registered connection
     /// of `executor_id` has acked as added, and when it acked each.
     pub async fn delivered_partitions(
@@ -3998,6 +4055,41 @@ mod tests {
                 .contains("no ready executor serves 1 of its 1 partitions"),
             "unexpected error: {error}"
         );
+    }
+
+    /// The check before `Ready` counts only the executors a query can read, and
+    /// leaves it to queries to record the set later ones may read on its own.
+    #[tokio::test]
+    async fn every_partition_is_served_by_executors_a_query_can_read() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "p2").await;
+        let table = seed_assigned(&registry, &["executor-1", "executor-2"]).await;
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([
+                ("executor-1".to_string(), loaded("p2", &[0])),
+                ("executor-2".to_string(), loaded("", &[1])),
+            ]),
+        );
+        assert!(!registry.serves_every_partition(&table), "one is not ready");
+        ready_executor(&registry, "executor-2", "").await;
+        for (why, first, whole) in [
+            ("each holds its partition", loaded("p2", &[0]), true),
+            ("a former process loaded it", loaded("p1", &[0]), false),
+            ("it holds the other's too", loaded("p2", &[0, 1]), false),
+            ("it holds none", loaded("p2", &[]), false),
+        ] {
+            registry.set_loaded_partitions(
+                &table,
+                HashMap::from([
+                    ("executor-1".to_string(), first),
+                    ("executor-2".to_string(), loaded("", &[1])),
+                ]),
+            );
+            assert_eq!(registry.serves_every_partition(&table), whole, "{why}");
+        }
+        let coverage = registry.coverage.read();
+        assert_eq!(coverage[&normalized_table_name(&table)].last_complete, None);
     }
 
     /// An executor that holds a partition the table assigns to another
