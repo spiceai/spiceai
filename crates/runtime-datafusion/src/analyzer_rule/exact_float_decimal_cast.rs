@@ -59,10 +59,10 @@ limitations under the License.
 //! apart from the other, and every such cast keeps the binary cast it had
 //! before this rule.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Decimal256Type};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Decimal256Type, Metadata};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
@@ -181,7 +181,7 @@ fn has_spelling(metadata: &FieldMetadata) -> bool {
 fn without_spelling(metadata: Option<&FieldMetadata>) -> Option<FieldMetadata> {
     let mut inner = metadata?.inner().clone();
     inner.remove(FLOAT_LITERAL_SPELLING_KEY);
-    (!inner.is_empty()).then(|| FieldMetadata::new(inner))
+    (!inner.is_empty()).then(|| FieldMetadata::from(inner))
 }
 
 /// The decimal `value` spells, at `data_type`'s precision and scale, when it is a
@@ -421,11 +421,11 @@ impl FloatLiteralSpellings {
         };
         let mut inner = metadata
             .as_ref()
-            .map_or_else(BTreeMap::new, |metadata| metadata.inner().clone());
-        inner.insert(FLOAT_LITERAL_SPELLING_KEY.to_string(), spelling);
+            .map_or_else(Metadata::new, |metadata| metadata.inner().clone());
+        inner.insert(FLOAT_LITERAL_SPELLING_KEY, spelling);
         Transformed::yes(Expr::Literal(
             ScalarValue::Float64(Some(*value)),
-            Some(FieldMetadata::new(inner)),
+            Some(FieldMetadata::from(inner)),
         ))
     }
 }
@@ -447,7 +447,9 @@ fn visit_statement(statement: &DFStatement, record: &mut impl FnMut(&str)) {
             }
         }
         DFStatement::Explain(explain) => visit_statement(&explain.statement, record),
-        DFStatement::CreateExternalTable(_) | DFStatement::Reset(_) => {}
+        DFStatement::CreateExternalTable(_)
+        | DFStatement::CreateExternalCatalog(_)
+        | DFStatement::Reset(_) => {}
     }
 }
 
@@ -693,7 +695,7 @@ mod tests {
 
         let marked = Expr::Literal(
             ScalarValue::Float64(Some(4.07)),
-            Some(FieldMetadata::new(BTreeMap::from([(
+            Some(FieldMetadata::from(Metadata::from([(
                 FLOAT_LITERAL_SPELLING_KEY.to_string(),
                 "4.0700000000000003".to_string(),
             )]))),
@@ -792,7 +794,7 @@ mod tests {
             Expr::Cast(Cast::new(
                 Box::new(Expr::Literal(
                     ScalarValue::Float64(Some(4.07)),
-                    Some(FieldMetadata::new(BTreeMap::from([(
+                    Some(FieldMetadata::from(Metadata::from([(
                         FLOAT_LITERAL_SPELLING_KEY.to_string(),
                         spelling.to_string(),
                     )]))),
@@ -820,7 +822,7 @@ mod tests {
             rewrite_expr(Expr::Cast(Cast::new(
                 Box::new(Expr::Literal(
                     ScalarValue::Float64(spelling.parse().ok()),
-                    Some(FieldMetadata::new(BTreeMap::from([(
+                    Some(FieldMetadata::from(Metadata::from([(
                         FLOAT_LITERAL_SPELLING_KEY.to_string(),
                         spelling.to_string(),
                     )]))),

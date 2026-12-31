@@ -12,6 +12,7 @@ version = { workspace = true }
 
 [dependencies]
 arrow-schema = { workspace = true }
+arrow_tools = { path = "../arrow_tools" }
 async-trait = { workspace = true }
 # A user may point a dataset at data files Cayenne wrote.
 cayenne-bloom-filter = { path = "../cayenne-bloom-filter" }

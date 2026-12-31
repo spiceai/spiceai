@@ -71,5 +71,15 @@ PY
 sha256='' url='' version=''
 { read -r sha256; read -r url; read -r version; } <<<"$resolved" || true
 
+# Several composite actions can request the same release in one job.
+# Macs keep verified downloads across jobs too, as setup-rust does. Never
+# share an installed tool or change an explicit cache choice.
+if [[ ${GITHUB_ACTIONS:-} == true && -z ${CI_CACHE_DIR+x} ]]; then
+  case "${RUNNER_OS:-}" in
+    macOS) export CI_CACHE_DIR="${HOME:?}/Library/Caches/spice-ci/downloads" ;;
+    Linux) export CI_CACHE_DIR="${RUNNER_TEMP:?}/spice-ci/downloads" ;;
+  esac
+fi
+
 echo "Fetching ${name}${version:+ $version}${target:+ for $target}, pinned at sha256 $sha256."
 exec bash "$here/cached_fetch.sh" "$sha256" "$dest" "$url"

@@ -8,15 +8,15 @@ All criteria must be met for the Catalog to be considered Alpha. As Alpha signif
 
 | Catalog       | Alpha Quality | DRI Sign-off    |
 | ------------- | ------------- | --------------- |
-| ADBC          | ➖             |                 |
+| ADBC          | ✅             | @lukekim        |
 | Cayenne       | ➖             |                 |
 | Databricks    | ✅             | @Sevenannn      |
 | DuckLake      | ✅             | @sgrebnov       |
 | Glue          | ✅             | @kczimm         |
 | Iceberg       | ✅             | @phillipleblanc |
 | MS SQL        | ➖             |                 |
-| MySQL         | ➖             |                 |
-| Oracle        | ➖             |                 |
+| MySQL         | ✅             | @phillipleblanc |
+| Oracle        | ✅             | @lukekim        |
 | PostgreSQL    | ✅             | @bjchambers     |
 | Snowflake     | ➖             |                 |
 | Spice.ai      | ✅             | @peasee         |

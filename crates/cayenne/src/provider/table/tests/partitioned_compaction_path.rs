@@ -381,8 +381,16 @@ async fn merges_only_the_keys_that_hold_two_files_in_order(
     );
 
     // Some keys gain a second file.
+    let snapshot_before = table.provider.get_current_snapshot_id();
     let second = more_of(GAINING, ROWS_PER_KEY);
     table.insert_and_settle(&second).await;
+    if matches!(keyed_rows, Rows::AppendOnly) {
+        assert_eq!(
+            table.provider.get_current_snapshot_id(),
+            snapshot_before,
+            "a table without a primary key commits its pass, every merge group's files in one record, in place in the current snapshot"
+        );
+    }
 
     let gaining = usize::try_from(GAINING.end - GAINING.start).expect("gaining keys");
     let after = table.files().await;
@@ -1121,6 +1129,8 @@ async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
     table.insert_and_settle(&other).await;
     // Six files or more allow three groups of two.
     let writes = i64::try_from(files_that_qualify(&table.provider).max(6)).expect("write count");
+    // The maintenance a write asks for would merge the files so far.
+    let held = table.provider.hold_compaction().await;
     let mut expected = other.clone();
     for write in 0..writes {
         let ids: Vec<i64> = (0..ROWS_PER_KEY)
@@ -1135,8 +1145,16 @@ async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
         vec![usize::try_from(writes).expect("writes"), 1],
         "premise: key 0 holds one file per write and key 1 one file: {before:?}"
     );
+    let snapshot_before = table.provider.get_current_snapshot_id();
 
+    drop(held);
     table.settle().await;
+
+    assert_eq!(
+        table.provider.get_current_snapshot_id(),
+        snapshot_before,
+        "the pass committed its three groups' files in one record, in place in the current snapshot"
+    );
 
     assert_eq!(
         (

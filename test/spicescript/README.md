@@ -43,4 +43,4 @@ connector migration and the remaining file, HTTP and DuckLake integration cases.
 | `corpus/` | SQL corpora that `corpus` steps run, and the Python scripts that generate the literal matrices. |
 | `seed/` | Source fixtures loaded by `source-exec: { file }`. |
 | `slt/`, `slt-sqlite/` | sqllogictest files. |
-| `recordings/` | The expected failures (`expected-failures.json`). Each script records its own run time in its `duration:` line; `update_durations.py` rewrites those from recent CI runs, which `--partition` balances the CI shards by. |
+| `recordings/` | The expected failures (`expected-failures.json`). Each script records its own run time in its `duration:` line; `update_durations.py` rewrites those from E2E push and scheduled trunk runs, which `--partition` balances the CI shards by. |

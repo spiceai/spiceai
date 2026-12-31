@@ -905,6 +905,51 @@ impl CayenneCatalog {
         Ok(())
     }
 
+    /// Name the files of a publication that joins its table's current snapshot
+    /// ([`crate::catalog::CatalogPublication::joins_current_snapshot`]) in that
+    /// snapshot's manifest, and mark the table's persisted row count inexact, as it
+    /// does not count their rows.
+    async fn add_files_to_current_snapshot_in_txn(
+        &self,
+        txn: &mut dyn MetastoreTransaction,
+        publication: &crate::catalog::CatalogPublication<'_>,
+    ) -> CatalogResult<()> {
+        let (table_id, snapshot_id) = (publication.table_id, publication.snapshot_id);
+        if publication.files.is_empty()
+            || publication
+                .files
+                .iter()
+                .any(|file| file.table_id != table_id || file.snapshot_id != snapshot_id)
+            || !publication.delete_files.is_empty()
+            || !publication.insert_pk_bytes.is_empty()
+            || publication.inline_tombstone.is_some()
+            || !publication.pending_durable_flips.is_empty()
+            || !publication.dirty_pk_bytes.is_empty()
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "A publication that joins the current snapshot {table_id}/{snapshot_id} must carry the files it adds there and nothing else"
+                ),
+            });
+        }
+        Self::ensure_current_snapshot_in_txn(txn, table_id, snapshot_id).await?;
+        for file in publication.files {
+            txn.execute(ExecuteParams {
+                sql: SNAPSHOT_FILE_UPSERT_SQL,
+                params: snapshot_file_params(file),
+            })
+            .await?;
+        }
+        // Kept rather than deleted: the write's maintenance adds its rows to the
+        // stored count, and without one would count from zero.
+        txn.execute(ExecuteParams {
+            sql: "UPDATE cayenne_table_statistics SET num_rows_exact = 0 WHERE table_id = ?1",
+            params: vec![MetastoreValue::Text(table_id.to_string())],
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Fails with [`CatalogError::SnapshotFilesChanged`] when the manifest of
     /// `snapshot_id`, as `txn` reads it, names a file of nonzero size outside
     /// `read` (as [`crate::catalog::ensure_snapshot_files_read`]). The
@@ -2032,37 +2077,17 @@ impl CayenneCatalog {
         .await
     }
 
-    /// The sequences recorded for `table`'s protected snapshots. A partition without a
-    /// primary key has no such snapshot in this catalog, as a transaction writes to no
-    /// partitioned table, so a sequence recorded for one stands for no rows.
+    /// The sequences recorded for `table`'s protected snapshots. A table without a
+    /// primary key has no such snapshot in this catalog, so a sequence recorded for one
+    /// stands for no rows the table serves.
     async fn protected_snapshot_sequences(
         &self,
         table: &TableMetadata,
     ) -> CatalogResult<HashMap<String, i64>> {
-        let sequences = self.get_all_snapshot_sequences(&table.table_id).await?;
-        if sequences.is_empty()
-            || !table.primary_key.is_empty()
-            || !self.is_partition(table).await?
-        {
-            return Ok(sequences);
+        if table.primary_key.is_empty() {
+            return Ok(HashMap::new());
         }
-        Ok(HashMap::new())
-    }
-
-    /// Whether `table` holds one partition of a partitioned table: the partition's
-    /// record names the directory its table is created in.
-    async fn is_partition(&self, table: &TableMetadata) -> CatalogResult<bool> {
-        let partitions = self
-            .metastore
-            .query_row_helper(
-                QueryRowParams {
-                    sql: "SELECT COUNT(*) FROM cayenne_partition WHERE path = ?1",
-                    params: vec![MetastoreValue::Text(table.path.clone())],
-                },
-                |row| row.get_i64(0),
-            )
-            .await?;
-        Ok(partitions > 0)
+        self.get_all_snapshot_sequences(&table.table_id).await
     }
 
     async fn verify_stored_data_files_with(
@@ -2930,6 +2955,21 @@ const INLINED_PAGE_SIZES: i64 = 4096;
 
 #[async_trait]
 impl MetadataCatalog for CayenneCatalog {
+    async fn commit_replace_files(
+        &self,
+        _table_id: &str,
+        _snapshot_id: &str,
+        _inputs: &[String],
+        _applied_deletes: &[String],
+        _outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "a compaction commits in place only in the object-native catalog; this \
+                      catalog commits a new snapshot instead"
+                .to_string(),
+        })
+    }
+
     async fn commit_pending(&self) -> CatalogResult<()> {
         // Every SQL transaction commits before its method returns.
         Ok(())
@@ -2937,6 +2977,15 @@ impl MetadataCatalog for CayenneCatalog {
 
     async fn commit_pending_for(&self, _table_id: &str) -> CatalogResult<()> {
         // Every SQL transaction commits before its method returns.
+        Ok(())
+    }
+
+    async fn commit_pending_for_joining(
+        &self,
+        _table_id: &str,
+        _join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        // As for `commit_pending_for`: nothing is left to commit.
         Ok(())
     }
 
@@ -3045,6 +3094,16 @@ impl MetadataCatalog for CayenneCatalog {
         }
         let mut txn = self.begin_transaction().await?;
         for publication in publications {
+            if publication.joins_current_snapshot {
+                if let Err(error) = self
+                    .add_files_to_current_snapshot_in_txn(txn.as_mut(), publication)
+                    .await
+                {
+                    let _ = txn.rollback().await;
+                    return Err(error);
+                }
+                continue;
+            }
             if !publication.files.is_empty()
                 && let Err(error) = self
                     .replace_snapshot_files_in_txn(
@@ -7924,15 +7983,15 @@ fn open_staged_or_moved_in(
     }
 }
 
-/// The data files a flush of the write buffer left staged for `snapshot_id`
-/// under a table's staging directory, by file name, when it was interrupted
-/// between its commit and the move of its files. They are the files the
-/// table's recovery moves into the snapshot when the table opens, by the test
-/// recovery applies: the flush's staging WAL reads, names them for this
+/// The data files a flush of the write buffer or a transaction left staged for
+/// `snapshot_id` under a table's staging directory, by file name, when it was
+/// interrupted between its commit and the move of its files. They are the files
+/// the table's recovery moves into the snapshot when the table opens, by the test
+/// recovery applies: the write's staging WAL reads, names them for this
 /// snapshot, and `manifest`, the snapshot's, names every file the WAL stages.
 /// Only regular files count, not links, as recovery moves no other. The
 /// caller asks for the table's current snapshot only, the one recovery moves
-/// a flush's files into.
+/// such a write's files into.
 ///
 /// None counts when recovery would leave the table unopened: it refuses the
 /// table on a WAL at the top of the staging directory, on one whose intact
@@ -7995,7 +8054,7 @@ fn staged_inline_flush_files(
         if may_stop_local_recovery(&wal, &write_dir, table_dir, snapshot_id) {
             return Ok(HashMap::new());
         }
-        if wal.target_snapshot != snapshot_id || wal.replaces_inlined.is_empty() {
+        if wal.target_snapshot != snapshot_id || !wal.commits_in_manifest {
             continue;
         }
         let names = wal.staged_files;
@@ -8607,6 +8666,7 @@ mod tests {
             pending_durable_flips: &[],
             dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
             files: &[],
+            joins_current_snapshot: false,
             full_text_runs: &[],
             lookup_runs: &runs,
         };
@@ -8820,6 +8880,19 @@ mod tests {
         tempfile::TempDir,
         tempfile::TempDir,
     ) {
+        catalog_with_table_keyed_on(table_name, &[]).await
+    }
+
+    async fn catalog_with_table_keyed_on(
+        table_name: &str,
+        primary_key: &[&str],
+    ) -> (
+        CayenneCatalog,
+        String,
+        String,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
         let (table_root, base_path) = test_table_root();
         let db_dir = tempfile::tempdir().expect("database directory");
         let catalog = CayenneCatalog::new(format!(
@@ -8836,7 +8909,7 @@ mod tests {
                     arrow_schema::DataType::Int64,
                     false,
                 )])),
-                primary_key: vec![],
+                primary_key: primary_key.iter().map(ToString::to_string).collect(),
                 on_conflict: None,
                 base_path,
                 partition_column: None,
@@ -15667,8 +15740,23 @@ mod tests {
         tempfile::TempDir,
         tempfile::TempDir,
     ) {
+        table_with_stored_files_keyed_on(table_name, &[]).await
+    }
+
+    /// [`table_with_stored_files`] with a primary key, as a table with protected
+    /// snapshots has.
+    async fn table_with_stored_files_keyed_on(
+        table_name: &str,
+        primary_key: &[&str],
+    ) -> (
+        CayenneCatalog,
+        String,
+        std::path::PathBuf,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
         let (catalog, table_id, snapshot_id, db_dir, table_root) =
-            catalog_with_table(table_name).await;
+            catalog_with_table_keyed_on(table_name, primary_key).await;
         let base_path = table_root
             .path()
             .to_str()
@@ -15843,6 +15931,7 @@ mod tests {
             staged_files: files.iter().map(|(name, _)| (*name).to_string()).collect(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             replaces_inlined: vec!["an-inline-entry".to_string()],
+            commits_in_manifest: true,
         };
         std::fs::write(
             write_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
@@ -15862,7 +15951,11 @@ mod tests {
     #[tokio::test]
     async fn a_file_a_flush_staged_counts_for_the_current_snapshot_alone() {
         let (catalog, base_path, snapshot_dir, _db, _root) =
-            table_with_stored_files("staged_flush").await;
+            table_with_stored_files_keyed_on("staged_flush", &["id"]).await;
+        let keyed = |settings_change| CreateTableOptions {
+            primary_key: vec!["id".to_string()],
+            ..reopen_options("staged_flush", &base_path, settings_change)
+        };
         let table = catalog.get_table("staged_flush").await.expect("get table");
         let table_dir = snapshot_dir
             .parent()
@@ -15872,7 +15965,7 @@ mod tests {
         stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
         for settings_change in EVERY_SETTINGS_CHANGE {
             catalog
-                .create_table(reopen_options("staged_flush", &base_path, settings_change))
+                .create_table(keyed(settings_change))
                 .await
                 .unwrap_or_else(|error| {
                     panic!("{settings_change:?}: a file staged for the current snapshot is not missing: {error}")
@@ -15919,11 +16012,7 @@ mod tests {
         stage_flush_files(table_dir, protected_id, &[("p.vortex", 5)]);
 
         let error = catalog
-            .create_table(reopen_options(
-                "staged_flush",
-                &base_path,
-                SettingsChangeAction::Rebuild,
-            ))
+            .create_table(keyed(SettingsChangeAction::Rebuild))
             .await
             .expect_err("a file staged for a protected snapshot is missing from it");
         let CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
@@ -16010,6 +16099,7 @@ mod tests {
                             staged_files: vec!["c.vortex".to_string()],
                             created_at: "2026-01-01T00:00:00Z".to_string(),
                             replaces_inlined: vec![],
+                            commits_in_manifest: false,
                         })
                         .expect("encode the other write's WAL"),
                     )
@@ -16029,6 +16119,7 @@ mod tests {
                             staged_files: vec!["lost.vortex".to_string()],
                             created_at: "2026-01-01T00:00:00Z".to_string(),
                             replaces_inlined: vec![],
+                            commits_in_manifest: false,
                         })
                         .expect("encode the other write's WAL"),
                     )
@@ -16108,6 +16199,7 @@ mod tests {
                     staged_files: vec![staged_file.to_string()],
                     created_at: "2026-01-01T00:00:00Z".to_string(),
                     replaces_inlined: vec![],
+                    commits_in_manifest: false,
                 })
                 .expect("encode the write's WAL"),
             )
@@ -16383,7 +16475,11 @@ mod tests {
     #[tokio::test]
     async fn reopening_a_table_whose_protected_snapshot_is_gone_does_not_serve_it() {
         let (catalog, base_path, snapshot_dir, _db, _root) =
-            table_with_stored_files("protected").await;
+            table_with_stored_files_keyed_on("protected", &["id"]).await;
+        let keyed = || CreateTableOptions {
+            primary_key: vec!["id".to_string()],
+            ..reopen_options("protected", &base_path, SettingsChangeAction::KeepStored)
+        };
         let table = catalog.get_table("protected").await.expect("get table");
         let protected_id = "protected-snapshot";
         catalog
@@ -16421,11 +16517,7 @@ mod tests {
         std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a current file");
 
         let error = catalog
-            .create_table(reopen_options(
-                "protected",
-                &base_path,
-                SettingsChangeAction::KeepStored,
-            ))
+            .create_table(keyed())
             .await
             .expect_err("a table missing a protected snapshot is not served");
         let message = error.to_string();
@@ -16442,11 +16534,7 @@ mod tests {
         std::fs::write(protected_dir.join("staged.vortex"), vec![0_u8; 5])
             .expect("restore the staged file");
         catalog
-            .create_table(reopen_options(
-                "protected",
-                &base_path,
-                SettingsChangeAction::KeepStored,
-            ))
+            .create_table(keyed())
             .await
             .expect("a table whose protected snapshot is back reopens, warning about the missing current file");
     }

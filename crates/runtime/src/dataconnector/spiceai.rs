@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
 use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::logical_expr::Expr;
 use datafusion::sql::unparser::dialect::{Dialect, IntervalStyle, PostgreSqlDialect};
 use datafusion_federation::FederatedTableProviderAdaptor;
 use flight_client::Credentials;
@@ -234,6 +235,19 @@ impl Dialect for SpiceCloudPlatformDialect {
 
     fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
         PostgreSqlDialect {}.identifier_quote_style(identifier)
+    }
+
+    /// The remote is Spice, which runs the same functions and comparisons.
+    fn is_datafusion(&self) -> bool {
+        true
+    }
+
+    fn array_function_is_equivalent(&self, _func_name: &str, _args: &[Expr]) -> bool {
+        true
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        true
     }
 }
 #[derive(Default, Copy, Clone)]
@@ -762,6 +776,31 @@ mod tests {
     use tokio::sync::RwLock;
 
     const MISSING_REGION_MESSAGE: &str = "Missing required parameter `spiceai_region`. Set it to the region of the Spice Cloud app the dataset reads from, for example `spiceai_region: us-east-1`. To list available regions, run `spice cloud regions`. For details, visit: https://spiceai.org/docs/components/data-connectors/spiceai#configuration";
+
+    /// Spice Cloud runs every array comparison, one with an empty array included.
+    #[test]
+    fn array_comparisons_are_written_for_spice_cloud() {
+        use datafusion::functions_nested::expr_fn::array_eq_any;
+        use datafusion::prelude::{coalesce, col, lit};
+        use datafusion::scalar::ScalarValue;
+        use datafusion::sql::unparser::Unparser;
+
+        let empty = ScalarValue::List(ScalarValue::new_list_nullable(
+            &[],
+            &arrow::datatypes::DataType::Int64,
+        ));
+        let write = |array| {
+            Unparser::new(&SpiceCloudPlatformDialect {})
+                .expr_to_sql(&array_eq_any(array, col("x")))
+                .expect("SQL")
+                .to_string()
+        };
+        assert_eq!(write(col("a")), r#""x" = ANY("a")"#);
+        assert_eq!(
+            write(coalesce(vec![col("a"), lit(empty)])),
+            r#""x" = ANY(coalesce("a", []))"#
+        );
+    }
 
     async fn make_params(params: Vec<(String, SecretString)>) -> ConnectorParams {
         make_params_for_from("spice.ai/test.table", params).await

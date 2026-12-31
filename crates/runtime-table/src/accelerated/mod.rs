@@ -2519,6 +2519,13 @@ impl AcceleratedTable {
         self.read_replica_of.as_ref()
     }
 
+    /// Whether this table takes this instance's writes to an acceleration shared through
+    /// one location, which one built as a replica never does. `None` if it is not shared.
+    #[must_use]
+    pub fn takes_shared_writes(&self) -> Option<bool> {
+        self.shared_writes.as_ref().map(|writes| *writes.borrow())
+    }
+
     fn refuse_read_replica_refresh(&self) -> Result<()> {
         if let Some(recorded_address) = &self.read_replica_of {
             return Err(Error::RefreshOnReadReplica {
@@ -2930,7 +2937,7 @@ impl AcceleratedTable {
         &self,
         _below: &Arc<dyn TableProvider>,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -3038,7 +3045,7 @@ impl AcceleratedTable {
             projection.map(|projection| {
                 let schema = self.accelerator.schema();
                 let mut extended = extend_projection_for_caching(Some(projection), &schema)
-                    .unwrap_or_else(|| projection.clone());
+                    .unwrap_or_else(|| projection.to_vec());
                 let required: std::collections::HashSet<_> = filters_to_reapply
                     .iter()
                     .flat_map(Expr::column_refs)
@@ -3054,7 +3061,7 @@ impl AcceleratedTable {
         } else {
             None
         };
-        let scan_projection = extended_projection.as_ref().or(projection);
+        let scan_projection = extended_projection.as_deref().or(projection);
         let input = if matches!(
             (is_caching_mode, &self.zero_results_action),
             (false, ZeroResultsAction::ReturnEmpty)
@@ -3153,7 +3160,7 @@ impl AcceleratedTable {
                     self.io_runtime.clone(),
                     restriction,
                     filters.to_vec(),
-                    projection.cloned(),
+                    projection.map(<[usize]>::to_vec),
                     limit,
                     Arc::clone(&self.accelerator_write_mutex),
                     Arc::clone(&self.in_flight_revalidations),
@@ -3245,7 +3252,7 @@ impl AcceleratedTable {
     /// build/probe swap flip the surviving values, so the rule's output schema
     /// no longer equals its input and the physical-optimizer schema invariant
     /// fails. See `data_components::inferred_schema`.
-    fn scan_output_schema(&self, projection: Option<&Vec<usize>>) -> SchemaRef {
+    fn scan_output_schema(&self, projection: Option<&[usize]>) -> SchemaRef {
         let full_schema = self.schema();
         let mut metadata = full_schema.metadata().clone();
         data_components::inferred_schema::strip_inferred_metadata(&mut metadata);
@@ -3281,7 +3288,7 @@ impl data_accelerator_api::AccelerationRead for AcceleratedTable {
     }
 
     fn scan_output_schema(&self, projection: &[usize]) -> SchemaRef {
-        AcceleratedTable::scan_output_schema(self, Some(&projection.to_vec()))
+        AcceleratedTable::scan_output_schema(self, Some(projection))
     }
 }
 
@@ -3453,60 +3460,90 @@ impl TableLayer for AcceleratedTable {
         AcceleratedTable::schema(self)
     }
 
+    /// The default an `INSERT` uses for a column it leaves out. In every write
+    /// mode but `AcceleratorOnly` the source stores the row, so the source's
+    /// answer comes first: it refuses a column whose default it applies itself.
+    fn get_column_default<'a>(
+        &'a self,
+        below: &'a Arc<dyn TableProvider>,
+        column: &str,
+    ) -> Option<&'a Expr> {
+        let source_default = match &self.write_mode {
+            WriteMode::AcceleratorOnly => None,
+            WriteMode::WriteThrough | WriteMode::WriteBack => self
+                .federated
+                .try_table_provider_sync_ref()
+                .and_then(|source| source.get_column_default(column)),
+            WriteMode::DualWrite {
+                federated_provider, ..
+            } => federated_provider.get_column_default(column),
+        };
+        source_default.or_else(|| below.get_column_default(column))
+    }
+
     fn supports_filters_pushdown(
         &self,
         _below: &Arc<dyn TableProvider>,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        // In caching mode, we handle filters ourselves (not pushed to accelerator)
-        // Return Inexact to indicate we'll use the filters but they shouldn't be optimized away
-        if self.refresh_mode == RefreshMode::Caching {
-            return Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()]);
-        }
-
-        match self.zero_results_action {
-            ZeroResultsAction::ReturnEmpty => {
-                let mut results = self.accelerator.supports_filters_pushdown(filters)?;
-                let function_support = deny_spice_specific_functions();
-                for (i, filter) in filters.iter().enumerate() {
-                    if !matches!(results[i], TableProviderFilterPushDown::Unsupported)
-                        // No scope: this policy is name-based only
-                        // (`deny_spice_specific_functions` installs no per-call
-                        // check), so nothing here reads an operand's type.
-                        && !function_support.supports(filter, None)
-                    {
-                        results[i] = TableProviderFilterPushDown::Unsupported;
+        let mut results = if self.refresh_mode == RefreshMode::Caching {
+            // In caching mode, we handle filters ourselves (not pushed to accelerator)
+            // Return Inexact to indicate we'll use the filters but they shouldn't be optimized away
+            vec![TableProviderFilterPushDown::Inexact; filters.len()]
+        } else {
+            match self.zero_results_action {
+                ZeroResultsAction::ReturnEmpty => {
+                    let mut results = self.accelerator.supports_filters_pushdown(filters)?;
+                    let function_support = deny_spice_specific_functions();
+                    for (i, filter) in filters.iter().enumerate() {
+                        if !matches!(results[i], TableProviderFilterPushDown::Unsupported)
+                            // No scope: this policy is name-based only
+                            // (`deny_spice_specific_functions` installs no per-call
+                            // check), so nothing here reads an operand's type.
+                            && !function_support.supports(filter, None)
+                        {
+                            results[i] = TableProviderFilterPushDown::Unsupported;
+                        }
                     }
+                    results
                 }
-                Ok(results)
-            }
-            ZeroResultsAction::UseSource => {
                 // In UseSource mode, row filters must still flow into scan() so that
                 // FallbackOnZeroResultsScanExec receives the full predicate set and can use
                 // its internal filter_plan to evaluate those predicates before making a
                 // correct fallback decision. Unsupported-function filters are therefore kept
                 // out of accelerator SQL pushdown, but still participate in the fallback check.
-                //
-                // An expression the scan cannot evaluate is the exception: the
-                // federation analyzer runs its filter pushdown over the whole plan as
-                // soon as *any* table in the statement is federated, which is before
-                // decorrelation, so a subquery accepted here is written into this
-                // scan's filters and then fails physical planning. Declining it leaves
-                // it above the scan, which is where decorrelation puts it anyway.
-                // Consequence: such a predicate is absent from the fallback check, so
-                // the zero-results decision is made without it.
-                Ok(filters
-                    .iter()
-                    .map(|filter| {
-                        if util::expr::cannot_be_evaluated_at_scan(filter) {
-                            TableProviderFilterPushDown::Unsupported
-                        } else {
-                            TableProviderFilterPushDown::Inexact
-                        }
-                    })
-                    .collect())
+                ZeroResultsAction::UseSource => {
+                    vec![TableProviderFilterPushDown::Inexact; filters.len()]
+                }
+            }
+        };
+
+        // The federation analyzer runs its filter pushdown over the whole plan as
+        // soon as *any* table in the statement is federated, which is before
+        // decorrelation, so a subquery accepted here is written into this scan's
+        // filters, where nothing can evaluate it. Declining it leaves it above the
+        // scan, which is where decorrelation puts it anyway.
+        // Consequence in UseSource mode: such a predicate is absent from the fallback
+        // check, so the zero-results decision is made without it.
+        // The filters of a caching scan also choose the request it answers for, and
+        // without any it lists the cache: it keeps a predicate on a request column,
+        // and declines none if that would leave it without a filter.
+        let caching = self.refresh_mode == RefreshMode::Caching;
+        let declined: Vec<bool> = filters
+            .iter()
+            .map(|filter| {
+                util::expr::cannot_be_evaluated_at_scan(filter)
+                    && !(caching && caching::names_request_column(filter))
+            })
+            .collect();
+        if !caching || declined.contains(&false) {
+            for (result, declined) in results.iter_mut().zip(declined) {
+                if declined {
+                    *result = TableProviderFilterPushDown::Unsupported;
+                }
             }
         }
+        Ok(results)
     }
 
     async fn insert_into(
@@ -3811,12 +3848,11 @@ impl TableLayer for AcceleratedTable {
         state: &dyn Session,
         args: ScanArgs<'a>,
     ) -> DataFusionResult<ScanResult> {
-        let projection = args.projection().map(<[usize]>::to_vec);
         let plan = self
             .scan_plan(
                 below,
                 state,
-                projection.as_ref(),
+                args.projection(),
                 args.filters().unwrap_or(&[]),
                 args.limit(),
             )
@@ -3834,7 +3870,7 @@ impl TableLayer for AcceleratedTable {
 /// `None` if both columns are already present (or `projection` is `None`,
 /// meaning the caller already wants the full schema).
 fn extend_projection_for_caching(
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     schema: &SchemaRef,
 ) -> Option<Vec<usize>> {
     let proj = projection?;
@@ -3850,7 +3886,7 @@ fn extend_projection_for_caching(
         if proj.contains(&idx) {
             continue;
         }
-        let target = extended.get_or_insert_with(|| proj.clone());
+        let target = extended.get_or_insert_with(|| proj.to_vec());
         if !target.contains(&idx) {
             target.push(idx);
         }
@@ -4214,6 +4250,8 @@ mod replica_refresh_message_tests {
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::datasource::ViewTable;
+    use datafusion::logical_expr::LogicalPlan;
     use datafusion::logical_expr::expr::ScalarFunction;
     use datafusion::prelude::{SessionContext, col, lit};
     use datafusion_functions_json::udfs::json_get_str_udf;
@@ -5010,6 +5048,140 @@ mod tests {
                 .expect("the insert runs");
             assert_eq!(accelerator_row_count(&accelerator).await, 3, "{case}");
         }
+    }
+
+    /// How a table answers for `filters` over an accelerator that accepts every
+    /// filter, as a view does.
+    async fn pushdown_of(
+        refresh_mode: RefreshMode,
+        zero_results_action: ZeroResultsAction,
+        filters: &[&Expr],
+    ) -> Vec<TableProviderFilterPushDown> {
+        let source = Arc::new(
+            data_components::arrow::write::MemTable::try_new(
+                write_lock_test_schema(),
+                vec![vec![]],
+            )
+            .expect("source table builds"),
+        );
+        let accelerator =
+            Arc::new(ViewTable::new(ids_above_zero("accelerator"), None)) as Arc<dyn TableProvider>;
+        let mut builder = Builder::new(
+            status::RuntimeStatus::new(),
+            TableReference::bare("pushdown_test"),
+            Arc::new(FederatedTable::new_unchecked(source)),
+            "view".to_string(),
+            Arc::clone(&accelerator),
+            refresh::Refresh::new(refresh_mode),
+            Handle::current(),
+        );
+        builder.zero_results_action(zero_results_action);
+        let table = builder.build().await.expect("accelerated table builds");
+        TableLayer::supports_filters_pushdown(&table, &accelerator, filters)
+            .expect("the filters are classified")
+    }
+
+    fn ids_above_zero(table: &str) -> LogicalPlan {
+        datafusion::logical_expr::table_scan(Some(table), &write_lock_test_schema(), None)
+            .and_then(|scan| scan.filter(col("id").gt(lit(0_i64))))
+            .and_then(datafusion::logical_expr::LogicalPlanBuilder::build)
+            .expect("the plan builds")
+    }
+
+    /// Of a comparison and five predicates over a subquery, only the comparison is
+    /// accepted, as `comparison`.
+    async fn assert_subqueries_stay_above_the_scan(
+        refresh_mode: RefreshMode,
+        zero_results_action: ZeroResultsAction,
+        comparison: TableProviderFilterPushDown,
+    ) {
+        use datafusion::logical_expr::{exists, in_subquery, not_in_subquery, scalar_subquery};
+
+        let subquery = || Arc::new(ids_above_zero("other"));
+        let filters = [
+            col("id").eq(lit(1_i64)),
+            in_subquery(col("id"), subquery()),
+            not_in_subquery(col("id"), subquery()),
+            exists(subquery()),
+            col("id").eq(scalar_subquery(subquery())),
+            col("id")
+                .eq(lit(1_i64))
+                .or(in_subquery(col("id"), subquery())),
+        ];
+        let filters: Vec<&Expr> = filters.iter().collect();
+
+        let mut expected = vec![TableProviderFilterPushDown::Unsupported; filters.len()];
+        expected[0] = comparison;
+        assert_eq!(
+            pushdown_of(refresh_mode, zero_results_action, &filters).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn subqueries_stay_above_the_scan_of_an_accelerated_table() {
+        assert_subqueries_stay_above_the_scan(
+            RefreshMode::Disabled,
+            ZeroResultsAction::ReturnEmpty,
+            TableProviderFilterPushDown::Exact,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn subqueries_stay_above_the_scan_with_a_source_fallback() {
+        assert_subqueries_stay_above_the_scan(
+            RefreshMode::Disabled,
+            ZeroResultsAction::UseSource,
+            TableProviderFilterPushDown::Inexact,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn subqueries_stay_above_the_scan_of_a_caching_table() {
+        assert_subqueries_stay_above_the_scan(
+            RefreshMode::Caching,
+            ZeroResultsAction::ReturnEmpty,
+            TableProviderFilterPushDown::Inexact,
+        )
+        .await;
+    }
+
+    /// The filters of a caching scan choose the request, and without any it makes none.
+    #[tokio::test]
+    async fn a_caching_scan_keeps_the_predicates_that_can_choose_the_request() {
+        use datafusion::logical_expr::{exists, in_subquery, out_ref_col};
+
+        let subquery = || Arc::new(ids_above_zero("other"));
+        let correlated = |column: &str| {
+            let plan = datafusion::logical_expr::LogicalPlanBuilder::from(ids_above_zero("other"))
+                .filter(out_ref_col(DataType::Int64, column).eq(col("id")))
+                .and_then(datafusion::logical_expr::LogicalPlanBuilder::build)
+                .expect("the plan builds");
+            exists(Arc::new(plan))
+        };
+        let answers = async |filters: &[Expr]| {
+            pushdown_of(
+                RefreshMode::Caching,
+                ZeroResultsAction::ReturnEmpty,
+                &filters.iter().collect::<Vec<_>>(),
+            )
+            .await
+        };
+        let kept = |n| vec![TableProviderFilterPushDown::Inexact; n];
+        let declined = |n| vec![TableProviderFilterPushDown::Unsupported; n];
+
+        let filters = [
+            col("request_path").eq(lit("/items")),
+            in_subquery(col("request_query"), subquery()),
+            col("request_body").eq(lit("")).or(exists(subquery())),
+            correlated("cached.request_headers"),
+            correlated("cached.id"),
+            in_subquery(col("id"), subquery()),
+        ];
+        assert_eq!(answers(&filters).await, [kept(4), declined(2)].concat());
+        assert_eq!(answers(&filters[4..]).await, kept(2));
     }
 
     /// The ids an `on_zero_results: use_source` table returns for `id = wanted` when its

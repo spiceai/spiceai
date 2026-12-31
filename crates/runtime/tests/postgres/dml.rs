@@ -49,8 +49,9 @@ use secrecy::ExposeSecret;
 use spicepod::{
     acceleration::{Acceleration, RefreshMode, WriteMode},
     component::{access::AccessMode, dataset::Dataset},
-    param::Params,
+    param::{ParamValue, Params},
 };
+use tokio_postgres::error::SqlState;
 
 use crate::{
     configure_test_datafusion, init_tracing,
@@ -717,6 +718,171 @@ async fn test_postgres_replace_needs_an_upsert_target() -> Result<(), anyhow::Er
                 );
             }
 
+            container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+// ── connections ──────────────────────────────────────────────────────────────
+
+/// A server without a free connection slot is up, so queries wait for one. A server that is
+/// down fails a query at once.
+#[tokio::test]
+async fn test_postgres_queries_wait_for_a_slot_and_fail_when_the_server_is_down()
+-> Result<(), anyhow::Error> {
+    const QUERIES: usize = 6;
+    const QUERIES_WHILE_DOWN: usize = 40;
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            let client = common::connect(port).await?;
+            client
+                .batch_execute(&format!(
+                    "CREATE VIEW slow AS SELECT 7 AS id, pg_sleep(1)::text AS slept; \
+                     CREATE ROLE limited LOGIN PASSWORD '{}'; GRANT SELECT ON slow TO limited",
+                    common::PG_PASSWORD
+                ))
+                .await?;
+
+            let mut dataset = write_through_dataset(usize::from(port), "slow", "slow");
+            dataset.access = AccessMode::Read;
+            if let Some(params) = dataset.params.as_mut() {
+                // One address: with two, the error of the last one tried hides the server's answer.
+                for (key, value) in [("pg_user", "limited"), ("pg_host", "127.0.0.1")] {
+                    params
+                        .data
+                        .insert(key.to_string(), ParamValue::String(value.to_string()));
+                }
+            }
+            let rt = start_runtime(dataset).await?;
+
+            // The role keeps the connections it has and gets no other.
+            client
+                .batch_execute("ALTER ROLE limited CONNECTION LIMIT 1")
+                .await?;
+            let open: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = 'limited'",
+                    &[],
+                )
+                .await?
+                .get(0);
+            assert!(
+                (1..3).contains(&open),
+                "{open} connections are open, so some of {QUERIES} queries need no new one"
+            );
+            let refused = tokio_postgres::Config::new()
+                .host("127.0.0.1")
+                .port(port)
+                .user("limited")
+                .password(common::PG_PASSWORD)
+                .dbname("postgres")
+                .connect(tokio_postgres::NoTls)
+                .await
+                .err()
+                .and_then(|error| error.code().cloned());
+            assert_eq!(refused, Some(SqlState::TOO_MANY_CONNECTIONS));
+            let sql = |n: usize| format!("SELECT id + {n} AS id, slept FROM slow");
+            let read = futures::future::join_all((0..QUERIES).map(|n| {
+                let rt = Arc::clone(&rt);
+                async move { run_query(&rt, &sql(n)).await }
+            }))
+            .await;
+            for (n, batches) in read.into_iter().enumerate() {
+                let id = (7 + n).to_string();
+                let row = format!("| {id:<2} |       |");
+                assert_batches_eq!(
+                    [
+                        "+----+-------+",
+                        "| id | slept |",
+                        "+----+-------+",
+                        &row,
+                        "+----+-------+"
+                    ],
+                    &batches?
+                );
+            }
+
+            container.stop().await?;
+            let started = std::time::Instant::now();
+            for n in 0..QUERIES_WHILE_DOWN {
+                let error = run_query(&rt, &sql(QUERIES + n))
+                    .await
+                    .expect_err("no server")
+                    .to_string();
+                assert!(
+                    error.contains("Ensure the PostgreSQL server is running and reachable.")
+                        && !error.contains("timed out"),
+                    "query {n}: {error}"
+                );
+            }
+            let elapsed = started.elapsed();
+            eprintln!("{QUERIES_WHILE_DOWN} queries on the stopped server took {elapsed:?}");
+            // Under half of the two minutes these take when the pool retries on its own.
+            assert!(
+                elapsed < Duration::from_secs(50),
+                "{QUERIES_WHILE_DOWN} queries failed after {elapsed:?}"
+            );
+
+            rt.shutdown().await;
+            container.cleanup().await;
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn test_postgres_pool_opens_the_idle_connections_asked_for() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container().await?;
+            let port = container.host_port(5432)?;
+            let client = common::connect(port).await?;
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE items (id INT); \
+                     CREATE ROLE reader LOGIN PASSWORD '{}'; GRANT SELECT ON items TO reader",
+                    common::PG_PASSWORD
+                ))
+                .await?;
+
+            let mut dataset = write_through_dataset(usize::from(port), "items", "items");
+            dataset.access = AccessMode::Read;
+            if let Some(params) = dataset.params.as_mut() {
+                for (key, value) in [("pg_user", "reader"), ("pg_connection_pool_min_idle", "5")] {
+                    params
+                        .data
+                        .insert(key.to_string(), ParamValue::String(value.to_string()));
+                }
+            }
+            let rt = start_runtime(dataset).await?;
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let idle: i64 = client
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity \
+                             WHERE usename = 'reader' AND state = 'idle'",
+                            &[],
+                        )
+                        .await?
+                        .get(0);
+                    if idle >= 5 {
+                        return anyhow::Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("fewer than the 5 idle connections asked for"))??;
+
+            rt.shutdown().await;
             container.cleanup().await;
             Ok(())
         })
