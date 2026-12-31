@@ -20,6 +20,7 @@ use std::time::Duration;
 use common::{MSSQL_ROOT_PASSWORD, make_mssql_dataset, start_mssql_docker_container};
 use data_components::mssql::SqlServerTableProvider;
 use data_components::mssql::connection_manager::SqlServerConnectionManager;
+use datafusion::prelude::{SessionConfig, SessionContext};
 
 use util::{RetryError, fibonacci_backoff::FibonacciBackoffBuilder, retry};
 
@@ -427,6 +428,46 @@ async fn cancelled_column_lookup_does_not_delay_the_pool(port: u16) -> Result<()
     Ok(())
 }
 
+/// A `LIMIT` with an `OFFSET` stops at the batch that holds its last row. A new connection costs a
+/// sign-in, so only one with rows left to read is closed.
+async fn only_a_connection_with_unread_rows_is_closed(port: u16) -> Result<(), String> {
+    let pool = Arc::new(
+        SqlServerConnectionManager::create(server_config(port))
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    for table in ["people", "big"] {
+        let provider =
+            SqlServerTableProvider::new(Arc::clone(&pool), &format!("dbo.{table}").into())
+                .await
+                .map_err(|e| e.to_string())?;
+        ctx.register_table(table, Arc::new(provider))
+            .map_err(|e| e.to_string())?;
+    }
+
+    for (sql, closed) in [
+        ("SELECT id FROM people LIMIT 1 OFFSET 1", 0),
+        ("SELECT id FROM people LIMIT 1 OFFSET 1", 0),
+        ("SELECT id FROM big WHERE id % 2 = 1 LIMIT 1", 1),
+    ] {
+        let batches = ctx
+            .sql(sql)
+            .await
+            .map_err(|e| e.to_string())?
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            pool.state().statistics.connections_closed_broken,
+            closed,
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
 async fn query_column(rt: &Runtime, sql: &str) -> Result<Vec<String>, String> {
     let result = rt
         .datafusion()
@@ -562,6 +603,7 @@ async fn mssql_filters_return_the_rows_their_condition_selects() -> Result<(), S
             only_char_padding_is_trimmed(&rt, port).await?;
             abandoned_scan_does_not_delay_later_queries(&rt, port).await?;
             cancelled_column_lookup_does_not_delay_the_pool(port).await?;
+            only_a_connection_with_unread_rows_is_closed(port).await?;
 
             running_container.cleanup().await;
             Ok(())

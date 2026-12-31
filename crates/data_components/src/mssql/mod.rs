@@ -595,6 +595,13 @@ mod tests {
         assert_eq!(classify(&col("f").lt(lit(1.5))), Exact);
         assert_eq!(classify(&col("f").lt(lit(-1e37))), Exact);
         assert_eq!(classify(&col("f").lt(lit(0.1_f32))), Exact);
+        // 24 digits as a REAL, and 40 as the FLOAT of the same value.
+        assert_eq!(classify(&col("f").lt(lit(1e-23_f32))), Exact);
+        assert_eq!(
+            classify(&col("f").lt(lit(f64::from(1e-23_f32)))),
+            Unsupported
+        );
+        assert_eq!(classify(&col("f").gt(lit(1e-38_f32))), Unsupported);
         assert_eq!(classify(&col("f").lt(lit(1.5e37))), Unsupported);
         assert_eq!(classify(&col("f").gt(lit(1e-300))), Unsupported);
         assert_eq!(classify(&col("f").lt(lit(f64::INFINITY))), Unsupported);
