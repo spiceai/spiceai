@@ -20,7 +20,10 @@ pub mod filter;
 pub mod metadata;
 pub mod text;
 
-use futures::{StreamExt, future, stream::BoxStream};
+use futures::{
+    StreamExt, future,
+    stream::{self, BoxStream},
+};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path};
 use parking_lot::Mutex;
 use url::Url;
@@ -50,6 +53,8 @@ enum Selection {
     /// The one object the URL names or, when it is a folder with a dot in its name, the objects
     /// below it whose file name ends with this.
     Object(Path, Option<String>),
+    /// This object only, also when others are below its name.
+    File(Path),
     /// The objects whose file name ends with this.
     Suffix(String),
 }
@@ -77,7 +82,28 @@ impl ObjectStoreContext {
 
     /// The objects a scan reads.
     fn list(&self) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.select(self.store.list(self.list_prefix().as_ref()))
+        let mut ctx = self.clone();
+        stream::once(async move {
+            // Only a store without real folders can hold both `a.txt` and `a.txt/b.txt`.
+            if ctx.lists_markers
+                && let Selection::Object(path, _) = &ctx.selection
+            {
+                match ctx.store.head(path).await {
+                    Ok(meta) if meta.size > 0 => ctx.selection = Selection::File(path.clone()),
+                    // Credentials that can list but not read still answer a metadata table.
+                    Ok(_)
+                    | Err(
+                        object_store::Error::NotFound { .. }
+                        | object_store::Error::PermissionDenied { .. }
+                        | object_store::Error::Unauthenticated { .. },
+                    ) => {}
+                    Err(error) => return stream::once(future::ready(Err(error))).boxed(),
+                }
+            }
+            ctx.select(ctx.store.list(ctx.list_prefix().as_ref()))
+        })
+        .flatten()
+        .boxed()
     }
 
     /// The objects of `listed` that a scan reads. S3 lists the folder marker `a.txt/` as `a.txt`,
@@ -125,6 +151,7 @@ impl ObjectStoreContext {
         }
         match &self.selection {
             Selection::All => true,
+            Selection::File(path) => meta.location == *path,
             Selection::Object(path, suffix) => {
                 meta.location == *path
                     || (meta.location.prefix_matches(path)
@@ -260,6 +287,7 @@ mod tests {
                 parse_prefix_and_selection(&url, extension.map(str::to_string)).expect("parses");
             let selection = match selection {
                 Selection::All => "all".to_string(),
+                Selection::File(path) => format!("file {path}"),
                 Selection::Object(path, _) => format!("object {path}"),
                 Selection::Suffix(suffix) => format!("suffix {suffix}"),
             };
@@ -326,6 +354,34 @@ mod tests {
             ("s3://bucket/caf\u{e9}/n.txt", "caf\u{e9}/n.txt"),
             ("s3://bucket/caf%25C3%25A9/", "caf%C3%A9/n.txt"),
             ("s3://bucket/a%20b/", "a b/n.txt"),
+        ] {
+            let url = Url::parse(url).expect("valid url");
+            let ctx = ObjectStoreContext::try_new(Arc::clone(&store), &url, Some(".txt".into()))
+                .expect("parses");
+            let found: Vec<String> = ctx
+                .list()
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect()
+                .await
+                .expect("lists");
+            assert_eq!(found, [expected], "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_only_the_file_beside_a_folder_of_its_name() {
+        use super::*;
+        use futures::TryStreamExt;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        for location in ["d/a.txt", "d/a.txt/b.txt", "d/v.1/b.txt"] {
+            let path = Path::parse(location).expect("a valid path");
+            store.put(&path, "x".into()).await.expect("written");
+        }
+        for (url, expected) in [
+            ("s3://bucket/d/a.txt", "d/a.txt"),
+            ("s3://bucket/d/a.txt/", "d/a.txt/b.txt"),
+            ("s3://bucket/d/v.1", "d/v.1/b.txt"),
         ] {
             let url = Url::parse(url).expect("valid url");
             let ctx = ObjectStoreContext::try_new(Arc::clone(&store), &url, Some(".txt".into()))
