@@ -3,7 +3,8 @@ duration: 12s
 description: >
   A PostgreSQL CDC dataset that restarts with nothing to catch up on, on a
   source where nothing happens, is Ready at once. The source answers its first
-  question too early to prove that, so it has to ask again by itself.
+  question before it has read its log to the end, which proves nothing, so the
+  dataset has to ask again by itself.
 
 sources:
   src: { kind: postgres }
@@ -17,8 +18,6 @@ spicepod:
       name: a
       params:
         $merge: ${sources.src.params}
-        # Longer than a restart may take, so the regular question cannot end it.
-        pg_replication_status_interval: 10m
         # Long enough for a slow machine to prove it with the first position.
         pg_replication_ready_lag: 1m
       acceleration:
@@ -51,12 +50,15 @@ steps:
         CREATE TABLE other (id int, v text);
         INSERT INTO a SELECT i, 'a' || i FROM generate_series(1, 1000) i;
   - start: {}
-  # Enough to read that the restarted connection's first question comes before
-  # the source is through.
+  # Enough to read that the restarted connection's first question normally comes
+  # before the source is through.
   - source-exec: { src: "INSERT INTO other SELECT i, repeat('x', 100) FROM generate_series(1, 100000) i" }
   # Last, a change that leaves the source nothing to clean up.
   - source-exec: { src: "INSERT INTO a VALUES (1001, 'last')" }
   - query: SELECT * FROM a
     eventually: 30s
-  - restart: { ready-timeout: 60s }
+  # The regular question comes only after 10 minutes, so it cannot end the wait.
+  - restart:
+      ready-timeout: 60s
+      patch: { datasets: { a: { params: { pg_replication_status_interval: 10m } } } }
   - query: SELECT * FROM a
