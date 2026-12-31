@@ -2,8 +2,8 @@ name: postgres-cdc-idle-restart
 duration: 12s
 description: >
   A PostgreSQL CDC dataset that restarts with nothing to catch up on, on a
-  source where nothing happens, is Ready at once: it asks the source how far
-  its log goes instead of waiting to be told.
+  source where nothing happens, is Ready at once. The source answers its first
+  question too early to prove that, so it has to ask again by itself.
 
 sources:
   src: { kind: postgres }
@@ -17,20 +17,29 @@ spicepod:
       name: a
       params:
         $merge: ${sources.src.params}
-        # Longer than a restart may take, so none can be ended by the regular
-        # question.
+        # Longer than a restart may take, so the regular question cannot end it.
         pg_replication_status_interval: 10m
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+        # Long enough for a slow machine to prove it with the first position.
+        pg_replication_ready_lag: 1m
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        # The source is not told of the last changes before the restart, so it
+        # reads them again after it.
+        params: { cayenne_cdc_mem_tier_checkpoint_interval_ms: '600000' }
 
 defaults:
-  cluster-partition-by: { '*': id }
+  single-node: a cluster restart leaves the executor and its replication connection running
   expect: { oracle: src }
 
 steps:
-  # Nothing but the changes below may move the source's log or make it send a
-  # keepalive, either of which can end the wait this looks for: it has no
-  # timeout, and the processes that write by themselves are stopped (vacuum, and
-  # the background writer's record of the running transactions every 15 s).
+  # As far as possible, nothing but the changes below moves the source's log or
+  # makes it send a keepalive, either of which can end the wait this looks for:
+  # it has no timeout, and vacuum and the background writer, which records the
+  # running transactions every 15 s, are stopped.
   - source-exec:
       src: |
         DO $$ BEGIN
@@ -42,8 +51,8 @@ steps:
         CREATE TABLE other (id int, v text);
         INSERT INTO a SELECT i, 'a' || i FROM generate_series(1, 1000) i;
   - start: {}
-  # A restarted replication connection makes the source read this again before
-  # it is back at the last change.
+  # Enough to read that the restarted connection's first question comes before
+  # the source is through.
   - source-exec: { src: "INSERT INTO other SELECT i, repeat('x', 100) FROM generate_series(1, 100000) i" }
   # Last, a change that leaves the source nothing to clean up.
   - source-exec: { src: "INSERT INTO a VALUES (1001, 'last')" }
