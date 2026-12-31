@@ -387,9 +387,10 @@ mod tests {
             // At least as long as for a server that stopped answering.
             ([Some(1), Some(2), None], Some(12)),
             ([Some(1), None, None], Some(11)),
+            ([Some(1), Some(20), Some(79)], Some(11)),
             // As long as the query may take on one server.
-            ([Some(1), Some(20), Some(79)], None),
-            ([Some(1), Some(20), None], Some(80)),
+            ([Some(20), Some(1), Some(79)], None),
+            ([Some(20), Some(1), None], Some(80)),
             // Alone it would take this server no less.
             ([Some(500), Some(1), Some(1)], None),
             ([Some(500), Some(1), None], Some(2_000)),
