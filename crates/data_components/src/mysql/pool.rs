@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use datafusion_table_providers::sql::db_connection_pool::mysqlpool::{
     self, MySQLConnectionPool, MySQLServerIdentity,
 };
-use mysql_async::{PoolConstraints, PoolOpts};
+use mysql_async::{Opts, OptsBuilder, PoolConstraints, PoolOpts};
 use secrecy::{ExposeSecret, SecretString};
 use snafu::prelude::*;
 
@@ -41,6 +41,18 @@ pub const CONNECTION_MAX_LIFETIME_DESCRIPTION: &str = "How long a pooled connect
      connection's lifetime is extended by a random amount of up to a fifth of it, so \
      connections opened together are not replaced together. A connection is not closed \
      while a query is using it. '0s' keeps connections open indefinitely. Default: 5m.";
+
+/// The `tcp_keepalive` parameter's description, shared by the dataset connector and the
+/// catalog.
+pub const TCP_KEEPALIVE_DESCRIPTION: &str = "How long a connection is idle before the operating system sends a TCP keepalive \
+     probe, such as '15s'. A connection the server closed while the network was down is \
+     then reset soon after the network returns, so a refresh reading from it fails and is \
+     retried instead of waiting for data that never comes. The probe interval and count \
+     are the operating system's. '0s' turns keepalive off. Default: 15s.";
+
+/// A reading client sends nothing, so without keepalive it never learns that the server
+/// closed its connection while the network was down.
+const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// So that a pool re-resolves its host and spreads across the servers behind it.
 const DEFAULT_CONNECTION_MAX_LIFETIME: Duration = Duration::from_mins(5);
@@ -74,6 +86,7 @@ const URL_MAX_LIFETIME: &str = "abs_conn_ttl";
 const URL_MAX_LIFETIME_JITTER: &str = "abs_conn_ttl_jitter";
 const URL_IDLE_TTL: &str = "inactive_connection_ttl";
 const URL_IDLE_CHECK_INTERVAL: &str = "ttl_check_interval";
+const URL_TCP_KEEPALIVE: &str = "tcp_keepalive";
 const URL_POOL_KEYS: [&str; 4] = [
     URL_POOL_MIN,
     URL_POOL_MAX,
@@ -110,6 +123,12 @@ pub enum Error {
     ))]
     InvalidMaxLifetime { value: String },
 
+    // The kernel takes the idle time in whole seconds and rejects zero.
+    #[snafu(display(
+        "`mysql_tcp_keepalive` must be a duration of at least 1s, such as `15s`, or `0s` to turn keepalive off, but is '{value}'. See: {POOL_DOCS}"
+    ))]
+    InvalidTcpKeepalive { value: String },
+
     #[snafu(display(
         "`mysql_{key}` is '{value}', but `mysql_connection_string` sets `{url_value}`. Set it in one place. See: {POOL_DOCS}"
     ))]
@@ -129,6 +148,7 @@ pub struct PoolParams<'a> {
     pub pool_min: Option<&'a str>,
     pub pool_max: Option<&'a str>,
     pub connection_max_lifetime: Option<&'a str>,
+    pub tcp_keepalive: Option<&'a str>,
     pub connection_string: Option<&'a str>,
 }
 
@@ -155,6 +175,8 @@ pub struct PoolSettings {
     pub idle_ttl: Duration,
     /// How often idle connections are checked against their idle time and lifetime.
     pub idle_check_interval: Duration,
+    /// How long a connection is idle before a TCP keepalive probe. `None` turns keepalive off.
+    pub tcp_keepalive: Option<Duration>,
 }
 
 /// A resolved pool bound, and where it came from, for an error to name.
@@ -233,13 +255,46 @@ impl PoolSettings {
             .idle_check_interval
             .map_or(DEFAULT_IDLE_CHECK_INTERVAL, Duration::from_secs);
 
+        let tcp_keepalive = match params.tcp_keepalive {
+            Some(value) => {
+                let keepalive = parse_tcp_keepalive(value)?;
+                if let Some(url_keepalive) = url.tcp_keepalive
+                    && url_keepalive != keepalive.unwrap_or_default()
+                {
+                    return ConflictSnafu {
+                        key: "tcp_keepalive",
+                        value,
+                        url_value: format!("{URL_TCP_KEEPALIVE}={}", url_keepalive.as_millis()),
+                    }
+                    .fail();
+                }
+                keepalive
+            }
+            None => match url.tcp_keepalive {
+                Some(url_keepalive) => (!url_keepalive.is_zero()).then_some(url_keepalive),
+                None => Some(DEFAULT_TCP_KEEPALIVE),
+            },
+        };
+
         Ok(Self {
             size,
             max_lifetime,
             max_lifetime_jitter,
             idle_ttl,
             idle_check_interval,
+            tcp_keepalive,
         })
+    }
+
+    /// The connection options with these settings applied. The keepalive replaces the one the
+    /// connection string set, so that its `0` turns keepalive off instead of reaching the
+    /// kernel as a zero idle time, which it rejects.
+    fn apply_to(self, opts: Opts) -> Opts {
+        let pool_opts = self.apply(opts.pool_opts().clone());
+        OptsBuilder::from_opts(opts)
+            .pool_opts(pool_opts)
+            .tcp_keepalive(self.tcp_keepalive)
+            .into()
     }
 
     fn apply(self, pool_opts: PoolOpts) -> PoolOpts {
@@ -282,9 +337,9 @@ pub async fn connect(
         component,
         logged_at: parking_lot::Mutex::new(HashMap::new()),
     };
-    MySQLConnectionPool::new_with_pool_opts_and_observer(
+    MySQLConnectionPool::new_with_opts_and_observer(
         params,
-        move |pool_opts| settings.apply(pool_opts),
+        move |opts| settings.apply_to(opts),
         move |identity| log.log(identity),
     )
     .await
@@ -374,6 +429,8 @@ struct UrlPoolSettings {
     max_lifetime_jitter: Option<u64>,
     idle_ttl: Option<u64>,
     idle_check_interval: Option<u64>,
+    /// Zero where the connection string turns keepalive off.
+    tcp_keepalive: Option<Duration>,
 }
 
 impl UrlPoolSettings {
@@ -399,6 +456,9 @@ impl UrlPoolSettings {
                 URL_IDLE_CHECK_INTERVAL => {
                     settings.idle_check_interval =
                         Some(parse_url_seconds(URL_IDLE_CHECK_INTERVAL, &value)?);
+                }
+                URL_TCP_KEEPALIVE => {
+                    settings.tcp_keepalive = Some(parse_url_tcp_keepalive(&value)?);
                 }
                 _ => {}
             }
@@ -429,6 +489,20 @@ fn parse_url_seconds(url_key: &'static str, value: &str) -> Result<u64> {
             bound: " of seconds up to 31536000 (365d)",
             value,
         })
+}
+
+/// Milliseconds, as `mysql_async` reads them; `0` turns keepalive off.
+fn parse_url_tcp_keepalive(value: &str) -> Result<Duration> {
+    let millis = value
+        .parse::<u32>()
+        .ok()
+        .filter(|millis| *millis == 0 || *millis >= 1000)
+        .context(InvalidConnectionStringValueSnafu {
+            url_key: URL_TCP_KEEPALIVE,
+            bound: " of milliseconds of at least 1000, or 0 to turn keepalive off",
+            value,
+        })?;
+    Ok(Duration::from_millis(millis.into()))
 }
 
 fn resolve_bound(
@@ -488,6 +562,21 @@ fn parse_max_lifetime(value: &str) -> Result<Option<Duration>> {
     Ok(Some(lifetime))
 }
 
+/// Parses `tcp_keepalive`; `0s` turns keepalive off.
+fn parse_tcp_keepalive(value: &str) -> Result<Option<Duration>> {
+    let keepalive = duration_parse::parse_duration(value)
+        .ok()
+        .context(InvalidTcpKeepaliveSnafu { value })?;
+    if keepalive.is_zero() {
+        return Ok(None);
+    }
+    ensure!(
+        keepalive >= Duration::from_secs(1),
+        InvalidTcpKeepaliveSnafu { value }
+    );
+    Ok(Some(keepalive))
+}
+
 /// The jitter for a lifetime Spice chose: the URL's `abs_conn_ttl_jitter` if it sets one,
 /// otherwise a fifth of the lifetime, in whole seconds (`mysql_async` ignores fractions).
 fn jitter_for(lifetime: Option<Duration>, url_jitter: Option<u64>) -> Option<Duration> {
@@ -529,6 +618,7 @@ mod tests {
             max_lifetime_jitter: Some(Duration::from_mins(1)),
             idle_ttl: Duration::from_secs(30),
             idle_check_interval: Duration::from_secs(10),
+            tcp_keepalive: Some(Duration::from_secs(15)),
         };
         assert_eq!(resolve(PoolParams::default()), Ok(expected));
         // A connection string without pool settings takes Spice's defaults, not the 10 and
@@ -548,6 +638,7 @@ mod tests {
             pool_min: Some("2"),
             pool_max: Some("20"),
             connection_max_lifetime: Some("10m"),
+            tcp_keepalive: None,
             connection_string: Some("mysql://user:pass@db.internal/app"),
         });
         assert_eq!(
@@ -558,6 +649,7 @@ mod tests {
                 max_lifetime_jitter: Some(Duration::from_mins(2)),
                 idle_ttl: Duration::from_secs(30),
                 idle_check_interval: Duration::from_secs(10),
+                tcp_keepalive: Some(Duration::from_secs(15)),
             })
         );
     }
@@ -579,6 +671,7 @@ mod tests {
                 max_lifetime_jitter: None,
                 idle_ttl: Duration::ZERO,
                 idle_check_interval: Duration::from_secs(3),
+                tcp_keepalive: Some(Duration::from_secs(15)),
             })
         );
 
@@ -861,8 +954,103 @@ mod tests {
                 max_lifetime_jitter: Some(Duration::from_mins(1)),
                 idle_ttl: Duration::from_secs(30),
                 idle_check_interval: Duration::from_secs(10),
+                tcp_keepalive: Some(Duration::from_secs(15)),
             })
         );
+    }
+
+    fn keepalive(tcp_keepalive: Option<&str>, connection_string: &str) -> Result<Option<Duration>> {
+        resolve(PoolParams {
+            tcp_keepalive,
+            connection_string: Some(connection_string),
+            ..PoolParams::default()
+        })
+        .map(|settings| settings.tcp_keepalive)
+    }
+
+    #[test]
+    fn tcp_keepalive_is_on_unless_turned_off() {
+        let url = "mysql://user:pass@db.internal/app";
+        assert_eq!(keepalive(None, url), Ok(Some(Duration::from_secs(15))));
+        assert_eq!(
+            keepalive(Some("30s"), url),
+            Ok(Some(Duration::from_secs(30)))
+        );
+        assert_eq!(keepalive(Some("0s"), url), Ok(None));
+        assert_eq!(
+            keepalive(None, &format!("{url}?tcp_keepalive=20000")),
+            Ok(Some(Duration::from_secs(20)))
+        );
+        // `0` would otherwise reach the kernel as a zero idle time, which it rejects.
+        assert_eq!(keepalive(None, &format!("{url}?tcp_keepalive=0")), Ok(None));
+    }
+
+    #[test]
+    fn tcp_keepalive_set_in_both_places_must_agree() {
+        let url = "mysql://user:pass@db.internal/app";
+        assert_eq!(
+            keepalive(Some("10s"), &format!("{url}?tcp_keepalive=10000")),
+            Ok(Some(Duration::from_secs(10)))
+        );
+        assert_eq!(
+            keepalive(Some("0s"), &format!("{url}?tcp_keepalive=0")),
+            Ok(None)
+        );
+        assert_eq!(
+            keepalive(Some("15s"), &format!("{url}?tcp_keepalive=10000")),
+            Err(Error::Conflict {
+                key: "tcp_keepalive",
+                value: "15s".to_string(),
+                url_value: "tcp_keepalive=10000".to_string(),
+            })
+        );
+        assert_eq!(
+            keepalive(Some("0s"), &format!("{url}?tcp_keepalive=10000")),
+            Err(Error::Conflict {
+                key: "tcp_keepalive",
+                value: "0s".to_string(),
+                url_value: "tcp_keepalive=10000".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn tcp_keepalive_below_a_second_is_an_error() {
+        let url = "mysql://user:pass@db.internal/app";
+        for value in ["500ms", "soon", "-1s"] {
+            assert_eq!(
+                keepalive(Some(value), url),
+                Err(Error::InvalidTcpKeepalive {
+                    value: value.to_string()
+                }),
+                "{value}"
+            );
+        }
+        assert!(matches!(
+            keepalive(None, &format!("{url}?tcp_keepalive=500")),
+            Err(Error::InvalidConnectionStringValue {
+                url_key: "tcp_keepalive",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_resolved_tcp_keepalive_replaces_the_connection_strings() {
+        let settings = resolve(PoolParams {
+            connection_string: Some("mysql://user:pass@db.internal/app?tcp_keepalive=0"),
+            ..PoolParams::default()
+        })
+        .expect("valid settings");
+        let url_opts = Opts::from_url("mysql://user:pass@db.internal/app?tcp_keepalive=0")
+            .expect("a valid URL");
+        assert_eq!(url_opts.tcp_keepalive(), Some(Duration::ZERO));
+        assert_eq!(settings.apply_to(url_opts).tcp_keepalive(), None);
+
+        let settings = resolve(PoolParams::default()).expect("valid settings");
+        let opts = settings.apply_to(Opts::default());
+        assert_eq!(opts.tcp_keepalive(), Some(Duration::from_secs(15)));
+        assert_eq!(opts.pool_opts().constraints(), sized(1, 5));
     }
 
     fn identity() -> MySQLServerIdentity {

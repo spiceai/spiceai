@@ -55,6 +55,9 @@ pub const PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec::component("connection_max_lifetime")
         .description(pool::CONNECTION_MAX_LIFETIME_DESCRIPTION)
         .default("5m"),
+    ParameterSpec::component("tcp_keepalive")
+        .description(pool::TCP_KEEPALIVE_DESCRIPTION)
+        .default("15s"),
 ];
 
 /// A catalog connector for `MySQL`, providing access to schemas and tables
@@ -93,10 +96,11 @@ impl CatalogConnector for MySQLCatalog {
         let connector_component = ConnectorComponent::from(catalog);
 
         // The catalog takes no pool size parameters, so its pool keeps the size its connection
-        // parameters give; only the connection lifetime is resolved here.
+        // parameters give; only the connection lifetime and keepalive are resolved here.
         let pool_settings = PoolSettings::resolve(
             PoolParams {
                 connection_max_lifetime: self.params.user_set("connection_max_lifetime"),
+                tcp_keepalive: self.params.user_set("tcp_keepalive"),
                 connection_string: self
                     .params
                     .parameters
