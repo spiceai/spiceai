@@ -89,8 +89,7 @@ steps:
 
   # A negative scale. spicescript cannot compare or type a decimal with a
   # negative scale, so its value is compared as an integer; its type is
-  # compared above. A filter on it is in
-  # known-failing/datafusion/negative-scale-decimal-filter.yaml.
+  # compared above. A filter on it is in negative-scale-decimal-filter.yaml.
   - query: &negative_scale SELECT id, CAST(n_neg AS BIGINT) AS n_neg FROM types_t ORDER BY id
     on: upstream
     id: negative_scale

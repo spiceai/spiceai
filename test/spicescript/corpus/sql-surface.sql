@@ -9985,6 +9985,12 @@ WITH input(id, n, i, d, s, a, dt, ts, j) AS (
 )
 SELECT i, count(*) AS n FROM input GROUP BY i HAVING count(*) >= (SELECT min(id) FROM input);
 
+-- surface: syntax.subquery.any
+SELECT id, i = ANY(SELECT i FROM t WHERE id < 3) AS value FROM t;
+
+-- surface: syntax.subquery.all
+SELECT id, i >= ALL(SELECT i FROM t WHERE id < 3) AS value FROM t;
+
 -- surface: syntax.unnest
 WITH input(id, n, i, d, s, a, dt, ts, j) AS (
   VALUES (1, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
@@ -10925,6 +10931,54 @@ WITH input(id, n, i, d, s, a, dt, ts, j) AS (
           'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}')
 )
 SELECT id, i NOT IN (-2,2,NULL) AS value FROM input ORDER BY id;
+
+-- surface: operator.IS TRUE
+WITH input(id, n, i, d, s, a, dt, ts, j) AS (
+  VALUES (1, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
+          'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}'),
+         (2, CAST(-0.5 AS DOUBLE), CAST(-2 AS BIGINT), CAST(-1.255 AS DECIMAL(10,3)),
+          '', CAST([] AS BIGINT[]), DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59', '{}'),
+         (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+         (4, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
+          'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}')
+)
+SELECT id, (i > 0) IS TRUE AS value FROM input ORDER BY id;
+
+-- surface: operator.IS NOT TRUE
+WITH input(id, n, i, d, s, a, dt, ts, j) AS (
+  VALUES (1, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
+          'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}'),
+         (2, CAST(-0.5 AS DOUBLE), CAST(-2 AS BIGINT), CAST(-1.255 AS DECIMAL(10,3)),
+          '', CAST([] AS BIGINT[]), DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59', '{}'),
+         (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+         (4, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
+          'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}')
+)
+SELECT id, (i > 0) IS NOT TRUE AS value FROM input ORDER BY id;
+
+-- surface: operator.IS FALSE
+WITH input(id, n, i, d, s, a, dt, ts, j) AS (
+  VALUES (1, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
+          'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}'),
+         (2, CAST(-0.5 AS DOUBLE), CAST(-2 AS BIGINT), CAST(-1.255 AS DECIMAL(10,3)),
+          '', CAST([] AS BIGINT[]), DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59', '{}'),
+         (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+         (4, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
+          'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}')
+)
+SELECT id, (i > 0) IS FALSE AS value FROM input ORDER BY id;
+
+-- surface: operator.IS UNKNOWN
+WITH input(id, n, i, d, s, a, dt, ts, j) AS (
+  VALUES (1, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
+          'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}'),
+         (2, CAST(-0.5 AS DOUBLE), CAST(-2 AS BIGINT), CAST(-1.255 AS DECIMAL(10,3)),
+          '', CAST([] AS BIGINT[]), DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59', '{}'),
+         (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+         (4, CAST(0.5 AS DOUBLE), CAST(2 AS BIGINT), CAST(1.255 AS DECIMAL(10,3)),
+          'banana naïve', [CAST(1 AS BIGINT),2,2,NULL], DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56', '{"text":"hello","int":42,"float":1.5,"bool":true,"array":[1,null,3],"object":{"x":1}}')
+)
+SELECT id, (i > 0) IS UNKNOWN AS value FROM input ORDER BY id;
 
 -- surface: operator.LIKE ESCAPE
 WITH input(id, n, i, d, s, a, dt, ts, j) AS (
