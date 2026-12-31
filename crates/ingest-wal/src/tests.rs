@@ -1413,6 +1413,38 @@ fn losing_the_writer_reply_does_not_prove_the_append_was_refused() {
 }
 
 #[test]
+fn a_full_group_of_empty_records_is_published_before_a_queued_stop() {
+    let disk = SimDisk::default();
+    let mut opts = options(8, 2);
+    opts.max_group_bytes = 2 * FRAME_HEADER;
+    let engine = open(&disk, opts, 1).0.expect("open log");
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let acks = [1, 2].map(|id| {
+        let (reply, ack) = tokio::sync::oneshot::channel();
+        commands
+            .send(crate::Command::Append(Vec::new(), reply))
+            .expect("queue empty record");
+        (id, ack)
+    });
+    commands
+        .send(crate::Command::Stop(stop))
+        .expect("queue stop");
+    drop(commands);
+    crate::write(engine, &receiver, test_cursor());
+    stopped.blocking_recv().expect("stop reply").expect("stop");
+    for (id, ack) in acks {
+        assert_eq!(
+            ack.blocking_recv()
+                .expect("reply")
+                .expect("acknowledgement"),
+            id
+        );
+    }
+    assert_eq!(open(&disk, opts, 1).1, vec![(1, vec![]), (2, vec![])]);
+}
+
+#[test]
 fn an_append_queued_after_stop_is_explicitly_refused() {
     let disk = SimDisk::default();
     let opts = options(2, 2);

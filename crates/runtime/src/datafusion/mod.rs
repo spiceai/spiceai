@@ -2777,6 +2777,10 @@ impl DataFusion {
     /// Replays the ingest log of `table`, when it is an OTLP dataset that keeps one
     /// ([`crate::otlp_staging::replay_ingest_log`]).
     async fn replay_ingest_log(&self, table: &TableReference) -> Result<()> {
+        // A planner may have copied the old provider before publication
+        // and still be preparing its cache entry. Advance the generation
+        // even when opening the new log fails.
+        self.clear_cached_plans().await;
         // Registration retries transient failures. An unsuccessful attempt must
         // drop its readiness guard unfinished, even if the refresh is complete.
         let df = self

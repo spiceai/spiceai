@@ -56,6 +56,14 @@ steps:
     only: writer
   - stop-background: last
     only: writer
+  # Exercise the follower stager before the writer lease changes hands.
+  - http:
+      path: /v1/logs
+      method: POST
+      headers: { Content-Type: application/json }
+      body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"canary"}}]}]}]}'
+    expect: { status: 503 }
+    only: live
   - kill-spiced: {}
     only: writer
   - source-exec:
@@ -85,7 +93,7 @@ steps:
       method: POST
       headers: { Content-Type: application/json }
       body: '{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","body":{"stringValue":"canary"}}]}]}]}'
-    expect: { status: 503 }
+    expect: { status: 503, body-contains: 'acknowledged ingest log has not been recovered' }
     only: live
   - source-exec:
       disk: ".shell python3 test/spicescript/seed/hold-otlp-ingest-cursor.py release '${sources.state.path}'"

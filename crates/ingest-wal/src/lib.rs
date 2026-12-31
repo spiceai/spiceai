@@ -937,8 +937,14 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
     let mut full = false;
     let mut gather = Duration::ZERO;
     let mut last_group = 0;
+    // Keep the remaining encoded size across segment boundaries. Even a
+    // zero-length payload occupies a frame header.
+    let mut waiting_bytes = 0usize;
     loop {
-        let mut next = if waiting.is_empty() || full {
+        let mut next = if !full && waiting_bytes >= engine.max_group_bytes() && !waiting.is_empty()
+        {
+            None
+        } else if waiting.is_empty() || full {
             let command = commands.recv_timeout(WITNESS_AFTER).or_else(|idle| {
                 gather = Duration::ZERO;
                 if failed.is_none()
@@ -971,7 +977,6 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
         // return together. Give them a fraction of one flush to share the
         // next group. Never extend the deadline or wait on a backlog.
         let deadline = (waiting.is_empty() && !gather.is_zero()).then(|| Instant::now() + gather);
-        let mut bytes = 0usize;
         while let Some(command) = next {
             match (command, &failed) {
                 (Command::Append(_, reply), Some(error)) => {
@@ -980,7 +985,7 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                     }));
                 }
                 (Command::Append(payload, reply), None) => {
-                    bytes = bytes.saturating_add(payload.len());
+                    waiting_bytes = waiting_bytes.saturating_add(format::frame_len(payload.len()));
                     waiting.push_back((payload, reply));
                 }
                 (Command::Stop(reply), failure) => {
@@ -1013,7 +1018,7 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
             // A busy producer must not keep the worker draining the
             // channel past a full group. A full log, in contrast, needs
             // to keep receiving until a release makes space.
-            if !full && bytes >= engine.max_group_bytes() {
+            if !full && waiting_bytes >= engine.max_group_bytes() {
                 break;
             }
             next = commands.try_recv().ok();
@@ -1063,12 +1068,14 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                 } else {
                     Duration::ZERO
                 };
-                for (seq, (_, reply)) in (first..).zip(waiting.drain(..taken)) {
+                for (seq, (payload, reply)) in (first..).zip(waiting.drain(..taken)) {
+                    waiting_bytes -= format::frame_len(payload.len());
                     let _ = reply.send(Ok(seq));
                 }
             }
             Err(error @ Error::RecordTooLarge { .. }) => {
-                if let Some((_, reply)) = waiting.pop_front() {
+                if let Some((payload, reply)) = waiting.pop_front() {
+                    waiting_bytes -= format::frame_len(payload.len());
                     let _ = reply.send(Err(error));
                 }
             }

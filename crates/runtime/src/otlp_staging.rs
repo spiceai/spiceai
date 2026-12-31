@@ -487,9 +487,16 @@ pub(crate) async fn replay_ingest_log(
         held.finish_inspection(None);
         return Ok(());
     }
-    let attached = stager(df, table, store.signal)
-        .ingest_log(df, store.signal)
-        .await?;
+    let stager = stager(df, table, store.signal);
+    // A follower may have just refused an export. Its cached absence of
+    // a writer log (or a failed open) says nothing about this generation.
+    {
+        let mut state = stager.log.write().await;
+        if matches!(*state, LogState::None { .. } | LogState::Failed { .. }) {
+            *state = LogState::Unknown;
+        }
+    }
+    let attached = stager.ingest_log(df, store.signal).await?;
     if let Some(error) = attached.as_ref().and_then(|log| log.unreadable()) {
         return Err(error.to_string());
     }
@@ -883,6 +890,19 @@ pub(crate) async fn store_export(
             "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
         ))
     };
+    // New exports must not attach the log on behalf of a replacement
+    // table or fall back to staged writes during its recovery. Preserve
+    // the specific diagnosis when the owner found a damaged record.
+    if df.runtime_status().dataset_recovery_pending(table) {
+        if let LogState::Attached(log) = &*stager.log.read().await
+            && let Some(error) = log.unreadable()
+        {
+            return Err(Status::unavailable(error));
+        }
+        return Err(not_stored(
+            runtime_datafusion::error::unrecovered_ingest_log_message(&dataset),
+        ));
+    }
     let mut batches = batches;
     if let Some(log) = stager.ingest_log(df, signal).await.map_err(not_stored)? {
         if let Some(error) = log.unreadable() {
@@ -902,14 +922,6 @@ pub(crate) async fn store_export(
             // Keep the admission permit until this whole export commits.
             batches = whole;
         }
-    }
-    // A stager may remember that a follower had no local writer log.
-    // That observation cannot admit a new staged export while the
-    // replacement table is still replaying its acknowledged exports.
-    if df.runtime_status().dataset_recovery_pending(table) {
-        return Err(not_stored(
-            runtime_datafusion::error::unrecovered_ingest_log_message(&dataset),
-        ));
     }
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
