@@ -2742,6 +2742,29 @@ impl TieredIndex {
         changed
     }
 
+    /// Records that a reader can see the files of `live`, without counting a
+    /// reconcile against those it cannot see yet.
+    pub fn mark_seen(&self, live: &HashSet<&str>) {
+        let _swap = self.swap.lock();
+        let current = self.layers.load_full();
+        let mut seen = |file: &str, state: FileState| {
+            if matches!(state, FileState::Pending(_)) && live.contains(file) {
+                FileState::Seen
+            } else {
+                state
+            }
+        };
+        let (runs, runs_changed) = transition_runs(&current.runs, &mut seen);
+        let (paged, paged_changed) = transition_runs(&current.paged, &mut seen);
+        if runs_changed || paged_changed {
+            self.layers.store(Arc::new(Layers::new(
+                runs,
+                paged,
+                Arc::clone(&current.filter),
+            )));
+        }
+    }
+
     /// Bring the index in line with `live`, the complete set of files a
     /// reader can now see: a file seen live by an earlier call and missing
     /// from this one is retired (a refresh, compaction or promotion replaced

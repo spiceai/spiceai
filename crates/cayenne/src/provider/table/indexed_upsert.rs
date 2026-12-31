@@ -21,6 +21,7 @@ use super::{CayenneTableProvider, RawScanInput};
 use crate::provider::deletion_strategy::PositionDeletionVector;
 use crate::provider::inlined_cache::InlinedViewEntry;
 use crate::provider::lookup_index::{LookupIndexView, RUNTIME_INDEX_MAX_ROWS, file_name};
+use crate::provider::lookup_index_pages::PageLoadError;
 use crate::provider::on_conflict::PkDeletionSnapshot;
 use crate::provider::pk_index::{
     CachedPkIndex, CachedPkKeyset, PkDigestSet, RowLocation, pk_digest_bytes,
@@ -36,6 +37,7 @@ use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_table_providers::util::on_conflict::OnConflict;
 use futures::StreamExt;
 use hash_index::PrehashedBuildHasher;
+use key_index::tiered::LoadedPages;
 use object_store::{ObjectMeta, ObjectStore};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -438,44 +440,60 @@ impl IndexedUpsertValidation {
         (bytes <= self.batch_budget && reservation.try_grow(bytes).is_ok()).then_some(reservation)
     }
 
-    /// The incoming keys with a live stored row, for exact words: a key's
-    /// candidates are exactly its rows, so no stored value is read.
-    fn exact_keyset(&self, columns: &[ArrayRef], rows: &Rows) -> Result<CachedPkKeyset> {
-        let mut hits = vec![false; rows.num_rows()];
+    /// Marks in `hits` the incoming keys with a live stored row, for exact
+    /// words: a key's candidates are exactly its rows, so no stored value is
+    /// read. `columns` are the keys of `rows` from `first` on. `false` when
+    /// `pages` lacks some that the paged runs need, so a key not marked may have
+    /// one.
+    fn exact_hits(
+        &self,
+        columns: &[ArrayRef],
+        rows: &Rows,
+        first: usize,
+        pages: &LoadedPages,
+        hits: &mut [bool],
+    ) -> Result<bool> {
         // Integer tombstones are keyed by the value of a single `Int64` key.
         let integers = match columns {
             [column] => column.as_any().downcast_ref::<Int64Array>(),
             _ => None,
         };
         self.index()?
-            .upsert_candidates(self.shape, columns, |row, name, position| {
-                if !hits[row]
+            .upsert_candidates(self.shape, columns, pages, |row, name, position| {
+                if !hits[first + row]
                     && let Some(file) = self.files.get(name)
                 {
-                    hits[row] = self.live(
+                    hits[first + row] = self.live(
                         file,
                         position,
-                        rows.row(row).data(),
+                        rows.row(first + row).data(),
                         integers.map(|array| array.value(row)),
                     );
                 }
                 true
-            })?;
+            })
+    }
+
+    /// The keys of `rows` that [`Self::exact_hits`] marked, and those of rows
+    /// that are not indexed.
+    fn hit_keyset(&self, hits: Vec<bool>, rows: &Rows) -> CachedPkKeyset {
         let mut keyset = CachedPkKeyset::with_capacity(hits.iter().filter(|hit| **hit).count());
         for (row, hit) in hits.into_iter().enumerate() {
             if hit {
                 keyset.insert(rows.row(row).owned(), RowLocation::FileUnlocated);
             }
         }
-        Ok(keyset)
+        self.fold_unindexed_tiers(&mut keyset, rows);
+        keyset
     }
 
     /// The captured files' candidate addresses of hashed words, or `None` once
-    /// they pass the row bound or the budget: a partial set cannot prove a key
-    /// absent. CPU-bound, with no I/O.
+    /// they pass the row bound or the budget, or `pages` lacks some that the
+    /// paged runs need: a partial set cannot prove a key absent. CPU-bound, with no I/O.
     fn hashed_candidates(
         &self,
         columns: &[ArrayRef],
+        pages: &LoadedPages,
         reservation: &MemoryReservation,
         budget: usize,
     ) -> Result<Option<HashedCandidates>> {
@@ -483,7 +501,7 @@ impl IndexedUpsertValidation {
         let mut visited = 0;
         let complete =
             self.index()?
-                .upsert_candidates(self.shape, columns, |_, name, position| {
+                .upsert_candidates(self.shape, columns, pages, |_, name, position| {
                     if visited == RUNTIME_INDEX_MAX_ROWS {
                         return false;
                     }
@@ -704,6 +722,46 @@ impl IndexedUpsertValidation {
     }
 }
 
+/// Why the primary-key index did not answer an upsert's check.
+enum Unanswered {
+    Memory,
+    /// Pages of it could not be read, now or at all.
+    Unreadable,
+}
+
+/// The parts of a batch whose keys are looked up at once: halved while their
+/// pages do not fit, and doubled again as they do.
+struct Windows {
+    first: usize,
+    size: usize,
+    total: usize,
+}
+
+impl Windows {
+    fn of(total: usize) -> Self {
+        Self {
+            first: 0,
+            size: total,
+            total,
+        }
+    }
+
+    /// The first row of the next part and its rows.
+    fn next(&self) -> Option<(usize, usize)> {
+        let count = self.size.min(self.total - self.first);
+        (count > 0).then_some((self.first, count))
+    }
+
+    fn refused(&mut self) {
+        self.size = (self.size.min(self.total - self.first) / 2).max(1);
+    }
+
+    fn done(&mut self) {
+        self.first += self.size.min(self.total - self.first);
+        self.size = self.size.saturating_mul(2).min(self.total);
+    }
+}
+
 impl CayenneTableProvider {
     /// Enable indexed validation on a disabled developer comparison clone.
     #[doc(hidden)]
@@ -745,23 +803,31 @@ impl CayenneTableProvider {
         converter: Arc<RowConverter>,
         load_fallback: bool,
     ) -> Result<PreparedIndexedBatch> {
-        if let Some((keys, reservation)) = self
-            .indexed_upsert_keyset(&index, &batch, &converter)
-            .await?
-        {
-            self.indexed_upsert_batches.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(
-                "Dataset '{}': validated {} upsert keys through the primary-key index",
-                self.table_name(),
-                batch.num_rows()
-            );
-            return Ok(PreparedIndexedBatch::Indexed {
-                batch,
-                keys: CachedPkIndex::Exact(keys),
-                reservation,
-            });
+        let checked = self.indexed_upsert_keyset(&index, &batch, &converter);
+        let unanswered = match checked.await? {
+            Ok((keys, reservation)) => {
+                self.indexed_upsert_batches.fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(
+                    "Dataset '{}': validated {} upsert keys through the primary-key index",
+                    self.table_name(),
+                    batch.num_rows()
+                );
+                return Ok(PreparedIndexedBatch::Indexed {
+                    batch,
+                    keys: CachedPkIndex::Exact(keys),
+                    reservation,
+                });
+            }
+            Err(unanswered) => unanswered,
+        };
+        match unanswered {
+            Unanswered::Memory => {
+                self.indexed_validation_refused("batch over budget");
+            }
+            Unanswered::Unreadable => {
+                tracing::debug!(table = %self.table_name(), "Pages of the primary-key index could not be read, so a write was checked without it");
+            }
         }
-        self.indexed_validation_refused("batch over budget");
         let rebuilt = if load_fallback {
             Some(
                 self.load_pk_index_for_validation(&index.columns, &converter)
@@ -773,31 +839,38 @@ impl CayenneTableProvider {
         Ok(PreparedIndexedBatch::Declined { batch, rebuilt })
     }
 
-    /// The batch's keys that have a live stored row, or `None` when the probe
-    /// does not fit its budget and the ordinary validator must answer.
+    /// The batch's keys that have a live stored row, or why the ordinary
+    /// validator must answer instead.
     async fn indexed_upsert_keyset(
         &self,
         index: &Arc<IndexedUpsertValidation>,
         batch: &RecordBatch,
         converter: &Arc<RowConverter>,
-    ) -> Result<Option<(CachedPkKeyset, MemoryReservation)>> {
+    ) -> Result<std::result::Result<(CachedPkKeyset, MemoryReservation), Unanswered>> {
         let Some(reservation) = index.admit(batch, self) else {
-            return Ok(None);
+            return Ok(Err(Unanswered::Memory));
         };
         let columns: Vec<ArrayRef> = index
             .columns
             .iter()
             .map(|column| Arc::clone(batch.column(*column)))
             .collect();
+        if index.index()?.has_paged(index.shape) {
+            return Box::pin(self.paged_upsert_keyset(index, columns, converter, reservation))
+                .await;
+        }
         if index.exact {
             // Walking every key's postings is CPU work the size of the batch,
             // so it leaves the async workers, as the hashed enumeration does.
             let (index, converter) = (Arc::clone(index), Arc::clone(converter));
             return tokio::task::spawn_blocking(move || -> Result<_> {
                 let rows = converter.convert_columns(&columns)?;
-                let mut keyset = index.exact_keyset(&columns, &rows)?;
-                index.fold_unindexed_tiers(&mut keyset, &rows);
-                Ok(Some((keyset, reservation)))
+                let mut hits = vec![false; rows.num_rows()];
+                let none = LoadedPages::new();
+                let complete = index.exact_hits(&columns, &rows, 0, &none, &mut hits)?;
+                Ok(complete
+                    .then(|| (index.hit_keyset(hits, &rows), reservation))
+                    .ok_or(Unanswered::Memory))
             })
             .await
             .map_err(external)?;
@@ -811,23 +884,139 @@ impl CayenneTableProvider {
         let (candidates, reservation) = {
             let index = Arc::clone(index);
             tokio::task::spawn_blocking(move || {
-                let candidates = index.hashed_candidates(&columns, &reservation, budget);
+                let none = LoadedPages::new();
+                let candidates = index.hashed_candidates(&columns, &none, &reservation, budget);
                 (candidates, reservation)
             })
             .await
             .map_err(external)?
         };
         let Some(candidates) = candidates? else {
-            return Ok(None);
+            return Ok(Err(Unanswered::Memory));
         };
         let Some(mut keyset) = index
             .verify_candidates(candidates, &rows, converter, &reservation, self)
             .await?
         else {
-            return Ok(None);
+            return Ok(Err(Unanswered::Memory));
         };
         index.fold_unindexed_tiers(&mut keyset, &rows);
-        Ok(Some((keyset, reservation)))
+        Ok(Ok((keyset, reservation)))
+    }
+
+    /// [`Self::indexed_upsert_keyset`] when some of the index's runs are paged:
+    /// looks the batch's keys up in as many windows as it takes for the pages of
+    /// each to fit the budget. Declines when those of one key do not, or a page
+    /// cannot be read.
+    async fn paged_upsert_keyset(
+        &self,
+        index: &Arc<IndexedUpsertValidation>,
+        columns: Vec<ArrayRef>,
+        converter: &Arc<RowConverter>,
+        reservation: MemoryReservation,
+    ) -> Result<std::result::Result<(CachedPkKeyset, MemoryReservation), Unanswered>> {
+        let Some(lookup) = &self.lookup_index else {
+            return Ok(Err(Unanswered::Memory));
+        };
+        let (rows, columns) = {
+            let converter = Arc::clone(converter);
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                Ok((Arc::new(converter.convert_columns(&columns)?), columns))
+            })
+            .await
+            .map_err(external)??
+        };
+        let total = rows.num_rows();
+        let budget = index.batch_budget;
+        let mut reservation = reservation;
+        let mut hits = vec![false; if index.exact { total } else { 0 }];
+        let mut candidates = HashedCandidates::new();
+        let mut selected = 0_usize;
+        let mut windows = Windows::of(total);
+        while let Some((first, count)) = windows.next() {
+            let columns: Vec<ArrayRef> = (columns.iter())
+                .map(|column| column.slice(first, count))
+                .collect();
+            let (keys, columns) = {
+                let index = Arc::clone(index);
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let keys = index.index()?.upsert_keys(index.shape, &columns)?;
+                    Ok((keys, columns))
+                })
+                .await
+                .map_err(external)??
+            };
+            let Some(keys) = keys else {
+                // The ordinary validator reports a NULL key.
+                return Ok(Err(Unanswered::Memory));
+            };
+            let held = Arc::new(
+                MemoryConsumer::new("Cayenne indexed upsert pages")
+                    .register(&self.context.runtime_env().memory_pool),
+            );
+            let limit = budget.saturating_sub(reservation.size());
+            let pages = match lookup
+                .load_pages(index.index()?, index.shape, keys, &held, limit)
+                .await
+            {
+                Ok(pages) => pages,
+                Err(PageLoadError::Refused) if count > 1 => {
+                    windows.refused();
+                    continue;
+                }
+                Err(PageLoadError::Refused) => return Ok(Err(Unanswered::Memory)),
+                Err(_) => return Ok(Err(Unanswered::Unreadable)),
+            };
+            let looked_up = {
+                let (index, rows) = (Arc::clone(index), Arc::clone(&rows));
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    // Released with the pages, which go first.
+                    let _held = held;
+                    let pages = pages;
+                    let found = if index.exact {
+                        index
+                            .exact_hits(&columns, &rows, first, &pages, &mut hits)?
+                            .then(HashedCandidates::new)
+                    } else {
+                        index.hashed_candidates(&columns, &pages, &reservation, budget)?
+                    };
+                    Ok((found, hits, reservation))
+                })
+                .await
+                .map_err(external)??
+            };
+            let found;
+            (found, hits, reservation) = looked_up;
+            let Some(found) = found else {
+                return Ok(Err(Unanswered::Memory));
+            };
+            for (name, positions) in found {
+                let all = candidates.entry(name).or_default();
+                let before = all.len();
+                all.extend(positions);
+                selected += all.len() - before;
+            }
+            if selected > RUNTIME_INDEX_MAX_ROWS {
+                return Ok(Err(Unanswered::Memory));
+            }
+            windows.done();
+        }
+        if index.exact {
+            let index = Arc::clone(index);
+            return tokio::task::spawn_blocking(move || {
+                Ok((index.hit_keyset(hits, &rows), reservation))
+            })
+            .await
+            .map_err(external);
+        }
+        let Some(mut keyset) = index
+            .verify_candidates(candidates, &rows, converter, &reservation, self)
+            .await?
+        else {
+            return Ok(Err(Unanswered::Memory));
+        };
+        index.fold_unindexed_tiers(&mut keyset, &rows);
+        Ok(Ok((keyset, reservation)))
     }
 
     /// The pool bytes the kept inline digests hold beside their map.
@@ -1208,5 +1397,29 @@ impl CayenneTableProvider {
             store,
             _reservation: reservation,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Windows;
+
+    /// A shortage that passes does not leave the rest of a batch in small parts.
+    #[test]
+    fn the_parts_of_a_batch_grow_back() {
+        let mut windows = Windows::of(1000);
+        for _ in 0..20 {
+            windows.refused();
+        }
+        assert_eq!(windows.next(), Some((0, 1)));
+        let (mut rows, mut parts) = (0, 0);
+        while let Some((first, count)) = windows.next() {
+            assert_eq!(first, rows);
+            rows += count;
+            parts += 1;
+            windows.done();
+        }
+        assert_eq!((rows, parts), (1000, 10));
+        assert_eq!(Windows::of(0).next(), None);
     }
 }
