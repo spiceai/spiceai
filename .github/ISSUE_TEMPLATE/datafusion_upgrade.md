@@ -38,7 +38,6 @@ graph TD
 
     F[snowflake-rs] -.-> E
     G[delta-kernel-rs] -.-> E
-    H[duckdb-rs] -.-> E
     L[spark-connect-rs] -.-> E
 ```
 
@@ -56,7 +55,6 @@ Main Spice PR: _spiceai/spiceai#NNNN_
 | DataFusion Table Providers |     | `spiceai-X` ← `spiceai-X-patches`                 |        |
 | Iceberg Rust               |     | `spiceai-<iceberg>` ← `spiceai-<iceberg>-patches` |        |
 | Arrow RS                   |     | `spiceai-<arrow>` ← `spiceai-<arrow>-patches`     |        |
-| DuckDB RS                  |     | `spiceai-<arrow>` ← `spiceai-<arrow>-patches`     |        |
 | Delta Kernel RS            |     | `spiceai-<delta>` ← `spiceai-<delta>-patches`     |        |
 | Snowflake RS               |     | `spiceai-<arrow>` ← `spiceai-<arrow>-patches`     |        |
 | Spark Connect RS           |     | `spiceai-<arrow>` ← `spiceai-<arrow>-patches`     |        |
@@ -77,7 +75,7 @@ For all forked dependencies, we use a two-branch strategy. Both branches are cut
 | --- | --- | --- |
 | DataFusion major | `datafusion`, `datafusion-ballista`, `datafusion-federation`, `datafusion-table-providers`, `vortex` | `spiceai-55` |
 | Arrow major | `arrow-rs`, `snowflake-rs`, `spark-connect-rs`, `spice-rs` | `spiceai-59` |
-| The fork's own release | `delta-kernel-rs`, `duckdb-rs`, `sea-query` | `spiceai-0.28.0`, `spiceai-1.5.3`, … |
+| The fork's own release | `delta-kernel-rs`, `sea-query` | `spiceai-0.28.0`, … |
 
 Check the fork's `Cargo.toml` if unsure — a DataFusion-coupled crate keys on DataFusion even though its own version is unrelated (Vortex sits at `0.1.0` on `spiceai-54` → `spiceai-55`). Beware same-string collisions: `arrow-rs`'s `spiceai-55.x` branches are **Arrow 55**, nothing to do with DataFusion 55.
 
@@ -156,6 +154,7 @@ line and never ported is indistinguishable, later, from a patch that was never w
 
 ## Pre-upgrade Tasks
 
+- [ ] Audit the fork patch guards before touching any fork. In [`docs/dev/fork_patches.md`](https://github.com/spiceai/spiceai/blob/trunk/docs/dev/fork_patches.md), every Spice patch on each current fork line (`git log --oneline <upstream-base>..origin/spiceai-<X-1>`) has a row, and every row names a test in this repository that fails when the patch is lost, or says why it has none. Add the missing rows and tests first and run them on trunk, so a patch the merge drops fails a test instead of shipping.
 - [ ] Read the DataFusion [changelog](https://github.com/apache/datafusion/tree/main/dev/changelog) of the new version (open the target version's `branch-X` to see its changelog) to identify breaking changes and new features.
 - [ ] Read the DataFusion [blog](https://datafusion.apache.org/blog/) for the latest release.
 - [ ] Read the DataFusion [upgrade guides](https://datafusion.apache.org/library-user-guide/upgrading.html).
@@ -231,14 +230,11 @@ The following forked dependencies use DataFusion and/or Arrow and need to be upg
 
 If DataFusion upgraded Arrow, the following crates should be upgraded:
 
-> Note: an Arrow-only fork (e.g. `duckdb-rs`) may temporarily lag one Arrow major behind the main stack during a transition. This is acceptable **only** if that crate's Arrow types stay isolated behind a conversion boundary and never cross into the new-Arrow stack — confirm the isolation rather than forcing a same-day bump. Watch for the inverse trap too: a `[patch.crates-io] arrow = ...` rev that still resolves to the *old* Arrow major is inert for the new stack (crates.io wins) and only patches the lagging fork — bump the fork branch to the new major and re-point, or drop the patch.
+> Note: an Arrow-only fork may temporarily lag one Arrow major behind the main stack during a transition. This is acceptable **only** if that crate's Arrow types stay isolated behind a conversion boundary and never cross into the new-Arrow stack — confirm the isolation rather than forcing a same-day bump. Watch for the inverse trap too: a `[patch.crates-io] arrow = ...` rev that still resolves to the *old* Arrow major is inert for the new stack (crates.io wins) and only patches the lagging fork — bump the fork branch to the new major and re-point, or drop the patch.
 
 - [ ] **[arrow-rs](https://github.com/spiceai/arrow-rs)**: Core Arrow implementation.
   - Cut `spiceai-<arrow-major>` from the previous Arrow line (e.g. `spiceai-59` from `spiceai-58`), then `-patches`, and merge the upstream tag (e.g. `59.2.0`) in.
   - All arrow-* crates and parquet must use the same revision.
-
-- [ ] **[duckdb-rs](https://github.com/spiceai/duckdb-rs)**: DuckDB Rust bindings with Arrow support.
-  - Cut from the previous line and merge upstream in; update arrow dependencies to match the new version. Note this fork keys on its **own** DuckDB release (`spiceai-1.5.3`), not the Arrow major.
 
 - [ ] **[delta-kernel-rs](https://github.com/spiceai/delta-kernel-rs)**: Delta Lake kernel.
   - Cut `spiceai-<delta-version>` from the previous Delta line, then `-patches`, and merge the upstream tag in; update arrow dependencies to match the new version.
@@ -274,7 +270,6 @@ These forks may not require changes for every DataFusion upgrade but should be v
 - [ ] Update the `datafusion-table-providers` dependency to the new patched commit.
 - [ ] Update the `vortex-*` dependencies to the new revision (direct git deps, not patches).
 - [ ] Update `iceberg-*` dependencies to the new patched commit.
-- [ ] Update `duckdb` dependency to the new patched commit.
 - [ ] Update `delta_kernel` dependency to the new patched commit.
 - [ ] Run `make build` to ensure the entire project compiles without errors.
   - [ ] Address any compilation errors. Common issues include:

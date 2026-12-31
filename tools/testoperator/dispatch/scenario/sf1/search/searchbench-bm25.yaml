@@ -1,0 +1,32 @@
+# BM25 top-k search latency: the 21 `task=top_k` queries (Q33-Q53) of searchbench, run with
+# `testoperator run bench` and the scenario query file `search/searchbench_bm25.yaml`. Hippodrome
+# (`hippodrome.yaml`) leaves these queries out. They use the `text_search` table function, which
+# needs a full-text index, so each size has only the Tantivy arm and the native Cayenne arm. The
+# arms use the Hippodrome spicepods and data (`s3://benchmarks/searchbench/otel_logs_<size>/`).
+# 100m is in `searchbench-bm25-100m.yaml` and 1b in `searchbench-bm25-1b.yaml`.
+tests:
+  bench:
+    - spicepod_path: search/hippodrome/otel_logs_1m-full_text_search-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/searchbench_bm25.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_1m-full_text_search-cayenne[file]-object-native.yaml
+      query_set: scenario
+      scenario_query_file: search/searchbench_bm25.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_10m-full_text_search-cayenne[file].yaml
+      query_set: scenario
+      scenario_query_file: search/searchbench_bm25.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false
+    - spicepod_path: search/hippodrome/otel_logs_10m-full_text_search-cayenne[file]-object-native.yaml
+      query_set: scenario
+      scenario_query_file: search/searchbench_bm25.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 3600
+      validate_results: false

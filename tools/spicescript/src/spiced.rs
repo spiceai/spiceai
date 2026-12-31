@@ -397,6 +397,11 @@ impl Spiced {
         self.extra_args = args;
     }
 
+    /// The `SPICE_INSTANCE_ID` the process runs with, if the runner set one.
+    pub fn instance_id(&self) -> Option<&str> {
+        self.env.get("SPICE_INSTANCE_ID").map(String::as_str)
+    }
+
     /// The arguments `spiced` is given on every start.
     pub fn extra_args(&self) -> &[String] {
         &self.extra_args
@@ -638,15 +643,41 @@ impl Spiced {
         Ok(command)
     }
 
-    /// Stops this instance's container at once, if it runs in one.
-    async fn kill_container(&self) {
-        if let Some(run) = &self.container {
-            let _ = Command::new("docker")
-                .args(["kill", &run.name])
-                .output()
-                .await;
+    /// Stops this instance's container at once, if it runs in one. A container
+    /// `docker kill` did not stop, such as one a failed unpause left frozen, is
+    /// force-removed, whatever `--keep` says: the script asked for it to die.
+    /// It stays tracked, so teardown retries, until it is gone.
+    async fn kill_container(&self) -> Result<()> {
+        let Some(run) = &self.container else {
+            return Ok(());
+        };
+        let killed = Command::new("docker")
+            .args(["kill", &run.name])
+            .output()
+            .await
+            .is_ok_and(|output| output.status.success());
+        if killed {
             crate::cleanup::untrack_container(&run.name);
+            return Ok(());
         }
+        let removed = Command::new("docker")
+            .args(["rm", "-f", "-v", &run.name])
+            .output()
+            .await
+            .with_context(|| format!("Failed to run `docker rm -f {}`", run.name))?;
+        let stderr = String::from_utf8_lossy(&removed.stderr).to_lowercase();
+        // A `--rm` container that already exited is gone, or going, which is
+        // the goal.
+        ensure!(
+            removed.status.success()
+                || stderr.contains("no such container")
+                || stderr.contains("already in progress"),
+            "could not kill or remove container {}: {}",
+            run.name,
+            stderr.trim()
+        );
+        crate::cleanup::untrack_container(&run.name);
+        Ok(())
     }
 
     /// Waits until a scheduler has at least `count` executors ready to take work
@@ -769,7 +800,18 @@ impl Spiced {
     /// therefore waits for its `Retry-After` and scrapes again, for up to
     /// [`METRICS_THROTTLE_WAIT`]; any other failure status is an error.
     pub async fn metrics(&self) -> Result<String> {
-        let url = format!("{}://127.0.0.1:{}/metrics", self.scheme(), self.metrics);
+        self.scrape("/metrics").await
+    }
+
+    /// A scheduler's `/metrics?scope=cluster`: its own series and each
+    /// executor's, every one labelled with the node's `node_id` (its
+    /// `SPICE_INSTANCE_ID`) and `node_role`.
+    pub async fn cluster_metrics(&self) -> Result<String> {
+        self.scrape("/metrics?scope=cluster").await
+    }
+
+    async fn scrape(&self, path: &str) -> Result<String> {
+        let url = format!("{}://127.0.0.1:{}{path}", self.scheme(), self.metrics);
         let deadline = tokio::time::Instant::now() + METRICS_THROTTLE_WAIT;
         loop {
             let response = self.http_client.get(&url).send().await?;
@@ -979,8 +1021,11 @@ impl Spiced {
         };
         self.child = None;
         self.flight_client = None;
-        self.kill_container().await;
-        outcome
+        let removed = self.kill_container().await;
+        if let (Err(_), Err(e)) = (&outcome, &removed) {
+            eprintln!("{e:#}");
+        }
+        outcome.and(removed)
     }
 
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
@@ -997,10 +1042,10 @@ impl Spiced {
                 nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP)?;
             }
         }
-        self.kill_container().await;
+        let removed = self.kill_container().await;
         child.kill().await?;
         self.flight_client = None;
-        Ok(())
+        removed
     }
 
     /// Freezes `spiced` where it is, as a long pause in the process would:
@@ -1008,17 +1053,23 @@ impl Spiced {
     /// connections and leases but answers nothing until [`Self::resume`].
     pub async fn pause(&mut self) -> Result<()> {
         ensure!(!self.paused, "spiced is already paused");
-        // Recorded first: a `docker pause` that reports an error may still have
-        // paused the container, which must run again to stop gracefully.
+        let pid = if self.container.is_some() {
+            None
+        } else {
+            Some(
+                self.child
+                    .as_ref()
+                    .and_then(Child::id)
+                    .context("spiced is not running")?,
+            )
+        };
+        // Marked paused before freezing it: a `docker pause` that fails or is
+        // cancelled may still have frozen the container, and teardown resumes
+        // only what is marked paused.
         self.paused = true;
         if let Some(run) = &self.container {
             docker_pause(&run.name, "pause").await?;
-        } else {
-            let pid = self
-                .child
-                .as_ref()
-                .and_then(Child::id)
-                .context("spiced is not running")?;
+        } else if let Some(pid) = pid {
             nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP)?;
         }
         Ok(())
@@ -1046,6 +1097,16 @@ impl Spiced {
             }
             self.paused = false;
         }
+    }
+
+    /// Whether [`Self::pause`] froze it and nothing resumed it since.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Whether this `spiced` was started and not killed or stopped since.
+    pub fn has_process(&self) -> bool {
+        self.child.is_some()
     }
 
     async fn flight(&mut self) -> Result<&FlightClient> {

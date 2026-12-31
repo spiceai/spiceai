@@ -20,7 +20,7 @@ limitations under the License.
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use crate::reap::PID_FILE;
@@ -66,7 +66,13 @@ pub(super) fn describe(action: &Action) -> String {
             lock.path
         ),
         Action::ResumeSpiced => "resume-spiced".into(),
-        Action::KillExecutor(n) => format!("kill-executor {n}"),
+        Action::KillExecutor(t) => format!("kill-executor {}", target_label(t)),
+        Action::PauseExecutor(t) => format!("pause-executor {}", target_label(t)),
+        Action::ResumeExecutors => "resume-executors".into(),
+        Action::WaitWriter { dataset, not, .. } => match not {
+            Some(r) => format!("wait-writer {dataset}, not {r}"),
+            None => format!("wait-writer {dataset}"),
+        },
         Action::StartExecutors => "start-executors".into(),
         Action::AddExecutor => "add-executor".into(),
         Action::EditSpicepod(_) => "edit-spicepod".into(),
@@ -532,14 +538,56 @@ async fn run_step(
             ));
         }
         Action::ResumeSpiced => instance.spiced.resume().await?,
-        Action::KillExecutor(n) => {
-            let count = instance.executors.len();
-            instance
-                .executors
-                .get_mut(*n)
-                .ok_or_else(|| anyhow!("no executor {n}; this instance has {count}"))?
-                .kill(false)
-                .await?;
+        Action::KillExecutor(t) => {
+            let n = super::executors::resolve(instance, &t.executor).await?;
+            instance.executors[n].kill(false).await?;
+            name_executor(instance, t, n);
+            return Ok(format!(
+                " executor {n} ({:.1}s)",
+                started.elapsed().as_secs_f64()
+            ));
+        }
+        Action::PauseExecutor(t) => {
+            let n = super::executors::resolve(instance, &t.executor).await?;
+            instance.executors[n]
+                .pause()
+                .await
+                .with_context(|| format!("executor {n}"))?;
+            name_executor(instance, t, n);
+            return Ok(format!(
+                " executor {n} ({:.1}s)",
+                started.elapsed().as_secs_f64()
+            ));
+        }
+        Action::ResumeExecutors => {
+            let paused: Vec<usize> = (0..instance.executors.len())
+                .filter(|&n| instance.executors[n].is_paused())
+                .collect();
+            ensure!(!paused.is_empty(), "no executor is paused");
+            // Every paused executor gets its resume, even after one fails.
+            let mut failed = Vec::new();
+            for &n in &paused {
+                if let Err(e) = instance.executors[n].resume().await {
+                    failed.push(format!("executor {n}: {e:#}"));
+                }
+            }
+            ensure!(failed.is_empty(), "{}", failed.join("; "));
+            return Ok(format!(
+                " executors {paused:?} ({:.1}s)",
+                started.elapsed().as_secs_f64()
+            ));
+        }
+        Action::WaitWriter {
+            dataset,
+            not,
+            timeout,
+        } => {
+            let n =
+                super::executors::wait_writer(instance, dataset, not.as_ref(), *timeout).await?;
+            return Ok(format!(
+                " executor {n} ({:.1}s)",
+                started.elapsed().as_secs_f64()
+            ));
         }
         Action::StartExecutors => start_executors(instance, ready_default, false).await?,
         Action::AddExecutor => {
@@ -1012,6 +1060,10 @@ async fn run_step(
         Action::MarkMetrics(id) => {
             let text = instance.spiced.metrics().await?;
             instance.metric_marks.insert(id.clone(), text);
+            if !instance.executors.is_empty() {
+                let text = instance.spiced.cluster_metrics().await?;
+                instance.metric_marks.insert(cluster_mark(id), text);
+            }
         }
         Action::MarkFiles { id, matching } => {
             let mut marks = mark_files(&instance.spiced.dir)?;
@@ -1260,6 +1312,27 @@ fn flat_series(samples: &[u64]) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// An executor step's target as its label shows it.
+fn target_label(t: &crate::script::ExecutorTarget) -> String {
+    match &t.name {
+        Some(name) => format!("{} as '{name}'", t.executor),
+        None => t.executor.to_string(),
+    }
+}
+
+/// Records the name a step's `as:` gives the executor it acted on.
+fn name_executor(instance: &mut Instance, t: &crate::script::ExecutorTarget, n: usize) {
+    if let Some(name) = &t.name {
+        instance.named_executors.insert(name.clone(), n);
+    }
+}
+
+/// The key of a mark's `/metrics?scope=cluster` scrape, taken beside the
+/// plain one on an instance with executors.
+pub(super) fn cluster_mark(id: &str) -> String {
+    format!("{id}\u{0}cluster")
 }
 
 #[cfg(test)]
