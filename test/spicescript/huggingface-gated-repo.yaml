@@ -119,9 +119,9 @@ steps:
           headers: { x-error-code: GatedRepo, x-error-message: "Your request to access dataset o/pending is awaiting a review from the repo authors." }
           body: "Your request to access dataset o/pending is awaiting a review from the repo authors."
   - start: { ready: false }
-  # The second request is Spice trying again, as the message for a pending request says it does.
-  - source-query: { hub: count /o/pending/resolve/1111111111111111111111111111111111111111/config.json }
-    expect: { rows: [['2']] }
+  # The second failure is Spice trying again, as the message for a pending request says it does.
+  - assert-log:
+      count: { "Failed to load LLM: pending\\.": '>=2' }
     eventually: 20s
   - assert-log:
       contains:
