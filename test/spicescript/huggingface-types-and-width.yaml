@@ -313,6 +313,26 @@ steps:
   - explain: SELECT * FROM types_parquet
     only: [cayenne]
     contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM types_csv
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM types_tsv
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM types_jsonl
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM wide_parquet
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM wide_csv
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - explain: SELECT * FROM wide_jsonl
+    only: [cayenne]
+    contains: [CayenneAccelerationExec]
+  - query: SELECT arrow_typeof(c_list[1]) AS item, arrow_typeof(c_struct['A']) AS a, arrow_typeof(c_struct['b']) AS b FROM types_parquet WHERE "Id" = 1
+    expect: { rows: [[Int32, Int32, Utf8]] }
   - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_csv ORDER BY "Id"
     oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
     comparison: exact
