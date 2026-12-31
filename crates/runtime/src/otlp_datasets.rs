@@ -1235,7 +1235,9 @@ impl SignalStore {
     ///
     /// # Errors
     ///
-    /// `UNAVAILABLE`, which exporters retry, when a dataset did not store the export.
+    /// `UNAVAILABLE`, which exporters retry, when a dataset did not store the export, and
+    /// `UNIMPLEMENTED`, which they do not, when this node cannot write a dataset at all (a
+    /// cluster scheduler, which holds no acceleration data).
     pub(crate) async fn store(
         &self,
         targets: &[StoreTarget],
@@ -1335,11 +1337,24 @@ impl SignalStore {
                     .datafusion
                     .write_data(table, target.schema(), projected, UpdateType::Append)
                     .await
-                    .map_err(|e| AppendFailure::Here(e.to_string())),
+                    .map_err(AppendFailure::from),
             };
             if let Err(failure) = written {
                 let dataset = table.to_quoted_string();
                 match failure {
+                    // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
+                    AppendFailure::Unsupported(reason) => {
+                        warn_once!(
+                            self.once_tracer,
+                            "{}",
+                            format!(
+                                "OpenTelemetry {name} dataset '{dataset}' cannot store exports: {reason}"
+                            )
+                        );
+                        return Err(Status::unimplemented(format!(
+                            "The OpenTelemetry {name} dataset '{dataset}' cannot store this export: {reason}"
+                        )));
+                    }
                     AppendFailure::Here(cause) => tracing::warn!(
                         "Failed to write OpenTelemetry {name} to dataset '{dataset}', so the export was refused and the exporter will retry it. Cause: {cause}"
                     ),

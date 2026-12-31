@@ -86,13 +86,14 @@ use runtime_datafusion::refresh_sql;
 use runtime_datafusion::schema_provider::ensure_schema_exists;
 use runtime_datafusion::session_config::get_df_default_config;
 use runtime_datafusion_index::analyzer::{
-    IndexTableScanExtensionPlanner, IndexTableScanOptimizerRule,
+    DeferredIndexes, IndexTableScanExtensionPlanner, IndexTableScanOptimizerRule,
 };
 use runtime_metrics::acceleration as metrics;
 use runtime_metrics::telemetry::track_bytes_processed;
 use runtime_object_store::registry::default_runtime_env;
 use runtime_request_context::{AsyncMarker, RequestContext};
 use runtime_status as status;
+use runtime_table_partition::provider::PartitionTableProvider;
 use snafu::{OptionExt, ResultExt};
 use spice_table::{LayerWalk, SpiceTable};
 use spicepod::metric::Metrics;
@@ -194,6 +195,9 @@ pub(crate) fn collect_indexes_from_provider(
 ) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
     let mut seen = std::collections::HashSet::new();
     spice_table::nodes(root.as_ref(), LayerWalk::Read)
+        // A localpod dataset can read its parent's rows. Only the parent
+        // may open a write window or change its own index.
+        .take_while(|table| table.layer_as::<super::AcceleratedTable>().is_none())
         .flat_map(SpiceTable::indexes)
         .filter(|index| seen.insert(Arc::as_ptr(index).cast::<()>()))
         .map(Arc::clone)
@@ -543,10 +547,14 @@ impl RefreshTaskBuilder {
 
     #[must_use]
     pub fn build(self) -> RefreshTask {
-        self.build_with_refresh_write(Arc::default())
+        self.build_with_refresh_write(Arc::default(), None)
     }
 
-    pub(super) fn build_with_refresh_write(self, refresh_write: Arc<Mutex<()>>) -> RefreshTask {
+    pub(super) fn build_with_refresh_write(
+        self,
+        refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+        initial_copy: Option<std::sync::Weak<InitialCopy>>,
+    ) -> RefreshTask {
         let semaphore = self
             .semaphore
             .unwrap_or_else(|| Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)));
@@ -622,6 +630,7 @@ impl RefreshTaskBuilder {
             leaves_out_source_text_bound: AtomicBool::new(false),
             session_state,
             refresh_write,
+            initial_copy,
         }
     }
 }
@@ -663,6 +672,24 @@ impl DatasetMetricLabels {
     /// no string copy.
     pub(crate) fn tagged(&self, key: &'static str, value: &'static str) -> [KeyValue; 2] {
         [self.dataset_only[0].clone(), KeyValue::new(key, value)]
+    }
+}
+
+/// A localpod copy reads its parent once. Keep that snapshot current until
+/// its completion handler has checkpointed it and joined the parent's sink.
+pub(super) struct InitialCopy {
+    parent_writes: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    snapshot: std::sync::OnceLock<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl InitialCopy {
+    pub(super) fn new(
+        parent_writes: &Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    ) -> Self {
+        Self {
+            parent_writes: Arc::clone(parent_writes),
+            snapshot: std::sync::OnceLock::new(),
+        }
     }
 }
 
@@ -735,7 +762,8 @@ pub struct RefreshTask {
     session_state: Arc<SessionState>,
     /// A replacement must see the previous save before choosing its append window.
     /// Lock order is subscriber fence, `refresh_write`, sink, accelerator write lock.
-    refresh_write: Arc<Mutex<()>>,
+    refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    initial_copy: Option<std::sync::Weak<InitialCopy>>,
 }
 
 impl std::fmt::Debug for RefreshTask {
@@ -929,8 +957,27 @@ impl RefreshTask {
             // Limit parallel refreshes via a semaphore. The permit covers one attempt, so a
             // refresh waiting out a retry backoff does not hold back other datasets.
             let _permit = self.semaphore.acquire().await;
+            // Take the slot first: the parent may need the last slot to save.
+            // A failed attempt releases the parent before retry backoff. Only
+            // the successful attempt hands its snapshot to the completion loop.
+            let snapshot = match self
+                .initial_copy
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                Some(copy) => {
+                    let guard = Arc::clone(&copy.parent_writes).shared_owned().await;
+                    Some((copy, guard))
+                }
+                None => None,
+            };
             match self.run_once(&refresh).await {
-                Ok(outcome) => Ok(outcome),
+                Ok(outcome) => {
+                    if let Some((copy, guard)) = snapshot {
+                        copy.snapshot.get_or_init(|| guard);
+                    }
+                    Ok(outcome)
+                }
                 Err(retry_err) => {
                     self.leave_out_source_text_bound(&refresh);
                     if !self.runtime_status.is_shutdown()
@@ -1118,16 +1165,13 @@ impl RefreshTask {
                     Ok(pinned) => {
                         let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
                         append_cursor_to_save = pinned.map(|read| read.cursor);
-                        match self
-                            .get_full_or_incremental_append_update_from(refresh, None, source)
-                            .await
-                        {
-                            Ok(update) if refresh.versions_by_time.is_some() => {
-                                self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
-                                    .await
-                            }
-                            other => other,
-                        }
+                        self.get_full_or_incremental_append_update_from(
+                            refresh,
+                            None,
+                            source,
+                            StoredRowsFrom::None,
+                        )
+                        .await
                     }
                     Err(e) => Err(e),
                 }
@@ -1640,8 +1684,13 @@ impl RefreshTask {
             time,
             partition: PartitionMark::Unbounded,
         });
-        self.get_full_or_incremental_append_update_from(refresh, mark, None)
-            .await
+        self.get_full_or_incremental_append_update_from(
+            refresh,
+            mark,
+            None,
+            StoredRowsFrom::from_mark(overwrite_timestamp_in_nano),
+        )
+        .await
     }
 
     /// [`Self::get_full_or_incremental_append_update`] reading from `source` instead of
@@ -1652,6 +1701,7 @@ impl RefreshTask {
         refresh: &Refresh,
         mark: Option<AppendMark>,
         source: Option<Arc<dyn TableProvider>>,
+        stored_from: StoredRowsFrom,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset_name = self.dataset_name.clone();
         let filter_converter = self.get_filter_converter(refresh);
@@ -1710,7 +1760,7 @@ impl RefreshTask {
             Some(source) => source,
             None => self.source_provider().await,
         };
-        self.get_data_update(filters, &refresh, update_type, source)
+        self.get_data_update(filters, &refresh, update_type, source, stored_from)
             .await
     }
 
@@ -1852,18 +1902,14 @@ impl RefreshTask {
                 // saved, since the next refresh could not tell a crash apart.
                 let replaying = saved.write_may_have_landed()
                     || self.save_pending_cursor(store, &read.cursor).await.is_err();
-                let update = self
-                    .get_data_update(vec![], refresh, UpdateType::Append, read.provider)
-                    .await?;
                 let from = read
                     .seed
                     .map_or(StoredRowsFrom::All, StoredRowsFrom::from_seed);
-                let update = if self.keeps_newest(refresh) {
-                    // Keep-newest compares every incoming row with its key's stored
-                    // version, which drops a replayed row or an overwrite's copy of a
-                    // stored row as a re-read.
-                    self.select_latest_by_time(refresh, update, from).await?
-                } else if replaying {
+                let update = self
+                    .get_data_update(vec![], refresh, UpdateType::Append, read.provider, from)
+                    .await?;
+                // Version selection already drops a replay of a stored row.
+                let update = if replaying && !self.keeps_newest(refresh) {
                     self.except_existing_records_from(refresh, update, from)
                         .await?
                 } else {
@@ -2059,30 +2105,17 @@ impl RefreshTask {
                     other => other,
                 };
 
-                match self
-                    .get_full_or_incremental_append_update_from(refresh, mark, source)
-                    .await
-                {
-                    // Ordering versions by time replaces the exact-row dedupe: it is
-                    // seeded with the stored keys and times from the same window start.
-                    // A refresh that keeps the last arrival still needs the dedupe, or
-                    // every append re-adds its whole overlap window.
+                let data = self
+                    .get_full_or_incremental_append_update_from(refresh, mark, source, stored_from)
+                    .await?;
+                // Version selection already compares against the stored rows.
+                // Last-arrival refreshes still need exact-row deduplication
+                // against the very same mark the source filter used (#12492).
+                if self.keeps_newest(refresh) {
                     Ok(data)
-                        if refresh.versions_by_time.is_some()
-                            && self.version_ordering(refresh).is_some() =>
-                    {
-                        self.select_latest_by_time(refresh, data, stored_from).await
-                    }
-                    // Reuse `timestamp`: the dedupe must compare against the same mark the
-                    // source filter just used, not a freshly read one (#12492).
-                    Ok(data) => match self
-                        .except_existing_records_from(refresh, data, stored_from)
+                } else {
+                    self.except_existing_records_from(refresh, data, stored_from)
                         .await
-                    {
-                        Ok(data) => Ok(data),
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
                 }
             }
             Err(e) => {
@@ -2100,16 +2133,21 @@ impl RefreshTask {
     /// switching the dataset to the last arrival.
     fn version_ordering(&self, refresh: &Refresh) -> Option<(Vec<String>, String)> {
         let time_column = refresh.time_column.clone()?;
-        let accelerator_schema = self.accelerator.schema();
-        let key_columns = self
-            .accelerator
-            .constraints()
-            .map_or_else(Vec::new, |constraints| {
-                data_accelerator_api::get_primary_keys_from_constraints(
-                    constraints,
-                    &accelerator_schema,
-                )
-            });
+        // A table stored in child tables enforces its key in each partition.
+        // Read the stored key even before the first partition exists, without
+        // advertising a global uniqueness constraint to the query planner.
+        let partitioned = spice_table::find_concrete::<PartitionTableProvider>(
+            self.accelerator.as_ref(),
+            LayerWalk::Write,
+        );
+        let key_columns = if let Some(partitioned) = partitioned {
+            partitioned.creator().primary_key().to_vec()
+        } else {
+            data_accelerator_api::get_primary_keys_from_constraints(
+                self.accelerator.constraints()?,
+                &self.accelerator.schema(),
+            )
+        };
         // A table without a primary key keeps every row, and one whose key holds the
         // time column gives every version a key of its own.
         if key_columns.is_empty() || key_columns.contains(&time_column) {
@@ -2129,6 +2167,8 @@ impl RefreshTask {
         refresh: &Refresh,
         update: StreamingDataUpdate,
         stored_from: StoredRowsFrom,
+        (key_columns, time_column): (Vec<String>, String),
+        deferred: Option<Arc<DeferredIndexes>>,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset = self.dataset_name.to_string();
         let not_applied = |error: &DataFusionError| {
@@ -2137,11 +2177,7 @@ impl RefreshTask {
                     .unwrap_or_else(|| error.to_string()),
             })
         };
-        let Some((key_columns, time_column)) = self.version_ordering(refresh) else {
-            return Ok(update);
-        };
         let accelerator_schema = self.accelerator.schema();
-        let dedup = refresh.versions_by_time.unwrap_or_default();
         // Synchronized copies read the rows the accelerator kept.
         // The accelerator orders a key's copies by version only against the copies one
         // write holds: a write that replaces the table, or an append it takes as a first
@@ -2149,7 +2185,10 @@ impl RefreshTask {
         // one, and it confirms that again as it writes, refusing the append otherwise.
         // An append with no high-water mark reads the whole source, so into an empty
         // acceleration it is such a load.
-        if dedup.versions_resolved_after_write
+        if deferred.is_none()
+            && refresh
+                .versions_by_time
+                .is_some_and(|v| v.versions_resolved_after_write)
             && stored_from == StoredRowsFrom::None
             && match update.update_type {
                 UpdateType::Overwrite => true,
@@ -2175,14 +2214,35 @@ impl RefreshTask {
             );
             return Ok(update.with_row_versions(Some(row_versions)));
         }
+        // An append can find the table empty while planning and race a
+        // concurrent write. When the accelerator is not checking emptiness
+        // itself, seed even an unbounded first read under the write lock.
+        let stored_from = match (stored_from, &update.update_type) {
+            (StoredRowsFrom::None, UpdateType::Append) => StoredRowsFrom::All,
+            _ => stored_from,
+        };
+        // Distinct source keys can become identical at the sink, for
+        // example nanosecond times in a table storing microseconds.
+        let comparison = self.comparison_schema(&update.data.schema(), &accelerator_schema, &[]);
         let mut selector = latest_by_time::LatestByTime::try_new(
             &dataset,
-            &update.data.schema(),
+            &comparison,
             key_columns.clone(),
             time_column.clone(),
             refresh.time_format,
         )
-        .map_err(|e| not_applied(&e))?;
+        .map_err(|e| not_applied(&e))?
+        .with_replay_indexes(
+            deferred.and_then(|indexes| indexes.for_replay(&update.data.schema())),
+        );
+        if let Some(table) = spice_table::find_concrete::<PartitionTableProvider>(
+            self.accelerator.as_ref(),
+            LayerWalk::Write,
+        ) {
+            selector = selector
+                .with_partitions(table.partition_by())
+                .map_err(|e| not_applied(&e))?;
+        }
         if let Some(runtime_env) = &self.query_runtime_env {
             selector = selector.with_runtime_env(Arc::clone(runtime_env));
         }
@@ -2775,14 +2835,57 @@ impl RefreshTask {
         }
     }
 
+    /// Keep the index write in the sink's write window, but after version
+    /// selection. Otherwise a rejected row can replace a stored row's search
+    /// terms (#18536). Indexes computing columns still run during the scan.
+    async fn get_data_update(
+        &self,
+        filters: Vec<Expr>,
+        refresh: &Refresh,
+        update_type: UpdateType,
+        source: Arc<dyn TableProvider>,
+        stored_from: StoredRowsFrom,
+    ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
+        let Some(ordering) = refresh
+            .versions_by_time
+            .and_then(|_| self.version_ordering(refresh))
+        else {
+            return self
+                .read_update(filters, refresh, update_type, source, None)
+                .await;
+        };
+
+        // A pinned read can be a bare provider. Use the dataset's indexes,
+        // which receive the sink's lifecycle hooks even on a pinned read.
+        let mut indexes = indexes_from_federated(&self.federated);
+        indexes.retain(|index| {
+            search::index::as_search_index(index).is_some()
+                && search::index::derived_columns_from_vector_index(index).is_none()
+        });
+        let deferred = (!indexes.is_empty()).then(|| Arc::new(DeferredIndexes(indexes)));
+        let update = self
+            .read_update(filters, refresh, update_type, source, deferred.clone())
+            .await?;
+        // Resolving conflicts inside the accelerator would send the losing
+        // versions to the external index on full and first loads.
+        let mut selected = self
+            .select_latest_by_time(refresh, update, stored_from, ordering, deferred.clone())
+            .await?;
+        if let Some(deferred) = deferred {
+            selected.data = deferred.index_selected(selected.data);
+        }
+        Ok(selected)
+    }
+
     /// Reads the rows of one refresh from `federated_provider`, registered under the
     /// dataset's name so its `refresh_sql` resolves against it, written as `update_type`.
-    async fn get_data_update(
+    async fn read_update(
         &self,
         mut filters: Vec<Expr>,
         refresh: &Refresh,
         update_type: UpdateType,
         federated_provider: Arc<dyn TableProvider>,
+        deferred: Option<Arc<DeferredIndexes>>,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset_name = self.dataset_name.clone();
 
@@ -2863,7 +2966,7 @@ impl RefreshTask {
                         io_runtime,
                     )
                     .await;
-                    mark_refresh_update_type(&ctx, &update_type_for_runtime);
+                    configure_refresh_scan(&ctx, &update_type_for_runtime, deferred);
 
                     let data = get_data(
                         &mut ctx,
@@ -2900,7 +3003,7 @@ impl RefreshTask {
             self.io_runtime.clone(),
         )
         .await;
-        mark_refresh_update_type(&ctx, &update_type);
+        configure_refresh_scan(&ctx, &update_type, deferred);
 
         let get_data_result = get_data(
             &mut ctx,
@@ -3103,6 +3206,47 @@ impl RefreshTask {
         ctx
     }
 
+    /// Compare the incoming columns using only storage rewrites the engine
+    /// declares and the existing table actually applies. The sink still gets
+    /// the original batches for schema checks and reporting.
+    fn comparison_schema(
+        &self,
+        output_schema: &Schema,
+        accelerator_schema: &Schema,
+        computed_columns: &[String],
+    ) -> SchemaRef {
+        let filter_fields: Vec<std::sync::Arc<arrow::datatypes::Field>> = output_schema
+            .fields()
+            .iter()
+            .filter(|field| !computed_columns.contains(field.name()))
+            .map(|field| {
+                if let Some((_, acc_field)) = accelerator_schema.fields().find(field.name()) {
+                    if field.data_type() == acc_field.data_type() {
+                        Arc::clone(field)
+                    } else if !self.engine_type_rewrites.is_empty()
+                        && rewrite_data_type(field.data_type(), self.engine_type_rewrites)
+                            == *acc_field.data_type()
+                    {
+                        Arc::new(
+                            field
+                                .as_ref()
+                                .clone()
+                                .with_data_type(acc_field.data_type().clone()),
+                        )
+                    } else {
+                        Arc::clone(field)
+                    }
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect();
+        Arc::new(arrow::datatypes::Schema::new_with_metadata(
+            filter_fields,
+            output_schema.metadata().clone(),
+        ))
+    }
+
     /// Drops the incoming rows that match a stored row selected by `stored_from`.
     async fn except_existing_records_from(
         &self,
@@ -3138,37 +3282,11 @@ impl RefreshTask {
         // rows remains an error in `dedup_predicates`, rather than silently treating an actual
         // source schema change as compatible.
         let output_schema = update.data.schema();
-        let accelerator_schema = self.accelerator.schema();
-        let filter_fields: Vec<std::sync::Arc<arrow::datatypes::Field>> = output_schema
-            .fields()
-            .iter()
-            .filter(|field| !computed_columns.contains(field.name()))
-            .map(|field| {
-                if let Some((_, acc_field)) = accelerator_schema.fields().find(field.name()) {
-                    if field.data_type() == acc_field.data_type() {
-                        Arc::clone(field)
-                    } else if !self.engine_type_rewrites.is_empty()
-                        && rewrite_data_type(field.data_type(), self.engine_type_rewrites)
-                            == *acc_field.data_type()
-                    {
-                        Arc::new(
-                            field
-                                .as_ref()
-                                .clone()
-                                .with_data_type(acc_field.data_type().clone()),
-                        )
-                    } else {
-                        Arc::clone(field)
-                    }
-                } else {
-                    Arc::clone(field)
-                }
-            })
-            .collect();
-        let filter_schema = Arc::new(arrow::datatypes::Schema::new_with_metadata(
-            filter_fields,
-            output_schema.metadata().clone(),
-        ));
+        let filter_schema = self.comparison_schema(
+            &output_schema,
+            &self.accelerator.schema(),
+            &computed_columns,
+        );
         let update_type = update.update_type.clone();
 
         // The dedup subtracts the accelerator's overlap window from the source's as a
@@ -3865,11 +3983,19 @@ impl RefreshTask {
 /// files yet is an empty append rather than an error. A full refresh keeps the default
 /// marking, under which an empty listing fails the scan instead of replacing the
 /// accelerated data with nothing.
-fn mark_refresh_update_type(ctx: &SessionContext, update_type: &UpdateType) {
+fn configure_refresh_scan(
+    ctx: &SessionContext,
+    update_type: &UpdateType,
+    deferred: Option<Arc<DeferredIndexes>>,
+) {
+    let state = ctx.state_ref();
+    let mut state = state.write();
+    let config = state.config_mut();
     if *update_type == UpdateType::Append {
-        data_components::file_schema_drift::mark_appending_acceleration_refresh(
-            ctx.state_ref().write().config_mut(),
-        );
+        data_components::file_schema_drift::mark_appending_acceleration_refresh(config);
+    }
+    if let Some(indexes) = deferred {
+        config.set_extension(indexes);
     }
 }
 
@@ -5900,7 +6026,7 @@ mod tests {
                 Handle::current(),
             )
             .await;
-            mark_refresh_update_type(&ctx, &update_type);
+            configure_refresh_scan(&ctx, &update_type, None);
             let state = ctx.state();
             assert!(is_acceleration_refresh(&state), "{update_type:?}");
             assert_eq!(

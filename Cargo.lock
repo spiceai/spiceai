@@ -7285,6 +7285,7 @@ dependencies = [
  "datafusion-proto",
  "flight_client",
  "futures",
+ "indexmap 2.15.0",
  "insta",
  "itertools 0.14.0",
  "object_store",

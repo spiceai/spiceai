@@ -201,6 +201,10 @@ impl MetricsService for Service {
             }
             // Before any write, per-metric ones included, so the retry stores each point once.
             StoreOutcome::NotReady(message) => return Err(Status::unavailable(message.clone())),
+            // Exporters do not retry `UNIMPLEMENTED`.
+            StoreOutcome::Unsupported(message) => {
+                return Err(Status::unimplemented(message.clone()));
+            }
             StoreOutcome::NotConfigured | StoreOutcome::Stored | StoreOutcome::Failed => {}
         }
         let stored_in_metrics_store = store_outcome == StoreOutcome::Stored;
@@ -309,6 +313,8 @@ enum StoreOutcome {
     Failed,
     /// The export is too large to store, so it is rejected without being retried.
     Rejected(String),
+    /// A table cannot take writes on this node, and a retry cannot change that.
+    Unsupported(String),
     /// A store dataset has not loaded yet, so nothing was written and the export is refused
     /// as retryable, with this message.
     NotReady(String),
@@ -459,7 +465,7 @@ impl Service {
                         .datafusion
                         .write_data(table, batch.schema(), vec![batch], UpdateType::Append)
                         .await
-                        .map_err(|e| AppendFailure::Here(e.to_string())),
+                        .map_err(AppendFailure::from),
                 };
                 match written {
                     Ok(()) => {}
@@ -468,6 +474,19 @@ impl Service {
                             "Failed to store OpenTelemetry metrics in metrics store dataset '{table}' through the instance that writes it, so the export was refused and the exporter will retry it. Cause: {cause}"
                         );
                         failed = true;
+                    }
+                    // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
+                    Err(AppendFailure::Unsupported(reason)) => {
+                        warn_once!(
+                            self.once_tracer,
+                            "{}",
+                            format!(
+                                "OpenTelemetry metrics store dataset '{table}' cannot store exports: {reason}"
+                            )
+                        );
+                        return StoreOutcome::Unsupported(format!(
+                            "The OpenTelemetry metrics store dataset '{table}' cannot store this export: {reason}"
+                        ));
                     }
                     Err(AppendFailure::Here(e)) => {
                         tracing::warn!(

@@ -790,6 +790,27 @@ pub(crate) enum AppendFailure {
     Here(String),
     /// Another instance writes the dataset ([`append_elsewhere`]).
     Elsewhere(String),
+    /// This instance never takes the write, so a retry here cannot succeed
+    /// ([`crate::datafusion::scheduler_refusal_reason`]).
+    Unsupported(String),
+}
+
+impl From<crate::datafusion::Error> for AppendFailure {
+    fn from(error: crate::datafusion::Error) -> Self {
+        match crate::datafusion::scheduler_refusal_reason(&error) {
+            Some(reason) => Self::Unsupported(reason.to_string()),
+            None => Self::Here(error.to_string()),
+        }
+    }
+}
+
+impl From<runtime_query_engine::query_engine::Error> for AppendFailure {
+    fn from(error: runtime_query_engine::query_engine::Error) -> Self {
+        match crate::datafusion::scheduler_write_refusal(&error) {
+            Some(reason) => Self::Unsupported(reason.to_string()),
+            None => Self::Here(error.to_string()),
+        }
+    }
 }
 
 /// Append `batches`, in `schema`, to `table` while it stores `signal`,
@@ -830,7 +851,7 @@ pub(crate) async fn append(
             {
                 tokio::time::sleep(WRITER_POLL).await;
             }
-            Err(error) => return Err(AppendFailure::Here(error.to_string())),
+            Err(error) => return Err(error.into()),
         }
     }
 }

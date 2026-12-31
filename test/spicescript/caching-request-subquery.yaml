@@ -1,0 +1,309 @@
+name: caching-request-subquery
+duration: 4s
+description: >
+  A caching table over an HTTP API answers a statement whose request filter
+  includes a subquery with the same requests and rows as its literal
+  equivalent (#18478).
+
+sources:
+  api: { kind: mock-http }
+  other: { kind: mock-http }
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: caching-request-subquery
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: [one:rw]
+  datasets:
+    - from: ${sources.api.url}/v1
+      name: cached
+      params: &api { file_format: json, allowed_request_paths: '/*', request_query_filters: enabled, request_body_filters: enabled, max_retries: '0' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 1h } }
+    - from: ${sources.api.url}/v1
+      name: zero_ttl
+      params: *api
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 0s } }
+    - from: ${sources.api.url}/v1
+      name: limited
+      params: { file_format: json, allowed_request_paths: '/*', request_query_filters: enabled, max_request_partitions: '1', max_retries: '0' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 0s } }
+    - from: ${sources.api.url}/v1
+      name: sibling
+      params: *api
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 1h } }
+    - from: ${sources.other.url}/v1
+      name: independent
+      params: *api
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 1h } }
+    - from: postgres:public.choices
+      name: choices
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne }
+    - from: postgres:public.wanted
+      name: wanted
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne }
+
+defaults:
+  api-key: one
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE wanted (q text NOT NULL);
+        INSERT INTO wanted VALUES ('q=2');
+        CREATE TABLE choices (id int, q text);
+        INSERT INTO choices VALUES (1, 'q=1'), (2, 'q=2'), (3, 'q=2'), (4, NULL);
+  - source-exec:
+      api:
+        - "{ path: /v1/a, method: GET, headers: { content-type: application/json }, body: '[{\"from\": \"get\"}]' }"
+        - "{ path: /v1/a, method: POST, headers: { content-type: application/json }, body: '[{\"from\": \"post\"}]' }"
+        - "{ path: /v1/b, headers: { content-type: application/json }, body: '[{\"rank\": 1}, {\"rank\": 2}]' }"
+        - "{ path: /v1/c, headers: { content-type: application/json }, body: '[{\"rank\": 1}]' }"
+        - "{ path: /v1/c, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 2}]' }"
+        - "{ path: /v1/multi, headers: { content-type: application/json }, body: '[{\"rank\": 99}]' }"
+        - "{ path: /v1/multi, query: q=1, headers: { content-type: application/json }, body: '[{\"rank\": 1}]' }"
+        - "{ path: /v1/multi, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 2}]' }"
+        - "{ path: /v1/none, headers: { content-type: application/json }, body: '[{\"rank\": 99}]' }"
+        - "{ path: /v1, method: GET, headers: { content-type: application/json }, body: '[{\"rank\": 5}]' }"
+        - "{ path: /v1/pick, query: q=1, headers: { content-type: application/json }, body: '[{\"rank\": 1}]' }"
+        - "{ path: /v1/pick, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 2}]' }"
+        - "{ path: /v1/limited, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 2}]' }"
+        - "{ path: /v1/shared, delay-ms: 250, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 2}]' }"
+  - source-exec:
+      other:
+        - "{ path: /v1/shared, delay-ms: 250, query: q=2, headers: { content-type: application/json }, body: '[{\"rank\": 99}]' }"
+  - start: {}
+  - query: SELECT q FROM wanted
+    expect: { rows: [['q=2']] }
+    eventually: 30s
+
+  # 1. The EXISTS is false, so both ask for the empty body, which is a POST.
+  - query: SELECT content FROM cached WHERE request_path = '/a' AND request_body = ''
+    expect: { rows: [['{"from":"post"}']] }
+  - query: SELECT content FROM cached WHERE request_path = '/a' AND (request_body = '' OR EXISTS (SELECT 1 FROM wanted WHERE q = 'none'))
+    expect: { rows: [['{"from":"post"}']] }
+
+  # 2. The EXISTS is false, so both ask for /b.
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/b'
+    expect: { rows: [['{"rank":1}'], ['{"rank":2}']] }
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/b' OR EXISTS (SELECT 1 FROM wanted WHERE q = 'none')
+    expect: { rows: [['{"rank":1}'], ['{"rank":2}']] }
+
+  # 3. The subquery holds the one value q=2.
+  - query: SELECT content FROM cached WHERE request_path = '/c' AND request_query IN (SELECT q FROM wanted)
+    expect: { rows: [['{"rank":2}']] }
+  - query: SELECT content FROM cached WHERE request_path = '/c' AND request_query = 'q=2'
+    expect: { rows: [['{"rank":2}']] }
+
+  - explain: SELECT content FROM cached WHERE request_path = '/c' AND request_query IN (SELECT q FROM wanted)
+    analyze: true
+    contains: [CachingRequestExec]
+
+  - source-query: { api: log /v1/a }
+    expect: { rows: [[POST, /v1/a, ''], [POST, /v1/a, '']] }
+  - source-query: { api: log /v1/b }
+    expect: { rows: [[GET, /v1/b, ''], [GET, /v1/b, '']] }
+  - source-query: { api: log /v1/c }
+    expect: { rows: [[GET, '/v1/c?q=2', '']] }
+
+  # OR TRUE must list the stored entry without fetching /none.
+  - query: SELECT content FROM cached
+    expect: { rows: [['{"rank":2}']] }
+    eventually: 30s
+  - query: SELECT content FROM cached WHERE request_path = '/none' OR EXISTS (SELECT 1 FROM wanted)
+    expect: { rows: [['{"rank":2}']] }
+  - query: SELECT id, q FROM choices ORDER BY id
+    expect: { rows: [['1', 'q=1'], ['2', 'q=2'], ['3', 'q=2'], ['4', null]] }
+    eventually: 30s
+
+  # NULLs and duplicates must not become extra requests. Pin the path and
+  # the query together, including through a table alias.
+  - query: SELECT c.request_query, c.content FROM cached AS c WHERE c.request_path = '/multi' AND c.request_query IN (SELECT q FROM choices) ORDER BY c.request_query
+    expect: &both { rows: [['q=1', '{"rank":1}'], ['q=2', '{"rank":2}']] }
+  - source-query: { api: count /v1/multi }
+    expect: { rows: [['2']] }
+  - query: SELECT request_query, content FROM zero_ttl WHERE request_path = '/multi' AND request_query IN ('q=1', 'q=2') ORDER BY request_query
+    expect: *both
+  - source-query: { api: count /v1/multi }
+    expect: { rows: [['4']] }
+
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/none' AND request_query IN (SELECT q FROM choices WHERE id = 4)
+    expect-empty: true
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/none' AND request_query IN (SELECT q FROM choices WHERE id < 0)
+    expect-empty: true
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/none' AND request_query = (SELECT q FROM choices WHERE id < 0)
+    expect-empty: true
+  - source-query: { api: count /v1/none }
+    expect: { rows: [['0']] }
+
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/multi' AND request_query = (SELECT q FROM choices WHERE id = 2)
+    expect: { rows: [['{"rank":2}']] }
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/multi' AND request_query = (SELECT q FROM choices WHERE id IN (1,2))
+    expect-error: Scalar subquery returned more than one row
+  - source-query: { api: count /v1/multi }
+    expect: { rows: [['5']] }
+  # OR TRUE eliminates the path constraint. An unfiltered zero-TTL
+  # scan lists an empty cache and makes no request.
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/none' OR EXISTS (SELECT 1 FROM choices WHERE id = 4)
+    expect-empty: true
+  - source-query: { api: count /v1/none }
+    expect: { rows: [['0']] }
+  - query: SELECT content FROM cached WHERE request_path = '/a' AND (request_body = '' OR EXISTS (SELECT 1 FROM wanted))
+    expect: { rows: [['{"from":"get"}']] }
+  - source-query: { api: log /v1/a }
+    expect: { rows: [[POST, /v1/a, ''], [POST, /v1/a, ''], [GET, /v1/a, '']] }
+  # Use separate partitions for different parameter values and combine
+  # the result with an independent EXISTS condition.
+  - query: |
+      SELECT request_query, content FROM zero_ttl
+      WHERE (request_path = '/multi' OR EXISTS (SELECT 1 FROM choices WHERE id = 5))
+        AND request_query IN (
+          SELECT q FROM choices WHERE id = 1
+          UNION ALL
+          SELECT q FROM choices WHERE id > 1
+        )
+      ORDER BY request_query
+    expect: *both
+  - source-query: { api: count /v1/multi }
+    expect: { rows: [['7']] }
+  - query: SELECT content FROM cached WHERE request_path = '/none' AND request_query IN (SELECT q FROM choices WHERE choices.q = cached.request_query)
+    expect-error: Cannot determine the HTTP request
+  - source-query: { api: count /v1/none }
+    expect: { rows: [['0']] }
+  # Choose the method after the outer and inner filters have been combined.
+  - query: SELECT content FROM (SELECT * FROM zero_ttl WHERE request_path IN (SELECT '/a' FROM wanted)) s WHERE request_body = ''
+    expect: { rows: [['{"from":"post"}']] }
+  - query: SELECT content FROM zero_ttl WHERE request_path = '/a' AND (request_body = '' OR EXISTS (SELECT CAST(q AS BIGINT) FROM wanted))
+    expect: { rows: [['{"from":"get"}']] }
+  - source-query: { api: log /v1/a }
+    expect: { rows: [[POST, /v1/a, ''], [POST, /v1/a, ''], [GET, /v1/a, ''], [POST, /v1/a, ''], [GET, /v1/a, '']] }
+  - query: SELECT content FROM zero_ttl WHERE (request_path = '/none' OR EXISTS (SELECT 1 FROM wanted)) AND content LIKE '%rank%'
+    expect: { rows: [['{"rank":5}']] }
+  - source-query: { api: count /v1/none }
+    expect: { rows: [['0']] }
+
+  # A prepared lookup binds a different path for each execution.
+  - query: PREPARE req(VARCHAR) AS SELECT content FROM zero_ttl WHERE request_path = $1 AND request_query IN (SELECT q FROM wanted)
+    flight-session: one
+    expect: { rows: [] }
+    expect-empty: true
+  - query: EXECUTE req('/c')
+    flight-session: one
+    expect: { rows: [['{"rank":2}']] }
+  - query: EXECUTE req('/multi')
+    flight-session: one
+    expect: { rows: [['{"rank":2}']] }
+  - source-query: { api: log /v1/c }
+    expect: { rows: [[GET, '/v1/c?q=2', ''], [GET, '/v1/c?q=2', '']] }
+
+  - source-query: { api: count /v1/multi }
+    expect: { rows: [['8']] }
+
+  # Bind the same prepared plan to two different sets of query parameters.
+  - query: PREPARE pick(INT) AS SELECT content FROM zero_ttl WHERE request_path = '/pick' AND request_query IN (SELECT q FROM choices WHERE id = $1)
+    flight-session: one
+    expect: { rows: [] }
+    expect-empty: true
+  - query: EXECUTE pick(1)
+    flight-session: one
+    expect: { rows: [['{"rank":1}']] }
+  - query: EXECUTE pick(2)
+    flight-session: one
+    expect: { rows: [['{"rank":2}']] }
+  - source-query: { api: log /v1/pick }
+    expect: { rows: [[GET, '/v1/pick?q=1', ''], [GET, '/v1/pick?q=2', '']] }
+
+  # Response subqueries retain their outer scope. A constant condition
+  # discards the unused scalar source before its cardinality is checked.
+  - query: SELECT s.code FROM (SELECT response_status AS code FROM zero_ttl WHERE request_path='/b') s WHERE EXISTS (SELECT 1 FROM choices c WHERE c.id + 199 = s.code)
+    expect: { rows: [['200'], ['200']] }
+  - query: SELECT content FROM zero_ttl WHERE request_path='/b' AND (TRUE OR request_query = (SELECT q FROM choices))
+    expect: { rows: [['{"rank":1}'], ['{"rank":2}']] }
+  - query: SELECT content FROM zero_ttl WHERE request_path='/none' AND (FALSE AND request_query = (SELECT q FROM choices))
+    expect-empty: true
+  - query: SELECT content FROM zero_ttl WHERE request_path='/none' AND request_query IN (SELECT NULL)
+    expect-empty: true
+  - source-query: { api: count /v1/none }
+    expect: { rows: [['0']] }
+
+  # Resolve an aliased request before classifying its IN filter. Keep the
+  # correlated response filter in scope and distinguish its two outcomes.
+  - query: SELECT content FROM (SELECT request_path, request_query AS k, content FROM zero_ttl) s WHERE request_path='/multi' AND k IN (SELECT q FROM wanted)
+    expect: { rows: [['{"rank":2}']] }
+  - query: SELECT s.c FROM (SELECT request_path, content AS c FROM zero_ttl) s WHERE s.request_path IN (SELECT '/b' FROM wanted) AND EXISTS (SELECT 1 FROM choices x WHERE '{"rank":' || CAST(x.id AS VARCHAR) || '}' = s.c AND x.id = 2)
+    expect: { rows: [['{"rank":2}']] }
+  - query: SELECT s.c FROM (SELECT request_path, content AS c FROM zero_ttl) s WHERE s.request_path IN (SELECT '/b' FROM wanted) AND EXISTS (SELECT 1 FROM choices x WHERE '{"rank":' || CAST(x.id AS VARCHAR) || '}' = s.c AND x.id = 3)
+    expect-empty: true
+  - source-query: { api: count /v1/multi }
+    expect: { rows: [['9']] }
+  - explain: SELECT content FROM (SELECT request_path, request_query AS k, content FROM zero_ttl) s WHERE request_path='/multi' AND k IN (SELECT q FROM wanted)
+    analyze: true
+    contains: [CachingRequestExec]
+
+  - query: SELECT content FROM (SELECT request_path AS p, request_query AS k, content FROM zero_ttl) s WHERE p IN (SELECT '/none' FROM wanted) AND k IN (SELECT q FROM choices WHERE q = s.k)
+    expect-error: Cannot determine the HTTP request
+  - query: SELECT content FROM (SELECT request_path, request_query AS k, TRUE AS skip_it, content FROM zero_ttl) s WHERE request_path = '/b' AND (skip_it OR k = (SELECT q FROM choices))
+    expect: { rows: [['{"rank":1}'], ['{"rank":2}']] }
+  - query: PREPARE nullkey(VARCHAR) AS SELECT content FROM (SELECT request_path, request_query AS k, content FROM zero_ttl) s WHERE request_path = $1 AND k IN (SELECT NULL)
+    flight-session: one
+    expect: { rows: [] }
+    expect-empty: true
+  - query: EXECUTE nullkey('/none')
+    flight-session: one
+    expect-empty: true
+  - source-query: { api: count /v1/none }
+    expect: { rows: [['0']] }
+
+  # References used only by a response correlation do not select the URL.
+  - query: SELECT s.c FROM (SELECT request_path AS p, content AS c FROM zero_ttl) s WHERE p='/b' AND EXISTS (SELECT 1 FROM choices x WHERE x.q=s.p)
+    expect-empty: true
+  - query: SELECT s.c FROM (SELECT request_path AS p, content AS c FROM zero_ttl) s WHERE p='/b' AND EXISTS (SELECT 1 FROM choices x WHERE x.q='q=2' AND s.p='/b') ORDER BY s.c
+    expect: { rows: [['{"rank":1}'], ['{"rank":2}']] }
+
+  - query: SELECT x.id FROM choices x WHERE EXISTS (SELECT 1 FROM (SELECT response_status AS code FROM zero_ttl WHERE request_path='/b') s WHERE s.code=x.id+199)
+    expect: { rows: [['1']] }
+  - query: SELECT s.c FROM (SELECT TRUE AS skip_it, request_query AS k, content AS c FROM zero_ttl WHERE request_path='/b') s WHERE s.skip_it OR EXISTS (SELECT 1 FROM choices x WHERE x.q=s.k) ORDER BY s.c
+    expect: { rows: [['{"rank":1}'], ['{"rank":2}']] }
+
+  # Only the origin's distinct normalized requests count against its limit.
+  - query: SELECT content FROM limited WHERE request_path = '/limited' AND request_query IN ('q=2','?q=2')
+    expect: { rows: [['{"rank":2}']] }
+  - query: SELECT content FROM limited WHERE request_path = '/limited' AND request_query IN (SELECT q FROM wanted UNION ALL SELECT '?q=2')
+    expect: { rows: [['{"rank":2}']] }
+  - http:
+      path: /v1/sql
+      method: POST
+      headers: { content-type: text/plain }
+      body: SELECT content FROM limited WHERE request_path = '/limited' AND request_query IN ('q=1','q=2')
+    expect: &err
+      status: 400
+      json:
+        - { pointer: /error, matches: 'its request filters combine into 2 requests, more than the 1 allowed' }
+  - http:
+      path: /v1/sql
+      method: POST
+      headers: { content-type: text/plain }
+      body: SELECT content FROM limited WHERE request_path = '/limited' AND request_query IN (SELECT q FROM choices)
+    expect: *err
+  - source-query: { api: log /v1/limited }
+    expect: { rows: [[GET, '/v1/limited?q=2', ''], [GET, '/v1/limited?q=2', '']] }
+
+  # Two tables share an origin and the third differs only by origin.
+  # Concurrent reads of the same entry share one fetch within each table.
+  - load:
+      queries:
+        - { sql: "SELECT content FROM cached WHERE request_path = '/shared' AND request_query IN (SELECT q FROM wanted)", expect: { rows: [['{"rank":2}']] } }
+        - { sql: "SELECT content FROM sibling WHERE request_path = '/shared' AND request_query IN (SELECT q FROM wanted)", expect: { rows: [['{"rank":2}']] } }
+        - { sql: "SELECT content FROM independent WHERE request_path = '/shared' AND request_query IN (SELECT q FROM wanted)", expect: { rows: [['{"rank":99}']] } }
+      clients: 12
+      count: 48
+  - source-query: { api: log /v1/shared }
+    expect: { rows: [[GET, '/v1/shared?q=2', ''], [GET, '/v1/shared?q=2', '']] }
+  - source-query: { other: log /v1/shared }
+    expect: { rows: [[GET, '/v1/shared?q=2', '']] }
