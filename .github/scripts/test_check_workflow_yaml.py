@@ -588,6 +588,57 @@ class CheckCiRoleJobsTest(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("step `Download` downloads from the CI object store", problems[0])
 
+    def test_full_roles_verify_the_spiceio_destination_without_a_nonexistent_output_gate(self):
+        steps = CHOOSE + ASSUME.format(role=CHOSEN) + (
+            "      - uses: $/.github/actions/download-spiceio\n"
+            "        id: download\n"
+            "        with:\n          destination: ./x.tar.zst\n"
+        )
+        verify = (
+            "      - uses: $/.github/actions/verify-attestation\n"
+            "        if: steps.ci-role.outputs.full == 'true'\n"
+            "        with:\n          file: ./x.tar.zst\n"
+        )
+        self.assertEqual(self.problems(steps + verify), [])
+        mutable = (steps + verify).replace("./x.tar.zst", "${{ env.TARGET }}")
+        self.assertEqual(len(self.problems(mutable)), 1)
+        for invalid in (
+            verify.replace("./x.tar.zst", "./other.tar.zst"),
+            verify.replace("'true'", "'true' && steps.download.outputs.path != ''"),
+            verify + "        continue-on-error: true\n",
+            verify + "      - if: always()\n        run: tar -xf ./x.tar.zst\n",
+        ):
+            with self.subTest(verify=invalid):
+                self.assertEqual(len(self.problems(steps + invalid)), 1)
+
+    def test_full_roles_require_success_for_independent_steps_after_a_spiceio_download(self):
+        steps = CHOOSE + ASSUME.format(role=CHOSEN) + (
+            "      - uses: $/.github/actions/download-spiceio\n"
+            "        with:\n          destination: ./x.tar.zst\n"
+            "      - uses: $/.github/actions/verify-attestation\n"
+            "        id: verify\n"
+            "        with:\n          file: ./x.tar.zst\n"
+            "      - id: ready\n        run: test -s ./x.tar.zst\n"
+        )
+        for condition in ("!cancelled() && steps.verify.outcome == 'success'",
+                          "!cancelled() && steps.ready.outcome == 'success'", "success() && always()"):
+            consumer = "      - if: ${{ " + condition + " }}\n        run: tar -xf x.tar.zst\n"
+            self.assertEqual(self.problems(steps + consumer), [], condition)
+        cleanup = "      - if: always()\n        run: kill ${{ steps.setup-spiceio.outputs.pid }} || true\n"
+        self.assertEqual(len(self.problems(steps + cleanup)), 1)
+        explicit = cleanup.replace("        run:", "        shell: /bin/bash --noprofile --norc -p -e {0}\n        run:")
+        self.assertEqual(self.problems(steps + explicit), [])
+        for consumer in (
+            "if: always()\n        run: tar -xf x.tar.zst",
+            "if: always()\n        shell: bash ./x {0}\n        run: kill ${{ steps.setup-spiceio.outputs.pid }} || true",
+            "if: always()\n        run: ./indirect-consumer",
+            "if: always()\n        uses: ./consume\n        with:\n          file: ./x.tar.zst",
+            "if: steps.ready.outcome == 'success' || always()\n        run: tar -xf ./x.tar.zst",
+            "if: always() && steps.ci-role.outcome == 'success'\n        run: tar -xf ./x.tar.zst",
+        ):
+            with self.subTest(consumer=consumer):
+                self.assertEqual(len(self.problems(steps + "      - " + consumer + "\n")), 1)
+
     def test_spiced_and_verify_steps_follow_the_role_steps_output(self):
         steps = CHOOSE + ASSUME.format(role=CHOSEN)
         spiced = f"      - name: Setup spiced\n        uses: {check_workflow_yaml.SETUP_SPICED}\n"
@@ -1007,6 +1058,31 @@ class CheckStoreDownloadsWithAWriteTokenTest(unittest.TestCase):
                 kept = self.DOC.replace("    runs-on: ubuntu-24.04\n", f"    if: {condition}\n    runs-on: ubuntu-24.04\n")
                 self.assertNotEqual(kept, self.DOC)
                 self.assertEqual(len(self.problems(text=kept)), expected)
+
+    def test_the_spiceio_action_requires_the_same_verification_as_a_store_copy(self):
+        for uses in ("$/.github/actions/download-spiceio", "./.github/actions/download-spiceio",
+                     "./.github/actions/download-spiceio/",
+                     "SpiceAI/SpiceAI/.github/actions/download-spiceio@trunk",
+                     "spiceai/spiceai/.github/actions/download-spiceio@trunk"):
+            with self.subTest(uses=uses):
+                action = (
+                    f"uses: {uses}\n"
+                    "        with:\n"
+                    "          endpoint: http://127.0.0.1:8333\n"
+                    "          source: s3://build/test_binaries/x.tar.zst\n"
+                    "          destination: ./x.tar.zst"
+                )
+                text = re.sub(r"run: bash .github/scripts/mc_cp[^\n]*", action, self.DOC)
+                self.assertIn(action, text)
+                self.assertEqual(len(self.problems(text=text)), 1)
+                self.assertEqual(self.problems(text=text, verify=self.verify()), [])
+                gate = "github.ref == 'refs/heads/trunk' && steps.download.outputs.path != ''"
+                self.assertEqual(len(self.problems(text=text, download_if="        id: download\n",
+                                                   verify=self.verify(gate))), 1)
+                consumer = "      - if: always()\n        uses: ./consume\n"
+                self.assertEqual(len(self.problems(text=text + consumer, verify=self.verify())), 1)
+                wrong = text.replace("destination: ./x.tar.zst", "destination: ./other.tar.zst")
+                self.assertEqual(len(self.problems(text=wrong, verify=self.verify())), 1)
 
     def test_a_step_that_names_a_store_key_counts_as_a_download(self):
         download = 'bash .github/scripts/mc_cp.sh "spice-minio/build/test_binaries/${CI_STORE_PREFIX?}x.tar.zst" ./x.tar.zst'
@@ -2879,6 +2955,146 @@ class CheckHashedPythonInstallsTest(unittest.TestCase):
 
 
 class RepositoryTest(unittest.TestCase):
+    def test_merge_queue_builds_testoperator_once_on_macos(self):
+        """The E2E smoke binary also checks that all testoperator features link."""
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        pr = yaml.safe_load((workflows / "pr.yml").read_text())
+        e2e = yaml.safe_load((workflows / "e2e_test_ci.yml").read_text())
+        # PyYAML reads the unquoted "on" key as True.
+        self.assertEqual(pr[True]["merge_group"], e2e[True]["merge_group"])
+        mac = e2e["jobs"]["build_macos"]
+        self.assertEqual(mac["if"], "${{ needs.check_changes.outputs.relevant_changes == 'true' }}")
+        self.assertFalse(mac.get("continue-on-error"))
+        self.assertIn("build_macos", e2e["jobs"]["e2e-gate"]["needs"])
+
+        def builds(job):
+            return [
+                (step, shlex.split(line))
+                for step in job["steps"]
+                for line in step.get("run", "").splitlines()
+                if line.strip().startswith("cargo build ") and "testoperator" in line
+            ]
+
+        [(manual, dev_command)] = builds(pr["jobs"]["build-test"])
+        self.assertEqual(dev_command, ["cargo", "build", "-p", "testoperator", "--all-features", "--locked"])
+        self.assertEqual(
+            manual["if"],
+            "${{ github.event_name == 'workflow_dispatch' && needs.check_changes.outputs.relevant_changes == 'true' }}",
+        )
+        [(build, command)] = builds(mac)
+        self.assertNotIn("if", build)
+        self.assertFalse(build.get("continue-on-error"))
+        self.assertEqual(
+            command, ["cargo", "build", "--locked", "--release", "-p", "testoperator", "--all-features"]
+        )
+
+    def test_queue_transfer_requires_the_build_jobs_digest(self):
+        import gzip
+        import hashlib
+
+        transfer = Path(__file__).resolve().parents[1] / "actions/queue-binaries/transfer.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = b"queue runtime"
+            digest = hashlib.sha256(data).hexdigest()
+            prefix = "untrusted/42/refs/heads/gh-readonly-queue/trunk/pr-1/"
+            obj = root / "artifacts" / prefix / "e2e/123/macOS" / digest / "spiced.gz"
+            obj.parent.mkdir(parents=True)
+            obj.write_bytes(gzip.compress(data))
+
+            # Emulate the S3 endpoint in a local tree. Only an unsigned copy
+            # from the exact run key can deliver the bytes to the digest check.
+            aws = root / "aws"
+            aws.write_text("""#!/bin/bash
+set -eu
+[[ "$AWS_RETRY_MODE" == standard && "$AWS_MAX_ATTEMPTS" == 4 ]] || exit 1
+[[ -z "${AWS_PROFILE:-}${AWS_ACCESS_KEY_ID:-}${AWS_SECRET_ACCESS_KEY:-}${AWS_SESSION_TOKEN:-}" ]] || exit 1
+[[ "$AWS_CONFIG_FILE" == /dev/null && "$AWS_SHARED_CREDENTIALS_FILE" == /dev/null ]] || exit 1
+[[ "$1" == s3 && "$2" == cp && "$3" == "s3://$EXPECTED_KEY" ]] || exit 1
+[[ "$5" == --endpoint-url && "$6" == "$ENDPOINT" && "$7" == --no-sign-request ]] || exit 1
+cp "$EXPECTED_KEY" "$4"
+""")
+            aws.chmod(0o700)
+
+            def fetch(**overrides):
+                env = dict(os.environ, RUNNER_OS="macOS", GITHUB_EVENT_NAME="merge_group", GITHUB_RUN_ID="123",
+                           CI_STORE_PREFIX=prefix, ENDPOINT="http://127.0.0.1:8333", GITHUB_ACTION_PATH=str(transfer.parent),
+                           AWS_CLI=str(aws), EXPECTED_KEY=str(obj.relative_to(root)),
+                           AWS_PROFILE="other", AWS_ACCESS_KEY_ID="other", AWS_SECRET_ACCESS_KEY="other",
+                           AWS_SESSION_TOKEN="other",
+                           RUNNER_TEMP=tmp, BINARIES="spiced", OPERATION="get", SPICED_SHA=digest)
+                return subprocess.run(["/bin/bash", str(transfer)], cwd=root, env={**env, **overrides},
+                                      text=True, capture_output=True, timeout=15)
+
+            for override in ({"GITHUB_EVENT_NAME": "push"}, {"CI_STORE_PREFIX": ""},
+                             {"OPERATION": "unknown"}, {"ENDPOINT": ""}, {"SPICED_SHA": ""},
+                             {"ENDPOINT": "http://127.0.0.1:8333@remote"}):
+                result = fetch(**override)
+                self.assertNotEqual(result.returncode, 0, override)
+                self.assertIn("::error::", result.stdout)
+                self.assertFalse((root / "build/spiced").exists())
+            result = fetch()
+            self.assertEqual((result.returncode, (root / "build/spiced").read_bytes()), (0, data))
+            result = fetch(AWS_CLI="/usr/bin/false")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual((root / "build/spiced").read_bytes(), data)
+            obj.write_bytes(gzip.compress(b"replacement"))
+            result = fetch()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SHA-256 mismatch for spiced", result.stdout)
+            self.assertEqual((root / "build/spiced").read_bytes(), data)
+
+    def test_merge_queue_binary_handoffs(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        jobs = yaml.safe_load((workflows / "e2e_test_ci.yml").read_text())["jobs"]
+        live = yaml.safe_load((workflows / "integration_github.yml").read_text())["jobs"]
+        for job in jobs.values():
+            for step in job.get("steps", []):
+                if step.get("uses") == "$/.github/actions/build-spiced":
+                    self.assertEqual(step["with"]["upload_artifact"], "${{ github.event_name != 'merge_group' }}")
+                if step.get("uses", "").startswith("actions/upload-artifact@"):
+                    self.assertIn("github.event_name != 'merge_group'", step.get("if", ""), step["name"])
+
+        def transfers(job):
+            return [s for s in job["steps"] if s.get("uses") == "$/.github/actions/queue-binaries"]
+
+        for build in ("linux", "linux_cli"):
+            self.assertNotIn("id-token", jobs["build_" + build].get("permissions", {}))
+            queue = jobs["queue_" + build]
+            self.assertEqual(queue["permissions"], {"contents": "read", "id-token": "write"})
+            self.assertIn("github.event_name == 'merge_group'", queue["if"])
+            self.assertEqual(queue["needs"], "check_changes")
+            self.assertIn("queue_" + build, jobs["e2e-gate"]["needs"])
+            self.assertEqual(queue["steps"], jobs["build_" + build]["steps"])
+            [publish] = transfers(queue)
+            self.assertEqual(publish["with"]["operation"], "put")
+            self.assertIn("github.event_name == 'merge_group'", publish["if"])
+        for name in ("test_openai_model", "test_cold_start_unkeyed_append", "test_spicescript",
+                     "queue_gh_connector", "queue_cloud_connect", "gh_connector_live"):
+            job = jobs[name]
+            self.assertIn("queue_linux", job["needs"])
+            self.assertIn(name, jobs["e2e-gate"]["needs"])
+            if name != "queue_cloud_connect":
+                self.assertIn("queue_linux_cli", job["needs"])
+            src = job["with"] if name == "gh_connector_live" else transfers(job)[0]["with"]
+            if name.startswith("queue_"):
+                self.assertEqual(src["spiced"], "${{ env.QUEUE_SPICED }}")
+                if name == "queue_gh_connector":
+                    self.assertEqual(src["spice"], "${{ env.QUEUE_SPICE }}")
+                src = {key.removeprefix("QUEUE_").lower(): value for key, value in job["env"].items()}
+            self.assertEqual(src["spiced"], "${{ needs.queue_linux.outputs.spiced }}")
+            if name != "queue_cloud_connect":
+                self.assertEqual(src["spice"], "${{ needs.queue_linux_cli.outputs.spice }}")
+        [smoke] = transfers(live["queue_live"])
+        self.assertEqual(smoke["with"]["spiced"], "${{ inputs.spiced }}")
+        self.assertEqual(smoke["with"]["spice"], "${{ inputs.spice }}")
+        [put] = transfers(jobs["build_macos"])
+        [get, cleanup] = transfers(jobs["test_macos"])
+        self.assertEqual(cleanup["with"], {**get["with"], "operation": "delete"})
+        self.assertEqual((put["with"]["operation"], get["with"]["operation"]), ("put", "get"))
+        for binary in ("spiced", "spice", "testoperator"):
+            self.assertEqual(get["with"][binary], "${{ needs.build_macos.outputs." + binary + " }}")
+
     def test_gemma_smoke_covers_both_model_endpoints(self):
         """A valid workflow can still drop a model or run only the offline suite."""
         root = Path(__file__).resolve().parents[2]

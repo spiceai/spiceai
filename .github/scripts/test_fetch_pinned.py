@@ -7,6 +7,7 @@ cached_fetch.sh under .github/scripts and a pins.json written for the test under
 so a test asserts that a missing pin fails before anything is downloaded.
 """
 
+import concurrent.futures
 import hashlib
 import http.server
 import json
@@ -29,11 +30,14 @@ class Server:
     def __init__(self):
         self.files = {}
         self.requests = []
+        self.barrier = None
         server = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802 (http.server's naming)
                 server.requests.append(self.path)
+                if server.barrier is not None:
+                    server.barrier.wait(timeout=10)
                 body = server.files.get(self.path)
                 self.send_response(200 if body is not None else 404)
                 self.send_header("Content-Length", str(len(body or b"")))
@@ -79,9 +83,11 @@ class FetchPinnedTest(unittest.TestCase):
     def write_pins(self, pins):
         (self.tmp / ".github" / "ci-cache" / "pins.json").write_text(json.dumps(pins))
 
-    def run_fetch(self, *args):
+    def run_fetch(self, *args, **settings):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CI_", "ACTIONS_ID_TOKEN"))}
         env["CI_SOURCE_DELAY_SECONDS"] = "0"
+        env["GITHUB_ACTIONS"] = "false"
+        env.update(settings)
         return subprocess.run(
             ["bash", str(self.tmp / ".github" / "scripts" / "fetch_pinned.sh"), *args],
             env=env,
@@ -89,6 +95,55 @@ class FetchPinnedTest(unittest.TestCase):
             text=True,
             timeout=60,
         )
+
+    def test_two_jobs_share_verified_mac_downloads_but_not_linux_job_directories(self):
+        self.server.files["/keyring.gpg"] = CONTENT
+        for runner, expected_requests in (("macOS", 1), ("Linux", 2)):
+            self.server.requests.clear()
+            for job in ("build", "test"):
+                for step in ("setup", "transfer"):
+                    dest = self.tmp / runner / job / step
+                    result = self.run_fetch(
+                        "keyring", str(dest), GITHUB_ACTIONS="true", RUNNER_OS=runner,
+                        HOME=str(self.tmp / "home"), RUNNER_TEMP=str(dest.parent),
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(dest.read_bytes(), CONTENT)
+            self.assertEqual(self.server.requests, ["/keyring.gpg"] * expected_requests, runner)
+
+    def test_overlapping_jobs_read_their_own_verified_bytes(self):
+        self.server.files["/keyring.gpg"] = CONTENT
+        other = b"another pinned file"
+        self.server.files["/other"] = other
+        self.write_pins({
+            name: {"url": self.server.url + url, "sha256": hashlib.sha256(data).hexdigest()}
+            for name, url, data in (("first", "/keyring.gpg", CONTENT), ("second", "/other", other))
+        })
+
+        def download(job):
+            name = "first" if job < 2 else "second"
+            dest = self.tmp / str(job) / name
+            result = self.run_fetch(name, str(dest), GITHUB_ACTIONS="true", RUNNER_OS="macOS",
+                                    HOME=str(self.tmp / "home"))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return dest.read_bytes()
+
+        self.server.barrier = threading.Barrier(4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(download, range(4))), [CONTENT, CONTENT, other, other])
+        for data in (CONTENT, other):
+            entry = self.tmp / "home/Library/Caches/spice-ci/downloads/sha256" / hashlib.sha256(data).hexdigest()
+            self.assertEqual(entry.read_bytes(), data)
+
+    def test_explicit_cache_takes_precedence_over_the_mac_default(self):
+        directory = self.tmp / "configured"
+        (directory / "sha256").mkdir(parents=True)
+        (directory / "sha256" / SHA).write_bytes(CONTENT)
+        result = self.run_fetch("keyring", str(self.dest), GITHUB_ACTIONS="true",
+                                RUNNER_OS="macOS", HOME=str(self.tmp), CI_CACHE_DIR=str(directory))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.dest.read_bytes(), CONTENT)
+        self.assertEqual(self.server.requests, [])
 
     def test_a_target_is_fetched_from_its_release_url(self):
         self.server.files["/releases/1.2.3/tool-linux-amd64.tar.gz"] = CONTENT

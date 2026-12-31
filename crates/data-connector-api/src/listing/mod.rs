@@ -23,7 +23,7 @@ mod connector;
 mod infer;
 mod parquet_nan;
 pub use connector::{
-    ListingSuffix, ListingSuffixOrigin, ListingTableConnector, ListingTableTemplate,
+    FileSelection, ListingSuffix, ListingSuffixOrigin, ListingTableConnector, ListingTableTemplate,
     ObjectVersionType, build_table_parquet_options, file_matches_extension,
     object_store_timeout_message,
 };
