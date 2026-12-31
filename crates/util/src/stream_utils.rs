@@ -305,6 +305,13 @@ pub fn write_sort_bytes(context: &TaskContext) -> usize {
 /// spills past it.
 pub const MAX_MEASURED_WRITE_SORT_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Whether [`write_sort_bytes_for`] reserves room to sort all of a measured
+/// input of `input_bytes` in memory.
+#[must_use]
+pub fn write_sort_fits_in_memory(input_bytes: u64) -> bool {
+    input_bytes.saturating_mul(2) <= MAX_MEASURED_WRITE_SORT_BYTES
+}
+
 /// The memory a write's sort reserves when its input is known to hold
 /// `input_bytes` in memory: [`write_sort_bytes`] plus twice the input, since
 /// the sort charges each batch it buffers at its size plus its sliced size
@@ -315,8 +322,8 @@ pub const MAX_MEASURED_WRITE_SORT_BYTES: u64 = 512 * 1024 * 1024;
 #[must_use]
 pub fn write_sort_bytes_for(context: &TaskContext, input_bytes: Option<u64>) -> usize {
     let input = input_bytes
+        .filter(|bytes| write_sort_fits_in_memory(*bytes))
         .map(|bytes| bytes.saturating_mul(2))
-        .filter(|bytes| *bytes <= MAX_MEASURED_WRITE_SORT_BYTES)
         .map_or(0, |bytes| usize::try_from(bytes).unwrap_or(0));
     write_sort_bytes(context).saturating_add(input)
 }

@@ -26,6 +26,8 @@ use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use arrow::array::Int64Array;
 use object_store::memory::InMemory;
 
+mod held_update_row_count;
+
 const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const ROWS_PER_WRITE: i64 = 3_000;
