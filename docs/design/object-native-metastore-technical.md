@@ -956,8 +956,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     versions of a key would show. So the writer keeps the delete `seq` of every staged
     update until it publishes or fails, and a bake or a size-tier merge, its own or
     handed out, records a cutoff below the oldest. Snapshots above that cutoff are
-    left out, and the end of the update asks for the pass that takes them. The settle
-    stops at the same place. In the model's terms the update is an upsert in the
+    left out, and the end of the update asks for the pass that takes them. An update
+    that committed without publishing counts until the deletes are loaded from the
+    catalog again. The settle stops at the same place. In the model's terms the update is an upsert in the
     publisher's memory: `compaction-handout-protected` holds, and
     `compaction-handout-protected-cutoff-ignores-memory` and
     `compaction-handout-protected-hands-out-above-cutoff` each find wrong rows.
@@ -3032,7 +3033,7 @@ the writer prunes.
   merge that it cannot start by about when the writer takes it back.
 - **When it does not fit in memory.** A bake that runs out of memory on the writer
   pauses the writer's bakes, and its merges go on. Another instance is still given
-  the bake, as it may have more memory. If it runs out too, its claim on the inputs
+  the bake, over the memory ceiling too, as it may have more memory. If it runs out as well, its claim on the inputs
   ends as for any lost merge, and the bake is not handed out again until the writer's
   pause ends, so the claims do not keep the inputs from the merges. That instance
   keeps serving, and takes no merge of the dataset until the claim's time is over.

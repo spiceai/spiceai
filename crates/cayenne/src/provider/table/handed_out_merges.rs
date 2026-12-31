@@ -514,8 +514,9 @@ impl CayenneTableProvider {
     /// The bake that is due, chosen as the writer chooses its own, but without
     /// the snapshots other merges hold.
     async fn choose_bake(&self, max_bytes: Option<u64>, can_bake: bool) -> BakeChoice {
-        // Over the ceiling the writer bakes at once.
-        if !self.bake_owed_now() || self.deletion_index_over_memory_ceiling() {
+        // Over the ceiling the writer bakes at once, unless it lacks the memory.
+        let paused = self.bake_backoff.current_pause().is_some();
+        if !self.bake_owed_now() || (self.deletion_index_over_memory_ceiling() && !paused) {
             return BakeChoice::NotDue;
         }
         {
@@ -526,7 +527,7 @@ impl CayenneTableProvider {
             // The bake ran out of memory here, and another instance did not run it
             // either. Its claim would keep the merges that a pause is for off its
             // inputs again (#18570).
-            if handed_out.writers.lost_a_bake && self.bake_backoff.current_pause().is_some() {
+            if handed_out.writers.lost_a_bake && paused {
                 return BakeChoice::NotDue;
             }
         }

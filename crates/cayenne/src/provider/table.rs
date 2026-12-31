@@ -29545,7 +29545,7 @@ impl CayenneTableProvider {
         }
 
         if !defer_catalog_commit && let Some(staged) = &mut staged_key_delete {
-            staged.hold_until_publish();
+            staged.committed();
         }
 
         Ok(PreparedOnConflictDeletionPublish {
@@ -52117,6 +52117,7 @@ impl CayenneTableProvider {
         // This picks up any deletions committed by writes that completed after the
         // source provider was opened.
         let current_snapshot_id = self.get_current_snapshot_id();
+        let staged_deletes = self.staged_key_deletes.committed();
         let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
             &current_snapshot_id,
@@ -52136,6 +52137,7 @@ impl CayenneTableProvider {
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
         self.record_reloaded_tombstones(&fresh_strategy);
+        self.staged_key_deletes.release_loaded(&staged_deletes);
         self.clear_cached_pk_keyset();
 
         // Reload protected snapshots from the catalog.
@@ -52559,9 +52561,11 @@ impl CayenneTableProvider {
             fresh_protected_snapshots,
             recovered_inline_tombstone_ids,
             prepared,
+            staged_deletes,
             _fence,
         ) = loop {
             let read_against = self.protected_snapshots.load_full();
+            let staged_deletes = self.staged_key_deletes.committed();
             let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
                 &self.table_metadata.table_id,
                 snapshot_id,
@@ -52609,6 +52613,7 @@ impl CayenneTableProvider {
                     fresh_protected_snapshots,
                     recovered_inline_tombstone_ids,
                     prepared,
+                    staged_deletes,
                     fence,
                 );
             }
@@ -52617,6 +52622,7 @@ impl CayenneTableProvider {
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
         self.record_reloaded_tombstones(&fresh_strategy);
+        self.staged_key_deletes.release_loaded(&staged_deletes);
         self.refresh_deletion_memory_accounting();
         self.protected_snapshots
             .store(Arc::new(fresh_protected_snapshots));
