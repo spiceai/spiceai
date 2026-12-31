@@ -1,5 +1,5 @@
 name: object-native-replicas-search-cache
-duration: 5s
+duration: 9s
 description: >
   Two instances run the same Spicepod over one object-native local state
   location, and both keep search results cached for ten minutes. The first to
@@ -12,7 +12,10 @@ description: >
   so each instance searches a Tantivy index of its own, which the replica
   fills again after it follows a commit: SQL through `text_search` that the
   replica cached while that index was still behind is not served once the
-  index holds the row.
+  index holds the row. The writer then adds four more rows, a refresh each,
+  and the replica asks a cached statement of each row's own back to back
+  across its refresh: none is answered from before the row once the index
+  holds it.
 
 sources:
   # One file directory and one state location for both instances.
@@ -152,5 +155,155 @@ steps:
   # hold on the cache would leave every read a MISS.
   - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'yankeeyankee', \"Body\") ORDER BY \"DocId\"" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":7}]' }
+    eventually: 30s
+    only: b
+
+  # The same again for four more rows, each with a cached statement of its
+  # own that B asks back to back across the refresh, for a read to land between
+  # B's table having the row and its index having it.
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'xrayxray', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'xrayxray', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    eventually: 30s
+    only: b
+  - background:
+      id: cached-reads-2
+      query: "SELECT \"DocId\" FROM text_search(notes, 'xrayxray', \"Body\") ORDER BY \"DocId\""
+    only: b
+  - source-exec:
+      src: |
+        notes.csv: |
+          DocId,Body,Title
+          1,apple pie,first
+          2,banana bread,second
+          7,yankeeyankee strudel,third
+          11,xrayxray strudel,fourth
+    only: a
+  - refresh: notes
+    only: a
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT \"DocId\" FROM text_search(notes, 'xrayxray', \"Body\") ORDER BY \"DocId\" LIMIT 9" }
+    expect: { status: 200, body-contains: '[{"DocId":11}]' }
+    eventually: 60s
+    only: b
+  - stop-background: cached-reads-2
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'xrayxray', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":11}]' }
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'xrayxray', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":11}]' }
+    eventually: 30s
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'whiskeywhiskey', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'whiskeywhiskey', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    eventually: 30s
+    only: b
+  - background:
+      id: cached-reads-3
+      query: "SELECT \"DocId\" FROM text_search(notes, 'whiskeywhiskey', \"Body\") ORDER BY \"DocId\""
+    only: b
+  - source-exec:
+      src: |
+        notes.csv: |
+          DocId,Body,Title
+          1,apple pie,first
+          2,banana bread,second
+          7,yankeeyankee strudel,third
+          11,xrayxray strudel,fourth
+          12,whiskeywhiskey strudel,fifth
+    only: a
+  - refresh: notes
+    only: a
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT \"DocId\" FROM text_search(notes, 'whiskeywhiskey', \"Body\") ORDER BY \"DocId\" LIMIT 9" }
+    expect: { status: 200, body-contains: '[{"DocId":12}]' }
+    eventually: 60s
+    only: b
+  - stop-background: cached-reads-3
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'whiskeywhiskey', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":12}]' }
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'whiskeywhiskey', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":12}]' }
+    eventually: 30s
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'victorvictor', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'victorvictor', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    eventually: 30s
+    only: b
+  - background:
+      id: cached-reads-4
+      query: "SELECT \"DocId\" FROM text_search(notes, 'victorvictor', \"Body\") ORDER BY \"DocId\""
+    only: b
+  - source-exec:
+      src: |
+        notes.csv: |
+          DocId,Body,Title
+          1,apple pie,first
+          2,banana bread,second
+          7,yankeeyankee strudel,third
+          11,xrayxray strudel,fourth
+          12,whiskeywhiskey strudel,fifth
+          13,victorvictor strudel,sixth
+    only: a
+  - refresh: notes
+    only: a
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT \"DocId\" FROM text_search(notes, 'victorvictor', \"Body\") ORDER BY \"DocId\" LIMIT 9" }
+    expect: { status: 200, body-contains: '[{"DocId":13}]' }
+    eventually: 60s
+    only: b
+  - stop-background: cached-reads-4
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'victorvictor', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":13}]' }
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'victorvictor', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":13}]' }
+    eventually: 30s
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'uniformuniform', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'uniformuniform', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    eventually: 30s
+    only: b
+  - background:
+      id: cached-reads-5
+      query: "SELECT \"DocId\" FROM text_search(notes, 'uniformuniform', \"Body\") ORDER BY \"DocId\""
+    only: b
+  - source-exec:
+      src: |
+        notes.csv: |
+          DocId,Body,Title
+          1,apple pie,first
+          2,banana bread,second
+          7,yankeeyankee strudel,third
+          11,xrayxray strudel,fourth
+          12,whiskeywhiskey strudel,fifth
+          13,victorvictor strudel,sixth
+          14,uniformuniform strudel,seventh
+    only: a
+  - refresh: notes
+    only: a
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT \"DocId\" FROM text_search(notes, 'uniformuniform', \"Body\") ORDER BY \"DocId\" LIMIT 9" }
+    expect: { status: 200, body-contains: '[{"DocId":14}]' }
+    eventually: 60s
+    only: b
+  - stop-background: cached-reads-5
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'uniformuniform', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":14}]' }
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'uniformuniform', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"DocId":14}]' }
     eventually: 30s
     only: b
