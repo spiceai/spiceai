@@ -119,6 +119,7 @@ pub fn is_clusterable_type(data_type: &arrow_schema::DataType) -> bool {
 pub mod optimizer_rules;
 pub(crate) mod partition_creator;
 pub mod partition_naming;
+pub mod proven_conjuncts;
 pub mod provider;
 pub(crate) mod resource_starvation;
 /// Probe and build accounting for a table's secondary indexes (the

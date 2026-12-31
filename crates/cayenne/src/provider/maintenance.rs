@@ -126,6 +126,26 @@ fn protected_snapshot_age(
     }
 }
 
+/// Can a bake that would otherwise have fewer than two inputs include its
+/// recent snapshots? An active stream keeps its tail, even if the oldest
+/// snapshot alone would already have triggered post-write maintenance.
+pub(super) fn bake_tail_has_settled(
+    warning_keys: &ParkingMutex<BoundedFifoSet>,
+    protected: &HashMap<String, i64>,
+    keep_recent: usize,
+    trigger_age: Option<Duration>,
+    now: SystemTime,
+) -> bool {
+    let Some(age) = trigger_age else {
+        return false;
+    };
+    // Only inspect the small set the normal count gate would turn away.
+    (2..keep_recent + 2).contains(&protected.len())
+        && protected.keys().all(|id| {
+            protected_snapshot_age(warning_keys, id, now).is_some_and(|elapsed| elapsed >= age)
+        })
+}
+
 fn oldest_protected_snapshot_age(
     warning_keys: &ParkingMutex<BoundedFifoSet>,
     protected_snapshots: &HashMap<String, i64>,

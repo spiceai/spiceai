@@ -246,18 +246,18 @@ impl ExecutionPlan for CayenneUpdateExec {
             table
                 .commit_held_rows_first_before(deadline, timeout_error())
                 .await?;
-            // Wait for earlier unpublished appends before the update takes its
-            // write lock. The atomic update must not absorb an inline append
-            // whose own acknowledgement is still waiting for a catalog commit.
+            // A key tombstone follows staged appends. Otherwise wait for
+            // unpublished inline writes before reading rows to replace, so a
+            // catalog entry cannot be deleted before its rows are visible.
             let write_guard = Arc::new(
-                if table.key_tombstones_wait_for_staged_appends() || table.held_rows().is_some() {
+                if table.key_tombstones_wait_for_staged_appends() {
                     table
                         .lock_write_after_staged_appends("the delete or update")
                         .await
-                        .map_err(DataFusionError::from)?
                 } else {
-                    table.write_lock_arc().lock_owned().await
-                },
+                    table.lock_write_after_inline_writes().await
+                }
+                .map_err(DataFusionError::from)?,
             );
             table
                 .ensure_publication_outcome_known()
