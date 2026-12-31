@@ -1485,6 +1485,15 @@ impl Refresher {
         if indexes.is_empty() {
             return Ok(());
         }
+        // Until this replay ends the index answers from before the version the
+        // table already shows, so a result read through it must not be kept as one
+        // read after that version. Dropped, and the change recorded, however the
+        // replay ends.
+        let _replayed = self
+            .caching
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|caching| caching.begin_refresh_publication(vec![self.dataset_name.clone()]));
         // Only replicas replay here. An index that attached since the last look
         // (over a source that resolved late) is put in replica mode before its
         // first window, so it never reaches a shared tier or re-embeds.

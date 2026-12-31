@@ -1,5 +1,5 @@
 name: object-native-replicas-search-cache
-duration: 4s
+duration: 5s
 description: >
   Two instances run the same Spicepod over one object-native local state
   location, and both keep search results cached for ten minutes. The first to
@@ -8,7 +8,11 @@ description: >
   writer refreshes with a row that matches, no instance answers that search
   from its cache once its own SQL shows the row: the search runs, and finds the
   row the source file holds. The replica runs no refresh of its own: its copy
-  of the table follows the writer's commits.
+  of the table follows the writer's commits. `notes` has two full-text columns,
+  so each instance searches a Tantivy index of its own, which the replica
+  fills again after it follows a commit: SQL through `text_search` that the
+  replica cached while that index was still behind is not served once the
+  index holds the row.
 
 sources:
   # One file directory and one state location for both instances.
@@ -28,6 +32,7 @@ spicepod:
     state: { location: 'file://${sources.state.path}/' }
     caching:
       search_results: { enabled: true, item_ttl: 10m }
+      sql_results: { enabled: true, item_ttl: 10m }
   datasets:
     - from: file:${sources.src.path}/docs.csv
       name: docs
@@ -36,6 +41,13 @@ spicepod:
       columns:
         - name: Body
           full_text_search: { enabled: true, row_id: [DocId] }
+    - from: file:${sources.src.path}/notes.csv
+      name: notes
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: DocId }
+      columns:
+        - { name: Body, full_text_search: { enabled: true, row_id: [DocId] } }
+        - { name: Title, full_text_search: { enabled: true, row_id: [DocId] } }
 defaults:
   # The instances work together, so they run side by side.
   run-variants: side-by-side
@@ -49,6 +61,10 @@ steps:
           1,apple pie
           2,banana bread
           3,pear tart
+        notes.csv: |
+          DocId,Body,Title
+          1,apple pie,first
+          2,banana bread,second
     only: a
 
   # A starts first and writes the dataset; B then serves it as a replica.
@@ -91,3 +107,44 @@ steps:
     eventually: 60s
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/DocId, equals: 9 }] }
+
+  # The replica's Tantivy index of `notes` trails its table. B asks the cached
+  # statement every 50 ms across the writer's refresh, so one read lands after
+  # B's table has the row and before its index does.
+  - query: SELECT count(*) AS n FROM notes
+    expect: { rows: [['2']] }
+    eventually: 60s
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'yankeeyankee', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    eventually: 60s
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'yankeeyankee', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    only: b
+  - background:
+      id: cached-reads
+      query: "SELECT \"DocId\" FROM text_search(notes, 'yankeeyankee', \"Body\") ORDER BY \"DocId\""
+      every: 50ms
+    only: b
+  - source-exec:
+      src: |
+        notes.csv: |
+          DocId,Body,Title
+          1,apple pie,first
+          2,banana bread,second
+          7,yankeeyankee strudel,third
+    only: a
+  - refresh: notes
+    only: a
+  # Another statement, so that this read stores nothing under the cached one's key.
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT \"DocId\" FROM text_search(notes, 'yankeeyankee', \"Body\") ORDER BY \"DocId\" LIMIT 9" }
+    expect: { status: 200, body-contains: '[{"DocId":7}]' }
+    eventually: 60s
+    only: b
+  - sleep: 1s
+    only: b
+  - stop-background: cached-reads
+    only: b
+  - http: { method: POST, path: /v1/sql, body: "SELECT \"DocId\" FROM text_search(notes, 'yankeeyankee', \"Body\") ORDER BY \"DocId\"" }
+    expect: { status: 200, body-contains: '[{"DocId":7}]' }
+    only: b
