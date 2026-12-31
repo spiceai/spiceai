@@ -161,6 +161,8 @@ enum Stop {
     BeforeCommit,
     /// The catalog transaction committed, nothing was published in memory.
     AfterCommit,
+    /// As `AfterCommit`, and the running table recovers what committed.
+    Recovers,
 }
 
 /// Run one partition's append through the coordinator's steps, in its order.
@@ -212,6 +214,15 @@ async fn append(
         std::mem::forget(prepared);
         return overlay;
     }
+    if stop == Stop::Recovers {
+        drop(on_conflict);
+        drop(fence);
+        prepared
+            .publish_recovered_overlay()
+            .await
+            .expect("recover the overlay");
+        return overlay;
+    }
     let sequence = on_conflict.snapshot_sequence();
     prepared.publish_on_conflict_under_held_fence(on_conflict);
     prepared.publish_validated_file_keys(Some(sequence));
@@ -231,6 +242,39 @@ async fn current_snapshot(catalog: &CayenneCatalog) -> String {
         .await
         .expect("table")
         .current_snapshot_id
+}
+
+/// The deletes of an append that committed and was recovered in place hold no later bake
+/// below them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bake_passes_the_deletes_of_a_recovered_overlay() {
+    let dir = tempfile::tempdir().expect("dir");
+    let table = keyed_partition(dir.path(), DeletionMode::Key).await;
+    let catalog = catalog(dir.path()).await;
+    let first: Vec<(i64, i64)> = (0..100).map(|id| (id, 0)).collect();
+    append(&catalog, &table, &first, Stop::Never).await;
+    append(&catalog, &table, &[(1, 1), (2, 1)], Stop::Recovers).await;
+    for round in 2..6 {
+        let update: Vec<(i64, i64)> = (0..100).map(|id| (id, round)).collect();
+        append(&catalog, &table, &update, Stop::Never).await;
+    }
+    let deletes = table.deletion_index_len();
+    assert!(
+        table
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("bake"),
+        "the bake merges"
+    );
+    let left = table.deletion_index_len();
+    let expected: Vec<(i64, i64)> = (0..100).map(|id| (id, 5)).collect();
+    assert_eq!(rows(&table).await, expected);
+    assert_eq!(rows(&reopen(dir.path()).await).await, expected);
+    let sequences = catalog
+        .get_all_snapshot_sequences(table.table_id())
+        .await
+        .expect("the snapshots");
+    assert_eq!(sequences.len(), 4, "{deletes} deletes before, {left} left");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

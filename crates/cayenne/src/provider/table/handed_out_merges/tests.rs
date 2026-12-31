@@ -1345,13 +1345,14 @@ fn a_bake_takes_snapshots_by_sequence_and_then_by_id() {
 }
 
 /// While the writer's bake is paused after running out of memory (#18570), a trigger
-/// waits for no staged update to settle. Another instance still gets the bake. An update
-/// that ends meanwhile holds no later bake back.
+/// waits for no staged update to settle. Another instance still gets the bake, over the
+/// memory ceiling too. An update that ends meanwhile holds no later bake back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_bake_settles_nothing_and_leaves_the_bake_to_another_instance() {
-    for (name, handed_out) in [
-        ("paused_bake_handed_out", true),
-        ("paused_bake_ends", false),
+    for (name, handed_out, over_ceiling) in [
+        ("paused_bake_handed_out", true, false),
+        ("paused_bake_over_ceiling", true, true),
+        ("paused_bake_ends", false, false),
     ] {
         let native = NativeCatalogConfig::default();
         let mut pair = Pair::with_inline_rows_merging_at(name, native, 1_000_000).await;
@@ -1362,6 +1363,10 @@ async fn a_paused_bake_settles_nothing_and_leaves_the_bake_to_another_instance()
             .bake_backoff
             .record(&Err::<bool, ()>(()), std::time::Instant::now());
         table.bake_backoff.hold_pause();
+        table
+            .compaction_lock
+            .over_memory_ceiling
+            .store(over_ceiling, Ordering::Relaxed);
         let held = pair.deletes_held();
         let update = pair.stage_inline_update().await;
         tokio::time::timeout(Duration::from_secs(2), pair.trigger())

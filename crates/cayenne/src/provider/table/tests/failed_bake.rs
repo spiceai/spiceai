@@ -249,6 +249,25 @@ impl Table {
         replica
     }
 
+    /// Asks for merges as `replica`, which gets no bake, and commits what it merges.
+    async fn ask_while_the_bake_is_out_of_reach(&self, replica: &CayenneTableProvider) {
+        for ask in 0..3 {
+            let merge = self.provider.hand_out_merge(None, true, true).await;
+            let Some(merge) = merge.expect("hand out") else {
+                continue;
+            };
+            assert!(!merge.bake, "ask {ask} got the bake again");
+            let merged = replica.run_handed_out_merge(merge).await;
+            let merged = merged.expect("it fits").expect("it holds the inputs");
+            let outcome = self.provider.commit_handed_out_merge(&merged).await;
+            assert_eq!(
+                outcome.expect("a definite outcome"),
+                MergeCommitOutcome::Committed
+            );
+        }
+        self.assert_rows("while the bake is paused").await;
+    }
+
     /// Write `ids` with values that `generation` sets apart.
     async fn write(&mut self, ids: Range<i64>, generation: i64, padded: bool) {
         let rows: Vec<(i64, i64)> = ids
@@ -510,24 +529,15 @@ async fn a_bake_that_runs_out_of_memory_on_another_instance_too_is_handed_out_on
     for _ in 0..8 {
         table.append(SMALL).await;
     }
-    for ask in 0..3 {
-        let merge = table.provider.hand_out_merge(None, true, true).await;
-        if let Some(merge) = merge.expect("hand out") {
-            assert!(!merge.bake, "ask {ask} got the bake again");
-            let merged = replica.run_handed_out_merge(merge).await;
-            let merged = merged
-                .expect("the merge fits")
-                .expect("it holds the inputs");
-            let outcome = table.provider.commit_handed_out_merge(&merged).await;
-            assert_eq!(
-                outcome.expect("a definite outcome"),
-                MergeCommitOutcome::Committed
-            );
-        }
-    }
-    table.assert_rows("while the bake is paused").await;
+    table.ask_while_the_bake_is_out_of_reach(&replica).await;
     assert_eq!(backoff.last_pause(), first_pause, "no paused bake ran");
 
+    // The writer's turn, then another instance's, once a pause.
+    backoff.end_pause();
+    table.trigger().await.expect("a pass");
+    assert!(backoff.last_pause() > first_pause, "the bake failed again");
+    backoff.hold_pause();
+    table.ask_while_the_bake_is_out_of_reach(&replica).await;
     backoff.end_pause();
     let bake = table.provider.hand_out_merge(None, true, true).await;
     let bake = bake.expect("hand out").expect("a bake is due");
