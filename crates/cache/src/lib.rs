@@ -2607,6 +2607,12 @@ mod tests {
                 );
             }
         }
+        let longer = Arc::new(Duration::from_secs(1_000));
+        clock.add_read_lag(&TableReference::bare("name_8"), lag_of(&longer));
+        for _ in 0..600 {
+            let replacement = Arc::new(Duration::ZERO);
+            clock.add_read_lag(&TableReference::bare("name_8"), lag_of(&replacement));
+        }
         let (names, _, registration_slots) = clock.read_lag_slots();
         let held = clock.read_lag_registrations();
         println!(
@@ -2614,6 +2620,14 @@ mod tests {
         );
         assert_eq!(names, permanent.len());
         assert!(registration_slots <= 4 * held);
+        let lag_now = |name: &str| {
+            let at = std::time::Instant::now();
+            let key = TableChangeClock::resolved_key(&TableReference::bare(name.to_string()));
+            clock.readable_from(key, at) - at
+        };
+        assert_eq!(lag_now("name_8"), *longer);
+        drop(longer);
+        assert_eq!(lag_now("name_8"), *permanent[8]);
         for (i, table) in permanent.iter().enumerate() {
             lag_counts(&clock, &format!("name_{i}"), **table);
         }
