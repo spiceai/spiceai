@@ -99,6 +99,8 @@ steps:
   - query: SELECT count(*) AS n FROM otel_logs WHERE body LIKE 'none%'
     expect: { rows: [['0']] }
   - assert-log: { contains: "Reading \\d+ data files of dataset 'otel_logs' for a query of another instance" }
+  - assert-log: { lacks: 'so this instance runs it alone' }
+    only: [a, b]
   - assert-log: { lacks: 'Split a query over' }
     only: c
 

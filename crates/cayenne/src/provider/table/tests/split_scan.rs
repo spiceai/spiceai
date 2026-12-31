@@ -269,6 +269,21 @@ async fn an_aggregate_over_a_limit_is_not_split() {
     assert!(split(&plan(&ctx, &query).await).is_none());
 }
 
+/// A scan in the order of the aggregate gives it the first row first, and a
+/// server's part may not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_of_rows_in_an_order_is_not_split() {
+    let ctx = session();
+    let (fixture, _) = table("split_ordered_rows", &ctx).await;
+    for ordered in ["first_value", "last_value", "array_agg"] {
+        let query = format!(
+            "SELECT {ordered}(value ORDER BY id) AS v FROM {}",
+            fixture.name
+        );
+        assert!(split(&plan(&ctx, &query).await).is_none(), "{query}");
+    }
+}
+
 /// The adapter that reads the keys of a JSON column also returns a string column
 /// as a dictionary, which needs no adapter.
 #[tokio::test(flavor = "multi_thread")]

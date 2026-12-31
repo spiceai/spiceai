@@ -199,10 +199,14 @@ fn split_aggregate(
     cached: bool,
     over: &SplitOver<'_>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    // An aggregate that takes its groups in the input's order, or feeds a bound
-    // back into its own scan, depends on more than which rows it is given. One
-    // that returns them in an order may feed a node that relies on it.
+    // An aggregate that takes its groups or its rows in the input's order, or
+    // feeds a bound back into its own scan, depends on more than which rows it is
+    // given. One that returns them in an order may feed a node that relies on it.
     if !matches!(aggregate.group_clustering_mode(), GroupClusteringMode::None)
+        || aggregate
+            .aggr_expr()
+            .iter()
+            .any(|expr| !expr.order_bys().is_empty())
         || !plan.dynamic_expressions_produced().is_empty()
         || plan.properties().output_ordering().is_some()
     {

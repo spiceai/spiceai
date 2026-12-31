@@ -93,7 +93,8 @@ pub(super) struct Parts {
 
 #[derive(Clone, Copy, Debug)]
 struct Progress {
-    started: Instant,
+    /// When the first part was run.
+    started: Option<Instant>,
     /// When the last part to end did.
     last_end: Instant,
     this_server_ended: bool,
@@ -112,7 +113,7 @@ impl Parts {
             failed_servers,
             failures: Mutex::default(),
             progress: watch::Sender::new(Progress {
-                started: now,
+                started: None,
                 last_end: now,
                 this_server_ended: false,
             }),
@@ -144,6 +145,13 @@ impl Parts {
         self.failures.lock().push((server.clone(), failure));
     }
 
+    /// Whether the query would fail alone too: because of what it computes, or
+    /// because this server has too little memory. Another server that had too
+    /// little says nothing about this one.
+    pub(super) fn alone_fails_too(&self, error: &DataFusionError) -> bool {
+        is_of_the_query(error) || out_of_memory(error) && self.failures.lock().is_empty()
+    }
+
     /// Notes that this server ran the query alone, after `error`: whatever the
     /// parts failed of was not the query.
     pub(super) fn made_up_for(&self, error: &DataFusionError) {
@@ -164,6 +172,9 @@ impl Parts {
         part: usize,
         mut rows: impl Stream<Item = Result<T>> + Unpin,
     ) -> impl Stream<Item = Result<T>> {
+        self.progress.send_modify(|progress| {
+            progress.started.get_or_insert_with(Instant::now);
+        });
         let mut overdue = Arc::clone(&self).overdue(part).boxed();
         futures::stream::poll_fn(move |cx| {
             let next = match rows.poll_next_unpin(cx) {
@@ -197,7 +208,7 @@ impl Parts {
             } = *progress.borrow_and_update();
             let servers = u32::try_from(self.servers.len()).unwrap_or(u32::MAX);
             let alone = last_end
-                .duration_since(started)
+                .duration_since(started.unwrap_or(last_end))
                 .saturating_mul(servers)
                 .max(PATIENCE);
             let late = async {
@@ -225,20 +236,19 @@ impl Parts {
     }
 }
 
-/// Whether the query fails like this wherever it runs, or needs more memory
-/// than a part of it did.
-pub(super) fn is_of_the_query(error: &DataFusionError) -> bool {
-    match error.find_root() {
-        DataFusionError::ResourcesExhausted(_) => true,
-        DataFusionError::ArrowError(error, _) => matches!(
-            **error,
-            ArrowError::DivideByZero
-                | ArrowError::ArithmeticOverflow(_)
-                | ArrowError::CastError(_)
-                | ArrowError::ParseError(_)
-        ),
-        _ => false,
-    }
+/// Whether the query fails like this wherever it runs.
+fn is_of_the_query(error: &DataFusionError) -> bool {
+    matches!(error.find_root(), DataFusionError::ArrowError(error, _) if matches!(
+        **error,
+        ArrowError::DivideByZero
+            | ArrowError::ArithmeticOverflow(_)
+            | ArrowError::CastError(_)
+            | ArrowError::ParseError(_)
+    ))
+}
+
+fn out_of_memory(error: &DataFusionError) -> bool {
+    matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 
 /// Whether the server was not reached or its connection broke. What a server
@@ -398,6 +408,16 @@ mod tests {
             let parts = parts(&failed);
             assert_eq!(fails_after(&parts, ends).await, fails, "{ends:?}");
             assert!(!failed.contains(&server("c")));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_this_server_out_of_memory_ends_the_query() {
+        let full = DataFusionError::ResourcesExhausted("no memory left".to_string());
+        for (part, alone_fails_too) in [(0, true), (1, false)] {
+            let parts = parts(&Arc::default());
+            parts.failed(part, &full);
+            assert_eq!(parts.alone_fails_too(&full), alone_fails_too);
         }
     }
 

@@ -69,7 +69,7 @@ use url::Url;
 use super::datafusion::codec::spice_physical_codec::SpicePhysicalCodec;
 use super::scheduler_registry::SchedulerPeers;
 use crate::Runtime;
-use parts::{FailedServers, PATIENCE, Parts, PartsExec, is_of_the_query};
+use parts::{FailedServers, PATIENCE, Parts, PartsExec};
 
 mod parts;
 
@@ -743,7 +743,7 @@ fn split_or_alone(
             },
             Err(source) => source,
         };
-        if is_of_the_query(&failed) {
+        if parts.alone_fails_too(&failed) {
             return Err(failed);
         }
         tracing::debug!(
