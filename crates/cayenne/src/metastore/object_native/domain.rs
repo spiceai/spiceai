@@ -4652,24 +4652,54 @@ mod tests {
 
     /// Commits land while a one-change scope holds a change that retires files,
     /// between the reads the scope makes of it. Each lands on the state without
-    /// the held change: that state carries the commit, and readers see no
-    /// retired file. The scope's view carries the same commit and retired-set
-    /// commit as the state it was made from. The held change, once committed,
-    /// changes the retired set at the commit that carried it.
+    /// the held change: readers are served its commit and no retired file. The
+    /// scope's view carries the commit and retired-set commit of the state it
+    /// was made from, which stays at an earlier commit while a change of the
+    /// scope's table is buffered. The held change, once committed, changes the
+    /// retired set at the commit that carried it.
     #[tokio::test]
     async fn commits_beside_a_held_change_keep_the_served_commit_and_retired_sets() {
         use crate::catalog::MetadataCatalog;
         const COMMITS: u8 = 20;
+        /// The scope buffers a sequence reservation after this many commits.
+        const RESERVED_AFTER: u8 = 10;
         let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
         let prefix = Path::from("catalog");
         let created = head_commit(&store, &prefix).await;
-        let base = domain
+        let revision = domain
             .table_change_revision(&table)
             .await
             .expect("the object-native catalog holds changes back");
         let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
         let output = [compaction_output(&table, "m")];
         let retired = |reader: &DatasetStateReader| reader.state.tables[&table].retired.len();
+        let check = |lease: &super::super::Inner, n: u8| {
+            let (view, served) = (&lease.reader, lease.readers_state());
+            let base = lease
+                .held_base
+                .as_ref()
+                .expect("the scope is served a view");
+            assert_eq!(
+                (retired(view), retired(base), retired(served)),
+                (2, 0, 0),
+                "commit {n}"
+            );
+            assert_eq!(
+                (served.commit, served.retired_changed_at(&table)),
+                (created + u64::from(n), created),
+                "the state readers are served, commit {n}"
+            );
+            assert_eq!(
+                (base.commit, base.retired_changed_at(&table)),
+                (created + u64::from(n.min(RESERVED_AFTER)), created),
+                "the state the view is made from, commit {n}"
+            );
+            assert_eq!(
+                (view.commit, view.retired_changed_at(&table)),
+                (base.commit, created),
+                "the scope's view, commit {n}"
+            );
+        };
         let (commit_next, mut commits_due) = tokio::sync::mpsc::unbounded_channel::<u8>();
         let (landed, mut commits_landed) = tokio::sync::mpsc::unbounded_channel::<()>();
         let scope = crate::catalog::with_one_change_commits(async {
@@ -4678,28 +4708,19 @@ mod tests {
                 .await
                 .expect("hold the replace");
             for n in 0..=COMMITS {
-                {
-                    let lease = domain.inner.take().await;
-                    let (view, served) = (&lease.reader, lease.readers_state());
-                    assert_eq!((retired(view), retired(served)), (2, 0), "commit {n}");
-                    assert_eq!(
-                        (served.commit, served.retired_changed_at(&table)),
-                        (created + u64::from(n), created),
-                        "the state readers are served, commit {n}"
-                    );
-                    assert_eq!(
-                        (view.commit, view.retired_changed_at(&table)),
-                        (served.commit, created),
-                        "the scope's view, commit {n}"
-                    );
-                }
-                if n < COMMITS {
-                    // Applied while the scope is served its view, and carried
-                    // by the next commit.
+                let lease = domain.inner.take().await;
+                check(&lease, n);
+                drop(lease);
+                if n == RESERVED_AFTER {
                     domain
                         .reserve_sequence_numbers(&table, 1)
                         .await
                         .expect("reserve inside the scope");
+                    let lease = domain.inner.take().await;
+                    assert!(!lease.pending.is_empty(), "premise: it is buffered");
+                    check(&lease, n);
+                }
+                if n < COMMITS {
                     commit_next.send(n).expect("ask for a commit");
                     commits_landed.recv().await.expect("the commit landed");
                 }
@@ -4722,7 +4743,7 @@ mod tests {
         let (((), after, held), ()) = tokio::join!(scope, beside);
         assert!(
             after
-                .commit_held(&domain, &table, base, &held)
+                .commit_held(&domain, &table, revision, &held)
                 .await
                 .expect("commit the held change"),
             "nothing else changed the table"
@@ -4734,6 +4755,10 @@ mod tests {
         assert_eq!(
             domain.retired_files_at(&table).await.expect("read"),
             Some((inputs.to_vec(), carried))
+        );
+        assert_eq!(
+            current_files(&domain, &table).await,
+            ["data/c.vortex", "data/m.vortex"]
         );
         let replayed = replayed_from(&store).await;
         assert_eq!(replayed.commit, carried);

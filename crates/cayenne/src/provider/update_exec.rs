@@ -845,15 +845,23 @@ mod written_rows_tests {
             .expect("project random()")
             .build()
             .expect("build the subquery");
-        let subquery = Expr::ScalarSubquery(Subquery {
+        let subquery = Subquery {
             subquery: Arc::new(plan),
             outer_ref_columns: vec![],
             spans: datafusion_common::Spans::default(),
-        });
-        assert_eq!(
-            first_volatile_function(&[col("id").lt(subquery)]).as_deref(),
-            Some("random")
-        );
+        };
+        for filter in [
+            col("id").lt(Expr::ScalarSubquery(subquery.clone())),
+            datafusion_expr::in_subquery(col("id"), Arc::clone(&subquery.subquery)),
+            datafusion_expr::not_in_subquery(col("id"), Arc::clone(&subquery.subquery)),
+            datafusion_expr::exists(Arc::clone(&subquery.subquery)),
+        ] {
+            assert_eq!(
+                first_volatile_function(std::slice::from_ref(&filter)).as_deref(),
+                Some("random"),
+                "{filter}"
+            );
+        }
 
         let pick = |volatility| {
             Expr::HigherOrderFunction(datafusion_expr::expr::HigherOrderFunction::new(
