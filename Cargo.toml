@@ -1,6 +1,7 @@
 [workspace]
 default-members = ["bin/spiced"]
 exclude = [
+    "vendor/pprof",
     "crates/data-connectors/connector-nfs",
 ]
 members = [

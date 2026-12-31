@@ -24,6 +24,8 @@ use tokio::{
 };
 
 pub mod cancellable_task;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod cpu_profile;
 #[cfg(target_os = "linux")]
 pub mod thread_cpu;
 

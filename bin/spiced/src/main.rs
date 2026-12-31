@@ -146,6 +146,9 @@ fn main() {
         }
     });
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    runtime_async::cpu_profile::start();
+
     let runtime_failed = match load_and_run(args, open_file_limit) {
         Ok(()) => false,
         Err(err) => {

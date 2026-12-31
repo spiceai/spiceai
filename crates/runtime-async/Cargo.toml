@@ -19,5 +19,8 @@ cpu-budget = { path = "../cpu-budget" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+pprof = { path = "../../vendor/pprof", default-features = false }
+
 [lints]
 workspace = true

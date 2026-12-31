@@ -1,0 +1,22 @@
+[package]
+name = "pprof"
+version = "0.15.0"
+authors = ["Yang Keao <keao.yang@yahoo.com>"]
+edition = "2021"
+license = "Apache-2.0"
+description = "Unresolved CPU sampling for the Spice test image"
+publish = false
+repository = "https://github.com/tikv/pprof-rs"
+documentation = "https://docs.rs/pprof/"
+readme = "README.md"
+rust-version = "1.74.0"  # MSRV
+
+[dependencies]
+backtrace = { version = "0.3" }
+libc = "^0.2.66"
+nix = { version = "0.26", default-features = false, features = ["signal", "fs"] }
+spin = "0.10"
+tempfile = "3.1"
+thiserror = "2.0"
+findshlibs = "0.10"
+bytemuck = { version = "1", features = ["derive"] }
