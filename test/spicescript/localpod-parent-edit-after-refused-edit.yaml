@@ -1,10 +1,10 @@
-name: localpod-refused-edit-parent-edit
+name: localpod-parent-edit-after-refused-edit
 duration: 19s
 description: >
-  Known failing (#18531). A `localpod` dataset whose own edit was refused keeps
-  serving over the parent it was loaded on, and must follow that parent's later
-  edits. It keeps the parent's rows from before the edit instead. With no refused
-  edit (`refused: unedited`) it follows.
+  A `localpod` dataset whose own edit was refused follows later edits of the
+  parent it was loaded on (#18531), and so does one with no refused edit
+  (`refused: unedited`). localpod-refused-edit-parent-edit.yaml covers more
+  kinds of refused edit.
 
 sources:
   src: { kind: postgres }
@@ -15,7 +15,7 @@ matrix:
 spicepod:
   version: v1
   kind: Spicepod
-  name: localpod-refused-edit-parent-edit
+  name: localpod-parent-edit-after-refused-edit
   runtime: { caching: { sql_results: { enabled: false } } }
   datasets:
     - from: postgres:public.one
