@@ -47,9 +47,11 @@ sources:
         ROOT = '/srv/graph'
         TOKENS = {'me': ['token-me', 'token-me-2'], 'drives/b!d1': ['token-d1'], 'users/ann@example.com': ['token-ann']}
         # Written by DuckDB from the row x = 1, y = 2, with the columns in the order x, y and then y, x.
-        # The footer of the first over the data of the second reads as x = 2, y = 1.
-        XY = base64.b64decode('UEFSMRUAFQgVCCwVAhUAFQYVBgAAAQAAABUAFQgVCCwVAhUAFQYVBgAAAgAAABUCGTw1ABgNZHVja2RiX3NjaGVtYRUEABUCJQAYAXglIgAVAiUAGAF5JSIAFgIZHBksJgAcFQIZFQAZGAF4FQAWAhYqFiomCDwYBAEAAAAYBAEAAAAWACgEAQAAABgEAQAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZGAF5FQAWAhYqFiomMjwYBAIAAAAYBAIAAAAWACgEAgAAABgEAgAAABERABkcFQAVABUCAAAAFlQWAiYIFlQAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGSwcAAAcAAAA7AAAAFBBUjE=')
-        YX = base64.b64decode('UEFSMRUAFQgVCCwVAhUAFQYVBgAAAgAAABUAFQgVCCwVAhUAFQYVBgAAAQAAABUCGTw1ABgNZHVja2RiX3NjaGVtYRUEABUCJQAYAXklIgAVAiUAGAF4JSIAFgIZHBksJgAcFQIZFQAZGAF5FQAWAhYqFiomCDwYBAIAAAAYBAIAAAAWACgEAgAAABgEAgAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZGAF4FQAWAhYqFiomMjwYBAEAAAAYBAEAAAAWACgEAQAAABgEAQAAABERABkcFQAVABUCAAAAFlQWAiYIFlQAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGSwcAAAcAAAA7AAAAFBBUjE=')
+        # The footer of the first over the data of the second reads as x = 2, y = 1. Zeros between the
+        # data and the footer make a scan download the two separately.
+        XY, YX = (data[:46] + bytes(4 << 20) + data[46:] for data in map(base64.b64decode, [
+            'UEFSMRUAFQgVCCwVAhUAFQYVBgAAAQAAABUAFQgVCCwVAhUAFQYVBgAAAgAAABUCGTw1ABgNZHVja2RiX3NjaGVtYRUEABUCJQAYAXglIgAVAiUAGAF5JSIAFgIZHBksJgAcFQIZFQAZGAF4FQAWAhYqFiomCDwYBAEAAAAYBAEAAAAWACgEAQAAABgEAQAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZGAF5FQAWAhYqFiomMjwYBAIAAAAYBAIAAAAWACgEAgAAABgEAgAAABERABkcFQAVABUCAAAAFlQWAiYIFlQAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGSwcAAAcAAAA7AAAAFBBUjE=',
+            'UEFSMRUAFQgVCCwVAhUAFQYVBgAAAgAAABUAFQgVCCwVAhUAFQYVBgAAAQAAABUCGTw1ABgNZHVja2RiX3NjaGVtYRUEABUCJQAYAXklIgAVAiUAGAF4JSIAFgIZHBksJgAcFQIZFQAZGAF5FQAWAhYqFiomCDwYBAIAAAAYBAIAAAAWACgEAgAAABgEAgAAABERABkcFQAVABUCAAAAJgAcFQIZFQAZGAF4FQAWAhYqFiomMjwYBAEAAAAYBAEAAAAWACgEAQAAABgEAQAAABERABkcFQAVABUCAAAAFlQWAiYIFlQAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGSwcAAAcAAAA7AAAAFBBUjE=']))
         for path, text in {'users/ann@example.com/root.txt': 'drive root', 'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
                            'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes.v1-old/z.txt': 'another folder',
                            'me/50% #1/plan#1.txt': 'number sign', 'me/50% #1/plan%231.txt': 'percent sign',
@@ -101,6 +103,7 @@ sources:
                 if m[3] == '/children':
                     return self.answer(200, {'value': [item(f'{target}/{name}') for name in sorted(os.listdir(target))]})
                 if m[3] is None: return self.answer(200, item(target))
+                with open('/tmp/downloads', 'a') as f: f.write(f'{target} {self.headers["Range"]}\n')
                 # /tmp/swap holds N: the file changes right before its Nth download from now.
                 if target.endswith(('/p.csv', '/t.parquet')) and os.path.exists('/tmp/swap'):
                     with open('/tmp/swap') as f: left = int(f.read()) - 1
@@ -274,25 +277,23 @@ steps:
     expect: { rows: [[1, 2]] }
     only: replaced-parquet
   - source-exec:
-      graph: cat /tmp/swap; rm -f /tmp/swap
-    only: replaced-parquet
-  - source-exec:
       graph: cp /srv/xy.parquet /srv/graph/me/table/t.parquet; echo 2 > /tmp/swap
     only: replaced-parquet
   - query: SELECT x, y FROM table_file WHERE x < 12
     expect: { rows: [[1, 2]] }
     only: replaced-parquet
   - source-exec:
-      graph: cat /tmp/swap; rm -f /tmp/swap
-    only: replaced-parquet
-  - source-exec:
       graph: cp /srv/xy.parquet /srv/graph/me/table/t.parquet; echo 3 > /tmp/swap
     only: replaced-parquet
+  # A query downloads the file twice, so the two cases above are all there are.
   - query: SELECT x, y FROM table_file WHERE x < 13
     expect: { rows: [[1, 2]] }
     only: replaced-parquet
   - source-exec:
-      graph: cat /tmp/swap; rm -f /tmp/swap
+      graph: test "$(cat /tmp/swap)" = 1 && rm /tmp/swap
+    only: replaced-parquet
+  - source-exec:
+      graph: cat /tmp/downloads /tmp/swap >&2; false
     only: replaced-parquet
   - start: {}
     only: drive-root
