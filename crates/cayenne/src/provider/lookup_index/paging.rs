@@ -1011,12 +1011,8 @@ impl PersistedRuns {
             self.catalog.register_index_run(record).await?;
             return Ok(true);
         };
-        let _change = match &self.admission {
-            Some(admission) => match admission.enter_index_change() {
-                Some(change) => Some(change),
-                None => return Ok(false),
-            },
-            None => None,
+        let Ok(_change) = self.enter_change() else {
+            return Ok(false);
         };
         native
             .register_index_run_covering(

@@ -6631,6 +6631,7 @@ async fn kept_run_files_are_retired_together_in_one_commit() {
                 files,
                 run_key,
                 size: 0,
+                rule: cayenne::metastore::object_native::RetireIndexRun::FileGone,
             },
         )
         .collect();

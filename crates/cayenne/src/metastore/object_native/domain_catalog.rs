@@ -2016,10 +2016,11 @@ impl Domain {
     }
 
     /// Retire the lookup-index run files `runs` whose rule allows it, in one
-    /// commit: each is retired, and its run unregistered, once one of the data
-    /// files it covers is gone. No run over those files can be built again, so
-    /// its name is never registered again and deleting its file cannot remove a
-    /// file a later registration names. Returns, per run, whether its file is
+    /// commit ([`super::RetireIndexRun`]): each is retired, and its run
+    /// unregistered, once its name can never be registered again, so deleting
+    /// its file cannot remove a file a later registration names. A run being
+    /// registered while its file is retired is refused
+    /// ([`Self::register_index_run_covering`]). Returns, per run, whether its file is
     /// retired; all `false`, committing nothing, while the log is stopped or a
     /// transaction reserves the table. One judgment of which files are gone
     /// serves every run.
@@ -2040,14 +2041,20 @@ impl Domain {
         let retired: Vec<bool> = runs
             .iter()
             .map(|run| {
-                if run
-                    .files
-                    .iter()
-                    .all(|file| readable.contains(file.as_str()))
+                let id = (run.index_key.to_string(), run.run_name.to_string());
+                let unnamed = match run.rule {
+                    super::RetireIndexRun::FileGone => false,
+                    super::RetireIndexRun::Unregistered => !table.index_runs.contains_key(&id),
+                    super::RetireIndexRun::Now => true,
+                };
+                if !unnamed
+                    && run
+                        .files
+                        .iter()
+                        .all(|file| readable.contains(file.as_str()))
                 {
                     return false;
                 }
-                let id = (run.index_key.to_string(), run.run_name.to_string());
                 // The registered run's size, else the one the caller knows.
                 let size = table
                     .index_runs

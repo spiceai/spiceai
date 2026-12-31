@@ -4155,6 +4155,9 @@ impl PersistedRuns {
                 // not retired: its name then cannot be one a delete in flight
                 // removes. A run refused here keeps its file unregistered.
                 let registered = if let Some(native) = self.native_catalog() {
+                    let Ok(_change) = self.enter_change() else {
+                        return Ok(());
+                    };
                     native
                         .register_index_run_covering(
                             &record,
@@ -4266,8 +4269,9 @@ impl PersistedRuns {
     /// lands, removes nothing a registered run names. The run is unregistered
     /// and its file retired in one commit, and the retirement sweep deletes it.
     /// While all its data files can still be read, it is unregistered and its
-    /// file kept: the same run, built again, registers that file. A run whose
-    /// file cannot be described is unregistered and its file left.
+    /// file kept: the same run, built again, registers that file. A paged run,
+    /// whose name is unique, is retired at once. A run whose file cannot be
+    /// described is unregistered and its file left.
     ///
     /// Elsewhere it is unregistered, then its file deleted; an orphan left by a
     /// failed deletion is eligible for cleanup during a successful open.
@@ -4288,11 +4292,15 @@ impl PersistedRuns {
         let known = self.covering.lock().get(&id).cloned();
         let files: Option<Arc<[String]>> = match known {
             Some(files) => Some(files),
+            None if crate::metastore::object_native::is_paged_run(name) => Some(Arc::from([])),
             None => self.describe(&path, name).await.map(Into::into),
         };
         if !self.writes.allows() {
             return Ok(());
         }
+        let Ok(change) = self.enter_change() else {
+            return Ok(());
+        };
         if let Some(files) = &files
             && native
                 .retire_index_run(
@@ -4310,6 +4318,8 @@ impl PersistedRuns {
             self.kept.lock().remove(&id);
             return Ok(());
         }
+        // The catalog fences the change below itself.
+        drop(change);
         if !self.writes.allows() {
             return Ok(());
         }
@@ -4362,9 +4372,13 @@ impl PersistedRuns {
                     run_key,
                     // Unregistered when it was kept, so its size is not known.
                     size: 0,
+                    rule: crate::metastore::object_native::RetireIndexRun::of_unregistered(name),
                 },
             )
             .collect();
+        let Ok(_change) = self.enter_change() else {
+            return Ok(());
+        };
         let retired = native
             .retire_index_runs(&self.table_id, &runs, &self.in_flight.held_keys())
             .await
@@ -4815,6 +4829,15 @@ impl PersistedRuns {
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
     }
 
+    /// Lets a change that goes around the table's fenced catalog through until
+    /// the guard drops. An error once a newer provider took the table over.
+    fn enter_change(&self) -> Result<Option<super::hand_over::ChangeGuard>, ()> {
+        match &self.admission {
+            Some(admission) => admission.enter_index_change().map(Some).ok_or(()),
+            None => Ok(None),
+        }
+    }
+
     /// The key the retirement record names run `name` of index `key` by,
     /// relative to the table's directory.
     fn retired_key(key: &str, name: &str) -> String {
@@ -4859,7 +4882,12 @@ impl PersistedRuns {
                 else {
                     continue;
                 };
-                let Some(files) = self.describe(&meta.location, name).await else {
+                let files = if crate::metastore::object_native::is_paged_run(name) {
+                    Some(Vec::new())
+                } else {
+                    self.describe(&meta.location, name).await
+                };
+                let Some(files) = files else {
                     tracing::debug!(table = %self.table_name, run_file = %meta.location, "Leaving an unregistered file under the persisted secondary index that cannot be read as a run");
                     continue;
                 };
@@ -4881,8 +4909,14 @@ impl PersistedRuns {
                     files: &run.files,
                     run_key: &run.run_key,
                     size: run.size,
+                    rule: crate::metastore::object_native::RetireIndexRun::of_unregistered(
+                        &run.id.1,
+                    ),
                 })
                 .collect();
+            let Ok(_change) = self.enter_change() else {
+                return;
+            };
             match native
                 .retire_index_runs(&self.table_id, &runs, &self.in_flight.held_keys())
                 .await
@@ -7196,6 +7230,104 @@ mod tests {
             0
         );
         assert_eq!(persistence.covering.lock().get(&(key, name)), None);
+    }
+
+    /// A replaced provider can still have a sync to finish while its
+    /// replacement opens: the runs are the replacement's then.
+    #[tokio::test]
+    async fn a_replaced_provider_changes_no_registered_run() {
+        use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+        use crate::provider::hand_over::{HandOver, WriteAdmission};
+
+        const TABLE: &str = "replaced";
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let catalog = Arc::new(
+            ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&store),
+                object_store::path::Path::from("state/cayenne/v1/catalog"),
+                "s3://bucket/state/cayenne/v1",
+            )
+            .await
+            .expect("open the object-native catalog"),
+        );
+        catalog.init().await.expect("initialize the catalog");
+        let data = catalog
+            .datasets_prefix()
+            .clone()
+            .join(new_dataset_folder(TABLE).as_str())
+            .join("data");
+        let table_id = catalog
+            .create_table(crate::metadata::CreateTableOptions {
+                table_name: TABLE.to_owned(),
+                schema: keyed_schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: format!("s3://bucket/{data}"),
+                partition_column: None,
+                vortex_config: crate::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the table");
+
+        let admission = || {
+            let closed = tokio::sync::watch::channel(false).0;
+            WriteAdmission::new(Arc::default(), Arc::new(closed))
+        };
+        let (replaced, replacement) = (admission(), admission());
+        let hand_over = HandOver::default();
+        drop(hand_over.take_over(&replaced).await);
+        let persistence = PersistedRuns::new(
+            TABLE.to_owned(),
+            Arc::clone(&store),
+            PersistedTable {
+                catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                table_id: table_id.clone(),
+                in_flight: Arc::default(),
+                writes: DataWriteGate::open(),
+                paging: None,
+                admission: Some(replaced),
+            },
+            data.join(super::super::constants::LOOKUP_INDEX_DIR_NAME),
+            vec!["key".to_owned()],
+            (
+                PersistenceCoordinator::for_location(TABLE.to_owned()),
+                Arc::new(()),
+            ),
+        );
+        let gone: CoveredFiles = Arc::from(["gone.vortex".to_owned()]);
+        for name in ["resident.run", "paged.prun"] {
+            catalog
+                .register_index_run(&IndexRunRecord {
+                    table_id: table_id.clone(),
+                    index_key: "key".to_owned(),
+                    run_name: name.to_owned(),
+                    row_count: 1,
+                    size_bytes: 1,
+                })
+                .await
+                .expect("register a run");
+            let id = ("key".to_owned(), name.to_owned());
+            persistence.covering.lock().insert(id, Arc::clone(&gone));
+        }
+        let kept = ("key".to_owned(), "kept.prun".to_owned());
+        persistence.covering.lock().insert(kept.clone(), gone);
+        persistence.kept.lock().insert(kept);
+        store
+            .put(&persistence.path("key", "unregistered.prun"), "run".into())
+            .await
+            .expect("store an unregistered run");
+
+        let _opening = hand_over.take_over(&replacement).await;
+        persistence.sync_views(&[]).await.expect("sync");
+        persistence.retire_kept().await.expect("retire kept runs");
+        persistence.delete_unregistered(&HashSet::new()).await;
+
+        let runs = catalog.list_index_runs(&table_id).await.expect("list runs");
+        let mut names: Vec<_> = runs.iter().map(|run| run.run_name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["paged.prun", "resident.run"]);
+        let retired = catalog.retired_files(&table_id).await.expect("retired");
+        assert_eq!(retired.into_iter().flatten().count(), 0, "retired files");
     }
 
     #[tokio::test]

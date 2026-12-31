@@ -120,9 +120,31 @@ async fn writer_process(directory: &FsPath) {
         wait_for_runs(&a, &objects, &table_id, what, found).await.0
     };
 
+    let removed = async |old: &[String]| {
+        poll_until(
+            WAIT,
+            Duration::from_millis(100),
+            async || {
+                (table.sweep_orphan_files_now().await).expect("retire unregistered runs");
+                table.reclaim_retired_snapshots_now().await;
+                let registered = registered_runs(&a, &table_id).await;
+                let stored = stored_run_files(&objects).await;
+                let is_stored = |run: &String| stored.iter().any(|file| file.ends_with(run));
+                if registered.iter().all(is_stored) && !old.iter().any(is_stored) {
+                    Ok(())
+                } else {
+                    Err((registered, stored))
+                }
+            },
+            |state| format!("files of replaced runs stay behind: {state:?}"),
+        )
+        .await;
+    };
+
+    let mut first = Vec::new();
     for write in &WRITES[..FIRST] {
         upsert(&a, *write).await;
-        paged("page out each first write", FIRST).await;
+        first.extend(paged("page out each first write", FIRST).await);
     }
     signal_index_test_step(directory, "first").await;
     wait_for_index_test_step(directory, "first-checked").await;
@@ -130,7 +152,11 @@ async fn writer_process(directory: &FsPath) {
     for write in &WRITES[FIRST..MERGED] {
         upsert(&a, *write).await;
     }
-    paged("merge the paged runs", 3).await;
+    let merged = paged("merge the paged runs", 3).await;
+    // Their data files all remain.
+    first.retain(|run| !merged.contains(run));
+    assert!(!first.is_empty(), "a merge replaced the first runs");
+    removed(&first).await;
     signal_index_test_step(directory, "merged").await;
     wait_for_index_test_step(directory, "merged-checked").await;
 
@@ -160,24 +186,7 @@ async fn writer_process(directory: &FsPath) {
     signal_index_test_step(directory, "compacted").await;
     wait_for_index_test_step(directory, "compacted-checked").await;
 
-    poll_until(
-        WAIT,
-        Duration::from_millis(100),
-        async || {
-            (table.sweep_orphan_files_now().await).expect("retire unregistered runs");
-            table.reclaim_retired_snapshots_now().await;
-            let registered = registered_runs(&a, &table_id).await;
-            let stored = stored_run_files(&objects).await;
-            let is_stored = |run: &String| stored.iter().any(|file| file.ends_with(run));
-            if registered.iter().all(is_stored) && !before.iter().any(is_stored) {
-                Ok(())
-            } else {
-                Err((registered, stored))
-            }
-        },
-        |state| format!("files of replaced runs stay behind: {state:?}"),
-    )
-    .await;
+    removed(&before).await;
     signal_index_test_step(directory, "reclaimed").await;
     wait_for_index_test_step(directory, "done").await;
 }

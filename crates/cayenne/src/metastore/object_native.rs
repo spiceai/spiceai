@@ -44,7 +44,20 @@ pub use registry::{
 pub(crate) use registry::{dataset_data_key, under_dataset_data};
 pub use unit::WriteUnits;
 
-/// A lookup-index run file to retire once a data file it covers is gone
+/// When the file of a lookup-index run may be retired: once no later
+/// registration can name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetireIndexRun {
+    /// Once a data file it covers is gone: its name is derived from them, so
+    /// the same run may be registered again until then.
+    FileGone,
+    /// Also while no run is registered for it: its name is unique.
+    Unregistered,
+    /// Now, unregistering it: its name is unique.
+    Now,
+}
+
+/// A lookup-index run file to retire
 /// ([`ObjectNativeCatalog::retire_index_runs`]).
 #[derive(Clone, Copy, Debug)]
 pub struct IndexRunFile<'a> {
@@ -59,6 +72,27 @@ pub struct IndexRunFile<'a> {
     /// The run file's size in bytes, for its retirement record when the run
     /// is not registered; 0 when the caller does not know it.
     pub size: u64,
+    /// When it may be retired.
+    pub rule: RetireIndexRun,
+}
+
+impl RetireIndexRun {
+    /// The rule for the file `run_name` of a run that was found unregistered.
+    #[must_use]
+    pub fn of_unregistered(run_name: &str) -> Self {
+        if is_paged_run(run_name) {
+            Self::Unregistered
+        } else {
+            Self::FileGone
+        }
+    }
+}
+
+/// Whether `run_name` names a paged run, whose name is unique.
+pub(crate) fn is_paged_run(run_name: &str) -> bool {
+    std::path::Path::new(run_name)
+        .extension()
+        .is_some_and(|extension| extension == "prun")
 }
 
 /// One head log: a serial writer and its last acknowledged state. The catalog

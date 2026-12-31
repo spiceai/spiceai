@@ -36989,7 +36989,8 @@ impl CayenneTableProvider {
     /// run is registered for and that cover a data file that is gone, as the
     /// lookup index itself does ([`super::lookup_index`]): a run's name is
     /// derived from the files it covers, so only once one is gone can the name
-    /// never be registered again and its file be deleted. Covers the run files
+    /// never be registered again and its file be deleted. A paged run's name is
+    /// unique, so its file is retired at once. Covers the run files
     /// no index sync reconsiders: those of a removed index, and of a table no
     /// longer written. Returns the keys retired.
     async fn retire_unregistered_index_runs(
@@ -37032,6 +37033,10 @@ impl CayenneTableProvider {
             }
             listed.insert(relative.to_string());
             if registered.contains(&(key.to_string(), name.to_string())) {
+                continue;
+            }
+            if crate::metastore::object_native::is_paged_run(name) {
+                unregistered.push((key, name, Vec::new(), relative, meta.size));
                 continue;
             }
             let known = self
@@ -37079,6 +37084,9 @@ impl CayenneTableProvider {
                         files,
                         run_key: relative,
                         size: *size,
+                        rule: crate::metastore::object_native::RetireIndexRun::of_unregistered(
+                            name,
+                        ),
                     }
                 })
                 .collect();
