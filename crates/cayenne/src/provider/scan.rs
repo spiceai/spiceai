@@ -483,9 +483,19 @@ impl SnapshotScanRef {
     /// a guard that releases the references on drop.
     /// A guard of files listed from no catalog state, which holds every
     /// release of a retired file while it lives
-    /// ([`SnapshotScanRefs::oldest_listed_at`]).
+    /// ([`SnapshotScanRefs::oldest_listed_at`]), unless
+    /// [`Self::record_compaction_listing`] stamps it.
     pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
         Self::pinned(refs, snapshot_ids, None, None, None)
+    }
+
+    /// Stamp the guard of a compaction, taken before it listed its files, with
+    /// the catalog commit it listed them at. Only the commit read with the
+    /// files will do: they name none retired at that commit or before.
+    pub(super) fn record_compaction_listing(&self, commit: u64) {
+        if let Some(held) = self.refs.lock().pins.get_mut(&self.pin) {
+            held.listed_at = Some(held.listed_at.map_or(commit, |listed| listed.min(commit)));
+        }
     }
 
     /// The guard of a pin taken now, or of `taken`, the pin a

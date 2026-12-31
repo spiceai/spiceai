@@ -33,6 +33,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray};
+use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -344,10 +345,58 @@ pub(crate) fn validate_storage(
     Ok(())
 }
 
-pub(crate) type Observed = Result<Arc<ObservedFile>, String>;
+/// Why written files got no full-text run. Kept apart from other failures, a refused
+/// reservation still reads as running out of memory where the write or compaction reports it.
+#[derive(Debug, Clone)]
+pub(crate) enum FullTextError {
+    /// The memory pool refused a reservation.
+    OutOfMemory(String),
+    Failed(String),
+}
+
+impl FullTextError {
+    /// The error of a reservation the memory pool did not grant.
+    fn from_reservation(error: &DataFusionError) -> Self {
+        match error.find_root() {
+            DataFusionError::ResourcesExhausted(message) => Self::OutOfMemory(message.clone()),
+            error => Self::Failed(error.to_string()),
+        }
+    }
+
+    /// The same failure with `context` before its message.
+    fn context(self, context: &str) -> Self {
+        match self {
+            Self::OutOfMemory(message) => Self::OutOfMemory(format!("{context}: {message}")),
+            Self::Failed(message) => Self::Failed(format!("{context}: {message}")),
+        }
+    }
+
+    /// The failure as an error of the table named `table`.
+    pub(crate) fn into_table_error(self, table: &str) -> crate::provider::Error {
+        match self {
+            Self::OutOfMemory(message) => crate::provider::Error::DataFusion {
+                source: DataFusionError::ResourcesExhausted(format!(
+                    "Index the text of table '{table}': {message}"
+                )),
+            },
+            Self::Failed(message) => crate::provider::Error::Internal {
+                table: table.to_owned(),
+                message,
+            },
+        }
+    }
+}
+
+impl From<String> for FullTextError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+pub(crate) type Observed = Result<Arc<ObservedFile>, FullTextError>;
 
 /// One file being written: its analysis so far, or the error that stopped it.
-type PendingSlot = Arc<Mutex<Result<PendingFile, String>>>;
+type PendingSlot = Arc<Mutex<Result<PendingFile, FullTextError>>>;
 
 /// A file being written: its rows so far, analyzed as they are written. No raw column
 /// values are kept until the publication encodes its runs.
@@ -365,7 +414,7 @@ impl PendingFile {
     }
 
     /// Analyze `column`'s rows into the builder, and size the reservation to the builder.
-    fn analyze(&mut self, config: &FullTextWrite, column: &ArrayRef) -> Result<(), String> {
+    fn analyze(&mut self, config: &FullTextWrite, column: &ArrayRef) -> Result<(), FullTextError> {
         for row in 0..column.len() {
             let text = string_at(column, row)?;
             if !text.is_empty() {
@@ -382,7 +431,7 @@ impl PendingFile {
         }
         self.memory
             .try_resize(self.builder.approx_bytes())
-            .map_err(|error| error.to_string())
+            .map_err(|error| FullTextError::from_reservation(&error))
     }
 }
 
@@ -401,7 +450,7 @@ pub(crate) struct EarlyRuns {
 
 /// The outcome of a file's early run upload. It can be awaited more than once, so a retried
 /// publication gets the same record without uploading again.
-pub(crate) type RunUpload = Shared<BoxFuture<'static, Result<IndexRunRecord, String>>>;
+pub(crate) type RunUpload = Shared<BoxFuture<'static, Result<IndexRunRecord, FullTextError>>>;
 
 /// A written file, as the publication finds it.
 pub(crate) struct ObservedFile {
@@ -491,18 +540,19 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
             return;
         };
         if file.builder.row_count() != first {
-            *capture = Err(format!("Invalid physical row offset for '{name}'"));
+            *capture = Err(format!("Invalid physical row offset for '{name}'").into());
             return;
         }
         let Some(column) = batch.column_by_name(&self.config.column) else {
             *capture = Err(format!(
                 "Missing full-text column '{}' in '{name}'",
                 self.config.column
-            ));
+            )
+            .into());
             return;
         };
         if let Err(error) = file.analyze(&self.config, column) {
-            *capture = Err(format!("Analyze full-text rows of '{name}': {error}"));
+            *capture = Err(error.context(&format!("Analyze full-text rows of '{name}'")));
         }
     }
 
@@ -544,7 +594,7 @@ impl WriteObserver {
     fn observe(&self, name: &str, footer: &vortex::file::Footer) -> Observed {
         let entry = self.pending.lock().remove(name);
         let captured = match entry {
-            Some(entry) => std::mem::replace(&mut *entry.lock(), Err(String::new())),
+            Some(entry) => std::mem::replace(&mut *entry.lock(), Err(String::new().into())),
             None => Ok(PendingFile::new(&self.pool)),
         };
         let file = captured?;
@@ -553,7 +603,8 @@ impl WriteObserver {
             return Err(format!(
                 "Captured {rows} full-text rows for '{name}', expected {}",
                 footer.row_count()
-            ));
+            )
+            .into());
         }
         let min_rows = self.config.search.run_target_rows.get() as u64;
         let content = match &self.early {
@@ -589,7 +640,9 @@ impl EarlyRuns {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     encode_builders([(name.as_str(), &builder)], &pool)
                 }))
-                .unwrap_or_else(|_| Err("Full-text index encoding task panicked".to_owned()));
+                .unwrap_or_else(|_| {
+                    Err("Full-text index encoding task panicked".to_owned().into())
+                });
                 drop(builder);
                 drop(memory);
                 let _ = send.send(result);
@@ -603,13 +656,14 @@ impl EarlyRuns {
                 .await
                 .map_err(|error| format!("Failed to write a full-text run: {error}"))?;
             drop(run_memory);
-            Ok::<_, String>(record)
+            Ok::<_, FullTextError>(record)
         });
         let abort = task.abort_handle();
-        let upload: BoxFuture<'static, Result<IndexRunRecord, String>> = Box::pin(async move {
-            task.await
-                .map_err(|error| format!("Full-text index run task did not finish: {error}"))?
-        });
+        let upload: BoxFuture<'static, Result<IndexRunRecord, FullTextError>> =
+            Box::pin(async move {
+                task.await
+                    .map_err(|error| format!("Full-text index run task did not finish: {error}"))?
+            });
         ObservedContent::Run {
             key,
             upload: upload.shared(),
@@ -624,7 +678,7 @@ impl EarlyRuns {
 pub(crate) fn encode_observed(
     files: &[(String, Arc<ObservedFile>)],
     pool: &Arc<dyn MemoryPool>,
-) -> Result<(EncodedRun, MemoryReservation), String> {
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
     let builders = files
         .iter()
         .map(|(name, file)| match &file.content {
@@ -641,7 +695,7 @@ pub(crate) fn encode_observed(
 fn encode_builders<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a FileBuilder)> + Clone,
     pool: &Arc<dyn MemoryPool>,
-) -> Result<(EncodedRun, MemoryReservation), String> {
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
     let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
     // The encoded run is about the size of its builders.
     memory
@@ -652,7 +706,7 @@ fn encode_builders<'a>(
                 .map(|(_, builder)| builder.approx_bytes())
                 .sum(),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| FullTextError::from_reservation(&error))?;
     let run = cayenne_text_search::encode_files(files).map_err(|error| error.to_string())?;
     Ok((run, memory))
 }

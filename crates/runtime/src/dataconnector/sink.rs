@@ -326,8 +326,18 @@ impl DataConnectorFactory for SinkConnectorFactory {
                 ConnectorComponent::Catalog(_) => None,
             };
 
+            // The metrics store schema is fixed, so a deprecated `otlp_metrics: all` dataset
+            // with no checkpoint yet is registered at load and answers queries before its
+            // first export.
+            let stores_metrics = matches!(
+                &params.component,
+                ConnectorComponent::Dataset(spec) if sets_deprecated_metrics_param(spec)
+            );
             let mut connector = match checkpoint_schema {
                 Some(schema) => SinkConnector::with_known_schema(schema),
+                None if stores_metrics => SinkConnector::with_known_schema(Arc::clone(
+                    &crate::opentelemetry_store::METRICS_STORE_SCHEMA,
+                )),
                 None => SinkConnector::new(placeholder_schema()),
             };
             if let ConnectorComponent::Dataset(spec) = &params.component {
