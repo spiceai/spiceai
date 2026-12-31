@@ -54562,6 +54562,60 @@ impl CayenneTableProvider {
         }
     }
 
+    /// `write_lock`, taken once no inline write waits for its commit to
+    /// publish, for a statement that reads rows and then deletes them. Such a
+    /// write no longer holds `write_lock`. The read would miss its rows, and
+    /// the delete, which works on the inline rows the catalog holds, would
+    /// remove them unread.
+    ///
+    /// The wait holds `write_lock`, so a steady load of inline writes cannot
+    /// prolong it, except while a scope that may write again holds one of
+    /// them: that write may need the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when one wait for an inline write lasts longer than
+    /// [`STAGED_WRITE_DRAIN_TIMEOUT`].
+    pub(crate) async fn lock_write_after_inline_writes(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let mut scopes = self.held_publishes.subscribe();
+        loop {
+            let write_guard = self.write_lock_arc().lock_owned().await;
+            let published_or_unsealed =
+                |scopes: &UnpublishedScopes| scopes.publishes == 0 || !scopes.publishers_sealed();
+            if self
+                .all_published_once(&mut scopes, published_or_unsealed)
+                .await?
+            {
+                return Ok(write_guard);
+            }
+            drop(write_guard);
+            self.all_published_once(&mut scopes, UnpublishedScopes::publishers_sealed)
+                .await?;
+        }
+    }
+
+    /// Wait until `ready` holds for the unpublished scopes, at most
+    /// [`STAGED_WRITE_DRAIN_TIMEOUT`]; whether no inline write is unpublished
+    /// then.
+    async fn all_published_once(
+        &self,
+        scopes: &mut tokio::sync::watch::Receiver<UnpublishedScopes>,
+        ready: impl FnMut(&UnpublishedScopes) -> bool,
+    ) -> Result<bool> {
+        match tokio::time::timeout(STAGED_WRITE_DRAIN_TIMEOUT, scopes.wait_for(ready)).await {
+            Ok(Ok(scopes)) => Ok(scopes.publishes == 0),
+            Ok(Err(_)) | Err(_) => Err(Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: format!(
+                    "An earlier write did not commit within {} s, so this update was not applied; retry it",
+                    STAGED_WRITE_DRAIN_TIMEOUT.as_secs()
+                ),
+            }),
+        }
+    }
+
     /// Whether a write's publish waits for the commit of the record that holds
     /// its catalog change. Its deletes are in the catalog but not yet in the
     /// in-memory deletion index, so a compaction that ran now would rewrite
