@@ -107,7 +107,8 @@ steps:
                    UNHEX(LPAD(HEX(i), 8, '0'))
             FROM seq;
 
-  - start: {}
+  # The variants start together and can take several minutes to reach MySQL.
+  - start: { ready-timeout: 400s }
   - query: SELECT * FROM orders
     eventually: 90s
   - query: SELECT * FROM customers
@@ -160,7 +161,7 @@ steps:
       src:
         - DELETE FROM orders WHERE o_id % 11 = 0
         - UPDATE customers SET c_active = NOT c_active
-  - start: {}
+  - start: { ready-timeout: 400s }
   - query: SELECT * FROM orders
     eventually: 90s
   - query: SELECT * FROM customers
@@ -251,8 +252,9 @@ steps:
   - start-source: src
   - source-exec: { src: "UPDATE orders SET o_status = 'W' WHERE o_id = 2" }
     only: *object-native-data
+  # After a long MySQL outage the next connection attempt can be minutes away.
   - query: SELECT * FROM orders
-    eventually: 90s
+    eventually: 240s
     only: *object-native-data
   - query: SELECT * FROM customers
     oracle-sql: SELECT c_id, c_name, c_segment, c_balance, c_active, c_since FROM customers
@@ -312,6 +314,7 @@ steps:
   # of its instance. The columns are named because an acceleration loaded again
   # from the source (cayenne-memory) takes the source's new column.
   - restart: {}
+    ready-timeout: 400s
   - source-exec:
       src:
         - UPDATE customers SET c_balance = c_balance + 1 WHERE c_id = 502

@@ -105,13 +105,15 @@ steps:
   # Restarts with the source idle: a dataset whose stream has caught up is
   # ready in seconds, without waiting for unrelated writes on the server to
   # move its WAL (#15038).
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
+  # Without that, the wait lasts until the server's next checkpoint, minutes
+  # away, so the limit can leave room for a slow first connection.
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }
+  - restart: { ready-timeout: 60s }

@@ -196,6 +196,30 @@ impl PartialEq<String> for ListingSuffix {
     }
 }
 
+/// The files under a listing table's path that a dataset reads, by their location in the
+/// object store. For a connector whose locations select files by a rule that
+/// [`ListingTableUrl`]'s own glob does not follow.
+#[derive(Clone)]
+pub struct FileSelection(Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl FileSelection {
+    #[must_use]
+    pub fn new(selects: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(selects))
+    }
+
+    #[must_use]
+    pub fn selects(&self, location: &Path) -> bool {
+        (self.0)(location)
+    }
+}
+
+impl std::fmt::Debug for FileSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileSelection").finish_non_exhaustive()
+    }
+}
+
 /// The listing options and file schema a dataset's listing table is built from, as
 /// [`ListingTableConnector::listing_table_template`] resolves them.
 ///
@@ -236,13 +260,39 @@ impl ListingTableTemplate {
     /// Returns an error if the listing options do not fit the file schema, such as a metadata
     /// column whose name a file column already uses.
     pub fn build(&self, table_path: ListingTableUrl) -> DFResult<Arc<dyn TableProvider>> {
-        let table = Arc::new(self.listing_table(table_path.clone())?);
-        Ok(self.wrap(table, table_path))
+        let table = Arc::new(self.listing_table(table_path.clone(), None)?);
+        Ok(self.wrap(table, table_path, None))
     }
 
-    fn listing_table(&self, table_path: ListingTableUrl) -> DFResult<ListingTable> {
-        let options =
+    /// Like [`Self::build`], reading only the data files under `table_path` that `selection`
+    /// selects, whether a scan finds a file by listing or by a `_location` predicate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::build`].
+    pub fn build_selected(
+        &self,
+        table_path: ListingTableUrl,
+        selection: &FileSelection,
+    ) -> DFResult<Arc<dyn TableProvider>> {
+        let table = Arc::new(self.listing_table(table_path.clone(), Some(selection))?);
+        Ok(self.wrap(table, table_path, Some(selection)))
+    }
+
+    fn listing_table(
+        &self,
+        table_path: ListingTableUrl,
+        selection: Option<&FileSelection>,
+    ) -> DFResult<ListingTable> {
+        let mut options =
             with_format_selected_file_filter(self.options.clone(), &table_path, &self.extension);
+        if let Some(selection) = selection {
+            let data_files = options.file_filter.take();
+            options = options.with_file_filter(Some(Arc::new(SelectedDataFiles {
+                selection: selection.clone(),
+                data_files,
+            })));
+        }
         let config = ListingTableConfig::new(table_path)
             .with_listing_options(options)
             .with_schema(Arc::clone(&self.schema));
@@ -269,15 +319,18 @@ impl ListingTableTemplate {
         &self,
         table: Arc<ListingTable>,
         table_path: ListingTableUrl,
+        selection: Option<&FileSelection>,
     ) -> Arc<dyn TableProvider> {
         let pruning = has_location_metadata(table.options()).then(|| {
-            Arc::new(LocationPruningListingTable::new(
+            let mut pruning = LocationPruningListingTable::new(
                 Arc::clone(&table),
                 Arc::clone(&self.object_store),
                 table_path.clone(),
                 Arc::clone(&self.schema),
                 self.extension.as_str(),
-            ))
+            );
+            pruning.selection = selection.cloned();
+            Arc::new(pruning)
         });
         // A file dataset is read as its files are at query time, not as they were
         // listed at its first scan. A listing with no matching data file is an
@@ -290,6 +343,7 @@ impl ListingTableTemplate {
             table_path,
             self.dataset_name.clone(),
             self.extension.clone(),
+            selection.cloned(),
         );
         match self.schema_drift_guard() {
             Some(guard) => FileSchemaDriftLayer::over(table, guard),
@@ -340,8 +394,14 @@ fn reject_empty_listing(
     table_path: ListingTableUrl,
     dataset_name: String,
     extension: String,
+    selection: Option<FileSelection>,
 ) -> Arc<dyn TableProvider> {
-    let is_data_file = move |meta: &ObjectMeta| listed_object_is_data_file(meta, &extension);
+    let is_data_file = move |meta: &ObjectMeta| {
+        listed_object_is_data_file(meta, &extension)
+            && selection
+                .as_ref()
+                .is_none_or(|selection| selection.selects(&meta.location))
+    };
     match pruning {
         Some(pruning) => {
             let skips: ScanSkipsListing = {
@@ -384,6 +444,8 @@ struct LocationPruningListingTable {
     /// A `location` predicate names objects without listing them, so the objects it names
     /// are checked against it with [`file_matches_extension`].
     listing_extension: String,
+    /// The files under `table_path` the dataset reads; every data file when `None`.
+    selection: Option<FileSelection>,
 }
 
 impl LocationPruningListingTable {
@@ -400,6 +462,7 @@ impl LocationPruningListingTable {
             table_path,
             file_schema,
             listing_extension: listing_extension.into(),
+            selection: None,
         }
     }
 
@@ -783,6 +846,13 @@ impl TableProvider for LocationPruningListingTable {
             }
 
             let path = Path::from(url.path().trim_start_matches('/'));
+            if self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| !selection.selects(&path))
+            {
+                continue;
+            }
 
             let meta = match self.object_store.head(&path).await {
                 Ok(m) => m,
@@ -1866,13 +1936,16 @@ pub trait ListingTableConnector: DataConnector {
                 })?;
 
         // This shouldn't error because we're passing the schema and options correctly.
-        let table_arc = Arc::new(template.listing_table(table_path.clone()).boxed().context(
-            crate::InternalSnafu {
-                dataconnector: format!("{self}"),
-                connector_component: ConnectorComponent::from(dataset),
-                code: "LTC-RP-LTTN".to_string(), // ListingTableConnector-ReadProvider-ListingTableTryNew
-            },
-        )?);
+        let table_arc = Arc::new(
+            template
+                .listing_table(table_path.clone(), None)
+                .boxed()
+                .context(crate::InternalSnafu {
+                    dataconnector: format!("{self}"),
+                    connector_component: ConnectorComponent::from(dataset),
+                    code: "LTC-RP-LTTN".to_string(), // ListingTableConnector-ReadProvider-ListingTableTryNew
+                })?,
+        );
 
         // For S3 single-file datasets with acceleration enabled, wrap with a caching layer
         // that checks ETag/Version ID to skip unnecessary re-fetches when file hasn't changed.
@@ -1905,7 +1978,7 @@ pub trait ListingTableConnector: DataConnector {
             ));
         }
 
-        Ok(template.wrap(table_arc, table_path))
+        Ok(template.wrap(table_arc, table_path, None))
     }
 
     /// Resolves the listing options and schema [`Self::create_listing_table`] builds the
@@ -3171,6 +3244,30 @@ impl ListingFileFilter for FormatSelectedDataFiles {
             &Path::from(format!("0000000000000000_0.{file_extension}")),
             &self.extension,
         )
+    }
+}
+
+/// The data files of a table built over a [`FileSelection`]: those `data_files` accepts, of
+/// the ones it selects.
+#[derive(Debug)]
+struct SelectedDataFiles {
+    selection: FileSelection,
+    data_files: Option<Arc<dyn ListingFileFilter>>,
+}
+
+impl ListingFileFilter for SelectedDataFiles {
+    fn is_data_file(&self, object: &ObjectMeta) -> DFResult<bool> {
+        if !self.selection.selects(&object.location) {
+            return Ok(false);
+        }
+        self.data_files
+            .as_ref()
+            .map_or(Ok(true), |data_files| data_files.is_data_file(object))
+    }
+
+    fn accepts_inserted_files(&self, _file_extension: &str) -> bool {
+        // The name of an inserted file is not known here, so nothing says it is selected.
+        false
     }
 }
 
@@ -8773,6 +8870,7 @@ mod tests {
             table_path.clone(),
             "test_table".to_string(),
             ".parquet".to_string(),
+            None,
         );
 
         ctx.register_table("test_table", provider)
@@ -10470,6 +10568,21 @@ mod tests {
         );
     }
 
+    /// Scans a local Parquet file through `DataFusion`, the reader path a file or
+    /// object-store dataset takes.
+    async fn scan_parquet_file(
+        path: &std::path::Path,
+    ) -> datafusion::error::Result<Vec<RecordBatch>> {
+        datafusion::execution::context::SessionContext::new()
+            .read_parquet(
+                path.to_str().expect("a UTF-8 path"),
+                datafusion::prelude::ParquetReadOptions::default(),
+            )
+            .await?
+            .collect()
+            .await
+    }
+
     /// A Parquet dictionary page whose header declares more values than its body can
     /// hold is a scan error, raised before the reader sizes the dictionary to that
     /// count, and an honest dictionary page still reads.
@@ -10482,25 +10595,12 @@ mod tests {
     /// `DataFusion` Parquet scan, the reader path a file or object-store dataset takes.
     #[tokio::test]
     async fn a_dictionary_page_declaring_more_values_than_its_body_holds_is_an_error() {
-        use datafusion::execution::context::SessionContext;
         use datafusion::parquet::arrow::ArrowWriter;
         use datafusion::parquet::basic::Compression;
         use datafusion::parquet::file::properties::WriterProperties;
         use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
-        use datafusion::prelude::ParquetReadOptions;
 
         const VALUES: [i64; 5] = [10, 20, 10, 30, 20];
-
-        async fn scan(path: &std::path::Path) -> datafusion::error::Result<Vec<RecordBatch>> {
-            SessionContext::new()
-                .read_parquet(
-                    path.to_str().expect("a UTF-8 path"),
-                    ParquetReadOptions::default(),
-                )
-                .await?
-                .collect()
-                .await
-        }
 
         let schema = Arc::new(arrow::datatypes::Schema::new(vec![
             arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
@@ -10548,7 +10648,9 @@ mod tests {
         std::fs::write(&honest_path, &file).expect("writes the honest file");
         std::fs::write(&over_capacity_path, &over_capacity).expect("writes the patched file");
 
-        let batches = scan(&honest_path).await.expect("scans the honest file");
+        let batches = scan_parquet_file(&honest_path)
+            .await
+            .expect("scans the honest file");
         let read: Vec<i64> = batches
             .iter()
             .flat_map(|batch| {
@@ -10566,12 +10668,109 @@ mod tests {
             "the honest dictionary page has to read back unchanged"
         );
 
-        let Err(error) = scan(&over_capacity_path).await else {
+        let Err(error) = scan_parquet_file(&over_capacity_path).await else {
             panic!("a dictionary page declaring 4 values in 24 bytes was decoded");
         };
         assert!(
             error.to_string().contains(
                 "Dictionary page declares 4 values but its 24 bytes can hold at most 3 INT64 values"
+            ),
+            "the scan failed, but not on the dictionary bound: {error}"
+        );
+    }
+
+    /// A Parquet file with a zero-width fixed binary column scans back its rows, and a
+    /// dictionary page that declares a second value for that column is a scan error.
+    ///
+    /// The Arrow writer dictionary-encodes such a column as one value, the empty byte
+    /// string, in a page of 0 bytes. The dictionary bound of the `spiceai/arrow-rs`
+    /// fork divides a page's bytes by the value width, so it has a rule of its own for
+    /// a width of 0: at most one value. Without that rule every scan of such a file
+    /// fails on the bound.
+    #[tokio::test]
+    async fn a_zero_width_fixed_binary_dictionary_reads_back_and_holds_one_value() {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::basic::Compression;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+            arrow::datatypes::Field::new(
+                "tag",
+                arrow::datatypes::DataType::FixedSizeBinary(0),
+                true,
+            ),
+        ]));
+        let tags = arrow::array::FixedSizeBinaryArray::try_new_with_len(
+            0,
+            arrow::buffer::Buffer::from(Vec::<u8>::new()),
+            Some(arrow::buffer::NullBuffer::from(vec![true, false, true])),
+            3,
+        )
+        .expect("builds a zero-width column");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])),
+                Arc::new(tags),
+            ],
+        )
+        .expect("builds a batch");
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(properties))
+            .expect("parquet writer");
+        writer.write(&batch).expect("writes the batch");
+        writer.close().expect("closes the file");
+
+        let reader =
+            SerializedFileReader::new(bytes::Bytes::from(file.clone())).expect("reads the footer");
+        let dictionary_offset = reader
+            .metadata()
+            .row_group(0)
+            .column(1)
+            .dictionary_page_offset()
+            .expect("the zero-width column is dictionary-encoded");
+        let dictionary_offset = usize::try_from(dictionary_offset).expect("a file offset");
+
+        // `num_values` in the compact Thrift dictionary page header, as in the test
+        // above: 0x02 is the zigzag varint for 1, and 0x04 declares 2.
+        let num_values_at = file[dictionary_offset..]
+            .windows(3)
+            .position(|bytes| bytes[0] & 0x0F == 0x0C && bytes[1..] == [0x15, 0x02])
+            .map(|at| dictionary_offset + at + 2)
+            .expect("the dictionary page header declares 1 value");
+        let mut two_values = file.clone();
+        two_values[num_values_at] = 0x04;
+
+        let dir = tempfile::tempdir().expect("creates a temporary directory");
+        let honest_path = dir.path().join("honest.parquet");
+        let two_values_path = dir.path().join("two_values.parquet");
+        std::fs::write(&honest_path, &file).expect("writes the honest file");
+        std::fs::write(&two_values_path, &two_values).expect("writes the patched file");
+
+        let batches = scan_parquet_file(&honest_path)
+            .await
+            .expect("scans the zero-width column");
+        let read = arrow::compute::concat_batches(&schema, &batches)
+            .expect("the scan returns the written schema");
+        assert_eq!(
+            read.columns(),
+            batch.columns(),
+            "the ids and the NULL in the zero-width column have to read back unchanged"
+        );
+
+        let Err(error) = scan_parquet_file(&two_values_path).await else {
+            panic!("a zero-width dictionary page declaring 2 values was decoded");
+        };
+        assert!(
+            error.to_string().contains(
+                "Dictionary page declares 2 values but its 0 bytes can hold at most 1 \
+                 FIXED_LEN_BYTE_ARRAY values"
             ),
             "the scan failed, but not on the dictionary bound: {error}"
         );

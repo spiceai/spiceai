@@ -919,10 +919,12 @@ impl PhysicalOptimizerRule for CayenneStatsAggregateRewriter {
             };
 
             // Soundness guard #1: whole-file statistics describe the unfiltered
-            // file. A scan carrying a pushed-down predicate (or dynamic join
+            // file. A scan evaluating a pushed-down predicate (or dynamic join
             // filter) returns a row subset whose aggregate the footer cannot
-            // answer, so decline and leave the real scan+aggregate in place.
-            if scan.has_pushed_filter() {
+            // answer, so decline and leave the real scan+aggregate in place. A
+            // scan restricted only by conjuncts its listed files prove reads
+            // every row of those files, and its statistics are theirs.
+            if scan.has_row_filter() {
                 return Ok(Transformed::no(node));
             }
 
@@ -980,6 +982,23 @@ fn stats_aggregate_source_for_aggregate(
 fn cayenne_scan_input(plan: &Arc<dyn ExecutionPlan>) -> Option<&CayenneAccelerationExec> {
     if let Some(cayenne_scan) = plan.downcast_ref::<CayenneAccelerationExec>() {
         return Some(cayenne_scan);
+    }
+
+    // A projection that selects columns under their own names, as planning
+    // leaves to trim the scan's output, changes no value. The fold reads the
+    // statistics of the aggregate's input through it.
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let selects_own_columns = projection.expr().iter().all(|projected| {
+            projected
+                .expr
+                .downcast_ref::<Column>()
+                .is_some_and(|column| column.name() == projected.alias)
+        });
+        return if selects_own_columns {
+            cayenne_scan_input(projection.input())
+        } else {
+            None
+        };
     }
 
     if !plan.is::<RepartitionExec>()
