@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use snafu::{ResultExt, Snafu, ensure};
 use tokio::sync::oneshot;
@@ -935,9 +935,12 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
     let mut waiting: VecDeque<(Vec<u8>, oneshot::Sender<Result<u64>>)> = VecDeque::new();
     let mut failed: Option<Error> = None;
     let mut full = false;
+    let mut gather = Duration::ZERO;
+    let mut last_group = 0;
     loop {
         let mut next = if waiting.is_empty() || full {
             let command = commands.recv_timeout(WITNESS_AFTER).or_else(|idle| {
+                gather = Duration::ZERO;
                 if failed.is_none()
                     && let Err(error) = engine.witness()
                 {
@@ -964,6 +967,11 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
         } else {
             commands.try_recv().ok()
         };
+        // After a concurrent commit, the exporters we just woke tend to
+        // return together. Give them a fraction of one flush to share the
+        // next group. Never extend the deadline or wait on a backlog.
+        let deadline = (waiting.is_empty() && !gather.is_zero()).then(|| Instant::now() + gather);
+        let mut bytes = 0usize;
         while let Some(command) = next {
             match (command, &failed) {
                 (Command::Append(_, reply), Some(error)) => {
@@ -971,7 +979,10 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                         cause: Arc::new(error.clone()),
                     }));
                 }
-                (Command::Append(payload, reply), None) => waiting.push_back((payload, reply)),
+                (Command::Append(payload, reply), None) => {
+                    bytes = bytes.saturating_add(payload.len());
+                    waiting.push_back((payload, reply));
+                }
                 (Command::Stop(reply), failure) => {
                     let result = match failure {
                         Some(error) => Err(error.clone()),
@@ -999,7 +1010,22 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                     full = false;
                 }
             }
+            // A busy producer must not keep the worker draining the
+            // channel past a full group. A full log, in contrast, needs
+            // to keep receiving until a release makes space.
+            if !full && bytes >= engine.max_group_bytes() {
+                break;
+            }
             next = commands.try_recv().ok();
+            if next.is_none()
+                && !waiting.is_empty()
+                && waiting.len() < last_group
+                && !full
+                && let Some(remaining) =
+                    deadline.and_then(|end| end.checked_duration_since(Instant::now()))
+            {
+                next = commands.recv_timeout(remaining).ok();
+            }
         }
         if waiting.is_empty() || full {
             continue;
@@ -1009,6 +1035,7 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
             .map(|(payload, _)| payload.as_slice())
             .collect();
         let first = engine.next_seq();
+        let started = Instant::now();
         match engine.append(&payloads) {
             Ok(0) => full = true,
             Ok(taken) => {
@@ -1030,6 +1057,12 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                     failed = Some(error);
                     continue;
                 }
+                last_group = taken;
+                gather = if taken > 1 {
+                    (started.elapsed() / 8).min(Duration::from_micros(250))
+                } else {
+                    Duration::ZERO
+                };
                 for (seq, (_, reply)) in (first..).zip(waiting.drain(..taken)) {
                     let _ = reply.send(Ok(seq));
                 }

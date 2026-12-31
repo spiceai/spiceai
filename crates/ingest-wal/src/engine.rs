@@ -1046,6 +1046,10 @@ impl<S: Storage> Engine<S> {
         self.next_seq
     }
 
+    pub(crate) fn max_group_bytes(&self) -> usize {
+        self.options.max_group_bytes
+    }
+
     pub(crate) fn attempted_in_last_append(&self) -> usize {
         self.attempted
     }
