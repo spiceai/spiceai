@@ -473,6 +473,7 @@ impl CayenneTableProvider {
                 picked_bytes: input.files.iter().map(|file| file.size).sum(),
                 picked_row_count: Some(rows),
                 positions_applied: rows_deleted,
+                layout: None,
                 scan_snapshot_id: &input.snapshot_id,
                 new_snapshot_id: &merge.id,
             })
