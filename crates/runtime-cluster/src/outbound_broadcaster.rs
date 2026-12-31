@@ -36,7 +36,7 @@ use runtime_proto::{
     BytesArray, ExecutorControlMessage, ExecutorStatistics, FlightEndpoint, GpuInventory,
     HeldModels, PartitionsLoaded, executor_control_message::Message as ExecutorMessage,
 };
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc};
 
 /// Per-scheduler timeout for queueing an outbound message. Keeps a stuck/slow
 /// scheduler from blocking sends to its peers.
@@ -99,10 +99,8 @@ struct ExecutorOutboundBroadcasterInner {
     /// readiness ack would be broadcast to zero schedulers and lost, leaving
     /// the dataset (and the cluster) stuck in `Refreshing` forever.
     latest_partitions_loaded: RwLock<HashMap<String, CachedAck>>,
-    /// Latest statistics report per table, replayed to schedulers on
-    /// (re)connect: a scheduler marks a table `Ready` only once an executor has
-    /// reported statistics for it.
-    latest_statistics: RwLock<HashMap<String, ExecutorStatistics>>,
+    /// Wakes the statistics reporter; see [`ExecutorOutboundBroadcaster::statistics_requested`].
+    statistics_request: Notify,
     /// The last load sequence handed out; see [`ExecutorOutboundBroadcaster::next_load_sequence`].
     load_sequence: AtomicU64,
     /// Per table with a load running, the sequence of the newest load started;
@@ -130,7 +128,7 @@ impl ExecutorOutboundBroadcaster {
                 streams: RwLock::new(HashMap::new()),
                 executor_id: RwLock::new(executor_id),
                 latest_partitions_loaded: RwLock::new(HashMap::new()),
-                latest_statistics: RwLock::new(HashMap::new()),
+                statistics_request: Notify::new(),
                 load_sequence: AtomicU64::new(0),
                 loads_in_flight: parking_lot::Mutex::default(),
                 flight_endpoint: RwLock::new(None),
@@ -299,6 +297,9 @@ impl ExecutorOutboundBroadcaster {
                     break;
                 }
             }
+        }
+        if replayed > 0 {
+            self.inner.statistics_request.notify_one();
         }
         if replayed == total {
             tracing::info!(
@@ -477,44 +478,6 @@ impl ExecutorOutboundBroadcaster {
         true
     }
 
-    /// Replays the latest statistics report of every table to a single scheduler
-    /// over `tx`, that scheduler's just-established control stream sender. Call
-    /// it before [`Self::replay_partitions_loaded`], so the scheduler has a
-    /// table's statistics when it evaluates the table's acks.
-    ///
-    /// Must only be called once the stream is established, like
-    /// [`Self::replay_partitions_loaded`]. Returns the number of reports queued
-    /// for the scheduler.
-    pub async fn replay_executor_statistics(
-        &self,
-        scheduler_address: &str,
-        tx: &mpsc::Sender<ExecutorControlMessage>,
-    ) -> usize {
-        let reports: Vec<ExecutorStatistics> = self
-            .inner
-            .latest_statistics
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect();
-        let executor_id = self.inner.executor_id.read().await.clone();
-        let mut replayed = 0usize;
-        for report in reports {
-            let payload = executor_statistics_message(executor_id.clone(), report);
-            // The periodic report repeats what is not replayed here.
-            if !matches!(
-                tokio::time::timeout(SEND_TIMEOUT, tx.send(payload)).await,
-                Ok(Ok(()))
-            ) {
-                tracing::debug!("ExecutorStatistics replay to {scheduler_address} aborted");
-                break;
-            }
-            replayed += 1;
-        }
-        replayed
-    }
-
     /// Broadcasts a `PartitionsLoaded` message to every connected scheduler.
     /// Returns the number of schedulers the message was queued for.
     ///
@@ -585,34 +548,40 @@ impl ExecutorOutboundBroadcaster {
                 }
             }
         }
+        if sent > 0 {
+            self.inner.statistics_request.notify_one();
+        }
         sent
+    }
+
+    /// Resolves when `PartitionsLoaded` has been sent to a scheduler since the
+    /// previous call. A scheduler marks a loaded table `Ready` only once an
+    /// executor has reported statistics for it, so the reporter must follow with
+    /// them instead of waiting for its next interval.
+    pub async fn statistics_requested(&self) {
+        self.inner.statistics_request.notified().await;
     }
 
     /// Broadcasts a per-table [`ExecutorStatistics`] report to every connected
     /// scheduler. Decoupled from `PartitionsLoaded` (readiness) so it can be sent
     /// periodically for any table the executor serves, including cayenne catalog
-    /// tables. Best-effort with a short per-scheduler timeout. The report is also
-    /// cached (latest per table) for [`Self::replay_executor_statistics`].
+    /// tables. Best-effort with a short per-scheduler timeout.
     pub async fn broadcast_executor_statistics(
         &self,
         table_name: String,
         statistics: Vec<u8>,
         column_names: Vec<String>,
     ) -> usize {
-        let report = ExecutorStatistics {
-            table_name,
-            statistics,
-            column_names,
-        };
-        // Cache before snapshotting streams, like `broadcast_partitions_loaded`.
-        self.inner
-            .latest_statistics
-            .write()
-            .await
-            .insert(report.table_name.clone(), report.clone());
-
         let executor_id = self.inner.executor_id.read().await.clone();
-        let payload = executor_statistics_message(executor_id, report);
+        let payload = ExecutorControlMessage {
+            executor_id,
+            message: Some(ExecutorMessage::ExecutorStatistics(ExecutorStatistics {
+                table_name,
+                statistics,
+                column_names,
+            })),
+            process_id: String::new(),
+        };
 
         let targets: Vec<(String, mpsc::Sender<ExecutorControlMessage>)> = {
             let streams = self.inner.streams.read().await;
@@ -669,17 +638,6 @@ fn held_models_message(executor_id: String, held: HeldModels) -> ExecutorControl
     }
 }
 
-fn executor_statistics_message(
-    executor_id: String,
-    report: ExecutorStatistics,
-) -> ExecutorControlMessage {
-    ExecutorControlMessage {
-        executor_id,
-        message: Some(ExecutorMessage::ExecutorStatistics(report)),
-        process_id: String::new(),
-    }
-}
-
 fn partitions_loaded_message(
     executor_id: String,
     table_name: String,
@@ -708,6 +666,40 @@ mod tests {
             Some(ExecutorMessage::PartitionsLoaded(loaded)) => loaded,
             other => panic!("expected PartitionsLoaded, got {other:?}"),
         }
+    }
+
+    /// A scheduler marks a loaded table `Ready` only once it has statistics for
+    /// it, so a load report that reaches a scheduler, first or replayed, asks
+    /// the reporter for them.
+    #[tokio::test]
+    async fn a_load_report_requests_statistics() {
+        let requested = async |broadcaster: &ExecutorOutboundBroadcaster| {
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                broadcaster.statistics_requested(),
+            )
+            .await
+            .is_ok()
+        };
+        let broadcaster = ExecutorOutboundBroadcaster::new("exec-1".to_string());
+        let report = || {
+            broadcaster.broadcast_partitions_loaded("spice.public.region".to_string(), vec![], 1)
+        };
+        report().await;
+        assert!(!requested(&broadcaster).await, "no scheduler was reached");
+
+        let (tx, _rx) = mpsc::channel(8);
+        broadcaster
+            .register("scheduler-1".to_string(), tx.clone())
+            .await;
+        broadcaster
+            .replay_partitions_loaded("scheduler-1", &tx)
+            .await;
+        assert!(requested(&broadcaster).await, "after the replay");
+
+        report().await;
+        assert!(requested(&broadcaster).await, "after a load");
+        assert!(!requested(&broadcaster).await, "one request per report");
     }
 
     /// Regression test for the small-dataset readiness race (#11152): a
@@ -743,38 +735,6 @@ mod tests {
                 .items,
             vec![vec![1, 2]]
         );
-    }
-
-    /// A scheduler that connects after a table's statistics were reported, such
-    /// as one that restarted, receives the newest report of each table.
-    #[tokio::test]
-    async fn replay_delivers_the_newest_statistics() {
-        let broadcaster = ExecutorOutboundBroadcaster::new("exec-1".to_string());
-        for statistics in [vec![1], vec![2]] {
-            let sent = broadcaster
-                .broadcast_executor_statistics(
-                    "spice.public.region".to_string(),
-                    statistics,
-                    vec!["id".to_string()],
-                )
-                .await;
-            assert_eq!(sent, 0, "no scheduler is connected yet");
-        }
-
-        let (tx, mut rx) = mpsc::channel(8);
-        let replayed = broadcaster
-            .replay_executor_statistics("scheduler-1", &tx)
-            .await;
-        assert_eq!(replayed, 1);
-
-        let msg = rx.recv().await.expect("replayed report");
-        assert_eq!(msg.executor_id, "exec-1");
-        let Some(ExecutorMessage::ExecutorStatistics(report)) = msg.message else {
-            panic!("expected ExecutorStatistics, got {:?}", msg.message);
-        };
-        assert_eq!(report.table_name, "spice.public.region");
-        assert_eq!(report.statistics, vec![2]);
-        assert_eq!(report.column_names, vec!["id".to_string()]);
     }
 
     /// A table counts as loading until the newest load started for it ends.

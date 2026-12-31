@@ -7,6 +7,8 @@ description: >
   without a predicate, and a join of the two tables. Each executor is sent
   the ORDER BY and LIMIT, so it returns at most the limit, and no executor is
   sent a bucket filter, since each holds only the partitions it was assigned.
+  A table whose source is empty has no partitions, and the cluster is ready
+  without them.
   (Losing an executor of a Cayenne acceleration is
   known-failing/cluster-operations/cluster-executor-loss-cayenne.yaml.)
 
@@ -31,6 +33,10 @@ spicepod:
       name: categories
       params: ${sources.duck.params}
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, partition_by: ['bucket(4, id)'] }
+    - from: duckdb:empty
+      name: empty
+      params: ${sources.duck.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, partition_by: ['bucket(4, id)'] }
 
 defaults:
   cluster: { executors: 2 }
@@ -50,6 +56,7 @@ steps:
         INSERT INTO categories VALUES
           (1, 'A', 4.5), (2, 'B', 3.2), (3, 'A', 4.8), (4, 'C', 2.1), (5, 'B', 3.9),
           (6, 'A', 4.2), (7, 'C', 1.8), (8, 'B', 3.5), (9, 'A', 4.6), (10, 'C', 2.7);
+        CREATE TABLE empty (id BIGINT);
   - start: {}
 
   # Every row once, from both executors.
@@ -61,6 +68,8 @@ steps:
   - explain: SELECT id, name, age, city, score FROM test_data ORDER BY id
     contains: [FlightSqlExec]
     omits: ['bucket(']
+
+  - query: SELECT count(*) AS n FROM empty
 
   # ORDER BY ... LIMIT reaches each executor, which returns at most the limit.
   - query: SELECT id, name, score FROM test_data ORDER BY score DESC LIMIT 3

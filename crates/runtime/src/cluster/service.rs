@@ -1188,7 +1188,7 @@ async fn register_executor_flight_endpoint(
     let tls_config_opt = datafusion.cluster_config.client_tls_config();
     match create_executor_flight_client(executor_url, tls_config_opt) {
         Ok(client) => {
-            if !executor_registry
+            if executor_registry
                 .insert_flight_sql_client(
                     executor_id.to_string(),
                     executor_address.to_string(),
@@ -1197,6 +1197,9 @@ async fn register_executor_flight_endpoint(
                 )
                 .await
             {
+                // The executor may have reported its loads before its endpoint.
+                evaluate_acked_tables_readiness(datafusion).await;
+            } else {
                 tracing::debug!(
                     "Ignoring the Flight endpoint of a replaced process of executor {executor_id}"
                 );
@@ -1619,7 +1622,17 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
         return;
     };
 
-    if tracker.is_table_loaded(table, &metadata, datafusion).await {
+    let registry = datafusion.executor_registry();
+    let clients = match registry {
+        Some(registry) => registry.flight_sql_clients_snapshot().await,
+        None => HashMap::new(),
+    };
+    if tracker
+        .is_table_loaded(table, &metadata, datafusion, |executor| {
+            registry.is_none() || clients.contains_key(executor)
+        })
+        .await
+    {
         // Gate readiness on having received at least one executor statistics
         // report for this table. Distributed query plans need the reported
         // row-count statistics to size joins (so DataFusion's cost-based swap
@@ -1628,8 +1641,10 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
         // exhausts the memory pool. The executor always reports per served
         // table (unknown stats when unavailable — see
         // `local_executor_table_statistics`), so a loaded table can't hang
-        // here. Only gates distributed mode: single-node has no registry.
-        if let Some(registry) = datafusion.executor_registry()
+        // here. A table without partitions has no rows to size and no executor
+        // reports on it. Only gates distributed mode: single-node has no registry.
+        if let Some(registry) = registry
+            && !metadata.partitions.is_empty()
             && !registry.has_statistics_for(table)
         {
             tracing::debug!(

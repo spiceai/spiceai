@@ -301,9 +301,8 @@ fn spawn_control_stream(
             tracing::debug!("Control stream established to scheduler {scheduler_address}");
             backoff.reset();
 
-            // Replay the Flight endpoint, the GPUs, the table statistics and the
-            // cached PartitionsLoaded acks now that the stream is established and
-            // draining the outbound channel.
+            // Replay the Flight endpoint, the GPUs and cached PartitionsLoaded acks now
+            // that the stream is established and draining the outbound channel.
             // The scheduler drops the executor's endpoint when a stream ends, and
             // a scheduler this executor did not start against never received it,
             // so without the endpoint the scheduler cannot send scans here.
@@ -320,7 +319,6 @@ fn spawn_control_stream(
                     b.replay_flight_endpoint(&address, &replay_tx).await;
                     b.replay_gpu_inventory(&address, &replay_tx).await;
                     b.replay_held_models(&address, &replay_tx).await;
-                    b.replay_executor_statistics(&address, &replay_tx).await;
                     b.replay_partitions_loaded(&address, &replay_tx).await;
                 });
             }

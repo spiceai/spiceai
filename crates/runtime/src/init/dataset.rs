@@ -3850,12 +3850,8 @@ impl Runtime {
                         },
                     );
                     let table_name = resolved_name.to_string();
-                    crate::report_table_statistics(
-                        &runtime.datafusion(),
-                        &b,
-                        &resolved_name.clone().into(),
-                    )
-                    .await;
+                    // Statistics flow via the periodic ExecutorStatistics reporter,
+                    // not this readiness ack.
                     let sent = b
                         .broadcast_partitions_loaded(table_name.clone(), bytes, load_sequence)
                         .await;

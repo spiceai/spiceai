@@ -4,16 +4,12 @@ tags: [long]
 description: >
   A cluster scheduler killed and started again at once, on the same
   address, takes over its own registration from before the crash rather than
-  waiting for it to expire, and serves again. At both starts the executor
-  has reported each table's statistics by the time it reports it loaded, so
-  the scheduler never holds a loaded table back for them.
+  waiting for it to expire, and serves again. The executor still has the
+  table loaded and reports its statistics as soon as it reconnects, so the
+  second start does not wait for the executor's next 45 s report.
 
 sources:
   src: { kind: postgres }
-
-variants:
-  cayenne:
-    env: { SPICED_LOG: 'info,runtime::cluster::service=debug' }
 
 spicepod:
   version: v1
@@ -32,8 +28,5 @@ steps:
   - start: {}
   - query: SELECT * FROM t
   - kill-spiced: {}
-  - start: {}
+  - start: { ready-timeout: 30s }
   - query: SELECT * FROM t
-  - assert-log:
-      count: { 'All assigned partitions loaded; marking dataset Ready': 2 }
-      lacks: awaiting first executor statistics report

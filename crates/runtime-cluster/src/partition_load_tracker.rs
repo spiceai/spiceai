@@ -170,7 +170,8 @@ impl PartitionLoadTracker {
     /// Returns true when every partition in `metadata` has at least one
     /// of its `assigned_executors` reporting the partition's bytes as
     /// loaded. Returns false on any unassigned partition or encoding
-    /// failure.
+    /// failure. Only executors that `reachable` accepts count: a load of an
+    /// executor that queries cannot be sent to yet serves nobody.
     ///
     /// A table whose source legitimately contains zero partitions is
     /// considered loaded once the metadata has been written at least
@@ -183,6 +184,7 @@ impl PartitionLoadTracker {
         table: &TableReference,
         metadata: &TablePartitionMetadata,
         resolver: &dyn PartitionExprResolver,
+        reachable: impl Fn(&str) -> bool + Send,
     ) -> bool {
         if metadata.partitions.is_empty() {
             return metadata.updated_at > 0;
@@ -216,9 +218,10 @@ impl PartitionLoadTracker {
         };
         for (assigned_executors, bytes) in &required {
             let covered = assigned_executors.iter().any(|exec| {
-                table_map
-                    .get(exec)
-                    .is_some_and(|ack| ack.partitions.contains(bytes))
+                reachable(exec)
+                    && table_map
+                        .get(exec)
+                        .is_some_and(|ack| ack.partitions.contains(bytes))
             });
             if !covered {
                 return false;
@@ -416,7 +419,13 @@ mod tests {
 
         assert!(
             tracker
-                .is_table_loaded(&table, &metadata, &ColumnResolver)
+                .is_table_loaded(&table, &metadata, &ColumnResolver, |_| true)
+                .await
+        );
+        // exec-2 has loaded its partition, but queries cannot reach it yet.
+        assert!(
+            !tracker
+                .is_table_loaded(&table, &metadata, &ColumnResolver, |e| e == "exec-1")
                 .await
         );
     }
@@ -447,7 +456,7 @@ mod tests {
 
         assert!(
             !tracker
-                .is_table_loaded(&table, &metadata, &ColumnResolver)
+                .is_table_loaded(&table, &metadata, &ColumnResolver, |_| true)
                 .await
         );
     }
@@ -468,7 +477,7 @@ mod tests {
         };
         assert!(
             !tracker
-                .is_table_loaded(&table, &unreconciled, &ColumnResolver)
+                .is_table_loaded(&table, &unreconciled, &ColumnResolver, |_| true)
                 .await
         );
 
@@ -480,7 +489,7 @@ mod tests {
         };
         assert!(
             tracker
-                .is_table_loaded(&table, &reconciled, &ColumnResolver)
+                .is_table_loaded(&table, &reconciled, &ColumnResolver, |_| true)
                 .await
         );
     }

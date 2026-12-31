@@ -1670,7 +1670,8 @@ impl Runtime {
                     }
                 };
                 if loaded {
-                    report_table_statistics(&df, &broadcaster, &table_ref).await;
+                    // Statistics flow via the periodic ExecutorStatistics
+                    // reporter, not this readiness ack.
                     let sent = broadcaster
                         .broadcast_partitions_loaded(
                             table_name.clone(),
@@ -1719,6 +1720,9 @@ impl Runtime {
     /// table had no data at initial-load time). A periodic rebroadcast keeps the
     /// coordinator's join-sizing statistics fresh as the executor's local data grows.
     pub(crate) async fn run_executor_statistics_reporter(self: Arc<Self>) {
+        let Some(broadcaster) = self.executor_outbound_broadcaster() else {
+            return;
+        };
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(45));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The statistics source (`local_executor_table_statistics`) reads the
@@ -1728,11 +1732,12 @@ impl Runtime {
         // simply broadcasts the current aggregate.
         loop {
             // Rebroadcast on write completion (debounced so a burst of segment
-            // publishes coalesces into one pass) with the interval tick as the
-            // idle heartbeat.
+            // publishes coalesces into one pass) and when a scheduler has been
+            // told of a loaded table, with the interval tick as the idle heartbeat.
             let df_for_notify = self.datafusion();
             tokio::select! {
                 _ = interval.tick() => {}
+                () = broadcaster.statistics_requested() => {}
                 () = df_for_notify.write_completed_notified() => {
                     // Debounce, then drain the (at most one) permit stored by
                     // writes that completed during the sleep so a burst yields
@@ -1747,9 +1752,6 @@ impl Runtime {
                     interval.reset();
                 }
             }
-            let Some(broadcaster) = self.executor_outbound_broadcaster() else {
-                continue;
-            };
             let df = self.datafusion();
 
             // Enumerate the tables this executor serves locally. The q18 tables
@@ -1777,7 +1779,15 @@ impl Runtime {
                 "Reporting per-executor table statistics to schedulers"
             );
             for table in tables {
-                report_table_statistics(&df, &broadcaster, &table).await;
+                let table_key = table.to_string();
+                if let Some((stats, column_names)) =
+                    crate::cluster::partition::local_executor_table_statistics(&df, &table).await
+                {
+                    let encoded = runtime_cluster::encode_statistics(&stats);
+                    broadcaster
+                        .broadcast_executor_statistics(table_key, encoded, column_names)
+                        .await;
+                }
             }
         }
     }
@@ -2933,28 +2943,6 @@ impl Runtime {
 // The accelerator data directory is named by `data-accelerator-api`, so an engine
 // below `runtime` can resolve it; re-exported here for path compatibility.
 pub use data_accelerator_api::spice_data_base_path;
-
-/// Reports the statistics of `table`, as this executor holds it, to every
-/// connected scheduler. A scheduler marks a table `Ready` only once an executor
-/// has reported its statistics, so a load reports them before its
-/// `PartitionsLoaded` ack instead of leaving them to the periodic reporter.
-pub(crate) async fn report_table_statistics(
-    df: &DataFusion,
-    broadcaster: &crate::cluster::ExecutorOutboundBroadcaster,
-    table: &TableReference,
-) {
-    if let Some((stats, column_names)) =
-        crate::cluster::partition::local_executor_table_statistics(df, table).await
-    {
-        broadcaster
-            .broadcast_executor_statistics(
-                table.to_string(),
-                runtime_cluster::encode_statistics(&stats),
-                column_names,
-            )
-            .await;
-    }
-}
 
 pub(crate) fn make_spice_data_sub_directory(directory: &[String]) -> Result<PathBuf> {
     let mut base_folder = PathBuf::from(spice_data_base_path());
