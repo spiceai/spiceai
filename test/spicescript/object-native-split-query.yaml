@@ -75,7 +75,7 @@ steps:
     eventually: 30s
 
   # Once A and B have read the list of instances, each splits over all three.
-  - background: { id: counts, query: "SELECT count(*) AS n FROM otel_logs WHERE body LIKE '%/load/%'", expect: { rows: [['3000']] }, every: 500ms }
+  - background: { id: counts, query: "SELECT count(*) AS n FROM otel_logs WHERE body LIKE '%/load/%'", expect: { n: '3000' }, every: 500ms }
     only: [a, b]
   - assert-log: { contains: 'Split a query over 3 servers' }
     eventually: 60s
