@@ -17,6 +17,7 @@ limitations under the License.
 use super::composite_flight_service::CompositeFlightService;
 use super::peer::ClusterPeerLayer;
 use super::scheduler_grpc::ClusterSchedulerGrpc;
+use super::split_query::{self, QueryServers};
 use crate::Runtime;
 use crate::auth::EndpointAuth;
 use crate::cluster::ExecutorRegistry;
@@ -270,18 +271,33 @@ pub async fn start_internal_publisher_server(
             "Serving staged batches from other instances in plaintext on internal port {bind_address}, because `--allow-insecure-connections` is set. Use it only on a trusted network, and do not expose this port publicly."
         );
     }
-    serve_publisher(Arc::clone(&rt.df), listener, shutdown_signal).await?;
+    let query_parts = match QueryServers::of(&rt) {
+        Ok(Some((servers, worker))) => {
+            let installed = rt.df.query_servers.set(servers);
+            debug_assert!(installed.is_ok(), "the servers of split queries are set");
+            Some(worker)
+        }
+        Ok(None) => None,
+        Err(source) => {
+            return Err(Error::InsecureConfiguration {
+                message: source.to_string(),
+            });
+        }
+    };
+    serve_publisher(Arc::clone(&rt.df), query_parts, listener, shutdown_signal).await?;
     tracing::debug!("Spice Runtime internal publisher server stopped");
     Ok(())
 }
 
-/// Serves `PublisherService` on `listener` until `shutdown_signal`: over
+/// Serves `PublisherService`, and `query_parts` when this server takes part in
+/// other instances' queries, on `listener` until `shutdown_signal`: over
 /// cluster mTLS when `df`'s cluster configuration has it (a client must
 /// present a certificate the cluster CA signed), else in plaintext, behind
 /// [`ClusterConnectionGate`], which admits a request only under
 /// `--allow-insecure-connections`.
 pub(crate) async fn serve_publisher(
     df: Arc<crate::datafusion::DataFusion>,
+    query_parts: Option<datafusion_distributed::Worker>,
     listener: TcpListener,
     shutdown_signal: CancellationToken,
 ) -> ClusterServerResult<()> {
@@ -296,7 +312,12 @@ pub(crate) async fn serve_publisher(
     .add_service(
         PublisherServiceServer::new(crate::staged_ingest::Publisher::new(Arc::clone(&df)))
             .max_decoding_message_size(crate::staged_ingest::PUBLISHER_MAX_DECODING_MESSAGE_SIZE),
-    );
+    )
+    .add_optional_service(query_parts.map(|worker| {
+        worker
+            .into_worker_server()
+            .max_decoding_message_size(split_query::MAX_DECODING_MESSAGE_SIZE)
+    }));
     let result = match server_config {
         Some(server_config) => {
             server
