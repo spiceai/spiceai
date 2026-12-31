@@ -1280,22 +1280,31 @@ fn append_decimal(
     if let (Json::String(unscaled), Some(source_scale)) = (value, source_scale) {
         let source_scale: i8 = source_scale.parse().context(UnableToParseScaleSnafu)?;
         if source_scale != *scale {
-            let value = serde_json::json!({ "scale": source_scale, "value": unscaled });
-            wide(&value)?;
-            at_source_scale = Some(value);
+            at_source_scale = Some(serde_json::json!({ "scale": source_scale, "value": unscaled }));
         }
     }
+    let exact =
+        at_source_scale.is_some() || exact && matches!(value, Json::Object(_) | Json::Number(_));
     let value = at_source_scale.as_ref().unwrap_or(value);
 
     if matches!(field.data_type(), DataType::Decimal256(..)) {
         downcast_builder::<Decimal256Builder>(builder)?.append_option(wide(value)?);
-    } else {
-        if exact && matches!(value, Json::Object(_) | Json::Number(_)) {
-            wide(value)?;
-        }
-        downcast_builder::<Decimal128Builder>(builder)?
-            .append_option(convert_json_to_decimal(value, *precision, *scale)?);
+        return Ok(());
     }
+    let value = if exact {
+        // The source may write more than the 16 bytes of a `Decimal128` for a
+        // value that fits one at the column's scale.
+        wide(value)?
+            .map(|value| {
+                value
+                    .to_i128()
+                    .context(VariableScaleDecimalParsingOverflowSnafu)
+            })
+            .transpose()?
+    } else {
+        convert_json_to_decimal(value, *precision, *scale)?
+    };
+    downcast_builder::<Decimal128Builder>(builder)?.append_option(value);
     Ok(())
 }
 
@@ -3560,6 +3569,46 @@ mod tests {
                 "array of {declared}"
             );
         }
+    }
+
+    /// `numeric(39, 38)` writes 2 in 17 bytes, more than a `Decimal128` holds,
+    /// though a column of a smaller scale holds the value itself.
+    #[test]
+    fn a_decimal_wider_than_its_column_is_read_when_its_value_fits() {
+        let field = json!({
+            "type": "bytes", "optional": true, "field": "c",
+            "name": "org.apache.kafka.connect.data.Decimal",
+            "parameters": {"scale": "38", "connect.decimal.precision": "39"},
+        });
+        // From Python: `(n * 10**38).to_bytes(length, "big", signed=True)`.
+        for (sent, expected) in [
+            ("SztMqFqGxHoJiiJAAAAAAA==", "1"),
+            ("AJZ2mVC1DYj0ExREgAAAAAA=", "2"),
+            ("/2mJZq9K8ncL7Ou7gAAAAAA=", "-2"),
+        ] {
+            let sent = json!(sent);
+            let declared = DataType::Decimal128(3, 0);
+            let batch =
+                decode_from_source(field.clone(), Some(declared.clone()), &sent).expect("fits");
+            let printed = arrow::util::display::array_value_to_string(batch.column(0), 0);
+            assert_eq!(printed.expect("printable"), expected);
+            let batch = decode_from_source(
+                array_source(&field),
+                Some(list_of(declared)),
+                &json!([sent]),
+            )
+            .expect("fits");
+            let printed = arrow::util::display::array_value_to_string(batch.column(0), 0);
+            assert_eq!(printed.expect("printable"), format!("[{expected}]"));
+        }
+        // One more than 2 * 10^38: the digit does not fit the column's scale.
+        let err = decode_from_source(
+            field,
+            Some(DataType::Decimal128(3, 0)),
+            &json!("AJZ2mVC1DYj0ExREgAAAAAE="),
+        )
+        .expect_err("a digit would be lost");
+        assert_eq!(err.kind(), "decimal_scale_exceeded");
     }
 
     /// A `numeric[]` without a declared scale is inferred at 20 digits after the
