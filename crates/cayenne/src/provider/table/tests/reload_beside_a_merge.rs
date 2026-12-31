@@ -79,7 +79,7 @@ async fn append(
     if !publishes {
         drop(on_conflict);
         drop(fence);
-        std::mem::forget(prepared);
+        drop(prepared);
         return;
     }
     let sequence = on_conflict.snapshot_sequence();

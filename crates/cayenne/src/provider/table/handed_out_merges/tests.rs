@@ -1915,8 +1915,8 @@ async fn a_bake_the_writer_put_off_goes_out_again() {
         );
         assert!(!table.leaves_bake_to_other_instances());
         for _ in 0..3 {
-            let merge = table.hand_out_merge(None, true, true).await;
-            assert!(merge.expect("answer").is_none_or(|merge| !merge.bake));
+            let bake = table.choose_bake(None, true).await;
+            assert!(matches!(bake, BakeChoice::NotDue), "loss {losses}");
             pair.trigger().await;
         }
         table.end_wait_after_lost_bakes();
@@ -1969,8 +1969,8 @@ async fn a_lost_bake_stays_the_writers_until_it_bakes() {
 /// that a merge is due for, and the next bake is still its own to try.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_writer_merges_beside_a_lost_bake() {
-    let pair = Pair::with_a_bake_due("handed_out_bake_beside", 600_000).await;
-    let table = &pair.writer.table;
+    let mut pair = Pair::with_a_bake_due("handed_out_bake_beside", 600_000).await;
+    let table = Arc::clone(&pair.writer.table);
     pair.drain_writes_maintenance().await;
     let slot = Arc::new(tokio::sync::Semaphore::new(0));
     *table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
@@ -1986,7 +1986,13 @@ async fn a_writer_merges_beside_a_lost_bake() {
     );
     assert_eq!(pair.deletes_held(), held, "no bake ran");
     assert!(table.bake_owed_now());
+    table.end_wait_after_lost_bakes();
     assert!(!table.leaves_bake_to_other_instances());
+    // The merge left too few snapshots for a bake.
+    for batch in 20..26 {
+        pair.upsert(batch * 50, batch * 50 + 99, batch).await;
+    }
+    let held = pair.deletes_held();
     slot.add_permits(1);
     pair.trigger().await;
     assert!(pair.deletes_held() < held, "the writer baked and pruned");
