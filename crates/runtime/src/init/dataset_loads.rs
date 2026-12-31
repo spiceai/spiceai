@@ -71,13 +71,24 @@ pub(crate) struct DatasetLoads {
     changing: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
     /// The app with the definition that stands for each dataset whose installed one was
     /// refused ([`DatasetLoads::stands`]).
-    standing: parking_lot::Mutex<HashMap<ResolvedTableReference, Arc<App>>>,
-    /// Datasets whose definition the Spicepod change being applied replaces, once its
-    /// app is installed ([`DatasetLoads::replaced`]).
-    replaced: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
+    standing: parking_lot::Mutex<HashMap<ResolvedTableReference, Standing>>,
+    /// Publish a change of definition or refusal only with its app.
+    pending: parking_lot::Mutex<HashMap<ResolvedTableReference, DefinitionChange>>,
     /// How many of those have been installed for each dataset
     /// ([`DatasetLoads::replacements`]).
     replacements: parking_lot::Mutex<HashMap<ResolvedTableReference, u64>>,
+}
+
+struct Standing {
+    app: Arc<App>,
+    // An accelerator that failed to open can recover. Only a configuration
+    // refusal lets an export skip the requested store.
+    configuration_refused: bool,
+}
+
+enum DefinitionChange {
+    Replace,
+    Retain(Standing),
 }
 
 /// A Spicepod change being applied, from [`DatasetLoads::begin_change`] until its
@@ -87,16 +98,30 @@ pub(crate) struct DatasetChange(Arc<DatasetLoads>);
 impl DatasetChange {
     /// The app of this change is installed.
     pub(crate) fn installed(self) {
-        for name in self.0.replaced.lock().drain() {
-            self.0.standing.lock().remove(&name);
-            *self.0.replacements.lock().entry(name).or_default() += 1;
+        for (name, change) in self.0.pending.lock().drain() {
+            match change {
+                DefinitionChange::Replace => {
+                    self.0.standing.lock().remove(&name);
+                    *self.0.replacements.lock().entry(name).or_default() += 1;
+                }
+                DefinitionChange::Retain(retained) => {
+                    self.0
+                        .standing
+                        .lock()
+                        .entry(name)
+                        .and_modify(|standing| {
+                            standing.configuration_refused = retained.configuration_refused;
+                        })
+                        .or_insert(retained);
+                }
+            }
         }
     }
 }
 
 impl Drop for DatasetChange {
     fn drop(&mut self) {
-        self.0.replaced.lock().clear();
+        self.0.pending.lock().clear();
         self.0.changing.lock().clear();
     }
 }
@@ -110,7 +135,7 @@ impl Default for DatasetLoads {
             rejected: parking_lot::Mutex::new(HashSet::new()),
             changing: parking_lot::Mutex::new(HashSet::new()),
             standing: parking_lot::Mutex::new(HashMap::new()),
-            replaced: parking_lot::Mutex::new(HashSet::new()),
+            pending: parking_lot::Mutex::new(HashMap::new()),
             replacements: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -229,13 +254,17 @@ impl DatasetLoads {
             .contains(&resolve_table_reference(name.clone()))
     }
 
-    /// Whether `name` was refused and no load of it is running, so nothing will register a
-    /// table for it until its configuration changes. A refusal while a load runs is not
-    /// trusted: it may come from the configuration that load replaces (a deferred dataset
-    /// whose first query fails after an edit), and the load decides the configuration's
-    /// outcome itself.
+    /// Whether the requested configuration cannot load. When a different
+    /// definition stands, its loads cannot decide this. Otherwise a running
+    /// load decides its own outcome, since a refusal may come from the
+    /// configuration it replaces (such as a delayed first query).
     pub(crate) fn refuses(&self, name: &TableReference) -> bool {
-        !self.is_active(name) && self.is_refused(name)
+        let configuration_refused = self
+            .standing
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .map(|standing| standing.configuration_refused);
+        configuration_refused.unwrap_or_else(|| !self.is_active(name) && self.is_refused(name))
     }
 
     /// Records `names`, the spicepod names of the datasets the app being applied defines but
@@ -281,19 +310,28 @@ impl DatasetLoads {
 
     /// Records that a Spicepod change to `name` was refused, so the definition `app` has
     /// for it stands, unless an earlier one already does.
-    pub(crate) fn stands(&self, name: &TableReference, app: &Arc<App>) {
-        self.standing
-            .lock()
-            .entry(resolve_table_reference(name.clone()))
-            .or_insert_with(|| Arc::clone(app));
+    pub(crate) fn stands(
+        &self,
+        name: &TableReference,
+        app: &Arc<App>,
+        configuration_refused: bool,
+    ) {
+        self.pending.lock().insert(
+            resolve_table_reference(name.clone()),
+            DefinitionChange::Retain(Standing {
+                app: Arc::clone(app),
+                configuration_refused,
+            }),
+        );
     }
 
     /// Records that the Spicepod change being applied replaces the definition of `name`
     /// or removes it. One given up before its app is installed replaces nothing.
     pub(crate) fn replaced(&self, name: &TableReference) {
-        self.replaced
-            .lock()
-            .insert(resolve_table_reference(name.clone()));
+        self.pending.lock().insert(
+            resolve_table_reference(name.clone()),
+            DefinitionChange::Replace,
+        );
     }
 
     /// How many installed Spicepod changes have replaced the definition of `name` or
@@ -312,7 +350,7 @@ impl DatasetLoads {
         self.standing
             .lock()
             .get(&resolve_table_reference(name.clone()))
-            .cloned()
+            .map(|standing| Arc::clone(&standing.app))
     }
 
     /// Notes that the Spicepod change being applied replaces or removes the table of
@@ -408,11 +446,18 @@ mod tests {
         let standing = || loads.standing(&name).map(|app| app.name.clone());
 
         let change = loads.begin_change();
-        loads.stands(&name, &first);
+        loads.stands(&name, &first, true);
         change.installed();
+        loads.attempting(&name);
+        assert!(loads.refuses(&name));
+        let abandoned = loads.begin_change();
+        loads.stands(&name, &second, false);
+        drop(abandoned);
+        assert!(loads.refuses(&name));
         let change = loads.begin_change();
-        loads.stands(&name, &second);
+        loads.stands(&name, &second, false);
         change.installed();
+        assert!(!loads.refuses(&name));
         assert_eq!(standing().as_deref(), Some("first"));
 
         let given_up = loads.begin_change();

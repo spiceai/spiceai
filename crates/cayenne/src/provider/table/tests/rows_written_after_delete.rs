@@ -224,6 +224,20 @@ enum Rewrite {
 impl Rewrite {
     /// Whether it rewrote anything.
     async fn run(self, provider: &CayenneTableProvider) -> bool {
+        // The maintenance that earlier writes queued holds the compaction lock
+        // while it rebuilds the manifest, and a pass that finds the lock held
+        // rewrites nothing. A rebuild that found the lock held itself runs
+        // again on a task the flush does not wait for.
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("finish the maintenance of earlier writes");
+        while provider
+            .manifest_rebuild_retry_scheduled
+            .load(Ordering::Acquire)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let result = match self {
             Self::None => return false,
             Self::SmallFiles => provider.compact_current_snapshot_small_files().await,

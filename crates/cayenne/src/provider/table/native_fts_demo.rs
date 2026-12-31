@@ -64,7 +64,7 @@ use vortex::arrow::ArrowSessionExt;
 use vortex_datafusion::VortexFormat;
 
 use super::CayenneTableProvider;
-use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
+use crate::full_text_index::{Analyzer, NativeTextSearchConfig};
 use crate::metadata::RecordedFileStatistics;
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use crate::provider::file_pruning::{build_listing_pruning_predicate, should_prune_statistics};
@@ -137,6 +137,7 @@ struct NativeTextQuery {
     table: Arc<CayenneTableProvider>,
     index_key: String,
     column: String,
+    analyzer: Analyzer,
     text: String,
     query: LocalTextQuery,
     schema: SchemaRef,
@@ -186,8 +187,8 @@ impl CayenneTableProvider {
     /// The column configured with the local native search analyzer.
     #[must_use]
     pub fn local_text_search_column(&self) -> Option<&str> {
-        let config = self.full_text_write.as_ref()?.column();
-        (config.analyzer == SIMPLE_ANALYZER).then_some(config.name)
+        let index = self.full_text_write.as_ref()?;
+        index.local_analyzer().map(|_| index.column().name)
     }
 
     /// Plan a search of the local demo index.
@@ -223,10 +224,13 @@ impl CayenneTableProvider {
         text: &str,
         query: LocalTextQuery,
     ) -> Result<Arc<dyn TableProvider>> {
-        let index = self
+        let (index, analyzer) = self
             .full_text_write
             .as_ref()
-            .filter(|index| index.column().analyzer == SIMPLE_ANALYZER)
+            .and_then(|index| {
+                let analyzer = index.local_analyzer()?;
+                Some((index, analyzer))
+            })
             .ok_or_else(|| {
                 DataFusionError::Plan("This table has no native text index".to_owned())
             })?;
@@ -243,6 +247,7 @@ impl CayenneTableProvider {
             table: Arc::clone(self),
             index_key: column.index_key(),
             column: column.name.to_owned(),
+            analyzer,
             text: text.to_owned(),
             query,
             schema,
@@ -584,7 +589,7 @@ impl NativeTextQuery {
     async fn search_batches(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
         let Prepared {
             data,
@@ -605,7 +610,7 @@ impl NativeTextQuery {
         data: &DataFiles,
         live: &BTreeMap<String, LiveFile>,
         runs: &[RunObject],
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
         let table = &self.table;
         let store = &data.store;
@@ -629,7 +634,7 @@ impl NativeTextQuery {
                 files: &visibility,
                 total_field_bytes,
             },
-            &mut demo_analyzer(),
+            &mut self.analyzer.build(),
             &request,
             &self.config.text_search,
         )
@@ -651,7 +656,7 @@ impl NativeTextQuery {
     async fn match_exec(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -691,7 +696,7 @@ impl NativeTextQuery {
                     files: &visibility,
                     total_field_bytes: 0,
                 },
-                &mut demo_analyzer(),
+                &mut self.analyzer.build(),
                 &request,
                 &self.config.text_search,
             )
@@ -738,12 +743,13 @@ impl NativeTextQuery {
         data: &DataFiles,
         live: &BTreeMap<String, LiveFile>,
         hits: &ScoredHits,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
         let table_fields = self.table.table_schema().fields().clone();
-        let projection: Vec<usize> = projection
-            .cloned()
-            .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let projection: Vec<usize> = projection.map_or_else(
+            || (0..self.schema.fields().len()).collect(),
+            <[usize]>::to_vec,
+        );
         let output_schema = Arc::new(self.schema.project(&projection)?);
         let table_columns: Vec<usize> = projection
             .iter()
@@ -1254,7 +1260,7 @@ impl TableProvider for NativeTextQuery {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {

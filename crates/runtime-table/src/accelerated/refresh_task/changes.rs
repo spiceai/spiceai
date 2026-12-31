@@ -1188,7 +1188,15 @@ impl RefreshTask {
     /// waiter woken by the completion observes the completed flag. The single
     /// definition of the readiness side effect for every apply path (write,
     /// post-finalize, and readiness-only heartbeat runs).
+    ///
+    /// The first time, queries stop reusing views of the acceleration from
+    /// before it caught up. Later signals leave the views alone: they come with
+    /// every heartbeat, and a ready dataset may lag its source.
     async fn signal_dataset_ready(&self, context: &ApplyContext<'_>) {
+        if !context.initial_load_completed.load(Ordering::Relaxed) {
+            crate::accelerated::write::dual_write::cayenne_retire_scan_views(&self.accelerator)
+                .await;
+        }
         context
             .initial_load_completed
             .store(true, Ordering::Relaxed);
@@ -5369,7 +5377,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5477,7 +5485,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5542,7 +5550,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5578,7 +5586,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -5852,7 +5860,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -6773,6 +6781,61 @@ mod tests {
 
     // -- Correctness: dataset-ready signaling ---------------------------------
 
+    /// The first ready signal hides nothing the stream applied before it, even
+    /// where the acceleration lets a query reuse an older view. Later ones,
+    /// which come with every heartbeat, leave that reuse alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_ready_signal_shows_every_change_applied_before_it() {
+        use cayenne::metadata::{CreateTableOptions, VortexConfig};
+        use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let catalog = CayenneCatalog::new(format!("sqlite://{}/cayenne.db", dir.path().display()))
+            .expect("catalog");
+        catalog.init().await.expect("catalog initialized");
+        let cayenne = CayenneTableProviderBuilder::new(
+            Arc::new(catalog) as Arc<dyn MetadataCatalog>,
+            SessionContext::new().runtime_env(),
+        )
+        .with_scan_view_reuse(cayenne::ScanViewReuse::WithinLag(Duration::from_hours(1)))
+        .create(CreateTableOptions {
+            table_name: "ready_after_backlog".to_string(),
+            schema: Arc::new(create_test_data_schema()),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: dir.path().join("data").display().to_string(),
+            partition_column: None,
+            vortex_config: VortexConfig::default(),
+        })
+        .await
+        .expect("Cayenne table");
+        let task = make_refresh_task_named("ready_after_backlog", Arc::new(cayenne));
+
+        let log = CommitLog::new();
+        let initial_load = Arc::new(AtomicBool::new(false));
+        let apply = async |id: i32, ready: bool| {
+            let change = make_tracked_envelope(id, Arc::clone(&log), ready);
+            let stream = make_changes_stream(vec![Ok(change)]);
+            run_changes_stream(&task, stream, None, Arc::clone(&initial_load))
+                .await
+                .expect("the change applies");
+            accelerator_row_ids(&task.accelerator).await
+        };
+
+        assert_eq!(apply(1, false).await, vec![1]);
+        assert_eq!(
+            apply(2, false).await,
+            vec![1],
+            "before the first ready signal the older view is reused"
+        );
+        assert_eq!(apply(3, true).await, vec![1, 2, 3]);
+        assert_eq!(
+            apply(4, true).await,
+            vec![1, 2, 3],
+            "a later ready signal must not end the reuse of a view"
+        );
+    }
+
     #[tokio::test]
     async fn test_start_changes_stream_signals_dataset_ready() {
         let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
@@ -7377,7 +7440,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -7820,7 +7883,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -8397,7 +8460,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {

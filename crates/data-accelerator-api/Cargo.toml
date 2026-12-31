@@ -33,6 +33,7 @@ runtime-acceleration = { path = "../runtime-acceleration" }
 runtime-checkpoint-api = { path = "../runtime-checkpoint-api" }
 runtime-component = { path = "../runtime-component" }
 runtime-secrets = { path = "../runtime-secrets", default-features = false }
+runtime-state-location = { path = "../runtime-state-location" }
 runtime-parameters = { path = "../runtime-parameters" }
 runtime-table-partition = { path = "../runtime-table-partition" }
 spice-table = { path = "../spice-table" }

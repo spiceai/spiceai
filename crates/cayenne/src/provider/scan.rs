@@ -47,7 +47,7 @@ use datafusion_physical_plan::{
     ChildStats, ChildrenPropertiesMode, DisplayAs, ExecutionPlan, InputDistributionRequirements,
     PlanProperties, ReplaceChildrenOptions, SortOrderPushdownResult, StatisticsArgs,
     StatisticsContext,
-    execution_plan::{CardinalityEffect, InvariantLevel, check_default_invariants},
+    execution_plan::{CardinalityEffect, InvariantLevel, LimitBehavior, check_default_invariants},
     expressions::PhysicalSortExpr,
     filter_pushdown::{
         ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
@@ -483,9 +483,19 @@ impl SnapshotScanRef {
     /// a guard that releases the references on drop.
     /// A guard of files listed from no catalog state, which holds every
     /// release of a retired file while it lives
-    /// ([`SnapshotScanRefs::oldest_listed_at`]).
+    /// ([`SnapshotScanRefs::oldest_listed_at`]), unless
+    /// [`Self::record_compaction_listing`] stamps it.
     pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
         Self::pinned(refs, snapshot_ids, None, None, None)
+    }
+
+    /// Stamp the guard of a compaction, taken before it listed its files, with
+    /// the catalog commit it listed them at. Only the commit read with the
+    /// files will do: they name none retired at that commit or before.
+    pub(super) fn record_compaction_listing(&self, commit: u64) {
+        if let Some(held) = self.refs.lock().pins.get_mut(&self.pin) {
+            held.listed_at = Some(held.listed_at.map_or(commit, |listed| listed.min(commit)));
+        }
     }
 
     /// The guard of a pin taken now, or of `taken`, the pin a
@@ -925,16 +935,19 @@ impl CayenneAccelerationExec {
         filters
     }
 
-    /// Returns `true` if any underlying file source carries a pushed-down
-    /// filter — a static predicate or a dynamic join filter.
+    /// Whether any underlying file source evaluates a filter on its rows: a
+    /// static predicate or a dynamic join filter.
     ///
-    /// Whole-table statistics (`num_rows`, per-column `sum`/`min`/`max`) describe
-    /// the *unfiltered* file, so a stats-based aggregate fold
-    /// ([`crate::stats_aggregate`]) must decline whenever a filter is present:
-    /// the metadata cannot answer an aggregate restricted to a row subset.
+    /// Whole-file statistics (`num_rows`, per-column `sum`/`min`/`max`) describe
+    /// every row of a file, so a stats-based aggregate fold
+    /// ([`crate::stats_aggregate`]) must decline when a filter is evaluated: the
+    /// metadata cannot answer an aggregate over a row subset. A scan whose only
+    /// restriction is the conjuncts its listed files prove reads every row of
+    /// those files, so their statistics describe its rows. See
+    /// [`plan_has_row_filter`].
     #[must_use]
-    pub(crate) fn has_pushed_filter(&self) -> bool {
-        plan_has_pushed_filter(&self.inner)
+    pub(crate) fn has_row_filter(&self) -> bool {
+        plan_has_row_filter(&self.inner)
     }
 
     /// The predicate every row this scan produces satisfied: no conjuncts when it
@@ -1153,12 +1166,32 @@ fn file_scan_configs(plan: &Arc<dyn ExecutionPlan>) -> Vec<&FileScanConfig> {
 /// so a consumer reasoning about a scan's live row count — e.g. the deletion
 /// filter's delete-aware `num_rows`, which subtracts a whole-table deletion count
 /// — must not treat a filtered scan's (subset) count as the whole-table count.
-/// Reused by [`CayenneAccelerationExec::has_pushed_filter`] and the
-/// deletion-filter execs.
+/// A scan restricted by conjuncts its listed files prove reads a subset of the
+/// table's files, so it counts as filtered here. Used by the deletion-filter
+/// execs.
 pub(crate) fn plan_has_pushed_filter(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    file_scan_configs(plan).iter().any(|config| {
+        config.file_source().filter().is_some() || !proven_conjuncts(config).is_empty()
+    })
+}
+
+/// Whether any file source under `plan` evaluates a filter on its rows. Unlike
+/// [`plan_has_pushed_filter`], a scan restricted only by conjuncts its listed
+/// files prove (see `VortexSource::proven_conjuncts`) has none: it reads every
+/// row of each file it lists.
+pub(crate) fn plan_has_row_filter(plan: &Arc<dyn ExecutionPlan>) -> bool {
     file_scan_configs(plan)
         .iter()
         .any(|config| config.file_source().filter().is_some())
+}
+
+/// The conjuncts a Vortex file source no longer evaluates because every file it
+/// lists proves them; its rows still satisfy them.
+fn proven_conjuncts(config: &FileScanConfig) -> &[Arc<dyn PhysicalExpr>] {
+    config
+        .file_source()
+        .downcast_ref::<VortexSource>()
+        .map_or(&[], VortexSource::proven_conjuncts)
 }
 
 /// The predicate `plan` applies to the live rows of the table it scans: no
@@ -1215,6 +1248,9 @@ fn relation_rows(
             let mut applied = applied.clone();
             if let Some(predicate) = config.file_source().filter() {
                 applied.try_add_predicate(&predicate)?;
+            }
+            for conjunct in proven_conjuncts(config) {
+                applied.try_add_predicate(conjunct)?;
             }
             return Some(RelationRows::Matching(applied));
         }
@@ -1927,9 +1963,14 @@ impl ExecutionPlan for CayenneAccelerationExec {
         Ok(self.statistics_with_overlay(Arc::clone(child_stats), args.partition()))
     }
 
-    // Allow optimizer to push limits through to inputs
+    #[expect(deprecated)]
     fn supports_limit_pushdown(&self) -> bool {
         self.inner.supports_limit_pushdown()
+    }
+
+    // Allow optimizer to push limits through to inputs
+    fn limit_behavior(&self) -> LimitBehavior {
+        util::execution_plan::wrapper_limit_behavior(&self.inner)
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {

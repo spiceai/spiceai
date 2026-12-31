@@ -142,7 +142,7 @@ jobs:
         # inputs must not come from it. A read-only run may use it. Trunk's own share is planned.
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true' && steps.ci-role.outputs.full != 'true'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@bd2b0aa0844b125c74d195925a1ccbfe41c6288e # v0.12.0
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
           smb-pass: ${{ secrets.SMB_PASSWORD }}
@@ -154,14 +154,11 @@ jobs:
 
       - name: Download test binary from spiceio
         if: steps.setup-spiceio.outputs.endpoint != '' && github.ref != 'refs/heads/trunk'
-        env:
-          SPICEIO_ENDPOINT: ${{ steps.setup-spiceio.outputs.endpoint }}
-        run: |
-          set -euo pipefail
-          : "${SPICEIO_ENDPOINT:?spiceio endpoint is required to download the LLM integration test binary}"
-          mkdir -p ./integration_test
-          test_binary_url="${SPICEIO_ENDPOINT%/}/build/${TEST_BINARY_OBJECT_KEY}"
-          curl --fail --silent --show-error --output ./integration_test/llms_integration_test "$test_binary_url"
+        uses: $/.github/actions/download-spiceio
+        with:
+          endpoint: ${{ steps.setup-spiceio.outputs.endpoint }}
+          source: s3://build/${{ env.TEST_BINARY_OBJECT_KEY }}
+          destination: ./integration_test/llms_integration_test
 
       - name: Download test binary
         if: steps.setup-spiceio.outputs.endpoint == '' || github.ref == 'refs/heads/trunk'
@@ -277,4 +274,6 @@ jobs:
 
       - name: Kill spiceio
         if: always() && runner.os == 'macOS' && steps.setup-spiceio.outputs.pid != ''
+        # Always runs, even on failed verification. Ignore inherited shell defaults and BASH_ENV.
+        shell: /bin/bash --noprofile --norc -p -e {0}
         run: kill ${{ steps.setup-spiceio.outputs.pid }} || true

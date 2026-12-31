@@ -1,0 +1,47 @@
+name: postgres-connections
+duration: 20s
+description: >
+  Queries wait for a connection when the PostgreSQL server has no free slot for
+  another one, and fail at once with the cause when the server is down.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-connections
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params:
+        pg_connection_string: 'host=127.0.0.1 port=${sources.src.params.pg_port} user=three_slots_${sources.src.namespace} password=three-slots dbname=${sources.src.params.pg_db} sslmode=disable'
+        connection_pool_size: '10'
+
+defaults:
+  expect: { oracle: src }
+  # Half the time a query waits for the pool at most.
+  query-timeout: 15s
+
+steps:
+  # The pool may open ten connections, and the server lets the user have three.
+  - source-exec:
+      src: |
+        CREATE TABLE items (id int PRIMARY KEY, name text);
+        INSERT INTO items SELECT i, 'item ' || i FROM generate_series(1, 20000) AS i;
+        CREATE ROLE three_slots_${sources.src.namespace} LOGIN PASSWORD 'three-slots' CONNECTION LIMIT 3;
+        GRANT SELECT ON items TO three_slots_${sources.src.namespace};
+  - start: {}
+  - load:
+      queries:
+        - SELECT * FROM items
+        - SELECT count(*), max(name) FROM items WHERE id > 100
+      clients: 16
+      duration: 5s
+
+  # The text of the error is Spice's own, so one that waits for the pool until the runner gives up does not pass.
+  - stop-source: src
+  - query: SELECT max(id) FROM items
+    expect-error: PostgreSQL connection failed

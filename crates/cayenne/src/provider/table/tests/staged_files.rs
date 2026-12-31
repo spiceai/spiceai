@@ -8832,6 +8832,61 @@ async fn soon<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("timed out waiting for this: {what}"))
 }
 
+#[tokio::test]
+async fn a_write_lock_waiter_precedes_batches_queued_during_a_staged_round() {
+    soon("the waiter and both rounds finish", async {
+        let store = StalledStore::new("staged_lock_queue", VortexConfig::default()).await;
+        let provider = store.provider();
+        let first = [
+            rows_batch(provider, &[1], "a", 1, Some(STAGED_AT)).await,
+            rows_batch(provider, &[2], "b", 1, Some(STAGED_AT)).await,
+            rows_batch(provider, &[3], "c", 1, Some(STAGED_AT)).await,
+        ]
+        .map(StagedBatch::encode);
+        let later = rows_batch(provider, &[4], "a", 2, Some(STAGED_AT)).await;
+
+        store.hold_next(HeldAt::HeadWrite).await;
+        let held = store.commit_together_until_held(&first).await;
+        // Poll once to put the waiter in the lock's FIFO before the next batch.
+        let mut waiter = std::pin::pin!(provider.write_lock_arc().lock_owned());
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let table = provider.clone_for_write();
+        let next = tokio::spawn(async move { table.commit_staged_files(later).await });
+        while provider.staged_commits.queued() == 0 {
+            tokio::task::yield_now().await;
+        }
+        store
+            .faults
+            .deliver(held.request)
+            .await
+            .expect("write the first head");
+        store
+            .faults
+            .respond(held.request)
+            .expect("answer the first round");
+
+        let guard = waiter.await;
+        assert_eq!(
+            provider.staged_commits.queued(),
+            1,
+            "a task from the first round must not take the later batch ahead of the waiter"
+        );
+        drop(guard);
+        for answer in held.answers().await {
+            assert_eq!(
+                answer.expect("first round"),
+                StagedCommit::Committed { rows: 1 }
+            );
+        }
+        assert_eq!(
+            next.await.expect("later task").expect("later commit"),
+            StagedCommit::Committed { rows: 1 }
+        );
+        store.expect_rows(&[1, 2, 3, 4], "after both rounds").await;
+    })
+    .await;
+}
+
 /// Queries that start while a round of batches carrying their rows commits
 /// answer from the rows committed before it, wherever the store holds the
 /// commit, and the round's rows appear once it commits, each once.

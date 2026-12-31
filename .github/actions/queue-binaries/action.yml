@@ -1,0 +1,67 @@
+name: Merge queue binaries
+description: Transfer this run's E2E binaries via RustFS on Linux or SpiceIO on macOS.
+inputs:
+  operation:
+    description: put, get or delete
+    required: true
+  binaries:
+    description: Space-separated binary names
+    required: true
+  spiced:
+    description: SHA-256 from the spiced build job (get)
+    default: ''
+  spice:
+    description: SHA-256 from the CLI build job (get)
+    default: ''
+  testoperator:
+    description: SHA-256 from the macOS build job (get)
+    default: ''
+  minio-endpoint:
+    description: RustFS endpoint on Linux
+    default: ''
+  spiceio-endpoint:
+    description: Local SpiceIO endpoint on macOS
+    default: ''
+outputs:
+  spiced:
+    description: SHA-256 of spiced
+    value: ${{ steps.transfer.outputs.spiced }}
+  spice:
+    description: SHA-256 of spice
+    value: ${{ steps.transfer.outputs.spice }}
+  testoperator:
+    description: SHA-256 of testoperator
+    value: ${{ steps.transfer.outputs.testoperator }}
+runs:
+  using: composite
+  steps:
+    - uses: $/.github/actions/ci-store-prefix
+    - name: Get temporary RustFS credentials for this transfer
+      id: rustfs
+      if: runner.os == 'Linux' && github.event_name == 'merge_group'
+      uses: $/.github/actions/rustfs-credentials
+      with:
+        endpoint: ${{ inputs.minio-endpoint }}
+        duration-seconds: '900'
+        export-env: 'false'
+
+    - name: Install the pinned S3 client for SpiceIO downloads
+      id: aws
+      if: runner.os == 'macOS' && inputs.operation == 'get'
+      uses: $/.github/actions/install-aws-cli
+
+    - name: Transfer and check binaries
+      id: transfer
+      shell: bash
+      env:
+        AWS_CLI: ${{ steps.aws.outputs.executable }}
+        OPERATION: ${{ inputs.operation }}
+        BINARIES: ${{ inputs.binaries }}
+        SPICED_SHA: ${{ inputs.spiced }}
+        SPICE_SHA: ${{ inputs.spice }}
+        TESTOPERATOR_SHA: ${{ inputs.testoperator }}
+        ENDPOINT: ${{ runner.os == 'Linux' && inputs.minio-endpoint || inputs.spiceio-endpoint }}
+        ACCESS_KEY: ${{ steps.rustfs.outputs.access-key-id }}
+        SECRET_KEY: ${{ steps.rustfs.outputs.secret-access-key }}
+        SESSION_TOKEN: ${{ steps.rustfs.outputs.session-token }}
+      run: bash "$GITHUB_ACTION_PATH/transfer.sh"

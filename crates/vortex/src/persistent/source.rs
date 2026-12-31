@@ -24,6 +24,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion_physical_expr::split_conjunction;
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
@@ -80,6 +81,11 @@ pub struct VortexSource {
     /// Subset of predicates that can be pushed down into Vortex scan operations.
     /// These are expressions that Vortex can efficiently evaluate during scanning.
     pub(crate) vortex_predicate: Option<PhysicalExprRef>,
+    /// Conjuncts taken out of both predicates because every file this source
+    /// reads was proven to satisfy them for every row (see
+    /// [`Self::without_conjuncts`]). The scan no longer evaluates them, but its
+    /// rows are still restricted by them.
+    proven_conjuncts: Vec<PhysicalExprRef>,
     pub(crate) batch_size: Option<usize>,
     df_metrics: ExecutionPlanMetricsSet,
     /// Shared layout readers, the source only lives as long as one scan.
@@ -187,6 +193,7 @@ impl VortexSource {
             projection,
             full_predicate: None,
             vortex_predicate: None,
+            proven_conjuncts: Vec::new(),
             batch_size: None,
             df_metrics: ExecutionPlanMetricsSet::default(),
             layout_readers: Arc::new(DashMap::default()),
@@ -376,6 +383,52 @@ impl VortexSource {
             base_config.limit.is_some() && self.vortex_predicate.is_none(),
             cpu_budget::cpu_budget().scan_split_concurrency(),
         )
+    }
+
+    /// The predicate pushed into this source: every filter it took, which skips
+    /// files and, where Vortex can evaluate it, rows.
+    #[must_use]
+    pub fn pushed_predicate(&self) -> Option<&PhysicalExprRef> {
+        self.full_predicate.as_ref()
+    }
+
+    /// This source without `conjuncts`, each taken out of the predicate that
+    /// skips files and out of the one the scan evaluates row by row, matched by
+    /// equality with a conjunct of either. For a caller that has proven each of
+    /// them TRUE for every row of every file the scan reads.
+    #[must_use]
+    pub fn without_conjuncts(&self, conjuncts: &[PhysicalExprRef]) -> Self {
+        let keep = |predicate: Option<&PhysicalExprRef>| {
+            let kept: Vec<PhysicalExprRef> = split_conjunction(predicate?)
+                .into_iter()
+                .filter(|conjunct| !conjuncts.iter().any(|removed| removed == *conjunct))
+                .map(Arc::clone)
+                .collect();
+            (!kept.is_empty()).then(|| conjunction(kept))
+        };
+        let mut source = self.clone();
+        let pushed = self
+            .full_predicate
+            .as_ref()
+            .map_or_else(Vec::new, split_conjunction);
+        source.proven_conjuncts.extend(
+            conjuncts
+                .iter()
+                .filter(|removed| pushed.contains(removed))
+                .map(Arc::clone),
+        );
+        source.full_predicate = keep(self.full_predicate.as_ref());
+        source.vortex_predicate = keep(self.vortex_predicate.as_ref());
+        source
+    }
+
+    /// The conjuncts [`Self::without_conjuncts`] took out of this source. Every
+    /// row it produces satisfies them, though it no longer evaluates them: a
+    /// caller reasoning about which of the table's rows this scan stands for
+    /// must read them as it reads [`FileSource::filter`].
+    #[must_use]
+    pub fn proven_conjuncts(&self) -> &[PhysicalExprRef] {
+        &self.proven_conjuncts
     }
 
     /// For each of `files`, whether the statistics it was listed with
@@ -574,6 +627,18 @@ impl FileSource for VortexSource {
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.vortex_predicate.as_ref().map(Arc::clone)
+    }
+
+    /// Every conjunct pushed into the scan is evaluated on every row, except a dynamic
+    /// filter, which the opener may skip when Vortex cannot evaluate its current value.
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        let predicate = self.vortex_predicate.as_ref()?;
+        let exact: Vec<_> = split_conjunction(predicate)
+            .into_iter()
+            .filter(|conjunct| !contains_dynamic_filter(conjunct))
+            .map(Arc::clone)
+            .collect();
+        (!exact.is_empty()).then(|| conjunction(exact))
     }
 
     /// Visits the pruning predicate, the predicate pushed into the Vortex scan (a subset of
@@ -776,14 +841,53 @@ fn resolve_scan_concurrency(
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Schema;
     use datafusion_common::ColumnStatistics;
     use datafusion_common::Statistics;
     use datafusion_common::stats::Precision;
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::BinaryExpr;
+    use datafusion_physical_expr::expressions::Column;
+    use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+    use datafusion_physical_expr::expressions::lit;
+    use vortex::VortexSessionDefault;
 
     use super::*;
 
     /// A ceiling high enough not to bind, for the cases under test.
     const UNCAPPED: usize = usize::MAX;
+
+    /// A static predicate Vortex evaluates on every row is exact, so the scan may derive
+    /// constants from it; a dynamic one is not, because the opener may skip it.
+    #[test]
+    fn exact_filter_keeps_static_conjuncts_only() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let a: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        let b: PhysicalExprRef = Arc::new(Column::new("b", 1));
+        let equals_one: PhysicalExprRef = Arc::new(BinaryExpr::new(a, Operator::Eq, lit(1_i64)));
+        let dynamic: PhysicalExprRef = Arc::new(DynamicFilterPhysicalExpr::new(vec![b], lit(true)));
+
+        let exact_filter = |filters: Vec<PhysicalExprRef>| {
+            VortexSource::new(TableSchema::from(&schema), VortexSession::default())
+                .try_pushdown_filters(filters, &ConfigOptions::default())
+                .expect("filters should be accepted")
+                .updated_node
+                .expect("an accepted filter should update the source")
+                .exact_filter()
+                .map(|filter| filter.to_string())
+        };
+
+        assert_eq!(
+            exact_filter(vec![Arc::clone(&equals_one), Arc::clone(&dynamic)]),
+            Some("a@0 = 1".to_string())
+        );
+        assert_eq!(exact_filter(vec![dynamic]), None);
+    }
 
     /// Best first in either direction, by exact and inexact bounds alike, after the
     /// files without a bound; equal files keep their order.
