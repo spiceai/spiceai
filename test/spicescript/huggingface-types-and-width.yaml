@@ -4,7 +4,7 @@ description: >
   A Hugging Face dataset returns every value of its files as DuckDB holds them,
   federated and accelerated. The Parquet file has a column of each core type
   (boolean, signed and unsigned integers, floats, date, time, timestamps with and
-  without a time zone, text, binary, decimals, an enum, a list and a struct) with
+  without a time zone, text, binary, decimals, an enum (which DuckDB writes as text), a list and a struct) with
   its limits and NULL; the CSV, TSV and JSON Lines files have the types those
   formats can carry. A Parquet, a CSV and a JSON Lines file of 1,000 columns each
   load with all of them, and every value comes back under its own column. The
@@ -216,6 +216,8 @@ sources:
                 self.answer(200, json.dumps([entry(p) for p in form["paths"] if p in FILES]).encode())
 
             def do_GET(self):
+                if "%2F" in urlparse(self.path).path.upper():
+                    return self.answer(404, b"", {"x-error-code": "EntryNotFound"})
                 path = unquote(urlparse(self.path).path)
                 if path == "/ready":
                     return self.answer(200, b"")
@@ -274,8 +276,9 @@ steps:
           FROM range(1, 4) a(g), range(999) b(i)
         ) ON k USING first(v) GROUP BY id;
   - start: {}
-  # The types the Parquet format defines for the columns DuckDB wrote.
-  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_parquet' AND column_name NOT IN ('C_Text', 'c_bin', 'c_en', 'c_list', 'c_struct')
+  # The types the Parquet format defines for the columns DuckDB wrote. Spice holds text and
+  # binary in the Large types, whose offsets are 64 bits wide.
+  - query: SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'types_parquet'
     expect:
       rows:
         - [Id, 'Int32']
@@ -293,8 +296,13 @@ steps:
         - [c_ts, 'Timestamp(µs)']
         - [c_tsms, 'Timestamp(ms)']
         - [c_tstz, 'Timestamp(µs, "UTC")']
+        - [C_Text, 'LargeUtf8']
+        - [c_bin, 'LargeBinary']
         - [c_d5, 'Decimal128(5, 1)']
         - [c_d38, 'Decimal128(38, 10)']
+        - [c_list, "List(Int32, field: 'element')"]
+        - [c_struct, 'Struct("A": Int32, "b": Utf8)']
+        - [c_en, 'LargeUtf8']
   # A comparison cannot tell these milliseconds before 1970 from those a second later.
   - query: SELECT "Id", CAST(c_tsms AS BIGINT) AS ms FROM types_parquet ORDER BY "Id"
     expect: { rows: [['1', '-1'], ['2', '-62135596799999'], ['3', null]] }
@@ -354,15 +362,24 @@ steps:
   - query: SELECT * FROM wide_parquet ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
     expect: { oracle: want }
+  - query: SELECT c998, c000, id FROM wide_parquet WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    oracle-sql: SELECT c998, c000, id FROM wide WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    expect: { oracle: want }
   - query: SELECT column_name, data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_csv'
     oracle-sql: SELECT column_name, 'Int64' AS data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
     expect: { oracle: want }
   - query: SELECT * FROM wide_csv ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
     expect: { oracle: want }
+  - query: SELECT c998, c000, id FROM wide_csv WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    oracle-sql: SELECT c998, c000, id FROM wide WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    expect: { oracle: want }
   - query: SELECT column_name, data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_jsonl'
     oracle-sql: SELECT column_name, 'Int64' AS data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
     expect: { oracle: want }
   - query: SELECT * FROM wide_jsonl ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
+    expect: { oracle: want }
+  - query: SELECT c998, c000, id FROM wide_jsonl WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
+    oracle-sql: SELECT c998, c000, id FROM wide WHERE c997 IS NULL OR c001 = 10001 ORDER BY id
     expect: { oracle: want }
