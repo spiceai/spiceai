@@ -30,11 +30,12 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DFSchema, SchemaReference};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
-use datafusion::logical_expr::{DdlStatement, EmptyRelation, LogicalPlan};
+use datafusion::logical_expr::{CreateCatalogSchema, DdlStatement, EmptyRelation, LogicalPlan};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
     ArrayElemTypeDef, ColumnOption, CreateTable, DataType as SqlType, ExactNumberInfo, ObjectType,
     SchemaName, Statement as SqlStatement, TimezoneInfo,
@@ -106,6 +107,49 @@ pub(super) fn changes_ducklake(plan: &LogicalPlan, catalog_list: &dyn CatalogPro
             .inputs()
             .into_iter()
             .any(|input| changes_ducklake(input, catalog_list))
+}
+
+/// The name in a `CREATE SCHEMA` statement, in the case it is written in.
+pub(super) fn created_schema_name(statement: &Statement) -> Option<String> {
+    let Statement::Statement(statement) = statement else {
+        return None;
+    };
+    let SqlStatement::CreateSchema {
+        schema_name: SchemaName::Simple(name),
+        ..
+    } = statement.as_ref()
+    else {
+        return None;
+    };
+    let parts: Option<Vec<&str>> = name
+        .0
+        .iter()
+        .map(|part| part.as_ident().map(|ident| ident.value.as_str()))
+        .collect();
+    Some(parts?.join("."))
+}
+
+/// `plan` with the schema named `name`, if it creates one in a `DuckLake` catalog. `DataFusion`
+/// always lowercases that name, but keeps the case of the schema in `CREATE TABLE` and `DROP`.
+pub(super) fn with_schema_name(
+    plan: LogicalPlan,
+    name: Option<String>,
+    catalog_list: &dyn CatalogProviderList,
+) -> LogicalPlan {
+    let (LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(create)), Some(schema_name)) =
+        (&plan, name)
+    else {
+        return plan;
+    };
+    let named = LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(CreateCatalogSchema {
+        schema_name,
+        ..create.clone()
+    }));
+    if changes_ducklake(&named, catalog_list) {
+        named
+    } else {
+        plan
+    }
 }
 
 /// The first clause of a `CREATE` or `DROP` that a `DuckLake` catalog does not run and that is

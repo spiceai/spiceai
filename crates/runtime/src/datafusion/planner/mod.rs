@@ -348,7 +348,21 @@ pub async fn create_logical_plan_from_statement(
         ),
         _ => (None, None),
     };
+    #[cfg(feature = "adbc")]
+    let created_schema = super::ducklake_ddl::created_schema_name(&statement).filter(|_| {
+        !session
+            .config()
+            .options()
+            .sql_parser
+            .enable_ident_normalization
+    });
     let plan = plan_retaining_float_spellings(statement, session).await?;
+    #[cfg(feature = "adbc")]
+    let plan = super::ducklake_ddl::with_schema_name(
+        plan,
+        created_schema,
+        session.catalog_list().as_ref(),
+    );
     #[cfg(feature = "adbc")]
     super::ducklake_ddl::refuse_unsupported(
         &plan,

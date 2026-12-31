@@ -369,6 +369,22 @@ steps:
       lake: SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'lake' AND table_name = 'extra'
     expect: { rows: [['0']] }
 
+  # A name without quotes keeps its case, in every statement.
+  - query: CREATE SCHEMA rw.MixedCase
+    expect: { rows: [["Schema 'rw.MixedCase' created"]] }
+  - query: CREATE TABLE rw.MixedCase.Totals (Id INT)
+    expect: { rows: [["Table 'rw.MixedCase.Totals' created"]] }
+  - spice-exec: INSERT INTO rw.MixedCase.Totals VALUES (3)
+  - query: SELECT Id FROM rw.MixedCase.Totals
+    expect: { rows: [['3']] }
+  - source-query:
+      lake: SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_catalog = 'lake' AND lower(table_schema) = 'mixedcase'
+    expect: { rows: [[MixedCase, Totals, Id]] }
+  - query: DROP TABLE rw.MixedCase.Totals
+    expect: { rows: [["Table 'rw.MixedCase.Totals' dropped"]] }
+  - query: DROP SCHEMA rw.MixedCase
+    expect: { rows: [["Schema 'rw.MixedCase' dropped"]] }
+
   # Changes by either writer reach the other catalog on its refresh.
   - query: CREATE SCHEMA rw.other_two
     expect: { rows: [["Schema 'rw.other_two' created"]] }
