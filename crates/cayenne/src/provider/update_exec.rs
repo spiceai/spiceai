@@ -346,6 +346,12 @@ async fn apply_held_update(
     let Some(base) = catalog.table_change_revision(table.table_id()).await else {
         return Ok(HeldAttempt::NotHeld);
     };
+    // An attempt can be refused and the statement run again, while what a
+    // write attached to the table's publication slot is prepared once: a set
+    // a refused attempt prepared would be abandoned, and the attempt that
+    // commits would find nothing attached. So this statement prepares none
+    // of it, and the write that attached it publishes it.
+    let _slot_suspended = table.publication_slot().suspend();
 
     // This statement's turn to publish, taken before its legs take theirs:
     // every earlier write publishes first, and the legs publish once it ends.

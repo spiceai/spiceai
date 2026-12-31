@@ -37,7 +37,8 @@ limitations under the License.
 //!
 //! A write prepares its participants at most once: the first
 //! [`PublicationSlot::prepare`] takes them from the slot. A write that commits
-//! more than once (an append committed segment by segment) holds a
+//! more than once (an append committed segment by segment), or whose commit
+//! can be refused and tried again (an UPDATE held as one change), holds a
 //! [`Suspended`] guard instead, so its participants publish after the write, as
 //! they would with no slot.
 
@@ -195,7 +196,9 @@ impl PublicationSlot {
     /// For a write that commits more than once: its first commit would
     /// otherwise publish entries for rows a later commit adds, and a later
     /// commit that fails would leave them visible for rows that never
-    /// committed.
+    /// committed. And for a write that runs again when its commit is refused:
+    /// the refused attempt would abandon what it prepared, and the attempt
+    /// that commits would find nothing attached.
     #[must_use = "the slot resumes when the guard drops"]
     pub fn suspend(self: &Arc<Self>) -> Suspended {
         self.state.lock().suspended += 1;

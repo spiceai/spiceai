@@ -352,7 +352,8 @@ impl CayenneStagedAppend {
         // written, so a participant that cannot prepare fails the write while
         // nothing names its files. Also before the locks: the slow part of the
         // index's commit must not hold readers or this table's other writers
-        // back. Dropped, and so abandoned, if a step below fails.
+        // back. Dropped, and so abandoned, if a step below fails. Empty inside
+        // a held change, whose owner suspends the slot.
         let publication = super::publication::prepare(self.table.publication_slot()).await?;
 
         let wal_start = Instant::now();

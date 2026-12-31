@@ -29,7 +29,10 @@ limitations under the License.
 //! the memory-mode overwrite stores its rows and publishes straight after:
 //! until then a search can miss a row a scan returns. A segmented append commits once per
 //! segment and suspends the slot for its whole write (see
-//! [`data_publication_api::PublicationSlot::suspend`]).
+//! [`data_publication_api::PublicationSlot::suspend`]). So does an UPDATE
+//! committed as one held change, whose writes may run again after a refused
+//! attempt: a set prepared for the refused attempt would be abandoned while a
+//! later attempt commits the rows.
 
 use data_publication_api::{PrepareError, PreparedSet, PublicationSlot};
 use datafusion_common::DataFusionError;

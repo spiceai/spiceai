@@ -1955,7 +1955,10 @@ rebuild.
   writes keep the order they had: a partitioned table commits each partition on
   its own and an append written in segments commits once for each segment, so
   both commit the index after the write, and a write through SQL updates the
-  index after its rows. An overwrite small enough to be kept inline is readable
+  index after its rows. An UPDATE that commits as one change suspends the
+  contract for its table: an attempt can be refused and run again, so it
+  prepares nothing that a write attached, and that write publishes it. An
+  overwrite small enough to be kept inline is readable
   from its catalog commit, a moment before that flip. A memory-mode
   scan takes no fence, so there the rows and the index entries do not flip
   together: an overwrite stores the rows and then publishes the commit it
