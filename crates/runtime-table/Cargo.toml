@@ -32,6 +32,7 @@ datafusion-optimizer-rules = { path = "../datafusion-optimizer-rules" }
 datafusion-table-providers.workspace = true
 fundu.workspace = true
 futures.workspace = true
+object_store.workspace = true
 opentelemetry.workspace = true
 humantime.workspace = true
 parking_lot.workspace = true
@@ -83,7 +84,6 @@ cpu-budget = { path = "../cpu-budget" }
 ctor.workspace = true
 http-body-limit = { path = "../http-body-limit" }
 insta.workspace = true
-object_store.workspace = true
 runtime-acceleration = { path = "../runtime-acceleration", features = ["test-support"] }
 opentelemetry-prometheus.workspace = true
 opentelemetry_sdk.workspace = true

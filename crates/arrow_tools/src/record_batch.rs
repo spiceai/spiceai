@@ -2265,6 +2265,45 @@ mod test {
         );
     }
 
+    /// A timestamp before the epoch is cut to a coarser unit by rounding down, so it stays
+    /// in the interval that contains it: -1 ns belongs to the microsecond that starts at
+    /// -1 us. Rounding toward zero would move it to 0 us, a later instant, and a value
+    /// stored that way no longer equals the same source value cast again.
+    #[test]
+    fn a_timestamp_before_the_epoch_is_rounded_down_to_the_coarser_unit() {
+        use arrow::array::{TimestampMicrosecondArray, TimestampNanosecondArray};
+        use arrow::datatypes::TimeUnit;
+
+        let nanoseconds = TimestampNanosecondArray::from(vec![
+            Some(-1),
+            Some(-1_000),
+            Some(-1_001),
+            Some(1_999),
+            None,
+        ]);
+
+        let cast = cast_with_options(
+            &nanoseconds,
+            &DataType::Timestamp(TimeUnit::Microsecond, None),
+            &CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .expect("timestamp unit cast should succeed");
+
+        let microseconds: Vec<Option<i64>> = cast
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("cast result is a TimestampMicrosecondArray")
+            .iter()
+            .collect();
+        assert_eq!(
+            microseconds,
+            vec![Some(-1), Some(-1), Some(-2), Some(1), None]
+        );
+    }
+
     /// The count is a property of the type, not of the rows — which is what
     /// makes charging per buffer meaningful rather than a proxy for size.
     ///
@@ -3309,7 +3348,7 @@ mod slice_memory_size_tests {
     use std::sync::Arc;
 
     /// Two of ten rows count two 16-byte views and none of the 10,000 value bytes. A
-    /// slice of a list keeps its whole child: ten views, and three 4-byte offsets.
+    /// slice of a list counts the two views its offsets point at, and three 4-byte offsets.
     #[test]
     fn a_slice_of_string_views_counts_only_its_views() {
         let views: ArrayRef = Arc::new(StringViewArray::from_iter_values(
@@ -3322,7 +3361,7 @@ mod slice_memory_size_tests {
         for (column, expected) in [
             (views, 2 * 16),
             (Arc::new(nested) as ArrayRef, 2 * 16),
-            (Arc::new(list) as ArrayRef, 10 * 16 + 3 * 4),
+            (Arc::new(list) as ArrayRef, 2 * 16 + 3 * 4),
         ] {
             let batch = RecordBatch::try_from_iter([("c", column)]).expect("valid batch");
             assert_eq!(slice_memory_size(&batch.slice(3, 2)), expected);

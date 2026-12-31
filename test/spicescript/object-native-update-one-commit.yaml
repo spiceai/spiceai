@@ -120,10 +120,13 @@ steps:
   - stop-background: update-outage-3
   # A query is refused while the dataset reloads an UPDATE whose outcome it
   # could not learn, and while a late lease renewal has stopped this instance
-  # writing, when it confirms the head and the location does not answer.
+  # writing, when it confirms the head and the location does not answer. One that
+  # reads a data file this instance does not hold in memory fails when the
+  # request for it gets no answer; a file the location says is missing is not
+  # allowed.
   - stop-background:
       id: reader-outage
-      allow: ['is unknown', 'reload', "the shared state location '[^']*' did not respond, so the query fails rather than return results"]
+      allow: ['is unknown', 'reload', "the shared state location '[^']*' did not respond, so the query fails rather than return results", 'Failed to read Vortex file: .* Error performing GET .* HTTP error: error sending request']
 
   # Every row, each UPDATE applied whole or not at all; the source still
   # holds all of them.
