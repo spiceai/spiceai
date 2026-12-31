@@ -1320,10 +1320,11 @@ async fn a_bake_that_gives_up_on_the_lock_runs_on_the_next_trigger() {
 /// still replaces its rows in the result, whichever instance merges (#18647).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merge_planned_beside_an_overtaken_update_leaves_its_deletes() {
-    for (name, bake, handed_out) in [
-        ("handed_out_merge_beside_staged", false, true),
-        ("handed_out_bake_beside_staged", true, true),
-        ("own_merge_beside_staged", false, false),
+    for (name, bake, handed_out, in_order) in [
+        ("handed_out_merge_beside_staged", false, true, false),
+        ("handed_out_bake_beside_staged", true, true, false),
+        ("own_merge_beside_staged", false, false, false),
+        ("own_merge_in_order", false, false, true),
     ] {
         let config = VortexConfig {
             compaction_background_interval_ms: 600_000,
@@ -1333,8 +1334,13 @@ async fn a_merge_planned_beside_an_overtaken_update_leaves_its_deletes() {
         };
         let mut pair = Pair::configured(name, 9, config).await;
         pair.drain_writes_maintenance().await;
-        let overtaken = pair.stage_update(100..200).await;
+        let mut overtaken = Some(pair.stage_update(100..200).await);
+        if in_order {
+            let update = overtaken.take().expect("staged");
+            update.finish().await.expect("publish in order");
+        }
         pair.upsert(300, 340, 3).await;
+        let before = pair.live();
         if handed_out {
             let merge = pair.hand_out().await;
             assert_eq!(merge.bake, bake);
@@ -1345,7 +1351,11 @@ async fn a_merge_planned_beside_an_overtaken_update_leaves_its_deletes() {
             let merged = table.compact_protected_snapshots_subset(64).await;
             assert!(merged.expect("merge"), "the writer merges");
         }
-        overtaken.finish().await.expect("publish the overtaken one");
+        let merged_away = before.difference(&pair.live()).count();
+        assert!(merged_away >= 5, "{name} merged {merged_away} snapshots");
+        if let Some(overtaken) = overtaken {
+            overtaken.finish().await.expect("publish it late");
+        }
         pair.assert_rows().await;
     }
 }

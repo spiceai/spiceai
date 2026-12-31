@@ -183,10 +183,20 @@ async fn never_without_a_staged_update(fixture: TestFixture) -> TestResult {
             baked += i32::from(upserts.bake().await??);
         }
     }
-    assert_eq!(baked, 6, "every bake merges");
     for update in staged {
         update.finish().await?;
     }
+    let table_id = &upserts.table.metadata().table_id;
+    println!(
+        "STEADY: {baked} of 6 bakes merged, {} snapshots and {} deletes left",
+        fixture
+            .catalog
+            .get_all_snapshot_sequences(table_id)
+            .await?
+            .len(),
+        upserts.table.deletion_index_len(),
+    );
+    assert_eq!(baked, 6, "every bake merges");
     upserts.assert_rows().await
 }
 
