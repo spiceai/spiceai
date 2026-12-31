@@ -4938,15 +4938,19 @@ dependencies = [
  "data_components",
  "datafusion",
  "imap",
+ "imap-proto",
  "linkme",
  "mailparse",
+ "native-tls",
  "paste",
+ "rcgen",
  "regex",
  "runtime",
  "runtime-component",
  "runtime-parameters",
  "secrecy",
  "snafu",
+ "tokio",
 ]
 
 [[package]]
@@ -7281,6 +7285,7 @@ dependencies = [
  "datafusion-proto",
  "flight_client",
  "futures",
+ "indexmap 2.15.0",
  "insta",
  "itertools 0.14.0",
  "object_store",

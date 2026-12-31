@@ -2100,6 +2100,14 @@ impl DataFusion {
         self.writer_role_changes_rx.lock().take()
     }
 
+    /// What the tables ask for their reload with.
+    #[cfg(test)]
+    pub(crate) fn writer_role_changes(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedSender<WriterRoleChange> {
+        self.writer_role_changes.clone()
+    }
+
     pub fn accelerator_engine_registry(&self) -> Arc<AcceleratorEngineRegistry> {
         Arc::clone(&self.accelerator_engine_registry)
     }
