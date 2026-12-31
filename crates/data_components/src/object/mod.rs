@@ -67,7 +67,7 @@ impl ObjectStoreContext {
             selection,
             // A local path without a slash at its end can be a file.
             skip_prefix: url.path().ends_with('/') || url.scheme() != "file",
-            lists_markers: !matches!(url.scheme(), "file" | "ftp" | "sftp"),
+            lists_markers: !matches!(url.scheme(), "file" | "ftp" | "sftp" | "http" | "https"),
         })
     }
 
