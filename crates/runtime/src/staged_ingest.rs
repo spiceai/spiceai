@@ -576,7 +576,7 @@ fn test_drops_reply(outcome: &PublishOutcome) -> bool {
 /// the writer is the one every name of the same table that keeps one agrees on, and none when
 /// they disagree: a stale entry under one spelling never sends a batch of the table to another
 /// writer than the rest name. No name of a table in another catalog or schema counts.
-fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
+pub(crate) fn known_writer(df: &DataFusion, dataset: &str) -> Option<String> {
     let status = df.runtime_status();
     let name = TableReference::parse_str(dataset);
     let table = crate::datafusion::resolve_table_reference(name.clone());
