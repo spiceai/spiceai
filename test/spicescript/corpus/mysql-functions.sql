@@ -7,9 +7,10 @@ SELECT id, substr(s, 0, 2) FROM t;
 -- keeps federated: substr
 SELECT id, substr(s, -1, 3) FROM t;
 
--- oracle-sql: SELECT id FROM t WHERE left(s, 1) = 'f' AND id = 2
--- keeps federated: substr
-SELECT id FROM t WHERE substr(s, -1, 3) = 'f' AND id < 3;
+-- Rows 2 and 4 start with one of the letters, on both sides of the bound MySQL is sent.
+-- oracle-sql: SELECT id FROM t WHERE id = 2
+-- sends federated: < 3
+SELECT id FROM t WHERE substr(s, -1, 3) IN ('f', 'F') AND id < 3;
 
 -- oracle-sql: SELECT id, CASE WHEN i > 3 THEN substr(s, 5) ELSE s END FROM t WHERE id IN (1, 2)
 -- keeps federated: substr
@@ -259,3 +260,17 @@ SELECT id FROM t WHERE dt + INTERVAL '1 month' > DATE '2024-02-01';
 -- oracle-sql: SELECT id, DATE '1970-01-01' + INTERVAL id DAY FROM t
 -- keeps federated: CAST
 SELECT id, CAST(id AS DATE) AS day FROM t;
+
+-- The result of & is unsigned in MySQL, where 0 - 4 is an error.
+-- oracle-sql: SELECT id, CAST(i & 3 AS SIGNED) - 4 FROM t
+-- keeps federated: &
+SELECT id, (i & 3) - 4 FROM t;
+
+-- oracle-sql: SELECT id, CASE WHEN i BETWEEN -214748 AND 214748 THEN i * 10000 END FROM t
+-- keeps federated: TRY_CAST
+SELECT id, TRY_CAST(i * 10000 AS INT) FROM t;
+
+-- A time of day starts again at midnight in Spice, and is 24:00:00 in MySQL.
+-- oracle-sql: SELECT id FROM t WHERE tm = '23:59:59'
+-- keeps federated: INTERVAL
+SELECT id FROM t WHERE tm + INTERVAL '1 second' < tm;

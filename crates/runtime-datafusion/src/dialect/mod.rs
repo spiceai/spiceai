@@ -562,7 +562,8 @@ fn window_distinct_is_renderable(expr: &Expr) -> bool {
 /// `MySQL` reads as an escape; [`is_missing_from_mysql`] refuses syntax it does
 /// not have; [`writes_a_value_as_other_text`] refuses a float, a timestamp or a
 /// boolean read as text; [`calculates_as_another_type`] refuses bitwise operators,
-/// arithmetic on an unsigned integer, and the difference of two dates or times;
+/// arithmetic on an unsigned integer or a time of day, and the difference of two dates
+/// or times;
 /// [`reads_another_type_as_a_number`] refuses `s = 5`; and [`picks_text_by_collation`] refuses `min` and
 /// `max` over text.
 #[must_use]
@@ -618,40 +619,36 @@ pub(crate) fn is_written_alike_in_mysql(data_type: &DataType) -> bool {
 
 /// Whether `expr` is an operator whose result has another type in `MySQL`:
 ///
-/// * a bitwise operator, which answers `-7 >> 1` with `9223372036854775804`. A `&`
-///   of an integer and a literal that is not negative answers alike;
+/// * a bitwise operator, whose result is unsigned: `-7 >> 1` is `9223372036854775804`,
+///   and `(i & 3) - 4` fails, also when a subquery holds the `i & 3`;
 /// * a `-` between two dates or times, or a number added to one, which read a date
 ///   as a number such as `20240315`, or a time of day taken from a `DATE`, which
 ///   stays a whole day in `DataFusion`;
 /// * arithmetic on an unsigned integer, whose result is unsigned too: `u - 100`
 ///   fails for a `u` of 7. `DataFusion` divides a `BIGINT UNSIGNED` by a signed
-///   integer as a decimal, so `u / 2` is `3.5000`.
+///   integer as a decimal, so `u / 2` is `3.5000`;
+/// * a span added to a time of day, which passes midnight: `23:59:59` and a second
+///   is `24:00:00`.
 fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     let Expr::BinaryExpr(binary) = expr else {
         return false;
     };
     let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
     match binary.op {
-        Operator::BitwiseOr
+        Operator::BitwiseAnd
+        | Operator::BitwiseOr
         | Operator::BitwiseXor
         | Operator::BitwiseShiftLeft
         | Operator::BitwiseShiftRight => true,
-        Operator::BitwiseAnd => {
-            let operands = [&binary.left, &binary.right];
-            !operands.into_iter().all(|operand| {
-                operand_type(operand, scope).is_some_and(|data_type| data_type.is_integer())
-            }) || !operands.into_iter().any(|operand| {
-                literal_value(operand)
-                    .and_then(|value| integer_value(&value))
-                    .is_some_and(|value| value >= 0)
-            })
-        }
         Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide => {
             let operand_types: Vec<DataType> = [&binary.left, &binary.right]
                 .into_iter()
                 .filter_map(|operand| operand_type(operand, scope))
                 .collect();
             operand_types.iter().any(DataType::is_unsigned_integer)
+                || operand_types
+                    .iter()
+                    .any(|data_type| matches!(data_type, DataType::Time32(_) | DataType::Time64(_)))
                 || (operand_types.iter().any(is_a_point_in_time)
                     && !operand_types.iter().any(is_a_span))
                 || (operand_types.contains(&DataType::Date32)
@@ -716,12 +713,14 @@ fn picks_text_by_collation(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 }
 
 /// Whether `expr` is an `ILIKE`, one of the operators `~`, `~*`, `!~` and `!~*`,
-/// or a `CUBE` or `GROUPING SETS`, none of which `MySQL` runs. It runs `ROLLUP`.
+/// a `TRY_CAST`, or a `CUBE` or `GROUPING SETS`, none of which `MySQL` runs. It runs
+/// `ROLLUP`.
 fn is_missing_from_mysql(expr: &Expr) -> bool {
     matches!(expr, Expr::Like(like) if like.case_insensitive)
         || matches!(
             expr,
-            Expr::GroupingSet(GroupingSet::Cube(_) | GroupingSet::GroupingSets(_))
+            Expr::TryCast(_)
+                | Expr::GroupingSet(GroupingSet::Cube(_) | GroupingSet::GroupingSets(_))
         )
         || matches_a_regex(expr)
 }
@@ -1550,10 +1549,12 @@ mod tests {
             );
             assert!(duckdb_can_evaluate_expression(&expr, Some(&scope)));
             assert!(postgres_can_evaluate_expression(&expr, Some(&scope)));
-            // MySQL writes the float 0.0 as `0`, and reads the text `abc` as 0.
+            // MySQL writes the float 0.0 as `0`, reads the text `abc` as 0, and has no TRY_CAST.
             assert_eq!(
                 mysql_can_evaluate_expression(&expr, Some(&scope)),
-                expr != cast(col("f"), DataType::Utf8) && expr != cast(col("s"), DataType::Int64),
+                expr != cast(col("f"), DataType::Utf8)
+                    && expr != cast(col("s"), DataType::Int64)
+                    && !matches!(expr, Expr::TryCast(_)),
                 "{expr}"
             );
         }
