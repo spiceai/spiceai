@@ -24,7 +24,7 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use arrow::util::pretty::pretty_format_batches;
@@ -118,6 +118,14 @@ async fn keyed_table(
     fixture: &common::TestFixture,
     ctx: &SessionContext,
 ) -> TestResult<Arc<CayenneTableProvider>> {
+    create_table(fixture, ctx, key()).await
+}
+
+async fn create_table(
+    fixture: &common::TestFixture,
+    ctx: &SessionContext,
+    key: Vec<PartitionKeyField>,
+) -> TestResult<Arc<CayenneTableProvider>> {
     let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog) as _;
     Ok(Arc::new(
         fixture
@@ -137,7 +145,7 @@ async fn keyed_table(
                         ..VortexConfig::default()
                     },
                 },
-                |builder| builder.with_partition_key(key()),
+                |builder| builder.with_partition_key(key),
             )
             .await?,
     ))
@@ -211,9 +219,11 @@ fn folded(plan: &str) -> bool {
 }
 
 /// Filters every row of every file the listing keeps satisfies, on a table with
-/// no NULL key: each is taken out of the scan.
-const PROVEN: [&str; 7] = [
+/// no NULL key: each is taken out of the scan. Planning drops the NULL from the
+/// `IN` list of a filter (<https://github.com/apache/datafusion/pull/24258>).
+const PROVEN: [&str; 8] = [
     "region = 'r1'",
+    "region IN ('r1', NULL)",
     "region <> 'r1'",
     "region NOT IN ('r1')",
     "region IN ('r1', 'r3')",
@@ -227,7 +237,7 @@ const PROVEN: [&str; 7] = [
 const UNPROVEN: [&str; 4] = [
     "region IS NOT NULL",
     "region <> 'r1' OR v > 500",
-    "region IN ('r1', NULL)",
+    "(region IN ('r1', NULL)) IS NULL",
     "region >= 'r1' AND upper(region) = 'R2'",
 ];
 
@@ -282,6 +292,134 @@ async fn a_proven_filter_leaves_the_scan_and_its_column() -> TestResult {
                 answer(&oracle, &sql).await?,
                 "{sql}"
             );
+        }
+    }
+    Ok(())
+}
+
+/// `region IN ('r1', NULL)`: TRUE on a row of `r1`, and NULL on every other.
+fn in_r1_or_null(region: Option<&str>) -> Option<bool> {
+    (region == Some("r1")).then_some(true)
+}
+
+fn and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+fn or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    and(left.map(|value| !value), right.map(|value| !value)).map(|value| !value)
+}
+
+/// A filter around `region IN ('r1', NULL)`, and its value for that list's value
+/// and the value of `v > 500`.
+type NullListFilter = (&'static str, fn(Option<bool>, Option<bool>) -> Option<bool>);
+
+const NULL_LIST_FILTERS: [NullListFilter; 9] = [
+    ("region IN ('r1', NULL)", |list, _| list),
+    ("NOT (region IN ('r1', NULL))", |list, _| list.map(|is| !is)),
+    ("region IN ('r1', NULL) AND v > 500", and),
+    ("NOT (region IN ('r1', NULL) AND v > 500)", |list, v| {
+        and(list, v).map(|is| !is)
+    }),
+    ("region IN ('r1', NULL) OR v > 500", or),
+    ("NOT (region IN ('r1', NULL) OR v > 500)", |list, v| {
+        or(list, v).map(|is| !is)
+    }),
+    ("(region IN ('r1', NULL)) IS NULL", |list, _| {
+        Some(list.is_none())
+    }),
+    ("(region IN ('r1', NULL)) IS NOT TRUE", |list, _| {
+        Some(list != Some(true))
+    }),
+    ("NOT ((region IN ('r1', NULL)) IS NOT TRUE)", |list, _| {
+        Some(list == Some(true))
+    }),
+];
+
+/// `region IN ('r1', NULL)` keeps the rows SQL keeps, alone and under `NOT`,
+/// `AND`, `OR` and `IS`, whatever mix of regions a file holds. Alone, it leaves
+/// the scan only when every file the scan lists holds nothing but `r1`.
+///
+/// The memory table is planned by the same `DataFusion` rules, so the expected ids
+/// are computed from the rows by SQL's three-valued logic instead.
+#[tokio::test]
+async fn a_null_in_an_in_list_keeps_exactly_the_rows_it_matches() -> TestResult {
+    type RegionOf = fn(i64) -> Option<String>;
+    let r1: RegionOf = |_| Some("r1".to_string());
+    let r1_or_null: RegionOf = |id| (id % 10 != 0).then(|| "r1".to_string());
+    let r1_or_r2: RegionOf = |id| Some(if id % 10 == 0 { "r2" } else { "r1" }.to_string());
+    let one_other_file: RegionOf = |id| Some(if id < 4_000 { "r1" } else { "r2" }.to_string());
+    let one_mixed_file: RegionOf =
+        |id| (id < 4_000 || id % 10 != 0).then(|| if id < 7_000 { "r1" } else { "r2" }.to_string());
+    // Whether the bare filter leaves the scan; `None` where it depends on which
+    // files the listing skips.
+    let layouts: [(&str, Vec<PartitionKeyField>, RegionOf, Option<bool>); 8] = [
+        ("every row r1", vec![], r1, Some(true)),
+        ("r1 and NULL in each file", vec![], r1_or_null, Some(false)),
+        ("r1 and r2 in each file", vec![], r1_or_r2, Some(false)),
+        (
+            "r1 in one file, r2 in the other",
+            vec![],
+            one_other_file,
+            None,
+        ),
+        ("one mixed file", vec![], one_mixed_file, Some(false)),
+        (
+            "four regions and NULL in each file",
+            vec![],
+            region_or_null,
+            Some(false),
+        ),
+        ("one region a file", key(), in_region, Some(true)),
+        ("one region or NULL a file", key(), region_or_null, None),
+    ];
+
+    for (layout, key, region_of, leaves) in layouts {
+        let fixture = common::TestFixture::new(common::BackendType::ObjectNative).await?;
+        let ctx = session(true);
+        let table = create_table(&fixture, &ctx, key).await?;
+        for ids in [0..4_000, 4_000..8_000] {
+            common::insert_batch(&table, batch(ids, region_of)).await?;
+        }
+        ctx.register_table(TABLE, table as Arc<dyn TableProvider>)?;
+
+        for (filter, value) in NULL_LIST_FILTERS {
+            let expected: Vec<i64> = (0..8_000)
+                .filter(|id| {
+                    let list = in_r1_or_null(region_of(*id).as_deref());
+                    let v = (id % 9 != 0).then_some(id % 1_000 > 500);
+                    value(list, v) == Some(true)
+                })
+                .collect();
+            let sql = format!("SELECT id FROM {TABLE} WHERE {filter} ORDER BY id");
+            let mut ids = Vec::with_capacity(expected.len());
+            for batch in ctx.sql(&sql).await?.collect().await? {
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or("id is Int64")?;
+                assert_eq!(column.null_count(), 0, "{layout}: {sql}");
+                ids.extend_from_slice(column.values());
+            }
+            assert_eq!(ids, expected, "{layout}: {sql}");
+        }
+
+        if let Some(leaves) = leaves {
+            let sql = format!(
+                "SELECT id FROM {TABLE} WHERE {} ORDER BY id",
+                NULL_LIST_FILTERS[0].0
+            );
+            let plan = physical_plan(&ctx, &sql).await?;
+            let scans = file_scans(&plan);
+            assert!(!scans.is_empty(), "{layout}: {sql}\n{plan}");
+            for scan in scans {
+                assert_eq!(!reads_region(scan), leaves, "{layout}: {sql}\n{plan}");
+            }
         }
     }
     Ok(())
