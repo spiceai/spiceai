@@ -205,15 +205,19 @@ impl ExecutionPlan for CayenneUpdateExec {
         let stream = futures::stream::once(async move {
             // The delete half writes key tombstones, so on an upserting table it
             // is ordered after the appends staged before it
-            // (`key_tombstones_wait_for_staged_appends`).
-            let write_guard = Arc::new(if table.key_tombstones_wait_for_staged_appends() {
-                table
-                    .lock_write_after_staged_appends("the delete or update")
-                    .await
-                    .map_err(DataFusionError::from)?
-            } else {
-                table.write_lock_arc().lock_owned().await
-            });
+            // (`key_tombstones_wait_for_staged_appends`). On any other table it
+            // removes matching inline rows that are not published yet, which the
+            // read before it does not see, so those publish first.
+            let write_guard = Arc::new(
+                if table.key_tombstones_wait_for_staged_appends() {
+                    table
+                        .lock_write_after_staged_appends("the delete or update")
+                        .await
+                } else {
+                    table.lock_write_after_inline_writes().await
+                }
+                .map_err(DataFusionError::from)?,
+            );
             table
                 .ensure_publication_outcome_known()
                 .map_err(DataFusionError::from)?;
