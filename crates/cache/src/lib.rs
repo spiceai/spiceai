@@ -2574,14 +2574,27 @@ mod tests {
     /// The registry's allocations follow the registrations it holds: tables
     /// replaced over and over under a few names leave no room behind for the
     /// replacements that are gone, and a registry that held many names and holds
-    /// one keeps no room for the many.
+    /// one keeps no room for the many. Every table still alive keeps its own lag.
     #[test]
     fn the_read_lag_registry_gives_back_the_room_of_registrations_that_are_gone() {
         use std::time::Duration;
 
+        let lag_counts = |clock: &TableChangeClock, name: &str, lag: Duration| {
+            let table = TableReference::bare(name.to_string());
+            let read: HashSet<TableReference> = [table.clone()].into();
+            let published = std::time::Instant::now();
+            clock.record_change(&table, published);
+            assert!(clock.changed_since(&read, published + lag), "{name}");
+            assert!(
+                !clock.changed_since(&read, published + lag + Duration::from_millis(1)),
+                "{name}"
+            );
+        };
+
         let clock = TableChangeClock::default();
-        let permanent: Vec<Arc<Duration>> =
-            (0..256).map(|_| Arc::new(Duration::from_secs(1))).collect();
+        let permanent: Vec<Arc<Duration>> = (1..=256)
+            .map(|seconds| Arc::new(Duration::from_secs(seconds)))
+            .collect();
         for (i, table) in permanent.iter().enumerate() {
             clock.add_read_lag(&TableReference::bare(format!("name_{i}")), lag_of(table));
         }
@@ -2594,20 +2607,27 @@ mod tests {
                 );
             }
         }
-        let (_, _, registration_slots) = clock.read_lag_slots();
+        let (names, _, registration_slots) = clock.read_lag_slots();
         let held = clock.read_lag_registrations();
         println!(
             "same-name churn: {registration_slots} registration slots for {held} registrations held"
         );
+        assert_eq!(names, permanent.len());
+        assert!(registration_slots <= 4 * held);
+        for (i, table) in permanent.iter().enumerate() {
+            lag_counts(&clock, &format!("name_{i}"), **table);
+        }
 
         let clock = TableChangeClock::default();
-        let mut many: Vec<Arc<Duration>> = (0..4_096).map(|_| Arc::new(Duration::ZERO)).collect();
+        let mut many: Vec<Arc<Duration>> = (0..4_096)
+            .map(|_| Arc::new(Duration::from_secs(7)))
+            .collect();
         for (i, table) in many.iter().enumerate() {
             clock.add_read_lag(&TableReference::bare(format!("many_{i}")), lag_of(table));
         }
         many.truncate(1);
         let mut transient = 0;
-        while clock.read_lag_registrations() > 2 {
+        while clock.read_lag_registrations() > 2 && transient <= 4_096 {
             let gone = Arc::new(Duration::ZERO);
             clock.add_read_lag(
                 &TableReference::bare(format!("gone_{transient}")),
@@ -2619,8 +2639,9 @@ mod tests {
         println!(
             "4,096 live names dropped to one: {name_slots} name slots for {names} names, after {transient} more registrations"
         );
-        assert!(registration_slots <= 4 * held);
+        assert_eq!((names, clock.read_lag_registrations()), (2, 2));
         assert!(name_slots <= 4 * names);
+        lag_counts(&clock, "many_0", Duration::from_secs(7));
     }
 
     /// Registering a table asks no table for its lag, however many are alive.
