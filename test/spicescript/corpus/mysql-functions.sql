@@ -274,3 +274,21 @@ SELECT id, TRY_CAST(i * 10000 AS INT) FROM t;
 -- oracle-sql: SELECT id FROM t WHERE tm = '23:59:59'
 -- keeps federated: INTERVAL
 SELECT id FROM t WHERE tm + INTERVAL '1 second' < tm;
+
+-- A number is days since 1970 in Spice, also in a constant.
+-- oracle-sql: SELECT id FROM t WHERE dt IS NOT NULL
+-- keeps federated: 830905
+SELECT id FROM t WHERE dt < CAST(830905 AS DATE);
+
+-- The remainder of an unsigned number is unsigned in MySQL.
+-- oracle-sql: SELECT id, CAST(u % 2 AS SIGNED) - 1 FROM t
+-- keeps federated: % 2
+SELECT id, (u % 2) - 1 FROM t;
+
+-- oracle-sql: SELECT id, CASE WHEN id = 1 THEN 1 ELSE 2 END FROM t
+-- keeps federated: PRECEDING
+SELECT id, count(*) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t;
+
+-- oracle-sql: SELECT id, id FROM t
+-- keeps federated: SMALLINT
+SELECT id, CAST(id AS SMALLINT) AS n FROM t;

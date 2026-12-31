@@ -28,7 +28,8 @@ use arrow_tools::schema_evolution::is_widening_cast;
 use datafusion::{
     common::DFSchema,
     logical_expr::{
-        Expr, ExprSchemable as _, Operator, WindowFrameUnits, expr::WindowFunctionDefinition,
+        Expr, ExprSchemable as _, Operator, WindowFrameBound, WindowFrameUnits,
+        expr::WindowFunctionDefinition,
     },
     scalar::ScalarValue,
 };
@@ -776,12 +777,24 @@ fn mysql_can_translate_aggregate(call: &datafusion::logical_expr::expr::Aggregat
 
 /// Whether this window call can be handed to `MySQL`, which runs its own
 /// aggregates over a window. An offset has to be a literal that is not negative,
-/// and `MySQL` has no `GROUPS` frame.
+/// and `MySQL` has no `GROUPS` frame. The offset of a `RANGE` frame is text until the types
+/// of a plan are coerced, and `MySQL` cannot parse `'1' PRECEDING`.
 fn mysql_can_translate_window(call: &datafusion::logical_expr::expr::WindowFunction) -> bool {
     let (name, args) = (call.fun.name(), call.params.args.as_slice());
+    let frame = &call.params.window_frame;
+    let has_an_offset =
+        [&frame.start_bound, &frame.end_bound]
+            .into_iter()
+            .any(|bound| match bound {
+                WindowFrameBound::Preceding(offset) | WindowFrameBound::Following(offset) => {
+                    !offset.is_null()
+                }
+                WindowFrameBound::CurrentRow => false,
+            });
     match (name, args) {
         _ if call.params.filter.is_some()
-            || call.params.window_frame.units == WindowFrameUnits::Groups =>
+            || frame.units == WindowFrameUnits::Groups
+            || (frame.units == WindowFrameUnits::Range && has_an_offset) =>
         {
             false
         }
@@ -2498,6 +2511,18 @@ mod tests {
             ("s || f", false),
             ("i & 3", false),
             ("TRY_CAST(i AS INT)", false),
+            ("CAST(i AS SMALLINT)", false),
+            ("CAST(i AS BOOLEAN)", false),
+            ("i % 3", true),
+            ("(u % 2) - 1", false),
+            (
+                "count(*) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
+                false,
+            ),
+            (
+                "count(*) OVER (ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+                true,
+            ),
             ("CAST(i AS INT)", true),
             ("CAST(ts AS TIME) + INTERVAL '1 second'", false),
             ("i | 8", false),
@@ -2554,6 +2579,7 @@ mod tests {
             "i IN ('5', '6')",
             "nullif(d, f)",
             "CAST(id AS DATE)",
+            "CAST(830905 AS DATE)",
             "d & 1",
             "concat(s, u)",
             "ceil(i)",

@@ -625,7 +625,7 @@ pub(crate) fn is_written_alike_in_mysql(data_type: &DataType) -> bool {
 ///   as a number such as `20240315`, or a time of day taken from a `DATE`, which
 ///   stays a whole day in `DataFusion`;
 /// * arithmetic on an unsigned integer, whose result is unsigned too: `u - 100`
-///   fails for a `u` of 7. `DataFusion` divides a `BIGINT UNSIGNED` by a signed
+///   and `u % 2 - 1` fail for a `u` of 7 or 8. `DataFusion` divides a `BIGINT UNSIGNED` by a signed
 ///   integer as a decimal, so `u / 2` is `3.5000`;
 /// * a span added to a time of day, which passes midnight: `23:59:59` and a second
 ///   is `24:00:00`.
@@ -640,6 +640,9 @@ fn calculates_as_another_type(expr: &Expr, scope: Option<&DFSchema>) -> bool {
         | Operator::BitwiseXor
         | Operator::BitwiseShiftLeft
         | Operator::BitwiseShiftRight => true,
+        Operator::Modulo => [&binary.left, &binary.right].into_iter().any(|operand| {
+            operand_type(operand, scope).is_some_and(|data_type| data_type.is_unsigned_integer())
+        }),
         Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide => {
             let operand_types: Vec<DataType> = [&binary.left, &binary.right]
                 .into_iter()
@@ -685,11 +688,10 @@ fn reads_another_type_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool
     if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = expr {
         let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
         let target = field.data_type();
-        return !matches!(expr.as_ref(), Expr::Literal(..))
-            && operand_type(expr, scope).is_some_and(|data_type| {
-                (target.is_numeric() && (is_text(&data_type) || data_type.is_temporal()))
-                    || (target.is_temporal() && data_type.is_numeric())
-            });
+        return operand_type(expr, scope).is_some_and(|data_type| {
+            (target.is_numeric() && (is_text(&data_type) || data_type.is_temporal()))
+                || (target.is_temporal() && data_type.is_numeric())
+        });
     }
     let Some(types) = compared_types(expr, scope) else {
         return false;
@@ -713,7 +715,8 @@ fn picks_text_by_collation(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 }
 
 /// Whether `expr` is an `ILIKE`, one of the operators `~`, `~*`, `!~` and `!~*`,
-/// a `TRY_CAST`, or a `CUBE` or `GROUPING SETS`, none of which `MySQL` runs. It runs
+/// a `TRY_CAST`, a cast to a type the unparser writes as one `MySQL` cannot cast to, such
+/// as `SMALLINT`, or a `CUBE` or `GROUPING SETS`, none of which `MySQL` runs. It runs
 /// `ROLLUP`.
 fn is_missing_from_mysql(expr: &Expr) -> bool {
     matches!(expr, Expr::Like(like) if like.case_insensitive)
@@ -721,6 +724,19 @@ fn is_missing_from_mysql(expr: &Expr) -> bool {
             expr,
             Expr::TryCast(_)
                 | Expr::GroupingSet(GroupingSet::Cube(_) | GroupingSet::GroupingSets(_))
+        )
+        || matches!(
+            expr,
+            Expr::Cast(cast) if matches!(
+                cast.field.data_type(),
+                DataType::Boolean
+                    | DataType::Int16
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float16
+            )
         )
         || matches_a_regex(expr)
 }
