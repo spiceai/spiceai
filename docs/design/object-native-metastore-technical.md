@@ -1273,10 +1273,23 @@ close; its checkpoint then fences replay of the same prefix. A repair waiting
 for the log's readable prefix to commit exits when that log closes, releasing
 its directory lock. Removal retires the old stager before inspecting its
 attachment, so a repair cannot reopen it after removal; a replacement uses a
-new stager generation. Retired ordinary lanes drop queued and unsent exports,
-stop retries between sends, and wait for sends already underway to answer.
-Those exports retain the existing retryable stopped-stager response unless
-their send committed.
+new stager generation. Retired ordinary lanes refuse queued and unsent exports,
+stop retries, and stop waiting for unresolved sends already underway.
+Definitely unsent exports retain the existing retryable stopped-stager response;
+an unresolved send reports its unknown outcome and warns that retrying can
+duplicate rows.
+The OTLP `UNAVAILABLE` status remains retryable to exporters, so this warning
+is for operators and an unacknowledged export can be duplicated by an
+automatic retry. A definitively uncommitted front batch prevents later
+batches of its slice from committing; retirement releases their send turns.
+After retirement, no retry starts against the replacement dataset. A retired
+generation releases exports still waiting for an admission place. Successive
+stager generations share their export admission and in-flight batch budgets;
+retirement releases the old generation's permits after outstanding exports
+receive definite or unknown answers. A commit already admitted to the
+publisher may still finish after the exporter receives an unknown answer.
+An old send's completion wakes the replacement lanes. The active-lane gauge
+includes retiring generations until their sends finish.
 
 The staged-batch wire version distinguishes the index runs from the source
 checkpoint. Format 1 uses field 12 for full-text runs. Format 2 uses that

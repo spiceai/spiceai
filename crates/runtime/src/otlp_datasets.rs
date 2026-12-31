@@ -1328,7 +1328,7 @@ impl SignalStore {
                 .await
                 {
                     tracing::warn!(
-                        "Failed to store OpenTelemetry {name} in dataset '{}' through a staged batch, so the export was refused and the exporter will retry it. Cause: {}",
+                        "Failed to store OpenTelemetry {name} in dataset '{}' through a staged batch, so the exporter received an error and may retry it. Cause: {}",
                         table.to_quoted_string(),
                         status.message()
                     );

@@ -1052,7 +1052,7 @@ async fn front_sent(sending: &mut VecDeque<Sending>) -> Outcome {
     match sending.front_mut() {
         Some(batch) => (&mut batch.task)
             .await
-            .unwrap_or_else(|error| Outcome::Failed(format!("its send stopped: {error}"))),
+            .unwrap_or_else(|error| Outcome::Unknown(format!("its send stopped: {error}"))),
         None => std::future::pending().await,
     }
 }
@@ -1300,6 +1300,7 @@ impl Committer {
                 super::SendControl {
                     deadline: RESEND_DEADLINE,
                     closed: Some(closed),
+                    preserve_unknown: false,
                     #[cfg(test)]
                     retry_observed: None,
                 },
@@ -1319,8 +1320,8 @@ impl Committer {
         };
         if self.log.closing.load(Ordering::Acquire) {
             // Keep every unresolved record in the log. An in-flight send
-            // that answered as committed can advance the dataset checkpoint
-            // and release its prefix. The publisher admits a later batch only
+            // that answered as committed can advance the dataset checkpoint.
+            // The stopped log keeps its segments. The publisher admits a later batch only
             // after its predecessors.
             if matches!(outcome, Outcome::Committed { .. }) {
                 self.committed(&batch);
@@ -1358,7 +1359,17 @@ impl Committer {
                 self.files_until_committed = true;
                 self.stage_again(batch, cause, false).await;
             }
-            Outcome::Failed(cause) => self.stage_again(batch, cause, true).await,
+            Outcome::Failed(cause) | Outcome::Unknown(cause) => {
+                self.stage_again(batch, cause, true).await;
+            }
+            Outcome::Stopped => {
+                self.stage_again(
+                    batch,
+                    "its ingest log closed before its writer's outcome was known".to_string(),
+                    true,
+                )
+                .await;
+            }
         }
     }
 
@@ -1519,6 +1530,23 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_log_send_task_that_stops_without_an_answer_has_an_unknown_outcome() {
+        let mut sending = VecDeque::from([Sending {
+            batch: Batch {
+                number: 1,
+                after: 0,
+                position: 1,
+                exports: Vec::new(),
+            },
+            task: tokio::spawn(async { panic!("injected send task failure") }),
+        }]);
+        assert!(
+            matches!(front_sent(&mut sending).await, Outcome::Unknown(_)),
+            "a stopped send may have reached its writer"
+        );
+    }
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
