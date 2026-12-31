@@ -957,7 +957,16 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     update until it publishes or fails, and a bake or a size-tier merge, its own or
     handed out, records a cutoff below the oldest. Snapshots above that cutoff are
     left out, and the end of the update asks for the pass that takes them. The settle
-    stops at the same place.
+    stops at the same place. In the model's terms the update is an upsert in the
+    publisher's memory: `compaction-handout-protected` holds, and
+    `compaction-handout-protected-cutoff-ignores-memory` and
+    `compaction-handout-protected-hands-out-above-cutoff` each find wrong rows.
+  - *A bake takes the snapshots in the order of the `seq` they are clean through.*
+    Equal ones go by id. Creation order would put a merge that a staged update held
+    back after newer snapshots, where it blocks the prune. The order only decides how
+    much one bake merges and prunes: that model merges any two runs, and no prune
+    passes the check of the live snapshots. Only the writer orders them; another
+    instance merges the snapshots it is named.
   - *A merge's cutoff counts deletes it no longer holds in memory.* A bake
     drops the deletes it applied from the in-memory index, while their vectors
     stay until a clear or the deletion-vector sweep removes them. A later merge
