@@ -2579,17 +2579,17 @@ mod tests {
     fn the_read_lag_registry_gives_back_the_room_of_registrations_that_are_gone() {
         use std::time::Duration;
 
-        let lag_counts = |clock: &TableChangeClock, name: &str, lag: Duration| {
-            let table = TableReference::bare(name.to_string());
-            let read: HashSet<TableReference> = [table.clone()].into();
-            let published = std::time::Instant::now();
-            clock.record_change(&table, published);
-            assert!(clock.changed_since(&read, published + lag), "{name}");
-            assert!(
-                !clock.changed_since(&read, published + lag + Duration::from_millis(1)),
-                "{name}"
-            );
-        };
+        let lag_counts =
+            |clock: &TableChangeClock, name: &str, lag: Duration, published: std::time::Instant| {
+                let table = TableReference::bare(name.to_string());
+                let read: HashSet<TableReference> = [table.clone()].into();
+                clock.record_change(&table, published);
+                assert!(clock.changed_since(&read, published + lag), "{name}");
+                assert!(
+                    !clock.changed_since(&read, published + lag + Duration::from_millis(1)),
+                    "{name}"
+                );
+            };
 
         let clock = TableChangeClock::default();
         let permanent: Vec<Arc<Duration>> = (1..=256)
@@ -2625,11 +2625,24 @@ mod tests {
             let key = TableChangeClock::resolved_key(&TableReference::bare(name.to_string()));
             clock.readable_from(key, at) - at
         };
+        // A change published while the longer registration lives counts from the
+        // end of that lag, to the nanosecond.
+        let name_8 = TableReference::bare("name_8");
+        let read_8: HashSet<TableReference> = [name_8.clone()].into();
+        let published = std::time::Instant::now();
+        clock.begin_change(&name_8);
+        assert!(clock.changed_since(&read_8, published + *longer + Duration::from_secs(1)));
+        clock.end_change(&name_8, Some(published));
+        assert_eq!(clock.latest_change(&read_8), Some(published + *longer));
+        assert!(clock.changed_since(&read_8, published + *longer));
+        assert!(!clock.changed_since(&read_8, published + *longer + Duration::from_nanos(1)));
         assert_eq!(lag_now("name_8"), *longer);
         drop(longer);
         assert_eq!(lag_now("name_8"), *permanent[8]);
+        // Published after the longer lag's stamp, which a later change does not rewind.
+        let later = published + Duration::from_secs(2_000);
         for (i, table) in permanent.iter().enumerate() {
-            lag_counts(&clock, &format!("name_{i}"), **table);
+            lag_counts(&clock, &format!("name_{i}"), **table, later);
         }
 
         let clock = TableChangeClock::default();
@@ -2655,7 +2668,12 @@ mod tests {
         );
         assert_eq!((names, clock.read_lag_registrations()), (2, 2));
         assert!(name_slots <= 4 * names);
-        lag_counts(&clock, "many_0", Duration::from_secs(7));
+        lag_counts(
+            &clock,
+            "many_0",
+            Duration::from_secs(7),
+            std::time::Instant::now(),
+        );
     }
 
     /// Registering a table asks no table for its lag, however many are alive.
