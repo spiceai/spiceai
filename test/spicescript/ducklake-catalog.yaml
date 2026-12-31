@@ -144,9 +144,9 @@ steps:
       (1, 'click', -12345678901234.567890, '2026-03-01T10:00:00.123456', '2026-03-01T10:00:00.123456+02:00', '2024-02-29', true, -32768, 18446744073709551615, 0.5, '10:11:12.123456'),
       (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
   - query: SELECT id, "Kind", amount, at, day, ok, small, big, d, clock FROM rw.analytics.events
-    oracle-sql: SELECT id, "Kind", amount, at, day, ok, small, big, d, clock FROM analytics.events
+    oracle-sql: SELECT id, "Kind", amount, "at", day, ok, small, big, d, clock FROM analytics.events
   - source-query:
-      lake: SELECT id, "Kind", amount, big, epoch_us(zoned), epoch_us(at) FROM analytics.events ORDER BY id
+      lake: SELECT id, "Kind", amount, big, epoch_us(zoned), epoch_us("at") FROM analytics.events ORDER BY id
     expect:
       rows:
         - ['1', click, '-12345678901234.567890', '18446744073709551615', '1772352000123456', '1772359200123456']
@@ -169,6 +169,8 @@ steps:
     expect-error: a dot inside a quoted name is not supported in a DuckLake catalog
   - query: CREATE TEMPORARY SCHEMA rw.copied
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `TEMPORARY` is not supported in a DuckLake catalog"
+  - query: CREATE SCHEMA rw.pg_catalog
+    expect-error: "DuckDB keeps the name `pg_catalog` for its own tables"
   - query: CREATE VOLATILE SCHEMA rw.copied
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `VOLATILE` is not supported in a DuckLake catalog"
   - source-query:
@@ -219,13 +221,15 @@ steps:
   - query: CREATE TABLE rw.analytics.bad (j JSON[])
     expect-error: "on column 'j' is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad ("a""b" INT)
-    expect-error: the name `a"b` holds a double quote
+    expect-error: 'the name `a\"b` holds a double quote'
   - query: CREATE TABLE rw.analytics."a""b" (id INT)
-    expect-error: the name `a"b` holds a double quote
+    expect-error: 'the name `a\"b` holds a double quote'
   - query: CREATE SCHEMA rw."a""b"
-    expect-error: the name `a"b` holds a double quote
+    expect-error: 'the name `a\"b` holds a double quote'
   - query: CREATE OR REPLACE TABLE rw.analytics.events (id INT)
     expect-error: "`OR REPLACE` is not supported in a DuckLake catalog"
+  - query: CREATE OR ALTER TABLE rw.analytics.bad (id INT)
+    expect-error: "`OR ALTER` is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad (id INT) PARTITION BY (id)
     expect-error: "`PARTITION BY` is not supported in a DuckLake catalog"
   - query: CREATE TABLE rw.analytics.bad AS SELECT 1 AS id
@@ -272,7 +276,7 @@ steps:
     expect: { rows: [['7', seven]] }
 
   # A transaction could not undo a dropped table, so it does not start.
-  - query: BEGIN; DROP TABLE rw.other.orders; SELECT 1/0; COMMIT;
+  - spice-exec: BEGIN; DROP TABLE rw.other.orders; SELECT 1/0; COMMIT;
     expect-error: transactions do not support CREATE or DROP in a DuckLake catalog
   - query: PREPARE gone AS DROP TABLE rw.other.orders
     expect-error: CREATE and DROP in a DuckLake catalog cannot be prepared
@@ -315,6 +319,41 @@ steps:
       lake: SELECT debit, credit FROM other.ledger
     expect: { rows: [['10', '20']] }
 
+  # Recreated with other columns, it takes no row: DuckDB would round the amounts to
+  # whole numbers and leave the new column NULL.
+  - query: CREATE TABLE rw.other.pay (amount DECIMAL(10, 2))
+    expect: { rows: [["Table 'rw.other.pay' created"]] }
+  - source-exec:
+      lake: |
+        DROP TABLE other.pay;
+        CREATE TABLE other.pay (amount DECIMAL(10, 0), currency VARCHAR);
+  - query: INSERT INTO rw.other.pay VALUES (12.34), (99.51)
+    expect-error: another client changed its columns after Spice read them
+  - source-exec:
+      lake: |
+        DROP TABLE other.pay;
+        CREATE TABLE other.pay (amount DECIMAL(10, 0));
+  - query: INSERT INTO rw.other.pay VALUES (12.34), (99.51)
+    expect-error: another client changed its columns after Spice read them
+  - source-query:
+      lake: SELECT count(*) FROM other.pay
+    expect: { rows: [['0']] }
+  - source-exec:
+      lake: DROP TABLE other.pay
+
+  # A schema another writer replaced by one whose name differs in case is not the one named.
+  - query: CREATE SCHEMA rw.casing
+    expect: { rows: [["Schema 'rw.casing' created"]] }
+  - source-exec:
+      lake: |
+        DROP SCHEMA casing;
+        CREATE SCHEMA "CASING";
+  - query: CREATE TABLE rw.casing.extra (id INT)
+    expect-error: schema 'casing' does not exist
+  - source-query:
+      lake: SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'lake' AND table_name = 'extra'
+    expect: { rows: [['0']] }
+
   # Changes by either writer reach the other catalog on its refresh.
   - query: CREATE SCHEMA rw.other_two
     expect: { rows: [["Schema 'rw.other_two' created"]] }
@@ -339,6 +378,7 @@ steps:
         - [main, orders]
         - [main, renamed]
         - [main, "we.ird \"n'1"]
+        - [other, ledger]
         - [other, orders]
         - [other_two, n]
     eventually: 150s

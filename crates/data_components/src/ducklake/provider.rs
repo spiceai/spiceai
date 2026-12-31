@@ -125,6 +125,9 @@ pub enum Error {
     ))]
     UnsupportedName { name: String },
 
+    #[snafu(display("DuckDB keeps the name `{name}` for its own tables. Choose another name"))]
+    ReservedSchemaName { name: String },
+
     #[snafu(display("schema '{schema_name}' already exists"))]
     SchemaAlreadyExists { schema_name: String },
 
@@ -410,22 +413,30 @@ impl DuckLakeCatalogProvider {
                 schema_name
             }
         );
-        if created
-            && let Err(error) = self
-                .execute(format!(
-                    "CREATE TABLE {} ({columns})",
-                    self.quoted_table(schema_name, table_name)
-                ))
-                .await
-        {
-            // Another writer can create the table after the check above.
-            created = false;
-            if !if_not_exists
-                || !self
-                    .table_exists(schema_name, table_name, Case::Ignored)
-                    .await?
-            {
-                return Err(error);
+        if created {
+            let ran = self
+                .execute_if_listed(
+                    self.schemas_sql(),
+                    schema_name,
+                    format!(
+                        "CREATE TABLE {} ({columns})",
+                        self.quoted_table(schema_name, table_name)
+                    ),
+                )
+                .await;
+            match ran {
+                Ok(ran) => ensure!(ran, SchemaNotFoundSnafu { schema_name }),
+                Err(error) => {
+                    // Another writer can create the table after the check above.
+                    created = false;
+                    if !if_not_exists
+                        || !self
+                            .table_exists(schema_name, table_name, Case::Ignored)
+                            .await?
+                    {
+                        return Err(error);
+                    }
+                }
             }
         }
         // A table another writer created may not be listed yet, or with other columns.
@@ -458,7 +469,7 @@ impl DuckLakeCatalogProvider {
         let mut exists = false;
         if self.selector.selects_table(schema_name, table_name) {
             let dropped = self
-                .drop_exact(
+                .execute_if_listed(
                     self.tables_sql(schema_name),
                     table_name,
                     format!("DROP TABLE {}", self.quoted_table(schema_name, table_name)),
@@ -505,6 +516,13 @@ impl DuckLakeCatalogProvider {
     ) -> Result<bool> {
         ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
         ensure_supported_name(schema_name)?;
+        // A refresh leaves these schemas out, so what is created in one could not be read.
+        ensure!(
+            !["information_schema", "pg_catalog"]
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(schema_name)),
+            ReservedSchemaNameSnafu { name: schema_name }
+        );
         let mut created = !self.schema_exists(schema_name, Case::Ignored).await?;
         ensure!(
             created || if_not_exists,
@@ -559,7 +577,7 @@ impl DuckLakeCatalogProvider {
                 }
             );
             let dropped = self
-                .drop_exact(
+                .execute_if_listed(
                     self.schemas_sql(),
                     schema_name,
                     format!("DROP SCHEMA {}", self.quoted_schema(schema_name)),
@@ -631,10 +649,10 @@ impl DuckLakeCatalogProvider {
             .context(QueryFailedSnafu)
     }
 
-    /// Runs `drop_sql` if `names_sql` returns exactly `name`, and returns whether it did.
+    /// Runs `sql` if `names_sql` returns exactly `name`, and returns whether it did.
     /// `DuckDB` ignores the case of a name, so without one transaction around both, it would
-    /// drop what another writer created in between under a name in another case.
-    async fn drop_exact(&self, names_sql: String, name: &str, drop_sql: String) -> Result<bool> {
+    /// change what another writer created in between under a name in another case.
+    async fn execute_if_listed(&self, names_sql: String, name: &str, sql: String) -> Result<bool> {
         let pool = Arc::clone(&self.pool);
         let name = name.to_string();
         tokio::task::spawn_blocking(move || {
@@ -643,7 +661,7 @@ impl DuckLakeCatalogProvider {
             connection.set_option(OptionConnection::AutoCommit, "false".into())?;
             let exists = query_connection_strings(connection, &names_sql)?.contains(&name);
             if exists {
-                execute_sql(connection, &drop_sql)?;
+                execute_sql(connection, &sql)?;
                 connection.commit()?;
             }
             Ok(exists)

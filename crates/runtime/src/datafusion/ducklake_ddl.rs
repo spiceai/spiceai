@@ -108,7 +108,8 @@ pub(super) fn changes_ducklake(plan: &LogicalPlan, catalog_list: &dyn CatalogPro
             .any(|input| changes_ducklake(input, catalog_list))
 }
 
-/// The first clause of a `CREATE SCHEMA` or `DROP` that a `DuckLake` catalog does not run.
+/// The first clause of a `CREATE` or `DROP` that a `DuckLake` catalog does not run and that is
+/// not in the plan. [`with_declared_columns`] checks the other clauses of a `CREATE TABLE`.
 /// `DataFusion` leaves these out of the plan, so a `CLONE` would create an empty schema, and a
 /// `DROP TABLE ... CASCADE` would leave the views that read the table.
 pub(super) fn unsupported_statement_clause(
@@ -126,7 +127,10 @@ pub(super) fn unsupported_statement_clause(
             default_collate_spec,
             clone,
         } => {
-            if let Some(prefix) = schema_prefix(sql, dialect) {
+            let prefix = words_before(sql, dialect, Keyword::SCHEMA, |keyword| {
+                !matches!(keyword, Keyword::CREATE | Keyword::OR | Keyword::REPLACE)
+            });
+            if let Some(prefix) = prefix {
                 return Some(format!("`{prefix}`"));
             }
             // The plan holds the name as one text, in which `"rw.made"` is schema `made` of `rw`.
@@ -149,6 +153,12 @@ pub(super) fn unsupported_statement_clause(
                     "`AUTHORIZATION`",
                 ),
             ]
+        }
+        SqlStatement::CreateTable(_) => {
+            return words_before(sql, dialect, Keyword::TABLE, |keyword| {
+                keyword == Keyword::ALTER
+            })
+            .map(|_| "`OR ALTER`".to_string());
         }
         SqlStatement::Drop {
             object_type,
@@ -174,13 +184,18 @@ pub(super) fn unsupported_statement_clause(
         .find_map(|(present, clause)| present.then(|| clause.to_string()))
 }
 
-/// The words between `CREATE` and `SCHEMA` other than `OR REPLACE`, such as `TEMPORARY`. The
-/// parser accepts them and leaves them out of the statement.
-fn schema_prefix(sql: &str, dialect: &str) -> Option<String> {
+/// The words of `sql` before `object` whose keyword is `unread`, such as the `TEMPORARY` of a
+/// `CREATE SCHEMA`: the parser accepts them and leaves them out of the statement.
+fn words_before(
+    sql: &str,
+    dialect: &str,
+    object: Keyword,
+    unread: impl Fn(Keyword) -> bool,
+) -> Option<String> {
     let Some(tokens) = dialect_from_str(dialect)
         .and_then(|dialect| Tokenizer::new(dialect.as_ref(), sql).tokenize().ok())
     else {
-        return Some("CREATE SCHEMA".to_string());
+        return Some("CREATE".to_string());
     };
     let words: Vec<&str> = tokens
         .iter()
@@ -188,13 +203,8 @@ fn schema_prefix(sql: &str, dialect: &str) -> Option<String> {
             Token::Word(word) => Some(word),
             _ => None,
         })
-        .take_while(|word| word.keyword != Keyword::SCHEMA)
-        .filter(|word| {
-            !matches!(
-                word.keyword,
-                Keyword::CREATE | Keyword::OR | Keyword::REPLACE
-            )
-        })
+        .take_while(|word| word.keyword != object)
+        .filter(|word| unread(word.keyword))
         .map(|word| word.value.as_str())
         .collect();
     (!words.is_empty()).then(|| words.join(" ").to_uppercase())
@@ -215,6 +225,9 @@ pub(super) fn refuse_unsupported(
     let (action, target) = match plan {
         LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(create)) => {
             ("create", format!("schema '{}'", create.schema_name))
+        }
+        LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create)) => {
+            ("create", format!("table '{}'", create.name))
         }
         LogicalPlan::Ddl(DdlStatement::DropCatalogSchema(drop)) => {
             ("drop", format!("schema '{}'", drop.name))

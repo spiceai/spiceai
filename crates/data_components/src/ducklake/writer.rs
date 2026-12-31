@@ -34,7 +34,7 @@ use super::{DuckLakePool, execute_sql};
 use adbc_core::options::{IngestMode, OptionConnection, OptionStatement};
 use adbc_core::{Connection as _, Optionable as _, Statement as _};
 use arrow::array::{Array as _, RecordBatch, RecordBatchReader};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::TableReference;
@@ -231,6 +231,20 @@ impl TableProvider for DuckDbFederatedTableWriter {
     }
 }
 
+/// Whether both schemas have the same columns, by name and type, in any order.
+fn same_columns(a: &Schema, b: &Schema) -> bool {
+    fn columns(schema: &Schema) -> Vec<(&str, &DataType)> {
+        let mut columns: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|field| (field.name().as_str(), field.data_type()))
+            .collect();
+        columns.sort_unstable_by_key(|(name, _)| *name);
+        columns
+    }
+    columns(a) == columns(b)
+}
+
 struct DuckDbFederatedDataSink {
     pool: Arc<DuckLakePool>,
     table_reference: TableReference,
@@ -269,6 +283,8 @@ impl DataSink for DuckDbFederatedDataSink {
         let pool = Arc::clone(&self.pool);
         let table_ref_quoted = self.table_reference.to_quoted_string();
         let insert_op = self.insert_op;
+        let table_reference = self.table_reference.clone();
+        let planned = Arc::clone(&self.schema);
         let schema = data.schema();
         // By name: another writer can recreate the table with its columns in another order.
         let columns = self
@@ -314,6 +330,19 @@ impl DataSink for DuckDbFederatedDataSink {
                         .map_err(|_| super::Error::StreamTerminated {
                             table: table_ref_quoted.clone(),
                         })?;
+                    // DuckDB casts to the types a recreated table has, which can round a value,
+                    // and fills a column it added with NULL.
+                    let live = connection.get_table_schema(
+                        table_reference.catalog(),
+                        table_reference.schema(),
+                        table_reference.table(),
+                    )?;
+                    if !same_columns(&planned, &live) {
+                        return Err(super::Error::ColumnsChanged {
+                            table: table_ref_quoted.clone(),
+                        }
+                        .into());
+                    }
                     if insert_op == InsertOp::Overwrite {
                         execute_sql(connection, &format!("DELETE FROM {table_ref_quoted}"))?;
                     }

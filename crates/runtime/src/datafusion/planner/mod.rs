@@ -335,17 +335,17 @@ pub async fn create_logical_plan_from_statement(
 
     #[cfg(feature = "adbc")]
     let (create_table, unsupported_clause) = match &statement {
-        Statement::Statement(sql_statement) => match sql_statement.as_ref() {
-            SQLStatement::CreateTable(table) => (Some(table.clone()), None),
-            other => (
-                None,
-                super::ducklake_ddl::unsupported_statement_clause(
-                    other,
-                    sql,
-                    session.config().options().sql_parser.dialect.as_ref(),
-                ),
+        Statement::Statement(sql_statement) => (
+            match sql_statement.as_ref() {
+                SQLStatement::CreateTable(table) => Some(table.clone()),
+                _ => None,
+            },
+            super::ducklake_ddl::unsupported_statement_clause(
+                sql_statement,
+                sql,
+                session.config().options().sql_parser.dialect.as_ref(),
             ),
-        },
+        ),
         _ => (None, None),
     };
     let plan = plan_retaining_float_spellings(statement, session).await?;
