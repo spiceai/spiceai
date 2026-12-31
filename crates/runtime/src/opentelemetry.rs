@@ -66,6 +66,7 @@ use crate::opentelemetry_store::{
     MAX_STORE_BATCH_ROWS, MAX_STORE_BATCH_STRING_BYTES, MAX_STORE_EXPORT_STRING_BYTES, StoreExport,
 };
 use crate::otlp_datasets::{OtlpSignal, StoreTarget};
+use crate::staged_ingest::AppendFailure;
 use runtime_query_engine::query_engine::{QueryEngine, UpdateType};
 use util::tracers::OnceTracer;
 use util::warn_once;
@@ -414,6 +415,7 @@ impl Service {
             .as_ref()
             .and_then(Weak::upgrade)
             .map(|runtime| runtime.datafusion());
+        let writer_deadline = tokio::time::Instant::now() + crate::staged_ingest::WRITER_WAIT;
         let mut failed = false;
         for batch in batches {
             let batch = match batch {
@@ -434,74 +436,47 @@ impl Service {
                         return StoreOutcome::Failed;
                     }
                 };
-                // This instance takes no write to a dataset another instance writes, so
-                // the rows go to that instance. Building the dataset here first tells
-                // which instance that is.
-                if let Some(df) = df.as_ref()
-                    && df
-                        .ensure_sink_dataset_storing(
-                            table.clone(),
-                            batch.schema(),
-                            Some(OtlpSignal::Metrics),
-                        )
-                        .await
-                        .is_ok()
-                    && let Some(writer) =
-                        crate::staged_ingest::writer_elsewhere(df, &table.to_string())
-                {
-                    match crate::staged_ingest::append_at(
-                        df,
-                        &table.to_string(),
-                        &writer,
-                        &batch,
-                        Some(OtlpSignal::Metrics),
-                    )
-                    .await
-                    {
-                        Ok(rows) => tracing::debug!(
-                            "OpenTelemetry export: instance '{writer}' stored {rows} data point(s) in metrics store dataset '{table}', which it writes"
-                        ),
-                        Err(cause) => {
-                            tracing::warn!(
-                                "Failed to store OpenTelemetry metrics in metrics store dataset '{table}' through instance '{writer}', which writes it, so the export was refused and the exporter will retry it. Cause: {cause}"
-                            );
-                            failed = true;
-                        }
-                    }
-                    continue;
-                }
-                // The table must still store metrics when the rows are inserted: an edit that
-                // replaced it with one that stores something else since the export was routed
-                // refuses the write, and the retry is routed by what the dataset stores now.
+                // The rows go to the instance that writes the dataset, this one or another.
+                // Building the dataset here first tells which instance that is; a failure
+                // to build it is the write's to report. The table must still store metrics
+                // when the rows are inserted: an edit that replaced it with one that stores
+                // something else since the export was routed refuses the write, and the
+                // retry is routed by what the dataset stores now.
                 let written = match df.as_ref() {
-                    Some(df) => df
-                        .write_data_storing(
+                    Some(df) => {
+                        let _ = df
+                            .ensure_sink_dataset_storing(
+                                table.clone(),
+                                batch.schema(),
+                                Some(OtlpSignal::Metrics),
+                            )
+                            .await;
+                        crate::staged_ingest::append(
+                            df,
                             table,
-                            runtime_query_engine::query_engine::DataUpdate {
-                                schema: batch.schema(),
-                                data: vec![batch],
-                                update_type: UpdateType::Append,
-                            },
+                            batch.schema(),
+                            vec![batch],
                             OtlpSignal::Metrics,
+                            writer_deadline,
                         )
                         .await
-                        .map_err(|e| {
-                            let refusal =
-                                crate::datafusion::scheduler_refusal_reason(&e).map(str::to_string);
-                            (e.to_string(), refusal)
-                        }),
+                    }
                     None => self
                         .datafusion
                         .write_data(table, batch.schema(), vec![batch], UpdateType::Append)
                         .await
-                        .map_err(|e| {
-                            let refusal =
-                                crate::datafusion::scheduler_write_refusal(&e).map(str::to_string);
-                            (e.to_string(), refusal)
-                        }),
+                        .map_err(AppendFailure::from),
                 };
-                if let Err((e, refusal)) = written {
-                    if let Some(reason) = refusal {
+                match written {
+                    Ok(()) => {}
+                    Err(AppendFailure::Elsewhere(cause)) => {
+                        tracing::warn!(
+                            "Failed to store OpenTelemetry metrics in metrics store dataset '{table}' through the instance that writes it, so the export was refused and the exporter will retry it. Cause: {cause}"
+                        );
+                        failed = true;
+                    }
+                    // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
+                    Err(AppendFailure::Unsupported(reason)) => {
                         warn_once!(
                             self.once_tracer,
                             "{}",
@@ -513,13 +488,15 @@ impl Service {
                             "The OpenTelemetry metrics store dataset '{table}' cannot store this export: {reason}"
                         ));
                     }
-                    tracing::warn!(
-                        "Failed to write OpenTelemetry metrics to metrics store dataset '{table}': {e}. \
+                    Err(AppendFailure::Here(e)) => {
+                        tracing::warn!(
+                            "Failed to write OpenTelemetry metrics to metrics store dataset '{table}': {e}. \
                         This export falls back to per-metric datasets, so metrics without a writable \
                         per-metric dataset are rejected and the exporter is asked to retry. \
                         Check that '{table}' is loaded and writable (`access: read_write`)."
-                    );
-                    failed = true;
+                        );
+                        failed = true;
+                    }
                 }
             }
             if failed {
