@@ -31,7 +31,7 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use data_accelerator_api::{DataAccelerator, ServerSplit};
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{exec_err, internal_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::QueryPlanner;
@@ -192,7 +192,7 @@ impl QueryServers {
             return Ok(plan);
         };
         let alone = one_partition(plan);
-        let split = create_distributed_plan(one_partition(split), &self.planning).await?;
+        let split = one_partition(run_collection(split, &self.planning).await?);
         tracing::debug!("Split a query over {} servers", servers.0.len());
         Ok(Arc::new(SplitQueryExec {
             input: split,
@@ -201,6 +201,36 @@ impl QueryServers {
             link: Arc::clone(&self.link),
         }))
     }
+}
+
+/// `plan` with the library running the nodes that collect the servers' rows and
+/// none above them. It ends a stream only when it is done with every server, and
+/// an aggregate above returns nothing before that. A server lost at any time then
+/// fails the query before its first row, which [`split_or_alone`] makes up for.
+async fn run_collection(
+    plan: Arc<dyn ExecutionPlan>,
+    planning: &SessionState,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut collection = None;
+    plan.apply(|node| {
+        if node.is::<NetworkCoalesceExec>() {
+            collection = Some(Arc::clone(node));
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let Some(collection) = collection else {
+        return internal_err!("A plan split over servers does not collect their rows");
+    };
+    let run = create_distributed_plan(one_partition(collection), planning).await?;
+    plan.transform_down(|node| {
+        Ok(if node.is::<NetworkCoalesceExec>() {
+            Transformed::new(Arc::clone(&run), true, TreeNodeRecursion::Jump)
+        } else {
+            Transformed::no(node)
+        })
+    })
+    .map(|plan| plan.data)
 }
 
 /// The servers one query is split over.
@@ -671,6 +701,8 @@ mod tests {
     use crate::cluster::cluster_state::SchedulerEntry;
     use arrow::array::Int64Array;
     use arrow::record_batch::RecordBatch;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::limit::LocalLimitExec;
 
     fn rows(answers: Vec<Result<i64>>) -> SendableRecordBatchStream {
         let batches: Vec<_> = answers
@@ -720,6 +752,32 @@ mod tests {
         );
         let memory = DataFusionError::ResourcesExhausted("no memory left".to_string());
         assert_eq!(answer(Ok(rows(vec![Err(memory)]))).await, (vec![], true));
+    }
+
+    #[tokio::test]
+    async fn the_library_runs_nothing_above_the_collection() {
+        let rows = Arc::new(EmptyExec::new(batch(0).schema()));
+        let collection = NetworkCoalesceExec::try_new(rows, 2, 1).expect("a collection");
+        let above = Arc::new(LocalLimitExec::new(Arc::new(collection), 1));
+        let planning = SessionStateBuilder::new()
+            .with_config(distributed(SessionConfig::new()).expect("a configuration"))
+            .build();
+        let plan = run_collection(above, &planning).await.expect("a plan");
+        let mut nodes = Vec::new();
+        plan.apply(|node| {
+            nodes.push(node.name().to_string());
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("a walk");
+        assert_eq!(
+            nodes[..4],
+            [
+                "LocalLimitExec",
+                "DistributedExec",
+                "CoalescePartitionsExec",
+                "NetworkCoalesceExec"
+            ]
+        );
     }
 
     fn listed(servers: &[(&str, &str, &str)]) -> SchedulerPeers {
