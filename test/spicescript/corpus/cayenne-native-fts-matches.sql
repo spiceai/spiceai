@@ -1,8 +1,7 @@
 -- Which rows a full-text query over `docs."Body"` matches. Every place must
 -- agree with DuckDB reading the same CSV file, where the macros
--- `cayenne-native-fts.yaml` creates tokenize as Tantivy's simple tokenizer
--- with lower-casing does: split on every character that is not a letter or
--- a digit, then lower-case.
+-- `cayenne-native-fts.yaml` creates apply the English Snowball stemmer
+-- to lowercase alphanumeric tokens.
 
 -- One term, in any case.
 -- oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
