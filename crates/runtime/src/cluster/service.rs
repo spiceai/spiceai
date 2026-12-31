@@ -2371,14 +2371,32 @@ mod tests {
         let service = make_test_service_with(Some(Arc::new(app)), Secrets::default()).await;
         let (mut client, shutdown) = serve_test_service(service).await;
 
-        let app_json = client
+        let response = client
             .get_app_definition(Request::new(GetAppDefinitionRequest {
                 executor_id: "executor-1".to_string(),
             }))
             .await
             .expect("GetAppDefinition should succeed")
+            .into_inner();
+        assert_eq!(
+            response.object_store_key_version,
+            super::super::OBJECT_STORE_KEY_VERSION
+        );
+        let app_json = response.app_json;
+
+        let schedulers = client
+            .get_schedulers(GetSchedulersRequest {})
+            .await
+            .expect("GetSchedulers should succeed")
             .into_inner()
-            .app_json;
+            .schedulers;
+        assert_eq!(schedulers.len(), 1);
+        assert_eq!(
+            schedulers[0]
+                .labels
+                .get(super::super::OBJECT_STORE_KEY_VERSION_LABEL),
+            Some(&super::super::OBJECT_STORE_KEY_VERSION.to_string())
+        );
 
         for credential in [
             "cluster-test-key",

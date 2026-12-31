@@ -57,7 +57,10 @@ pub fn scope_dataset_store_url(
     // The source path is part of the key: on BlobFS, the container lives in
     // URL userinfo, which DataFusion omits from its registry key. A reload to
     // another container must not reuse the old client.
-    let source = runtime_object_store::registry::redacted_source_url(url);
+    // A URL password or query can change the client settings on reload. Keep
+    // them out of the scheme while including them in its fingerprint.
+    let mut source = url.clone();
+    source.set_fragment(None);
     let source_hash = blake3::hash(source.as_str().as_bytes())
         .to_hex()
         .to_string();
@@ -150,6 +153,14 @@ mod scoped_store_tests {
             Url::parse("s3://data/orders/#endpoint=one&secret=rotated").expect("S3 URL");
         scope_dataset_store_url(&mut changed_secret, &a, "s3").expect("changed credentials key");
         assert_ne!(first.scheme(), changed_secret.scheme());
+        let mut changed_password =
+            Url::parse("s3://user:rotated@data/orders/#endpoint=one").expect("S3 URL");
+        scope_dataset_store_url(&mut changed_password, &a, "s3").expect("changed URL password key");
+        assert_ne!(first.scheme(), changed_password.scheme());
+        let mut changed_query =
+            Url::parse("s3://data/orders/?version=rotated#endpoint=one").expect("S3 URL");
+        scope_dataset_store_url(&mut changed_query, &a, "s3").expect("changed URL query key");
+        assert_ne!(first.scheme(), changed_query.scheme());
         let mut same_source = Url::parse("s3://data/orders/#endpoint=one").expect("S3 URL");
         scope_dataset_store_url(&mut same_source, &a, "s3").expect("same source key");
         assert_eq!(first.scheme(), same_source.scheme());

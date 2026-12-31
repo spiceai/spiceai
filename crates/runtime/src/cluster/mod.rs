@@ -3039,7 +3039,8 @@ mod tests {
 
     #[test]
     fn executor_rejects_scheduler_without_scoped_object_store_keys() {
-        assert!(super::require_object_store_key_version(1).is_ok());
+        super::require_object_store_key_version(1)
+            .expect("matching scheduler key version must be accepted");
         let error = super::require_object_store_key_version(0)
             .expect_err("a scheduler without dataset-specific keys must be rejected");
         assert!(
@@ -3047,7 +3048,13 @@ mod tests {
                 .to_string()
                 .contains("Scheduler object-store key version 0")
         );
-        assert!(super::require_object_store_key_version(2).is_err());
+        let future = super::require_object_store_key_version(2)
+            .expect_err("an unknown scheduler key version must be rejected");
+        assert!(
+            future
+                .to_string()
+                .contains("Scheduler object-store key version 2")
+        );
     }
 
     #[test]
