@@ -187,9 +187,15 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
         assert!(table.staged_key_deletes.oldest().is_none(), "let go");
-        merge().await.expect("a merge");
-        let left = table.protected_snapshots.load().len();
-        assert!(left <= 4, "a merge passes the loaded delete: {left} left");
+        // A pass the table schedules itself can be the one that runs.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while table.protected_snapshots.load().len() > 4 {
+                merge().await.expect("a merge");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a merge passes the loaded delete");
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
     }

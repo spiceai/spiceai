@@ -72397,7 +72397,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             );
         }
         let bake_owed = key_mode && (deletion_index_len >= bake_trigger || over_mem_ceiling);
-        if !bake_owed {
+        if !bake_owed || over_mem_ceiling {
             self.end_bake_turn();
         }
         if bake_owed && !self.bake_paused() {
@@ -72462,7 +72462,6 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                     // data files) accumulate on disk (the footprint regression).
                     Ok(true) => {
                         baked = true;
-                        self.handed_out_merges.lock().bake_committed();
                         // What this bake could not prune tells the adaptive
                         // controller whether the trigger is within its reach.
                         self.context

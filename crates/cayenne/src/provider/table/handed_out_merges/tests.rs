@@ -423,7 +423,11 @@ impl Pair {
 
     /// Runs the merges handed out so far out of time.
     fn expire_all(&self) {
-        self.writer.table.expire_every_handed_out_merge();
+        let table = &self.writer.table;
+        for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+            assigned.expires_at = Instant::now();
+        }
+        table.expire_handed_out_merges();
     }
 
     /// Hands out a bake that no instance returns in time.
@@ -1345,14 +1349,13 @@ fn a_bake_takes_snapshots_by_sequence_and_then_by_id() {
 }
 
 /// While the writer's bake is paused after running out of memory (#18570), a trigger
-/// waits for no staged update to settle. Another instance still gets the bake, over the
-/// memory ceiling too. An update that ends meanwhile holds no later bake back.
+/// waits for no staged update to settle, and no other instance gets the bake until the
+/// pause ends. An update that ends meanwhile holds no later bake back.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_paused_bake_settles_nothing_and_leaves_the_bake_to_another_instance() {
-    for (name, handed_out, over_ceiling) in [
-        ("paused_bake_handed_out", true, false),
-        ("paused_bake_over_ceiling", true, true),
-        ("paused_bake_ends", false, false),
+async fn a_paused_bake_settles_nothing_and_is_not_handed_out() {
+    for (name, handed_out) in [
+        ("paused_bake_then_handed_out", true),
+        ("paused_bake_then_own", false),
     ] {
         let native = NativeCatalogConfig::default();
         let mut pair = Pair::with_inline_rows_merging_at(name, native, 1_000_000).await;
@@ -1363,10 +1366,6 @@ async fn a_paused_bake_settles_nothing_and_leaves_the_bake_to_another_instance()
             .bake_backoff
             .record(&Err::<bool, ()>(()), std::time::Instant::now());
         table.bake_backoff.hold_pause();
-        table
-            .compaction_lock
-            .over_memory_ceiling
-            .store(over_ceiling, Ordering::Relaxed);
         let held = pair.deletes_held();
         let update = pair.stage_inline_update().await;
         tokio::time::timeout(Duration::from_secs(2), pair.trigger())
@@ -1376,13 +1375,20 @@ async fn a_paused_bake_settles_nothing_and_leaves_the_bake_to_another_instance()
         update.finish().await.expect("publish the update");
         assert_eq!(table.staged_key_deletes.oldest(), None);
         let held = pair.deletes_held();
+        for over_ceiling in [true, false] {
+            let ceiling = &table.compaction_lock.over_memory_ceiling;
+            ceiling.store(over_ceiling, Ordering::Relaxed);
+            let merge = table.hand_out_merge(None, true, true).await;
+            assert!(merge.expect("answer").is_none(), "the bake is paused");
+        }
+        table.handed_out_merges.lock().last_asked = None;
+        table.bake_backoff.end_pause();
         if handed_out {
             let bake = pair.hand_out().await;
             assert!(bake.bake);
             let merged = pair.merge(&bake).await;
             assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
         } else {
-            table.bake_backoff.end_pause();
             pair.trigger().await;
         }
         assert!(pair.deletes_held() < held, "{name}: the bake prunes");
@@ -1873,8 +1879,8 @@ async fn the_floor_of_later_cutoffs_rises_before_a_bake_prunes() {
     pair.assert_rows().await;
 }
 
-/// A lost bake is the writer's to run at its next pass. When each pass puts it off for
-/// the writes, it goes out again, after a wait of at least 30 s that doubles each time.
+/// A lost bake is the writer's to run at its next pass, and goes out again when
+/// that pass puts it off for the writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bake_the_writer_put_off_goes_out_again() {
     let pair = Pair::with_a_bake_due("handed_out_bake_again", 600_000).await;
@@ -1893,38 +1899,12 @@ async fn a_bake_the_writer_put_off_goes_out_again() {
         let apply = Duration::from_millis(200);
         table.context.record_ingest(100, 0, 10_000, apply, None);
     }
-    for losses in 1..=7 {
-        pair.trigger().await;
-        assert_eq!(
-            pair.outcomes(CompactionKind::Bake),
-            [CompactionOutcome::Expired],
-            "loss {losses}: the writer ran none"
-        );
-        let wait = table
-            .handed_out_merges
-            .lock()
-            .writers
-            .lost_bakes
-            .last_pause();
-        let doubled = SHORTEST_INTERVAL * (1 << (losses - 1));
-        let wait = wait.expect("a wait");
-        let least = doubled.min(Duration::from_secs(600));
-        assert!(
-            wait >= least && wait < least + Duration::from_secs(5),
-            "{wait:?}"
-        );
-        assert!(!table.leaves_bake_to_other_instances());
-        for _ in 0..3 {
-            let bake = table.choose_bake(None, true).await;
-            assert!(matches!(bake, BakeChoice::NotDue), "loss {losses}");
-            pair.trigger().await;
-        }
-        table.end_wait_after_lost_bakes();
-        assert!(table.leaves_bake_to_other_instances());
-        if losses < 7 {
-            assert_eq!(pair.lose_a_bake().await.inputs, lost.inputs);
-        }
-    }
+    pair.trigger().await;
+    assert_eq!(
+        pair.outcomes(CompactionKind::Bake),
+        [CompactionOutcome::Expired]
+    );
+    assert!(table.leaves_bake_to_other_instances());
     let merge = pair.hand_out().await;
     assert!(merge.bake);
     assert_eq!(merge.inputs, lost.inputs);
@@ -1961,16 +1941,16 @@ async fn a_lost_bake_stays_the_writers_until_it_bakes() {
     slot.add_permits(1);
     pair.trigger().await;
     assert!(pair.deletes_held() < held, "the writer baked and pruned");
-    assert!(!table.handed_out_merges.lock().writers.bake_turn);
+    assert!(table.handed_out_merges.lock().writers.bake.is_empty());
     pair.assert_rows().await;
 }
 
 /// While another dataset bakes, the writer merges the snapshots of a lost bake
-/// that a merge is due for, and the next bake is still its own to try.
+/// that a merge is due for, and the bake then goes out again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_writer_merges_beside_a_lost_bake() {
-    let mut pair = Pair::with_a_bake_due("handed_out_bake_beside", 600_000).await;
-    let table = Arc::clone(&pair.writer.table);
+    let pair = Pair::with_a_bake_due("handed_out_bake_beside", 600_000).await;
+    let table = &pair.writer.table;
     pair.drain_writes_maintenance().await;
     let slot = Arc::new(tokio::sync::Semaphore::new(0));
     *table.compaction_lock.bake_slot_override.lock() = Some(Arc::clone(&slot));
@@ -1986,16 +1966,7 @@ async fn a_writer_merges_beside_a_lost_bake() {
     );
     assert_eq!(pair.deletes_held(), held, "no bake ran");
     assert!(table.bake_owed_now());
-    table.end_wait_after_lost_bakes();
-    assert!(!table.leaves_bake_to_other_instances());
-    // The merge left too few snapshots for a bake.
-    for batch in 20..26 {
-        pair.upsert(batch * 50, batch * 50 + 99, batch).await;
-    }
-    let held = pair.deletes_held();
-    slot.add_permits(1);
-    pair.trigger().await;
-    assert!(pair.deletes_held() < held, "the writer baked and pruned");
+    assert!(table.leaves_bake_to_other_instances());
     pair.assert_rows().await;
 }
 
@@ -2008,10 +1979,10 @@ async fn a_late_bake_ends_the_writers_turn() {
     let merge = pair.hand_out().await;
     let merged = pair.merge(&merge).await;
     pair.expire_all();
-    assert!(table.handed_out_merges.lock().writers.bake_turn);
+    assert!(!table.handed_out_merges.lock().writers.bake.is_empty());
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
     table.expire_handed_out_merges();
-    assert!(!table.handed_out_merges.lock().writers.bake_turn);
+    assert!(table.handed_out_merges.lock().writers.bake.is_empty());
     pair.assert_rows().await;
 }
 
@@ -2168,7 +2139,6 @@ async fn a_writer_without_a_timer_tries_a_failed_bake_again() {
     assert!(table.handed_out_merges.lock().wakes_at.is_some());
     pair.faults.clear_rules();
     // The writer had its turn, so the bake is offered again for an interval.
-    table.end_wait_after_lost_bakes();
     assert!(table.leaves_bake_to_other_instances());
     table.handed_out_merges.lock().bake_due_since = Instant::now().checked_sub(SHORTEST_INTERVAL);
     table.wake_for_handed_out_merges(Instant::now());
@@ -2192,17 +2162,14 @@ async fn a_bake_chosen_before_another_was_lost_is_not_handed_out() {
         panic!("a bake is due");
     };
     drop(table.claim_chosen(&chosen).expect("no merge holds them"));
-    pair.lose_a_bake().await;
-    assert!(table.claim_chosen(&chosen).is_none());
-    // Nor while the writer's own bake is paused, over the memory ceiling too.
+    let ran_out_of_memory = Err::<bool, ()>(());
     table
         .bake_backoff
-        .record(&Err::<bool, ()>(()), Instant::now().into());
+        .record(&ran_out_of_memory, Instant::now().into());
     table.bake_backoff.hold_pause();
-    table.end_wait_after_lost_bakes();
-    let over_ceiling = &table.compaction_lock.over_memory_ceiling;
-    over_ceiling.store(true, Ordering::Relaxed);
-    pair.trigger().await;
+    assert!(table.claim_chosen(&chosen).is_none(), "the bake is paused");
+    table.bake_backoff.end_pause();
+    pair.lose_a_bake().await;
     assert!(table.claim_chosen(&chosen).is_none());
     assert!(table.protected_merge_claims.lock().is_empty());
 }

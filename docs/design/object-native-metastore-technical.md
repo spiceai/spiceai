@@ -3023,26 +3023,17 @@ the writer prunes.
   for writes, and other returned merges commit meanwhile. If it cannot settle them, the bake
   commits all the same and the prune stays below the oldest inline row.
 - **When none comes back.** The writer leaves a due bake while an instance runs
-  it, and otherwise for one interval, as for a merge. Then it bakes itself. A table
-  without a periodic compactor tries again on a timer when a due bake did not start
-  or failed. The writer does not leave a bake when the index is over its memory
-  ceiling. An instance runs one bake at a time, its own included, and drops a
-  handed-out merge that it cannot start by about when the writer takes it back.
-- **Turns.** After a bake that ran out of time or was not valid, the next try is the
-  writer's. It hands out no bake until it has tried one, has put its own off because
-  its writes are behind, or none is due. Until then it also hands out no merge of the
-  lost bake's snapshots, unless one of them has left. Its own merges of them do not
-  end its turn. After each loss no instance gets a bake for a while: 30 s, doubling with
-  each loss in a row up to 10 minutes, until a bake commits. So a writer that stays
-  behind, and gives its turn away each time, does not keep the snapshots claimed.
+  it, and otherwise for one interval, as for a merge. Then it bakes itself.
+  After a bake that ran out of time or was not valid, the next is the writer's:
+  it hands out none, and no merge of those snapshots, until it has tried, or has
+  put its bake off because its writes are behind. A table without a periodic
+  compactor tries again on a timer when a due bake did not start or failed. The
+  writer does not leave a bake when the index is over its memory ceiling. An
+  instance runs one bake at a time, its own included, and drops a handed-out
+  merge that it cannot start by about when the writer takes it back.
 - **When it does not fit in memory.** A bake that runs out of memory on the writer
-  pauses the writer's bakes, and its merges go on. Another instance is still given
-  the bake, over the memory ceiling too, as it may have more memory. If it runs out
-  as well, its claim ends as for any lost merge, and the next try is the writer's,
-  once its pause ends. So each try of the writer lets one other instance try, and the
-  pause grows with each. While an instance holds the bake, the writer merges none of
-  its snapshots, only newer ones. The instance that failed keeps serving, and takes
-  no merge of the dataset until the claim's time is over.
+  pauses the writer's bakes, so that its merges go on. The bake is not handed out
+  during the pause either: a claim would keep the merges off its snapshots.
 
 The model needs no run of its own for this: it hands out any two snapshots, and
 its prune can come at any step, right after a bake's swap included.
