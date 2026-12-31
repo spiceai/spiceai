@@ -25,7 +25,7 @@ limitations under the License.
 
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -49,9 +49,6 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions,
 };
 use datafusion::prelude::SessionConfig;
-use datafusion_datasource::file_groups::FileGroup;
-use datafusion_datasource::file_scan_config::FileScanConfig;
-use datafusion_datasource::source::DataSourceExec;
 use datafusion_distributed::{
     ChannelResolver, DistributedConfig, DistributedExt, DistributedLeafExec, NetworkCoalesceExec,
     RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandler, Worker, WorkerChannel,
@@ -86,34 +83,9 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// upgraded still has its old build.
 const BUILD_HEADER: HeaderName = HeaderName::from_static("spice-build");
 
-/// For end-to-end tests: how this server splits its queries, as [`TestSplit`]
-/// reads it. It runs its part of the others' whatever this says. Not a setting.
+/// For end-to-end tests: `off` keeps this server from splitting its queries. It
+/// still runs its part of the others'. Not a setting.
 const TEST_SPLIT_ENV: &str = "SPICE_TEST_SPLIT_QUERY";
-
-/// `off`, or any of `not-writer` and `small=BYTES`, separated by commas.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct TestSplit {
-    off: bool,
-    /// The servers that write a query's datasets run no part of it.
-    not_writer: bool,
-    /// A query that reads data files of fewer bytes than this is not split.
-    small: u64,
-}
-
-impl TestSplit {
-    fn parse(value: &str) -> Result<Self> {
-        let mut split = Self::default();
-        for rule in value.split(',').filter(|rule| !rule.is_empty()) {
-            match (rule, rule.strip_prefix("small=").map(str::parse)) {
-                ("off", _) => split.off = true,
-                ("not-writer", _) => split.not_writer = true,
-                (_, Some(Ok(bytes))) => split.small = bytes,
-                _ => return exec_err!("{TEST_SPLIT_ENV} has an unknown rule: '{rule}'"),
-            }
-        }
-        Ok(split)
-    }
-}
 
 /// Plans as `inner` does, then splits what the engine can split over the
 /// servers in `servers`, which is set once this one serves its part.
@@ -157,11 +129,7 @@ impl QueryPlanner for SplitQueryPlanner {
             .create_physical_plan(logical_plan, session_state)
             .await?;
         match self.servers.get() {
-            Some(servers) => {
-                servers
-                    .split(logical_plan, plan, self.engine.as_ref())
-                    .await
-            }
+            Some(servers) => servers.split(plan, self.engine.as_ref()).await,
             None => Ok(plan),
         }
     }
@@ -174,7 +142,7 @@ pub(crate) struct QueryServers {
     link: Arc<ServerLink>,
     /// Carries the library's configuration, which planning reads.
     planning: SessionState,
-    test: TestSplit,
+    splits: bool,
 }
 
 struct ServerLink {
@@ -214,44 +182,27 @@ impl QueryServers {
             planning: SessionStateBuilder::new()
                 .with_config(distributed(SessionConfig::new())?)
                 .build(),
-            test: TestSplit::parse(&std::env::var(TEST_SPLIT_ENV).unwrap_or_default())?,
+            splits: std::env::var(TEST_SPLIT_ENV).as_deref() != Ok("off"),
         };
         Ok((servers, worker))
     }
 
     async fn split(
         &self,
-        logical_plan: &LogicalPlan,
         plan: Arc<dyn ExecutionPlan>,
         engine: &dyn DataAccelerator,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let (files, bytes) = data_files(&plan)?;
-        if self.test.off || bytes < self.test.small {
+        if !self.splits {
             return Ok(plan);
         }
-        let Some(mut servers) = Servers::of(&*self.listed.read().await, &self.link.this_server)
-        else {
+        let Some(servers) = Servers::of(&*self.listed.read().await, &self.link.this_server) else {
             return Ok(plan);
         };
-        let writers = self.writers(logical_plan)?;
-        if self.test.not_writer {
-            servers.leave_out(&writers);
-        }
         let Some(split) = engine.split_over_servers(&plan, &servers)? else {
             return Ok(plan);
         };
         let alone = one_partition(plan);
-        let named = |urls: &mut dyn Iterator<Item = &Url>| {
-            urls.map(Url::as_str).collect::<Vec<_>>().join(" ")
-        };
-        let times = PartTimes::new(
-            servers.0.iter().map(|server| server.url.clone()).collect(),
-            format!(
-                "{files} files, {bytes} bytes, writers {}",
-                named(&mut writers.iter())
-            ),
-        );
-        let split = one_partition(run_collection(split, times, &self.planning).await?);
+        let split = one_partition(run_collection(split, &self.planning).await?);
         tracing::debug!("Split a query over {} servers", servers.0.len());
         Ok(Arc::new(SplitQueryExec {
             input: split,
@@ -260,43 +211,6 @@ impl QueryServers {
             link: Arc::clone(&self.link),
         }))
     }
-
-    /// The servers that write the datasets `plan` reads, those of them that are known.
-    fn writers(&self, plan: &LogicalPlan) -> Result<Vec<Url>> {
-        let Some(runtime) = self.link.runtime.upgrade() else {
-            return Ok(Vec::new());
-        };
-        let mut writers = Vec::new();
-        plan.apply_with_subqueries(|node| {
-            if let LogicalPlan::TableScan(scan) = node
-                && let Some(id) =
-                    crate::staged_ingest::known_writer(&runtime.df, &scan.table_name.to_string())
-                && let Some(endpoint) = util::instance_id::endpoint_of(&id)
-            {
-                writers.push(parse_url(&endpoint)?);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        writers.sort();
-        writers.dedup();
-        Ok(writers)
-    }
-}
-
-/// How many data files `plan` reads, and their size in bytes.
-fn data_files(plan: &Arc<dyn ExecutionPlan>) -> Result<(usize, u64)> {
-    let mut read = (0, 0);
-    plan.apply(|node| {
-        if let Some(scan) = node.downcast_ref::<DataSourceExec>()
-            && let Some(scan) = scan.data_source().downcast_ref::<FileScanConfig>()
-        {
-            for file in scan.file_groups.iter().flat_map(FileGroup::iter) {
-                read = (read.0 + 1, read.1 + file.object_meta.size);
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(read)
 }
 
 /// `plan` with the library running the nodes that collect the servers' rows and
@@ -305,7 +219,6 @@ fn data_files(plan: &Arc<dyn ExecutionPlan>) -> Result<(usize, u64)> {
 /// fails the query before its first row, which [`split_or_alone`] makes up for.
 async fn run_collection(
     plan: Arc<dyn ExecutionPlan>,
-    times: Arc<PartTimes>,
     planning: &SessionState,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut collection = None;
@@ -319,11 +232,7 @@ async fn run_collection(
     let Some(collection) = collection else {
         return internal_err!("A plan split over servers does not collect their rows");
     };
-    let collection = one_partition(Arc::new(TimedPartsExec {
-        input: collection,
-        times,
-    }));
-    let run = create_distributed_plan(collection, planning).await?;
+    let run = create_distributed_plan(one_partition(collection), planning).await?;
     plan.transform_down(|node| {
         Ok(if node.is::<NetworkCoalesceExec>() {
             Transformed::new(Arc::clone(&run), true, TreeNodeRecursion::Jump)
@@ -343,19 +252,10 @@ struct Server {
 }
 
 impl Servers {
-    /// Leaves `writers` out while two servers or more stay.
-    fn leave_out(&mut self, writers: &[Url]) {
-        for writer in writers {
-            if self.0.len() > 2 {
-                self.0
-                    .retain(|server| address(&server.url) != address(writer));
-            }
-        }
-    }
-
     /// The servers in `listed` that run the build `this_server` runs, which
     /// alone is sure to read its plans. `None` unless it and another are listed.
     fn of(listed: &SchedulerPeers, this_server: &Url) -> Option<Self> {
+        let address = |url: &Url| Some((url.host_str()?.to_string(), url.port_or_known_default()));
         let this_address = address(this_server)?;
         let mut build = None;
         let mut servers: Vec<_> = listed
@@ -376,10 +276,6 @@ impl Servers {
         servers.dedup_by(|(_, a), (_, b)| a.url == b.url);
         (servers.len() > 1).then(|| Self(servers.into_iter().map(|(_, server)| server).collect()))
     }
-}
-
-fn address(url: &Url) -> Option<(String, Option<u16>)> {
-    Some((url.host_str()?.to_string(), url.port_or_known_default()))
 }
 
 impl ServerSplit for Servers {
@@ -737,132 +633,6 @@ fn split_or_alone(
     Box::pin(RecordBatchStreamAdapter::new(schema, rows))
 }
 
-/// When each part of one split query had returned its last row.
-#[derive(Debug)]
-struct PartTimes {
-    servers: Vec<Url>,
-    /// What the query reads, for the log.
-    reads: String,
-    started: OnceLock<Instant>,
-    ended: Mutex<Vec<Option<Duration>>>,
-}
-
-impl PartTimes {
-    fn new(servers: Vec<Url>, reads: String) -> Arc<Self> {
-        Arc::new(Self {
-            ended: Mutex::new(vec![None; servers.len()]),
-            servers,
-            reads,
-            started: OnceLock::new(),
-        })
-    }
-
-    fn end(&self, part: usize) {
-        let elapsed = self.started.get_or_init(Instant::now).elapsed();
-        let mut ended = self.ended.lock();
-        if let Some(end) = ended.get_mut(part) {
-            *end = Some(elapsed);
-        }
-        if ended.iter().any(Option::is_none) {
-            return;
-        }
-        let parts: Vec<_> = self
-            .servers
-            .iter()
-            .zip(ended.iter().flatten())
-            .map(|(server, end)| format!("{server} {:.3}", end.as_secs_f64()))
-            .collect();
-        tracing::debug!(
-            "Parts of a split query ended after seconds: {}; {}",
-            parts.join(", "),
-            self.reads
-        );
-    }
-}
-
-/// Returns the rows of `input`, whose partition N is part N of a query, and
-/// notes when each part ended.
-#[derive(Debug)]
-struct TimedPartsExec {
-    input: Arc<dyn ExecutionPlan>,
-    times: Arc<PartTimes>,
-}
-
-impl DisplayAs for TimedPartsExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TimedPartsExec")
-    }
-}
-
-impl ExecutionPlan for TimedPartsExec {
-    fn name(&self) -> &'static str {
-        "TimedPartsExec"
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        self.input.properties()
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
-    }
-
-    fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
-    }
-
-    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false]
-    }
-
-    fn apply_expressions(
-        &self,
-        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-
-    fn replace_children(
-        self: Arc<Self>,
-        mut children: Vec<Arc<dyn ExecutionPlan>>,
-        _options: ReplaceChildrenOptions,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let (Some(input), true) = (children.pop(), children.is_empty()) else {
-            return internal_err!("TimedPartsExec takes one child");
-        };
-        Ok(Arc::new(Self {
-            input,
-            times: Arc::clone(&self.times),
-        }))
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.replace_children(
-            children,
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream> {
-        self.times.started.get_or_init(Instant::now);
-        let rows = self.input.execute(partition, context)?;
-        let times = Arc::clone(&self.times);
-        let end = futures::stream::once(async move {
-            times.end(partition);
-            None
-        });
-        let rows = rows.map(Some).chain(end).filter_map(std::future::ready);
-        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), rows)))
-    }
-}
-
 /// Runs `input` on the runtime of this server's own queries: its rows are read
 /// by the task that serves the connection, which must not scan or aggregate.
 #[derive(Debug)]
@@ -1021,9 +791,7 @@ mod tests {
         let planning = SessionStateBuilder::new()
             .with_config(distributed(SessionConfig::new()).expect("a configuration"))
             .build();
-        let plan = run_collection(above, PartTimes::new(Vec::new(), String::new()), &planning)
-            .await
-            .expect("a plan");
+        let plan = run_collection(above, &planning).await.expect("a plan");
         let mut nodes = Vec::new();
         plan.apply(|node| {
             nodes.push(node.name().to_string());
@@ -1031,12 +799,11 @@ mod tests {
         })
         .expect("a walk");
         assert_eq!(
-            nodes[..5],
+            nodes[..4],
             [
                 "LocalLimitExec",
                 "DistributedExec",
                 "CoalescePartitionsExec",
-                "TimedPartsExec",
                 "NetworkCoalesceExec"
             ]
         );
@@ -1084,49 +851,6 @@ mod tests {
         );
         assert_eq!(servers(&[this]), None);
         assert_eq!(servers(&[other, ("c", "c.internal:50052", "1")]), None);
-    }
-
-    #[test]
-    fn writers_are_left_out_while_two_servers_stay() {
-        let left = |servers: &[&str], writers: &[&str]| {
-            let url = |name: &&str| parse_url(&format!("https://{name}:50052")).expect("a URL");
-            let mut servers = Servers(
-                servers
-                    .iter()
-                    .map(|name| Server {
-                        url: url(name),
-                        seed: 0,
-                    })
-                    .collect(),
-            );
-            servers.leave_out(&writers.iter().map(url).collect::<Vec<_>>());
-            servers
-                .0
-                .iter()
-                .map(|server| server.url.host_str().unwrap_or_default().to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(left(&["a", "b", "c"], &["c"]), ["a", "b"]);
-        assert_eq!(left(&["a", "b", "c"], &["b", "c"]), ["a", "c"]);
-        assert_eq!(left(&["a", "b", "c"], &["d"]), ["a", "b", "c"]);
-        assert_eq!(left(&["a", "b"], &["b"]), ["a", "b"]);
-    }
-
-    #[test]
-    fn the_test_switch_is_read_strictly() {
-        let read = |value| TestSplit::parse(value).ok();
-        assert_eq!(read(""), Some(TestSplit::default()));
-        assert_eq!(
-            read("not-writer,small=5"),
-            Some(TestSplit {
-                off: false,
-                not_writer: true,
-                small: 5
-            })
-        );
-        assert!(read("off").is_some_and(|split| split.off));
-        assert_eq!(read("not_writer"), None);
-        assert_eq!(read("small=x"), None);
     }
 
     #[test]
