@@ -20372,6 +20372,7 @@ dependencies = [
  "arrow-schema",
  "async-stream",
  "async-trait",
+ "cayenne-text-search",
  "chunking",
  "data_components",
  "datafusion",
