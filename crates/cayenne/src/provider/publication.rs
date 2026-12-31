@@ -78,6 +78,123 @@ pub(crate) async fn publish(table: &str, prepared: PreparedSet) {
     }
 }
 
+/// A participant that records what a table does with it.
+#[cfg(test)]
+pub(crate) mod recording {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use data_publication_api::{Attached, BoxError, PreparedPublication, PublicationParticipant};
+
+    use crate::provider::table::CayenneTableProvider;
+
+    /// What the table did with the participant, in order.
+    pub(crate) type Events = Arc<parking_lot::Mutex<Vec<&'static str>>>;
+
+    pub(crate) const PREPARED: &str = "prepared";
+    /// Published while a writer held the listing fence, so before a scan
+    /// started then could list the table.
+    pub(crate) const PUBLISHED_UNDER_THE_FENCE: &str = "published under the fence";
+    pub(crate) const PUBLISHED_OUTSIDE_THE_FENCE: &str = "published outside the fence";
+    /// Prepared, then dropped unpublished.
+    pub(crate) const ABANDONED: &str = "abandoned";
+
+    struct Participant {
+        events: Events,
+        table: CayenneTableProvider,
+    }
+
+    impl std::fmt::Debug for Participant {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Participant").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait]
+    impl PublicationParticipant for Participant {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn prepare(&self) -> Result<Option<Box<dyn PreparedPublication>>, BoxError> {
+            self.events.lock().push(PREPARED);
+            Ok(Some(Box::new(Prepared {
+                events: Arc::clone(&self.events),
+                table: self.table.clone_for_write(),
+                published: false,
+            })))
+        }
+    }
+
+    struct Prepared {
+        events: Events,
+        table: CayenneTableProvider,
+        published: bool,
+    }
+
+    #[async_trait]
+    impl PreparedPublication for Prepared {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn publish(mut self: Box<Self>) -> Result<(), BoxError> {
+            self.published = true;
+            self.events
+                .lock()
+                .push(if self.table.listing_fence_held_by_writer() {
+                    PUBLISHED_UNDER_THE_FENCE
+                } else {
+                    PUBLISHED_OUTSIDE_THE_FENCE
+                });
+            Ok(())
+        }
+    }
+
+    impl Drop for Prepared {
+        fn drop(&mut self) {
+            if !self.published {
+                self.events.lock().push(ABANDONED);
+            }
+        }
+    }
+
+    /// Attaches a recording participant to `table`'s publication slot, as the
+    /// driver of a write does before the write. Detached when the guard drops.
+    pub(crate) fn attach(table: &CayenneTableProvider) -> (Attached, Events) {
+        let events = Events::default();
+        let attached = table
+            .publication_slot()
+            .attach(vec![Arc::new(Participant {
+                events: Arc::clone(&events),
+                table: table.clone_for_write(),
+            }) as Arc<dyn PublicationParticipant>])
+            .expect("an idle slot takes the participant");
+        (attached, events)
+    }
+
+    /// Nothing prepared, published or abandoned the participant so far, and it
+    /// is still in `table`'s slot for the next commit to prepare. Prepares it,
+    /// so call it last.
+    pub(crate) async fn assert_left_attached(table: &CayenneTableProvider, events: &Events) {
+        assert_eq!(
+            *events.lock(),
+            [] as [&str; 0],
+            "nothing touched what was attached"
+        );
+        let prepared = table
+            .publication_slot()
+            .prepare()
+            .await
+            .expect("the participant prepares");
+        assert!(
+            !prepared.is_empty(),
+            "what was attached is still in the slot"
+        );
+        assert_eq!(*events.lock(), [PREPARED]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
