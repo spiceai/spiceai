@@ -100,9 +100,9 @@ use crate::catalog::{
 use crate::json_shred::{self, JsonKeyColumn, JsonKeyColumnScan, JsonKeyRows, JsonKeyRowsSource};
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
-    CreateTableOptions, DictionaryColumn, InlinedData, InlinedDataStats, InlinedDelete,
-    PkConflictDetection, RecordedFileStatistics, SnapshotFile, SnapshotFileStatistics,
-    TableMetadata, TableStatistics,
+    CreateTableOptions, DictionaryColumn, FileLayout, FileOrder, InlinedData, InlinedDataStats,
+    InlinedDelete, PkConflictDetection, RecordedFileStatistics, SnapshotFile,
+    SnapshotFileStatistics, TableMetadata, TableStatistics,
 };
 use crate::metastore::state_reader::{DatasetStateReader, InlineEntryDigests};
 use crate::provider::scan::{
@@ -1595,6 +1595,7 @@ pub(crate) struct FileRecordToCommit {
     pub(crate) partition_values: Option<Vec<String>>,
     /// Committed as unsketched ([`WrittenFileRecord::sketch_pending`]).
     pub(crate) sketch_pending: bool,
+    pub(crate) layout: Option<FileLayout>,
 }
 
 /// The listing options a snapshot scan plans with, plus the two session settings
@@ -2454,6 +2455,12 @@ struct RawScanInput {
     /// Whether no change batch was partly visible while this was captured (see
     /// [`BatchVisibility`]). One that was not is never served to later scans.
     whole_batches: bool,
+    /// Whether this was captured by a read that sees changes not committed yet
+    /// ([`CayenneTableProvider::shares_snapshot_listing`]). Such a view is never
+    /// served to a scan that does not, nor published: the changes it holds may
+    /// be taken back, and a compaction committed in place keeps the snapshot id
+    /// its key names.
+    buffered: bool,
     /// Per-shard immutable mem-tier snapshots (`ArcSwap::load_full` per shard).
     /// Empty in file mode. At N==1 this is the single shard, matching the prior
     /// single `.tier().load_full()` capture.
@@ -2552,6 +2559,7 @@ impl RawScanInput {
             listing_epoch: self.warm_files.listing_epoch,
             structural_version,
             structural_epoch: self.structural_epoch,
+            buffered: self.buffered,
             maintained_aggregate_epoch: self.maintained_aggregate_epoch,
             mem_tier_versions: self.mem_tier_shards.iter().map(|s| s.version).collect(),
             deletion_index_ptr: self.deletion_snapshot.index_ptr(),
@@ -2720,6 +2728,7 @@ struct ScanViewKey {
     listing_epoch: u64,
     structural_version: u64,
     structural_epoch: u64,
+    buffered: bool,
     maintained_aggregate_epoch: Option<u64>,
     mem_tier_versions: Vec<u64>,
     deletion_index_ptr: Option<usize>,
@@ -3067,7 +3076,7 @@ enum ScanViewAction {
     /// awaiter can publish `latest_complete` without a second in-flight lock.
     Await {
         build: ScanViewBuild,
-        key: ScanViewKey,
+        key: Box<ScanViewKey>,
         order: u64,
         captured_at: Instant,
     },
@@ -3525,7 +3534,8 @@ impl ScanViewCache {
     /// Publish `view` as `latest_complete` if it is at least as new as the
     /// currently published slot (`order` is the scan-input version at capture).
     /// At the same version, retain the most recent validated capture time.
-    /// A view that holds part of a change batch is never published.
+    /// A view that holds part of a change batch is never published, nor one a
+    /// buffered read captured ([`RawScanInput::buffered`]).
     /// Returns whether `view` was published; a view it replaces is released
     /// with [`release_completed_scan_view`].
     fn publish_completed(
@@ -3535,7 +3545,7 @@ impl ScanViewCache {
         captured_at: Instant,
         view: Arc<ScanView>,
     ) -> bool {
-        if !view.raw.whole_batches {
+        if !view.raw.whole_batches || view.raw.buffered {
             return false;
         }
         let completed = Arc::new(CompletedScanView {
@@ -5196,6 +5206,9 @@ pub struct CayenneTableProvider {
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
     last_small_file_compact_path: Arc<AtomicU8>,
+    /// The pace of the in-place passes that lay the whole table out
+    /// ([`Self::in_place_layout_due`]).
+    in_place_layout_pace: Arc<InPlaceLayoutPace>,
     /// Pauses this table's small-file pass after it runs out of memory. Shared
     /// across writer clones.
     compaction_backoff: Arc<super::compaction::CompactionBackoff>,
@@ -7359,7 +7372,15 @@ impl Drop for OwedSupersedes<'_> {
 }
 
 pub(crate) fn record_cayenne_write_phase(table_name: &str, phase: &'static str, start: Instant) {
-    let elapsed = start.elapsed();
+    record_cayenne_write_phase_duration(table_name, phase, start.elapsed());
+}
+
+/// [`record_cayenne_write_phase`] for a phase that ran in more than one part.
+pub(crate) fn record_cayenne_write_phase_duration(
+    table_name: &str,
+    phase: &'static str,
+    elapsed: Duration,
+) {
     tracing::debug!(
         table = table_name,
         phase,
@@ -7606,9 +7627,39 @@ struct PositionRewriteGuards {
 /// The scan fences a delete is published under
 /// ([`CayenneTableProvider::lock_delete_publish`]); held only for their `Drop`.
 pub(crate) struct DeletePublishFences {
-    _visibility: tokio::sync::OwnedMutexGuard<()>,
-    _fence: tokio::sync::OwnedRwLockWriteGuard<()>,
-    _view: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Each `None` when taken inside
+    /// [`CayenneTableProvider::run_under_publish_fences`], whose owner holds it.
+    _visibility: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _fence: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    _view: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    /// Test-only work run right after the fences are released
+    /// ([`DeletePublishFences::on_release`]). Declared last: fields drop in
+    /// declaration order, so it runs after the three guards above.
+    #[cfg(test)]
+    on_release: ReleaseHook,
+}
+
+#[cfg(test)]
+impl DeletePublishFences {
+    /// Run `work` right after these fences are released, before anything
+    /// dropped after them.
+    pub(crate) fn on_release(&self, work: Box<dyn FnOnce() + Send>) {
+        *self.on_release.0.lock() = Some(work);
+    }
+}
+
+/// Work run when dropped ([`DeletePublishFences::on_release`]).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReleaseHook(parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl Drop for ReleaseHook {
+    fn drop(&mut self) {
+        if let Some(work) = self.0.lock().take() {
+            work();
+        }
+    }
 }
 
 /// Appends reconciled while the subset rewrite holds writers off.
@@ -9849,6 +9900,173 @@ impl RewriteOrder {
     }
 }
 
+/// The layout most of a table's bytes were written in, as its files record it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableLayout {
+    layout: FileLayout,
+    /// Whether at least half of the table's bytes are in it.
+    covers_table: bool,
+}
+
+/// The layout the most bytes of `files` (each a layout, if its file records one,
+/// and a size) are in; the first in order on a tie. `None` when no file
+/// records one.
+fn table_layout_of(files: impl Iterator<Item = (Option<FileLayout>, u64)>) -> Option<TableLayout> {
+    let mut total = 0_u64;
+    let mut by_layout: HashMap<FileLayout, u64> = HashMap::new();
+    for (layout, bytes) in files {
+        total = total.saturating_add(bytes);
+        if let Some(layout) = layout {
+            let held = by_layout.entry(layout).or_default();
+            *held = held.saturating_add(bytes);
+        }
+    }
+    let (layout, bytes) = by_layout
+        .into_iter()
+        .max_by(|(a, a_bytes), (b, b_bytes)| a_bytes.cmp(b_bytes).then_with(|| b.cmp(a)))?;
+    Some(TableLayout {
+        layout,
+        covers_table: bytes >= total.div_ceil(2),
+    })
+}
+
+/// The scans that must filter on a column before it replaces one the table was
+/// laid out by for its queries. Filter counts start at zero in each process, so
+/// without a floor the first query after a restart could re-sort the table.
+const MIN_HITS_TO_REPLACE_LAYOUT: u64 = 64;
+
+/// Whether a layout chosen for a table may sort by a column of type `dt`.
+///
+/// Auto-observed columns feed a `SortExec` row-format merge whose `RowConverter` rejects
+/// `Map`/`Union`/nested types (e.g. a `Map` recorded from an `attrs['k'] = ...` filter), so
+/// a hot unsortable column would wedge every rewrite. Explicit `sort_columns` remain the
+/// operator's responsibility.
+fn is_row_sortable_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal128(..)
+        | DataType::Decimal256(..)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Timestamp(..)
+        | DataType::Duration(_)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => true,
+        DataType::Dictionary(_, value) => is_row_sortable_type(value),
+        _ => false,
+    }
+}
+
+/// Whether a sort by `columns` sorts by exactly those columns of `schema`: each names one, of
+/// a type that sorts, with no space around it, which a sort entry drops
+/// ([`util::stream_utils::build_lex_ordering`]).
+fn sorts_by_named_columns(schema: &arrow_schema::Schema, columns: &[String]) -> bool {
+    !columns.is_empty()
+        && columns.iter().all(|name| {
+            name.trim() == name
+                && schema
+                    .field_with_name(name)
+                    .is_ok_and(|field| is_row_sortable_type(field.data_type()))
+        })
+}
+
+/// The columns a scan filtering on one of them reads fewer files for in `layout`: the first
+/// of a sort, each of a curve's.
+fn columns_pruned_by(layout: &FileLayout) -> &[String] {
+    match layout.order {
+        FileOrder::Sort => layout.columns.get(..1).unwrap_or(&layout.columns),
+        FileOrder::Hilbert => &layout.columns,
+    }
+}
+
+/// Whether a table laid out in `current` should be laid out in `wanted` instead, given how
+/// many scans filtered on each column (`hits`).
+///
+/// Only for a column `wanted` prunes on and `current` does not, with at least
+/// [`MIN_HITS_TO_REPLACE_LAYOUT`]: one filtered on more than twice as often as the coldest
+/// `current` prunes on, or, where `wanted` still prunes on all of those, at least half as
+/// often as the hottest.
+fn layout_leads(current: &FileLayout, wanted: &FileLayout, hits: impl Fn(&str) -> u64) -> bool {
+    let has = columns_pruned_by(current);
+    let gets = columns_pruned_by(wanted);
+    let hottest = has.iter().map(|column| hits(column)).max().unwrap_or(0);
+    let coldest = has.iter().map(|column| hits(column)).min().unwrap_or(0);
+    let keeps_all = has.iter().all(|column| gets.contains(column));
+    gets.iter()
+        .filter(|column| !has.contains(column))
+        .map(|column| hits(column))
+        .any(|new| {
+            new >= MIN_HITS_TO_REPLACE_LAYOUT
+                && (new > coldest.saturating_mul(2)
+                    || (keeps_all && new.saturating_mul(2) >= hottest))
+        })
+}
+
+/// When an in-place pass may lay the whole table out.
+#[derive(Debug, Default)]
+struct InPlaceLayoutPace {
+    /// A tenth of the time at most, so alternating filters cannot keep the table rewriting.
+    time: super::pk_deletion_mode::WholeTableReclaimPace,
+    failures: parking_lot::Mutex<LayoutFailures>,
+}
+
+#[derive(Debug, Default)]
+struct LayoutFailures {
+    in_a_row: u32,
+    /// The small-file passes left to run as ordinary merges.
+    passes_to_skip: u32,
+}
+
+impl InPlaceLayoutPace {
+    /// The most ordinary passes after a failure, as a power of two.
+    const MAX_SKIP_SHIFT: u32 = 6;
+
+    /// Whether the small-file pass starting at `now` may lay the table out. Called once a
+    /// pass: it counts the pass off those a failure put first.
+    fn admits_pass(&self, now: Instant) -> bool {
+        let mut failures = self.failures.lock();
+        if failures.passes_to_skip > 0 {
+            failures.passes_to_skip -= 1;
+            return false;
+        }
+        drop(failures);
+        self.time.due(now)
+    }
+
+    /// Record a pass that took `busy` and ended at `ended`. After one that `failed`, or did
+    /// not commit, small files still merge: 1 ordinary pass goes first, then 2, 4 and so on
+    /// for each more in a row, since a table too large to sort in the memory there is fails
+    /// every time.
+    fn record(&self, busy: Duration, ended: Instant, failed: bool) {
+        self.time.record(busy, ended, false);
+        let mut failures = self.failures.lock();
+        if failed {
+            failures.passes_to_skip = 1 << failures.in_a_row.min(Self::MAX_SKIP_SHIFT);
+            failures.in_a_row = failures.in_a_row.saturating_add(1);
+        } else {
+            *failures = LayoutFailures::default();
+        }
+    }
+}
+
 /// In-memory bytes of rows each shard of a whole-table replace sorts by its
 /// key at a time (see `WriteShardConfig::run_sort_bytes`): the routing column,
 /// then the rest of the shard key.
@@ -11786,6 +12004,18 @@ impl CayenneTableProvider {
     /// one elsewhere waits for a restart. A caller outside this crate that
     /// knows the table's view may differ from its catalog marks it the same way.
     pub fn mark_publication_outcome_unknown(&self) {
+        // An UPDATE dropped before its change reached the log leaves the mark
+        // to its scope, which makes it only if a hold is still outstanding.
+        if crate::catalog::defer_outcome_mark(|| {
+            let table = self.clone_for_write();
+            Box::new(move || table.mark_publication_outcome_unknown_now())
+        }) {
+            return;
+        }
+        self.mark_publication_outcome_unknown_now();
+    }
+
+    fn mark_publication_outcome_unknown_now(&self) {
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
         self.request_reopen(false);
@@ -14792,6 +15022,14 @@ impl CayenneTableProvider {
         self.data_in_object_native_location
     }
 
+    /// Whether the write `write_key` wrote its files at their final keys, so
+    /// committing it names them rather than moving them.
+    pub(crate) fn write_is_at_final_keys(&self, write_key: &str) -> bool {
+        self.uncommitted_files
+            .final_key_directory(write_key)
+            .is_some()
+    }
+
     /// Whether `id` names a reserved directory of the table rather than a
     /// snapshot: `_staging` (and a staged write's `_staging/<id>`) or
     /// `_lookup_index`, underscore-prefixed like every reserved directory. On a
@@ -14969,6 +15207,7 @@ impl CayenneTableProvider {
                 recorded_statistics: record.statistics,
                 partition_values: record.partition_values,
                 sketch_pending: record.sketch_pending,
+                layout: record.layout,
             });
         }
         Ok(rows)
@@ -19592,6 +19831,7 @@ impl CayenneTableProvider {
             small_files_owing_no_pass: Arc::new(AtomicUsize::new(0)),
             small_file_pass_follows: Arc::new(AtomicBool::new(false)),
             subset_delete_collisions: Arc::default(),
+            in_place_layout_pace: Arc::default(),
             returned_files: Arc::default(),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
@@ -22377,6 +22617,22 @@ impl CayenneTableProvider {
             .max(1)
     }
 
+    /// A writer for an UPDATE's replacement rows, which appends them without
+    /// looking their keys up among the stored rows or resolving them against
+    /// one another. Inside the UPDATE's one change, the stored rows still hold
+    /// the rows its delete leg removes, so a lookup would take each replacement
+    /// for a duplicate of the row it replaces, and an upsert would supersede
+    /// rows the delete leg already removed. Under the write lock, no other row
+    /// can hold a replacement's key: a key-preserving UPDATE writes back
+    /// exactly the keys it matched, and `UpdateKeyCheck` refuses a new key
+    /// that is NULL, repeated, or held by a row the statement leaves in place.
+    pub(crate) fn for_update_replacements(&self) -> Self {
+        let mut writer = self.clone_for_write();
+        writer.table_metadata.vortex_config.pk_conflict_detection = PkConflictDetection::None;
+        writer.table_metadata.on_conflict = None;
+        writer
+    }
+
     /// Create a clone of necessary fields for parallel write tasks.
     ///
     /// This method clones only the Arc references needed for writing,
@@ -22758,6 +23014,7 @@ impl CayenneTableProvider {
             small_files_owing_no_pass: Arc::clone(&self.small_files_owing_no_pass),
             small_file_pass_follows: Arc::clone(&self.small_file_pass_follows),
             subset_delete_collisions: Arc::clone(&self.subset_delete_collisions),
+            in_place_layout_pace: Arc::clone(&self.in_place_layout_pace),
             returned_files: Arc::clone(&self.returned_files),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             compaction_backoff: Arc::clone(&self.compaction_backoff),
@@ -23235,6 +23492,19 @@ impl CayenneTableProvider {
         self.expire_cached_snapshot_listing();
         self.notify_scan_input_change();
         self.mark_maintained_aggregates_stale();
+    }
+
+    /// Whether this task's scans may answer from, and fill,
+    /// [`Self::cached_snapshot_listing`]. The listing describes committed
+    /// state, keyed by snapshot id. A read inside
+    /// [`crate::catalog::read_buffered`] (a held change's legs) sees changes
+    /// not committed yet, which may be taken back: a compaction committed in
+    /// place changes a snapshot's files without changing its id, so a listing
+    /// of its buffered record would outlive the take-back and name files the
+    /// pass deleted, and a committed listing would miss the files the
+    /// buffered state reads.
+    fn shares_snapshot_listing() -> bool {
+        !crate::catalog::reads_buffered()
     }
 
     /// The cached snapshot listing unless a refresh expired it: an expired one
@@ -23824,6 +24094,11 @@ impl CayenneTableProvider {
     /// Returns an error if the index cannot be built.
     pub(crate) async fn warm_pk_index(&self) -> Result<()> {
         let _write_guard = self.write_lock().lock().await;
+        self.warm_pk_index_under_write_lock().await
+    }
+
+    /// [`Self::warm_pk_index`] for a caller that holds the write lock.
+    pub(crate) async fn warm_pk_index_under_write_lock(&self) -> Result<()> {
         if self.pk_keyset_cache.lock().is_some() {
             return Ok(());
         }
@@ -28581,10 +28856,80 @@ impl CayenneTableProvider {
     /// Scans of the table wait for such a commit, its retries included.
     pub(crate) async fn lock_delete_publish(&self) -> DeletePublishFences {
         DeletePublishFences {
-            _visibility: self.visibility_lock_arc().lock_owned().await,
-            _fence: self.lock_listing_fence_write_owned().await,
-            _view: Arc::clone(&self.scan_state_lock).write_owned().await,
+            _visibility: self.visibility_for_publish().await,
+            _fence: self.listing_fence_for_publish().await,
+            _view: self.scan_state_for_publish().await,
+            #[cfg(test)]
+            on_release: ReleaseHook::default(),
         }
+    }
+
+    /// Run `publishes`, the deferred publishes of a write whose owner holds
+    /// `fences` across its commit, with those fences: a publish inside it that
+    /// takes them through [`Self::visibility_for_publish`],
+    /// [`Self::listing_fence_for_publish`] or
+    /// [`Self::scan_state_for_publish`] uses the owner's hold instead, so
+    /// every publish of the write lands under one hold and a scan sees all of
+    /// them or none.
+    pub(crate) async fn run_under_publish_fences<F: std::future::Future>(
+        &self,
+        _fences: &DeletePublishFences,
+        publishes: F,
+    ) -> F::Output {
+        PUBLISH_FENCES_HELD
+            .scope(self.publish_fences_identity(), publishes)
+            .await
+    }
+
+    fn publish_fences_identity(&self) -> usize {
+        Arc::as_ptr(&self.visibility_lock) as usize
+    }
+
+    /// Whether the current task runs inside [`Self::run_under_publish_fences`]
+    /// for this table.
+    fn publish_fences_held(&self) -> bool {
+        PUBLISH_FENCES_HELD
+            .try_with(|held| *held == self.publish_fences_identity())
+            .unwrap_or(false)
+    }
+
+    /// The visibility lock for a publish, or `None` when the publish runs
+    /// under its owner's fences ([`Self::run_under_publish_fences`]).
+    pub(crate) async fn visibility_for_publish(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(self.visibility_lock_arc().lock_owned().await)
+    }
+
+    /// The listing fence, for writing, for a publish, or `None` when the
+    /// publish runs under its owner's fences.
+    pub(crate) async fn listing_fence_for_publish(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(self.lock_listing_fence_write_owned().await)
+    }
+
+    /// The scan-state lock, for writing, for a publish, or `None` when the
+    /// publish runs under its owner's fences.
+    pub(crate) async fn scan_state_for_publish(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(Arc::clone(&self.scan_state_lock).write_owned().await)
+    }
+
+    /// A turn to publish, after every write that took one before it: an
+    /// UPDATE takes one before its legs take theirs, and waits for it
+    /// ([`OwnerPublishTurn::wait`]) before taking the scan fences, so a
+    /// publish it would wait for never waits on those fences.
+    pub(crate) fn take_publish_turn(&self) -> OwnerPublishTurn {
+        OwnerPublishTurn(PublishTurn::take(&self.publish_order))
     }
 
     /// [`Self::publish_delete`] under `fences`, which the caller took with
@@ -28620,7 +28965,7 @@ impl CayenneTableProvider {
         } else if let Some(removal) = inline_removal {
             self.hide_inline_rows_of_key_delete(removal);
         }
-        self.release_replaced_inlined_entries(awaiting_publish);
+        awaiting_publish.release();
         if !inline_rewrite.is_empty() {
             self.publish_inlined_rewrite(inline_rewrite);
         }
@@ -29569,6 +29914,11 @@ impl CayenneTableProvider {
     /// the replacement is not in the scanned snapshots, so applying it would
     /// drop the key. The publish removes it ([`TombstoneActivation::Committed`]).
     pub(crate) fn hold_tombstone_until_publish(&self, inlined_id: &str) {
+        // Nothing releases this hold when its write is dropped, so a held
+        // UPDATE that takes it keeps the unknown-outcome mark if abandoned.
+        if let Some(count) = crate::catalog::HeldChanges::count_hold() {
+            std::mem::forget(count);
+        }
         self.inlined_tombstones_awaiting_publish
             .lock()
             .insert(inlined_id.to_string());
@@ -30408,7 +30758,8 @@ impl CayenneTableProvider {
 
     /// Atomically publish on-conflict inlined/deletion updates and, when
     /// `protected_snapshot_id` is set, the protected-snapshot entry for a newly
-    /// written snapshot — all under a single `scan_state_lock.write()` guard.
+    /// written snapshot — all under a single `scan_state_lock.write()` guard,
+    /// or the owner's when it runs under [`Self::run_under_publish_fences`].
     ///
     /// Only the synchronous in-memory commits run under the guard; all durable
     /// I/O (deletion vectors, sequence records) is performed by the caller
@@ -30424,7 +30775,7 @@ impl CayenneTableProvider {
             return;
         }
         let Some((snapshot_id, threshold)) = protected_snapshot else {
-            let _view_guard = self.scan_state_lock.write().await;
+            let _view_guard = self.scan_state_for_publish().await;
             self.mark_maintained_aggregates_stale_on_checkpoint();
             self.publish_on_conflict_update(update);
             // Bump under the write guard so a concurrent scan cannot hit the
@@ -30440,7 +30791,7 @@ impl CayenneTableProvider {
         let mut update = Some(update);
         loop {
             let prepared = self.prepare_protected_snapshot_update(snapshot_id, threshold);
-            let _view_guard = self.scan_state_lock.write().await;
+            let _view_guard = self.scan_state_for_publish().await;
             if self.try_commit_prepared_protected_snapshot(prepared) {
                 let update = update.take().unwrap_or_else(OnConflictUpdate::none);
                 self.mark_maintained_aggregates_stale_on_checkpoint();
@@ -31447,45 +31798,6 @@ impl CayenneTableProvider {
     /// table, so an inference-derived key can be *equal* to
     /// `context.sort_columns()` while meaning something entirely different.
     fn effective_rewrite_layout(&self) -> RewriteLayout {
-        // Auto-observed columns feed a `SortExec` row-format merge whose
-        // `RowConverter` rejects `Map`/`Union`/nested types (e.g. a `Map` recorded
-        // from an `attrs['k'] = ...` filter). Restrict inferred layouts to scalar
-        // types the merge can encode so a hot unsortable column can't wedge every
-        // rewrite; explicit `sort_columns` remain the operator's responsibility.
-        fn is_row_sortable_type(dt: &DataType) -> bool {
-            match dt {
-                DataType::Boolean
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-                | DataType::Float16
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Decimal128(..)
-                | DataType::Decimal256(..)
-                | DataType::Date32
-                | DataType::Date64
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Timestamp(..)
-                | DataType::Duration(_)
-                | DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View
-                | DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView
-                | DataType::FixedSizeBinary(_) => true,
-                DataType::Dictionary(_, value) => is_row_sortable_type(value),
-                _ => false,
-            }
-        }
-
         // Rung 1: an explicit operator sort order wins outright.
         if self.context.sort_columns_are_authoritative() {
             return RewriteLayout::configured(self.context.sort_columns().to_vec());
@@ -33223,7 +33535,27 @@ impl CayenneTableProvider {
             compaction_trigger_files: cfg.trigger_files,
         });
         let candidate = self.with_position_deleted_files(candidate, pick_from);
-        let candidate = self.pick_within_one_merge(candidate, pick_from);
+        let mut candidate = self.pick_within_one_merge(candidate, pick_from);
+        let layout_due =
+            if self.lays_out_in_place() && self.in_place_layout_pace.admits_pass(Instant::now()) {
+                match self.in_place_layout_due(&snapshot_id).await {
+                    Ok(layout) => layout,
+                    Err(e) => {
+                        maintenance_metrics::track_compaction(
+                            table_name,
+                            CompactionKind::SubsetCurrent,
+                            CompactionOutcome::Failed,
+                        );
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+        if layout_due.is_some() {
+            candidate.paths = files.iter().map(|(path, _)| path.as_str()).collect();
+            candidate.total_bytes = files.iter().map(|(_, size)| *size).sum();
+        }
         if candidate
             .paths
             .iter()
@@ -33249,17 +33581,27 @@ impl CayenneTableProvider {
         // Subset path when it is a real amp win and safe: key-delete, no
         // protected snapshots to fold into this pass, candidate is a proper
         // subset of current files. Otherwise full rewrite (also folds protected).
-        if self.can_subset_rewrite_current_small_files(&candidate, &files) {
-            match self
-                .rewrite_current_snapshot_small_file_subset(
+        let lays_out_table = layout_due.is_some();
+        if self.takes_subset_rewrite(&candidate, &files, lays_out_table) {
+            let started = Instant::now();
+            let rewritten = self
+                .rewrite_small_file_subset_in_layout(
                     &candidate,
                     &files,
                     &snapshot_id,
                     generation_before,
                     credits_seen,
+                    layout_due,
                 )
-                .await
-            {
+                .await;
+            if lays_out_table {
+                self.in_place_layout_pace.record(
+                    started.elapsed(),
+                    Instant::now(),
+                    !matches!(rewritten, Ok(true)),
+                );
+            }
+            match rewritten {
                 Ok(true) => {
                     self.record_small_file_compact_path(LastSmallFileCompactPath::Subset);
                     maintenance_metrics::track_compaction(
@@ -33699,6 +34041,18 @@ impl CayenneTableProvider {
         candidate: &CompactionCandidate<&str>,
         files: &[(String, u64)],
     ) -> bool {
+        self.takes_subset_rewrite(candidate, files, false)
+    }
+
+    /// [`Self::can_subset_rewrite_current_small_files`], for a pass that lays the whole
+    /// table out if `lays_out_table`: a subset even while key deletes are pending. It keeps
+    /// them, and their own trigger drops them ([`Self::covering_pick_is_a_subset`]).
+    fn takes_subset_rewrite(
+        &self,
+        candidate: &CompactionCandidate<&str>,
+        files: &[(String, u64)],
+        lays_out_table: bool,
+    ) -> bool {
         // A table with no primary key holds only file-scoped position deletes. The
         // rewrite applies those of the files it picks and its commit retires them by id;
         // those of the files it carries stay with them. The commit re-checks the picked
@@ -33720,7 +34074,7 @@ impl CayenneTableProvider {
             protected_snapshots_to_fold,
             candidate.paths.len(),
             files.len(),
-            self.covering_pick_is_a_subset(),
+            lays_out_table || self.covering_pick_is_a_subset(),
         )
     }
 
@@ -33759,7 +34113,158 @@ impl CayenneTableProvider {
     /// so its subset rewrite orders the rows it merges ([`Self::subset_rewrite_order`]) and
     /// every file stays in order, as each of its full rewrite's files is.
     fn subset_rewrite_breaks_the_table_order(&self) -> bool {
-        self.partition_key.is_none() && self.subset_rewrite_needs_whole_table_layout()
+        self.partition_key.is_none()
+            && self.subset_rewrite_needs_whole_table_layout()
+            && !self.lays_out_in_place()
+    }
+
+    /// The clustering columns of a layout of `columns` from `source`: those of two or more
+    /// observed filter columns that can be clustered. None for any other layout, which is a
+    /// sort by its columns.
+    fn adaptive_curve_indices(&self, source: RewriteKeySource, columns: &[String]) -> Vec<usize> {
+        if columns.len() < 2 || source != RewriteKeySource::ObservedFilters {
+            return Vec::new();
+        }
+        let schema = self.table_schema();
+        columns
+            .iter()
+            .filter_map(|name| {
+                let index = schema.index_of(name).ok()?;
+                let field = schema.fields().get(index)?;
+                super::clustering::is_clusterable(field.data_type()).then_some(index)
+            })
+            .collect()
+    }
+
+    /// Whether this table's inferred or observed layout is kept by in-place passes: one
+    /// over every file when queries filter on other columns, then merges of small files,
+    /// each in that layout.
+    fn lays_out_in_place(&self) -> bool {
+        self.partition_key.is_none()
+            && !self.context.has_cluster_by()
+            && !self.context.sort_columns_are_authoritative()
+            && self.context.has_sort_columns()
+            && self.subset_commits_in_place_beside_protected_snapshots()
+    }
+
+    /// The layout most of `snapshot_id`'s bytes were written in, of those this table can
+    /// still be written in. The files record it, so it is the same after a restart and
+    /// whichever pass wrote them.
+    async fn table_layout(&self, snapshot_id: &str) -> Result<Option<TableLayout>> {
+        let files = self
+            .catalog
+            .get_snapshot_files(&self.table_metadata.table_id, snapshot_id)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        Ok(table_layout_of(files.into_iter().map(|file| {
+            (
+                file.layout
+                    .filter(|layout| self.rewrite_order_of(layout).is_some()),
+                u64::try_from(file.file_size_bytes).unwrap_or(0),
+            )
+        })))
+    }
+
+    /// The order that writes rows in `layout`; `None` when the table's schema no longer
+    /// has a column of it, or no longer sorts or clusters by one.
+    fn rewrite_order_of(&self, layout: &FileLayout) -> Option<RewriteOrder> {
+        let schema = self.table_schema();
+        match layout.order {
+            FileOrder::Sort => sorts_by_named_columns(&schema, &layout.columns)
+                .then(|| RewriteOrder::Sorted(layout.columns.clone())),
+            FileOrder::Hilbert => {
+                let indices: Vec<usize> = layout
+                    .columns
+                    .iter()
+                    .map(|name| schema.index_of(name).ok())
+                    .collect::<Option<_>>()?;
+                (indices.len() > 1
+                    && indices.iter().all(|index| {
+                        super::clustering::is_clusterable(schema.field(*index).data_type())
+                    }))
+                .then_some(RewriteOrder::Curve(indices))
+            }
+        }
+    }
+
+    /// `order` as the files written in it record it; `None` for rows in no order, and for
+    /// a layout [`Self::rewrite_order_of`] would not write again.
+    fn file_layout_of(&self, order: &RewriteOrder) -> Option<FileLayout> {
+        let schema = self.table_schema();
+        let name = |index: &usize| Some(schema.fields().get(*index)?.name().clone());
+        let (columns, order) = match order {
+            RewriteOrder::Unordered => return None,
+            RewriteOrder::Sorted(columns) => (columns.clone(), FileOrder::Sort),
+            RewriteOrder::Column(index) => (vec![name(index)?], FileOrder::Sort),
+            RewriteOrder::Curve(indices) => (
+                indices.iter().map(name).collect::<Option<Vec<_>>>()?,
+                FileOrder::Hilbert,
+            ),
+        };
+        let layout = FileLayout { columns, order };
+        self.rewrite_order_of(&layout).is_some().then_some(layout)
+    }
+
+    /// The layout by observed filter columns that should replace `current`, the one most of
+    /// the table is in ([`layout_leads`]); `None` when `current` should stay.
+    fn observed_layout_replacing(&self, current: Option<&FileLayout>) -> Option<FileLayout> {
+        let wanted = self.effective_rewrite_layout();
+        if wanted.source != RewriteKeySource::ObservedFilters {
+            return None;
+        }
+        let curve = self.adaptive_curve_indices(wanted.source, &wanted.columns);
+        let wanted = self.file_layout_of(&RewriteOrder::new(curve, wanted.columns))?;
+        let replaces = current.is_none_or(|current| {
+            layout_leads(current, &wanted, |column| {
+                self.filter_column_observations.hits(column)
+            })
+        });
+        replaces.then_some(wanted)
+    }
+
+    /// The layout an in-place pass is due to write every file of `snapshot_id` in: one by
+    /// the columns queries filter on, when most of the table is in another or in none.
+    /// Never the inferred order, which is a guess.
+    async fn in_place_layout_due(&self, snapshot_id: &str) -> Result<Option<FileLayout>> {
+        let table = self.table_layout(snapshot_id).await?;
+        let replacement = self.observed_layout_replacing(table.as_ref().map(|t| &t.layout));
+        Ok(replacement.or_else(|| {
+            table
+                .filter(|table| {
+                    !table.covers_table
+                        && (table.layout.order != FileOrder::Sort
+                            || table.layout.columns != self.context.inferred_sort_columns())
+                })
+                .map(|table| table.layout)
+        }))
+    }
+
+    /// The order a full rewrite writes a table whose files record a layout in, with its
+    /// columns: that layout, or the one that should replace it. A layout the files record
+    /// outlives this process's filter counts.
+    async fn layout_kept_by_full_rewrite(&self) -> Result<Option<(RewriteOrder, Vec<String>)>> {
+        if !self.lays_out_in_place() {
+            return Ok(None);
+        }
+        let Some(table) = self.table_layout(&self.get_current_snapshot_id()).await? else {
+            return Ok(None);
+        };
+        let layout = self
+            .observed_layout_replacing(Some(&table.layout))
+            .unwrap_or(table.layout);
+        Ok(self
+            .rewrite_order_of(&layout)
+            .map(|order| (order, layout.columns)))
+    }
+
+    /// The order a pass writes `layout` in where [`Self::lays_out_in_place`]: the inferred
+    /// one when no file records a layout.
+    fn in_place_layout_order(&self, layout: Option<&FileLayout>) -> RewriteOrder {
+        layout
+            .and_then(|layout| self.rewrite_order_of(layout))
+            .unwrap_or_else(|| {
+                RewriteOrder::new(Vec::new(), self.context.inferred_sort_columns().to_vec())
+            })
     }
 
     /// The order the subset rewrite writes the rows it merges in.
@@ -34094,6 +34599,28 @@ impl CayenneTableProvider {
         generation_before: u64,
         credits_seen: usize,
     ) -> Result<bool> {
+        self.rewrite_small_file_subset_in_layout(
+            candidate,
+            files,
+            source_snapshot_id,
+            generation_before,
+            credits_seen,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::rewrite_current_snapshot_small_file_subset`], writing the files in `layout`
+    /// where [`Self::lays_out_in_place`]; `None` keeps the layout the table has.
+    async fn rewrite_small_file_subset_in_layout(
+        &self,
+        candidate: &CompactionCandidate<&str>,
+        files: &[(String, u64)],
+        source_snapshot_id: &str,
+        generation_before: u64,
+        credits_seen: usize,
+        layout: Option<FileLayout>,
+    ) -> Result<bool> {
         let pass_start = Instant::now();
         let write_turnover = self.write_admission.turnover();
         #[cfg(test)]
@@ -34223,7 +34750,18 @@ impl CayenneTableProvider {
         // table's files are sorted runs, so the scan reads each picked run in order
         // where the files attest it, the plan merges them instead of sorting them,
         // and each file this pass writes is a sorted run too.
-        let order = self.subset_rewrite_order();
+        let order = if self.lays_out_in_place() {
+            let layout = match layout {
+                Some(layout) => Some(layout),
+                None => self
+                    .table_layout(source_snapshot_id)
+                    .await?
+                    .map(|table| table.layout),
+            };
+            self.in_place_layout_order(layout.as_ref())
+        } else {
+            self.subset_rewrite_order()
+        };
         let sorted_run_output = self.rewrite_writes_sorted_runs(&order);
         let scan_ordering = match sorted_run_output
             .then(|| self.sorted_file_order(&self.table_schema()))
@@ -34247,7 +34785,9 @@ impl CayenneTableProvider {
         // writer, which keeps the sorted stream in order across the files it rolls. A
         // partitioned table's merge keeps its order under either shape: its write splits rows
         // by key in one sink, which keeps each key's rows in arrival order.
-        let one_writer = append_only || sorted_run_output;
+        let one_writer = append_only
+            || sorted_run_output
+            || (self.partition_key.is_none() && order.is_ordered());
         // One writer encodes about a core's worth of input a second, whatever the pass
         // picked, so a large pick is split into groups of whole files, each merged and
         // encoded on its own writer, side by side, into this pass's snapshot. Each group
@@ -34521,6 +35061,11 @@ impl CayenneTableProvider {
                 return Err(Error::Catalog { source: e });
             }
             self.evict_compaction_output_pages(&new_snapshot_id).await;
+        }
+
+        if let Some(layout) = self.file_layout_of(&order) {
+            self.uncommitted_files
+                .note_layout(&new_snapshot_id, &layout);
         }
 
         // The aggregate states the per-file cache holds for the picked files,
@@ -40465,6 +41010,7 @@ impl CayenneTableProvider {
                 statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             }
         };
 
@@ -40493,6 +41039,7 @@ impl CayenneTableProvider {
             recorded_statistics: record.statistics,
             partition_values: record.partition_values,
             sketch_pending: record.sketch_pending,
+            layout: record.layout,
         }
     }
 
@@ -40545,6 +41092,9 @@ impl CayenneTableProvider {
             statistics,
             partition_values,
             sketch_pending: written.sketch_pending,
+            layout: written
+                .layout
+                .or_else(|| existing.and_then(|row| row.layout.clone())),
         }
     }
 
@@ -41712,19 +42262,8 @@ impl CayenneTableProvider {
         //     `Dictionary` and `FixedSizeBinary`, which the curve kernel maps
         //     to the reserved zero key; such a dimension would cost a transpose
         //     and an interleave per row to encode a constant.
-        let rewrite_schema = self.table_schema();
-        let adaptive_curve_indices: Vec<usize> = if explicit_curve_indices.is_empty()
-            && rewrite_sort_columns.len() > 1
-            && rewrite_source == RewriteKeySource::ObservedFilters
-        {
-            rewrite_sort_columns
-                .iter()
-                .filter_map(|n| {
-                    let idx = rewrite_schema.index_of(n.trim()).ok()?;
-                    let field = rewrite_schema.fields().get(idx)?;
-                    super::clustering::is_clusterable(field.data_type()).then_some(idx)
-                })
-                .collect()
+        let adaptive_curve_indices = if explicit_curve_indices.is_empty() {
+            self.adaptive_curve_indices(rewrite_source, &rewrite_sort_columns)
         } else {
             Vec::new()
         };
@@ -41734,6 +42273,10 @@ impl CayenneTableProvider {
             explicit_curve_indices
         };
         let order = RewriteOrder::new(curve_indices, rewrite_sort_columns.clone());
+        let (order, rewrite_sort_columns) = self
+            .layout_kept_by_full_rewrite()
+            .await?
+            .unwrap_or((order, rewrite_sort_columns));
         let rewrite_is_sorted = order.is_ordered();
         match &order {
             RewriteOrder::Column(_) | RewriteOrder::Curve(_) => {
@@ -42087,6 +42630,11 @@ impl CayenneTableProvider {
                 return Err(e);
             }
         };
+
+        if let Some(layout) = self.file_layout_of(&order) {
+            self.uncommitted_files
+                .note_layout(&new_snapshot_id, &layout);
+        }
 
         if total_rows == 0 && !reclaim {
             // An ordinary compaction need not publish empty output. A deletion-index
@@ -53763,6 +54311,7 @@ impl CayenneTableProvider {
             scopes: Arc::clone(&self.held_publishes),
             scope,
             kind: ParkingMutex::new(Some(kind)),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -53914,6 +54463,7 @@ impl CayenneTableProvider {
         Some(UnpublishedKeyDeletesHold {
             holds: Arc::clone(&self.unpublished_key_deletes),
             id,
+            _counted: crate::catalog::HeldChanges::count_hold(),
         })
     }
 
@@ -53953,7 +54503,7 @@ impl CayenneTableProvider {
     }
 
     /// Serve `replaced` to inline-view rebuilds in place of the catalog's
-    /// versions until [`Self::release_replaced_inlined_entries`]. An entry an
+    /// versions until [`HeldInlinedEntries::release`]. An entry an
     /// earlier unpublished write already replaced keeps that write's version
     /// first.
     pub(crate) fn hold_replaced_inlined_entries(
@@ -53975,21 +54525,11 @@ impl CayenneTableProvider {
                 entry.inlined_id.clone()
             })
             .collect();
-        HeldInlinedEntries { holder, ids }
-    }
-
-    pub(crate) fn release_replaced_inlined_entries(&self, held: &HeldInlinedEntries) {
-        if held.ids.is_empty() {
-            return;
-        }
-        let mut awaiting = self.inlined_entries_awaiting_publish.lock();
-        for id in &held.ids {
-            if let Some(versions) = awaiting.get_mut(id) {
-                versions.retain(|(holder, _)| *holder != held.holder);
-                if versions.is_empty() {
-                    awaiting.remove(id);
-                }
-            }
+        HeldInlinedEntries {
+            holder,
+            ids,
+            awaiting: Some(Arc::clone(&self.inlined_entries_awaiting_publish)),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -54415,7 +54955,7 @@ impl CayenneTableProvider {
         let inlined_commit = match durable {
             Ok(commit) => commit,
             Err(error) => {
-                self.release_replaced_inlined_entries(&awaiting_publish);
+                awaiting_publish.release();
                 outcome.settle();
                 return Err(error.into());
             }
@@ -56278,6 +56818,7 @@ impl CayenneTableProvider {
         Ok(RawScanInput {
             scan_input_version,
             whole_batches,
+            buffered: !Self::shares_snapshot_listing(),
             mem_tier_shards,
             maintained_aggregate_epoch,
             deletion_snapshot,
@@ -56311,7 +56852,8 @@ impl CayenneTableProvider {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
         let positions = self.pk_deletion_strategy.position_cache().load_full();
-        let listing = if let Some(cached) = self.unexpired_snapshot_listing()
+        let listing = if Self::shares_snapshot_listing()
+            && let Some(cached) = self.unexpired_snapshot_listing()
             && cached.snapshot_id == snapshot_id
             && cached.dir_generation == dir_generation
             && cached.listing_epoch == listing_epoch
@@ -57548,7 +58090,7 @@ impl CayenneTableProvider {
                     drop(build_permit);
                     ScanViewAction::Await {
                         build: pending.build.clone(),
-                        key: pending.key.clone(),
+                        key: Box::new(pending.key.clone()),
                         // This scan validated the same identity at its own
                         // version and time, even when the shared build is older.
                         order,
@@ -57579,7 +58121,7 @@ impl CayenneTableProvider {
                     }
                     ScanViewAction::Await {
                         build,
-                        key,
+                        key: Box::new(key),
                         order,
                         captured_at,
                     }
@@ -57606,7 +58148,7 @@ impl CayenneTableProvider {
                     // wait-free hit (the driver also publishes; last-writer with
                     // a lower `order` is ignored).
                     self.scan_view_cache.publish_completed(
-                        key,
+                        *key,
                         order,
                         captured_at,
                         Arc::clone(&view),
@@ -59385,6 +59927,25 @@ impl CayenneTableProvider {
         // Memory mode (`mode: memory`) never checkpoints to Vortex — the mem-tier
         // is the permanent in-RAM store, so this is a no-op.
         if self.is_memory_resident_mode() {
+            return Ok(0);
+        }
+        // Inside an UPDATE's held change, a checkpoint's commit would be held
+        // with the change while its rows left the tier and its source position
+        // was acknowledged: an UPDATE dropped before its commit would lose the
+        // rows. The UPDATE checkpoints before its change opens and holds the
+        // write lock that change-stream writes take, so the tier is empty here;
+        // if it is not, the UPDATE fails with a write conflict rather than
+        // risk those rows.
+        if crate::catalog::held_changes().is_some() {
+            ensure!(
+                self.mem_tier
+                    .shards()
+                    .iter()
+                    .all(|shard| shard.load().is_empty()),
+                WriteConflictSnafu {
+                    table: self.table_metadata.table_name.clone(),
+                }
+            );
             return Ok(0);
         }
         // A staged change-stream upsert that superseded an inline row holds an
@@ -63893,6 +64454,15 @@ impl CayenneTableProvider {
             .await
     }
 
+    /// Whether a change stream holds rows in the table's in-memory tier.
+    pub(crate) fn mem_tier_holds_rows(&self) -> bool {
+        !self
+            .mem_tier
+            .shards()
+            .iter()
+            .all(|shard| shard.load().is_empty())
+    }
+
     /// Materialize the in-memory CDC tier before a scanning delete, the way
     /// [`Self::checkpoint_inlined_data_if_present_for_delete`] materializes the
     /// inline corpus: the deletion-vector sink scans durable tiers only, and it
@@ -66183,6 +66753,7 @@ impl CayenneTableProvider {
                             recorded_statistics: None,
                             partition_values: record.partition_values,
                             sketch_pending: false,
+                            layout: None,
                         });
                     }
                 }
@@ -66676,7 +67247,9 @@ impl CayenneTableProvider {
             || self.pk_deletion_strategy.position_cache().load_full(),
             |captured| Arc::clone(&captured.positions),
         );
+        let shares_listing = Self::shares_snapshot_listing();
         if collect_stats
+            && shares_listing
             && let Some(cached) = self.unexpired_snapshot_listing()
             && cached.statistics_schema == request.file_statistics_schema
             && cached.snapshot_id == request.snapshot_id
@@ -66838,7 +67411,9 @@ impl CayenneTableProvider {
             // A listing of a snapshot still being built is never stored: its
             // placeholder rows would answer every scan of the snapshot once
             // the commit makes it current or protected.
+            // Nor is one a buffered read built ([`Self::shares_snapshot_listing`]).
             if !uncommitted
+                && shares_listing
                 && request
                     .captured_files
                     .is_none_or(|captured| captured.whole_snapshot)
@@ -70301,6 +70876,17 @@ impl TableProvider for CayenneTableProvider {
             && !assigned
                 .iter()
                 .any(|col| metadata.primary_key.iter().any(|pk| pk == col));
+        // Unless the insert leg alone supersedes them, the rows to update are
+        // chosen once to compute their new values and again to delete them; a
+        // condition whose value changes on each call could choose different
+        // rows each time.
+        if !upsert_only
+            && let Some(function) = super::update_exec::first_volatile_function(&filters)
+        {
+            return Err(datafusion_common::DataFusionError::Plan(
+                super::update_exec::volatile_where_message(self.table_name(), &function),
+            ));
+        }
         let exec = Arc::new(super::update_exec::CayenneUpdateExec::new(
             plan,
             self.clone_for_write(),
@@ -70716,13 +71302,15 @@ impl InlinedWritePublish {
         table.run_test_pre_inline_publish_hook().await;
         let statistics_epoch;
         let maintained_aggregate_insert = {
-            let _visibility = table.visibility_lock_arc().lock_owned().await;
-            let _fence = table.lock_listing_fence_write_owned().await;
+            // Through the publish helpers: inside an owner's held fences
+            // ([`Self::run_under_publish_fences`]) they are already held.
+            let _visibility = table.visibility_for_publish().await;
+            let _fence = table.listing_fence_for_publish().await;
             // The fence holds scans back, so search shows the rows no later than SQL.
             super::publication::publish(table.table_name(), self.publication).await;
-            let _view_guard = table.scan_state_lock.write().await;
+            let _view_guard = table.scan_state_for_publish().await;
             statistics_epoch = table.statistics_epoch();
-            table.release_replaced_inlined_entries(&self.awaiting_publish);
+            self.awaiting_publish.release();
             if let Some(commit) = self.commit {
                 // `inlined_row_count` must reflect the actual number of rows
                 // living in the inline memtable — scan paths use it as a
@@ -70925,6 +71513,23 @@ impl Default for PublishOrder {
     }
 }
 
+tokio::task_local! {
+    /// The table whose publish fences the current task's owner holds
+    /// ([`CayenneTableProvider::run_under_publish_fences`]).
+    static PUBLISH_FENCES_HELD: usize;
+}
+
+/// A turn to publish ([`CayenneTableProvider::take_publish_turn`]); ends when
+/// dropped.
+pub(crate) struct OwnerPublishTurn(PublishTurn);
+
+impl OwnerPublishTurn {
+    /// Wait until every earlier turn has ended.
+    pub(crate) async fn wait(&self) {
+        self.0.wait().await;
+    }
+}
+
 impl PublishOrder {
     async fn wait_for_turns_before(&self, turn: u64) {
         let mut ended = self.ended.subscribe();
@@ -70974,6 +71579,7 @@ pub(crate) struct InlinePublishTurn {
 struct PublishTurn {
     order: Arc<PublishOrder>,
     turn: u64,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl PublishTurn {
@@ -70981,6 +71587,7 @@ impl PublishTurn {
         Self {
             order: Arc::clone(order),
             turn: order.next.fetch_add(1, Ordering::AcqRel),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -71008,6 +71615,7 @@ pub(crate) struct HeldPublish {
     scopes: Arc<tokio::sync::watch::Sender<UnpublishedScopes>>,
     scope: u64,
     kind: ParkingMutex<Option<UnpublishedKind>>,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl HeldPublish {
@@ -71074,6 +71682,7 @@ impl UnpublishedKeyDeletes {
 pub(crate) struct UnpublishedKeyDeletesHold {
     holds: Arc<ParkingMutex<UnpublishedKeyDeleteHolds>>,
     id: u64,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl Drop for UnpublishedKeyDeletesHold {
@@ -71088,6 +71697,34 @@ impl Drop for UnpublishedKeyDeletesHold {
 pub(crate) struct HeldInlinedEntries {
     holder: u64,
     ids: Vec<String>,
+    /// Where the entries are held; released from there when this drops, so a
+    /// write dropped before its publish does not keep readers on them.
+    awaiting: Option<Arc<ParkingMutex<AwaitingInlinedEntries>>>,
+    _counted: Option<crate::catalog::CountedHold>,
+}
+
+impl HeldInlinedEntries {
+    /// Stop serving the held entries to readers: the write published them.
+    pub(crate) fn release(&self) {
+        let Some(awaiting) = &self.awaiting else {
+            return;
+        };
+        let mut awaiting = awaiting.lock();
+        for id in &self.ids {
+            if let Some(versions) = awaiting.get_mut(id) {
+                versions.retain(|(holder, _)| *holder != self.holder);
+                if versions.is_empty() {
+                    awaiting.remove(id);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HeldInlinedEntries {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Whose view of the inline tombstones a read builds.
@@ -93401,6 +94038,7 @@ mod tests {
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             })
             .await
             .expect("seed a sentinel manifest row");
@@ -93583,6 +94221,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -93653,6 +94292,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -93859,6 +94499,7 @@ mod tests {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -95197,6 +95838,7 @@ mod tests {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -100826,6 +101468,7 @@ mod tests {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                     .await
                     .expect("re-pin manifest sequence");
@@ -100936,6 +101579,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 })
                 .await
                 .expect("pin low write-range");
@@ -101803,6 +102447,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         let all_rows = vec![
             // current snapshot owns one file...
@@ -101856,6 +102501,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         for row in [
             mk("snapA", "a0.vortex"),
