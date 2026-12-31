@@ -110,12 +110,14 @@ steps:
   - query: SELECT id FROM c WHERE id >= 5 ORDER BY id
     expect: { rows: [['5'], ['6']] }
 
-  # retention_sql: id 2 is not kept once the pass each load schedules has run;
+  # retention_sql: a pass that each load queues in the background deletes id 2;
   # id 3 was never loaded.
+  - query: SELECT id FROM a WHERE id <= 2
+    expect: { rows: [['1']] }
+    eventually: 30s
   - query: SELECT id FROM a WHERE id = 2
     expect-empty: true
     expect: { rows: [] }
-    eventually: 30s
   - query: SELECT id FROM a WHERE id = 3
     expect: { rows: [['3']] }
   - query: SELECT id FROM a WHERE id = 1
