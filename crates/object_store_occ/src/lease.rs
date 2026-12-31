@@ -296,6 +296,9 @@ pub enum Plan {
         /// Where `holder` is reached, as its lease names it: `None` for a
         /// lease handed to an instance that has not taken it over yet.
         holder_endpoint: Option<String>,
+        /// Whether the lease was handed to `holder`, which has not taken it
+        /// over yet.
+        handed_over: bool,
         lease_duration: Duration,
     },
 }
@@ -404,6 +407,7 @@ pub fn plan_as(
                 Some(_) => None,
                 None => record.and_then(|record| record.holder_endpoint.clone()),
             },
+            handed_over: handed_to.is_some(),
             lease_duration,
         }
     }
@@ -419,6 +423,8 @@ pub enum Role {
         holder: Option<String>,
         /// Where `holder` is reached; see [`Plan::Standby`].
         holder_endpoint: Option<String>,
+        /// See [`Plan::Standby`].
+        handed_over: bool,
         lease_duration: Duration,
     },
     /// The store cannot write conditionally, so no lease can be held.
@@ -724,11 +730,13 @@ impl Lease {
                 Plan::Standby {
                     holder,
                     holder_endpoint,
+                    handed_over,
                     lease_duration,
                 } => {
                     return Ok(Attempt::Done(Role::Standby {
                         holder,
                         holder_endpoint,
+                        handed_over,
                         lease_duration,
                     }));
                 }
@@ -811,6 +819,7 @@ impl Lease {
             Err(RetryOnConflictError::ConflictsExhausted { .. }) => Ok(Role::Standby {
                 holder: None,
                 holder_endpoint: None,
+                handed_over: false,
                 lease_duration: self.duration,
             }),
             Err(RetryOnConflictError::Failed(err)) => Err(err),
@@ -1263,6 +1272,7 @@ mod tests {
             Plan::Standby {
                 holder: Some("a".to_string()),
                 holder_endpoint: None,
+                handed_over: false,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1301,6 +1311,7 @@ mod tests {
             Plan::Standby {
                 holder: Some("a".to_string()),
                 holder_endpoint: None,
+                handed_over: false,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1313,6 +1324,7 @@ mod tests {
             Plan::Standby {
                 holder: Some("b".to_string()),
                 holder_endpoint: None,
+                handed_over: true,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1321,6 +1333,7 @@ mod tests {
             Plan::Standby {
                 holder: Some("a".to_string()),
                 holder_endpoint: None,
+                handed_over: false,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1380,6 +1393,7 @@ mod tests {
             Plan::Standby {
                 holder: Some("b".to_string()),
                 holder_endpoint: None,
+                handed_over: false,
                 lease_duration: Duration::from_mins(2),
             }
         );
@@ -1450,6 +1464,7 @@ mod tests {
             Plan::Standby {
                 holder: None,
                 holder_endpoint: None,
+                handed_over: false,
                 lease_duration: duration,
             }
         );
@@ -1497,6 +1512,7 @@ mod tests {
                 Plan::Standby {
                     holder: Some("b".to_string()),
                     holder_endpoint: None,
+                    handed_over: true,
                     lease_duration: Duration::from_secs(30),
                 },
                 "{other}"
@@ -1606,6 +1622,7 @@ mod tests {
             Role::Standby {
                 holder: Some("a".to_string()),
                 holder_endpoint: Some("http://10.0.0.5:50051".to_string()),
+                handed_over: false,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1628,6 +1645,7 @@ mod tests {
             Role::Standby {
                 holder: Some("b".to_string()),
                 holder_endpoint: None,
+                handed_over: true,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1661,6 +1679,7 @@ mod tests {
             Plan::Standby {
                 holder: Some("b".to_string()),
                 holder_endpoint: None,
+                handed_over: true,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1678,6 +1697,7 @@ mod tests {
             Plan::Standby {
                 holder: Some("a".to_string()),
                 holder_endpoint: Some("http://a:50051".to_string()),
+                handed_over: false,
                 lease_duration: Duration::from_secs(30),
             }
         );
@@ -1755,6 +1775,7 @@ mod tests {
             Role::Standby {
                 holder: Some("a".to_string()),
                 holder_endpoint: None,
+                handed_over: false,
                 lease_duration: Duration::from_secs(30),
             }
         );

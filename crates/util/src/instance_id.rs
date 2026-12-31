@@ -70,8 +70,9 @@ pub fn instance_endpoint() -> Option<&'static str> {
 }
 
 /// Where each other instance sharing state with this one is reached, by
-/// instance ID, as the writer leases they hold name it.
-static ENDPOINTS: LazyLock<parking_lot::RwLock<HashMap<String, Arc<str>>>> =
+/// instance ID, as the writer leases they hold name it: `None` when the lease
+/// names no address.
+static ENDPOINTS: LazyLock<parking_lot::RwLock<HashMap<String, Option<Arc<str>>>>> =
     LazyLock::new(Default::default);
 
 /// Record that instance `id` is reached at `endpoint`, as a lease it holds
@@ -81,17 +82,32 @@ pub fn record_instance_endpoint(id: &str, endpoint: &str) {
     if ENDPOINTS
         .read()
         .get(id)
-        .is_some_and(|known| &**known == endpoint)
+        .is_some_and(|known| known.as_deref() == Some(endpoint))
     {
         return;
     }
     ENDPOINTS
         .write()
-        .insert(id.to_string(), Arc::from(endpoint));
+        .insert(id.to_string(), Some(Arc::from(endpoint)));
 }
 
-/// Forget where instance `id` is reached, as a lease it holds names no
-/// endpoint for it.
+/// Record that a lease instance `id` holds names no endpoint for it, replacing
+/// what was recorded for it.
+pub fn record_no_instance_endpoint(id: &str) {
+    if !names_no_endpoint(id) {
+        ENDPOINTS.write().insert(id.to_string(), None);
+    }
+}
+
+/// Whether the last lease instance `id` was seen holding names no endpoint for
+/// it. `false` while none was seen, as for an instance a lease was handed to
+/// that has not taken it yet.
+#[must_use]
+pub fn names_no_endpoint(id: &str) -> bool {
+    matches!(ENDPOINTS.read().get(id), Some(None))
+}
+
+/// Forget where instance `id` is reached, until a lease it holds names it.
 pub fn forget_instance_endpoint(id: &str) {
     if ENDPOINTS.read().contains_key(id) {
         ENDPOINTS.write().remove(id);
@@ -105,7 +121,7 @@ pub fn endpoint_of(id: &str) -> Option<Arc<str>> {
     if id == instance_id() {
         return instance_endpoint().map(Arc::from);
     }
-    ENDPOINTS.read().get(id).cloned()
+    ENDPOINTS.read().get(id).cloned().flatten()
 }
 
 static PROCESS_ID: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::now_v7);

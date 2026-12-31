@@ -1,0 +1,118 @@
+name: object-native-otlp-keyed-balance
+duration: 45s
+tags: []
+description: >
+  Two instances of object-native-otlp-keyed, neither of which ends. A writes
+  both datasets until B, which writes none, asks it for one of them, 30 s after
+  B started, and A hands the logs over. Until B takes them over, no lease says
+  where B is reached. The exports A takes meanwhile wait for B, none is refused,
+  and each record is stored once.
+
+sources:
+  lake: { kind: rustfs }
+
+variants:
+  a: { env: { SPICED_LOG: 'info,runtime::staged_ingest=debug' } }
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-otlp-keyed-balance
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: (timestamp, body)
+    - from: otlp:metrics
+      name: otel_metrics
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        primary_key: (time_unix_nano, series_hash)
+
+defaults:
+  # `PublisherService` without mTLS, for a test, on a loopback internal port
+  # of each instance's own.
+  spiced-args: [--allow-insecure-connections, --node-bind-address, '127.0.0.1:${instance.port}']
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  # A starts first and its first exports open both datasets, so A writes them.
+  - start: {}
+    only: a
+  - background: { id: first, otlp-logs: { exports: 1, records: 10 } }
+    only: a
+  - stop-background: first
+    only: a
+  - background: { id: first, otlp-metrics: { exports: 1, points: 5 } }
+    only: a
+  - stop-background: first
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT (SELECT count(*) FROM otel_logs) AS logs, (SELECT count(*) FROM otel_metrics) AS points
+    expect: { rows: [['10', '5']] }
+    eventually: 60s
+    only: b
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+  - assert-status: { dataset: otel_metrics, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+
+  # A names B as soon as it hands the logs over, before B takes them.
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.b.id}' } }
+    eventually: 60s
+    only: a
+  - background: { id: logs, otlp-logs: { exports: 20, records: 10 }, concurrency: 2 }
+  - background: { id: points, otlp-metrics: { exports: 20, points: 10 }, concurrency: 2 }
+  - stop-background: logs
+  # An export waited, for a writer whose address was not known yet.
+  - assert-log:
+      contains: "Rows for dataset 'otel_logs' wait for the instance that takes over writing it. Cause: instance '[^']+' is taking writing it over"
+    only: a
+  - stop-background: points
+  - query: >
+      SELECT split_part(body, '/', 1) AS instance, split_part(body, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT body) AS distinct_bodies
+      FROM otel_logs GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '10', '10']
+        - ['a', 'logs', '200', '200']
+        - ['b', 'logs', '200', '200']
+    eventually: 30s
+  - query: >
+      SELECT split_part(metric_name, '/', 1) AS instance, split_part(metric_name, '/', 2) AS load, count(*) AS n,
+        count(DISTINCT metric_name || '/' || CAST(attributes AS VARCHAR)) AS distinct_points
+      FROM otel_metrics GROUP BY 1, 2 ORDER BY 1, 2
+    expect:
+      rows:
+        - ['a', 'first', '5', '5']
+        - ['a', 'points', '200', '200']
+        - ['b', 'points', '200', '200']
+    eventually: 30s
+  - assert-status: { dataset: otel_logs, fields: { writer: '${instances.b.id}' } }
+    eventually: 30s
+  - assert-status: { dataset: otel_metrics, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s

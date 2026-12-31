@@ -407,6 +407,11 @@ impl Domain {
                 settled => {
                     crate::catalog::forget_scope_changes(&changed, ids);
                     settled?;
+                    // They committed, even if the log accepts no change now:
+                    // handing writing over commits what is buffered first.
+                    if !ids.is_empty() {
+                        return Ok(());
+                    }
                     return inner.flush_settled(table);
                 }
             };

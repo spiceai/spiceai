@@ -5095,6 +5095,71 @@ mod tests {
             .expect("the second write commits");
     }
 
+    /// A hand-over commits the changes buffered before it. A write waiting for
+    /// one of them to commit is told it did, though its instance no longer
+    /// writes the log: told otherwise, its caller would store the rows again.
+    #[tokio::test]
+    async fn a_write_a_hand_over_committed_is_acknowledged() {
+        use crate::catalog::MetadataCatalog;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let units = units(&store, "writer");
+        let writer = Arc::new(
+            Domain::create_with_config(
+                Arc::clone(&store),
+                prefix,
+                leased_config("writer"),
+                false,
+                None,
+                "orders",
+                Some(&units),
+            )
+            .await
+            .expect("create writer"),
+        );
+        writer.join_unit().await;
+        let write = {
+            let writer = Arc::clone(&writer);
+            tokio::spawn(crate::catalog::with_deferred_commits(async move {
+                writer.set_sidecar_value(KEY, Some(b"1".to_vec())).await?;
+                MetadataCatalog::commit_pending_for_joining(
+                    writer.as_ref(),
+                    "orders",
+                    std::time::Duration::from_mins(1),
+                )
+                .await
+            }))
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !writer.test_joining().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the write waits for its change to commit");
+        assert!(
+            writer
+                .hand_over(super::Handoff::Transfer(Some("replica")))
+                .await
+        );
+        let acknowledged = write.await.expect("the write runs");
+        assert_eq!(
+            value(&writer.read().await.expect("read the committed state")),
+            Some(b"1".to_vec()),
+            "the hand-over committed the change"
+        );
+        acknowledged.expect("a committed write is acknowledged");
+        let refused = writer
+            .set_sidecar_value(KEY, Some(b"2".to_vec()))
+            .await
+            .expect_err("a replica accepts no change");
+        assert_eq!(
+            refused.to_string(),
+            "Invalid operation: Dataset 'orders' (cayenne) is written by another Spice instance; this instance serves its queries from the saved state and accepts no change."
+        );
+    }
+
     /// The two instances' write units, kept alive while the test runs: a unit
     /// whose instance shut down takes nothing over.
     struct Instances {
