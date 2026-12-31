@@ -6,12 +6,12 @@ description: >
   A refresh adds a created table and schema, removes dropped ones, rebuilds a table created
   again with another column, and registers a table once Snowflake lets Spice read its
   columns. While Snowflake refuses the listing, the catalog keeps its tables, still
-  answers, and says why in the log; it refreshes again afterwards. A second catalog on the same account and user, whose
-  database has a schema and a table of the same names, keeps its own rows throughout.
-  The server stands in for Snowflake behind an HTTPS proxy and runs the SQL that Spice
-  sends in DuckDB, so what it lists is what its databases hold. `spiced` trusts its
-  certificate through `SSL_CERT_FILE`, which macOS does not read, so run this script on
-  Linux.
+  answers, and says why in the log; it refreshes again afterwards. A second catalog on the
+  same account and user, whose database has a schema and a table of the same names, keeps
+  its own rows throughout. The server stands in for Snowflake behind an HTTPS proxy and
+  runs the SQL that Spice sends in DuckDB, so what it lists is what its databases hold.
+  `spiced` trusts its certificate through `SSL_CERT_FILE`, which macOS does not read, so
+  run this script on Linux.
 
 sources:
   # Each instance logs in as a user of its own, NS, with databases of its own. The server runs the
@@ -110,10 +110,10 @@ sources:
             return result(answer.columns, len(rows), arrow=base64.b64encode(out.getvalue()).decode())
 
         def show_columns(db, user, database, schema, table):
-            if os.path.exists(f'/tmp/{user}.denied') and f'{schema}.{table}' in open(f'/tmp/{user}.denied').read().splitlines():
-                return refused('002003', f"SQL compilation error: Table '{schema}.{table}' does not exist or not authorized.")
             rows = db.execute("SELECT column_name, data_type, numeric_precision, numeric_scale FROM information_schema.columns "
                               "WHERE (table_catalog, table_schema, table_name) = (?, ?, ?) ORDER BY ordinal_position", [database, schema, table]).fetchall()
+            denied = os.path.exists(f'/tmp/{user}.denied') and f'{schema}.{table}' in open(f'/tmp/{user}.denied').read().splitlines()
+            if denied or not rows: return refused('002003', f"SQL compilation error: Table '{schema}.{table}' does not exist or not authorized.")
             def described(type, precision, scale):
                 if type == 'VARCHAR': return {'type': 'TEXT', 'length': 16777216, 'byteLength': 16777216, 'nullable': True, 'fixed': False}
                 return {'type': 'FIXED', 'precision': 38 if type == 'BIGINT' else precision, 'scale': scale, 'nullable': True}
@@ -220,7 +220,7 @@ steps:
     expect: { rows: &eu-rows [['100', eu]] }
   # Both catalogs in one query, each table from its own database.
   - query: &both >
-      SELECT 'shop' AS db, count(*) AS n, max("ID") AS last FROM shop."SALES"."ORDERS"
+      SELECT 'shop' AS db, count(*) AS n, max("ID") AS max_id FROM shop."SALES"."ORDERS"
       UNION ALL SELECT 'eu', count(*), max("ID") FROM eu."SALES"."ORDERS"
     expect: { rows: [[shop, '3', '3'], [eu, '1', '100']] }
 
