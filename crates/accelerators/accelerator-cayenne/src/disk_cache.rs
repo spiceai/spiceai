@@ -46,6 +46,23 @@ const CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM: &str = "cayenne_warm_tier_blo
 /// allocatable storage. The Helm chart sets it only when the limit is set.
 const EPHEMERAL_STORAGE_LIMIT_ENV: &str = "SPICE_EPHEMERAL_STORAGE_LIMIT_BYTES";
 
+fn warm_tier_params_with_test_env(params: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut effective = params.clone();
+    for (param, variable) in [
+        (CAYENNE_WARM_TIER_MB_PARAM, "SPICED_TEST_WARM_TIER_MB"),
+        (CAYENNE_WARM_TIER_PATH_PARAM, "SPICED_TEST_WARM_TIER_PATH"),
+    ] {
+        if !params.contains_key(param)
+            && let Ok(value) = std::env::var(variable)
+            && !value.is_empty()
+        {
+            tracing::info!(target: "runtime::builder", "The Cayenne warm tier uses '{value}' from `{variable}` for `runtime.params.{param}`.");
+            effective.insert(param.to_owned(), value);
+        }
+    }
+    effective
+}
+
 /// Decides on the warm tier from the runtime's settings and this process's
 /// data directory, working directory, memory, container signals and declared
 /// storage limit, and registers that decision with Cayenne.
@@ -58,7 +75,7 @@ pub(crate) fn install(
     let storage_limit =
         parse_ephemeral_storage_limit(raw.as_ref().map(|raw| raw.to_string_lossy()).as_deref());
     let decision = disk_cache_decision(
-        params,
+        &warm_tier_params_with_test_env(params),
         state,
         cluster_role,
         std::path::Path::new(&data_accelerator_api::spice_data_base_path()),
