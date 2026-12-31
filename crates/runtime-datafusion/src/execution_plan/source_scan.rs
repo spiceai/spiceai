@@ -32,21 +32,20 @@ use super::wrap_with_filter;
 /// rows here, and the limit after them. Columns are matched by name: `refresh_sql` can select a
 /// subset of the source's columns, in another order.
 ///
+/// `table_schema` is the accelerated table's, whose types the filters are written for, and
+/// `output_schema` its projection that the caller reads.
+///
 /// # Errors
 ///
-/// Returns an error if the source lacks a column of `output_schema`, or cannot be scanned.
+/// Returns an error if the source lacks a column the scan needs, or cannot be scanned.
 pub async fn scan_source(
     source: &dyn TableProvider,
     state: &dyn Session,
     filters: &[Expr],
     limit: Option<usize>,
+    table_schema: &Schema,
     output_schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let source_schema = source.schema();
-    for field in output_schema.fields() {
-        source_schema.index_of(field.name())?;
-    }
-
     let mut pushed = Vec::with_capacity(filters.len());
     let mut residual = Vec::new();
     for (filter, support) in filters.iter().zip(filter_support(source, filters)?) {
@@ -58,16 +57,41 @@ pub async fn scan_source(
         }
     }
 
-    let projection = source_projection(&source_schema, &output_schema, &residual);
+    let mut fields = output_schema.fields().to_vec();
+    for column in residual.iter().flat_map(Expr::column_refs) {
+        if !fields.iter().any(|field| *field.name() == column.name) {
+            let index = table_schema.index_of(&column.name)?;
+            fields.push(Arc::clone(&table_schema.fields()[index]));
+        }
+    }
+    let source_schema = source.schema();
+    let projection = fields
+        .iter()
+        .map(|field| {
+            source_schema.index_of(field.name()).map_err(|_| {
+                DataFusionError::Plan(format!("The source has no column '{}'", field.name()))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let read_schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        output_schema.metadata().clone(),
+    ));
+
     let limit_in_source = limit.filter(|_| residual.is_empty());
     let plan = source
         .scan(state, Some(&projection), &pushed, limit_in_source)
         .await?;
-    let plan = wrap_with_filter(plan, state, &residual)?;
-    if plan.schema().fields() == output_schema.fields() {
-        return Ok(plan);
+    let plan = wrap_with_filter(cast_to(plan, read_schema), state, &residual)?;
+    Ok(cast_to(plan, output_schema))
+}
+
+fn cast_to(plan: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
+    if plan.schema().fields() == schema.fields() {
+        plan
+    } else {
+        Arc::new(SchemaCastScanExec::new(plan, schema))
     }
-    Ok(Arc::new(SchemaCastScanExec::new(plan, output_schema)))
 }
 
 /// What `source` answers for each of `filters`, in their order.
@@ -86,40 +110,6 @@ pub(super) fn filter_support(
     Ok(support)
 }
 
-/// The source columns a scan reads, as indices into `source_schema`.
-///
-/// A projection handed to the accelerated table indexes the accelerated
-/// schema. When `refresh_sql` selects a subset of the source's columns
-/// (`SELECT id, status` over `(id, city, status)`), index 1 names `status` in
-/// the accelerated schema but `city` in the source's, so reusing the indices
-/// reads the wrong source column. Each column is resolved by name instead:
-/// every column of `output_schema` (the accelerated scan's projected output)
-/// and every column a residual filter references, in that order, each once. A
-/// name the source lacks is left out.
-pub(super) fn source_projection(
-    source_schema: &Schema,
-    output_schema: &Schema,
-    filters: &[Expr],
-) -> Vec<usize> {
-    let output_columns = output_schema
-        .fields()
-        .iter()
-        .map(|field| field.name().as_str());
-    let filter_columns = filters
-        .iter()
-        .flat_map(Expr::column_refs)
-        .map(|column| column.name.as_str());
-    let mut projection = Vec::new();
-    for name in output_columns.chain(filter_columns) {
-        if let Ok(index) = source_schema.index_of(name)
-            && !projection.contains(&index)
-        {
-            projection.push(index);
-        }
-    }
-    projection
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +118,7 @@ mod tests {
     use arrow::util::pretty::pretty_format_batches;
     use async_trait::async_trait;
     use datafusion::catalog::MemTable;
+    use datafusion::common::ScalarValue;
     use datafusion::datasource::TableType;
     use datafusion::prelude::{SessionContext, col, lit};
     use parking_lot::Mutex;
@@ -197,8 +188,13 @@ mod tests {
 
     async fn rows(source: &Source, filters: &[Expr], limit: Option<usize>) -> String {
         let ctx = SessionContext::new();
-        let output = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let plan = scan_source(source, &ctx.state(), filters, limit, output)
+        // The accelerator holds text as another type than the source.
+        let table = Schema::new(vec![
+            Field::new("status", DataType::Utf8View, true),
+            Field::new("id", DataType::Int64, false),
+        ]);
+        let output = Arc::new(table.project(&[1]).expect("id is there"));
+        let plan = scan_source(source, &ctx.state(), filters, limit, &table, output)
             .await
             .expect("scan plans");
         let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
@@ -209,13 +205,17 @@ mod tests {
             .to_string()
     }
 
+    fn text(value: &str) -> Expr {
+        lit(ScalarValue::Utf8View(Some(value.to_string())))
+    }
+
     const OPEN: &str = "+----+\n| id |\n+----+\n| 3  |\n+----+";
 
     #[tokio::test]
     async fn a_refused_filter_is_applied_here_and_before_the_limit() {
         let source = source(TableProviderFilterPushDown::Unsupported);
         assert_eq!(
-            rows(&source, &[col("status").eq(lit("open"))], Some(1)).await,
+            rows(&source, &[col("status").eq(text("open"))], Some(1)).await,
             OPEN
         );
         assert_eq!(*source.handed.lock(), [(vec![], None)]);
@@ -224,7 +224,7 @@ mod tests {
     #[tokio::test]
     async fn an_inexact_filter_is_handed_over_and_applied_again() {
         let source = source(TableProviderFilterPushDown::Inexact);
-        let filter = col("status").eq(lit("open"));
+        let filter = col("status").eq(text("open"));
         assert_eq!(
             rows(&source, std::slice::from_ref(&filter), Some(1)).await,
             OPEN
@@ -235,7 +235,7 @@ mod tests {
     #[tokio::test]
     async fn an_exact_filter_and_the_limit_are_left_to_the_source() {
         let source = source(TableProviderFilterPushDown::Exact);
-        let filter = col("status").eq(lit("open"));
+        let filter = col("status").eq(text("open"));
         rows(&source, std::slice::from_ref(&filter), Some(1)).await;
         assert_eq!(*source.handed.lock(), [(vec![filter.to_string()], Some(1))]);
     }
@@ -243,11 +243,12 @@ mod tests {
     #[tokio::test]
     async fn a_column_the_source_lacks_is_an_error() {
         let source = source(TableProviderFilterPushDown::Exact);
-        let output = Arc::new(Schema::new(vec![Field::new("town", DataType::Utf8, true)]));
-        let error = scan_source(&source, &SessionContext::new().state(), &[], None, output)
+        let table = Arc::new(Schema::new(vec![Field::new("town", DataType::Utf8, true)]));
+        let state = SessionContext::new().state();
+        let error = scan_source(&source, &state, &[], None, &table, Arc::clone(&table))
             .await
             .expect_err("town is not in the source");
-        assert!(error.to_string().contains("town"), "{error}");
+        assert!(error.to_string().contains("no column 'town'"), "{error}");
         assert!(source.handed.lock().is_empty());
     }
 }

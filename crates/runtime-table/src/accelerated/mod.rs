@@ -2953,6 +2953,7 @@ impl AcceleratedTable {
                     state,
                     filters,
                     limit,
+                    &self.schema(),
                     self.scan_output_schema(projection),
                 )
                 .await;
@@ -2972,6 +2973,7 @@ impl AcceleratedTable {
                     state,
                     filters,
                     limit,
+                    &self.schema(),
                     self.scan_output_schema(projection),
                 )
                 .await;
