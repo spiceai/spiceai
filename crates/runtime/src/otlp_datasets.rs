@@ -1234,7 +1234,9 @@ impl SignalStore {
     ///
     /// # Errors
     ///
-    /// `UNAVAILABLE`, which exporters retry, when a dataset did not store the export.
+    /// `UNAVAILABLE`, which exporters retry, when a dataset did not store the export, and
+    /// `UNIMPLEMENTED`, which they do not, when this node cannot write a dataset at all (a
+    /// cluster scheduler, which holds no acceleration data).
     pub(crate) async fn store(
         &self,
         targets: &[StoreTarget],
@@ -1321,15 +1323,36 @@ impl SignalStore {
                         self.signal,
                     )
                     .await
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| {
+                        let refusal =
+                            crate::datafusion::scheduler_refusal_reason(&e).map(str::to_string);
+                        (e.to_string(), refusal)
+                    }),
                 None => self
                     .datafusion
                     .write_data(table, target.schema(), projected, UpdateType::Append)
                     .await
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| {
+                        let refusal =
+                            crate::datafusion::scheduler_write_refusal(&e).map(str::to_string);
+                        (e.to_string(), refusal)
+                    }),
             };
-            if let Err(e) = written {
+            if let Err((e, refusal)) = written {
                 let dataset = table.to_quoted_string();
+                // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
+                if let Some(reason) = refusal {
+                    warn_once!(
+                        self.once_tracer,
+                        "{}",
+                        format!(
+                            "OpenTelemetry {name} dataset '{dataset}' cannot store exports: {reason}"
+                        )
+                    );
+                    return Err(Status::unimplemented(format!(
+                        "The OpenTelemetry {name} dataset '{dataset}' cannot store this export: {reason}"
+                    )));
+                }
                 tracing::warn!(
                     "Failed to write OpenTelemetry {name} to dataset '{dataset}', so the export was refused and the exporter will retry it. Cause: {e}"
                 );

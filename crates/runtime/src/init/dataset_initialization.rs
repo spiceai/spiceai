@@ -935,6 +935,8 @@ pub(super) mod tests {
         remaining_init_failures: AtomicUsize,
         init_calls: AtomicUsize,
         takeover: Option<Arc<Takeover>>,
+        /// Given instead of the engine's own once set.
+        pub(in crate::init) role: parking_lot::Mutex<Option<data_accelerator_api::WriterRole>>,
     }
 
     /// Where a [`Takeover`] comes, relative to the open of the first table.
@@ -1024,6 +1026,7 @@ pub(super) mod tests {
                 remaining_init_failures: AtomicUsize::new(0),
                 init_calls: AtomicUsize::new(0),
                 takeover: None,
+                role: parking_lot::Mutex::default(),
             }
         }
 
@@ -1314,6 +1317,9 @@ pub(super) mod tests {
             &self,
             source: &dyn AccelerationSource,
         ) -> Option<data_accelerator_api::WriterRole> {
+            if let Some(role) = self.role.lock().clone() {
+                return Some(role);
+            }
             if let Some(takeover) = &self.takeover {
                 takeover.reached(TakeoverAt::BeforeRoleIsRead);
             }

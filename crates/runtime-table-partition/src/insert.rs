@@ -350,7 +350,11 @@ impl ExecutionPlan for PartitionerExec {
     }
 }
 
-fn create_physical_expr(
+/// Plan a partition expression with the insert path's execution properties.
+///
+/// # Errors
+/// Returns a planning error if the expression cannot be bound to the schema.
+pub fn create_physical_expr(
     expr: &Expr,
     schema: SchemaRef,
 ) -> Result<Arc<dyn PhysicalExpr>, DataFusionError> {
