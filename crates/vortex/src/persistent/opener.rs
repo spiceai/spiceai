@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Weak;
 
 use arrow_schema::Field;
@@ -37,6 +38,9 @@ use futures::TryStreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
 use object_store::path::Path;
+use opentelemetry::KeyValue;
+use opentelemetry::global;
+use opentelemetry::metrics::Counter;
 use tracing::Instrument;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
@@ -153,6 +157,42 @@ const POINT_READ_MAX_RANGES: usize = 4;
 /// Most candidate rows a point read serves. A point read evaluates each range in
 /// one piece rather than streaming it in splits, so this bounds what it decodes.
 const POINT_READ_MAX_ROWS: u64 = 16 * key_blocks::BLOCK_ROWS;
+
+fn open_surviving_range() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("SPICED_TEST_OPEN_SURVIVING_RANGE").as_deref() != Ok("0"));
+    #[cfg(test)]
+    if let Some(enabled) = tests::SURVIVING_RANGE.get() {
+        return enabled;
+    }
+    *ENABLED
+}
+
+fn record_open_range(before: u64, kept: u64) {
+    static ROWS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        global::meter("cayenne")
+            .u64_counter("cayenne_open_row_range_rows_total")
+            .with_description("Rows kept in or skipped outside filtered scan ranges at open.")
+            .build()
+    });
+    static OPENS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        let counter = global::meter("cayenne")
+            .u64_counter("cayenne_open_row_range_opens_total")
+            .with_description("Filtered scans with surviving rows by range narrowing outcome.")
+            .build();
+        counter.add(0, &[KeyValue::new("outcome", "narrowed")]);
+        counter.add(0, &[KeyValue::new("outcome", "unchanged")]);
+        counter
+    });
+    ROWS.add(kept, &[KeyValue::new("outcome", "kept")]);
+    ROWS.add(before - kept, &[KeyValue::new("outcome", "skipped")]);
+    let outcome = if kept < before {
+        "narrowed"
+    } else {
+        "unchanged"
+    };
+    OPENS.add(1, &[KeyValue::new("outcome", outcome)]);
+}
 
 impl FileOpener for VortexOpener {
     fn open(&self, mut file: PartitionedFile) -> DFResult<FileOpenFuture> {
@@ -610,7 +650,7 @@ impl FileOpener for VortexOpener {
                 .map_err(|e| exec_datafusion_err!("Failed to create Vortex point read: {e}"))?
             } else {
                 let filter = bound_filter;
-                let (row_range, splits) = if let Some(byte_range) = byte_range {
+                let (mut row_range, splits) = if let Some(byte_range) = byte_range {
                     let splits = natural_split_ranges_for_file(&natural_split_ranges, &file, || {
                         ScanBuilder::new(session.clone(), Arc::clone(&layout_reader))
                             .with_projection(bound_scan_projection.clone())
@@ -645,6 +685,10 @@ impl FileOpener for VortexOpener {
                 // zone map it reads is memoized on the layout reader, which
                 // `layout_readers` shares with every other split of this file, so the
                 // read happens once per file rather than once per split.
+                //
+                // The same proof trims the range to its first and last surviving row:
+                // in a file sorted by the filtered column the matches are one slice,
+                // and the scan would otherwise start a task for every split outside it.
                 if let Some(predicate) = filter.as_ref() {
                     let prune_range = row_range
                         .clone()
@@ -663,6 +707,19 @@ impl FileOpener for VortexOpener {
                     if pruned.all_false() {
                         return Ok(stream::empty().boxed());
                     }
+
+                    let before = prune_range.end - prune_range.start;
+                    let mut kept = before;
+                    if open_surviving_range() && !pruned.all_true()
+                        && let (Some(first), Some(last)) = (pruned.first(), pruned.last())
+                    {
+                        let range = prune_range.start + first as u64..prune_range.start + last as u64 + 1;
+                        if range != prune_range {
+                            kept = range.end - range.start;
+                            row_range = Some(range);
+                        }
+                    }
+                    record_open_range(before, kept);
                 }
 
                 // Built after the filter so we know whether there is one: a filtered scan
@@ -676,7 +733,7 @@ impl FileOpener for VortexOpener {
                     layout_reader
                 };
                 #[cfg(test)]
-                tests::record_scan_built();
+                tests::record_scan_built(row_range.clone());
 
                 let mut scan_builder = ScanBuilder::new(session.clone(), layout_reader);
 
@@ -1429,10 +1486,13 @@ mod tests {
         /// rather than global because tests run in parallel, and each
         /// `#[tokio::test]` polls its opener on its own thread.
         static SCANS_BUILT: Cell<usize> = const { Cell::new(0) };
+        static SCAN_RANGE: Cell<Option<Range<u64>>> = const { Cell::new(None) };
+        pub(super) static SURVIVING_RANGE: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     /// Called from `VortexOpener::open` immediately before a scan is built.
-    pub(super) fn record_scan_built() {
+    pub(super) fn record_scan_built(range: Option<Range<u64>>) {
+        SCAN_RANGE.set(range);
         SCANS_BUILT.with(|built| built.set(built.get() + 1));
     }
 
@@ -1750,6 +1810,109 @@ mod tests {
 
         Ok(())
     }
+
+    #[rstest]
+    #[case::middle(false, false)]
+    #[case::selection_and_limit(false, true)]
+    #[case::both_ends(true, false)]
+    #[tokio::test]
+    async fn surviving_range_preserves_matching_rows(
+        #[case] both_ends: bool,
+        #[case] limited: bool,
+    ) -> anyhow::Result<()> {
+        use datafusion::arrow::array::UInt64Array;
+        use datafusion::arrow::datatypes::UInt64Type;
+
+        // Each key occupies one default zone. Row IDs distinguish matches within a key.
+        const ZONE: u64 = 8192;
+        const ROWS: u64 = 16 * ZONE;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "surviving-range.vortex";
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("KeyId", DataType::UInt64, false),
+            Field::new("RowId", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt64Array::from_iter_values((0..ROWS).map(|id| id / ZONE))),
+                Arc::new(UInt64Array::from_iter_values(0..ROWS)),
+            ],
+        )?;
+        let size = write_arrow_to_vortex(Arc::clone(&store), path, batch).await?;
+        let predicate = if both_ends {
+            ident("KeyId")
+                .eq(lit(0_u64))
+                .or(ident("KeyId").eq(lit(15_u64)))
+        } else {
+            ident("KeyId").eq(lit(8_u64))
+        };
+        let table = TableSchema::from(Arc::clone(&schema));
+        let filter = logical2physical(&predicate, table.table_schema());
+        let mut opener = make_opener(store, table, Some(filter));
+        opener.has_output_ordering = true;
+        opener.projection = ProjectionExprs::from_indices(&[1], &schema);
+        let mut file = PartitionedFile::new(path, size);
+        let first = 8 * ZONE;
+        if limited {
+            // A nonzero byte split exercises file-relative selections and cached boundaries.
+            file = PartitionedFile::new_with_range(
+                path.to_string(),
+                size,
+                i64::try_from(size / 4)?,
+                i64::try_from(size * 3 / 4)?,
+            );
+            opener.natural_split_ranges.insert(
+                file.object_meta.location.clone(),
+                Arc::new(NaturalSplits::new(
+                    (0..=16).map(|i| i * ZONE).collect(),
+                    size,
+                )),
+            );
+            file.extensions.insert(
+                VortexAccessPlan::default()
+                    .with_selection(crate::exclude_by_index(&Buffer::from_iter([first]))),
+            );
+            opener.runtime_access_plan_provider = Some(Arc::new(LookupPlanProvider(
+                Selection::ExcludeRoaring([first + 2].into_iter().collect()),
+            )));
+            opener.limit = Some(3);
+        }
+
+        let expected: Vec<_> = if limited {
+            vec![first + 1, first + 3, first + 4]
+        } else if both_ends {
+            (0..ZONE).chain(ROWS - ZONE..ROWS).collect()
+        } else {
+            (first..first + ZONE).collect()
+        };
+        for enabled in [false, true] {
+            SURVIVING_RANGE.set(Some(enabled));
+            take_scans_built();
+            let batches = opener
+                .open(file.clone())?
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            SURVIVING_RANGE.set(None);
+            assert_eq!(take_scans_built(), 1);
+            let range = if enabled && !both_ends {
+                Some(first..first + ZONE)
+            } else if limited {
+                Some(4 * ZONE..12 * ZONE)
+            } else {
+                None
+            };
+            assert_eq!(SCAN_RANGE.take(), range, "enabled={enabled}");
+            let mut rows = Vec::new();
+            for batch in batches {
+                rows.extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
+            }
+            assert_eq!(rows, expected, "enabled={enabled}");
+        }
+        Ok(())
+    }
+
     /// Writes `keys` as a nullable `Int64` column `a`, plus a column `p` naming
     /// each row by its position, and returns the file's schema and size.
     async fn write_keyed(
