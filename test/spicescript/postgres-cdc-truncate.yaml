@@ -105,15 +105,15 @@ steps:
   # Restarts with the source idle: a dataset whose stream has caught up is
   # ready in seconds, without waiting for unrelated writes on the server to
   # move its WAL (#15038).
-  # Without that, the wait lasts until the server's next checkpoint, minutes
-  # away, so the limit can leave room for a slow first connection.
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
-  - restart: { ready-timeout: 60s }
+  # Below `pg_replication_status_interval` (10s): a dataset must not wait for
+  # the next keepalive that is due either.
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
+  - restart: { ready-timeout: 8s }
