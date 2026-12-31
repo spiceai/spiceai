@@ -1,5 +1,5 @@
 name: cdc-search-cache-window
-duration: 59s
+duration: 60s
 description: >
   Once a row changed at the source is readable through SQL, the search results
   cache does not answer `/v1/search` from before the change: for a large
@@ -11,13 +11,13 @@ description: >
   otherwise), so a search asked just after a change has published can still be
   answered from before it. That answer is not kept: the search is a HIT again
   only once no read can be given such a view. The variants run with the default
-  reuse, with a 5 s reuse, where the searches asked in the three seconds after
+  reuse, with a 10 s reuse, where the searches asked in the three seconds after
   the change must all be answered uncached, and with none, where a search asked
   after the change returns the row at once and is a HIT from then on.
 
 variants:
   default-view: {}
-  long-view: { env: { CAYENNE_SCAN_VIEW_FRESHNESS_MS: '5000' } }
+  long-view: { env: { CAYENNE_SCAN_VIEW_FRESHNESS_MS: '10000' } }
   no-view-reuse: { env: { CAYENNE_SCAN_VIEW_FRESHNESS_MS: '0' } }
 
 sources:
@@ -95,7 +95,7 @@ steps:
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
     expect: { status: 200, headers: { search-results-cache-status: MISS } }
     eventually: 60s
-  # With a 5 s reuse, the three seconds from here lie inside the time the table
+  # With a 10 s reuse, the four seconds from here lie inside the time the table
   # can still answer from before the change, most of them after the change has
   # published: every search and every SQL read in them is answered uncached. A
   # HIT here would be an answer kept from before the change.
