@@ -1986,11 +1986,12 @@ impl UnitLease {
                 };
                 // Taken over in part before, when no member's writes were open.
                 let members = self.members();
+                let mut generations = members
+                    .iter()
+                    .map(|member| member.published_writer_generation());
+                let first = generations.next().flatten();
                 let partial = members.iter().all(|member| !member.data_writes.allows())
-                    && !members
-                        .iter()
-                        .map(|member| member.published_writer_generation())
-                        .is_sorted_by(|a, b| a.is_some() && a == b);
+                    && (first.is_none() || generations.any(|generation| generation != first));
                 self.close_writes();
                 self.take_members_over(&mut held, generation, partial).await
             }
@@ -3712,6 +3713,7 @@ mod tests {
         /// a later writer's head, serves that writer's commits too.
         #[tokio::test]
         async fn a_resolved_commit_does_not_hide_a_later_writers_commit() {
+            use super::super::super::ValueChange;
             use super::super::super::group_commit::Flush;
             use object_store_sim::Op;
             use object_store_sim::fault::{Fault, FaultStore};
@@ -3760,6 +3762,10 @@ mod tests {
                 .set_sidecar_value("k1", Some(vec![3]))
                 .await
                 .expect("the later writer commits");
+            later
+                .set_sidecar_value_and_counters("k1", ValueChange::Keep, &[("c".to_string(), 1)])
+                .await
+                .expect("the later writer commits");
             let returned = Arc::new(tokio::sync::Notify::new());
             let resume = Arc::new(tokio::sync::Notify::new());
             *a.inner.after_commit_return.lock() = Some({
@@ -3776,6 +3782,9 @@ mod tests {
             a.set_sidecar_value("k1", Some(vec![1]))
                 .await
                 .expect_err("a value the later writer replaced is not unchanged");
+            a.clear_sidecar_counters("k1", &["c".to_string()])
+                .await
+                .expect_err("a counter the later writer added is not absent");
             let view = a.follow_replica_view(0).await;
             let seen = view.map(|view| {
                 let position = |key: &str| {
@@ -3793,6 +3802,22 @@ mod tests {
                 Ok((Some(vec![3]), Some(vec![2]))),
                 "a query sees every commit acknowledged before it started"
             );
+
+            // The unit's only member serves reads while it is taken over again.
+            faults.arm(Op::Cas, |p| p.as_ref() == "a/head", Fault::Hold);
+            let taking = tokio::spawn({
+                let a = Arc::clone(&a);
+                async move { keep(&a).await }
+            });
+            let write = faults.wait_held(None).await;
+            tokio::time::timeout(std::time::Duration::from_secs(3), a.follow_replica_view(0))
+                .await
+                .expect("a query does not wait for the takeover")
+                .expect("read");
+            faults.deliver(write).await.expect("apply the head write");
+            faults.answer(write).expect("answer the head write");
+            taking.await.expect("the takeover ends");
+            assert!(a.data_writes.allows(), "the unit is taken over again");
         }
 
         /// A member a shared unit's instance opened as a replica (another

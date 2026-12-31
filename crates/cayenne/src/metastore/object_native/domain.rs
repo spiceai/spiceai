@@ -1947,6 +1947,7 @@ impl Domain {
         names: &[String],
     ) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
+        inner.ensure_not_behind()?;
         let actions: Vec<Action> = names
             .iter()
             .filter(|name| {
