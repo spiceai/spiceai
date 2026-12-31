@@ -215,6 +215,87 @@ pub(super) fn add_manifest_actions(
 }
 
 impl Inner {
+    /// A same-record scope owns its buffered change until its caller commits
+    /// or discards it. An unrelated flush must not publish only the first leg
+    /// of that scope's write.
+    pub(super) fn ensure_exclusive_scope_mutation<'a>(
+        buffers: impl IntoIterator<Item = &'a Pending>,
+        dataset: &str,
+    ) -> CatalogResult<()> {
+        let current = crate::catalog::exclusive_write_scope();
+        if buffers.into_iter().any(|buffer| {
+            buffer.exclusive_scope.as_ref().is_some_and(|owner| {
+                current
+                    .as_ref()
+                    .is_none_or(|scope| !Arc::ptr_eq(owner, scope))
+            })
+        }) {
+            return Err(invalid(format!(
+                "Failed to change dataset '{dataset}': another atomic write owns its buffered changes; retry after that write completes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Only the owner after the whole write succeeds may publish its buffer.
+    /// Sharing the receipt with a nested deferred scope does not give that
+    /// scope permission to commit the outer write's first leg.
+    pub(super) fn ensure_exclusive_scope_publication<'a>(
+        buffers: impl IntoIterator<Item = &'a Pending>,
+        dataset: &str,
+    ) -> CatalogResult<()> {
+        if buffers.into_iter().any(|buffer| {
+            buffer
+                .exclusive_scope
+                .as_ref()
+                .is_some_and(|owner| !crate::catalog::scope_may_publish(owner))
+        }) {
+            return Err(invalid(format!(
+                "Failed to commit dataset '{dataset}': an atomic write owns its buffered changes; retry after that write completes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Withdraw a failed same-record write before a reload or later commit
+    /// could carry its delete without its replacement. Other still-buffered
+    /// changes in this log are also refused, since they were applied on top of
+    /// this scope's uncommitted state.
+    pub(super) fn discard_same_record_scope(
+        &mut self,
+        table_id: &str,
+        scope: &Arc<crate::catalog::ScopeChanges>,
+    ) -> CatalogResult<()> {
+        self.ensure_accepting()?;
+        let pending = self.pending.iter().any(|buffer| {
+            buffer.tables.contains(table_id)
+                && buffer
+                    .exclusive_scope
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, scope))
+        });
+        if !pending {
+            return Ok(());
+        }
+        if self.in_flight.is_some() || self.unconfirmed.is_some() {
+            return Err(invalid(format!(
+                "Failed to discard the failed atomic write of dataset '{}': a catalog commit is still being resolved",
+                self.dataset
+            )));
+        }
+        self.go_on_without_unsaved(
+            format!("the atomic write of dataset '{}' failed", self.dataset),
+            false,
+        );
+        if !self.pending.is_empty() || self.stop.is_some() {
+            return Err(invalid(format!(
+                "Failed to discard the failed atomic write of dataset '{}': the catalog must finish recovery first",
+                self.dataset
+            )));
+        }
+        Ok(())
+    }
+
     /// Buffer an applied record with the buffers it shares a table with, or
     /// commit it now outside a deferred scope.
     pub(super) async fn buffer(&mut self, record: Record) -> CatalogResult<()> {
@@ -240,6 +321,9 @@ impl Inner {
             .pending
             .extract_if(.., |buffer| !buffer.tables.is_disjoint(&tables))
             .reduce(|mut older, newer| {
+                if older.exclusive_scope.is_none() {
+                    older.exclusive_scope.clone_from(&newer.exclusive_scope);
+                }
                 older.tables.extend(newer.tables);
                 older.actions.extend(newer.actions);
                 older.ids.extend(newer.ids);
@@ -259,8 +343,12 @@ impl Inner {
                 actions: record.actions,
                 ids: vec![id],
                 scopes: Vec::new(),
+                exclusive_scope: None,
             }
         };
+        if let Some(owner) = crate::catalog::exclusive_write_scope() {
+            merged.exclusive_scope = Some(owner);
+        }
         if let Some(scope) = crate::catalog::scope_changes() {
             merged.add_scope(scope);
         }
@@ -309,6 +397,7 @@ impl Inner {
         }
         self.ensure_accepting()?;
         Self::ensure_scope_kept()?;
+        Self::ensure_exclusive_scope_publication(&self.pending, &self.dataset)?;
         let buffers = std::mem::take(&mut self.pending);
         self.publish_buffers(buffers).await
     }
@@ -552,6 +641,7 @@ impl Inner {
             actions: record.actions,
             ids: Vec::new(),
             scopes: Vec::new(),
+            exclusive_scope: None,
         }])
         .await
     }

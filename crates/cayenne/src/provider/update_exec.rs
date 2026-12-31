@@ -36,6 +36,7 @@ limitations under the License.
 //! freshness signal here: an inline write does not rotate it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -202,18 +203,58 @@ impl ExecutionPlan for CayenneUpdateExec {
             false,
         )]));
 
-        let stream = futures::stream::once(async move {
-            // The delete half writes key tombstones, so on an upserting table it
-            // is ordered after the appends staged before it
-            // (`key_tombstones_wait_for_staged_appends`).
-            let write_guard = Arc::new(if table.key_tombstones_wait_for_staged_appends() {
-                table
-                    .lock_write_after_staged_appends("the delete or update")
-                    .await
-                    .map_err(DataFusionError::from)?
+        let update = async move {
+            let held = table.held_rows();
+            let _update = if let Some(held) = held {
+                Some(held.rows().update_guard().await)
             } else {
-                table.write_lock_arc().lock_owned().await
-            });
+                None
+            };
+            let deadline = tokio::time::Instant::now() + super::table::HELD_ROWS_COMMIT_WAIT;
+            let timeout_error = || {
+                DataFusionError::Execution(format!(
+                    "Failed to update dataset '{}' (cayenne): earlier OpenTelemetry exports did not finish and commit within {} seconds, so no row was updated. Retry the statement; if it fails again, inspect the dataset's commit errors in the log",
+                    table.table_name(),
+                    super::table::HELD_ROWS_COMMIT_WAIT.as_secs()
+                ))
+            };
+            // A WAL append takes one permit through its acknowledgement. All
+            // permits stop new acknowledgements while the rows already held
+            // finish committing, so the source scan and delete share a
+            // committed starting point under the table's write lock.
+            let _acknowledgements = if let Some(held) = held {
+                let permits = held.rows().acknowledgement_permits();
+                Some(
+                    tokio::time::timeout_at(deadline, permits.acquire_many_owned(u32::MAX))
+                        .await
+                        .map_err(|_| timeout_error())?
+                        .map_err(|error| {
+                            DataFusionError::Execution(format!(
+                                "Failed to update dataset '{}' (cayenne): its acknowledgement gate closed: {error}",
+                                table.table_name()
+                            ))
+                        })?,
+                )
+            } else {
+                None
+            };
+            hold_update_for_test("after_gate").await;
+            table
+                .commit_held_rows_first_before(deadline, timeout_error())
+                .await?;
+            // Wait for earlier unpublished appends before the update takes its
+            // write lock. The atomic update must not absorb an inline append
+            // whose own acknowledgement is still waiting for a catalog commit.
+            let write_guard = Arc::new(
+                if table.key_tombstones_wait_for_staged_appends() || table.held_rows().is_some() {
+                    table
+                        .lock_write_after_staged_appends("the delete or update")
+                        .await
+                        .map_err(DataFusionError::from)?
+                } else {
+                    table.write_lock_arc().lock_owned().await
+                },
+            );
             table
                 .ensure_publication_outcome_known()
                 .map_err(DataFusionError::from)?;
@@ -239,6 +280,15 @@ impl ExecutionPlan for CayenneUpdateExec {
                     .await
                 })
                 .await
+        };
+        let stream = futures::stream::once(async move {
+            // A deferred scope's owner commits and publishes its writes. Keep
+            // the UPDATE inside that scope if its caller goes away.
+            if crate::catalog::commits_deferred() {
+                update.await
+            } else {
+                super::finish_when_dropped::run(update).await
+            }
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
@@ -281,24 +331,80 @@ async fn apply_update(
     let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
     let target_schema = provider.schema();
 
-    // A separate delete leg publishes the tombstones in their own commit, so a
-    // reader resolving the snapshot between that commit and the insert sees
-    // the matched rows missing. On an upsert-on-key table the insert leg alone
-    // supersedes each matched row by key in a single commit.
-    if !upsert_only {
-        let delete_plan = provider.delete_from(&session_state, filters).await?;
-        let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
-        let _delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
+    // The acknowledged ingest log may be reclaimed after its rows commit. A
+    // keyless UPDATE must therefore commit both halves in one record: a crash
+    // after a separately committed delete could permanently erase those rows.
+    // An upsert-only UPDATE already replaces each key in one insert commit.
+    let atomic_update = table.held_rows().is_some() && !upsert_only;
+    if atomic_update {
+        // The in-memory CDC tier cannot be rolled back by a catalog record.
+        // Make its earlier rows durable before entering the atomic scope.
+        table.checkpoint_mem_tier_for_delete().await?;
     }
+    let write = async {
+        if !upsert_only {
+            let delete_plan = provider.delete_from(&session_state, filters).await?;
+            let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
+            let _delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
+            hold_update_for_test("after_delete").await;
+        }
 
-    if !rows.is_empty() {
-        let input_exec =
-            MemorySourceConfig::try_new_exec(&[rows], Arc::clone(&target_schema), None)?;
-        let insert_plan = provider
-            .insert_into(&session_state, input_exec, InsertOp::Append)
-            .await?;
-        let insert_stream = execute_stream(insert_plan, context)?;
-        let _insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
+        if !rows.is_empty() {
+            let input_exec =
+                MemorySourceConfig::try_new_exec(&[rows], Arc::clone(&target_schema), None)?;
+            if atomic_update {
+                // The CDC writer carries the task-local same-record scope into
+                // staged appends; the generic insert sink can spawn its publish
+                // outside that scope and commit the insert independently.
+                let input_stream = execute_stream(input_exec, Arc::clone(&context))?;
+                table
+                    .write_cdc_append_stream(input_stream, &context)
+                    .await
+                    .map_err(DataFusionError::from)?
+                    .finish()
+                    .await
+                    .map_err(DataFusionError::from)?;
+            } else {
+                let insert_plan = provider
+                    .insert_into(&session_state, input_exec, InsertOp::Append)
+                    .await?;
+                let insert_stream = execute_stream(insert_plan, Arc::clone(&context))?;
+                let _insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
+            }
+        }
+        Ok::<(), DataFusionError>(())
+    };
+    if atomic_update {
+        if crate::catalog::exclusive_write_scope().is_some() {
+            write.await?;
+        } else if crate::catalog::commits_deferred() {
+            return Err(DataFusionError::Execution(format!(
+                "Failed to update dataset '{}' (cayenne): its acknowledged rows require one atomic commit, but the caller owns a deferred commit without an atomic publication scope",
+                table.table_name()
+            )));
+        } else {
+            let (result, after_commit) =
+                crate::catalog::with_exclusive_same_record_commits(write).await;
+            if let Err(error) = result {
+                after_commit
+                    .discard_pending_for(table.catalog().as_ref(), table.table_id())
+                    .await
+                    .map_err(|discard| {
+                        DataFusionError::Execution(format!(
+                            "Failed to update dataset '{}' (cayenne): the replacement failed ({error}), and its buffered delete could not be discarded: {discard}",
+                            table.table_name()
+                        ))
+                    })?;
+                return Err(error);
+            }
+            after_commit
+                .commit_pending_for(table.catalog().as_ref(), table.table_id())
+                .await
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            after_commit.run().await;
+        }
+    } else {
+        write.await?;
     }
 
     RecordBatch::try_from_iter_with_nullable(vec![(
@@ -307,6 +413,29 @@ async fn apply_update(
         false,
     )])
     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Pause one `UPDATE` phase when an engine scenario requests it.
+async fn hold_update_for_test(point: &str) {
+    if std::env::var("SPICE_TEST_CAYENNE_UPDATE_HOOK").as_deref() != Ok("enabled") {
+        return;
+    }
+    let Ok(value) = std::env::var("SPICE_TEST_CAYENNE_UPDATE_PAUSE") else {
+        return;
+    };
+    let Some((at, millis)) = value.split_once(':') else {
+        return;
+    };
+    if at != point {
+        return;
+    }
+    let Ok(millis) = millis.parse::<u64>() else {
+        return;
+    };
+    tracing::warn!(
+        "Holding UPDATE at {point} for {millis}ms for a test (SPICE_TEST_CAYENNE_UPDATE_PAUSE)"
+    );
+    tokio::time::sleep(Duration::from_millis(millis)).await;
 }
 
 async fn materialize_from_logical(

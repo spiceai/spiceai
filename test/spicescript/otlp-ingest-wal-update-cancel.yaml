@@ -1,0 +1,50 @@
+name: otlp-ingest-wal-update-cancel
+duration: 23s
+description: >
+  A disconnected UPDATE finishes both its delete and replacement after its
+  delete is staged, so an acknowledged log row remains visible and durable.
+sources:
+  disk: { kind: sqlite }
+variants:
+  log:
+    env:
+      SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
+      SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'after_delete:5000'
+  staged:
+    env:
+      SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
+      SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'after_delete:5000'
+    datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: '0' } } } }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-update-cancel
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${instance.dir}/state/' }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - start: {}
+  - background: { id: first, otlp-logs: { exports: 1, records: 1 } }
+  - stop-background: first
+  - query: SELECT body = '${variant.name}/first/1/0' AS exact_body FROM otel_logs
+    expect: { rows: [['true']] }
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/cancel-otlp-update.py '${sources.disk.path}' '${instance.http_port}'"
+  - source-query: { disk: SELECT outcome FROM request_outcome }
+    expect: { rows: [['timeout']] }
+  - assert-log: { contains: 'Holding UPDATE at after_delete for 5000ms for a test' }
+    eventually: 5s
+  - query: SELECT body = '${variant.name}/first/1/0${variant.name}/first/1/0' AS exact_body FROM otel_logs
+    expect: { rows: [['true']] }
+    eventually: 10s
+  - restart: {}
+  - query: SELECT body = '${variant.name}/first/1/0${variant.name}/first/1/0' AS exact_body FROM otel_logs
+    expect: { rows: [['true']] }
+    eventually: 10s

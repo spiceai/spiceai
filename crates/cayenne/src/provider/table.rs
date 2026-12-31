@@ -1699,7 +1699,7 @@ pub(crate) struct CapturedSnapshotFiles {
 
 /// How long a statement that removes rows waits for the rows acknowledged
 /// before it to be committed.
-const HELD_ROWS_COMMIT_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const HELD_ROWS_COMMIT_WAIT: Duration = Duration::from_secs(30);
 
 /// What a statement that removes rows reports when the rows acknowledged
 /// before it were not committed in time.
@@ -48915,17 +48915,29 @@ impl CayenneTableProvider {
     /// Returns an error when they are not committed within
     /// [`HELD_ROWS_COMMIT_WAIT`]: the statement is not run.
     async fn commit_held_rows_first(&self) -> datafusion_common::Result<()> {
+        self.commit_held_rows_first_before(
+            tokio::time::Instant::now() + HELD_ROWS_COMMIT_WAIT,
+            DataFusionError::Execution(held_rows_not_committed_message(
+                &self.table_metadata.table_name,
+                HELD_ROWS_COMMIT_WAIT,
+            )),
+        )
+        .await
+    }
+
+    /// Wait for the acknowledged rows captured at this call, within the
+    /// caller's deadline. The caller supplies the statement's error text.
+    pub(crate) async fn commit_held_rows_first_before(
+        &self,
+        deadline: tokio::time::Instant,
+        timeout_error: DataFusionError,
+    ) -> datafusion_common::Result<()> {
         let Some(held) = self.held_rows() else {
             return Ok(());
         };
-        tokio::time::timeout(HELD_ROWS_COMMIT_WAIT, held.rows().released_what_is_held())
+        tokio::time::timeout_at(deadline, held.rows().released_what_is_held())
             .await
-            .map_err(|_| {
-                DataFusionError::Execution(held_rows_not_committed_message(
-                    &self.table_metadata.table_name,
-                    HELD_ROWS_COMMIT_WAIT,
-                ))
-            })
+            .map_err(|_| timeout_error)
     }
 
     /// Whether queries read rows the dataset's stager acknowledged and the

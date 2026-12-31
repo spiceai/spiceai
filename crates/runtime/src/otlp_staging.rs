@@ -913,7 +913,9 @@ pub(crate) async fn store_export(
             | LogState::Failed { .. }
             | LogState::Attached(_) => {}
         }
-        Status::unavailable(crate::otlp_datasets::not_ready_message(signal, table))
+        Status::unavailable(crate::otlp_datasets::recovery_pending_export_message(
+            signal, table,
+        ))
     };
     // Avoid starting a log lookup while registration still owes replay.
     // A lookup already in flight may attach after replay; its append checks

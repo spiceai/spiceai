@@ -1502,6 +1502,24 @@ impl Inner {
         // record could resolve its source otherwise on replay than here: only
         // a record that publishes first for its tables is carried.
         let tables = self.tables_of(&actions);
+        let changes_all_tables = actions.iter().any(|action| {
+            matches!(
+                action.kind,
+                Some(Kind::CreateTable(_) | Kind::DropTable(_) | Kind::Unconverted(_))
+            )
+        });
+        Self::ensure_exclusive_scope_mutation(
+            self.pending
+                .iter()
+                .filter(|buffer| changes_all_tables || !buffer.tables.is_disjoint(&tables)),
+            &self.dataset,
+        )?;
+        if self.immediate && crate::catalog::exclusive_write_scope().is_some() {
+            return Err(invalid(format!(
+                "Failed to commit dataset '{}': its catalog cannot defer an atomic write",
+                self.dataset
+            )));
+        }
         let carry = self
             .pending
             .iter()

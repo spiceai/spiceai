@@ -35,6 +35,7 @@ use async_trait::async_trait;
 use std::{collections::HashMap, sync::Arc};
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl MetadataCatalog for ObjectNativeCatalog {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -180,6 +181,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).commit_pending_for(table_id).await
+    }
+
+    async fn discard_same_record_scope(
+        &self,
+        table_id: &str,
+        scope: Arc<crate::catalog::ScopeChanges>,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .discard_same_record_scope(table_id, scope)
+            .await
     }
 
     async fn commit_pending_for_joining(

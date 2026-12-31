@@ -43,6 +43,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     DEPTH, DatasetName, FLUSH_BYTES, FLUSH_ROWS, FORM, IN_FLIGHT, LOG_RECHECK, OPEN_ROWS, Outcome,
@@ -116,6 +117,9 @@ pub(super) struct IngestLog {
     held: Arc<dyn HeldRows>,
     pending: parking_lot::Mutex<Pending>,
     changed: Notify,
+    /// Wakes exporters waiting for an UPDATE's acknowledgement gate when
+    /// this log closes, without disturbing their place in the gate's queue.
+    closed: CancellationToken,
     /// Why new exports are refused, while there is a reason.
     refusing: parking_lot::Mutex<Option<String>>,
     /// Set when a file of the log cannot be read: the log takes no export until it is opened
@@ -505,6 +509,7 @@ pub(super) async fn attach(
         df: Arc::downgrade(df),
         held: home.held,
         changed: Notify::new(),
+        closed: CancellationToken::new(),
         refusing: parking_lot::Mutex::new(None),
         unreadable,
         closing: AtomicBool::new(false),
@@ -724,10 +729,31 @@ impl IngestLog {
         if payload.len() > self.log.max_record_bytes() {
             return Ok(Append::Commit(batches));
         }
+        // Wait in the request's future: if the exporter gives up while an
+        // UPDATE holds admission, no detached task may write that export
+        // later. A closing log wakes the wait so it can release its directory.
+        if self.closing.load(Ordering::Acquire) {
+            return Err(StoreError::NotStored(RELEASED.to_string()));
+        }
+        let acknowledgement = tokio::select! {
+            biased;
+            () = self.closed.cancelled() => {
+                return Err(StoreError::NotStored(RELEASED.to_string()));
+            }
+            permit = self.held.acknowledgement_permits().acquire_owned() => {
+                permit.map_err(|error| StoreError::NotStored(format!(
+                    "its acknowledgement gate closed before the export was stored: {error}"
+                )))?
+            }
+        };
+        if let Some(cause) = self.refusing.lock().clone() {
+            return Err(StoreError::NotStored(cause));
+        }
         let log = Arc::clone(self);
         // In a task of its own: an exporter that goes away once its export is on the device
         // must not keep the export from the committer, which takes the records in order.
         let appended = runtime.spawn(async move {
+            let _acknowledgement = acknowledgement;
             let ack = {
                 let mut appends = log.appends.lock();
                 if appends.sealed || log.closing.load(Ordering::Acquire) {
@@ -819,6 +845,7 @@ impl IngestLog {
     /// Stop admission even when the shutdown budget leaves no time to join.
     pub(super) fn start_close(&self) -> tokio::sync::oneshot::Receiver<ingest_wal::Result<()>> {
         self.closing.store(true, Ordering::Release);
+        self.closed.cancel();
         // No new commits will make room. An append waiting for space holds
         // the log and its directory lock until the writer answers it.
         let stopped = self.log.stop();
@@ -1460,8 +1487,20 @@ mod tests {
     }
 
     /// The rows held at each record, in the order they were held.
-    #[derive(Debug, Default)]
-    struct Held(parking_lot::Mutex<Vec<(u64, Vec<i64>)>>);
+    #[derive(Debug)]
+    struct Held(
+        parking_lot::Mutex<Vec<(u64, Vec<i64>)>>,
+        Arc<tokio::sync::Semaphore>,
+    );
+
+    impl Default for Held {
+        fn default() -> Self {
+            Self(
+                parking_lot::Mutex::default(),
+                Arc::new(tokio::sync::Semaphore::new(u32::MAX as usize)),
+            )
+        }
+    }
 
     impl HeldRows for Held {
         fn ensure_writes_allowed(&self) -> Result<(), String> {
@@ -1470,6 +1509,10 @@ mod tests {
 
         fn inspection_error(&self) -> Option<String> {
             None
+        }
+
+        fn acknowledgement_permits(&self) -> Arc<tokio::sync::Semaphore> {
+            Arc::clone(&self.1)
         }
 
         fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
@@ -1505,6 +1548,7 @@ mod tests {
             df: Weak::new(),
             held: Arc::clone(&held) as Arc<dyn HeldRows>,
             changed: Notify::new(),
+            closed: CancellationToken::new(),
             refusing: parking_lot::Mutex::new(None),
             unreadable: None,
             closing: AtomicBool::new(false),
@@ -1534,6 +1578,10 @@ mod tests {
 
         fn inspection_error(&self) -> Option<String> {
             None
+        }
+
+        fn acknowledgement_permits(&self) -> Arc<tokio::sync::Semaphore> {
+            self.rows.acknowledgement_permits()
         }
 
         fn hold(&self, position: u64, rows: Vec<RecordBatch>) {

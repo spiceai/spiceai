@@ -181,6 +181,11 @@ pub trait HeldRows: std::fmt::Debug + Send + Sync {
     /// awaiting its first replay has no inspection error yet.
     fn inspection_error(&self) -> Option<String>;
 
+    /// One permit covers an append through its durable acknowledgement and
+    /// held-row publication. An UPDATE reserves all permits before draining
+    /// acknowledged rows and keeps them until its write completes.
+    fn acknowledgement_permits(&self) -> Arc<tokio::sync::Semaphore>;
+
     /// Holds `rows`, acknowledged at `position` of the log.
     fn hold(&self, position: u64, rows: Vec<RecordBatch>);
 

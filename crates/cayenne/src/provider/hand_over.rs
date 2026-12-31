@@ -584,6 +584,7 @@ impl FencedCatalog {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl MetadataCatalog for FencedCatalog {
     fn as_any(&self) -> &dyn std::any::Any {
         self.inner.as_any()
@@ -613,6 +614,16 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.inner.commit_pending_for(table_id).await
+    }
+
+    async fn discard_same_record_scope(
+        &self,
+        table_id: &str,
+        scope: Arc<crate::catalog::ScopeChanges>,
+    ) -> CatalogResult<()> {
+        // Cleanup must reach the catalog even if this provider was fenced
+        // after it buffered the failed write.
+        self.inner.discard_same_record_scope(table_id, scope).await
     }
 
     async fn commit_pending_for_joining(

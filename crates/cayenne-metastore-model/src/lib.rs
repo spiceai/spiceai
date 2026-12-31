@@ -23,6 +23,7 @@ mod group_commit;
 mod index_runs;
 mod ingest_log;
 mod ingest_log_recovery;
+mod ingest_update;
 mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
@@ -2407,6 +2408,38 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "",
+        },
+        Run {
+            name: "ingest-update-design-1-exhaust",
+            family: "ingest-update",
+            mode: "design",
+            bound: 1,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "ingest-update-split-delete-1-exhaust",
+            family: "ingest-update",
+            mode: "split-delete",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
+        },
+        Run {
+            name: "ingest-update-shared-buffer-1-exhaust",
+            family: "ingest-update",
+            mode: "shared-buffer",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
+        },
+        Run {
+            name: "ingest-update-failed-abort-1-exhaust",
+            family: "ingest-update",
+            mode: "failed-abort",
+            bound: 1,
+            seed: None,
+            failure: "an acknowledged row survives an update and recovery",
         },
         Run {
             name: "ingest-log-miss-live-2-exhaust",
@@ -5536,6 +5569,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             v.visit(ingest_log_recovery::Protocol::new(r.mode, r.bound), r, None)
         }
         "ingest-log" => v.visit(ingest_log::Protocol::new(r.mode, r.bound), r, None),
+        "ingest-update" => v.visit(ingest_update::Protocol::new(r.mode), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
         "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),
         "publisher-conflicts" => {

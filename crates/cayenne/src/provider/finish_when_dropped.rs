@@ -43,13 +43,24 @@ use tokio::runtime::Handle;
 
 tokio::task_local! {
     /// Set once the enclosing [`run`]'s write may commit.
-    static COMMIT_MAY_START: Arc<AtomicBool>;
+    static COMMIT_MAY_START: Arc<CommitSignal>;
+}
+
+struct CommitSignal {
+    started: AtomicBool,
+    parent: Option<Arc<CommitSignal>>,
 }
 
 /// The enclosing [`run`]'s write is about to hand a change to the catalog: it
 /// now finishes whether or not its caller waits. Nothing outside [`run`].
 pub(crate) fn commit_may_start() {
-    let _not_in_run = COMMIT_MAY_START.try_with(|started| started.store(true, Ordering::Relaxed));
+    let _not_in_run = COMMIT_MAY_START.try_with(|signal| {
+        let mut current = Some(Arc::clone(signal));
+        while let Some(signal) = current {
+            signal.started.store(true, Ordering::Relaxed);
+            current = signal.parent.clone();
+        }
+    });
 }
 
 /// Run `write` in the caller's task, and to its end in a task of its own if the
@@ -61,7 +72,10 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let commit_may_start = Arc::new(AtomicBool::new(false));
+    let commit_may_start = Arc::new(CommitSignal {
+        started: AtomicBool::new(false),
+        parent: COMMIT_MAY_START.try_with(Arc::clone).ok(),
+    });
     FinishWhenDropped {
         write: Some(Box::pin(
             COMMIT_MAY_START.scope(Arc::clone(&commit_may_start), write),
@@ -74,7 +88,7 @@ where
 struct FinishWhenDropped<T: Send + 'static> {
     /// `None` once the write has ended.
     write: Option<BoxFuture<'static, T>>,
-    commit_may_start: Arc<AtomicBool>,
+    commit_may_start: Arc<CommitSignal>,
     runtime: Handle,
 }
 
@@ -99,7 +113,7 @@ impl<T: Send + 'static> Future for FinishWhenDropped<T> {
 impl<T: Send + 'static> Drop for FinishWhenDropped<T> {
     fn drop(&mut self) {
         if let Some(write) = self.write.take()
-            && self.commit_may_start.load(Ordering::Relaxed)
+            && self.commit_may_start.started.load(Ordering::Relaxed)
         {
             self.runtime.spawn(write);
         }

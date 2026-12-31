@@ -422,6 +422,10 @@ impl HeldRows for Held {
         self.table.inspection_error()
     }
 
+    fn acknowledgement_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        self.table.rows().acknowledgement_permits()
+    }
+
     fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
         self.table.rows().hold(position, rows);
     }

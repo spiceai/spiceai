@@ -89,6 +89,14 @@ struct State {
 pub struct HeldRows {
     /// One capture per directory even when several scans start together.
     capture: Arc<tokio::sync::Mutex<()>>,
+    /// An UPDATE reserves every permit while it drains acknowledged rows and
+    /// writes its replacement. Each WAL append takes one permit until its
+    /// durable acknowledgement is represented here.
+    acknowledgements: Arc<tokio::sync::Semaphore>,
+    /// Serialize updates before they reserve the acknowledgement permits, so
+    /// one update's write time cannot be reported as an ingest commit timeout
+    /// by another update.
+    updates: Arc<tokio::sync::Mutex<()>>,
     state: parking_lot::RwLock<State>,
     released: tokio::sync::watch::Sender<u64>,
     /// Set once the dataset's stager acknowledges writes at the ingest log.
@@ -104,6 +112,8 @@ impl HeldRows {
     fn new(memory: MemoryReservation) -> Self {
         Self {
             capture: Arc::default(),
+            acknowledgements: Arc::new(tokio::sync::Semaphore::new(u32::MAX as usize)),
+            updates: Arc::default(),
             state: parking_lot::RwLock::new(State::default()),
             released: tokio::sync::watch::Sender::new(0),
             logged: AtomicBool::new(false),
@@ -127,6 +137,19 @@ impl HeldRows {
 
     pub(super) async fn capture_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.capture).lock_owned().await
+    }
+
+    /// The dataset's admission permits, shared by every table opened for its
+    /// ingest log. An update reserves them while it writes its replacement.
+    #[must_use]
+    pub fn acknowledgement_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.acknowledgements)
+    }
+
+    /// Keep other updates outside the timed ingest drain until this update
+    /// has finished its write.
+    pub(crate) async fn update_guard(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.updates).lock_owned().await
     }
 
     /// An in-process writer can deliver groups out of order. Only skip the

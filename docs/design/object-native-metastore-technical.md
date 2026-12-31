@@ -1346,6 +1346,33 @@ held in memory. A paused reader holds no lock needed by the appender.
 A missing segment, unreadable record or ownership change during capture
 fails the read. The replica checks the pinned view against concurrent
 releases before serving rows.
+Updates serialize per dataset before an `UPDATE` reserves the dataset's
+acknowledgement permits and waits
+for the rows already acknowledged at the log to commit. Each append holds
+one permit from before its log write until its acknowledgement is present
+in the held-row set. Ordinary appends run concurrently outside an update;
+exporters wait before admission while the update holds all permits. The
+update then takes the table's write lock for its source scan, delete and
+insert. A keyless update stages its delete and replacement insert in one
+same-record scope and publishes both only after that record commits. A crash
+before the commit leaves the old rows visible; a crash after it recovers the
+replacement. A keyed update that changes no key or partition column uses its
+single upsert commit. Cancellation before a mutation is staged releases its
+permits. Once one is staged, the write finishes after client cancellation and
+keeps the permits and table write lock through the commit and publication.
+Only the update's exclusive scope owner can publish its buffered record;
+a nested deferred scope sharing its change receipts cannot commit the delete
+before the replacement is staged. A failed replacement discards the buffered
+record before a reload can settle it.
+This prevents a new acknowledgement
+from entering the scan after the drain while the corresponding staged commit
+waits for the same write lock. The engine scenario
+`otlp-ingest-wal-update.yaml` checks the exact rows before and after an update
+with a delayed staged commit; `otlp-ingest-wal-update-recovery.yaml` kills the
+writer between delete staging and the replacement, then checks the
+acknowledged row after recovery.
+Model: `ingest-update-design-1-exhaust`, `ingest-update-split-delete-1-exhaust`,
+`ingest-update-shared-buffer-1-exhaust`, `ingest-update-failed-abort-1-exhaust`.
 When the dataset head names an ingest log, every query requires evidence of
 its segment, even if the requested suffix is empty. A writer checks the WAL's
 numbered segment list under the directory lock before replay or admission;

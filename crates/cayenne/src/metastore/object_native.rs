@@ -315,6 +315,9 @@ struct Pending {
     ids: Vec<u64>,
     /// The deferred scopes that buffered these changes, each once.
     scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
+    /// A same-record scope owns publication of this buffer. Other commits
+    /// must not carry its changes before the owner's commit boundary.
+    exclusive_scope: Option<Arc<crate::catalog::ScopeChanges>>,
 }
 
 impl Pending {
