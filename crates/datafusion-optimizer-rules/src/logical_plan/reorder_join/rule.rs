@@ -118,7 +118,7 @@ impl OptimizerRule for ReorderJoinRule {
 
     #[expect(
         clippy::only_used_in_recursion,
-        reason = "OptimizerConfig is forwarded into Union/MaterializedCte children; the join enumerator does not read it"
+        reason = "OptimizerConfig is forwarded into Analyze/Union/MaterializedCte children; the join enumerator does not read it"
     )]
     fn rewrite(
         &self,
@@ -126,6 +126,11 @@ impl OptimizerRule for ReorderJoinRule {
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         let start = std::time::Instant::now();
+
+        // `EXPLAIN ANALYZE` must run the join order that the query gets.
+        if matches!(plan, LogicalPlan::Analyze(_)) {
+            return plan.map_children(|child| self.rewrite(child, config));
+        }
 
         // Multi-input non-join roots (`Union`, `MaterializedCte`, …) are not a
         // single join tree. Recurse into each *small* input so those sides

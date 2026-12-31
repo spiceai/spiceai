@@ -84,6 +84,19 @@ steps:
   - query: 'SELECT * FROM mixed ORDER BY 1'
     oracle-sql: 'SELECT * FROM model ORDER BY 1'
 
+  # A repeated key keeps the last arrival and counts the discarded row.
+  - mark-metrics: before-insert
+  - spice-exec: "INSERT INTO mixed VALUES (5, 500, 'first'), (5, 501, 'last')"
+  - source-exec: { src: "INSERT INTO model VALUES (5, 501, 'last')" }
+  - query: 'SELECT * FROM mixed ORDER BY 1'
+    oracle-sql: 'SELECT * FROM model ORDER BY 1'
+  - wait-metric:
+      name: dataset_acceleration_rows_superseded
+      labels: { dataset: mixed, reason: arrival }
+      increased-by: 1
+      since: before-insert
+      timeout: 10s
+
   - query: 'SELECT "Id", "CreatedAt" IS NULL AS no_time FROM events ORDER BY 1'
     oracle-sql: 'SELECT "Id", "CreatedAt" IS NULL AS no_time FROM events WHERE "CreatedAt" >= now() - interval ''30 days'' OR "CreatedAt" IS NULL ORDER BY 1'
     eventually: 30s
