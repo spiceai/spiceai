@@ -2277,7 +2277,7 @@ mod tests {
     async fn closing_a_log_releases_a_repair_waiting_for_its_readable_prefix() {
         let dir = tempfile::tempdir().expect("ingest log directory");
         let (wal, replayed, unreadable) = open(dir.path(), 0).expect("open ingest log");
-        assert!(replayed.is_empty());
+        assert_eq!(replayed.len(), 0);
         assert!(unreadable.is_none());
         let (log, _held) = ingest_log(wal);
         let log = Arc::new(log);
