@@ -1077,9 +1077,10 @@ mod tests {
     fn a_part_of_another_builds_plan_is_refused() {
         let build = |value| HeaderValue::from_static(value);
         let from = |sender| HeaderMap::from_iter([(BUILD_HEADER, build(sender))]);
-        assert!(from_same_build(&from("2.5.0+a"), &build("2.5.0+a")).is_ok());
-        assert!(from_same_build(&from("2.5.0+b"), &build("2.5.0+a")).is_err());
-        assert!(from_same_build(&HeaderMap::new(), &build("2.5.0+a")).is_err());
+        let runs = |headers| from_same_build(&headers, &build("2.5.0+a")).is_ok();
+        assert!(runs(from("2.5.0+a")));
+        assert!(!runs(from("2.5.0+b")));
+        assert!(!runs(HeaderMap::new()));
     }
 
     fn servers_named(count: usize) -> Servers {
