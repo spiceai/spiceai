@@ -252,10 +252,7 @@ impl RunHeaderCache {
         let sorted = sorted.iter().map(String::as_str).collect::<Vec<_>>();
         // Only filter scans that bypass the block cache. A shared entry must always
         // contain the entire block for later queries with different predicates.
-        let mut matcher = regex
-            .as_deref()
-            .filter(|_| scan)
-            .map(|re| regex_matcher(re));
+        let mut matcher = regex.as_deref().filter(|_| scan).map(regex_matcher);
         let mut blocks = BTreeMap::new();
         for (&page, decoded) in &pages {
             // Sorted terms map to pages in order, so this page's terms are contiguous.

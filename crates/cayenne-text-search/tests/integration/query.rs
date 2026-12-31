@@ -710,6 +710,132 @@ async fn top_hits_include_later_batches_and_preserve_tie_order() {
 mod read_store;
 
 #[tokio::test]
+async fn later_run_error_cancels_stalled_header_read() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let first = upload(&local, "first", build_run(&[("a", &["red"])])).await;
+    let missing = RunObject {
+        path: Path::from("missing"),
+        size_bytes: first.size_bytes,
+    };
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 1,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 3,
+    };
+    let mut store = read_store::ReadStore::new(local, BTreeMap::new());
+    store.stall_first();
+    // No third run can release the first. The missing run must fail the plan immediately.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        plan_matches(
+            &store,
+            &headers(),
+            &[first, missing],
+            &snapshot,
+            &mut analyzer(),
+            &SearchRequest::new("red", "body", usize::MAX),
+            &TextSearchConfig::default(),
+        ),
+    )
+    .await
+    .expect("second read error must not wait for the first");
+    assert!(
+        matches!(result, Err(Error::Read { path, source: object_store::Error::NotFound { .. } }) if path.as_ref() == "missing")
+    );
+    store.resume();
+}
+
+#[tokio::test]
+async fn stalled_run_does_not_block_later_lookups_or_change_ownership() {
+    use futures::TryStreamExt;
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let runs = [
+        upload(&local, "first", build_run(&[("a", &["red", "red"])])).await,
+        // This run completes first, but its copy of a must not win.
+        upload(
+            &local,
+            "second",
+            build_run(&[("a", &["blue", "blue"]), ("b", &["red", "blue"])]),
+        )
+        .await,
+        upload(&local, "third", build_run(&[("c", &["blue", "red"])])).await,
+    ];
+    let files = ["a", "b", "c"]
+        .into_iter()
+        .map(|file| {
+            (
+                file.to_owned(),
+                FileVisibility {
+                    row_count: 2,
+                    deleted_rows: &[],
+                },
+            )
+        })
+        .collect();
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 20,
+    };
+    let config = TextSearchConfig {
+        read_concurrency: NonZeroUsize::new(2).expect("two concurrent reads"),
+        ..TextSearchConfig::default()
+    };
+    let mut store = read_store::ReadStore::new(local, BTreeMap::new());
+    for query in ["red", "body:/re.*/"] {
+        store.stall_first();
+        let mut request = SearchRequest::new(query, "body", usize::MAX);
+        request.allow_regexes();
+        // With two slots, only completion of the second read lets the third start.
+        let plan = tokio::time::timeout(
+            Duration::from_secs(5),
+            plan_matches(
+                &store,
+                &headers(),
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &config,
+            ),
+        )
+        .await
+        .expect("a completed read must free its slot")
+        .expect("plan matches")
+        .expect("nonempty query");
+        store.resume();
+        let names = plan.files().map(str::to_owned).collect();
+        let found = plan
+            .stream(&store, &runs, names, std::sync::Arc::new(|_| true), 2)
+            .map_ok(|m| (m.file, m.rows.into_iter().collect::<Vec<_>>()))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("read rows");
+        assert_eq!(
+            found,
+            [
+                ("a".to_owned(), vec![0, 1]),
+                ("b".to_owned(), vec![0]),
+                ("c".to_owned(), vec![1])
+            ],
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn maxscore_keeps_exact_top_k_and_skips_file_length_reads() {
     let root = tempfile::tempdir().expect("create file store directory");
     let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");

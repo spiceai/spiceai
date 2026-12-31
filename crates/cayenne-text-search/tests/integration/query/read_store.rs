@@ -28,6 +28,13 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+
+#[derive(Debug)]
+struct ReadGates {
+    phases: [Notify; 2],
+    slots: Semaphore,
+}
 
 /// The real file store with a count of bytes requested from row-length sections.
 #[derive(Debug)]
@@ -35,6 +42,7 @@ pub(super) struct ReadStore {
     inner: LocalFileSystem,
     sections: BTreeMap<Path, Range<u64>>,
     length_bytes: AtomicU64,
+    gates: Option<ReadGates>,
 }
 
 impl ReadStore {
@@ -43,11 +51,40 @@ impl ReadStore {
             inner,
             sections,
             length_bytes: AtomicU64::new(0),
+            gates: None,
         }
     }
 
     pub(super) fn take_length_bytes(&self) -> u64 {
         self.length_bytes.swap(0, Ordering::Relaxed)
+    }
+
+    /// For both header and dictionary reads, the third run releases the first.
+    pub(super) fn stall_first(&mut self) {
+        self.gates = Some(ReadGates {
+            phases: [Notify::new(), Notify::new()],
+            slots: Semaphore::new(2),
+        });
+    }
+
+    pub(super) fn resume(&mut self) {
+        let gates = self.gates.take().expect("stalled reads");
+        assert_eq!(gates.slots.available_permits(), 2, "all reads released");
+    }
+
+    async fn gate(&self, path: &Path, phase: usize) -> Option<SemaphorePermit<'_>> {
+        let gates = self.gates.as_ref()?;
+        // Fail an over-limit read immediately instead of throttling the planner for it.
+        let slot = gates
+            .slots
+            .try_acquire()
+            .expect("at most two reads in flight");
+        match path.as_ref() {
+            "first" => gates.phases[phase].notified().await,
+            "third" => gates.phases[phase].notify_one(),
+            _ => {}
+        }
+        Some(slot)
     }
 
     fn account(&self, path: &Path, ranges: impl IntoIterator<Item = Range<u64>>) {
@@ -96,6 +133,7 @@ impl ObjectStore for ReadStore {
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
         let head = options.head;
+        let _slot = self.gate(path, 0).await;
         let result = self.inner.get_opts(path, options).await?;
         if !head {
             self.account(path, [result.range.clone()]);
@@ -104,6 +142,7 @@ impl ObjectStore for ReadStore {
     }
 
     async fn get_ranges(&self, path: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        let _slot = self.gate(path, 1).await;
         let result = self.inner.get_ranges(path, ranges).await?;
         self.account(path, ranges.iter().cloned());
         Ok(result)
