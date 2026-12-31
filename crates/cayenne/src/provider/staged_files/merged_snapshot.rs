@@ -13,8 +13,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
-//! What a dataset's writer sends an instance that merges protected snapshots
-//! for it, and what that instance sends back.
+//! What a dataset's writer sends an instance that merges files for it, and what
+//! that instance sends back.
 
 use std::collections::BTreeMap;
 
@@ -46,12 +46,22 @@ pub struct HandedOutMerge {
     /// committed when the writer sends this.
     #[prost(int64, tag = "4")]
     pub(in crate::provider) cutoff: i64,
-    /// The newest delete the writer's index held, absent when it held none.
+    /// The newest delete the writer's index held, absent when it hides no row
+    /// of the inputs, or is above the cutoff.
     #[prost(int64, optional, tag = "5")]
     pub(in crate::provider) newest_delete: Option<i64>,
     /// [`crate::stats::schema_identity`] of the dataset's schema.
     #[prost(uint64, optional, tag = "6")]
     pub(in crate::provider) schema: Option<u64>,
+    /// Whether the merge is a seq-prefix bake, after which the writer prunes the
+    /// deletes it applied.
+    #[prost(bool, tag = "7")]
+    pub(in crate::provider) bake: bool,
+    /// Whether `inputs` holds the current snapshot alone, with the files of it to
+    /// merge, which the merged files replace within it. Only an instance that says
+    /// it merges such files is handed them.
+    #[prost(bool, tag = "8")]
+    pub(in crate::provider) current_files: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -85,6 +95,18 @@ pub struct MergedSnapshot {
     pub(in crate::provider) rows_deleted: u64,
     pub(in crate::provider) outputs: Vec<StagedFile>,
     pub(in crate::provider) partition_spec: Vec<PartitionSpecField>,
+    /// Set for a merge of files of the current snapshot.
+    pub(in crate::provider) current_files: Option<MergedCurrentFiles>,
+}
+
+/// The files of the current snapshot a merge read.
+#[derive(Clone, PartialEq, Message)]
+pub struct MergedCurrentFiles {
+    #[prost(string, repeated, tag = "1")]
+    pub(in crate::provider) names: Vec<String>,
+    /// How many rows of each file its position deletes hid, for a file with any.
+    #[prost(btree_map = "string, uint64", tag = "2")]
+    pub(in crate::provider) applied_deletes: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -105,6 +127,8 @@ struct MergedSnapshotRecord {
     outputs: Vec<StagedFileRecord>,
     #[prost(message, repeated, tag = "8")]
     partition_spec: Vec<PartitionSpecFieldRecord>,
+    #[prost(message, optional, tag = "9")]
+    current_files: Option<MergedCurrentFiles>,
 }
 
 fn check_format(table: &str, format: u32) -> Result<()> {
@@ -121,12 +145,29 @@ fn check_format(table: &str, format: u32) -> Result<()> {
 }
 
 impl HandedOutMerge {
+    /// Whether it is a seq-prefix bake.
+    #[must_use]
+    pub fn is_bake(&self) -> bool {
+        self.bake
+    }
+
+    /// The bytes of the files it reads.
+    #[must_use]
+    pub fn input_bytes(&self) -> u64 {
+        self.inputs
+            .iter()
+            .flat_map(|input| &input.files)
+            .map(|file| file.size)
+            .sum()
+    }
+
     pub(in crate::provider) fn new(
         id: String,
         inputs: Vec<MergeInput>,
         cutoff: i64,
         newest_delete: Option<i64>,
         schema: Option<u64>,
+        bake: bool,
     ) -> Self {
         Self {
             format: FORMAT,
@@ -135,6 +176,31 @@ impl HandedOutMerge {
             cutoff,
             newest_delete,
             schema,
+            bake,
+            current_files: false,
+        }
+    }
+
+    /// A merge of `files`, which are in the current snapshot `snapshot_id`.
+    pub(in crate::provider) fn of_current_files(
+        id: String,
+        snapshot_id: String,
+        files: Vec<MergeInputFile>,
+        schema: Option<u64>,
+    ) -> Self {
+        Self {
+            format: FORMAT,
+            id,
+            inputs: vec![MergeInput {
+                snapshot_id,
+                threshold: 0,
+                files,
+            }],
+            cutoff: 0,
+            newest_delete: None,
+            schema,
+            bake: false,
+            current_files: true,
         }
     }
 
@@ -165,6 +231,34 @@ fn undecodable(table: &str, error: &prost::DecodeError) -> Error {
 }
 
 impl MergedSnapshot {
+    /// What is returned for `merge` when the dataset no longer held its files as
+    /// they were handed out. It accounts for none of their rows, so it never commits:
+    /// the writer finds that a file left, or else refuses it.
+    pub(in crate::provider) fn of_changed_files(merge: &HandedOutMerge) -> Self {
+        Self {
+            id: merge.id.clone(),
+            input_ids: merge
+                .inputs
+                .iter()
+                .map(|input| input.snapshot_id.clone())
+                .collect(),
+            cutoff: merge.cutoff,
+            rows_written: 0,
+            rows_deleted: 0,
+            outputs: Vec::new(),
+            partition_spec: Vec::new(),
+            current_files: Some(MergedCurrentFiles {
+                names: merge
+                    .inputs
+                    .iter()
+                    .flat_map(|input| &input.files)
+                    .map(|file| file.name.clone())
+                    .collect(),
+                applied_deletes: BTreeMap::new(),
+            }),
+        }
+    }
+
     /// The bytes [`Self::from_bytes`] reads.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -187,6 +281,7 @@ impl MergedSnapshot {
                 .cloned()
                 .map(PartitionSpecFieldRecord::from)
                 .collect(),
+            current_files: self.current_files.clone(),
         }
         .encode_to_vec()
     }
@@ -212,6 +307,7 @@ impl MergedSnapshot {
                 .into_iter()
                 .map(PartitionSpecField::from)
                 .collect(),
+            current_files: record.current_files,
         })
     }
 }

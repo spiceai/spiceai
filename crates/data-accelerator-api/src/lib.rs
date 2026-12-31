@@ -73,8 +73,9 @@ pub use planning::{
     LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
 pub use store::{
-    AcceleratedStore, EngineTransaction, MergeCommitOutcome, PublishOutcome, StageBatchAs,
-    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
+    AcceleratedStore, EngineTransaction, MergeCommitOutcome, MergeNeeds, MergeRoom, PublishOutcome,
+    StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound,
+    TransactionCommitError,
 };
 
 pub mod keep_first;

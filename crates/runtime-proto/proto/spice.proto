@@ -700,6 +700,13 @@ message PublishRequest {
 message TakeMergeRequest {
     uint32 format = 1;
     string dataset = 2;
+    // The most bytes of files the instance that asks can merge now. Absent when
+    // nothing bounds them.
+    optional uint64 max_bytes = 3;
+    // Whether it can run a bake now.
+    bool can_bake = 4;
+    // Whether it merges small files of a dataset without a primary key.
+    bool current_files = 5;
 }
 
 message TakeMergeReply {
