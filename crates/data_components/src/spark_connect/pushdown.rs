@@ -30,7 +30,7 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::col;
 use datafusion::logical_expr::expr::{AggregateFunction, Cast, ScalarFunction, WindowFunction};
 use datafusion::logical_expr::{
-    BinaryExpr, Expr, ExprSchemable, Operator, WindowFunctionDefinition,
+    BinaryExpr, Expr, ExprSchemable, Like, Operator, WindowFrameUnits, WindowFunctionDefinition,
 };
 use runtime_udfs_api::FunctionSupportBuilder;
 
@@ -98,11 +98,12 @@ pub(super) fn function_support(time_zone: &str) -> FunctionSupport {
             AGGREGATE_FUNCTIONS.contains(&call.func.name())
         }))
         .window_call(Arc::new(|call: &WindowFunction| match &call.fun {
-            // Spark refuses `DISTINCT` and `FILTER` over a window.
+            // Spark refuses `DISTINCT` and `FILTER` over a window, and has no `GROUPS`.
             WindowFunctionDefinition::AggregateUDF(aggregate) => {
                 AGGREGATE_FUNCTIONS.contains(&aggregate.name())
                     && !call.params.distinct
                     && call.params.filter.is_none()
+                    && call.params.window_frame.units != WindowFrameUnits::Groups
             }
             WindowFunctionDefinition::WindowUDF(window) => {
                 UNFRAMED_WINDOW_FUNCTIONS.contains(&window.name())
@@ -236,9 +237,8 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
                 )
                 || is_interval_spark_takes(value)
         }
-        // Spark compares lower case, in which one sigma has two forms, and has no `SIMILAR TO`.
-        Expr::Like(like) => !like.case_insensitive,
-        Expr::SimilarTo(_) => false,
+        // With `ILIKE` Spark compares lower case, in which one sigma has two forms.
+        Expr::Like(like) => !like.case_insensitive && escapes_only_wildcards(like),
         Expr::AggregateFunction(call) => {
             !averages_a_decimal(call.func.name(), &call.params.args, scope)
         }
@@ -254,14 +254,39 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
     }
 }
 
-/// Whether an operand holds an integer literal that is no `BIGINT`, as a bound parameter can
-/// be. The dialect writes each as one, whose wider type can cost a decimal product a digit.
+/// Whether `LIKE` has a constant pattern that escapes a wildcard or the escape character
+/// only. Spark refuses any other escape.
+fn escapes_only_wildcards(like: &Like) -> bool {
+    let Some(pattern) = literal(&like.pattern) else {
+        return false;
+    };
+    let Some(pattern) = pattern.try_as_str().flatten() else {
+        return pattern.is_null();
+    };
+    let escape = like.escape_char.unwrap_or('\\');
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == escape
+            && !chars
+                .next()
+                .is_some_and(|c| c == escape || "%_".contains(c))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether an operand holds a whole number literal that is no `BIGINT`, as a bound parameter
+/// can be. The dialect writes each as one, whose wider type can cost a decimal product a digit.
 fn holds_a_narrow_literal(binary: &BinaryExpr) -> bool {
     [&binary.left, &binary.right].into_iter().any(|operand| {
         operand
             .exists(|expr| {
-                Ok(literal(expr).is_some_and(|value| {
-                    value.data_type().is_integer() && value.data_type() != DataType::Int64
+                Ok(literal(expr).is_some_and(|value| match value.data_type() {
+                    DataType::Int64 => false,
+                    DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) => scale <= 0,
+                    data_type => data_type.is_integer(),
                 }))
             })
             .unwrap_or(true)
@@ -330,7 +355,15 @@ fn arithmetic_reads_the_same(binary: &BinaryExpr, scope: &DFSchema) -> bool {
         (l, r) if l.is_numeric() && r.is_numeric() => {
             keeps_decimal_scale(*op, decimal_digits(l), decimal_digits(r))
         }
-        (DataType::Timestamp(..), DataType::Interval(_)) => true,
+        // A day or month later, the clocks may skip or repeat the time.
+        (DataType::Timestamp(_, zone), DataType::Interval(_)) => {
+            zone.as_deref().is_none_or(is_utc)
+                || matches!(
+                    literal(right),
+                    Some(ScalarValue::IntervalMonthDayNano(Some(value)))
+                        if value.months == 0 && value.days == 0
+                )
+        }
         // With hours in the interval, Spark makes a timestamp of the date.
         (DataType::Date32, DataType::Interval(_)) => matches!(
             literal(right),
@@ -817,6 +850,10 @@ mod tests {
             "s SIMILAR TO 'x'",
             "row_number() OVER ()",
             "lag(k) OVER (PARTITION BY v)",
+            "sum(v) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            r"s LIKE '\a%'",
+            r"s LIKE 'a\'",
+            "s LIKE s",
             "lag(ts, 1, '2024-11-03 01:30:00') OVER (ORDER BY k)",
         ]
         .into_iter()
@@ -890,6 +927,7 @@ mod tests {
             ),
             ("s IS DISTINCT FROM 'a'", "(`s` IS DISTINCT FROM 'a')"),
             ("s LIKE 'x%'", "`s` LIKE 'x%'"),
+            (r"s LIKE 'x\%\_\\'", r"`s` LIKE 'x\\%\\_\\\\'"),
         ] {
             let sql_sent = sent(sql).unwrap_or_else(|| panic!("{sql} stayed in Spice"));
             assert_eq!(sql_sent, expected, "{sql}");
@@ -918,6 +956,8 @@ mod tests {
         assert!(!sent(
             &(k() * datafusion::prelude::coalesce(vec![k(), datafusion::prelude::lit(1_i32)]))
         ));
+        let whole = Expr::Literal(ScalarValue::Decimal128(Some(1), 1, 0), None);
+        assert!(!sent(&(k() + whole)));
         assert!(sent(&(k() + datafusion::prelude::lit(1_i64))));
         assert!(sent(&k().eq(datafusion::prelude::lit(1_i32))));
         assert!(!sent(&(r() + datafusion::prelude::lit(1.5_f32))));
@@ -966,6 +1006,22 @@ mod tests {
             assert!(sent_in("Etc/UTC", sql).is_some(), "{sql} stayed in Spice");
             assert_eq!(sent_in("America/Los_Angeles", sql), None, "{sql}");
         }
+        // The time a day later may not come in the zone of the column.
+        let later = |zone: &str, interval: &str| {
+            let schema = DFSchema::try_from(Schema::new(vec![Field::new(
+                "t",
+                DataType::Timestamp(TimeUnit::Microsecond, Some(zone.into())),
+                true,
+            )]))
+            .expect("a valid schema");
+            let sum = SessionContext::new()
+                .parse_sql_expr(&format!("t + INTERVAL '{interval}'"), &schema)
+                .expect("a valid sum");
+            function_support(zone).supports(&sum, Some(&schema))
+        };
+        assert!(later("UTC", "1 day") && later("America/Los_Angeles", "2 hours"));
+        assert!(!later("America/Los_Angeles", "1 day"));
+        assert!(!later("America/Los_Angeles", "1 month"));
         // 01:30 comes twice on that day, and 02:30 does not come on the other.
         let schema = DFSchema::try_from(Schema::new(vec![Field::new(
             "t",
