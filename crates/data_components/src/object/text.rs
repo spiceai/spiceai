@@ -117,8 +117,13 @@ impl ObjectStoreTextTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Vec<ObjectMeta>> {
-        // No more than the rows still wanted, so an error after them does not fail the query.
-        let chunk = limit.map_or(128, |limit| limit.clamp(1, 128));
+        // One at a time with a limit, so an error after the last row it wants fails no query.
+        // Filters are evaluated once per chunk, which is too slow for single objects.
+        let chunk = if limit.is_some() && filters.is_empty() {
+            1
+        } else {
+            128
+        };
         let mut object_stream = self.ctx.list().ready_chunks(chunk);
 
         let mut all_metas = Vec::new();

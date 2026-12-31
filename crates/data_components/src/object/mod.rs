@@ -22,6 +22,7 @@ pub mod text;
 
 use futures::{StreamExt, future, stream::BoxStream};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path};
+use parking_lot::Mutex;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -88,9 +89,14 @@ impl ObjectStoreContext {
         let ctx = self.clone();
         let store = Arc::clone(&self.store);
         let lists_markers = self.lists_markers;
-        let mut seen = HashSet::new();
+        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let files = Arc::clone(&seen);
         listed
-            .filter(move |meta| future::ready(meta.as_ref().map_or(true, |meta| ctx.in_scan(meta))))
+            .filter(move |meta| {
+                future::ready(meta.as_ref().map_or(true, |meta| {
+                    ctx.in_scan(meta) && !(meta.size == 0 && files.lock().contains(&meta.location))
+                }))
+            })
             .filter_map(move |meta| {
                 let store = Arc::clone(&store);
                 async move {
@@ -105,7 +111,7 @@ impl ObjectStoreContext {
             })
             .filter_map(move |listed| {
                 future::ready(match listed {
-                    Ok(listed) if lists_markers => listed.unless_read(&mut seen).map(Ok),
+                    Ok(listed) if lists_markers => listed.unless_read(&mut seen.lock()).map(Ok),
                     Ok(Listed::File(meta) | Listed::FileOrMarker(meta)) => Some(Ok(meta)),
                     Err(error) => Some(Err(error)),
                 })
@@ -220,16 +226,6 @@ fn parse_prefix_and_selection(
     let path = get_prefix(url)?;
     let prefix = path.to_string_lossy().to_string();
 
-    if let Some(suffix) = &suffix
-        && suffix.len() > MAX_SUFFIX_LENGTH
-    {
-        return Err(format!(
-            "File extension too long ({} chars). Maximum allowed: {MAX_SUFFIX_LENGTH}",
-            suffix.len()
-        )
-        .into());
-    }
-
     // A folder's name can hold a dot too: `reports.v1/`.
     if !url.path().ends_with('/') && path.extension().is_some() {
         let filename = path.file_name().unwrap_or_default().to_string_lossy();
@@ -238,6 +234,15 @@ fn parse_prefix_and_selection(
             .unwrap_or_default()
             .to_string();
         return Ok((folder, Selection::Object(object_path(&prefix), suffix)));
+    }
+    if let Some(suffix) = &suffix
+        && suffix.len() > MAX_SUFFIX_LENGTH
+    {
+        return Err(format!(
+            "File extension too long ({} chars). Maximum allowed: {MAX_SUFFIX_LENGTH}",
+            suffix.len()
+        )
+        .into());
     }
     Ok((prefix, suffix.map_or(Selection::All, Selection::Suffix)))
 }
@@ -465,5 +470,12 @@ mod tests {
         context(MAX_SUFFIX_LENGTH).expect("the longest suffix");
         let error = context(MAX_SUFFIX_LENGTH + 1).expect_err("a longer suffix");
         assert!(error.to_string().contains("too long"), "{error}");
+
+        let (_, one_file) = parse_prefix_and_selection(
+            &Url::parse("file:///tmp/n.txt").expect("valid url"),
+            Some("-".repeat(MAX_SUFFIX_LENGTH + 1)),
+        )
+        .expect("a file is compared by its path");
+        assert!(matches!(one_file, Selection::Object(..)));
     }
 }
