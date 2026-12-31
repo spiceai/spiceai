@@ -112,7 +112,11 @@ pub fn names_no_endpoint(id: &str) -> bool {
 /// it is kept.
 pub fn expect_instance_endpoint(id: &str) {
     if names_no_endpoint(id) {
-        ENDPOINTS.write().remove(id);
+        let mut endpoints = ENDPOINTS.write();
+        // Another dataset's lease may have named one since.
+        if matches!(endpoints.get(id), Some(None)) {
+            endpoints.remove(id);
+        }
     }
 }
 

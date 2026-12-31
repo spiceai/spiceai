@@ -830,7 +830,11 @@ impl AppendAgain {
     }
 
     fn is_keyed(status: &Status) -> bool {
-        status.metadata().contains_key(Self::KEYED)
+        status.code() == tonic::Code::Aborted
+            && status
+                .metadata()
+                .get(Self::KEYED)
+                .is_some_and(|value| value == "keyed")
     }
 }
 
@@ -2660,10 +2664,27 @@ pub(crate) mod tests {
             ForwardOutcome::of(&outcome.map(Answer::of)),
             ForwardOutcome::Unknown
         );
+        let marked = AppendAgain::keyed_status(&error);
         assert!(matches!(
-            classify_status(&AppendAgain::keyed_status(&error), "t", "a"),
+            classify_status(&marked, "t", "a"),
             Err(Error::WriterChanged { dataset, .. }) if dataset == "t"
         ));
+        let mut other_value = marked.clone();
+        other_value.metadata_mut().insert(
+            AppendAgain::KEYED,
+            tonic::metadata::MetadataValue::from_static("false"),
+        );
+        let other_code =
+            Status::with_metadata(tonic::Code::Internal, "failed", marked.metadata().clone());
+        for status in [Status::aborted("aborted"), other_value, other_code] {
+            assert!(
+                matches!(
+                    classify_status(&status, "t", "a"),
+                    Err(Error::OutcomeUnknown { .. })
+                ),
+                "{status:?}"
+            );
+        }
     }
 
     fn cluster_config(args: &[&str]) -> ResolvedClusterConfig {
