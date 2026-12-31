@@ -2310,9 +2310,9 @@ their own (decision D2). The sweeps run in the writer's process.
   records what it listed, and a replica's reload of a table holds unstamped
   from before it reads the catalog until it has published what it read, as
   does a writer's recovery of a commit whose in-memory publication was cut
-  short. That recovery publishes what it read only if memory's protected
-  snapshots have not changed since it read them, and otherwise reads them
-  again. Otherwise a merge that committed and published in between would
+  short. The reload and the recovery publish what they read only if memory's
+  protected snapshots have not changed since they read them, and otherwise
+  read them again. Otherwise a merge that committed and published in between would
   have the snapshots it retired put back in memory, and scans would read
   them after their files are deleted at T.
   The release is due once no holder is below c. Scans and

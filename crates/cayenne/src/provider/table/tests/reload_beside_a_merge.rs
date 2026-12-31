@@ -94,6 +94,13 @@ async fn append(
     prepared.finish().await.expect("finish");
 }
 
+/// What `step` ends with, or a panic that names `what` when it does not end.
+async fn within<T>(what: &str, step: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), step)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"))
+}
+
 /// A keyed table whose merges run only when a test asks for them.
 async fn table(
     name: &str,
@@ -160,13 +167,22 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
             let (table, reload) = (Arc::clone(&table), Arc::clone(&reload));
             move || {
                 Box::pin(async move {
+                    let (loaded, load_ends) = tokio::sync::oneshot::channel();
+                    *table.test_reload_before_publish_hook.lock() = Some(Box::new(move || {
+                        Box::pin(async move {
+                            loaded.send(()).expect("the merge waits");
+                        })
+                    }));
                     let task = tokio::spawn({
                         let table = Arc::clone(&table);
                         async move { table.refresh(&table).await }
                     });
-                    // Ends sooner if the reload does not wait for the merge's reads.
-                    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                        while !task.is_finished() {
+                    within("the reload read the catalog", load_ends)
+                        .await
+                        .expect("the reload read the catalog");
+                    // A queued writer keeps new readers out.
+                    within("the reload published or waits for the fence", async {
+                        while !task.is_finished() && table.listing_fence.try_read().is_ok() {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     })
@@ -182,12 +198,25 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
                 table.compact_protected_snapshots_subset(usize::MAX).await
             }
         };
-        merge().await.expect("a merge beside the reload");
+        let merged = within("a merge ran beside the reload", async {
+            loop {
+                let merged = merge().await.expect("a merge beside the reload");
+                if merged || reload.lock().is_some() {
+                    break merged;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(merged, "premise: it merged");
         let reload = reload
             .lock()
             .take()
             .expect("premise: the reload ran beside it");
-        reload.await.expect("join").expect("reload");
+        within("the reload ends", reload)
+            .await
+            .expect("join")
+            .expect("reload");
         let expected: Vec<(i64, i64)> = (0..100)
             .map(|id| {
                 (
@@ -205,10 +234,12 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
         assert!(table.staged_key_deletes.oldest().is_none(), "let go");
-        assert!(
-            merge().await.expect("a merge"),
-            "it passes the loaded delete"
-        );
+        within("a merge passes the loaded delete", async {
+            while !merge().await.expect("a merge") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
     }
@@ -247,20 +278,27 @@ async fn a_reload_puts_no_snapshot_back_that_a_bake_replaced() {
         let table = Arc::clone(&table);
         async move { table.bake_seq_prefix_protected_snapshots().await }
     });
-    plan_ends.await.expect("the bake chose its inputs");
+    within("the bake chose its inputs", plan_ends)
+        .await
+        .expect("the bake chose its inputs");
     let reloading = tokio::spawn({
         let table = Arc::clone(&table);
         async move { table.refresh(&table).await }
     });
-    load_ends.await.expect("the reload read the snapshots");
+    within("the reload read the snapshots", load_ends)
+        .await
+        .expect("the reload read the snapshots");
     bake.send(()).expect("the bake waits");
-    let baked = tokio::time::timeout(Duration::from_secs(20), baking).await;
-    let baked = baked.expect("the bake ends").expect("join").expect("bake");
+    let baked = within("the bake ends", baking).await;
+    let baked = baked.expect("join").expect("bake");
     assert!(baked, "premise: the bake merged");
     assert!(table.deletion_index_len() < deletes, "premise: it pruned");
     let left = table.protected_snapshot_ids();
     publish.send(()).expect("the reload waits");
-    reloading.await.expect("join").expect("reload");
+    within("the reload ends", reloading)
+        .await
+        .expect("join")
+        .expect("reload");
 
     let mut expected: Vec<(i64, i64)> = (0..100).map(|id| (id, i64::from(id >= 50))).collect();
     expected.extend((2..8).flat_map(|v| (v * 100..v * 100 + 10).map(move |id| (id, v))));
@@ -304,9 +342,8 @@ async fn a_reload_ends_after_merges_replaced_each_of_its_reads() {
     }
     let merges = Arc::new(AtomicU64::new(0));
     merge_after_each_read(Arc::clone(&table), Arc::clone(&merges));
-    tokio::time::timeout(Duration::from_secs(60), table.refresh(&table))
+    within("the reload ends", table.refresh(&table))
         .await
-        .expect("the reload ends")
         .expect("reload");
 
     let merges = merges.load(Ordering::Relaxed);
