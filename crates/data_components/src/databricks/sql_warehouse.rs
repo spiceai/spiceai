@@ -37,7 +37,6 @@ use object_store_spawn::DestinationGuard;
 use reqwest::{Client, ClientBuilder};
 use runtime_object_store::ssrf::{self, RedirectHostResolver};
 use runtime_rate_control::RateController;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use snafu::{Snafu, prelude::*};
 use std::{
@@ -307,8 +306,13 @@ pub enum Error {
     ))]
     InvalidJsonArray { field: String },
 
-    #[snafu(display("Failed to deserialize Databricks SQL Warehouse result link: {source}"))]
-    DeserializeExternalLinkFailed { source: serde_json::Error },
+    #[snafu(display(
+        "Failed to deserialize Databricks SQL Warehouse result link: `{field}` is missing or is not {expected}"
+    ))]
+    DeserializeExternalLinkFailed {
+        field: &'static str,
+        expected: &'static str,
+    },
 
     #[snafu(display("Failed to read Arrow data from Databricks SQL Warehouse: {source}"))]
     ArrowStreamReadFailed { source: arrow::error::ArrowError },
@@ -693,6 +697,12 @@ fn chunk_request_failed(source: reqwest::Error) -> Error {
     Error::HttpRequestFailed {
         source: source.without_url(),
     }
+}
+
+/// A result chunk link without its query string or fragment, for a log line. The query string
+/// of a presigned link carries its storage credentials.
+fn url_without_query(url: &str) -> &str {
+    url.find(['?', '#']).map_or(url, |end| &url[..end])
 }
 
 /// Redirects a result chunk download follows before it fails; `reqwest`'s default limit.
@@ -1296,7 +1306,7 @@ impl SqlWarehouseApi {
                 tracing::trace!(
                     "Fetching chunk {} from {}",
                     link.chunk_index,
-                    link.external_link
+                    url_without_query(&link.external_link)
                 );
 
                 let bytes = match api.fetch_chunk_data(&link.external_link).await {
@@ -1410,9 +1420,7 @@ impl SqlWarehouseApi {
             return Ok(None);
         };
 
-        serde_json::from_value(link)
-            .context(DeserializeExternalLinkFailedSnafu)
-            .map(Some)
+        ExternalLink::from_value(link).map(Some)
     }
 
     async fn fetch_chunk_data(&self, url: &str) -> Result<bytes::Bytes, Error> {
@@ -1696,12 +1704,66 @@ impl DatasetPermissions for DatabricksPermissions {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
 struct ExternalLink {
     chunk_index: u64,
     #[expect(clippy::struct_field_names)]
     external_link: String,
     next_chunk_internal_link: Option<String>,
+}
+
+impl ExternalLink {
+    /// Reads a link from a statement result. An error names the field, never the value: a
+    /// malformed link can carry a presigned URL wherever a value is expected.
+    fn from_value(link: Value) -> Result<Self, Error> {
+        let Value::Object(mut link) = link else {
+            return DeserializeExternalLinkFailedSnafu {
+                field: "external_links",
+                expected: "an array of objects",
+            }
+            .fail();
+        };
+        let chunk_index = link.get("chunk_index").and_then(Value::as_u64).context(
+            DeserializeExternalLinkFailedSnafu {
+                field: "chunk_index",
+                expected: "a non-negative integer",
+            },
+        )?;
+        let Some(Value::String(external_link)) = link.get_mut("external_link").map(Value::take)
+        else {
+            return DeserializeExternalLinkFailedSnafu {
+                field: "external_link",
+                expected: "a string",
+            }
+            .fail();
+        };
+        let next_chunk_internal_link =
+            match link.get_mut("next_chunk_internal_link").map(Value::take) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) => Some(path),
+                Some(_) => {
+                    return DeserializeExternalLinkFailedSnafu {
+                        field: "next_chunk_internal_link",
+                        expected: "a string or null",
+                    }
+                    .fail();
+                }
+            };
+        Ok(Self {
+            chunk_index,
+            external_link,
+            next_chunk_internal_link,
+        })
+    }
+}
+
+impl std::fmt::Debug for ExternalLink {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalLink")
+            .field("chunk_index", &self.chunk_index)
+            .field("external_link", &url_without_query(&self.external_link))
+            .field("next_chunk_internal_link", &self.next_chunk_internal_link)
+            .finish()
+    }
 }
 
 fn schema_from_json(json_value: &Value, dataset_name: &str) -> Result<SchemaRef, Error> {
@@ -2163,7 +2225,12 @@ impl<'a> AsyncDbConnection<Arc<SqlWarehouseApi>, &'a dyn Sync> for SqlWarehouseC
 
         let response = self.api.execute_sql_statement(&token, &payload).await?;
 
-        tracing::trace!("Parsing Databricks JSON response: {response}");
+        // The response can hold presigned result links, so it is not logged.
+        tracing::trace!(
+            statement_id = response.get("statement_id").and_then(Value::as_str),
+            state = response.pointer("/status/state").and_then(Value::as_str),
+            "Parsing Databricks JSON response"
+        );
 
         let mut response = self
             .api
@@ -5950,6 +6017,24 @@ mod tests {
                  declares a 1125899906842624 byte body, but only {following} bytes follow"
             )
         );
+    }
+
+    /// RFC 3986 section 3: the first `?` starts the query and the first `#` the fragment.
+    #[test]
+    fn presigned_query_redaction_url_without_query() {
+        for (url, expected) in [
+            (
+                "https://bucket.s3.us-west-2.amazonaws.com/a/b.arrow?X-Amz-Signature=fake",
+                "https://bucket.s3.us-west-2.amazonaws.com/a/b.arrow",
+            ),
+            ("https://host/a?x=1#y", "https://host/a"),
+            ("https://host/a#y?x=1", "https://host/a"),
+            ("https://host:8443/a/b", "https://host:8443/a/b"),
+            ("https://host/?", "https://host/"),
+            ("", ""),
+        ] {
+            assert_eq!(url_without_query(url), expected, "for {url}");
+        }
     }
 
     /// A result chunk link is a presigned URL whose query string grants access to the result,
