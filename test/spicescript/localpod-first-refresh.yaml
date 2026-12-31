@@ -1,0 +1,104 @@
+name: localpod-first-refresh
+duration: 57s
+description: >
+  A full refresh just as the first localpod copy becomes readable reaches
+  the copy even while its checkpoint is being written (#18555). A rejected
+  replacement must leave the original copy subscribed.
+sources:
+  src: { kind: postgres }
+  dir: { kind: files }
+  s3-standard-lake: { kind: rustfs, latency: s3-standard }
+  slow-lake: { kind: rustfs, latency: 300ms }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: localpod-first-refresh
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.items
+      name: parent
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: localpod:parent
+      name: child
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: localpod:parent
+      name: sibling
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+variants:
+  loading: object-native-s3-latency
+  persist: object-native-s3-standard
+  rejected:
+    datasets:
+      parent: { acceleration: { mode: memory } }
+      child: { acceleration: { mode: memory } }
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+  expect: { oracle: src }
+steps:
+  - source-exec: { src: "CREATE TABLE items AS SELECT g AS id FROM generate_series(1, 1000) g" }
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM parent
+    expect: { rows: [['1000']] }
+    eventually: 60s
+  - source-exec: { src: INSERT INTO items VALUES (1001) }
+  # The delayed store keeps the first write in flight while the parent
+  # refresh starts. The child may still be reading the old rows.
+  - assert-log:
+      contains: ['Loading data for dataset child']
+      lacks: ['Loaded .* for dataset child in']
+    only: loading
+    eventually: 45s
+  # Trigger on the first readable copy. Waiting for startup to finish here
+  # can let the copy finish checkpointing before the parent starts its save.
+  - query: SELECT count(*) AS n FROM child
+    expect: { rows: [['1000']] }
+    eventually: 20s
+    except: loading
+
+  # The attempted file acceleration needs a directory named child. A regular
+  # file there makes initialization fail while the memory copy stays registered.
+  - source-exec:
+      dir: |
+        child: regular file
+    only: rejected
+  - edit-spicepod:
+      datasets:
+        child: { acceleration: { mode: file, params: { cayenne_file_path: '${sources.dir.path}' } } }
+    only: rejected
+  - assert-log: { contains: ['child The accelerator engine cayenne failed to initialize: Acceleration creation failed'] }
+    only: rejected
+    eventually: 15s
+
+  - refresh: parent
+  - &parent
+    query: SELECT id FROM parent
+    oracle-sql: SELECT id FROM items
+    eventually: 15s
+  - &child
+    query: SELECT id FROM child
+    oracle-sql: SELECT id FROM items
+    eventually: 8s
+  - assert-log:
+      contains: ['Loaded 1,000 rows .* for dataset child in']
+    only: loading
+  - query: SELECT id FROM sibling
+    oracle-sql: SELECT id FROM items
+    eventually: 15s
+  # A second refresh must not be needed to repair the stored copy.
+  - restart: {}
+    only: persist
+  - <<: *parent
+    only: persist
+  - <<: *child
+    only: persist
+  - assert-log:
+      count:
+        'Starting runtime v': 2
+        'Loaded 1,000 rows .* for dataset parent in': 1
+        'Loaded 1,001 rows .* for dataset parent in': 1
+        'Loaded 1,000 rows .* for dataset child in': 1
+        'Loaded 1,001 rows .* for dataset child in': 1
+    only: persist
+    consistently: 2s

@@ -167,9 +167,9 @@ spec:
     app: spiceai
 ---
 # Source: spiceai/templates/service.yaml
-# Headless Service: gives each scheduler or executor pod a stable DNS name
+# Headless Service: gives each pod with the internal port a stable DNS name
 # `<pod>.<this-service>.<namespace>.svc.cluster.local`, which its certificate
-# covers with one wildcard SAN, so other cluster nodes reach each pod at a name
+# covers with one wildcard SAN, so the other pods reach each pod at a name
 # its certificate names (https://spiceai.org/docs/features/distributed-query).
 # Clients keep using the Service above.
 apiVersion: v1

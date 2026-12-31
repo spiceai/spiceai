@@ -570,6 +570,163 @@ mod tests {
         );
     }
 
+    const MIB: usize = 1024 * 1024;
+
+    fn sort_context(memory: &Arc<dyn MemoryPool>) -> Arc<datafusion::execution::TaskContext> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(memory))
+            .build_arc()
+            .expect("runtime builds");
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.sort_spill_reservation_bytes = MIB;
+        Arc::new(
+            datafusion::execution::TaskContext::default()
+                .with_session_config(config)
+                .with_runtime(runtime),
+        )
+    }
+
+    /// A sort of `partitions` partitions, each holding the keys 2 and 1.
+    fn parallel_sort(
+        partitions: usize,
+        context: &datafusion::execution::TaskContext,
+    ) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![2, 1]))],
+        )
+        .expect("batch");
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &vec![vec![batch]; partitions],
+            schema,
+            None,
+        )
+        .expect("source");
+        util::stream_utils::sort_plan(input, &["k".to_string()], context).expect("plan builds")
+    }
+
+    /// Parallel sorts reserve memory for their merge from the share of the pool
+    /// that spillable operators may use, so a scan still gets all the headroom.
+    /// Regression test for #17602.
+    #[tokio::test]
+    async fn a_reserved_merge_leaves_the_headroom_to_scans() {
+        let pool_size = 1032 * MIB;
+        let memory = pool(pool_size);
+        let context = sort_context(&memory);
+        let merge = parallel_sort(4, &context)
+            .execute(0, context)
+            .expect("plan executes");
+        assert_eq!(memory.reserved(), 32 * MIB, "the merge of four sorts");
+
+        let sorter = MemoryConsumer::new("ExternalSorter[0]")
+            .with_can_spill(true)
+            .register(&memory);
+        while sorter.try_grow(MIB / 2).is_ok() {}
+        let scan = MemoryConsumer::new("cayenne_scan").register(&memory);
+        scan.try_grow(spillable_headroom_bytes(pool_size))
+            .expect("the scan gets the headroom");
+        drop((merge, sorter, scan));
+        assert_eq!(memory.reserved(), 0);
+    }
+
+    /// Each sort's workspace and the reserved merge of all the sorts are separate
+    /// memory, and the pool counts each of them once.
+    #[tokio::test]
+    async fn a_reserved_merge_and_its_sorts_workspaces_are_counted_once() {
+        const PARTITIONS: usize = 4;
+
+        /// Yields the keys 2 and 1, then waits until every sort holds its rows.
+        #[derive(Debug)]
+        struct HeldInput {
+            schema: Arc<Schema>,
+            pool: Arc<GreedyPoolWithSpillHeadroom>,
+            all_hold_rows: Arc<tokio::sync::Barrier>,
+            counted: Arc<Mutex<Vec<(usize, usize, usize)>>>,
+        }
+
+        impl PartitionStream for HeldInput {
+            fn schema(&self) -> &Arc<Schema> {
+                &self.schema
+            }
+
+            fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&self.schema),
+                    vec![Arc::new(Int64Array::from(vec![2, 1]))],
+                )
+                .expect("batch");
+                let (pool, counted) = (Arc::clone(&self.pool), Arc::clone(&self.counted));
+                let all_hold_rows = Arc::clone(&self.all_hold_rows);
+                let end = futures::stream::once(async move {
+                    all_hold_rows.wait().await;
+                    {
+                        let state = pool.state.lock();
+                        counted.lock().push((
+                            state.used,
+                            state.spillable_used,
+                            state.sort_merge_used,
+                        ));
+                    }
+                    all_hold_rows.wait().await;
+                    None
+                })
+                .filter_map(|batch: Option<Result<RecordBatch>>| std::future::ready(batch));
+                Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    futures::stream::iter([Ok(batch)]).chain(end),
+                ))
+            }
+        }
+
+        let concrete = Arc::new(GreedyPoolWithSpillHeadroom::new(1032 * MIB));
+        let memory: Arc<dyn MemoryPool> = Arc::clone(&concrete) as Arc<dyn MemoryPool>;
+        let context = sort_context(&memory);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let all_hold_rows = Arc::new(tokio::sync::Barrier::new(PARTITIONS));
+        let counted = Arc::new(Mutex::new(Vec::new()));
+        let inputs = (0..PARTITIONS)
+            .map(|_| {
+                Arc::new(HeldInput {
+                    schema: Arc::clone(&schema),
+                    pool: Arc::clone(&concrete),
+                    all_hold_rows: Arc::clone(&all_hold_rows),
+                    counted: Arc::clone(&counted),
+                }) as Arc<dyn PartitionStream>
+            })
+            .collect();
+        let input = StreamingTableExec::try_new(schema, inputs, None, [], false, None)
+            .expect("streaming input");
+        let plan = util::stream_utils::sort_plan(Arc::new(input), &["k".to_string()], &context)
+            .expect("plan builds");
+        let sorted = collect(plan, context).await.expect("the sort finishes");
+
+        let counted = counted.lock().clone();
+        assert_eq!(counted.len(), PARTITIONS);
+        for (used, spillable, workspaces) in counted {
+            assert_eq!(workspaces, PARTITIONS * MIB, "1 MiB for each sort");
+            assert_eq!(used, spillable + workspaces, "nothing is counted twice");
+            let rows = spillable - PARTITIONS * util::stream_utils::MERGE_RUN_WORKING_BYTES;
+            assert!((1..MIB).contains(&rows), "rows of the sorts: {rows}");
+        }
+        let keys: Vec<i64> = sorted
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(keys, [1, 1, 1, 1, 2, 2, 2, 2]);
+        let state = concrete.state.lock();
+        assert_eq!(
+            (state.used, state.spillable_used, state.sort_merge_used),
+            (0, 0, 0)
+        );
+    }
+
     #[test]
     fn unspillable_can_fill_the_pool() {
         let pool_size = 4096;

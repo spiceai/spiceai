@@ -95,6 +95,7 @@ jobs:
     # larger archive of the same binary.
     timeout-minutes: 200
     env:
+      CI_CACHE_URL: ${{ vars.TEST_MINIO_ENDPOINT && format('{0}/ci-cache', vars.TEST_MINIO_ENDPOINT) || '' }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_RETRY: 10
@@ -198,6 +199,7 @@ jobs:
       group: github-connector-live-api
       queue: max
     env:
+      CI_CACHE_URL: ${{ vars.TEST_MINIO_ENDPOINT && format('{0}/ci-cache', vars.TEST_MINIO_ENDPOINT) || '' }}
       # A called workflow's `github` context is the caller's, so this names the
       # archive integration.yml's build uploaded in the same run.
       INTEGRATION_TESTS_ARCHIVE_S3_URI: s3://build/test_binaries/${{ github.run_id }}/integration-tests-archive/integration_tests.tar.zst
@@ -479,4 +481,6 @@ jobs:
       contents: write
       id-token: write
     concurrency: *live_concurrency
+    env:
+      CI_CACHE_URL: ${{ vars.TEST_MINIO_ENDPOINT && format('{0}/ci-cache', vars.TEST_MINIO_ENDPOINT) || '' }}
     steps: *live_steps

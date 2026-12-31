@@ -57,11 +57,13 @@ runs:
         PATHS_PATH: ${{ steps.paths.outputs.path }}
         INPUT_PACKAGE: ${{ inputs.package }}
       run: |
-        if mc stat "${PATHS_OBJECT}" >/dev/null 2>&1; then
+        if bash "$GITHUB_ACTION_PATH/../../scripts/mc_cp.sh" --stat "${PATHS_OBJECT}"; then
           mkdir -p "$(dirname "${PATHS_PATH}")"
-          mc cp "${PATHS_OBJECT}" "${PATHS_PATH}"
+          bash "$GITHUB_ACTION_PATH/../../scripts/mc_cp.sh" "${PATHS_OBJECT}" "${PATHS_PATH}"
           chmod +x "${PATHS_PATH}"
           echo "found=true" >> "$GITHUB_OUTPUT"
+        elif [[ $? != 3 ]]; then
+          exit 1
         else
           echo "No ${INPUT_PACKAGE} built for this commit yet; building it"
           echo "found=false" >> "$GITHUB_OUTPUT"
