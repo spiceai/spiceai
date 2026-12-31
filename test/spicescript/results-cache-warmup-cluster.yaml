@@ -39,8 +39,10 @@ steps:
         format: parquet
         columns: [{ name: id, sequence: 1 }, { name: status, choice: [old] }]
   - start: { ready-timeout: 120s }
+  # The scheduler can report ready before its executor loads an accelerated table without `partition_by`.
   - http: { method: POST, path: /v1/sql, body: 'SELECT id, status FROM orders WHERE id = 1' }
     expect: { status: 200, headers: { results-cache-status: MISS } }
+    eventually: 60s
   - http: { method: POST, path: /v1/sql, body: 'SELECT id, status FROM orders WHERE id = 2' }
     expect: { status: 200, headers: { results-cache-status: MISS } }
   - restart: {}

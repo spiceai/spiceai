@@ -10,6 +10,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+blake3.workspace = true
 app = { path = "../app" }
 arrow = { workspace = true }
 arrow-schema = { workspace = true, features = ["serde"] }

@@ -1,0 +1,123 @@
+name: object-native-insert-beside-update
+duration: 30s
+tags: []
+description: >
+  Rows are inserted into object-native Cayenne datasets without a primary key,
+  and a second statement on the same rows arrives while the insert still waits
+  for its commit: the object store is paused for 3 s. Both are acknowledged
+  once it answers again. An UPDATE changes the rows or misses them, and never
+  removes them: for an INSERT into a dataset that holds no rows, for one into a
+  dataset that holds some, and for an OTLP metrics export. A DELETE removes no
+  row its predicate is false for, and two UPDATEs of one row both count. All
+  of it holds again after a restart.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-insert-beside-update
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - &table
+      from: postgres:public.empty
+      name: empty
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+    - { <<: *table, from: 'postgres:public.filled', name: filled }
+    - { <<: *table, from: 'postgres:public.deleted', name: deleted }
+    - { <<: *table, from: 'postgres:public.counter', name: counter }
+    - from: otlp:metrics
+      name: otel_metrics
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE empty (id bigint, n bigint);
+        CREATE TABLE filled (id bigint, n bigint);
+        CREATE TABLE deleted (id bigint, n bigint);
+        CREATE TABLE counter (id bigint, n bigint);
+        INSERT INTO filled VALUES (0, 0);
+        INSERT INTO counter VALUES (1, 0);
+  - start: {}
+  # The metrics dataset holds rows before the export below.
+  - background: { id: earlier, otlp-metrics: { exports: 1, points: 5 } }
+  - stop-background: earlier
+
+  - pause-source: lake
+  - http: { path: /v1/sql, method: POST, body: "INSERT INTO empty VALUES (1, 0), (2, 0)", background: insert-empty }
+    expect: { status: 200 }
+  - http: { path: /v1/sql, method: POST, body: "INSERT INTO filled VALUES (1, 0), (2, 0)", background: insert-filled }
+    expect: { status: 200 }
+  - http: { path: /v1/sql, method: POST, body: "INSERT INTO deleted VALUES (1, 0), (2, 0)", background: insert-deleted }
+    expect: { status: 200 }
+  - http: { path: /v1/sql, method: POST, body: "UPDATE counter SET n = n + 1 WHERE id = 1", background: first-count }
+    expect: { status: 200 }
+  - background: { id: export, otlp-metrics: { exports: 1, points: 5 } }
+  - sleep: 1s
+  - http: { path: /v1/sql, method: POST, body: "UPDATE empty SET n = n + 1 WHERE id > 0", background: update-empty }
+    expect: { status: 200 }
+  - http: { path: /v1/sql, method: POST, body: "UPDATE filled SET n = n + 1 WHERE id > 0", background: update-filled }
+    expect: { status: 200 }
+  - http: { path: /v1/sql, method: POST, body: "DELETE FROM deleted WHERE id = 2", background: delete }
+    expect: { status: 200 }
+  - http: { path: /v1/sql, method: POST, body: "UPDATE counter SET n = n + 1 WHERE id = 1", background: second-count }
+    expect: { status: 200 }
+  - http: { path: /v1/sql, method: POST, body: "UPDATE otel_metrics SET unit = 'x' WHERE metric_name LIKE '%/export/%'", background: update-metrics }
+    expect: { status: 200 }
+  - sleep: 2s
+  - unpause-source: lake
+
+  - stop-background: insert-empty
+  - stop-background: insert-filled
+  - stop-background: insert-deleted
+  - stop-background: first-count
+  - stop-background: export
+  - stop-background: update-empty
+  - stop-background: update-filled
+  - stop-background: delete
+  - stop-background: second-count
+  - stop-background: update-metrics
+
+  # Both rows, once, and the UPDATE changed both or neither.
+  - &empty
+    query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(n) IN (0, 2) AS whole FROM empty
+    expect: { rows: [['2', '2', 'true']] }
+  - &filled
+    query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(n) IN (0, 2) AS whole FROM filled WHERE id > 0
+    expect: { rows: [['2', '2', 'true']] }
+  - &deleted
+    query: SELECT count(*) AS n FROM deleted WHERE id = 1
+    expect: { rows: [['1']] }
+  - &counter
+    query: SELECT id, n FROM counter
+    expect: { rows: [['1', '2']] }
+  - &metrics
+    query: SELECT count(*) AS n, count(*) FILTER (WHERE unit = 'x') IN (0, 5) AS whole FROM otel_metrics
+    expect: { rows: [['10', 'true']] }
+  - restart: {}
+  - *empty
+  - *filled
+  - *deleted
+  - *counter
+  - *metrics

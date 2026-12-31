@@ -11,6 +11,7 @@ use super::write_observer::VortexWriteObserver;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use datafusion_common::DataFusionError;
 use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::Array;
@@ -568,6 +569,44 @@ struct StagedFile {
     digest: Option<u128>,
 }
 
+/// A failed upload of a Vortex file. It keeps the store's error as its source,
+/// so the refresh can tell a store that throttled or dropped the connection,
+/// which a later attempt gets past, from one that refused the request.
+#[derive(Debug)]
+struct UploadError {
+    action: &'static str,
+    path: Path,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Failed to {} '{}': {}",
+            self.action, self.path, self.source
+        )
+    }
+}
+
+impl std::error::Error for UploadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn upload_error(
+    action: &'static str,
+    path: &Path,
+    source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> DataFusionError {
+    DataFusionError::External(Box::new(UploadError {
+        action,
+        path: path.clone(),
+        source: source.into(),
+    }))
+}
+
 /// Abort every staged upload so a failed write publishes nothing, at most
 /// [`PUBLISH_CONCURRENCY`] at once.
 async fn abort_staged_files(files: Vec<StagedFile>) {
@@ -691,10 +730,7 @@ async fn publish_concurrently(
             }
             Err(e) => {
                 if first_err.is_none() {
-                    first_err = Some(exec_datafusion_err!(
-                        "Failed to publish Vortex file '{}': {e}",
-                        file.path
-                    ));
+                    first_err = Some(upload_error("publish Vortex file", &file.path, e));
                 }
                 if clean_failed {
                     failed.push(file);
@@ -2799,9 +2835,7 @@ fn start_file_writer(
         let mut object_writer =
             StagedObjectWrite::new(object_store, path_for_task.clone(), writer.upload)
                 .await
-                .map_err(|e| {
-                    exec_datafusion_err!("Failed to start the upload for '{}': {e}", path_for_task)
-                })?
+                .map_err(|e| upload_error("start the upload for", &path_for_task, e))?
                 .with_staging_budget(writer.staging_budget.clone())
                 .with_bytes_written(bytes_written_for_task);
 
@@ -2830,9 +2864,7 @@ fn start_file_writer(
         let summary = write_options
             .write(&mut object_writer, stream_adapter)
             .await
-            .map_err(|e| {
-                exec_datafusion_err!("Failed to write Vortex file '{}': {e}", path_for_task)
-            })?;
+            .map_err(|e| upload_error("write Vortex file", &path_for_task, e))?;
         // Encoded: what is left is the upload's last step (the one PUT of a
         // small file, or a multipart upload's remaining parts and completion).
         // The receiver may be gone; the write is then not waiting on it.
@@ -2842,9 +2874,7 @@ fn start_file_writer(
         // write succeeds (see `publish_staged_files`).
         VortexWrite::shutdown(&mut object_writer)
             .await
-            .map_err(|e| {
-                exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
-            })?;
+            .map_err(|e| upload_error("stage Vortex file", &path_for_task, e))?;
         let digest = object_writer.digest(summary.size());
         if let Some(observer) = &observer {
             observer.file_staged(&path_for_task, summary.footer());
