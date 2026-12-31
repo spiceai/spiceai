@@ -108,7 +108,7 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 20] = [
+const RULE_NOT_REQUIRED: [&str; 21] = [
     // The watermark and the holds alone keep inline rows correct; readers
     // take the committed state for catalog state they do not cover.
     "group-commit-buffered-reads-4-exhaust",
@@ -5743,7 +5743,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 22] = [
+    const TEXT_ONLY: [&str; 24] = [
         "held-update",
         "action-compatibility",
         "checkpoint-packs",
