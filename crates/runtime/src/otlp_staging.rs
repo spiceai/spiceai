@@ -1757,6 +1757,7 @@ impl Lane {
         let slice = self.slice();
         let form = staged.form;
         let staged = staged.bytes;
+        let rows = exports.iter().map(|export| export.rows as u64).sum();
         tracing::debug!(
             "Staged batch {number} of staged slice '{slice}' of dataset '{}' {}",
             self.dataset,
@@ -1803,6 +1804,7 @@ impl Lane {
                     number,
                     encoded: staged,
                     form,
+                    rows,
                 },
                 RESEND_DEADLINE,
                 committed,
@@ -1964,6 +1966,7 @@ struct StagedBatch {
     number: u64,
     encoded: Vec<u8>,
     form: StagedBatchForm,
+    rows: u64,
 }
 
 /// How a batch staged in `form` ends when its writer answers, for `cause`,
@@ -1995,6 +1998,7 @@ async fn send_until_definite(
         number,
         encoded: staged,
         form,
+        rows,
     } = batch;
     let started = tokio::time::Instant::now();
     let deadline = started + deadline;
@@ -2026,13 +2030,20 @@ async fn send_until_definite(
         let writer_takes_no_rows = sent
             .as_ref()
             .is_ok_and(|answer| answer.publisher_takes_no_rows);
+        let forwarded = sent.as_ref().is_ok_and(|answer| answer.forwarded);
         let cause = match sent.map(|answer| answer.sent) {
             Ok(Sent::Committed { .. }) => {
+                if forwarded {
+                    staged_ingest::count_forwarded(&dataset.get(), signal, rows);
+                }
                 return Outcome::Committed {
                     writer_takes_no_rows,
                 };
             }
             Ok(Sent::AlreadyCommitted { .. }) => {
+                if forwarded {
+                    staged_ingest::count_forwarded(&dataset.get(), signal, rows);
+                }
                 return Outcome::CommittedBefore {
                     writer_takes_no_rows,
                 };
@@ -3272,6 +3283,7 @@ mod tests {
                     number: 1,
                     encoded: b"declaration".to_vec(),
                     form: StagedBatchForm::Files,
+                    rows: 1,
                 },
                 SHORT_DEADLINE,
                 watching,
