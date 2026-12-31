@@ -4650,6 +4650,96 @@ mod tests {
         );
     }
 
+    /// Commits land while a one-change scope holds a change that retires files,
+    /// between the reads the scope makes of it. Each lands on the state without
+    /// the held change: that state carries the commit, and readers see no
+    /// retired file. The scope's view carries the same commit and retired-set
+    /// commit as the state it was made from. The held change, once committed,
+    /// changes the retired set at the commit that carried it.
+    #[tokio::test]
+    async fn commits_beside_a_held_change_keep_the_served_commit_and_retired_sets() {
+        use crate::catalog::MetadataCatalog;
+        const COMMITS: u8 = 20;
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let prefix = Path::from("catalog");
+        let created = head_commit(&store, &prefix).await;
+        let base = domain
+            .table_change_revision(&table)
+            .await
+            .expect("the object-native catalog holds changes back");
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        let output = [compaction_output(&table, "m")];
+        let retired = |reader: &DatasetStateReader| reader.state.tables[&table].retired.len();
+        let (commit_next, mut commits_due) = tokio::sync::mpsc::unbounded_channel::<u8>();
+        let (landed, mut commits_landed) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let scope = crate::catalog::with_one_change_commits(async {
+            domain
+                .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+                .await
+                .expect("hold the replace");
+            for n in 0..=COMMITS {
+                {
+                    let lease = domain.inner.take().await;
+                    let (view, served) = (&lease.reader, lease.readers_state());
+                    assert_eq!((retired(view), retired(served)), (2, 0), "commit {n}");
+                    assert_eq!(
+                        (served.commit, served.retired_changed_at(&table)),
+                        (created + u64::from(n), created),
+                        "the state readers are served, commit {n}"
+                    );
+                    assert_eq!(
+                        (view.commit, view.retired_changed_at(&table)),
+                        (served.commit, created),
+                        "the scope's view, commit {n}"
+                    );
+                }
+                if n < COMMITS {
+                    // Applied while the scope is served its view, and carried
+                    // by the next commit.
+                    domain
+                        .reserve_sequence_numbers(&table, 1)
+                        .await
+                        .expect("reserve inside the scope");
+                    commit_next.send(n).expect("ask for a commit");
+                    commits_landed.recv().await.expect("the commit landed");
+                }
+            }
+            drop(commit_next);
+        });
+        let beside = async {
+            while let Some(n) = commits_due.recv().await {
+                domain
+                    .commit_actions(vec![super::super::position(KEY, "", Some(vec![n]))])
+                    .await
+                    .expect("a commit beside the held change");
+                let served = domain.read().await.expect("the writer's state");
+                assert_eq!(served.commit, head_commit(&store, &prefix).await);
+                assert_eq!(served.retired_changed_at(&table), created);
+                assert_eq!(retired(&served), 0, "no held change is served");
+                landed.send(()).expect("the scope waits");
+            }
+        };
+        let (((), after, held), ()) = tokio::join!(scope, beside);
+        assert!(
+            after
+                .commit_held(&domain, &table, base, &held)
+                .await
+                .expect("commit the held change"),
+            "nothing else changed the table"
+        );
+
+        let carried = head_commit(&store, &prefix).await;
+        assert_eq!(carried, created + u64::from(COMMITS) + 1, "premise");
+        assert_eq!(domain.read().await.expect("read").commit, carried);
+        assert_eq!(
+            domain.retired_files_at(&table).await.expect("read"),
+            Some((inputs.to_vec(), carried))
+        );
+        let replayed = replayed_from(&store).await;
+        assert_eq!(replayed.commit, carried);
+        assert_eq!(replayed.retired_changed.get(&table), Some(&carried));
+    }
+
     /// A forget of retired files defers while a change to the table is
     /// buffered, so it never joins a record that changes a snapshot it would
     /// forget; once the change commits alone, the forget commits.

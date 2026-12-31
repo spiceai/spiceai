@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! An UPDATE of an object-native table commits as one held change: beside
+//! A held UPDATE of an object-native table commits as one change: beside
 //! compaction, readers and cancellation it applies whole or not at all.
 
 use super::*;
