@@ -1487,6 +1487,8 @@ pub(crate) struct ProtectedSnapshotScan<'a> {
     pub(crate) json_keys: &'a [crate::json_shred::JsonKeyColumn],
     /// The query's predicate cache view, shared with its main branch.
     pub(crate) predicate_scan: Option<&'a Arc<super::predicate_cache::PredicateCacheScan>>,
+    /// The order each protected snapshot's files are read in.
+    pub(crate) sorted_ordering: super::sorted_runs::SortedScanOrdering,
 }
 
 pub(crate) struct PreparedProtectedSnapshotUpdate {
