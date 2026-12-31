@@ -1,8 +1,10 @@
 name: postgres-connection-string
 duration: 5s
 description: >
-  `pg_connection_string` takes a URI and key=value pairs, and a password that
-  contains an equals sign works in both.
+  `pg_connection_string` takes a URI and key=value pairs, a password that
+  contains an equals sign works in both, one reachable host of several is
+  enough, and two strings that differ only in `options` are not joined as one
+  connection.
 
 sources: { src: { kind: postgres } }
 
@@ -19,16 +21,42 @@ spicepod:
       name: by_pairs
       params:
         pg_connection_string: 'host=127.0.0.1 port=${sources.src.params.pg_port} user=equals_${sources.src.namespace} password=ab=cd== dbname=${sources.src.params.pg_db} sslmode=disable'
+    # Nothing listens on port 1.
+    - from: postgres:public.t
+      name: by_second_host
+      params:
+        pg_connection_string: 'host=127.0.0.1,127.0.0.1 port=1,${sources.src.params.pg_port} user=equals_${sources.src.namespace} password=ab=cd== dbname=${sources.src.params.pg_db} sslmode=disable'
+    # The same table name, which each connection finds in another schema.
+    - from: postgres:stock
+      name: north
+      params:
+        pg_connection_string: 'postgresql://equals_${sources.src.namespace}:ab%3Dcd%3D%3D@127.0.0.1:${sources.src.params.pg_port}/${sources.src.params.pg_db}?sslmode=disable&options=-csearch_path%3Dnorth'
+    - from: postgres:stock
+      name: south
+      params:
+        pg_connection_string: 'postgresql://equals_${sources.src.namespace}:ab%3Dcd%3D%3D@127.0.0.1:${sources.src.params.pg_port}/${sources.src.params.pg_db}?sslmode=disable&options=-csearch_path%3Dsouth'
 
 steps:
   - source-exec:
       src: |
-        CREATE TABLE t (id int PRIMARY KEY, v text);
-        INSERT INTO t VALUES (1, 'a'), (2, NULL);
         CREATE ROLE equals_${sources.src.namespace} LOGIN PASSWORD 'ab=cd==';
+        CREATE TABLE t ("Id" int PRIMARY KEY, "Value" text);
+        INSERT INTO t VALUES (1, 'a'), (2, NULL);
         GRANT SELECT ON t TO equals_${sources.src.namespace};
+        CREATE SCHEMA north;
+        CREATE SCHEMA south;
+        CREATE TABLE north.stock ("Id" int PRIMARY KEY, "Value" text);
+        CREATE TABLE south.stock ("Id" int PRIMARY KEY, "Value" text);
+        INSERT INTO north.stock VALUES (1, 'n1'), (2, 'n2');
+        INSERT INTO south.stock VALUES (1, 's1'), (3, 's3');
+        GRANT USAGE ON SCHEMA north, south TO equals_${sources.src.namespace};
+        GRANT SELECT ON north.stock, south.stock TO equals_${sources.src.namespace};
   - start: {}
-  - query: SELECT id, v FROM by_uri ORDER BY id
+  - query: SELECT "Id", "Value" FROM by_uri ORDER BY "Id"
     expect: { rows: [['1', a], ['2', null]] }
-  - query: SELECT id, v FROM by_pairs ORDER BY id
+  - query: SELECT "Id", "Value" FROM by_pairs ORDER BY "Id"
     expect: { rows: [['1', a], ['2', null]] }
+  - query: SELECT "Id", "Value" FROM by_second_host ORDER BY "Id"
+    expect: { rows: [['1', a], ['2', null]] }
+  - query: SELECT n."Id", n."Value" AS north, s."Value" AS south FROM north n JOIN south s ON n."Id" = s."Id"
+    expect: { rows: [['1', n1, s1]] }

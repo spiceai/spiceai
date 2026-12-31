@@ -2842,12 +2842,16 @@ mod function_support_tests {
         .build()
         .expect("build the stub ADBC pool");
         let connection = pool.connect().await.expect("a connection");
-        let listed = connection
+        let connection = connection
             .as_sync()
-            .expect("an ADBC connection answers synchronously")
-            .tables("sales_1")
-            .expect("the tables of the schema");
-        assert_eq!(listed, ["items", "orders"]);
+            .expect("an ADBC connection answers synchronously");
+        for (schema, tables) in [
+            ("sales_1", vec!["items", "orders"]),
+            ("salesX1", vec!["secret"]),
+        ] {
+            let listed = connection.tables(schema).expect("the tables of the schema");
+            assert_eq!(listed, tables, "{schema}");
+        }
     }
 
     /// Every connection of a pool on the `PostgreSQL` driver runs in UTC, so that the

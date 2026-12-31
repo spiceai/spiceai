@@ -21,16 +21,22 @@ spicepod:
 steps:
   - source-exec:
       src: |
-        CREATE TABLE averages (id int PRIMARY KEY, small numeric(38,30), large numeric(38,2));
+        CREATE TABLE averages ("Id" int PRIMARY KEY, "Small" numeric(38,30), "Large" numeric(38,2));
         INSERT INTO averages VALUES (1, 1e-25, 100000000000000000000.10), (2, 3e-25, 300000000000000000000.30), (3, 5e-25, 1), (4, NULL, NULL);
-        CREATE TABLE arrays (id int PRIMARY KEY, plain numeric[], negative_scale numeric(5,-3)[]);
-        INSERT INTO arrays VALUES (1, '{1000000000, 0.5}', '{12000}'), (2, '{12345678901.5}', '{0}'), (3, NULL, NULL);
+        CREATE TABLE arrays ("Id" int PRIMARY KEY, "Plain" numeric[], "NegativeScale" numeric(5,-3)[]);
+        INSERT INTO arrays VALUES (1, '{1000000000, 0.5}', '{12000}'), (2, '{12345678901.5, NULL}', '{0}'), (3, NULL, NULL);
   - start: {}
+  # PostgreSQL computes the average, so its type is the one that is read.
+  - explain: SELECT avg("Small") AS a FROM averages
+    contains: [VirtualExecutionPlan, 'avg("averages"."Small")']
   # Over HTTP, because the script runner's comparison of computed decimals takes 0 for 3e-25. The average
   # is returned as it is: compared in SQL, PostgreSQL would do it all.
-  - http: { path: /v1/sql, method: POST, body: 'SELECT avg(small) AS a FROM averages' }
-    expect: { status: 200, body-contains: '0.0000000000000000000000003' }
-  - http: { path: /v1/sql, method: POST, body: 'SELECT avg(large) AS a FROM averages' }
-    expect: { status: 200, body-contains: '133333333333333333333.8' }
-  - query: SELECT id, CAST(plain[1] AS DOUBLE) AS first, CAST(negative_scale[1] AS DOUBLE) AS scaled FROM arrays ORDER BY id
-    expect: { rows: [['1', '1000000000.0', '12000.0'], ['2', '12345678901.5', '0.0'], ['3', null, null]] }
+  - http: { path: /v1/sql, method: POST, body: 'SELECT avg("Small") AS a FROM averages' }
+    expect: { status: 200, body-matches: ['^\[\{"a":0\.0{24}30*\}\]$'] }
+  - http: { path: /v1/sql, method: POST, body: 'SELECT avg("Large") AS a FROM averages' }
+    expect: { status: 200, body-matches: ['^\[\{"a":133333333333333333333\.80*\}\]$'] }
+  - http: { path: /v1/sql, method: POST, body: 'SELECT "Plain", "NegativeScale" FROM arrays ORDER BY "Id"' }
+    expect:
+      status: 200
+      body-matches:
+        - '^\[\{"Plain":\[1000000000(\.0+)?,0\.50*\],"NegativeScale":\[12000(\.0+)?\]\},\{"Plain":\[12345678901\.50*,null\],"NegativeScale":\[0(\.0+)?\]\},\{"Plain":null,"NegativeScale":null\}\]$'
