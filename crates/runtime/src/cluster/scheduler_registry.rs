@@ -271,6 +271,7 @@ pub(crate) async fn start_query_server_registry(
     rt: Arc<Runtime>,
     state: &StateLocation,
     advertise_address: String,
+    build: String,
     cancel: CancellationToken,
     peers: Arc<RwLock<SchedulerPeers>>,
 ) -> Result<()> {
@@ -292,7 +293,7 @@ pub(crate) async fn start_query_server_registry(
         advertise_address,
         started_at_ms: now_ms()?,
         ttl_ms: DEFAULT_TTL_MS,
-        build_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_version: build,
         labels: HashMap::new(),
     };
     SchedulerRegistryRunner {

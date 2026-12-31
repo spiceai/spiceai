@@ -56,6 +56,7 @@ use datafusion_distributed::{
     create_distributed_plan, grpc,
 };
 use futures::{StreamExt, TryStreamExt};
+use http::{HeaderMap, HeaderName, HeaderValue};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use tokio::runtime::Handle;
@@ -77,6 +78,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// takes part in fail.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The build of the server that sends a part. A list read just before a server was
+/// upgraded still has its old build.
+const BUILD_HEADER: HeaderName = HeaderName::from_static("spice-build");
 
 /// For end-to-end tests: `off` keeps this server from splitting its queries. It
 /// still runs its part of the others'. Not a setting.
@@ -145,6 +150,7 @@ struct ServerLink {
     /// Runs this server's own part of its queries, without a connection.
     worker: Worker,
     this_server: Url,
+    build: HeaderValue,
     channels: Arc<ServerChannels>,
 }
 
@@ -154,15 +160,19 @@ impl QueryServers {
     pub(super) fn new(
         rt: &Arc<Runtime>,
         endpoint: &str,
+        build: &str,
         listed: Arc<RwLock<SchedulerPeers>>,
     ) -> Result<(Self, Worker)> {
-        let worker = worker(rt);
+        let build = HeaderValue::from_str(build)
+            .map_err(|source| DataFusionError::External(Box::new(source)))?;
+        let worker = worker(rt, build.clone());
         let servers = Self {
             listed,
             link: Arc::new(ServerLink {
                 runtime: Arc::downgrade(rt),
                 worker: worker.clone(),
                 this_server: parse_url(endpoint)?,
+                build,
                 channels: Arc::new(ServerChannels {
                     tls: rt.df.cluster_config.client_tls_config(),
                     io_runtime: rt.df.io_runtime.clone(),
@@ -334,14 +344,24 @@ fn distributed(config: SessionConfig) -> Result<SessionConfig> {
 
 /// The service that runs this server's part of other servers' queries, in the
 /// session its own queries have.
-fn worker(rt: &Arc<Runtime>) -> Worker {
+fn worker(rt: &Arc<Runtime>, build: HeaderValue) -> Worker {
     let runtime = Arc::downgrade(rt);
     Worker::from_session_builder(move |query: WorkerQueryContext| {
-        let state = part_session(&runtime, query);
+        let state =
+            from_same_build(&query.headers, &build).and_then(|()| part_session(&runtime, query));
         async move { state }
     })
     .with_runtime_env(rt.df.ctx.runtime_env())
-    .with_version(env!("CARGO_PKG_VERSION"))
+}
+
+/// Refuses a part of another build's plan, which may mean something else here.
+fn from_same_build(headers: &HeaderMap, build: &HeaderValue) -> Result<()> {
+    if headers.get(BUILD_HEADER) == Some(build) {
+        return Ok(());
+    }
+    exec_err!(
+        "Failed to run a part of another instance's query: that instance runs another build of Spice. Retry the query once every instance runs the same build."
+    )
 }
 
 fn part_session(runtime: &Weak<Runtime>, query: WorkerQueryContext) -> Result<SessionState> {
@@ -565,7 +585,11 @@ impl SplitQueryExec {
                 self.link
                     .worker
                     .to_local_worker_context(self.link.this_server.clone()),
-            );
+            )
+            .with_distributed_passthrough_headers(HeaderMap::from_iter([(
+                BUILD_HEADER,
+                self.link.build.clone(),
+            )]))?;
         let context = TaskContext::new(
             context.task_id(),
             context.session_id(),
@@ -827,6 +851,15 @@ mod tests {
         );
         assert_eq!(servers(&[this]), None);
         assert_eq!(servers(&[other, ("c", "c.internal:50052", "1")]), None);
+    }
+
+    #[test]
+    fn a_part_of_another_builds_plan_is_refused() {
+        let build = |value| HeaderValue::from_static(value);
+        let from = |sender| HeaderMap::from_iter([(BUILD_HEADER, build(sender))]);
+        assert!(from_same_build(&from("2.5.0+a"), &build("2.5.0+a")).is_ok());
+        assert!(from_same_build(&from("2.5.0+b"), &build("2.5.0+a")).is_err());
+        assert!(from_same_build(&HeaderMap::new(), &build("2.5.0+a")).is_err());
     }
 
     /// A server that joins takes its files from the others and moves none

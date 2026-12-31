@@ -929,6 +929,8 @@ pub struct ResolvedClusterConfig {
     node_advertise_host: Option<String>,
     /// Instance identity set for this runtime instead of the process-wide one.
     instance_id: Option<String>,
+    /// The commit this process was built from.
+    build_commit: Option<&'static str>,
 }
 
 impl ResolvedClusterConfig {
@@ -1097,7 +1099,25 @@ impl ResolvedClusterConfig {
             scheduler_address_url,
             node_advertise_host,
             instance_id: None,
+            build_commit: None,
         })
+    }
+
+    /// Sets the commit this process was built from; `unknown` for a build
+    /// outside a Git checkout.
+    #[must_use]
+    pub fn with_build_commit(mut self, commit: &'static str) -> Self {
+        self.build_commit = (commit != "unknown").then_some(commit);
+        self
+    }
+
+    /// The version and commit of this build. Instances exchange query plans only
+    /// with their own build, as the version alone does not tell two builds of an
+    /// unreleased version apart. `None` when the commit is not known.
+    #[must_use]
+    pub(crate) fn build(&self) -> Option<String> {
+        self.build_commit
+            .map(|commit| format!("{}+{commit}", env!("CARGO_PKG_VERSION")))
     }
 
     /// Sets the instance identity of this runtime, for processes that run several

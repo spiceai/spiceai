@@ -280,12 +280,16 @@ pub async fn start_internal_publisher_server(
     let Some(endpoint) = rt.publisher_endpoint() else {
         return serve_publisher(Arc::clone(&rt.df), None, listener, shutdown_signal).await;
     };
+    let Some(build) = rt.df.cluster_config.build() else {
+        tracing::info!(
+            "This instance runs its queries alone, as it was built outside a Git checkout and cannot tell which instances run the same build."
+        );
+        return serve_publisher(Arc::clone(&rt.df), None, listener, shutdown_signal).await;
+    };
     let listed = Arc::new(RwLock::new(SchedulerPeers::new()));
-    let (servers, query_parts) =
-        QueryServers::new(&rt, &endpoint, Arc::clone(&listed)).map_err(|source| {
-            Error::InsecureConfiguration {
-                message: source.to_string(),
-            }
+    let (servers, query_parts) = QueryServers::new(&rt, &endpoint, &build, Arc::clone(&listed))
+        .map_err(|source| Error::InsecureConfiguration {
+            message: source.to_string(),
         })?;
     let installed = rt.df.query_servers.set(servers);
     debug_assert!(installed.is_ok(), "the servers of split queries are set");
@@ -303,7 +307,13 @@ pub async fn start_internal_publisher_server(
     };
     let (served, ()) = tokio::join!(
         serve,
-        join_query_servers(Arc::clone(&rt), &endpoint, listed, leave_list.clone())
+        join_query_servers(
+            Arc::clone(&rt),
+            &endpoint,
+            build,
+            listed,
+            leave_list.clone()
+        )
     );
     served?;
     tracing::debug!("Spice Runtime internal publisher server stopped");
@@ -316,6 +326,7 @@ pub async fn start_internal_publisher_server(
 async fn join_query_servers(
     rt: Arc<Runtime>,
     endpoint: &str,
+    build: String,
     listed: Arc<RwLock<SchedulerPeers>>,
     cancel: CancellationToken,
 ) {
@@ -336,7 +347,9 @@ async fn join_query_servers(
         .split_once("://")
         .map_or(endpoint, |(_, address)| address)
         .to_string();
-    if let Err(source) = start_query_server_registry(rt, &state, address, cancel, listed).await {
+    if let Err(source) =
+        start_query_server_registry(rt, &state, address, build, cancel, listed).await
+    {
         tracing::warn!(
             "This instance runs its queries alone, as it could not join the list of instances that share '{}': {source}",
             state.location
