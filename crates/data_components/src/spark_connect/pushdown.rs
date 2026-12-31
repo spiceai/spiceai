@@ -25,6 +25,7 @@ use std::sync::Arc;
 use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use chrono::TimeZone;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::col;
 use datafusion::logical_expr::expr::{AggregateFunction, Cast, ScalarFunction, WindowFunction};
@@ -105,6 +106,7 @@ pub(super) fn function_support(time_zone: &str) -> FunctionSupport {
             }
             WindowFunctionDefinition::WindowUDF(window) => {
                 UNFRAMED_WINDOW_FUNCTIONS.contains(&window.name())
+                    && !call.params.order_by.is_empty()
             }
         }))
         .expression(Arc::new(move |expr: &Expr, scope: Option<&DFSchema>| {
@@ -227,17 +229,43 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
         Expr::Literal(value, _) => {
             holds_whole_microseconds(value)
                 && !value.data_type().is_unsigned_integer()
-                && !matches!(value.data_type(), DataType::Interval(_))
+                && !matches!(
+                    value.data_type(),
+                    // Spark reads `1.5E0` as a `DOUBLE`.
+                    DataType::Interval(_) | DataType::Float16 | DataType::Float32
+                )
                 || is_interval_spark_takes(value)
         }
+        // Spark compares lower case, in which one sigma has two forms, and has no `SIMILAR TO`.
+        Expr::Like(like) => !like.case_insensitive,
+        Expr::SimilarTo(_) => false,
         Expr::AggregateFunction(call) => {
             !averages_a_decimal(call.func.name(), &call.params.args, scope)
         }
         Expr::WindowFunction(call) => {
             !averages_a_decimal(call.fun.name(), &call.params.args, scope)
+                // The default of `lag` and `lead` becomes a value of the first argument's type.
+                && match call.params.args.as_slice() {
+                    [value, _, default] => share_a_type(&[value.clone(), default.clone()], scope, utc),
+                    _ => true,
+                }
         }
         _ => true,
     }
+}
+
+/// Whether an operand holds an integer literal that is no `BIGINT`, as a bound parameter can
+/// be. The dialect writes each as one, whose wider type can cost a decimal product a digit.
+fn holds_a_narrow_literal(binary: &BinaryExpr) -> bool {
+    [&binary.left, &binary.right].into_iter().any(|operand| {
+        operand
+            .exists(|expr| {
+                Ok(literal(expr).is_some_and(|value| {
+                    value.data_type().is_integer() && value.data_type() != DataType::Int64
+                }))
+            })
+            .unwrap_or(true)
+    })
 }
 
 /// Whether an interval can be written as months, or as days and a time of day. One sign
@@ -280,7 +308,7 @@ fn arithmetic_reads_the_same(binary: &BinaryExpr, scope: &DFSchema) -> bool {
         return false;
     };
     let divides = matches!(op, Operator::Divide | Operator::Modulo);
-    if divides && !divides_without_error(right) {
+    if divides && !divides_without_error(right) || holds_a_narrow_literal(binary) {
         return false;
     }
     match (&from, &to) {
@@ -784,6 +812,12 @@ mod tests {
             "tsn + INTERVAL '1 month 1 day'",
             "tsn + INTERVAL '-1 hour'",
             "tsn + INTERVAL '36 hours'",
+            "s ILIKE 'x'",
+            "s NOT ILIKE 'x'",
+            "s SIMILAR TO 'x'",
+            "row_number() OVER ()",
+            "lag(k) OVER (PARTITION BY v)",
+            "lag(ts, 1, '2024-11-03 01:30:00') OVER (ORDER BY k)",
         ]
         .into_iter()
         .filter_map(sent)
@@ -855,6 +889,7 @@ mod tests {
                 "(`tsn` + INTERVAL '0 0:0:0.001' DAY TO SECOND)",
             ),
             ("s IS DISTINCT FROM 'a'", "(`s` IS DISTINCT FROM 'a')"),
+            ("s LIKE 'x%'", "`s` LIKE 'x%'"),
         ] {
             let sql_sent = sent(sql).unwrap_or_else(|| panic!("{sql} stayed in Spice"));
             assert_eq!(sql_sent, expected, "{sql}");
@@ -870,6 +905,24 @@ mod tests {
         assert!(function_support("UTC").supports(&expr, Some(&schema)));
         let sql = expr_to_sql(&expr, schema.inner()).expect("SQL for Spark");
         assert_eq!(sql, "(`d` > 1.5)");
+    }
+
+    /// A parameter of a prepared statement is a literal of the type it was declared with.
+    #[test]
+    fn a_literal_spark_would_read_as_a_wider_type_is_not_sent() {
+        let schema = schema();
+        let k = || datafusion::prelude::col("k");
+        let r = || datafusion::prelude::col("r");
+        let sent = |expr: &Expr| function_support("UTC").supports(expr, Some(&schema));
+        assert!(!sent(&(k() + datafusion::prelude::lit(1_i32))));
+        assert!(!sent(
+            &(k() * datafusion::prelude::coalesce(vec![k(), datafusion::prelude::lit(1_i32)]))
+        ));
+        assert!(sent(&(k() + datafusion::prelude::lit(1_i64))));
+        assert!(sent(&k().eq(datafusion::prelude::lit(1_i32))));
+        assert!(!sent(&(r() + datafusion::prelude::lit(1.5_f32))));
+        assert!(!sent(&r().gt(datafusion::prelude::lit(0.15_f32))));
+        assert!(sent(&r().gt(datafusion::prelude::lit(0.15_f64))));
     }
 
     /// Shapes of TPC-H and TPC-DS, which run in Spark as a whole only if each is sent.

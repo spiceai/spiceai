@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn a_union_of_columns_of_two_types_is_not_sent() {
         use arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::logical_expr::{LogicalPlan, Union, col, table_scan};
+        use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, Union, col, table_scan};
         use std::sync::Arc;
 
         let schema = Schema::new(vec![
@@ -283,7 +283,7 @@ mod tests {
             let inputs = columns.map(|column| {
                 table_scan(Some("t"), &schema, None)
                     .and_then(|scan| scan.project([col(column).alias("x")]))
-                    .and_then(|scan| scan.build())
+                    .and_then(LogicalPlanBuilder::build)
                     .map(Arc::new)
                     .expect("an input")
             });
