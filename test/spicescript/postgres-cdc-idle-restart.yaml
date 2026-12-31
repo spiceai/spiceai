@@ -1,0 +1,53 @@
+name: postgres-cdc-idle-restart
+duration: 12s
+description: >
+  A PostgreSQL CDC dataset that restarts with nothing to catch up on, on a
+  source where nothing happens, is Ready at once: it asks the source how far
+  its log goes instead of waiting to be told.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-idle-restart
+  datasets:
+    - from: postgres:public.a
+      name: a
+      params:
+        $merge: ${sources.src.params}
+        # Longer than a restart may take, so none can be ended by the regular
+        # question.
+        pg_replication_status_interval: 10m
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+defaults:
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+
+steps:
+  # Nothing but the changes below may move the source's log or make it send a
+  # keepalive, either of which can end the wait this looks for: it has no
+  # timeout, and the processes that write by themselves are stopped (vacuum, and
+  # the background writer's record of the running transactions every 15 s).
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          EXECUTE format('ALTER DATABASE %I SET wal_sender_timeout = 0', current_database());
+          EXECUTE format('COPY (SELECT 1) TO PROGRAM %L', 'cat > /dev/null; kill -STOP ' ||
+            (SELECT string_agg(pid::text, ' ') FROM pg_stat_activity WHERE backend_type IN ('background writer', 'autovacuum launcher')));
+        END $$;
+        CREATE TABLE a (id int PRIMARY KEY, v text);
+        CREATE TABLE other (id int, v text);
+        INSERT INTO a SELECT i, 'a' || i FROM generate_series(1, 1000) i;
+  - start: {}
+  # A restarted replication connection makes the source read this again before
+  # it is back at the last change.
+  - source-exec: { src: "INSERT INTO other SELECT i, repeat('x', 100) FROM generate_series(1, 100000) i" }
+  # Last, a change that leaves the source nothing to clean up.
+  - source-exec: { src: "INSERT INTO a VALUES (1001, 'last')" }
+  - query: SELECT * FROM a
+    eventually: 30s
+  - restart: { ready-timeout: 60s }
+  - query: SELECT * FROM a
