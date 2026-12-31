@@ -37,11 +37,14 @@ const PER_FILE_NANOS: f64 = 3_000_000.0;
 const PER_BYTE_NANOS: f64 = 1.0;
 
 /// About how long the scans of data files in `plan` take one server that has the
-/// files in its cache, with a core for each partition of `plan`.
+/// files in its cache, with a core for each partition of `plan` or of a scan in
+/// it.
 pub(super) fn scan_time(plan: &Arc<dyn ExecutionPlan>) -> Result<Duration> {
     let (mut files, mut bytes) = (0.0, 0.0);
+    let mut cores = plan.output_partitioning().partition_count().max(1);
     plan.apply(|node| {
         if let Some((config, source)) = vortex_scan(node) {
+            cores = cores.max(node.output_partitioning().partition_count());
             let columns = columns_read(source);
             for file in config.file_groups.iter().flat_map(FileGroup::iter) {
                 let share = share_of_file(file);
@@ -51,8 +54,7 @@ pub(super) fn scan_time(plan: &Arc<dyn ExecutionPlan>) -> Result<Duration> {
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    let cores = as_f64(plan.output_partitioning().partition_count().max(1));
-    let nanos = (files * PER_FILE_NANOS + bytes * PER_BYTE_NANOS) / cores;
+    let nanos = (files * PER_FILE_NANOS + bytes * PER_BYTE_NANOS) / as_f64(cores);
     let time = Duration::try_from_secs_f64(nanos / 1e9).unwrap_or(Duration::MAX);
     tracing::debug!(
         "Reading {bytes:.0} bytes of {files:.1} data files on {cores} cores takes about {time:?}"
