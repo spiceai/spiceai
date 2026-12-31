@@ -80,7 +80,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef, ScalarFunctionExpr};
@@ -647,8 +647,8 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
         if let Some((config, source)) = vortex_scan(node) {
             let cache = cache?;
             let mut rows = None;
-            scan_parts(config, source, &shaping, &mut parts, &mut rows)?;
-            let window_group = window_group(aggregate, &shaping, node);
+            let columns = scan_parts(config, source, &shaping, &mut parts, &mut rows)?;
+            let window_group = window_group(aggregate, &shaping, &columns, config);
             return Some(Matched {
                 window_group,
                 remote_store,
@@ -722,25 +722,48 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
 fn window_group(
     aggregate: &AggregateExec,
     shaping: &[&Arc<dyn ExecutionPlan>],
-    scan: &Arc<dyn ExecutionPlan>,
+    columns: &ProjectionExprs,
+    config: &FileScanConfig,
 ) -> Option<WindowGroup> {
     let [function] = aggregate.aggr_expr() else {
         return None;
     };
-    if !counts_rows(function)
-        || shaping.iter().any(|node| !node.is::<ProjectionExec>())
-        || !super::scan::plan_outputs_table_columns(scan)
-        || shaping
-            .iter()
-            .any(|node| !super::scan::plan_outputs_table_columns(node))
-    {
+    if !counts_rows(function) || shaping.iter().any(|node| !node.is::<ProjectionExec>()) {
         return None;
+    }
+    // Check the composed projection, including any expression pushed into
+    // Vortex. Low-cardinality string grouping keys can be dictionary encoded.
+    // Only a lossless change of representation preserves the stored groups.
+    let schema = config.file_schema();
+    for projected in columns.iter() {
+        let expr = if let Some(cast) = projected.expr.downcast_ref::<CastExpr>() {
+            let DataType::Dictionary(key, value) = cast.cast_type() else {
+                return None;
+            };
+            if **key != DataType::UInt32
+                || !matches!(**value, DataType::Utf8 | DataType::Utf8View)
+                || cast.expr().data_type(schema).ok()? != **value
+            {
+                return None;
+            }
+            cast.expr()
+        } else {
+            &projected.expr
+        };
+        let column = expr.downcast_ref::<Column>()?;
+        if column.name() != projected.alias
+            || schema.index_of(column.name()).ok()? != column.index()
+        {
+            return None;
+        }
     }
     match aggregate.group_expr().expr() {
         [] => Some(WindowGroup::Total),
-        [(expr, _)] => Some(WindowGroup::By(
-            expr.downcast_ref::<Column>()?.name().to_owned(),
-        )),
+        [(expr, _)] => {
+            let group = expr.downcast_ref::<Column>()?;
+            let projected = columns.as_ref().get(group.index())?;
+            (projected.alias == group.name()).then(|| WindowGroup::By(projected.alias.clone()))
+        }
         _ => None,
     }
 }
@@ -859,7 +882,7 @@ fn scan_parts(
     shaping: &[&Arc<dyn ExecutionPlan>],
     parts: &mut Vec<Part>,
     rows: &mut Option<Arc<[Part]>>,
-) -> Option<()> {
+) -> Option<ProjectionExprs> {
     if config.limit.is_some() || !config.table_partition_cols().is_empty() {
         return None;
     }
@@ -917,7 +940,7 @@ fn scan_parts(
     }
     projection_parts(&columns, parts)?;
     *rows = keyed.then(|| Arc::from(row_parts));
-    Some(())
+    Some(columns)
 }
 
 fn projection_parts(columns: &ProjectionExprs, parts: &mut Vec<Part>) -> Option<()> {
