@@ -29,6 +29,10 @@ sources:
       --advertise-kafka-addr, 'internal://127.0.0.1:9092,external://127.0.0.1:${port.19092}']
     ready: rpk cluster health | grep -E 'Healthy:.+true'
 
+variants:
+  default:
+    env: { SPICESCRIPT_NOT_A_PORT: not-a-port-canary }
+
 spicepod:
   version: v1
   kind: Spicepod
@@ -77,7 +81,7 @@ steps:
         | rpk topic produce dbz_keyless_${sources.kafka.namespace}
   - generate:
       lake: { table: t, rows: 1, seed: 1, files: 1, format: parquet, columns: [{ name: id, sequence: 1 }] }
-  - start: { ready: false, env: { SPICESCRIPT_NOT_A_PORT: not-a-port-canary } }
+  - start: { ready: false }
   - query: SELECT count(*) AS n FROM my_healthy
     expect: { rows: [['1']] }
     eventually: 60s
@@ -131,7 +135,7 @@ steps:
   # Key-pair auth signs a JWT before connecting, so a fake account still exercises signing.
   - assert-status: { dataset: sf_keypair_bad_account, status: Error, message-contains: "Failed to authenticate with Snowflake" }
     eventually: 30s
-  - assert-log: { contains: ["the catalog my_catalog_bad_port (mysql) with an invalid configuration. `mysql_tcp_port` must be a port number"], lacks: ['panicked at', 'not-a-port-canary'] }
+  - assert-log: { contains: ['the catalog my_catalog_bad_port \(mysql\) with an invalid configuration\. `mysql_tcp_port` must be a port number'], lacks: ['panicked at', 'not-a-port-canary'] }
   # The MongoDB driver gives up selecting a server after 30 seconds.
   - assert-status: { dataset: mg_bad_host, status: Error, message-contains: "Cannot connect to the dataset mg_bad_host (mongodb)" }
     eventually: 60s
