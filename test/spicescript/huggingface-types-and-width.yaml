@@ -346,20 +346,20 @@ steps:
     oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date::VARCHAR AS c_date, strftime(c_ts, '%Y-%m-%d %H:%M:%S.%f') AS c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
     comparison: exact
     expect: { oracle: want }
-  - query: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_parquet'
-    oracle-sql: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
+  - query: SELECT column_name, data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_parquet'
+    oracle-sql: SELECT column_name, 'Int32' AS data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
     expect: { oracle: want }
   - query: SELECT * FROM wide_parquet ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
     expect: { oracle: want }
-  - query: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_csv'
-    oracle-sql: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
+  - query: SELECT column_name, data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_csv'
+    oracle-sql: SELECT column_name, 'Int64' AS data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
     expect: { oracle: want }
   - query: SELECT * FROM wide_csv ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
     expect: { oracle: want }
-  - query: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_jsonl'
-    oracle-sql: SELECT column_name, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
+  - query: SELECT column_name, data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide_jsonl'
+    oracle-sql: SELECT column_name, 'Int64' AS data_type, ordinal_position - min(ordinal_position) OVER () AS position FROM information_schema.columns WHERE table_name = 'wide'
     expect: { oracle: want }
   - query: SELECT * FROM wide_jsonl ORDER BY id
     oracle-sql: SELECT * FROM wide ORDER BY id
