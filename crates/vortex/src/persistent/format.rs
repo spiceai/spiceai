@@ -51,6 +51,7 @@ use futures::FutureExt;
 use futures::StreamExt as _;
 use futures::TryStreamExt as _;
 use futures::stream;
+use futures::stream::BoxStream;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::path::Path;
@@ -89,7 +90,8 @@ use super::reader::{DefaultVortexReaderFactory, VortexReaderFactory as _, object
 use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
-use super::sorted_file::SortedFileOrder;
+use super::sorted_file::FileRowOrder;
+use super::sorted_file::footer_records;
 use super::source::VortexSource;
 use super::upload::FileUpload;
 use super::upload::StagingBudget;
@@ -354,7 +356,7 @@ pub struct VortexFormat {
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
     segment_cache: Option<Arc<SharedSegmentCache>>,
     write_shard: Option<WriteShardConfig>,
-    sorted_files: Option<SortedFileOrder>,
+    sorted_files: Option<Arc<dyn FileRowOrder>>,
     write_strategy: Option<Arc<dyn LayoutStrategy>>,
     file_upload: FileUpload,
     encode_lease: Option<EncodeLease>,
@@ -854,23 +856,21 @@ impl VortexFormat {
 
     /// Returns a format whose writes hold every file's rows in `order`: each
     /// row is checked as it is written, a row out of order fails the write, and
-    /// each file's footer records the order (see
-    /// [`SortedFileOrder::attested_by`]). The write's input must already be in
-    /// `order`; splitting it across shard writers keeps each file's rows in it,
-    /// but a shard's run sort would not, so this format runs none.
+    /// each file's footer records the order (see [`Self::files_recording`]).
+    /// The write's input must already be in `order`; splitting it across shard
+    /// writers keeps each file's rows in it, but a shard's run sort would not,
+    /// so this format runs none.
     #[must_use]
-    pub fn with_sorted_files(&self, order: SortedFileOrder) -> Self {
+    pub fn with_sorted_files(&self, order: Arc<dyn FileRowOrder>) -> Self {
         Self {
             sorted_files: Some(order),
             ..self.clone()
         }
     }
 
-    /// Whether every file in `files` attests, in its footer, that its rows are
-    /// in `order` (see [`SortedFileOrder::attested_by`]). Reads each footer from
-    /// the session's file metadata cache, opening and caching the ones it lacks,
-    /// up to [`SORTED_ATTESTATION_READ_CONCURRENCY`] at a time; returns on the
-    /// first file without the attestation. An empty `files` attests nothing.
+    /// Whether every file in `files` records, in its footer, that its rows are
+    /// in `order`. Returns on the first file that does not, and reads footers as
+    /// [`Self::files_recording`] does. An empty `files` records nothing.
     ///
     /// # Errors
     ///
@@ -880,57 +880,93 @@ impl VortexFormat {
         state: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         files: Vec<ObjectMeta>,
-        order: &SortedFileOrder,
+        order: &dyn FileRowOrder,
     ) -> DFResult<bool> {
-        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
         let mut any = false;
-        let mut checks = stream::iter(files.into_iter().map(|object| {
-            let store = Arc::clone(store);
-            let session = self.session.clone();
-            let footer_initial_read_size = self.opts.footer_initial_read_size_bytes;
-            let file_metadata_cache = Arc::clone(&file_metadata_cache);
-            let order = order.clone();
-            async move {
-                let cached = file_metadata_cache
-                    .get(&object.location)
-                    .filter(|entry| entry.is_valid_for(&object))
-                    .and_then(|entry| {
-                        entry
-                            .file_metadata
-                            .as_any()
-                            .downcast_ref::<CachedVortexMetadata>()
-                            .map(|m| order.attested_by(m.footer()))
-                    });
-                if let Some(attested) = cached {
-                    return Ok(attested);
-                }
-                let reader = object_store_reader(store, &object, &session, self.expected_etags);
-                let vxf = session
-                    .open_options()
-                    .with_initial_read_size(footer_initial_read_size)
-                    .with_file_size(object.size)
-                    .open_read(reader)
-                    .await
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "Failed to open Vortex file {}: {e}",
-                            object.location
-                        ))
-                    })?;
-                let cached = Arc::new(CachedVortexMetadata::new(&vxf));
-                let attested = order.attested_by(cached.footer());
-                cache_footer(&file_metadata_cache, object, cached, "files_attest_sorted");
-                Ok::<_, DataFusionError>(attested)
-            }
-        }))
-        .buffer_unordered(SORTED_ATTESTATION_READ_CONCURRENCY);
-        while let Some(attested) = checks.next().await {
-            if !attested? {
+        let mut checks = self.footers_recording(state, store, files, order);
+        while let Some(recorded) = checks.next().await {
+            if !recorded? {
                 return Ok(false);
             }
             any = true;
         }
         Ok(any)
+    }
+
+    /// For each of `files`, in their order, whether its footer records that its
+    /// rows are in `order` (see [`FileRowOrder::metadata_key`]). Reads each
+    /// footer from the session's file metadata cache, opening and caching the
+    /// ones it lacks, up to [`SORTED_ATTESTATION_READ_CONCURRENCY`] at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a footer that is not cached cannot be read.
+    pub async fn files_recording(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        files: Vec<ObjectMeta>,
+        order: &dyn FileRowOrder,
+    ) -> DFResult<Vec<bool>> {
+        self.footers_recording(state, store, files, order)
+            .try_collect()
+            .await
+    }
+
+    fn footers_recording(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        files: Vec<ObjectMeta>,
+        order: &dyn FileRowOrder,
+    ) -> BoxStream<'static, DFResult<bool>> {
+        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let store = Arc::clone(store);
+        let session = self.session.clone();
+        let footer_initial_read_size = self.opts.footer_initial_read_size_bytes;
+        let expected_etags = self.expected_etags;
+        let metadata_key: Arc<str> = Arc::from(order.metadata_key());
+        stream::iter(files)
+            .map(move |object| {
+                let store = Arc::clone(&store);
+                let session = session.clone();
+                let file_metadata_cache = Arc::clone(&file_metadata_cache);
+                let metadata_key = Arc::clone(&metadata_key);
+                async move {
+                    let cached = file_metadata_cache
+                        .get(&object.location)
+                        .filter(|entry| entry.is_valid_for(&object))
+                        .and_then(|entry| {
+                            entry
+                                .file_metadata
+                                .as_any()
+                                .downcast_ref::<CachedVortexMetadata>()
+                                .map(|m| footer_records(m.footer(), &metadata_key))
+                        });
+                    if let Some(recorded) = cached {
+                        return Ok(recorded);
+                    }
+                    let reader = object_store_reader(store, &object, &session, expected_etags);
+                    let vxf = session
+                        .open_options()
+                        .with_initial_read_size(footer_initial_read_size)
+                        .with_file_size(object.size)
+                        .open_read(reader)
+                        .await
+                        .map_err(|e| {
+                            DataFusionError::Execution(format!(
+                                "Failed to open Vortex file {}: {e}",
+                                object.location
+                            ))
+                        })?;
+                    let cached = Arc::new(CachedVortexMetadata::new(&vxf));
+                    let recorded = footer_records(cached.footer(), &metadata_key);
+                    cache_footer(&file_metadata_cache, object, cached, "files_recording");
+                    Ok(recorded)
+                }
+            })
+            .buffered(SORTED_ATTESTATION_READ_CONCURRENCY)
+            .boxed()
     }
 
     /// Returns a format whose writes use `strategy` in place of the writer's default layout

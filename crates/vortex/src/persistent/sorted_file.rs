@@ -16,6 +16,7 @@
 //! file written without it (by a build that predates it, or by a write that
 //! does not sort) is simply not a sorted run.
 
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow_schema::Schema;
@@ -28,6 +29,39 @@ use datafusion_common::arrow::row::SortField;
 use datafusion_common::exec_datafusion_err;
 use twox_hash::XxHash3_64;
 use vortex::file::Footer;
+
+/// An order a write holds the rows of each of its files in, and the footer key
+/// that records it.
+///
+/// A file carries the key only if its write checked every one of its rows with
+/// [`Self::checker`], so the key must change with anything that changes which
+/// order that is.
+pub trait FileRowOrder: Debug + Send + Sync {
+    /// The footer metadata key that records the order, at most 64 bytes long.
+    fn metadata_key(&self) -> &str;
+
+    /// The metadata segment's contents, for a person reading the file. Readers
+    /// decide on the key alone.
+    fn describe(&self) -> String;
+
+    /// A checker for the rows of one file of `schema`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when rows of `schema` cannot be checked.
+    fn checker(&self, schema: &Schema) -> DFResult<Box<dyn RowOrderChecker>>;
+}
+
+/// Checks that the rows of one file arrive in a [`FileRowOrder`].
+pub trait RowOrderChecker: Send {
+    /// Checks `batch`, the file's next rows, against the order and the rows
+    /// before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a row is out of order.
+    fn check(&mut self, batch: &RecordBatch) -> DFResult<()>;
+}
 
 /// Prefix of the footer metadata key that records a file's sort order. The
 /// version is part of the key, so a change to what the key attests uses a new
@@ -76,18 +110,26 @@ impl SortedFileOrder {
     pub fn metadata_key(&self) -> &str {
         &self.metadata_key
     }
+}
 
-    /// Whether `footer` attests that its file's rows are in this order.
-    #[must_use]
-    pub fn attested_by(&self, footer: &Footer) -> bool {
-        footer.metadata_segment(&self.metadata_key).is_some()
+impl FileRowOrder for SortedFileOrder {
+    fn metadata_key(&self) -> &str {
+        &self.metadata_key
     }
 
-    /// The metadata segment's contents: the order spelled out, for a person
-    /// reading the file. Readers decide on the key alone.
-    pub(super) fn describe(&self) -> String {
+    fn describe(&self) -> String {
         canonical(&self.columns)
     }
+
+    fn checker(&self, schema: &Schema) -> DFResult<Box<dyn RowOrderChecker>> {
+        Ok(Box::new(SortOrderVerifier::try_new(self, schema)?))
+    }
+}
+
+/// Whether `footer` records the order whose [`FileRowOrder::metadata_key`] is
+/// `metadata_key`.
+pub(super) fn footer_records(footer: &Footer, metadata_key: &str) -> bool {
+    footer.metadata_segment(metadata_key).is_some()
 }
 
 /// The canonical text of an order: one `name direction nulls` entry per column,
@@ -159,10 +201,11 @@ impl SortOrderVerifier {
             last: None,
         })
     }
+}
 
-    /// Check `batch`, the file's next rows, against the order and the rows
-    /// before it. An error names the first row out of order.
-    pub(super) fn check(&mut self, batch: &RecordBatch) -> DFResult<()> {
+impl RowOrderChecker for SortOrderVerifier {
+    /// An error names the first row out of order.
+    fn check(&mut self, batch: &RecordBatch) -> DFResult<()> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
@@ -200,7 +243,7 @@ mod tests {
     use datafusion_common::arrow::array::{Int64Array, RecordBatch, StringArray};
     use datafusion_common::arrow::compute::SortOptions;
 
-    use super::{SortOrderVerifier, SortedColumn, SortedFileOrder};
+    use super::{RowOrderChecker, SortOrderVerifier, SortedColumn, SortedFileOrder};
 
     fn order(columns: &[(&str, bool, bool)]) -> SortedFileOrder {
         SortedFileOrder::new(

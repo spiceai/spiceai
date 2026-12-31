@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::sorted_file::SortOrderVerifier;
-use super::sorted_file::SortedFileOrder;
+use super::sorted_file::FileRowOrder;
+use super::sorted_file::RowOrderChecker;
 use super::write_observer::VortexWriteObserver;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
@@ -728,7 +728,7 @@ pub(super) struct FileWriterConfig {
     /// When set, every file of the write must hold its rows in this order: the
     /// writer checks each row and fails the write on one out of order, and
     /// records the order in the file's footer (see [`super::sorted_file`]).
-    pub(super) sorted: Option<SortedFileOrder>,
+    pub(super) sorted: Option<Arc<dyn FileRowOrder>>,
 }
 
 impl FileWriterConfig {
@@ -2808,14 +2808,15 @@ fn start_file_writer(
         let array_session = writer.session.clone();
         // A sorted write checks this file's rows as they pass to the encoder;
         // the footer's attestation is written only when every row was checked.
-        let mut verifier: Option<SortOrderVerifier> = None;
+        let mut verifier: Option<Box<dyn RowOrderChecker>> = None;
         let sorted = writer.sorted.clone();
         let stream = receiver.map(move |rb| {
             if let Some(order) = &sorted {
                 let verifier = match &mut verifier {
                     Some(verifier) => verifier,
                     None => verifier.insert(
-                        SortOrderVerifier::try_new(order, &rb.schema())
+                        order
+                            .checker(&rb.schema())
                             .map_err(|e| vortex_err!("{e}"))?,
                     ),
                 };
@@ -6566,7 +6567,7 @@ mod tests {
         max_open_files: usize,
         max_buffered_bytes: usize,
         observer: Option<Arc<dyn super::VortexWriteObserver>>,
-        sorted: Option<super::SortedFileOrder>,
+        sorted: Option<Arc<dyn super::FileRowOrder>>,
     ) -> datafusion_common::Result<Vec<super::WrittenFile>> {
         run_partitioned_write_growing(
             pool,
@@ -6599,7 +6600,7 @@ mod tests {
     struct WriteExtras {
         target_file_size: Option<u64>,
         observer: Option<Arc<dyn super::VortexWriteObserver>>,
-        sorted: Option<super::SortedFileOrder>,
+        sorted: Option<Arc<dyn super::FileRowOrder>>,
     }
 
     #[expect(
@@ -8657,8 +8658,8 @@ mod tests {
         Ok(())
     }
 
-    fn ts_ascending() -> super::SortedFileOrder {
-        super::SortedFileOrder::new(vec![crate::persistent::SortedColumn {
+    fn ts_ascending() -> crate::persistent::SortedFileOrder {
+        crate::persistent::SortedFileOrder::new(vec![crate::persistent::SortedColumn {
             name: "ts".to_string(),
             options: datafusion_common::arrow::compute::SortOptions::default(),
         }])
@@ -8700,7 +8701,7 @@ mod tests {
             2,
             0,
             None,
-            Some(ts_ascending()),
+            Some(Arc::new(ts_ascending())),
         )
         .await?;
 
@@ -8712,7 +8713,10 @@ mod tests {
         let order = ts_ascending();
         for file in &files {
             assert!(
-                order.attested_by(file.summary.footer()),
+                crate::persistent::sorted_file::footer_records(
+                    file.summary.footer(),
+                    order.metadata_key(),
+                ),
                 "file {} does not record the write's order",
                 file.path
             );
@@ -8796,7 +8800,7 @@ mod tests {
             64,
             PARTITION_HOLD_BYTES,
             None,
-            Some(ts_ascending()),
+            Some(Arc::new(ts_ascending())),
         )
         .await
         .err()
@@ -8855,7 +8859,7 @@ mod tests {
             4,
             PARTITION_HOLD_BYTES,
             None,
-            Some(ts_ascending()),
+            Some(Arc::new(ts_ascending())),
         )
         .await
         .err()

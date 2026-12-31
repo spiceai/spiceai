@@ -51,7 +51,7 @@ pub use segment_cache::{
 };
 pub use sink::MAX_REPORTED_PARTITION_KEY_BYTES;
 pub use sink::PartitionEncoders;
-pub use sorted_file::{SortedColumn, SortedFileOrder};
+pub use sorted_file::{FileRowOrder, RowOrderChecker, SortedColumn, SortedFileOrder};
 pub use source::VortexSource;
 pub use upload::FileUpload;
 pub use write_observer::VortexWriteObserver;
@@ -1602,8 +1602,9 @@ mod tests {
             },
         }])
         .expect("an order over one column");
-        let format =
-            Arc::new(VortexFormat::new(VortexSession::default()).with_sorted_files(order.clone()));
+        let format = Arc::new(
+            VortexFormat::new(VortexSession::default()).with_sorted_files(Arc::new(order.clone())),
+        );
 
         let cases: [(&str, Vec<Vec<i64>>, bool); 3] = [
             ("in_order", vec![vec![1, 2, 2], vec![3, 5]], true),

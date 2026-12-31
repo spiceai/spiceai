@@ -3782,6 +3782,7 @@ dependencies = [
  "tpchgen",
  "tracing",
  "tracing-subscriber",
+ "twox-hash",
  "url",
  "util",
  "uuid 1.23.2",

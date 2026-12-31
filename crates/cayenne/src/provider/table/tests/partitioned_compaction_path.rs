@@ -1996,7 +1996,7 @@ async fn protected_rewrite(
             files,
         })
         .collect();
-    let order = provider.protected_rewrite_order();
+    let order = provider.protected_rewrite_order().expect("order");
     let read = provider
         .plan_rewrite_read(
             &state,
@@ -2009,15 +2009,15 @@ async fn protected_rewrite(
         )
         .await
         .expect("plan the read");
-    let plans = match read {
-        RewriteRead::Union(plans) => vec![union_of(plans).expect("union the inputs")],
-        RewriteRead::KeyGroups(plans) => plans,
+    let groups = match read {
+        RewriteRead::Union(inputs) => vec![inputs],
+        RewriteRead::KeyGroups(groups) => groups,
     };
     let mut shown = String::new();
     let mut batches = Vec::new();
-    for plan in plans {
+    for inputs in groups {
         let plan = provider
-            .order_rewrite_plan(plan, &order, &ctx.task_ctx())
+            .order_merge_inputs(inputs, &order, &ctx.task_ctx())
             .expect("order the read");
         shown += &datafusion::physical_plan::displayable(plan.as_ref())
             .indent(false)
@@ -2031,22 +2031,17 @@ async fn protected_rewrite(
     (shown, batches)
 }
 
-/// The files a protected rewrite of a table clustered on one column writes are
-/// sorted runs, so the next one merges them, and drops the rows deleted since. A
-/// curve's files are sorted again.
+/// The files a protected rewrite of a clustered table writes record their
+/// order, one column's or a curve's, so the next one merges them, and drops the
+/// rows deleted since.
 #[rstest::rstest]
-#[case::one_column(Layout::ClusteredByV, true)]
-#[case::curve(Layout::ClusteredByVAndId, false)]
+#[case::one_column("protected_runs", Layout::ClusteredByV)]
+#[case::curve("protected_curve", Layout::ClusteredByVAndId)]
 #[tokio::test]
 async fn a_protected_rewrite_merges_the_files_the_last_one_wrote(
+    #[case] name: &str,
     #[case] layout: Layout,
-    #[case] merges: bool,
 ) {
-    let name = if merges {
-        "protected_runs"
-    } else {
-        "protected_curve"
-    };
     let (table, mut expected) = table_of_interleaved_runs_of(name, layout, 1).await;
     assert!(
         table
@@ -2063,7 +2058,8 @@ async fn a_protected_rewrite_merges_the_files_the_last_one_wrote(
 
     // The run stands in for two of its size.
     let (plan, batches) = protected_rewrite(&table.provider, &[&runs[0], &runs[0]]).await;
-    assert_eq!(!plan.contains("SortExec"), merges, "{plan}");
+    assert!(!plan.contains("SortExec"), "{plan}");
+    assert!(!plan.contains("sorts_rest=true"), "{plan}");
     let column = |name: &str| -> Vec<i64> {
         batches
             .iter()
@@ -2077,11 +2073,141 @@ async fn a_protected_rewrite_merges_the_files_the_last_one_wrote(
             })
             .collect()
     };
-    assert_eq!(column("v").is_sorted(), merges, "in v order");
+    match table.provider.protected_rewrite_order().expect("order") {
+        RewriteOrder::Curve(_) => {
+            assert!(
+                curve_keys_of(&table.provider, &batches).is_sorted(),
+                "in curve order"
+            );
+        }
+        _ => assert!(column("v").is_sorted(), "in v order"),
+    }
     let mut ids = column("id");
     ids.sort_unstable();
     let twice: Vec<i64> = expected.iter().flat_map(|id| [*id, *id]).collect();
     assert_eq!(ids, twice, "each run's rows without the deleted ones");
+}
+
+/// The curve key of every row of `batches`, by the function a rewrite of
+/// `provider`'s table uses now.
+fn curve_keys_of(provider: &CayenneTableProvider, batches: &[RecordBatch]) -> Vec<Vec<u8>> {
+    let RewriteOrder::Curve(function) = provider.protected_rewrite_order().expect("order") else {
+        panic!("the table is clustered along a curve");
+    };
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let columns: Vec<_> = function
+                .indices()
+                .iter()
+                .map(|&index| Arc::clone(batch.column(index)))
+                .collect();
+            let keys = function.scale().keys(&columns).expect("keys");
+            keys.iter()
+                .map(|key| key.expect("a key").to_vec())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn sorted_ids(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch["id"]
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// A merge whose every row is deleted leaves a run without files, and a later
+/// rewrite of such runs alone reads no rows rather than failing.
+#[tokio::test]
+async fn a_protected_rewrite_of_runs_without_files_reads_no_rows() {
+    let (table, ids) =
+        table_of_interleaved_runs_of("curve_no_rows", Layout::ClusteredByVAndId, 1).await;
+    delete_ids(&table.provider, &ids).await;
+    assert!(
+        table
+            .provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .expect("the merge runs")
+    );
+    let runs = protected_runs(&table.provider);
+    assert_eq!(runs.len(), 1, "premise: one merged run");
+    assert!(
+        table
+            .provider
+            .list_snapshot_files_with_sizes(&runs[0])
+            .await
+            .expect("list the run")
+            .is_empty(),
+        "premise: it holds no file"
+    );
+    let (_, batches) = protected_rewrite(&table.provider, &[&runs[0], &runs[0]]).await;
+    assert_eq!(sorted_ids(&batches), Vec::<i64>::new());
+}
+
+/// Files that record the table's clustering function are merged with a sort of
+/// the files that do not, and every row still lands in curve order, once.
+#[tokio::test]
+async fn a_protected_rewrite_along_a_curve_sorts_only_the_files_not_clustered_yet() {
+    let (table, mut expected) =
+        table_of_interleaved_runs_of("curve_and_unsorted", Layout::ClusteredByVAndId, 1).await;
+    let unclustered = protected_runs(&table.provider);
+    let runs: Vec<&String> = unclustered.iter().collect();
+    let (plan, batches) = protected_rewrite(&table.provider, &runs).await;
+    assert!(
+        !plan.contains("MergeRunsExec"),
+        "none clustered yet: {plan}"
+    );
+    assert!(plan.contains("SortExec"), "{plan}");
+    assert!(curve_keys_of(&table.provider, &batches).is_sorted());
+    assert_eq!(sorted_ids(&batches), expected);
+
+    assert!(
+        table
+            .provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .expect("the merge runs")
+    );
+    let merged = protected_runs(&table.provider);
+    assert_eq!(merged.len(), 1, "premise: one merged run");
+    let clustered = table
+        .provider
+        .list_snapshot_files_with_sizes(&merged[0])
+        .await
+        .expect("list the merged run")
+        .len();
+
+    // Between the first two runs' ids, so that no column's range grows.
+    let late: Vec<i64> = (0..400).map(|i| 30_000_000 + i).collect();
+    let sequence = table
+        .provider
+        .reserve_sequences_local(1)
+        .await
+        .expect("a sequence for the late rows");
+    table
+        .provider
+        .seed_protected_snapshot_at_sequence(single_batch_stream(rows(&late)), sequence, 1, None)
+        .await
+        .expect("seed the late rows");
+    expected.extend(&late);
+    expected.sort_unstable();
+    let both = protected_runs(&table.provider);
+    assert_eq!(both.len(), 2, "premise: the late rows are a run");
+    let runs: Vec<&String> = both.iter().collect();
+    let (plan, batches) = protected_rewrite(&table.provider, &runs).await;
+    let expected_merge = format!("runs={clustered}, sorts_rest=true");
+    assert!(plan.contains(&expected_merge), "{expected_merge}: {plan}");
+    assert!(curve_keys_of(&table.provider, &batches).is_sorted());
+    assert_eq!(sorted_ids(&batches), expected);
 }
 
 /// A protected rewrite merges only when every file it reads is a sorted run. One
