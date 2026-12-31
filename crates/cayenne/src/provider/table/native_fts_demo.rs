@@ -64,7 +64,7 @@ use vortex::arrow::ArrowSessionExt;
 use vortex_datafusion::VortexFormat;
 
 use super::CayenneTableProvider;
-use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
+use crate::full_text_index::{Analyzer, NativeTextSearchConfig};
 use crate::metadata::RecordedFileStatistics;
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use crate::provider::file_pruning::{build_listing_pruning_predicate, should_prune_statistics};
@@ -137,6 +137,7 @@ struct NativeTextQuery {
     table: Arc<CayenneTableProvider>,
     index_key: String,
     column: String,
+    analyzer: Analyzer,
     text: String,
     query: LocalTextQuery,
     schema: SchemaRef,
@@ -209,20 +210,19 @@ impl CayenneTableProvider {
     /// The column configured with the local native search analyzer.
     #[must_use]
     pub fn local_text_search_column(&self) -> Option<&str> {
-        Some(self.native_text_index()?.column().name)
+        Some(self.native_text_index()?.0.column().name)
     }
 
-    fn native_text_index(&self) -> Option<&crate::full_text_index::FullTextWrite> {
-        self.full_text_write
-            .as_deref()
-            .filter(|index| index.column().analyzer == SIMPLE_ANALYZER)
+    fn native_text_index(&self) -> Option<(&crate::full_text_index::FullTextWrite, Analyzer)> {
+        let index = self.full_text_write.as_deref()?;
+        Some((index, index.local_analyzer()?))
     }
 
     /// The native text index runs, for a scan view. The caller holds
     /// `listing_fence.read()` and, on a replica, reads in the scope of the
     /// catalog state it follows, as for the view's files.
     pub(super) async fn capture_text_index(&self) -> Result<Option<Arc<CapturedTextIndex>>> {
-        let Some(index) = self.native_text_index() else {
+        let Some((index, _)) = self.native_text_index() else {
             return Ok(None);
         };
         let Some(catalog) = self
@@ -280,7 +280,7 @@ impl CayenneTableProvider {
         text: &str,
         query: LocalTextQuery,
     ) -> Result<Arc<dyn TableProvider>> {
-        let index = self.native_text_index().ok_or_else(|| {
+        let (index, analyzer) = self.native_text_index().ok_or_else(|| {
             DataFusionError::Plan("This table has no native text index".to_owned())
         })?;
         let column = index.column();
@@ -296,6 +296,7 @@ impl CayenneTableProvider {
             table: Arc::clone(self),
             index_key: column.index_key(),
             column: column.name.to_owned(),
+            analyzer,
             text: text.to_owned(),
             query,
             schema,
@@ -682,7 +683,7 @@ impl NativeTextQuery {
                 files: &visibility,
                 total_field_bytes,
             },
-            &mut demo_analyzer(),
+            &mut self.analyzer.build(),
             &request,
             &self.config.text_search,
         )
@@ -744,7 +745,7 @@ impl NativeTextQuery {
                     files: &visibility,
                     total_field_bytes: 0,
                 },
-                &mut demo_analyzer(),
+                &mut self.analyzer.build(),
                 &request,
                 &self.config.text_search,
             )

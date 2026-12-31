@@ -675,11 +675,19 @@ impl Drop for InlinePublishGuard<'_> {
 /// Where a batch's answer is sent once its commit ends.
 type Reply = tokio::sync::oneshot::Sender<Result<StagedCommit>>;
 
-/// Staged batches waiting for their table's write lock: the commit that takes
-/// it next carries every batch queued by then in one record
+/// A round drains the entire queue, so one generation identifies all its
+/// waiting tasks, even when a batch is resent with the same id.
+#[derive(Default)]
+struct PendingRound {
+    generation: u64,
+    batches: Vec<QueuedBatch>,
+}
+
+/// Staged batches waiting for their table's write lock: the next commit
+/// carries every batch queued by then in one record
 /// ([`CayenneTableProvider::commit_staged_files`]).
 pub(crate) struct StagedCommitQueue {
-    waiting: parking_lot::Mutex<Vec<QueuedBatch>>,
+    waiting: parking_lot::Mutex<PendingRound>,
     retirement: SliceRetirement,
     store_time: StoreTime,
     own_rows: OwnStagedRows,
@@ -1002,14 +1010,16 @@ impl StagedCommitQueue {
         );
     }
 
-    fn push(&self, batch: QueuedBatch) {
-        self.waiting.lock().push(batch);
+    fn push(&self, batch: QueuedBatch) -> u64 {
+        let mut waiting = self.waiting.lock();
+        waiting.batches.push(batch);
+        waiting.generation
     }
 
     /// For tests: how many batches wait for the round that takes them.
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
-        self.waiting.lock().len()
+        self.waiting.lock().batches.len()
     }
 
     /// How long a round gives the write lock up for earlier inline writes.
@@ -1021,12 +1031,15 @@ impl StagedCommitQueue {
     pub(crate) fn holds_rows(&self) -> bool {
         self.waiting
             .lock()
+            .batches
             .iter()
             .any(|batch| batch.inline.is_some())
     }
 
     fn take(&self) -> Vec<QueuedBatch> {
-        std::mem::take(&mut *self.waiting.lock())
+        let mut waiting = self.waiting.lock();
+        waiting.generation = waiting.generation.wrapping_add(1);
+        std::mem::take(&mut waiting.batches)
     }
 }
 
@@ -2388,15 +2401,10 @@ impl CayenneTableProvider {
                 table.commit_staged_round(vec![queued]).await;
             });
         } else {
-            // Queued first, then the lock: whichever commit takes the lock
-            // next carries every batch queued by then in one record, this one
-            // included, so batches sent while a commit is in flight share the
-            // next commit instead of each taking one.
-            self.staged_commits.push(queued);
+            let generation = self.staged_commits.push(queued);
             let write_lock = self.write_lock_arc();
             tokio::spawn(async move {
                 let waited = Instant::now();
-                let mut write_guard = Arc::clone(&write_lock).lock_owned().await;
                 // A round with a batch that carries its rows publishes after
                 // the inline writes that drew their sequences before it. One
                 // of a scope that has not sealed publishes only after the
@@ -2407,28 +2415,28 @@ impl CayenneTableProvider {
                 // it waited for the lock says nothing of the scope.
                 let bound = table.staged_commits.earlier_writes_wait();
                 let mut gave_up: Option<Instant> = None;
-                while table.staged_commits.holds_rows()
-                    && gave_up.is_none_or(|since| since.elapsed() < bound)
-                    && !table.sealed_inline_writes_published().await
-                {
+                let write_guard = loop {
+                    let guard = write_lock.lock().await;
+                    // Return early only when our batch is no longer queued, so
+                    // every queued batch still has a task that will take the lock.
+                    if table.staged_commits.waiting.lock().generation != generation {
+                        return;
+                    }
+                    if !table.staged_commits.holds_rows()
+                        || gave_up.is_some_and(|since| since.elapsed() >= bound)
+                        || table.sealed_inline_writes_published().await
+                    {
+                        break guard;
+                    }
                     let since = *gave_up.get_or_insert_with(Instant::now);
-                    drop(write_guard);
+                    drop(guard);
                     table
                         .wait_for_unsealed_inline_writes(bound.saturating_sub(since.elapsed()))
                         .await;
-                    write_guard = Arc::clone(&write_lock).lock_owned().await;
-                }
+                };
                 let round = table.staged_commits.take();
-                if !round.is_empty() {
-                    // The wait of the task that carries the round: how long
-                    // it queued behind earlier rounds and other writes.
-                    record_cayenne_write_phase(
-                        table.table_name(),
-                        "staged_round_lock_wait",
-                        waited,
-                    );
-                    table.commit_staged_round(round).await;
-                }
+                record_cayenne_write_phase(table.table_name(), "staged_round_lock_wait", waited);
+                table.commit_staged_round(round).await;
                 drop(write_guard);
             });
         }
@@ -4376,6 +4384,7 @@ impl CayenneTableProvider {
                     statistics: file.statistics.clone(),
                     partition_values: file.partition_values.clone(),
                     sketch_pending: true,
+                    layout: None,
                 },
             );
         }

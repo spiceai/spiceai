@@ -20,8 +20,8 @@ limitations under the License.
 //! [`CayenneFileAggregateExec`] wraps a partial `AggregateExec` over a Cayenne
 //! scan. The first partition to start decides, from the table's admission
 //! state alone, whether the run consults the cache at all: only from the
-//! second run of the plan's shape, or its first when the shape says a file's
-//! state is small, and only until one of the shape's files held a state too
+//! second run of the plan's shape, or its first for small states or an
+//! admitted window count, and only until one of the shape's files held a state too
 //! large to keep (see [`super::file_aggregate_cache`]). A run
 //! that does not consult it executes the wrapped aggregate directly, as if it
 //! were not wrapped, so a one-off query of any other shape pays
@@ -80,7 +80,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
+use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef, ScalarFunctionExpr};
@@ -231,8 +231,23 @@ impl Admission {
                     column,
                     total,
                 });
-        let shape = ShapeKey::new(Arc::clone(&matched.plan), fixed)
+        let window = matched
+            .window_group
+            .as_ref()
+            .filter(|_| !ranges.is_empty())
+            .and_then(|group| {
+                super::file_aggregate_cache::window::Window::new(
+                    matched.config.file_schema(),
+                    match group {
+                        WindowGroup::Total => None,
+                        WindowGroup::By(name) => Some(name.as_str()),
+                    },
+                    &fixed,
+                )
+            });
+        let mut shape = ShapeKey::new(Arc::clone(&matched.plan), fixed)
             .with_state(matched.state.small, row_count);
+        shape.window = window;
         Some(Self {
             cache: Arc::clone(&matched.cache),
             shape: Arc::new(shape),
@@ -567,8 +582,15 @@ impl Stream for QueueStream {
     }
 }
 
+enum WindowGroup {
+    Total,
+    By(String),
+}
+
 /// What a run needs from the plan beneath a partial aggregate it can cache.
 struct Matched {
+    /// Eligible COUNT(*) and its one group, or no group for a total.
+    window_group: Option<WindowGroup>,
     cache: Arc<FileAggregateCache>,
     /// Whether the table's files are read over a network.
     remote_store: bool,
@@ -625,8 +647,10 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
         if let Some((config, source)) = vortex_scan(node) {
             let cache = cache?;
             let mut rows = None;
-            scan_parts(config, source, &shaping, &mut parts, &mut rows)?;
+            let columns = scan_parts(config, source, &shaping, &mut parts, &mut rows)?;
+            let window_group = window_group(aggregate, &shaping, &columns, config);
             return Some(Matched {
+                window_group,
                 remote_store,
                 cache,
                 scan: Arc::clone(node),
@@ -690,6 +714,57 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
             }
             node = files?;
         }
+    }
+}
+
+/// Only an unmodified grouping column and predicates on the file source.
+/// Any filter above the scan still needs the ordinary, query-specific state.
+fn window_group(
+    aggregate: &AggregateExec,
+    shaping: &[&Arc<dyn ExecutionPlan>],
+    columns: &ProjectionExprs,
+    config: &FileScanConfig,
+) -> Option<WindowGroup> {
+    let [function] = aggregate.aggr_expr() else {
+        return None;
+    };
+    if !counts_rows(function) || shaping.iter().any(|node| !node.is::<ProjectionExec>()) {
+        return None;
+    }
+    // Check the composed projection, including any expression pushed into
+    // Vortex. Low-cardinality string grouping keys can be dictionary encoded.
+    // Only a lossless change of representation preserves the stored groups.
+    let schema = config.file_schema();
+    for projected in columns.iter() {
+        let expr = if let Some(cast) = projected.expr.downcast_ref::<CastExpr>() {
+            let DataType::Dictionary(key, value) = cast.cast_type() else {
+                return None;
+            };
+            if **key != DataType::UInt32
+                || !matches!(**value, DataType::Utf8 | DataType::Utf8View)
+                || cast.expr().data_type(schema).ok()? != **value
+            {
+                return None;
+            }
+            cast.expr()
+        } else {
+            &projected.expr
+        };
+        let column = expr.downcast_ref::<Column>()?;
+        if column.name() != projected.alias
+            || schema.index_of(column.name()).ok()? != column.index()
+        {
+            return None;
+        }
+    }
+    match aggregate.group_expr().expr() {
+        [] => Some(WindowGroup::Total),
+        [(expr, _)] => {
+            let group = expr.downcast_ref::<Column>()?;
+            let projected = columns.as_ref().get(group.index())?;
+            (projected.alias == group.name()).then(|| WindowGroup::By(projected.alias.clone()))
+        }
+        _ => None,
     }
 }
 
@@ -807,7 +882,7 @@ fn scan_parts(
     shaping: &[&Arc<dyn ExecutionPlan>],
     parts: &mut Vec<Part>,
     rows: &mut Option<Arc<[Part]>>,
-) -> Option<()> {
+) -> Option<ProjectionExprs> {
     if config.limit.is_some() || !config.table_partition_cols().is_empty() {
         return None;
     }
@@ -865,7 +940,7 @@ fn scan_parts(
     }
     projection_parts(&columns, parts)?;
     *rows = keyed.then(|| Arc::from(row_parts));
-    Some(())
+    Some(columns)
 }
 
 fn projection_parts(columns: &ProjectionExprs, parts: &mut Vec<Part>) -> Option<()> {
@@ -1272,7 +1347,7 @@ fn take_from_cache(
                 taken.insert(file.location.clone());
             }
             Lookup::Fill(fill) => misses.push((file, fill)),
-            Lookup::Busy => {}
+            Lookup::Scan => {}
         }
     }
 
@@ -1637,6 +1712,7 @@ mod tests {
             .expect("a Vortex source")
             .clone();
         Matched {
+            window_group: None,
             cache: Arc::default(),
             remote_store: false,
             scan,

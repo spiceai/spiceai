@@ -548,6 +548,14 @@ requester is gone, the handoff can still pause writes once, until the lease
 lapses and a standby takes over.
 Balancing requests have the same bound.
 
+A drop commits to the dataset's log and then removes the name from the
+registry, and the two leases can come free seconds apart after their holder
+stops. So an instance that writes the dataset, but not the registry, first asks
+for the registry the same way, for up to two lease durations, and refuses the
+drop before the log changes when it still cannot write it. A registry that moves
+to another instance between the two commits leaves the dataset named without its
+table until the drop is repeated.
+
 A create's registration commits only while the registry still names no folder
 for the dataset, and holds exactly the bookkeeping the create moved into its
 log. Both are checked against the state the commit applies to. A create on an
@@ -575,9 +583,28 @@ A replica opens a dataset from the head, follows commits it did not write
 (scans union their files, and the PK and deletion indexes merge their state),
 and rebuilds derived sidecar indexes, such as full-text search, from the
 committed state it follows. A write on a replica is refused with an error that
-names the writer. A cluster scheduler or executor keeps the SQLite metastore:
-executors share the location, and one writer per dataset log would make each
-fence the others.
+names the writer.
+
+**Clusters.** A cluster's executors share the location as the instances
+above do, one log per dataset (decision L3): the executor holding a dataset's
+writer lease runs its refresh or change stream for all of it, and every other
+executor follows the dataset as a replica. Write units spread across the
+executors and move on takeover and handoff as they do between instances, so
+a cluster adds no lease, record or object. The scheduler's partition
+assignment only routes reads: a scheduler reads each partition from a ready
+executor with a filter for that partition, preferring the executor assigned
+it, and from any ready executor when none is, so an executor that leaves
+costs no reload from the source. A scan's filter on a partition expression
+skips the other keys' files by their recorded key. The scheduler opens no
+dataset's acceleration, in the location or in its own directory, and writes
+nothing to the location.
+
+**One query reads each executor's own commit.** Each executor follows a
+dataset's head on its own, so a query that reads a dataset's partitions from
+several executors can read them at different commits: a change that moves a
+row between partitions can show it twice or not at all (#17904). A snapshot
+token the scheduler sends with each executor scan closes this; it is an open
+question below.
 
 **PostgreSQL consumer identity.** A dataset's generated slot is named for the
 dataset and the identity recorded in its state location, so instances sharing
@@ -889,9 +916,11 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   still the expected one), so a racing or stale writer has no effect.
   `AdvanceSeq` moves the high-water mark forward only.
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
-  digest, optional ETag from the write, and the footer statistics its writer
-  recorded (`FileEntry`). Reads use `If-Match` when the ETag is present, except
-  on read-only copies or with `cayenne_integrity_checksums: false`.
+  digest, optional ETag from the write, the footer statistics its writer
+  recorded, and the order a compaction wrote it in ([Compaction in
+  place](#compaction-in-place)) (`FileEntry`). Reads use `If-Match` when the
+  ETag is present, except on read-only copies or with
+  `cayenne_integrity_checksums: false`.
   `AddFiles` adds them under a snapshot, `RemoveFiles` removes a snapshot's
   files, and `ReplaceFiles` swaps a compaction's inputs for its outputs in the
   current snapshot ([Compaction in place](#compaction-in-place)). A file's
@@ -1543,6 +1572,54 @@ write, the object-native placement did not show the file. The same test counted
   table from the store: with two commits, a kill before the second left neither
   all the rows from before the write nor all from after it; with one record,
   every kill point leaves one or the other.
+- **An UPDATE commits once.** An UPDATE of a dataset without an upsert key
+  removes the rows it matches and adds their new versions. Both changes are
+  held back in the statement's held change (`with_one_change_commits` in
+  `crates/cayenne/src/catalog.rs`) and handed to the log as one record,
+  conditional on the table not having changed since the UPDATE read it. A
+  change in between refuses the attempt, which committed nothing, and the
+  UPDATE re-runs on the new head, up to three attempts, as decision C7's
+  re-run does (any change to the table is a conflict until read validation
+  lands). Then it reports the write conflict. A refused attempt that kept an
+  in-memory hold stops the statement instead, since its outcome is unknown
+  until the table reloads; each attempt's removal and addition also refuse to
+  stage while the outcome is unknown. Readers see the table before or after
+  the UPDATE, never between. Rows a change stream holds only in memory are made
+  durable in their own record before the held change opens, so the UPDATE never
+  carries them and no source position is acknowledged for rows only the
+  UPDATE's record would make durable.
+  - **Cancellation.** The in-memory holds an UPDATE takes are counted and
+    released when dropped. An UPDATE cancelled before its record was handed to
+    the log, with every hold released, changed nothing anywhere: its uploads
+    are orphans and the table is not reloaded. Any other unfinished UPDATE (its
+    record handed over, or a hold not released) marks its outcome unknown: the
+    table refuses queries until it reloads from the head.
+  - **A volatile WHERE clause is refused.** The rows an UPDATE changes are
+    chosen once to compute their new versions and again to remove them. A
+    WHERE clause that calls a volatile function, such as `random()`, could
+    choose different rows each time, so the UPDATE is refused before it writes.
+    A volatile function in `SET` is computed once and is allowed.
+  - **A file the delete leg empties is taken out in the same record.** As for
+    a position delete that commits on its own (see *Lost races* below), a
+    file of the current snapshot left with no row gets no vector: the held
+    record takes it out of the snapshot and retires it, together with the
+    leg's vectors and the insert leg's new files. A delete in another deferred scope still writes
+    the vector, because the removal must be published under the scan fences
+    held from before the commit, and only the held UPDATE, which takes them
+    before it hands its change over and runs its publishes under them,
+    commits under that hold. A crash after the record lands leaves the
+    removal and the replacements durable together, so a restart lists
+    neither the emptied file nor the rows twice.
+  - Not covered: an UPDATE of SQLite-metastore partition children,
+    memory mode, and a table whose data is outside the object-native location.
+    There the insert leg renames its files into the snapshot's directory,
+    where a listing finds them before the change commits, so the legs commit
+    one after the other. An object-native dataset with `partition_by` keeps
+    one table whose data files carry their partition key, and uses the held
+    UPDATE for a statement that needs both legs when its data is inside the
+    object-native location.
+
+  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
   atomically and moves no data, but only in directory buckets, and the
   `object_store` client does not expose it. With every write at its final key,
@@ -1686,7 +1763,12 @@ input, and the pass has no delete to check or retire:
   carries the record along. One that asks in the instant between the buffering and the
   wait does wait for the record, which can cost it a round trip. A table without a
   primary key holds its writers, so no such commit can come and the pass commits at
-  once. Model: `commit-joining-ordered-3-exhaust` holds;
+  once. A buffered record is taken back when its commit is known not to have landed, and
+  the snapshot keeps its id, so a read that sees buffered changes (a held change's legs)
+  neither answers from nor fills the table's cached listing of the snapshot, nor
+  publishes a scan view other scans reuse, either of which would otherwise name the
+  pass's outputs after it deletes them. Model:
+  `commit-joining-ordered-3-exhaust` holds;
   `commit-joining-marks-scope-2-exhaust` (a pass run in a write's scope lets that
   write's change join as well) finds a write acknowledged before its change commits, and
   `commit-joining-keeps-dependents-2-exhaust` (a failed commit leaves the changes
@@ -1696,15 +1778,52 @@ A table with a primary key that holds position deletes does not compact in place
 its key tombstones and position deletes cannot be retired apart.
 
 **Which pass runs.** The small-file pass rewrites the files it picked, in place, and
-takes the full rewrite only for a table clustered or sorted as a whole, for a keyed
-table with position deletes, and for a pick of every file of a keyed table while key
-deletes are pending: the full rewrite encodes the same rows and drops those deletes.
+takes the full rewrite only for a table with `cayenne_cluster_by`, for a table sorted
+by inferred columns that has no primary key, for a keyed table with position deletes,
+and for a pick of every file of a keyed table while key deletes are pending, other than
+to lay the table out: the full rewrite encodes the same rows and drops those deletes.
 The full rewrite also runs on its own trigger, to drop the key deletes of rows in the
 current snapshot, which no bake reaches and no pass in place frees: once their vectors
 pile up, or once they hold more than a quarter of the query memory pool. On a
 `deletion_mode: key` table those runs take at most a tenth of the time, except that an
 index over its share of the pool waits only after a run that left it there. A pass in
 place leaves the protected snapshots, so the trigger that ran it goes on to merge them.
+
+**Layout.** An unpartitioned keyed table whose sort columns are inferred is laid out in
+place too, so a steady append does not discard the pass. One pass over every file writes
+the table by the columns its queries filter on; later merges write their outputs in the
+same order. Each file's entry records the order its compaction wrote it in
+(`FileEntry.layout`: the columns, and whether they sort the rows or place them on a
+Hilbert curve), and the table's layout is the one most of its bytes record. So it commits
+with the files, survives a restart, and is right whichever pass wrote them, a full
+rewrite included; an entry without one, as an append or an older build writes it, counts
+as in no order.
+
+- *It is advisory.* A compaction reads it to choose the order it writes, and nothing
+  else does: a scan never takes it as evidence of a file's order, and a build that does
+  not know the field skips it, which costs a pass and no rows. So it needs no `format`
+  or `features` change ([Encoding](#encoding)), and adds no guard to any action.
+- *It is in the entry, not the file's footer.* A compaction needs the layout of every
+  file to know the table's, and after a restart it would read every footer to learn it;
+  the statistics are in the entry for the same reason. It takes 48 bytes for two
+  20-character column names, beside an entry of about 1.1 KB for a table of 10 numeric
+  columns, most of it statistics. The files only a replaced snapshot names keep neither.
+- *It changes on evidence.* A layout prunes on some columns: the first of a sort, all of a
+  curve's. It is replaced only for a column it does not prune on, with at least 64 filtered
+  scans in this process, and more than twice those of the coldest column it prunes on, or,
+  where the new layout prunes on all of its columns too, half those of the hottest. A table
+  whose files record none takes the filtered columns at once. Filter counts are not stored:
+  after a restart they start at zero, and the layout stands until they pass that floor.
+- *It is paced.* A small-file pass that has files to merge may lay the whole table out
+  instead. Those passes take at most a tenth of a table provider's time, so alternating
+  filters cannot keep the table rewriting. One is also due once less than half of the
+  table's bytes are in its layout, unless that is the inferred order, which only merges
+  bring files into. After one fails, the picker's own choice of files is merged first, so
+  a table too large to sort whole still merges some of its files. A full rewrite, which
+  runs for its own reasons, picks the layout by the same evidence and is not counted.
+- *It does not wait for key deletes.* The pass runs while they are pending and keeps them;
+  their own trigger drops them. Otherwise a table with steady upserts would never be laid
+  out.
 
 **Index runs.** A full-text search reads every run its scan captured and fails
 when a live file has no run covering it, so the record that makes the outputs
@@ -3041,7 +3160,10 @@ equals running the accepted writes one at a time in commit order.**
   rows).
 - **Retry and re-plan.** No conflict: keep snapshot, actions and footprint and
   retry under the `seq` rule. A conflict: discard the actions and re-run the
-  statement on the new head, up to a bounded number of attempts.
+  statement on the new head, up to a bounded number of attempts. Implemented
+  so far for an UPDATE of a dataset without an upsert key, which treats any
+  change to its table as a conflict (`apply_update` in
+  `crates/cayenne/src/provider/update_exec.rs`; see *An UPDATE commits once*).
 - **A transaction validates as one unit.** `BEGIN` fixes one snapshot, each
   statement reads it plus the transaction's earlier writes, and `COMMIT`
   publishes one record whose footprint is the union over every statement,
@@ -3259,7 +3381,7 @@ The direction document links here; this is the one list.
 | An exact-key PK index on by default for caching datasets | The caching workload of [Small writes](#small-writes); a behavior change, so an Enhancement |
 | Versioned buckets: GC removes noncurrent versions by version id once replicated (preferred), or the docs require a lifecycle rule | Design review |
 | The backfill rule alongside live CDC | Specification, before parallel loaders exist |
-| Clusters under shared state: the cluster acceleration flow, which keeps SQLite today | Mapping the current flow |
+| One snapshot for a cluster query that reads a dataset's partitions from several executors (#17904) | Specified as a snapshot token the scheduler chooses from the head; implementation follows |
 | Source-version ordering (deferred, decision C4) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
 | Multi-region readers of replicated data: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |

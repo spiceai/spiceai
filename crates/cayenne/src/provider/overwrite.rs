@@ -818,6 +818,10 @@ impl CayenneTableProvider {
         let write_guard = self
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
             .await?;
+        // Key resolution reads columns by position and the sort compares their
+        // values, so both need the rows as the table holds them. A schema change
+        // takes the write lock, so the schema read here is the one written.
+        let data = super::table::cast_stream(data, self.table_schema());
         let permit = self.admit_write()?;
         // Before the commit: one that reports an error can still have landed.
         self.left_keys().note_unknown();
@@ -1693,6 +1697,179 @@ mod tests {
         .await
         .expect("create table");
         (temp_dir, provider)
+    }
+
+    /// A replace whose columns arrive in another order and with another type
+    /// keeps every distinct key: keys are resolved, and rows sorted, as the
+    /// table holds them.
+    #[tokio::test]
+    async fn an_overwrite_with_reordered_and_retyped_columns_keeps_every_key() {
+        use arrow::array::{AsArray, StringArray};
+        use arrow::datatypes::Int64Type;
+        use datafusion_table_providers::util::{
+            column_reference::ColumnReference, on_conflict::OnConflict,
+        };
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}",
+                temp_dir.path().join("cayenne.db").to_string_lossy()
+            ))
+            .expect("catalog"),
+        );
+        catalog.init().await.expect("catalog init");
+        let ctx = SessionContext::new();
+        let int = |name: &str| Field::new(name, DataType::Int64, false);
+        let provider = CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+        )
+        .create(CreateTableOptions {
+            table_name: "reordered_overwrite".to_string(),
+            schema: Arc::new(Schema::new(vec![int("id"), int("v"), int("n")])),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: data_dir.to_string_lossy().to_string(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                sort_columns: vec!["n".to_string()],
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create table");
+
+        let reordered = Arc::new(Schema::new(vec![
+            int("v"),
+            int("id"),
+            Field::new("n", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&reordered),
+            vec![
+                Arc::new(Int64Array::from(vec![7, 7, 8])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["9", "9", "10"])),
+            ],
+        )
+        .expect("batch");
+        let prepared = provider
+            .begin_overwrite(
+                Box::pin(RecordBatchStreamAdapter::new(
+                    reordered,
+                    futures::stream::iter(vec![Ok(batch)]),
+                )),
+                1,
+            )
+            .await
+            .expect("begin_overwrite");
+        prepared.apply_owned_txn().await.expect("apply_owned_txn");
+        prepared.finish().await.expect("finish");
+
+        let batches = ctx
+            .read_table(Arc::new(provider))
+            .expect("read the table")
+            .collect()
+            .await
+            .expect("collect");
+        let mut rows: Vec<[i64; 3]> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = |i: usize| batch.column(i).as_primitive::<Int64Type>().values();
+                (0..batch.num_rows())
+                    .map(|row| [column(0)[row], column(1)[row], column(2)[row]])
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, [[1, 7, 9], [2, 7, 9], [3, 8, 10]]);
+    }
+
+    /// A replace that waits while the table gains a column writes that column's
+    /// values.
+    #[tokio::test]
+    async fn an_overwrite_that_waits_for_a_schema_change_keeps_the_new_column() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int64Type;
+        use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+
+        let (_temp_dir, table) = setup_sorted(vec!["id".to_string()]).await;
+        let table = Arc::new(table);
+        let stored = table.table_schema();
+        let mut fields: Vec<_> = stored.fields().iter().cloned().collect();
+        fields.push(Arc::new(Field::new("added", DataType::Int64, true)));
+        let widened = Arc::new(Schema::new(fields));
+        let SchemaEvolution::Widening(plan) = classify(
+            &stored,
+            &widened,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("an added nullable column is a widening");
+        };
+        let batch = RecordBatch::try_new(
+            Arc::clone(&widened),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 1])),
+                Arc::new(Int64Array::from(vec![20, 10])),
+            ],
+        )
+        .expect("batch");
+
+        let held = table.write_lock_arc().lock_owned().await;
+        let mut evolve = std::pin::pin!(table.evolve_schema_live(&plan));
+        assert!(futures::poll!(&mut evolve).is_pending());
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let mut overwrite = std::pin::pin!(table.begin_overwrite(
+            Box::pin(RecordBatchStreamAdapter::new(
+                widened,
+                futures::stream::iter(vec![Ok(batch)]),
+            )),
+            1,
+        ));
+        assert!(futures::poll!(&mut overwrite).is_pending());
+        drop(held);
+        let (evolved, prepared) = futures::join!(evolve, overwrite);
+        evolved.expect("the schema change");
+        let prepared = prepared.expect("begin_overwrite");
+        prepared.apply_owned_txn().await.expect("apply_owned_txn");
+        prepared.finish().await.expect("finish");
+
+        let batches = SessionContext::new()
+            .read_table(Arc::clone(&table) as _)
+            .expect("read the table")
+            .collect()
+            .await
+            .expect("collect");
+        let mut rows: Vec<(i64, Option<i64>)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = |name: &str| {
+                    batch
+                        .column_by_name(name)
+                        .expect("the column")
+                        .as_primitive::<Int64Type>()
+                        .clone()
+                };
+                let (id, added) = (column("id"), column("added"));
+                (0..batch.num_rows())
+                    .map(|row| (id.value(row), added.iter().nth(row).flatten()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, [(1, Some(10)), (2, Some(20))]);
     }
 
     /// A sorted whole-table replace must emit ONE sequence of files.

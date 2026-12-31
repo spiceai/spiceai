@@ -16,6 +16,7 @@ limitations under the License.
 
 pub mod provider;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -63,6 +64,11 @@ pub enum Error {
         "Unable to retrieve schema: table '{table}' does not exist in the SQL Server database"
     ))]
     SchemaRetrievalTableNotFound { table: String },
+
+    #[snafu(display(
+        "Unable to retrieve schema: Spice supports none of the column types of table '{table}' ({data_types}). For the supported types, visit: https://spiceai.org/docs/components/data-connectors/mssql"
+    ))]
+    NoSupportedColumns { table: String, data_types: String },
 
     #[snafu(display("Unsupported SQL Server data type: {data_type}"))]
     UnsupportedType { data_type: String },
@@ -128,6 +134,7 @@ impl SqlServerTableProvider {
             .into_row_stream();
 
         let mut fields = Vec::new();
+        let mut unsupported_types = BTreeSet::new();
 
         while let Some(row_result) = query_res.next().await {
             let row = row_result.context(QuerySnafu)?;
@@ -142,6 +149,7 @@ impl SqlServerTableProvider {
                 tracing::warn!(
                     "Column '{column_name}' of table '{table_name}' has unsupported data type '{data_type}' and will be ignored"
                 );
+                unsupported_types.insert(data_type.to_string());
                 continue;
             };
 
@@ -159,14 +167,26 @@ impl SqlServerTableProvider {
         }
 
         if fields.is_empty() {
-            return Err(Error::SchemaRetrievalTableNotFound {
-                table: table.to_string(),
-            });
+            return Err(no_columns(table, unsupported_types));
         }
 
         tracing::trace!("Retrieved dataset {table_name} schema: {fields:?}");
 
         Ok(Arc::new(Schema::new(fields)))
+    }
+}
+
+/// A table without a usable column: one SQL Server does not list, or one whose types are all
+/// unsupported.
+fn no_columns(table: &TableReference, unsupported_types: BTreeSet<String>) -> Error {
+    if unsupported_types.is_empty() {
+        return Error::SchemaRetrievalTableNotFound {
+            table: table.to_string(),
+        };
+    }
+    Error::NoSupportedColumns {
+        table: table.to_string(),
+        data_types: Vec::from_iter(unsupported_types).join(", "),
     }
 }
 
@@ -382,6 +402,20 @@ mod tests {
             Field::new("b", DataType::Binary, true),
         ]);
         classify_mssql_filter(filter, &schema)
+    }
+
+    #[test]
+    fn a_table_of_unsupported_types_is_not_reported_as_missing() {
+        let table = TableReference::partial("dbo", "variants");
+        assert_eq!(
+            no_columns(&table, BTreeSet::new()).to_string(),
+            "Unable to retrieve schema: table 'dbo.variants' does not exist in the SQL Server database"
+        );
+        let types = BTreeSet::from(["sql_variant".to_string(), "geography".to_string()]);
+        assert_eq!(
+            no_columns(&table, types).to_string(),
+            "Unable to retrieve schema: Spice supports none of the column types of table 'dbo.variants' (geography, sql_variant). For the supported types, visit: https://spiceai.org/docs/components/data-connectors/mssql"
+        );
     }
 
     #[test]
