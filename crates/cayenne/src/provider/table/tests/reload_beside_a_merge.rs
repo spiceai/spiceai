@@ -131,6 +131,8 @@ async fn table(
         vortex_config: VortexConfig {
             deletion_mode: DeletionMode::Key,
             compaction_background_interval_ms: 0,
+            // A merge has enough runs without those a staged delete holds back.
+            compaction_trigger_protected_snapshots: 4,
             ..VortexConfig::default()
         },
     })
