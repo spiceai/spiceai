@@ -1,0 +1,66 @@
+name: mssql-fallback-filters
+duration: 60s
+description: >
+  While the first load of an accelerated Microsoft SQL Server dataset has not
+  succeeded, `ready_state: on_registration` answers from the source with the
+  rows an unaccelerated dataset returns, also for a text comparison that SQL
+  Server's collation reads differently.
+
+sources:
+  mssql:
+    kind: docker
+    image: mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04
+    ports: [1433]
+    env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: '1StrongPwd!!' }
+    ready: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b -Q 'SELECT 1'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: mssql-fallback-filters
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: mssql:w
+      name: direct
+      params: &params
+        mssql_host: ${sources.mssql.host}
+        mssql_port: '${sources.mssql.port.1433}'
+        mssql_database: ${sources.mssql.namespace}
+        mssql_username: sa
+        mssql_password: '1StrongPwd!!'
+        mssql_encrypt: 'false'
+        mssql_trust_server_certificate: 'true'
+    - from: mssql:w
+      name: acc
+      params: *params
+      ready_state: on_registration
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        # Fails, so the dataset keeps answering from the source.
+        refresh_sql: SELECT id, s, bad FROM acc WHERE CAST(bad AS INT) > 0
+
+steps:
+  - source-exec:
+      mssql: |
+        /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '1StrongPwd!!' -C -b <<'SQL'
+        CREATE DATABASE [${sources.mssql.namespace}];
+        GO
+        USE [${sources.mssql.namespace}];
+        CREATE TABLE w (id INT PRIMARY KEY, s NVARCHAR(20), bad NVARCHAR(5));
+        INSERT INTO w VALUES (1, 'a', 'x'), (2, 'A', 'x'), (3, 'b', 'x');
+        GO
+        SQL
+  - start: { ready: false }
+  - query: SELECT id FROM direct WHERE s <> 'a' ORDER BY id
+    expect: { rows: [['2'], ['3']] }
+    eventually: 30s
+  - query: SELECT id FROM acc ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3']] }
+    eventually: 30s
+  - query: SELECT id FROM acc WHERE s <> 'a' ORDER BY id
+    expect: { rows: [['2'], ['3']] }
+  - query: SELECT id FROM acc WHERE id > 1 ORDER BY id
+    expect: { rows: [['2'], ['3']] }
