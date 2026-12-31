@@ -322,6 +322,11 @@ impl Domain {
         unit.end_alone(self, &prefix).await;
     }
 
+    /// `Err` when this log accepts no change from this instance.
+    pub(super) async fn ensure_accepting(&self) -> CatalogResult<()> {
+        self.inner.take().await.ensure_accepting()
+    }
+
     /// Take this log's unit again when its lease is free: this instance's
     /// Spicepod defines the dataset as its copy records it.
     pub(super) fn accept_lease(&self) {
@@ -3102,8 +3107,10 @@ impl Inner {
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {
-        CatalogError::InvalidOperationNoSource {
-            message: self.stop_message(stop),
+        let message = self.stop_message(stop);
+        match stop {
+            Stop::Replica | Stop::Fenced => CatalogError::WrittenByAnotherInstance { message },
+            Stop::Unresolved | Stop::Refused => CatalogError::InvalidOperationNoSource { message },
         }
     }
     /// What [`Self::stopped`] says.
@@ -3607,7 +3614,7 @@ fn lent_error(dataset: &str) -> CatalogError {
 }
 
 fn replica_error(dataset: &str) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
+    CatalogError::WrittenByAnotherInstance {
         message: replica_change_message(dataset),
     }
 }
@@ -6495,7 +6502,7 @@ mod tests {
         );
         assert!(matches!(
             fenced,
-            crate::CatalogError::InvalidOperationNoSource { .. }
+            crate::CatalogError::WrittenByAnotherInstance { .. }
         ));
     }
 
