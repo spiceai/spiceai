@@ -169,6 +169,8 @@ steps:
     expect-error: a dot inside a quoted name is not supported in a DuckLake catalog
   - query: CREATE TEMPORARY SCHEMA rw.copied
     expect-error: "Failed to create schema 'rw.copied' (ducklake): `TEMPORARY` is not supported in a DuckLake catalog"
+  - query: CREATE SCHEMA rw.copied.twice
+    expect-error: a schema name of more than two parts is not supported in a DuckLake catalog
   - query: CREATE SCHEMA rw.pg_catalog
     expect-error: "DuckDB keeps the name `pg_catalog` for its own tables"
   - query: CREATE VOLATILE SCHEMA rw.copied

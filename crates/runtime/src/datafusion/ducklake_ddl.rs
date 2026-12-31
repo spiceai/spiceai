@@ -177,7 +177,13 @@ pub(super) fn unsupported_statement_clause(
             if let Some(prefix) = prefix {
                 return Some(format!("`{prefix}`"));
             }
-            // The plan holds the name as one text, in which `"rw.made"` is schema `made` of `rw`.
+            // The plan holds the name as one text, in which `"rw.made"` is schema `made` of `rw`,
+            // and `rw.one.two` is schema `one.two`.
+            if let SchemaName::Simple(name) = schema_name
+                && name.0.len() > 2
+            {
+                return Some("a schema name of more than two parts".to_string());
+            }
             if let SchemaName::Simple(name) = schema_name
                 && name.0.iter().any(|part| {
                     part.as_ident()
