@@ -27,6 +27,7 @@ limitations under the License.
 //! used: capping total used let Q78 `HashJoinInput`s (unspillable) fill
 //! `pool - headroom` and then starve `GroupedHashAggregateStream` (b51504b3bc).
 
+use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -105,6 +106,9 @@ struct PoolState {
     spillable_used: usize,
     /// Held by the merges of sorts, see [`ConsumerKind::SortMerge`].
     sort_merge_used: usize,
+    /// Ids of sorts that hold no rows, only the memory their merge handed back
+    /// after a spill, for the batch that made them spill.
+    spilled_sorters: HashSet<usize>,
 }
 
 impl PoolState {
@@ -146,6 +150,7 @@ impl GreedyPoolWithSpillHeadroom {
                 used: 0,
                 spillable_used: 0,
                 sort_merge_used: 0,
+                spilled_sorters: HashSet::new(),
             }),
         }
     }
@@ -177,6 +182,10 @@ impl MemoryPool for GreedyPoolWithSpillHeadroom {
         "greedy_spill_headroom"
     }
 
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.state.lock().spilled_sorters.remove(&consumer.id());
+    }
+
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
         let mut state = self.state.lock();
         state.used = state.used.saturating_add(additional);
@@ -195,7 +204,11 @@ impl MemoryPool for GreedyPoolWithSpillHeadroom {
     fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
         let mut state = self.state.lock();
         state.remove(ConsumerKind::of(from.consumer()), bytes);
-        state.add(ConsumerKind::of(to.consumer()), bytes);
+        let to_kind = ConsumerKind::of(to.consumer());
+        state.add(to_kind, bytes);
+        if to_kind == ConsumerKind::Sorter && to.size() == 0 {
+            state.spilled_sorters.insert(to.consumer().id());
+        }
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
@@ -215,7 +228,10 @@ impl MemoryPool for GreedyPoolWithSpillHeadroom {
                 // batch, has nothing to spill. Refusing that batch fails the query
                 // instead of freeing memory, so it may use half of the headroom;
                 // the other half stays for the scans.
-                ConsumerKind::Sorter if reservation.size() <= self.small_reservation_bytes() => {
+                ConsumerKind::Sorter
+                    if reservation.size() <= self.small_reservation_bytes()
+                        || state.spilled_sorters.contains(&reservation.consumer().id()) =>
+                {
                     below_small_cap
                 }
                 // Refusing a small aggregate because of the merges fails its query
@@ -238,6 +254,7 @@ impl MemoryPool for GreedyPoolWithSpillHeadroom {
             } else {
                 state.used = new_used;
                 state.add(kind, additional);
+                state.spilled_sorters.remove(&reservation.consumer().id());
                 None
             }
         };
@@ -286,6 +303,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion::datasource::MemTable;
     use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::MergeMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::execution::{SendableRecordBatchStream, TaskContext};
     use datafusion::physical_expr::PhysicalSortExpr;
@@ -528,6 +546,55 @@ mod tests {
             .register(&memory)
             .try_grow(headroom / 2)
             .expect("scans get the other half");
+    }
+
+    /// What a sort keeps of its spilled rows for the next batch can be a few bytes
+    /// short of it. Other sorts at the cap must not fail it for them.
+    #[test]
+    fn a_sorter_that_just_spilled_may_use_half_the_headroom() {
+        let pool_size = 64 * SMALL_RESERVATION_BYTES;
+        let concrete = Arc::new(GreedyPoolWithSpillHeadroom::new(pool_size));
+        let memory: Arc<dyn MemoryPool> = Arc::clone(&concrete) as Arc<dyn MemoryPool>;
+        let headroom = spillable_headroom_bytes(pool_size);
+        let kept = 2 * SMALL_RESERVATION_BYTES;
+        let register = |name: &str| {
+            MemoryConsumer::new(name)
+                .with_can_spill(true)
+                .register(&memory)
+        };
+        let other = register("ExternalSorter[0]");
+        other
+            .try_grow(pool_size - headroom - kept)
+            .expect("under the cap");
+        let sorter = register("ExternalSorter[1]");
+        let merge = Arc::new(MergeMemoryPool::new(
+            Arc::clone(&memory),
+            MemoryConsumer::new("ExternalSorterMerge[1]"),
+        ));
+        sorter.try_grow(kept).expect("up to the cap");
+        sorter
+            .try_grow(1)
+            .expect_err("it has rows to spill, so the cap applies");
+
+        // What `ExternalSorter` does when it spills.
+        let spill = || {
+            let hold = merge.hold_releases();
+            hold.hand_off(&sorter, sorter.size()).expect("hand over");
+            assert_eq!(hold.reclaim(&sorter, kept).expect("take back"), kept);
+        };
+        spill();
+        other.try_grow(1).expect_err("the other sort has rows");
+        sorter
+            .try_grow(headroom / 2 + 1)
+            .expect_err("half of the headroom stays for the scans");
+        sorter.try_grow(1).expect("the rest of the next batch");
+        sorter
+            .try_grow(1)
+            .expect_err("it has rows to spill again, so the cap applies");
+
+        spill();
+        drop(sorter);
+        assert!(concrete.state.lock().spilled_sorters.is_empty());
     }
 
     /// Runs real sorts that cannot reserve their merge workspace or their first
@@ -992,12 +1059,14 @@ mod tests {
         );
     }
 
-    /// A pool beside a scan that takes every byte its sorts free, and all that is
-    /// left when it refuses one.
+    /// A pool beside a scan, or another sort, that takes every byte its sorts free,
+    /// and all that is left when it refuses one.
     #[derive(Debug)]
     struct ContendedPool {
         memory: Arc<dyn MemoryPool>,
-        scan: MemoryReservation,
+        other: MemoryReservation,
+        /// How much of the pool may be in use when `other` takes memory.
+        limit: usize,
         contended: AtomicBool,
         taken: AtomicUsize,
     }
@@ -1005,11 +1074,8 @@ mod tests {
     impl ContendedPool {
         fn take_free_memory(&self) {
             if self.contended.load(Ordering::SeqCst) {
-                let MemoryLimit::Finite(limit) = self.memory.memory_limit() else {
-                    return;
-                };
-                let free = limit.saturating_sub(self.memory.reserved());
-                if self.scan.try_grow(free).is_ok() {
+                let free = self.limit.saturating_sub(self.memory.reserved());
+                if self.other.try_grow(free).is_ok() {
                     self.taken.fetch_add(free, Ordering::SeqCst);
                 }
             }
@@ -1068,13 +1134,43 @@ mod tests {
     /// reserves it again loses it to the scan and fails.
     #[tokio::test]
     async fn a_sort_spills_beside_a_scan_that_takes_all_freed_memory() {
-        const ROWS: i64 = 1 << 20;
-        const BATCH_ROWS: usize = 1024;
+        let scan = MemoryConsumer::new("cayenne_scan");
+        a_sort_spills_beside(scan, 4 * MIB, 0, 1024, 0).await;
+    }
 
-        let memory =
-            tracked_query_memory_pool(4 * 1024 * 1024, NonZeroUsize::new(5).expect("not zero"));
+    /// The sort has room for one batch at a time, and each batch is a row larger
+    /// than the one it spills.
+    #[tokio::test]
+    async fn a_sort_spills_beside_a_sort_that_takes_all_freed_memory() {
+        let sort = MemoryConsumer::new("ExternalSorter[1]").with_can_spill(true);
+        let cap = 4 * MIB - spillable_headroom_bytes(4 * MIB);
+        // A batch and its sorted copy take 128 KiB or a little more.
+        let room = SORT_WORKSPACE + 200 * 1024;
+        a_sort_spills_beside(sort, cap, cap - room, 8 * 1024, 1).await;
+    }
+
+    const SORT_WORKSPACE: usize = 256 * 1024;
+
+    /// Sorts batches of `batch_rows` rows, each `more_rows` larger than the one
+    /// before, in a pool where `held` bytes are taken and `other` fills the rest up
+    /// to `limit` whenever it can.
+    async fn a_sort_spills_beside(
+        other: MemoryConsumer,
+        limit: usize,
+        held: usize,
+        batch_rows: usize,
+        more_rows: usize,
+    ) {
+        const ROWS: i64 = 1 << 20;
+
+        let memory = tracked_query_memory_pool(4 * MIB, NonZeroUsize::new(5).expect("not zero"));
+        let holder = MemoryConsumer::new("ExternalSorter[2]")
+            .with_can_spill(true)
+            .register(&memory);
+        holder.try_grow(held).expect("under the limit");
         let pool = Arc::new(ContendedPool {
-            scan: MemoryConsumer::new("cayenne_scan").register(&memory),
+            other: other.register(&memory),
+            limit,
             memory,
             contended: AtomicBool::new(true),
             taken: AtomicUsize::new(0),
@@ -1084,9 +1180,9 @@ mod tests {
             .build_arc()
             .expect("runtime env");
         let config = SessionConfig::new()
-            .with_batch_size(BATCH_ROWS)
+            .with_batch_size(batch_rows)
             .with_target_partitions(1)
-            .with_sort_spill_reservation_bytes(256 * 1024);
+            .with_sort_spill_reservation_bytes(SORT_WORKSPACE);
         let ctx = SessionContext::new_with_config_rt(config, runtime);
 
         // An odd factor visits every value below a power of two once.
@@ -1096,24 +1192,27 @@ mod tests {
             DataType::Int64,
             false,
         )]));
-        let batches: Vec<RecordBatch> = values
-            .chunks(BATCH_ROWS)
-            .map(|chunk| {
-                let column = Arc::new(Int64Array::from(chunk.to_vec()));
-                RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("batch")
-            })
-            .collect();
-        // The scan lets go whenever the sort reads, so only a spill competes with it.
+        let mut rest = values.as_slice();
+        let mut batches = Vec::new();
+        while !rest.is_empty() {
+            let rows = batch_rows + batches.len() * more_rows;
+            let (chunk, after) = rest.split_at(rows.min(rest.len()));
+            let column = Arc::new(Int64Array::from(chunk.to_vec()));
+            batches.push(RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("batch"));
+            rest = after;
+        }
+        // `other` lets go whenever the sort reads, so it only competes with a spill.
         let (reading, done) = (Arc::clone(&pool), Arc::clone(&pool));
         let input = futures::stream::iter(batches)
             .map(move |batch| {
-                reading.scan.free();
+                reading.other.free();
                 Ok(batch)
             })
             .chain(
                 futures::stream::once(async move {
                     done.contended.store(false, Ordering::SeqCst);
-                    done.scan.free();
+                    done.other.free();
+                    holder.free();
                 })
                 .filter_map(|()| async { None }),
             );
