@@ -29,14 +29,18 @@ steps:
   # PostgreSQL computes the average, so its type is the one that is read.
   - explain: SELECT avg("Small") AS a FROM averages
     contains: [VirtualExecutionPlan, 'avg("averages"."Small")']
+  - explain: SELECT avg("Large") AS a FROM averages
+    contains: [VirtualExecutionPlan, 'avg("averages"."Large")']
   # Over HTTP, because the script runner's comparison of computed decimals takes 0 for 3e-25. The average
   # is returned as it is: compared in SQL, PostgreSQL would do it all.
   - http: { path: /v1/sql, method: POST, body: 'SELECT avg("Small") AS a FROM averages' }
     expect: { status: 200, body-matches: ['^\[\{"a":0\.0{24}30*\}\]$'] }
   - http: { path: /v1/sql, method: POST, body: 'SELECT avg("Large") AS a FROM averages' }
     expect: { status: 200, body-matches: ['^\[\{"a":133333333333333333333\.80*\}\]$'] }
-  - http: { path: /v1/sql, method: POST, body: 'SELECT "Plain", "NegativeScale" FROM arrays ORDER BY "Id"' }
+  - http: { path: /v1/sql, method: POST, body: 'SELECT "Id", "Plain", "NegativeScale" FROM arrays ORDER BY "Id"' }
     expect:
       status: 200
       body-matches:
-        - '^\[\{"Plain":\[1000000000(\.0+)?,0\.50*\],"NegativeScale":\[12000(\.0+)?\]\},\{"Plain":\[12345678901\.50*,null\],"NegativeScale":\[0(\.0+)?\]\},\{"Plain":null,"NegativeScale":null\}\]$'
+        - '^\[\{"Id":1,"Plain":\[1000000000(\.0+)?,0\.50*\],"NegativeScale":\[12000(\.0+)?\]\},\{"Id":2,"Plain":\[12345678901\.50*,null\],"NegativeScale":\[0(\.0+)?\]\},\{"Id":3,"Plain":null,"NegativeScale":null\}\]$'
+  - query: SELECT "Id", "Plain" FROM arrays ORDER BY "Id"
+    expect: { oracle: src }
