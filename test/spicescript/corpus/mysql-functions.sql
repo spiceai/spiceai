@@ -135,12 +135,12 @@ SELECT count(i, s) FROM t;
 -- keeps federated: sum
 SELECT grp, sum(i) FILTER (WHERE id > 1) FROM t GROUP BY grp;
 
--- MySQL runs ROLLUP only.
+-- MySQL has no CUBE.
 -- oracle-sql: SELECT grp, sum(i) FROM t GROUP BY grp UNION ALL SELECT NULL, sum(i) FROM t
 -- keeps federated: CUBE
 SELECT grp, sum(i) FROM t GROUP BY CUBE (grp);
 
--- sends federated: ROLLUP
+-- keeps federated: ROLLUP
 SELECT grp, grouping(grp), sum(i) FROM t GROUP BY ROLLUP (grp);
 
 -- oracle-sql: SELECT id, lead(i) OVER (ORDER BY id) FROM t
@@ -221,7 +221,7 @@ SELECT id, dt + 1 FROM t;
 -- keeps federated: GROUPS
 SELECT id, count(*) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t;
 
--- sends federated: grouping(
+-- keeps federated: grouping(
 SELECT grp, id, grouping(grp, id), count(*) FROM t GROUP BY ROLLUP (grp, id);
 
 -- MySQL counts the bytes of the column's character set, latin1 here. Spice reads the text as UTF-8.
@@ -302,9 +302,14 @@ SELECT id, date_part('year', CAST(ts AS TIMESTAMP(3))) FROM t;
 -- keeps federated: TIME
 SELECT id, CAST(ts AS TIME) AS x FROM t;
 
--- oracle-sql: SELECT id, CAST(id AS DECIMAL(38, 30)) FROM t
+-- oracle-sql: SELECT id, CAST(id AS DECIMAL(38, 30)) AS x FROM t
 -- keeps federated: DECIMAL
-SELECT id, CAST(id AS DECIMAL(38, 31)) FROM t;
+SELECT id, CAST(id AS DECIMAL(38, 31)) AS x FROM t;
+
+-- The total of a ROLLUP over no rows is a row in Spice.
+-- oracle-sql: SELECT NULL AS grp, count(*) AS n FROM t WHERE id > 100
+-- keeps federated: ROLLUP
+SELECT grp, count(*) AS n FROM t WHERE id > 100 GROUP BY ROLLUP (grp);
 
 -- oracle-sql: SELECT id, dt + INTERVAL 1 MONTH + INTERVAL 1 DAY FROM t
 -- keeps federated: INTERVAL

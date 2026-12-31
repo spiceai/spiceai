@@ -20,9 +20,7 @@ use arrow_schema::{DataType, TimeUnit};
 use datafusion::common::tree_node::TreeNode as _;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::ExprSchemable as _;
-use datafusion::logical_expr::expr::{
-    AggregateFunction, GroupingSet, ScalarFunction, WindowFunction,
-};
+use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction, WindowFunction};
 use datafusion::logical_expr::{Cast, Expr, Operator, TryCast};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{Dialect, DuckDBDialect, ScalarFnToSqlHandler};
@@ -685,6 +683,10 @@ fn is_a_point_in_time(data_type: &DataType) -> bool {
 /// `'abc' = 0` holds there, where `DataFusion` fails the query, and a date as a
 /// number such as `20240315`, where `DataFusion` counts the days since 1970.
 ///
+/// So is a cast to a type that does not hold every value: `MySQL` answers -1 for the
+/// largest `BIGINT UNSIGNED`, and 999 for a larger number as a `DECIMAL(3)`. It also
+/// rounds a float to a decimal by its shortest text.
+///
 /// So is a cast of text to a date, unless it is a constant such as `'2024-03-15'`: `070523`
 /// is a date in `MySQL`. A cast to a timestamp of fewer digits rounds in `MySQL`, and
 /// goes toward 1970 in `DataFusion`.
@@ -695,6 +697,8 @@ fn reads_another_type_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool
         return operand_type(expr, scope).is_some_and(|data_type| {
             (target.is_numeric() && (is_text(&data_type) || data_type.is_temporal()))
                 || (target.is_temporal() && data_type.is_numeric())
+                || (data_type.is_unsigned_integer() && target.is_signed_integer())
+                || (target.is_decimal() && !fits_a_decimal(&data_type, target))
                 || (*target == DataType::Date32 && is_text(&data_type) && !is_a_plain_date(expr))
                 || matches!(
                     (&data_type, target),
@@ -706,7 +710,31 @@ fn reads_another_type_as_a_number(expr: &Expr, scope: Option<&DFSchema>) -> bool
     let Some(types) = compared_types(expr, scope) else {
         return false;
     };
-    types.iter().any(is_text) && types.iter().any(DataType::is_numeric)
+    types.iter().any(DataType::is_numeric)
+        && types
+            .iter()
+            .any(|data_type| is_text(data_type) || data_type.is_temporal())
+}
+
+/// Whether the decimal type `target` holds every value of `source`, also after rounding.
+fn fits_a_decimal(source: &DataType, target: &DataType) -> bool {
+    let digits = |data_type: &DataType| match data_type {
+        DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
+            Some((i16::from(*precision) - i16::from(*scale), i16::from(*scale)))
+        }
+        DataType::Int8 | DataType::UInt8 => Some((3, 0)),
+        DataType::Int16 | DataType::UInt16 => Some((5, 0)),
+        DataType::Int32 | DataType::UInt32 => Some((10, 0)),
+        DataType::Int64 => Some((19, 0)),
+        DataType::UInt64 => Some((20, 0)),
+        _ => None,
+    };
+    match (digits(source), digits(target)) {
+        (Some((whole, scale)), Some((target_whole, target_scale))) => {
+            whole + i16::from(target_scale < scale) <= target_whole
+        }
+        _ => source.is_null(),
+    }
 }
 
 fn digits_of_a_second(unit: TimeUnit) -> u8 {
@@ -750,14 +778,11 @@ fn picks_text_by_collation(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 /// Whether `expr` is an `ILIKE`, one of the operators `~`, `~*`, `!~` and `!~*`,
 /// a `TRY_CAST`, a cast to a type the unparser cannot write or writes as one `MySQL` cannot
 /// cast to, such as `SMALLINT`, an interval of months and days, or a `CUBE` or
-/// `GROUPING SETS`, none of which `MySQL` runs. It runs `ROLLUP`.
+/// `GROUPING SETS`, none of which `MySQL` runs. `ROLLUP` is refused too: `MySQL` 8.4
+/// answers it over no rows with none, where the total is one.
 fn is_missing_from_mysql(expr: &Expr) -> bool {
     matches!(expr, Expr::Like(like) if like.case_insensitive)
-        || matches!(
-            expr,
-            Expr::TryCast(_)
-                | Expr::GroupingSet(GroupingSet::Cube(_) | GroupingSet::GroupingSets(_))
-        )
+        || matches!(expr, Expr::TryCast(_) | Expr::GroupingSet(_))
         || matches!(expr, Expr::Cast(cast) if !mysql_casts_to(cast.field.data_type()))
         || matches!(
             expr,
@@ -1614,11 +1639,13 @@ mod tests {
             );
             assert!(duckdb_can_evaluate_expression(&expr, Some(&scope)));
             assert!(postgres_can_evaluate_expression(&expr, Some(&scope)));
-            // MySQL writes the float 0.0 as `0`, reads the text `abc` as 0, and has no TRY_CAST.
+            // MySQL writes the float 0.0 as `0`, reads the text `abc` as 0, rounds a float to a
+            // decimal by its text, and has no TRY_CAST.
             assert_eq!(
                 mysql_can_evaluate_expression(&expr, Some(&scope)),
                 expr != cast(col("f"), DataType::Utf8)
                     && expr != cast(col("s"), DataType::Int64)
+                    && expr != cast(col("f"), DataType::Decimal128(10, 2))
                     && !matches!(expr, Expr::TryCast(_)),
                 "{expr}"
             );

@@ -48,6 +48,13 @@ steps:
   # Spice does not run this one itself.
   - query: SELECT count(DISTINCT grp, i) FROM t
     only: federated
+  # Two of the pairs are the same, and either column alone has three values.
+  - query: SELECT count(DISTINCT grp, i % 2) AS n FROM t
+    only: federated
+    expect: { rows: [['4']] }
+  # MySQL answers 999 and -1.
+  - query: SELECT CAST(i AS DECIMAL(3, 0)) AS n FROM t WHERE id = 4
+    expect-error: too large
   # MySQL reads text that is not a number as 0, and answers every such row.
   - query: SELECT id FROM t WHERE s = 0
     expect-error: Cannot cast string

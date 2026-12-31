@@ -2515,8 +2515,15 @@ mod tests {
             ("CAST(i AS BOOLEAN)", false),
             ("CAST(ts AS TIME)", false),
             ("CAST(ts AS TIMESTAMP(3))", false),
-            ("CAST(i AS DECIMAL(38, 30))", true),
+            ("CAST(i AS DECIMAL(38, 10))", true),
             ("CAST(i AS DECIMAL(38, 31))", false),
+            ("CAST(i AS DECIMAL(18, 0))", false),
+            ("CAST(d AS DECIMAL(12, 3))", true),
+            ("CAST(d AS DECIMAL(12, 2))", true),
+            ("CAST(d AS DECIMAL(11, 2))", false),
+            ("CAST(f AS DECIMAL(12, 2))", false),
+            ("CAST(u AS BIGINT)", false),
+            ("CAST(u AS DECIMAL(20, 0))", true),
             ("CAST(s AS DATE)", false),
             ("CAST('2024-03-15' AS DATE)", true),
             ("ts + INTERVAL '1 month 1 day'", false),
@@ -2606,8 +2613,9 @@ mod tests {
             assert!(!pushes(&plan, &support), "{plan}");
         }
         for (group, sent) in [
-            ("ROLLUP (id)", true),
-            ("ROLLUP (id, i)", true),
+            ("id", true),
+            ("ROLLUP (id)", false),
+            ("ROLLUP (id, i)", false),
             ("CUBE (id)", false),
             ("GROUPING SETS ((id), ())", false),
         ] {
