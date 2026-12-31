@@ -476,9 +476,9 @@ jobs:
             "$SPICEPOD_VALIDATOR" "$file"
           done
 
-      # The merge queue's tests use the same runners, so the SF1 suites start at most 8 runs at once.
-      # The tool counts the active runs of one workflow, whatever started them. The slot wait must exceed
-      # one run's wall clock; after it the run is dispatched anyway.
+      # The merge queue's tests use the same runners, so the suites on them wait for a free slot before
+      # each run. The count includes runs on other runners, so the wait is short and the run then starts
+      # anyway: about 100 waits must fit in this job's time limit.
       - name: Dispatch Testoperator - Scheduled Bench - TPCH - SF1
         if: ${{ steps.benchmarked.outputs.skip != 'true' }}
         run: |
@@ -492,7 +492,7 @@ jobs:
               ./tools/testoperator/dispatch/tpch/sf1/federated/scylladb.yaml) continue ;;
             esac
             if ! testoperator dispatch "$file" --workflow bench ${SCHEDULE:+--schedule "$SCHEDULE"} \
-              --max-concurrent 8 --max-concurrent-wait-timeout-mins 60; then
+              --max-concurrent 7 --max-concurrent-wait-timeout-mins 5; then
               failed=1
             fi
           done
@@ -506,7 +506,7 @@ jobs:
         if: ${{ steps.benchmarked.outputs.skip != 'true' }}
         run: |
           testoperator dispatch ./tools/testoperator/dispatch/tpcds/sf1 --workflow bench ${SCHEDULE:+--schedule "$SCHEDULE"} \
-            --max-concurrent 8 --max-concurrent-wait-timeout-mins 60
+            --max-concurrent 7 --max-concurrent-wait-timeout-mins 5
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SPICED_COMMIT: ${{ steps.setup-spiced.outputs.SPICED_COMMIT }}
@@ -527,7 +527,7 @@ jobs:
         if: ${{ steps.benchmarked.outputs.skip != 'true' }}
         run: |
           testoperator dispatch ./tools/testoperator/dispatch/tpch/sf1 --workflow schema ${SCHEDULE:+--schedule "$SCHEDULE"} \
-            --max-concurrent 4 --max-concurrent-wait-timeout-mins 60
+            --max-concurrent 4 --max-concurrent-wait-timeout-mins 5
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SPICED_COMMIT: ${{ steps.setup-spiced.outputs.SPICED_COMMIT }}
@@ -537,7 +537,7 @@ jobs:
         if: ${{ steps.benchmarked.outputs.skip != 'true' }}
         run: |
           testoperator dispatch ./tools/testoperator/dispatch/tpch/sf1 --workflow append ${SCHEDULE:+--schedule "$SCHEDULE"} \
-            --max-concurrent 4 --max-concurrent-wait-timeout-mins 60
+            --max-concurrent 4 --max-concurrent-wait-timeout-mins 5
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SPICED_COMMIT: ${{ steps.setup-spiced.outputs.SPICED_COMMIT }}
@@ -629,7 +629,8 @@ jobs:
         run: |
           failed=0
           for file in ./tools/testoperator/dispatch/scenario/sf1/search/hippodrome*.yaml; do
-            if ! testoperator dispatch "$file" --workflow bench ${SCHEDULE:+--schedule "$SCHEDULE"}; then
+            if ! testoperator dispatch "$file" --workflow bench ${SCHEDULE:+--schedule "$SCHEDULE"} \
+              --max-concurrent 7 --max-concurrent-wait-timeout-mins 5; then
               failed=1
             fi
           done
