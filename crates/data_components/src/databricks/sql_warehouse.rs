@@ -36,7 +36,6 @@ use datafusion_table_providers::sql::{
 };
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use reqwest::{Client, ClientBuilder};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use snafu::{Snafu, prelude::*};
 use std::{
@@ -92,8 +91,13 @@ pub enum Error {
     #[snafu(display("Invalid JSON array: {field}"))]
     InvalidJsonArray { field: String },
 
-    #[snafu(display("Failed to deserialize external link: {source}"))]
-    DeserializeExternalLinkFailed { source: serde_json::Error },
+    #[snafu(display(
+        "Failed to deserialize external link: `{field}` is missing or is not {expected}"
+    ))]
+    DeserializeExternalLinkFailed {
+        field: &'static str,
+        expected: &'static str,
+    },
 
     #[snafu(display("Failed to read Arrow stream: {source}"))]
     ArrowStreamReadFailed { source: arrow::error::ArrowError },
@@ -203,6 +207,30 @@ impl FromStr for ResponseStatus {
             }),
         }
     }
+}
+
+/// A failed result chunk download. A chunk URL can carry a storage signature, which
+/// `reqwest::Error`'s `Display` would otherwise include.
+fn chunk_request_failed(source: reqwest::Error) -> Error {
+    Error::HttpRequestFailed {
+        source: source.without_url(),
+    }
+}
+
+/// A result chunk link without its query string or fragment, for a log line. The query string
+/// of a presigned link carries its storage credentials.
+fn url_without_query(url: &str) -> &str {
+    url.find(['?', '#']).map_or(url, |end| &url[..end])
+}
+
+/// Traces a statement response by its ID and state. The response can hold presigned result
+/// links, so it is not logged.
+fn trace_statement_response(response: &Value) {
+    tracing::trace!(
+        statement_id = response.get("statement_id").and_then(Value::as_str),
+        state = response.pointer("/status/state").and_then(Value::as_str),
+        "Parsing Databricks JSON response"
+    );
 }
 
 struct SqlWarehouseApi {
@@ -324,7 +352,7 @@ impl SqlWarehouseApi {
                 tracing::trace!(
                     "Fetching chunk {} from {}",
                     link.chunk_index,
-                    link.external_link
+                    url_without_query(&link.external_link)
                 );
 
                 let bytes = match api.fetch_chunk_data(&link.external_link).await {
@@ -417,9 +445,7 @@ impl SqlWarehouseApi {
             return Ok(None);
         };
 
-        serde_json::from_value(link)
-            .context(DeserializeExternalLinkFailedSnafu)
-            .map(Some)
+        ExternalLink::from_value(link).map(Some)
     }
 
     async fn fetch_chunk_data(&self, url: &str) -> Result<bytes::Bytes, Error> {
@@ -427,12 +453,12 @@ impl SqlWarehouseApi {
             .get(url)
             .send()
             .await
-            .context(HttpRequestFailedSnafu)?
+            .map_err(chunk_request_failed)?
             .error_for_status()
-            .context(HttpRequestFailedSnafu)?
+            .map_err(chunk_request_failed)?
             .bytes()
             .await
-            .context(HttpRequestFailedSnafu)
+            .map_err(chunk_request_failed)
     }
 
     fn read_arrow_batches(
@@ -509,12 +535,66 @@ impl SqlWarehouseApi {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
 struct ExternalLink {
     chunk_index: u64,
     #[expect(clippy::struct_field_names)]
     external_link: String,
     next_chunk_internal_link: Option<String>,
+}
+
+impl ExternalLink {
+    /// Reads a link from a statement result. An error names the field, never the value: a
+    /// malformed link can carry a presigned URL wherever a value is expected.
+    fn from_value(link: Value) -> Result<Self, Error> {
+        let Value::Object(mut link) = link else {
+            return DeserializeExternalLinkFailedSnafu {
+                field: "external_links",
+                expected: "an array of objects",
+            }
+            .fail();
+        };
+        let chunk_index = link.get("chunk_index").and_then(Value::as_u64).context(
+            DeserializeExternalLinkFailedSnafu {
+                field: "chunk_index",
+                expected: "a non-negative integer",
+            },
+        )?;
+        let Some(Value::String(external_link)) = link.get_mut("external_link").map(Value::take)
+        else {
+            return DeserializeExternalLinkFailedSnafu {
+                field: "external_link",
+                expected: "a string",
+            }
+            .fail();
+        };
+        let next_chunk_internal_link =
+            match link.get_mut("next_chunk_internal_link").map(Value::take) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) => Some(path),
+                Some(_) => {
+                    return DeserializeExternalLinkFailedSnafu {
+                        field: "next_chunk_internal_link",
+                        expected: "a string or null",
+                    }
+                    .fail();
+                }
+            };
+        Ok(Self {
+            chunk_index,
+            external_link,
+            next_chunk_internal_link,
+        })
+    }
+}
+
+impl std::fmt::Debug for ExternalLink {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalLink")
+            .field("chunk_index", &self.chunk_index)
+            .field("external_link", &url_without_query(&self.external_link))
+            .field("next_chunk_internal_link", &self.next_chunk_internal_link)
+            .finish()
+    }
 }
 
 fn schema_from_json(json_value: &Value) -> Result<SchemaRef, Error> {
@@ -698,7 +778,7 @@ impl<'a> AsyncDbConnection<Arc<SqlWarehouseApi>, &'a dyn Sync> for SqlWarehouseC
 
         let mut response = self.api.execute_sql_statement(&token, &payload).await?;
 
-        tracing::trace!("Parsing Databricks JSON response: {response}");
+        trace_statement_response(&response);
 
         let mut state = SqlWarehouseApi::extract_response_status(&response)?;
         let statement_id = SqlWarehouseApi::extract_statement_id(&response)?;
@@ -1067,6 +1147,52 @@ mod tests {
             );
             assert_no_presigned_query(&captured);
         }
+    }
+
+    /// RFC 3986 section 3: the first `?` starts the query and the first `#` the fragment.
+    #[test]
+    fn presigned_query_redaction_url_without_query() {
+        for (url, expected) in [
+            (
+                "https://bucket.s3.us-west-2.amazonaws.com/a/b.arrow?X-Amz-Signature=fake",
+                "https://bucket.s3.us-west-2.amazonaws.com/a/b.arrow",
+            ),
+            ("https://host/a?x=1#y", "https://host/a"),
+            ("https://host/a#y?x=1", "https://host/a"),
+            ("https://host:8443/a/b", "https://host:8443/a/b"),
+            ("https://host/?", "https://host/"),
+            ("", ""),
+        ] {
+            assert_eq!(url_without_query(url), expected, "for {url}");
+        }
+    }
+
+    /// The statement API is only reachable over HTTPS, so this checks the query path's trace of
+    /// a statement response directly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn presigned_query_redaction_statement_response_trace() {
+        let response = json!({
+            "statement_id": "redaction-probe-statement",
+            "status": {"state": "SUCCEEDED"},
+            "result": chunk_result(&presigned_link("https://bucket.s3.us-west-2.amazonaws.com")),
+        });
+
+        let ((), captured) = capture_logs(async {
+            trace_statement_response(&response);
+        })
+        .await;
+
+        let traces: Vec<&String> = captured
+            .iter()
+            .filter(|line| line.contains("Parsing Databricks JSON response"))
+            .collect();
+        assert_eq!(traces.len(), 1, "expected one statement response event");
+        assert!(
+            traces[0].contains("redaction-probe-statement") && traces[0].contains("SUCCEEDED"),
+            "the event should name the statement and its state: {}",
+            traces[0]
+        );
+        assert_no_presigned_query(&captured);
     }
 
     #[test]
