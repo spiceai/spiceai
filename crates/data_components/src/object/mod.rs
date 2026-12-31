@@ -82,7 +82,7 @@ impl ObjectStoreContext {
     }
 
     /// The objects of `listed` that a scan reads. S3 lists the folder marker `a.txt/` as `a.txt`,
-    /// so an empty object is looked up, and a location is read once.
+    /// so there an empty object is looked up, and a location is read once.
     fn select(
         &self,
         listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
@@ -94,7 +94,7 @@ impl ObjectStoreContext {
         listed
             .filter(move |meta| {
                 future::ready(meta.as_ref().map_or(true, |meta| {
-                    ctx.in_scan(meta) && seen.insert(meta.location.clone())
+                    ctx.in_scan(meta) && (!lists_markers || seen.insert(meta.location.clone()))
                 }))
             })
             .filter_map(move |meta| {
@@ -102,14 +102,8 @@ impl ObjectStoreContext {
                 async move {
                     match meta {
                         Ok(meta) if lists_markers && meta.size == 0 => {
-                            match store.head(&meta.location).await {
-                                Err(object_store::Error::NotFound { .. }) => None,
-                                // A listing has no version.
-                                found => Some(found.map(|found| ObjectMeta {
-                                    version: meta.version,
-                                    ..found
-                                })),
-                            }
+                            let found = store.head(&meta.location).await;
+                            resolve_empty(meta, found)
                         }
                         meta => Some(meta),
                     }
@@ -131,6 +125,33 @@ impl ObjectStoreContext {
             }
             Selection::FileName(regex) => file_name_matches(meta, regex),
         }
+    }
+}
+
+/// What a scan reads for the empty object `listed`, given the lookup of its location.
+fn resolve_empty(
+    listed: ObjectMeta,
+    found: object_store::Result<ObjectMeta>,
+) -> Option<object_store::Result<ObjectMeta>> {
+    match found {
+        Err(object_store::Error::NotFound { .. }) => None,
+        // Credentials that can list but not read still answer a metadata table.
+        Err(
+            object_store::Error::PermissionDenied { .. }
+            | object_store::Error::Unauthenticated { .. },
+        ) => Some(Ok(listed)),
+        // The listing holds the time in more digits.
+        Ok(found)
+            if found.size == listed.size
+                && found.last_modified.timestamp() == listed.last_modified.timestamp() =>
+        {
+            Some(Ok(listed))
+        }
+        // A listing has no version.
+        found => Some(found.map(|found| ObjectMeta {
+            version: listed.version,
+            ..found
+        })),
     }
 }
 
@@ -360,6 +381,49 @@ mod tests {
                 .collect();
             assert_eq!(found, [(expected, 7)], "{url}");
         }
+    }
+
+    #[test]
+    fn resolves_an_empty_object_by_its_lookup() {
+        use super::*;
+
+        let meta = |size, millis, version: Option<&str>| ObjectMeta {
+            location: Path::from("d/n.txt"),
+            last_modified: chrono::DateTime::from_timestamp_millis(millis).expect("a valid time"),
+            size,
+            e_tag: None,
+            version: version.map(str::to_string),
+        };
+        let error = |not_found| {
+            let (path, source) = ("d/n.txt".to_string(), "refused".into());
+            Err(if not_found {
+                object_store::Error::NotFound { path, source }
+            } else {
+                object_store::Error::PermissionDenied { path, source }
+            })
+        };
+        let listed = meta(0, 1_487, None);
+
+        assert!(resolve_empty(listed.clone(), error(true)).is_none());
+        for (found, expected) in [
+            (error(false), listed.clone()),
+            (Ok(meta(0, 1_000, Some("v1"))), listed.clone()),
+            (Ok(meta(0, 2_000, Some("v1"))), meta(0, 2_000, None)),
+            (Ok(meta(7, 1_000, Some("v1"))), meta(7, 1_000, None)),
+        ] {
+            let resolved = resolve_empty(listed.clone(), found)
+                .expect("a row")
+                .expect("no error");
+            assert_eq!(resolved, expected);
+        }
+        let timeout = object_store::Error::Generic {
+            store: "S3",
+            source: "timed out".into(),
+        };
+        assert!(matches!(
+            resolve_empty(listed, Err(timeout)),
+            Some(Err(object_store::Error::Generic { .. }))
+        ));
     }
 
     #[test]

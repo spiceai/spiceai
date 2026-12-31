@@ -4609,6 +4609,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_secret_file_extension_is_left_out_of_the_cause() {
+        let (connector, dataset, _dir) = secret_invalid_file_extension_connector("text");
+        let (_file_format, suffix) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("text plus file_extension must resolve");
+        let err = invalid_file_extension_error(
+            "test".to_string(),
+            &dataset,
+            &connector.params,
+            &suffix,
+            "cannot use .CANARYPGPW7731".into(),
+        );
+        assert_invalid_file_extension_hides_secret(&err);
+    }
+
+    #[tokio::test]
     async fn test_secret_file_extension_csv_does_not_echo_value() {
         let (connector, dataset, _dir) = secret_invalid_file_extension_connector("csv");
         let err = connector
