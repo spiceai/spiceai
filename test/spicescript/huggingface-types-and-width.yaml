@@ -228,6 +228,8 @@ sources:
                     return self.answer(404, b"", {"x-error-code": "EntryNotFound"})
                 if "Range" not in self.headers:
                     return self.answer(200, data)
+                if not self.headers["Range"].startswith("bytes="):
+                    return self.answer(400, b"")
                 first, last = self.headers["Range"].removeprefix("bytes=").split("-")
                 first, last = (max(0, len(data) - int(last)), len(data) - 1) if first == "" else (int(first), min(int(last or len(data) - 1), len(data) - 1))
                 self.answer(206, data[first : last + 1], {"Content-Range": f"bytes {first}-{last}/{len(data)}"})
@@ -331,8 +333,8 @@ steps:
   - explain: SELECT * FROM wide_jsonl
     only: [cayenne]
     contains: [CayenneAccelerationExec]
-  - query: SELECT arrow_typeof(c_list[1]) AS item, arrow_typeof(c_struct['A']) AS a, arrow_typeof(c_struct['b']) AS b FROM types_parquet WHERE "Id" = 1
-    expect: { rows: [[Int32, Int32, Utf8]] }
+  - query: SELECT arrow_typeof(c_list[1]) AS item, arrow_typeof(c_struct) AS struct FROM types_parquet WHERE "Id" = 1
+    expect: { rows: [[Int32, 'Struct("A": Int32, "b": Utf8)']] }
   - query: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM types_csv ORDER BY "Id"
     oracle-sql: SELECT "Id", c_bool, c_i32, c_i64, c_f64, c_date, c_ts, "C_Text", c_d5 FROM text_types ORDER BY "Id"
     comparison: exact
