@@ -7,8 +7,8 @@ description: >
   aggregates; 38-digit decimals; the integer limits, where an overflow is an
   error rather than a wrapped value; empty, multibyte and long strings; bytes
   with zero bytes; and times before the epoch and around a daylight-saving
-  change. (A `timestamp` before 1970 cannot be read from PostgreSQL at all,
-  and HTTP returns NaN and the infinities as null; known-failing/ has both.) Federated to PostgreSQL, and accelerated into each engine. A cluster accelerating into Cayenne answers the same to an
+  change. (HTTP returns NaN and the infinities as null; known-failing/ has
+  that.) Federated to PostgreSQL, and accelerated into each engine. A cluster accelerating into Cayenne answers the same to an
   application's `spiced` in front of it, both an ordinary runtime federating
   over Flight SQL and a sidecar sending Substrait plans.
 

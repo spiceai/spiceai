@@ -8,23 +8,5 @@
       "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1, actual: 2 }",
       "group": "files-and-lakes"
     }
-  ],
-  "same-bucket-two-endpoints": [
-    {
-      "run": "same-bucket-two-endpoints",
-      "who": "default",
-      "key": "query: SELECT o.id, o.name AS one_name, t.name AS two_name FROM s3_one o JOIN s3_two t ON o.id = t.id ORDER BY o.id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"two_name\", row_number: 1, expected: \"\\\"two-a\\\"\", actual: \"\\\"one-a\\\"\" }",
-      "group": "files-and-lakes"
-    },
-    {
-      "run": "same-bucket-two-endpoints",
-      "who": "default",
-      "key": "query: SELECT o.id, o.name AS one_name, t.name AS two_name FROM azure_one o JOIN azure_two t ON o.id = t.id ORDER BY o.id",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: DataMismatch { column: \"two_name\", row_number: 1, expected: \"\\\"two-a\\\"\", actual: \"\\\"one-a\\\"\" }",
-      "group": "files-and-lakes"
-    }
   ]
 }

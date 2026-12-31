@@ -409,6 +409,11 @@ impl ListingTableConnector for AzureBlobFS {
             ],
         );
         azure_url.set_fragment(Some(&params));
+        data_connector_api::listing::scope_dataset_store_url(
+            &mut azure_url,
+            dataset,
+            &self.to_string(),
+        )?;
         Ok(azure_url)
     }
 
