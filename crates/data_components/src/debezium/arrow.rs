@@ -1467,7 +1467,7 @@ fn debezium_timestamp_unit(semantic_type: &str) -> Option<TimeUnit> {
 
 /// Converts a count of time between units, rounding toward negative infinity
 /// like `chrono` does, and returning `None` on overflow.
-fn convert_time_unit(value: i64, from: TimeUnit, to: TimeUnit) -> Option<i64> {
+pub(crate) fn convert_time_unit(value: i64, from: TimeUnit, to: TimeUnit) -> Option<i64> {
     const fn exponent(unit: TimeUnit) -> u32 {
         match unit {
             TimeUnit::Second => 0,

@@ -35,12 +35,15 @@ use apache_avro::util::{DEFAULT_MAX_ALLOCATION_BYTES, max_allocation_bytes};
 use apache_avro::{
     Schema as AvroSchema, decode_with_max_allocation, schema::Name, types::Value as AvroValue,
 };
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parking_lot::Mutex;
 use snafu::prelude::*;
 
 use super::{
-    arrow::{UnexpectedValue, column_mismatch, json_kind, non_finite_float, non_finite_float_name},
+    arrow::{
+        UnexpectedValue, column_mismatch, convert_time_unit, json_kind, non_finite_float,
+        non_finite_float_name,
+    },
     change_event::{ChangeEvent, Op, Payload, Source},
     decode::{self, Error as DecodeError, Result as DecodeResult},
 };
@@ -578,9 +581,61 @@ fn row_columns_to_json<'a>(
             }
             json = serde_json::Value::Null;
         }
+        if let Some(column) = columns.fields().iter().find(|column| column.name() == name)
+            && let Err((found, in_array)) = to_column_unit(value, &mut json, column.data_type())
+        {
+            if is_read(name) {
+                return Err(Error::ColumnValue {
+                    source: column_mismatch(column, found, in_array),
+                });
+            }
+            json = serde_json::Value::Null;
+        }
         row.insert(name.clone(), json);
     }
     Ok(serde_json::Value::Object(row))
+}
+
+/// Rewrites `json`, the JSON of a time or timestamp `value`, or of an array of
+/// them, in the unit a column of `data_type` counts in. The Avro type names the
+/// unit of the value, its JSON does not, and the decoder reads an integer
+/// without one in the column's own unit. The error says whether the value that
+/// does not fit is an element of the column's array.
+fn to_column_unit(
+    value: &AvroValue,
+    json: &mut serde_json::Value,
+    data_type: &DataType,
+) -> Result<(), (UnexpectedValue, bool)> {
+    let (json, count) = match (through_unions(value), json, data_type) {
+        (AvroValue::Array(items), serde_json::Value::Array(jsons), DataType::List(item)) => {
+            return items.iter().zip(jsons).try_for_each(|(value, json)| {
+                to_column_unit(value, json, item.data_type()).map_err(|(found, _)| (found, true))
+            });
+        }
+        (value, json, DataType::Time32(unit) | DataType::Time64(unit)) => {
+            let (count, from) = match value {
+                AvroValue::TimeMillis(count) => (i64::from(*count), TimeUnit::Millisecond),
+                AvroValue::TimeMicros(count) => (*count, TimeUnit::Microsecond),
+                _ => return Ok(()),
+            };
+            (json, convert_time_unit(count, from, *unit))
+        }
+        (value, json, DataType::Timestamp(unit, _)) => {
+            let (count, from) = match value {
+                AvroValue::TimestampMillis(count) | AvroValue::LocalTimestampMillis(count) => {
+                    (*count, TimeUnit::Millisecond)
+                }
+                AvroValue::TimestampMicros(count) | AvroValue::LocalTimestampMicros(count) => {
+                    (*count, TimeUnit::Microsecond)
+                }
+                _ => return Ok(()),
+            };
+            (json, convert_time_unit(count, from, *unit))
+        }
+        _ => return Ok(()),
+    };
+    *json = serde_json::json!(count.ok_or((UnexpectedValue::IntegerOutOfRange, false))?);
+    Ok(())
 }
 
 fn through_unions(value: &AvroValue) -> &AvroValue {
@@ -1178,6 +1233,110 @@ mod tests {
             decode(table(true), &[], "u", nan_row, finite_row).await,
             Err(not_finite.to_string())
         );
+    }
+
+    /// An Avro time or timestamp counts in the unit of its Avro type, whatever
+    /// unit its column has, in a column and in an array.
+    #[tokio::test]
+    async fn a_time_is_read_in_the_unit_of_its_avro_type() {
+        // 12:34:56.789, and 2026-11-18T21:00:00.123Z.
+        const TIME_MS: i64 = 45_296_789;
+        const STAMP_MS: i64 = 1_795_035_600_123;
+        let time = |unit| match unit {
+            TimeUnit::Millisecond => DataType::Time32(unit),
+            _ => DataType::Time64(unit),
+        };
+        let stamp = |unit| DataType::Timestamp(unit, None);
+        let millis_and_micros = [TimeUnit::Millisecond, TimeUnit::Microsecond];
+        let cases = [
+            ("int", "time-millis", 1, time(TimeUnit::Millisecond)),
+            ("int", "time-millis", 1, time(TimeUnit::Microsecond)),
+            ("long", "time-micros", 1_000, time(TimeUnit::Millisecond)),
+            ("long", "time-micros", 1_000, time(TimeUnit::Microsecond)),
+        ]
+        .into_iter()
+        .map(|(ty, logical, factor, column)| (ty, logical, TIME_MS * factor, column))
+        .chain(
+            [
+                ("timestamp-millis", 1),
+                ("timestamp-micros", 1_000),
+                ("local-timestamp-millis", 1),
+                ("local-timestamp-micros", 1_000),
+            ]
+            .into_iter()
+            .flat_map(|(logical, factor)| {
+                millis_and_micros.map(|unit| ("long", logical, STAMP_MS * factor, stamp(unit)))
+            }),
+        );
+        for (ty, logical, sent, column) in cases {
+            let avro_type = format!(r#"{{"type": "{ty}", "logicalType": "{logical}"}}"#);
+            let schema = format!(
+                r#"{{"type": "record", "name": "Envelope", "fields": [
+                    {{"name": "after", "type": {{"type": "record", "name": "Value", "fields": [
+                        {{"name": "id", "type": "long"}},
+                        {{"name": "t", "type": ["null", {avro_type}]}},
+                        {{"name": "a", "type": {{"type": "array", "items": ["null", {avro_type}]}}}}
+                    ]}}}},
+                    {{"name": "op", "type": "string"}}
+                ]}}"#
+            );
+            // Avro writes a number as a zigzag varint: here `id`, then `t` and
+            // the one-element array `a`, each value after its union branch.
+            let varint = |number: i64| {
+                let mut rest = u64::try_from(number).expect("not negative") << 1;
+                let mut bytes = Vec::new();
+                while rest > 0x7F {
+                    bytes.push(u8::try_from(rest & 0x7F).expect("7 bits") | 0x80);
+                    rest >>= 7;
+                }
+                bytes.push(u8::try_from(rest).expect("7 bits"));
+                bytes
+            };
+            let datum = [
+                varint(7),
+                varint(1),
+                varint(sent),
+                varint(1),
+                varint(1),
+                varint(sent),
+                varint(0),
+                varint(1),
+                b"c".to_vec(),
+            ]
+            .concat();
+            let table: SchemaRef = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("t", column.clone(), true),
+                Field::new(
+                    "a",
+                    DataType::List(Arc::new(Field::new("item", column.clone(), true))),
+                    true,
+                ),
+            ]));
+            let options = AvroDecodeOptions {
+                avro_schema_json: Some(schema),
+                ..Default::default()
+            };
+            let batch = avro_body_to_change_batch(&table, &["id".to_string()], &datum, &options)
+                .await
+                .expect("decodes");
+            let row = batch.data_batch();
+            let print = |column: usize| {
+                arrow::util::display::array_value_to_string(row.column(column), 0)
+                    .expect("printable")
+            };
+            let expected = if logical.starts_with("time-") {
+                "12:34:56.789"
+            } else {
+                "2026-11-18T21:00:00.123"
+            };
+            assert_eq!(print(1), expected, "{logical} in {column}");
+            assert_eq!(
+                print(2),
+                format!("[{expected}]"),
+                "{logical} in a list of {column}"
+            );
+        }
     }
 
     /// A delete is applied from the whole of `before`, as it is from JSON. So
