@@ -947,8 +947,8 @@ impl Writer {
     /// and which packs [`pack::plan`] keeps, so staging it again, by this writer
     /// or a later one of a version that keeps the same, after one that landed
     /// without being recorded, finds the same object. A version that keeps
-    /// others is refused there ([`Error::DifferentBytes`]) and checkpoints at a
-    /// later batch end.
+    /// others is refused there ([`Error::DifferentBytes`]) each time: its caller
+    /// checkpoints at a later batch end.
     /// # Errors
     /// Returns an error for a non-boundary commit, a pending attempt, or storage failure.
     pub async fn publish_checkpoint(&mut self, at: u64, root: Bytes) -> Result<()> {
@@ -958,8 +958,8 @@ impl Writer {
 
     /// The upload of the checkpoint at `at` with `root`, which needs nothing
     /// from this writer once made, so it can run beside later commits. Its bytes
-    /// depend only on the log up to `at` and `root`, so it may land after other
-    /// commits, or after this writer stops. [`Self::record_checkpoint`] then
+    /// depend on nothing a later commit changes ([`Self::publish_checkpoint`]),
+    /// so it may land after other commits, or after this writer stops. [`Self::record_checkpoint`] then
     /// publishes its floor with the next commit. The root is one page
     /// ([`Self::stage_checkpoint_pages`]).
     /// # Errors

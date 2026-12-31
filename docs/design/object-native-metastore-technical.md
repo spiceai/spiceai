@@ -388,9 +388,10 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   immutable, so a checkpoint's bytes are a function of the log and of which
   older objects the writer's version keeps: a writer that stages a checkpoint
   again, after one that landed without being recorded, finds an equal object.
-  If a version that keeps others left it, the writer is refused there once,
-  its commits go on, and it checkpoints at a later batch end; the collector
-  deletes the object left. Nothing is lost by an attempt that stays unresolved:
+  If a version that keeps others left it, the writer is refused there, once
+  per open of the log: its commits go on, and it checkpoints at a later batch
+  end. The collector deletes the object left once the floor has passed it and
+  the retention is over. Nothing is lost by an attempt that stays unresolved:
   it was never acknowledged, and a CDC position commits with its data, so a
   new owner resumes from the head and the source re-delivers the rest.
 

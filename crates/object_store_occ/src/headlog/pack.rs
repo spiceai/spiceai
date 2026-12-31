@@ -327,7 +327,8 @@ pub(super) enum Repack {
 ///   for a few changed pages.
 ///
 /// It depends only on the floor's checkpoint and `pages`, so every attempt
-/// at a commit on the same floor writes the same bytes.
+/// at a commit on the same floor, by a version with this rule, writes the same
+/// bytes.
 pub(super) fn plan(floor: &[FloorPack<'_>], pages: &[Wanted<'_>]) -> Result<Vec<Source>> {
     let mut used: HashMap<&[u8; 32], (usize, u32, u64)> = HashMap::new();
     for (slot, pack) in floor.iter().enumerate() {
