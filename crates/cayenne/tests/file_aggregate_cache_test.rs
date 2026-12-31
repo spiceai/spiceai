@@ -58,7 +58,7 @@ use common::{BackendType, TestFixture};
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::logical_expr::{Accumulator, Volatility, create_udaf};
+use datafusion::logical_expr::{Accumulator, Volatility, create_udaf, ident};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion::scalar::ScalarValue;
 use datafusion_table_providers::util::column_reference::ColumnReference;
@@ -2230,7 +2230,7 @@ async fn staged_window_counts_are_maintained_across_tenants() -> TestResult {
                     builder.with_partition_key(vec![PartitionKeyField {
                         name: "hour".into(),
                         expression: "date_trunc('hour', \"EventTime\")".into(),
-                        expr: date_trunc(lit("hour"), col("\"EventTime\"")),
+                        expr: date_trunc(lit("hour"), ident("EventTime")),
                     }])
                 },
             )
@@ -2374,7 +2374,7 @@ async fn staged_window_counts_are_maintained_across_tenants() -> TestResult {
     // A deletion changes which rows of a retained file are live. A count
     // built for the whole file would overstate every result here.
     let delete = table
-        .delete_from(&ctx.state(), vec![col("\"Scope\"").eq(lit("b"))])
+        .delete_from(&ctx.state(), vec![ident("Scope").eq(lit("b"))])
         .await?;
     datafusion::physical_plan::collect(delete, ctx.task_ctx()).await?;
     for sql in queries("b", "TIMESTAMP '2026-01-01 00:55:00'") {
