@@ -139,7 +139,7 @@ impl SpicePhysicalCodec {
         let table = self
             .runtime()?
             .df
-            .get_table_sync(&TableReference::from(node.table.as_str()))
+            .get_table_sync(&TableReference::parse_str_normalized(&node.table, true))
             .ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "Failed to read part of dataset '{}' for another instance: this instance has not loaded the dataset. Retry the query once every instance is ready.",
