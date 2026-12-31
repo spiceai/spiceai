@@ -285,7 +285,7 @@ fn merge_after_each_read(table: Arc<CayenneTableProvider>, merges: Arc<AtomicU64
                     merge_after_each_read(table, merges);
                     return;
                 }
-                // A reclaim of deletes the writes asked for holds the compaction lock.
+                // Another maintenance pass can hold the compaction lock.
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
