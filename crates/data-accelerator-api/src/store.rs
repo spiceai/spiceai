@@ -177,6 +177,10 @@ pub trait HeldRows: std::fmt::Debug + Send + Sync {
     /// Returns the table's refusal when it may no longer accept an export.
     fn ensure_writes_allowed(&self) -> Result<(), String>;
 
+    /// A failed log inspection or replay, when one has completed. A table
+    /// awaiting its first replay has no inspection error yet.
+    fn inspection_error(&self) -> Option<String>;
+
     /// Holds `rows`, acknowledged at `position` of the log.
     fn hold(&self, position: u64, rows: Vec<RecordBatch>);
 

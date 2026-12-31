@@ -1468,6 +1468,10 @@ mod tests {
             Ok(())
         }
 
+        fn inspection_error(&self) -> Option<String> {
+            None
+        }
+
         fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
             self.0.lock().push((position, ids(&rows)));
         }
@@ -1526,6 +1530,10 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn inspection_error(&self) -> Option<String> {
+            None
         }
 
         fn hold(&self, position: u64, rows: Vec<RecordBatch>) {

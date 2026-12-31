@@ -325,13 +325,28 @@ impl HeldCovered {
     }
 }
 
+/// A table can refuse reads before inspecting its log or after finding damage.
+#[derive(Debug)]
+enum ReplayRefusal {
+    Pending(String),
+    Inspected(String),
+}
+
+impl ReplayRefusal {
+    fn message(&self) -> &str {
+        match self {
+            Self::Pending(message) | Self::Inspected(message) => message,
+        }
+    }
+}
+
 /// One table's side of its dataset's held rows: which of them its scans read from the table.
 #[derive(Debug)]
 pub struct TableHeldRows {
     rows: Arc<HeldRows>,
     /// A previous table's replica snapshot may cover only a prefix of the
     /// exports this table must replay after acquiring the writer lease.
-    refusal: parking_lot::RwLock<Option<String>>,
+    refusal: parking_lot::RwLock<Option<ReplayRefusal>>,
     /// A successful inspection can establish that an earlier failure was
     /// repaired, but cannot cover a failure concurrent with the inspection.
     prior_error: Option<Arc<str>>,
@@ -352,7 +367,7 @@ impl TableHeldRows {
             rows,
             prior_error,
             verified_replay: parking_lot::RwLock::new(None),
-            refusal: parking_lot::RwLock::new(refusal),
+            refusal: parking_lot::RwLock::new(refusal.map(ReplayRefusal::Pending)),
             published: parking_lot::RwLock::new(Published {
                 through: committed,
                 committing: Vec::new(),
@@ -376,7 +391,7 @@ impl TableHeldRows {
                 *shared = None;
             }
         }
-        *self.refusal.write() = error;
+        *self.refusal.write() = error.map(ReplayRefusal::Inspected);
     }
 
     /// Publish the result of replay while holding the exclusive log lock.
@@ -422,7 +437,27 @@ impl TableHeldRows {
             .read()
             .as_deref()
             .map(str::to_owned)
-            .or_else(|| self.refusal.read().clone())
+            .or_else(|| {
+                self.refusal
+                    .read()
+                    .as_ref()
+                    .map(|refusal| refusal.message().to_owned())
+            })
+    }
+
+    /// A completed failed inspection or replay, excluding a table's initial
+    /// refusal while it still awaits its first log inspection.
+    #[must_use]
+    pub fn inspection_error(&self) -> Option<String> {
+        self.rows
+            .read_error
+            .read()
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| match self.refusal.read().as_ref() {
+                Some(ReplayRefusal::Inspected(error)) => Some(error.clone()),
+                Some(ReplayRefusal::Pending(_)) | None => None,
+            })
     }
 
     /// The prefix already represented by this table's listing at open.
@@ -584,13 +619,17 @@ mod tests {
         let shared = held_in(&pool);
         let replica = TableHeldRows::new(Arc::clone(&shared), 0, None);
         let writer = TableHeldRows::new(shared, 0, Some("pending".into()));
+        assert_eq!(writer.inspection_error(), None);
         replica.finish_inspection(None);
         assert_eq!(writer.read_error().as_deref(), Some("pending"));
         replica.finish_inspection(Some("busy".into()));
+        assert_eq!(replica.inspection_error().as_deref(), Some("busy"));
         writer.finish_replay(None, 0, None);
         assert_eq!(writer.read_error(), None);
+        assert_eq!(writer.inspection_error(), None);
         assert_eq!(replica.read_error().as_deref(), Some("busy"));
         writer.finish_replay(Some("damaged".into()), 3, Some("current-"));
+        assert_eq!(writer.inspection_error().as_deref(), Some("damaged"));
         assert!(writer.verified_replay("current-7", 1, 3));
         assert!(writer.verified_replay("current-8", 1, 3));
         assert!(!writer.verified_replay("former-7", 1, 3));
@@ -611,6 +650,7 @@ mod tests {
         assert!(!repaired.verified_replay("current-7", 0, 1));
         repaired.finish_inspection(None);
         assert_eq!(repaired.read_error(), None);
+        assert_eq!(repaired.inspection_error(), None);
         writer.finish_replay(None, 0, None);
         replica.finish_inspection(Some("busy".into()));
         assert_eq!(writer.read_error(), None);

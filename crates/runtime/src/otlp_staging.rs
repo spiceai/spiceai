@@ -898,7 +898,7 @@ pub(crate) async fn store_export(
             Some(crate::status::ComponentStatus::Error(_))
         ) && let Ok(Some((_, home))) =
             staged_ingest::ingest_log(df, &stager.name.get(), signal).await
-            && let Err(cause) = home.held.ensure_writes_allowed()
+            && let Some(cause) = home.held.inspection_error()
         {
             return not_stored(cause);
         }
@@ -906,12 +906,12 @@ pub(crate) async fn store_export(
             LogState::Attached(log) if let Some(error) = log.unreadable() => {
                 return Status::unavailable(error);
             }
-            LogState::Failed { .. } => {
-                return not_stored(runtime_datafusion::error::unrecovered_ingest_log_message(
-                    &dataset,
-                ));
-            }
-            LogState::Unknown | LogState::None { .. } | LogState::Attached(_) => {}
+            // A failed lookup may have raced an unloaded table. The current
+            // table's inspection, above, decides whether recovery has failed.
+            LogState::Unknown
+            | LogState::None { .. }
+            | LogState::Failed { .. }
+            | LogState::Attached(_) => {}
         }
         Status::unavailable(crate::otlp_datasets::not_ready_message(signal, table))
     };

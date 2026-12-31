@@ -418,6 +418,10 @@ impl HeldRows for Held {
         }
     }
 
+    fn inspection_error(&self) -> Option<String> {
+        self.table.inspection_error()
+    }
+
     fn hold(&self, position: u64, rows: Vec<RecordBatch>) {
         self.table.rows().hold(position, rows);
     }
