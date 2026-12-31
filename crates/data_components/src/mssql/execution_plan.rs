@@ -337,6 +337,8 @@ impl ExecutionPlan for SqlServerExecPlan {
     }
 }
 
+const ROWS_PER_BATCH: usize = 4_000;
+
 fn query_arrow(
     pool: Arc<SqlServerConnectionPool>,
     sql: String,
@@ -356,8 +358,9 @@ fn query_arrow(
             .map_err(to_datafusion_err)?
             .into_row_stream();
 
-        let mut chunked_stream = query_res.chunks(4_000).boxed();
+        let mut chunked_stream = query_res.chunks(ROWS_PER_BATCH).boxed();
 
+        let mut last_rows = None;
         while let Some(chunk) = chunked_stream.next().await {
             let rows = chunk
                 .into_iter()
@@ -365,11 +368,23 @@ fn query_arrow(
                 .context(QuerySnafu)
                 .map_err(to_datafusion_err)?;
 
+            // A chunk is only short at the end of the response.
+            if rows.len() < ROWS_PER_BATCH {
+                last_rows = Some(rows);
+                break;
+            }
+
             yield rows_to_arrow(&rows, &schema)
                 .map_err(to_datafusion_err)?;
         }
         drop(chunked_stream);
+        // Before the last batch: a `LIMIT` that it completes does not read on.
         conn.finish_response();
+
+        if let Some(rows) = last_rows {
+            yield rows_to_arrow(&rows, &schema)
+                .map_err(to_datafusion_err)?;
+        }
     };
 
     Box::pin(RecordBatchStreamAdapter::new(

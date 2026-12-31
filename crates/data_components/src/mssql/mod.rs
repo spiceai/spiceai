@@ -23,7 +23,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use connection_manager::SqlServerConnectionPool;
 use convert::{map_column_type_to_arrow_type, map_type_name_to_column_type};
-use dialect::quote_identifier;
+use dialect::{filter_to_sql, quote_identifier};
 use execution_plan::SqlServerExecPlan;
 use futures::StreamExt;
 use snafu::{OptionExt, ResultExt, Snafu};
@@ -426,14 +426,11 @@ fn is_guid_literal(expr: &Expr) -> bool {
 
 /// A float is written without an exponent, and T-SQL reads such a number as a `DECIMAL`, which
 /// has at most 38 digits.
-fn is_t_sql_decimal(value: f64) -> bool {
-    let text = if value.fract() == 0.0 {
-        format!("{value:.1}")
-    } else {
-        value.to_string()
-    };
-    let digits = text.trim_start_matches('-').replace('.', "");
-    digits.len() <= 38 && digits.bytes().all(|b| b.is_ascii_digit())
+fn is_t_sql_decimal(float: &Expr) -> bool {
+    filter_to_sql(float).is_ok_and(|text| {
+        let digits = text.trim_start_matches('-').replace('.', "");
+        digits.len() <= 38 && digits.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// A column, or a literal SQL Server reads as the same value.
@@ -458,8 +455,7 @@ fn is_pushable_operand(expr: &Expr) -> bool {
             | ScalarValue::Decimal128(Some(_), _, _)
             | ScalarValue::Date32(Some(_)) => true,
             ScalarValue::Decimal256(Some(_), precision, _) => *precision <= 38,
-            ScalarValue::Float32(Some(value)) => is_t_sql_decimal(f64::from(*value)),
-            ScalarValue::Float64(Some(value)) => is_t_sql_decimal(*value),
+            ScalarValue::Float32(Some(_)) | ScalarValue::Float64(Some(_)) => is_t_sql_decimal(expr),
             _ => false,
         },
         _ => false,
