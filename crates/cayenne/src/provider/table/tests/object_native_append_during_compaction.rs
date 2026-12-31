@@ -42,6 +42,8 @@ use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::memory::InMemory;
 
+mod held_update;
+
 const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const ROWS_PER_WRITE: i64 = 100;
@@ -113,6 +115,9 @@ struct Shape {
     inferred_sort: bool,
     /// Has a secondary index on its key, which upserts validate through.
     indexed: bool,
+    /// Its catalog uploads each record as an object of its own before the
+    /// head that names it, retrying a failed upload twice.
+    spills_records: bool,
 }
 
 /// `COUNT(*), SUM(v)` over the whole table.
@@ -217,8 +222,32 @@ impl Placed {
 
     /// As [`Self::seeded`], with `shape`.
     async fn seeded_with(name: &'static str, shape: Shape) -> Self {
-        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let catalog = Self::open_catalog(&bucket).await;
+        Self::seeded_on(name, shape, Arc::new(InMemory::new())).await
+    }
+
+    /// As [`Self::seeded_with`], in `bucket`.
+    async fn seeded_on(name: &'static str, shape: Shape, bucket: Arc<dyn ObjectStore>) -> Self {
+        let catalog = if shape.spills_records {
+            ObjectNativeCatalog::open_or_create_at_with_config(
+                Arc::clone(&bucket),
+                ObjectStorePath::from(CATALOG_PREFIX),
+                LOCATION,
+                crate::metastore::object_native::NativeCatalogConfig {
+                    log: object_store_occ::headlog::HeadLogConfig {
+                        spill_above_bytes: 256,
+                        newest_payload_max_bytes: 0,
+                        ..object_store_occ::headlog::HeadLogConfig::default()
+                    },
+                    publish_attempts: 2,
+                    retry_delay: Duration::from_millis(10),
+                    ..crate::metastore::object_native::NativeCatalogConfig::default()
+                },
+            )
+            .await
+            .expect("open the object-native catalog")
+        } else {
+            Self::open_catalog(&bucket).await
+        };
         catalog.init().await.expect("init the catalog");
         let data_url = format!(
             "s3://bucket/{}/{}/data",
@@ -2831,6 +2860,7 @@ async fn datalake_move_with_a_late_write(name: &'static str, late: LateWrite) {
             aggregate: false,
             inferred_sort: false,
             indexed: false,
+            spills_records: false,
         },
     )
     .await;
@@ -2925,6 +2955,7 @@ async fn a_move_to_the_datalake_lands_over_a_protected_snapshot_it_read() {
             aggregate: false,
             inferred_sort: false,
             indexed: false,
+            spills_records: false,
         },
     )
     .await;
