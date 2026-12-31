@@ -3032,7 +3032,9 @@ the writer prunes.
   writer's. It hands out no bake until it has tried one, has put its own off because
   its writes are behind, or none is due. Until then it also hands out no merge of the
   lost bake's snapshots, unless one of them has left. Its own merges of them do not
-  end its turn.
+  end its turn. After each loss no instance gets a bake for a while: 30 s, doubling with
+  each loss in a row up to 10 minutes, until a bake commits. So a writer that stays
+  behind, and gives its turn away each time, does not keep the snapshots claimed.
 - **When it does not fit in memory.** A bake that runs out of memory on the writer
   pauses the writer's bakes, and its merges go on. Another instance is still given
   the bake, over the memory ceiling too, as it may have more memory. If it runs out

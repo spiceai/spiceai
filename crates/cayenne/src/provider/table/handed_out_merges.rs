@@ -36,6 +36,7 @@ use super::{
     unresolved_commit_error,
 };
 use crate::catalog::SnapshotManifest;
+use crate::provider::compaction::CompactionBackoff;
 use crate::provider::maintenance_metrics::{self, CompactionKind, CompactionOutcome, RanOn};
 use crate::provider::protected_merge_claims::ProtectedMergeClaimGuard;
 use crate::provider::staged_files::StagedFile;
@@ -173,11 +174,19 @@ pub(super) struct WritersOwn {
     /// So a bake that fits in no instance's memory goes out once for each try of the
     /// writer, whose pause (#18570) grows with each.
     bake_turn: bool,
+    /// Keeps bakes from other instances for a time that grows with each they lose in a
+    /// row: a writer that keeps putting its own off gives its turn away each time.
+    lost_bakes: CompactionBackoff,
     /// Small files of the current snapshot.
     files: HashSet<String>,
 }
 
 impl WritersOwn {
+    /// Whether no other instance gets a bake now.
+    fn keep_bakes(&self) -> bool {
+        self.bake_turn || self.lost_bakes.current_pause().is_some()
+    }
+
     pub(super) fn ids(&self) -> impl Iterator<Item = &String> {
         self.snapshots.iter().chain(&self.bake)
     }
@@ -192,6 +201,11 @@ impl WritersOwn {
             self.files.extend(files.names.iter().cloned());
         } else if bake_prefix.is_some() {
             self.bake.extend(input_ids.iter().cloned());
+            if !self.bake_turn {
+                let now = std::time::Instant::now();
+                let handed_out = now.checked_sub(SHORTEST_INTERVAL).unwrap_or(now);
+                self.lost_bakes.record(&Err::<bool, ()>(()), handed_out);
+            }
             self.bake_turn = true;
         } else {
             self.snapshots.extend(input_ids.iter().cloned());
@@ -265,6 +279,12 @@ impl HandedOutMerges {
         released
     }
 
+    pub(super) fn bake_committed(&mut self) {
+        let now = std::time::Instant::now();
+        self.writers.lost_bakes.record(&Ok::<_, ()>(true), now);
+        self.end_bake_turn();
+    }
+
     /// Ends the wait for another instance's bake and the writer's own turn.
     fn end_bake_turn(&mut self) {
         self.bake_due_since = None;
@@ -329,6 +349,12 @@ impl CayenneTableProvider {
             assigned.expires_at = Instant::now();
         }
         self.expire_handed_out_merges();
+    }
+
+    /// Lets other instances have a bake again after they lost some.
+    #[cfg(test)]
+    pub(super) fn end_wait_after_lost_bakes(&self) {
+        self.handed_out_merges.lock().writers.lost_bakes.end_pause();
     }
 
     fn expire_handed_out_merges(&self) {
@@ -432,7 +458,7 @@ impl CayenneTableProvider {
             if handed_out.holds_bake() {
                 return true;
             }
-            if handed_out.writers.bake_turn {
+            if handed_out.writers.keep_bakes() {
                 return false;
             }
         }
@@ -523,7 +549,7 @@ impl CayenneTableProvider {
         }
         {
             let handed_out = self.handed_out_merges.lock();
-            if handed_out.holds_bake() || handed_out.writers.bake_turn {
+            if handed_out.holds_bake() || handed_out.writers.keep_bakes() {
                 return BakeChoice::NotDue;
             }
         }
@@ -598,7 +624,7 @@ impl CayenneTableProvider {
         let writers_own = {
             let writers = &self.handed_out_merges.lock().writers;
             if chosen.bake_prefix.is_some() {
-                writers.bake_turn
+                writers.keep_bakes()
             } else {
                 writers.ids().any(|id| input_ids.contains(id))
             }
@@ -1221,7 +1247,7 @@ impl CayenneTableProvider {
             return Ok(MergeCommitOutcome::Overtaken);
         }
         if let Some(prefix_cutoff) = assigned.bake_prefix {
-            self.end_bake_turn();
+            self.handed_out_merges.lock().bake_committed();
             self.prune_after_returned_bake(merged, prefix_cutoff, &snapshot_at_capture)
                 .await;
         } else {

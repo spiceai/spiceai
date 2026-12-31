@@ -72462,6 +72462,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                     // data files) accumulate on disk (the footprint regression).
                     Ok(true) => {
                         baked = true;
+                        self.handed_out_merges.lock().bake_committed();
                         // What this bake could not prune tells the adaptive
                         // controller whether the trigger is within its reach.
                         self.context

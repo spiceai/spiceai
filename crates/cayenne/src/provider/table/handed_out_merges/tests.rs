@@ -1873,8 +1873,8 @@ async fn the_floor_of_later_cutoffs_rises_before_a_bake_prunes() {
     pair.assert_rows().await;
 }
 
-/// A lost bake is the writer's to run at its next pass, and goes out again when
-/// that pass puts it off for the writes.
+/// A lost bake is the writer's to run at its next pass. When each pass puts it off for
+/// the writes, it goes out again, after a wait of at least 30 s that doubles each time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bake_the_writer_put_off_goes_out_again() {
     let pair = Pair::with_a_bake_due("handed_out_bake_again", 600_000).await;
@@ -1893,12 +1893,38 @@ async fn a_bake_the_writer_put_off_goes_out_again() {
         let apply = Duration::from_millis(200);
         table.context.record_ingest(100, 0, 10_000, apply, None);
     }
-    pair.trigger().await;
-    assert_eq!(
-        pair.outcomes(CompactionKind::Bake),
-        [CompactionOutcome::Expired]
-    );
-    assert!(table.leaves_bake_to_other_instances());
+    for losses in 1..=7 {
+        pair.trigger().await;
+        assert_eq!(
+            pair.outcomes(CompactionKind::Bake),
+            [CompactionOutcome::Expired],
+            "loss {losses}: the writer ran none"
+        );
+        let wait = table
+            .handed_out_merges
+            .lock()
+            .writers
+            .lost_bakes
+            .last_pause();
+        let doubled = SHORTEST_INTERVAL * (1 << (losses - 1));
+        let wait = wait.expect("a wait");
+        let least = doubled.min(Duration::from_secs(600));
+        assert!(
+            wait >= least && wait < least + Duration::from_secs(5),
+            "{wait:?}"
+        );
+        assert!(!table.leaves_bake_to_other_instances());
+        for _ in 0..3 {
+            let merge = table.hand_out_merge(None, true, true).await;
+            assert!(merge.expect("answer").is_none_or(|merge| !merge.bake));
+            pair.trigger().await;
+        }
+        table.end_wait_after_lost_bakes();
+        assert!(table.leaves_bake_to_other_instances());
+        if losses < 7 {
+            assert_eq!(pair.lose_a_bake().await.inputs, lost.inputs);
+        }
+    }
     let merge = pair.hand_out().await;
     assert!(merge.bake);
     assert_eq!(merge.inputs, lost.inputs);
@@ -2136,6 +2162,7 @@ async fn a_writer_without_a_timer_tries_a_failed_bake_again() {
     assert!(table.handed_out_merges.lock().wakes_at.is_some());
     pair.faults.clear_rules();
     // The writer had its turn, so the bake is offered again for an interval.
+    table.end_wait_after_lost_bakes();
     assert!(table.leaves_bake_to_other_instances());
     table.handed_out_merges.lock().bake_due_since = Instant::now().checked_sub(SHORTEST_INTERVAL);
     table.wake_for_handed_out_merges(Instant::now());
@@ -2164,8 +2191,9 @@ async fn a_bake_chosen_before_another_was_lost_is_not_handed_out() {
     // Nor while the writer's own bake is paused, over the memory ceiling too.
     table
         .bake_backoff
-        .record(&Err::<bool, ()>(()), Instant::now());
+        .record(&Err::<bool, ()>(()), Instant::now().into());
     table.bake_backoff.hold_pause();
+    table.end_wait_after_lost_bakes();
     let over_ceiling = &table.compaction_lock.over_memory_ceiling;
     over_ceiling.store(true, Ordering::Relaxed);
     pair.trigger().await;

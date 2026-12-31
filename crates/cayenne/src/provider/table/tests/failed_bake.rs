@@ -503,6 +503,7 @@ async fn a_bake_that_fits_in_no_memory_goes_out_once_for_each_try_of_the_writer(
         if turn > 0 {
             backoff.end_pause();
             assert!(!table.provider.leaves_bake_to_other_instances());
+            table.provider.end_wait_after_lost_bakes();
             table.ask_while_the_bake_is_out_of_reach(&replica).await;
             assert_eq!(backoff.last_pause(), last_pause, "the writer is yet to try");
             for _ in 0..8 {
@@ -545,6 +546,7 @@ async fn a_bake_that_fits_in_no_memory_goes_out_once_for_each_try_of_the_writer(
             .assert_rows_of(&replica, "on the instance whose bake failed")
             .await;
         table.provider.expire_every_handed_out_merge();
+        table.provider.end_wait_after_lost_bakes();
         let before = table.protected();
         assert_eq!(table.trigger().await, Ok(true), "the writer merges");
         assert!(table.protected() + 7 <= before, "turn {turn}: it merges");
