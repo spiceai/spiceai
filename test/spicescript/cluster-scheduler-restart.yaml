@@ -6,9 +6,9 @@ description: >
   address, takes over its own registration from before the crash rather than
   waiting for it to expire, and serves again. The executors still have the
   table loaded and report their statistics as soon as they reconnect, so the
-  second start does not wait for the next 45 s report. Before that,
-  a new partition loads on a second executor and is lost with it before a query
-  reads it: the table is then refused, not answered without the partition's rows.
+  second start does not wait for the next 45 s report. Then a new partition
+  loads on a second executor and is lost with it before a query reads it: the
+  table is refused, not answered without the partition's rows.
 
 sources:
   src: { kind: postgres }
@@ -35,6 +35,8 @@ defaults:
 steps:
   - source-exec: { src: "CREATE TABLE t (id int PRIMARY KEY, part int); INSERT INTO t SELECT i, 1 FROM generate_series(1, 100) i" }
   - start: {}
+  - kill-spiced: {}
+  - start: { ready-timeout: 30s }
 
   # A new partition loads, and its executor is lost before a query reads it.
   - source-exec: { src: "INSERT INTO t VALUES (101, 2)" }
@@ -53,7 +55,3 @@ steps:
   - start-executors: {}
   - query: SELECT * FROM t
     eventually: 60s
-
-  - kill-spiced: {}
-  - start: { ready-timeout: 30s }
-  - query: SELECT * FROM t
