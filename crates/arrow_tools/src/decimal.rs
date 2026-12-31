@@ -341,6 +341,10 @@ pub fn convert_json_to_decimal256(
 
 /// [`rescale_i128`] for an `i256`, refusing to drop a digit that is not zero.
 fn rescale_i256(unscaled: i256, src_scale: i8, dst_scale: i8) -> Result<i256> {
+    // Zero is zero at every scale, even one whose factor an `i256` cannot hold.
+    if unscaled == i256::ZERO {
+        return Ok(unscaled);
+    }
     let factor = i256::from_i128(10)
         .checked_pow(u32::from(dst_scale.abs_diff(src_scale)))
         .context(OverflowSnafu)?;
@@ -895,6 +899,20 @@ mod tests {
                 convert_json_to_decimal256(&json!(1), precision, 0),
                 Err(Error::Invalid { .. })
             ));
+        }
+    }
+
+    /// The factor between scales 77 and 0 does not fit an `i256`. A zero needs
+    /// none, and any other value is refused, not truncated.
+    #[test]
+    fn a_zero_is_read_from_a_scale_past_an_i256_factor() {
+        for scale in [76, 77, 127] {
+            let sent = |bytes: &[u8]| json!({"scale": scale, "value": b64(bytes)});
+            assert_eq!(
+                convert_json_to_decimal256(&sent(&[0]), 10, 0).expect("zero"),
+                Some(i256::ZERO)
+            );
+            convert_json_to_decimal256(&sent(&[1]), 10, 0).expect_err("a digit would be lost");
         }
     }
 }

@@ -600,7 +600,8 @@ fn row_columns_to_json<'a>(
 /// them, in the unit a time or timestamp column of `data_type` counts in. The
 /// Avro type names the unit of the value, its JSON does not, and the decoder
 /// reads an integer without one in the column's own unit. So a date, time or
-/// timestamp for a column of another kind is refused here too. The error says
+/// timestamp for a date, time or timestamp column of another kind is refused
+/// here too. The error says
 /// whether the value is an element of the column's array.
 fn to_column_unit(
     value: &AvroValue,
@@ -615,14 +616,15 @@ fn to_column_unit(
             to_column_unit(value, json, item.data_type()).map_err(|(found, _)| (found, true))
         });
     }
-    let (is_time, to) = match data_type {
-        DataType::Time32(unit) | DataType::Time64(unit) => (true, *unit),
-        DataType::Timestamp(unit, _) => (false, *unit),
+    let (is_time, is_timestamp, to) = match data_type {
+        DataType::Date32 | DataType::Date64 => (false, false, None),
+        DataType::Time32(unit) | DataType::Time64(unit) => (true, false, Some(*unit)),
+        DataType::Timestamp(unit, _) => (false, true, Some(*unit)),
         _ => return Ok(()),
     };
     let refuse = |found| Err((UnexpectedValue::JsonType(found), false));
     let (count, from) = match value {
-        AvroValue::Date(_) => return refuse("a date"),
+        AvroValue::Date(_) if to.is_some() => return refuse("a date"),
         AvroValue::TimeMillis(_) | AvroValue::TimeMicros(_) if !is_time => {
             return refuse("a time of day");
         }
@@ -630,7 +632,7 @@ fn to_column_unit(
         | AvroValue::TimestampMicros(_)
         | AvroValue::LocalTimestampMillis(_)
         | AvroValue::LocalTimestampMicros(_)
-            if is_time =>
+            if !is_timestamp =>
         {
             return refuse("a timestamp");
         }
@@ -642,6 +644,9 @@ fn to_column_unit(
         | AvroValue::TimestampMicros(count)
         | AvroValue::LocalTimestampMicros(count) => (*count, TimeUnit::Microsecond),
         _ => return Ok(()),
+    };
+    let Some(to) = to else {
+        return Ok(());
     };
     let count =
         convert_time_unit(count, from, to).ok_or((UnexpectedValue::IntegerOutOfRange, false))?;
@@ -1278,6 +1283,17 @@ mod tests {
             (AvroValue::TimestampMillis(-1), &stamp, Ok(-1_000)),
             (AvroValue::Long(1_000), &time, Ok(1_000)),
             (AvroValue::Date(1_000), &DataType::Date32, Ok(1_000)),
+            (AvroValue::Int(1_000), &DataType::Date32, Ok(1_000)),
+            (
+                AvroValue::TimestampMillis(1_000),
+                &DataType::Date32,
+                kind("a timestamp"),
+            ),
+            (
+                AvroValue::TimeMillis(1_000),
+                &DataType::Date32,
+                kind("a time of day"),
+            ),
             (AvroValue::TimeMillis(1_000), &DataType::Int64, Ok(1_000)),
         ] {
             let convert = |value: &AvroValue, column: &DataType| {
