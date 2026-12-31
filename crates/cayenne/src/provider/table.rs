@@ -4258,6 +4258,10 @@ pub struct CayenneTableProvider {
     /// held back. Consumed on first fire.
     #[cfg(test)]
     test_merge_floor_read_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
+    /// Test-only seam fired by a merge's or bake's plan between its reads of the
+    /// published deletes and of the oldest unpublished one. Consumed on first fire.
+    #[cfg(test)]
+    test_merge_deletes_read_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
     /// Test-only seam fired before a protected-snapshot merge whose plan held
     /// nothing back retires the merge's held-back note it observed: once it publishes,
     /// or as its plan declines for the runs themselves. Consumed on first fire.
@@ -19298,6 +19302,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_merge_floor_read_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_merge_deletes_read_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_merge_retire_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_bake_prune_publish_hook: Arc::new(ParkingMutex::new(None)),
@@ -22566,6 +22572,8 @@ impl CayenneTableProvider {
             test_pre_publish_hook: Arc::clone(&self.test_pre_publish_hook),
             #[cfg(test)]
             test_merge_floor_read_hook: Arc::clone(&self.test_merge_floor_read_hook),
+            #[cfg(test)]
+            test_merge_deletes_read_hook: Arc::clone(&self.test_merge_deletes_read_hook),
             #[cfg(test)]
             test_merge_retire_hook: Arc::clone(&self.test_merge_retire_hook),
             #[cfg(test)]
@@ -45371,6 +45379,8 @@ impl CayenneTableProvider {
             // the fence strictly below that pending floor; the floor also gates
             // the eligibility filter below.
             let clears_before_floor = self.mem_tier_clear_count();
+            #[cfg(test)]
+            self.run_test_merge_deletes_read_hook().await;
             let (fence_max_delete_seq, pending_floor) = self
                 .protected_snapshot_merge_fence_and_floor(
                     self.protected_merge_delete_fence(&deletion_snapshot),
@@ -46984,6 +46994,8 @@ impl CayenneTableProvider {
             // pending delete below the durable max is never tagged as baked; the
             // floor also gates the prefix eligibility stop below.
             let clears_before_floor = self.mem_tier_clear_count();
+            #[cfg(test)]
+            self.run_test_merge_deletes_read_hook().await;
             let (fence_max_delete_seq, pending_floor) = self
                 .protected_snapshot_merge_fence_and_floor(
                     self.protected_merge_delete_fence(&deletion_snapshot),
@@ -50734,6 +50746,14 @@ impl CayenneTableProvider {
         }
     }
 
+    #[cfg(test)]
+    async fn run_test_merge_deletes_read_hook(&self) {
+        let hook = self.test_merge_deletes_read_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only hook between a protected-snapshot merge's
     /// read of the pending-delete floor and its note of a snapshot held back. See
     /// [`Self::test_merge_floor_read_hook`].
@@ -52134,10 +52154,14 @@ impl CayenneTableProvider {
         self.key_vector_spans.lock().extend(spans);
 
         self.left_keys().note_unknown();
-        self.pk_deletion_strategy
-            .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
-        self.record_reloaded_tombstones(&fresh_strategy);
-        self.staged_key_deletes.release_loaded(&staged_deletes);
+        {
+            // A merge reads the deletes and the oldest unpublished one under it.
+            let _fence = self.listing_fence.write().await;
+            self.pk_deletion_strategy
+                .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+            self.record_reloaded_tombstones(&fresh_strategy);
+            self.staged_key_deletes.release_loaded(&staged_deletes);
+        }
         self.clear_cached_pk_keyset();
 
         // Reload protected snapshots from the catalog.
@@ -72373,7 +72397,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
             );
         }
         let bake_owed = key_mode && (deletion_index_len >= bake_trigger || over_mem_ceiling);
-        if !bake_owed || over_mem_ceiling {
+        if !bake_owed {
             self.end_bake_turn();
         }
         if bake_owed && !self.bake_paused() {
@@ -72438,7 +72462,6 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                     // data files) accumulate on disk (the footprint regression).
                     Ok(true) => {
                         baked = true;
-                        self.handed_out_merges.lock().bake_committed();
                         // What this bake could not prune tells the adaptive
                         // controller whether the trigger is within its reach.
                         self.context
@@ -122956,6 +122979,7 @@ mod tests {
     mod partitioned_compaction_path;
     mod partitioned_compaction_trigger;
     mod partitioned_encode_budget;
+    mod reload_beside_a_merge;
     mod repeated_keys;
     mod replica_read_deadline;
     mod retention_staged_appends;

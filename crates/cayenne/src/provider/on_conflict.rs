@@ -91,7 +91,9 @@ impl StagedKeyDeletes {
 
     /// Lets go of `loaded`, which the deletion index now holds from the catalog.
     pub(crate) fn release_loaded(&self, loaded: &[i64]) {
-        self.0.lock().retain(|sequence, _| !loaded.contains(sequence));
+        self.0
+            .lock()
+            .retain(|sequence, _| !loaded.contains(sequence));
     }
 
     pub(crate) fn hold(self: &Arc<Self>, sequence: i64) -> StagedKeyDelete {

@@ -482,85 +482,78 @@ async fn a_bake_that_runs_out_of_memory_leaves_the_merges_running() {
     table.assert_rows("after the bake").await;
 }
 
-/// A bake that runs out of memory on the writer goes to another instance. If it runs
-/// out of memory there too, that instance keeps serving, and the bake is not handed out
-/// again while the writer's is paused, so its inputs are the writer's to merge.
+/// The instances take turns at a bake that runs out of memory: each try of the writer's
+/// lets another instance try once, and one that fails there is the writer's to try next,
+/// once its pause ends. The merges go on, and an instance with the memory ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bake_that_runs_out_of_memory_on_another_instance_too_is_handed_out_once() {
+async fn a_bake_that_fits_in_no_memory_goes_out_once_for_each_try_of_the_writer() {
     let mut table = Table::create(BakeMemory::Sort, POOL_BYTES).await;
     table.write(0..LOADED, 0, false).await;
     table.delete(0..DELETED).await;
     for _ in 0..3 {
         table.append(LARGE).await;
     }
-    for _ in 0..8 {
-        table.append(SMALL).await;
-    }
-    assert_eq!(table.trigger().await, Ok(true), "the trigger merges");
     let backoff = Arc::clone(&table.provider.bake_backoff);
-    let first_pause = backoff.last_pause();
-    assert!(first_pause.is_some(), "premise: the bake failed");
-    backoff.hold_pause();
     let replica = table.replica(POOL_BYTES).await;
-    for _ in 0..8 {
-        table.append(SMALL).await;
+    let mut last_pause = None;
+    for turn in 0..3 {
+        for _ in 0..8 {
+            table.append(SMALL).await;
+        }
+        if turn > 0 {
+            backoff.end_pause();
+            assert!(!table.provider.leaves_bake_to_other_instances());
+            table.ask_while_the_bake_is_out_of_reach(&replica).await;
+            assert_eq!(backoff.last_pause(), last_pause, "the writer is yet to try");
+            for _ in 0..8 {
+                table.append(SMALL).await;
+            }
+        }
+        let before = table.protected();
+        assert_eq!(table.trigger().await, Ok(true), "turn {turn}: it merges");
+        assert!(table.protected() + 7 <= before, "turn {turn}: it merges");
+        assert!(
+            backoff.last_pause() > last_pause,
+            "turn {turn}: its bake failed"
+        );
+        last_pause = backoff.last_pause();
+        backoff.hold_pause();
+        for _ in 0..8 {
+            table.append(SMALL).await;
+        }
+        let bake = table.provider.hand_out_merge(None, true, true).await;
+        let bake = bake.expect("hand out").expect("a bake is due");
+        assert!(
+            bake.bake,
+            "turn {turn}: another instance may have the memory"
+        );
+        if turn == 2 {
+            let larger = table.replica(1024 * 1024 * 1024).await;
+            let merged = larger.run_handed_out_merge(bake).await;
+            let merged = merged.expect("the bake fits").expect("it holds the inputs");
+            let outcome = table.provider.commit_handed_out_merge(&merged).await;
+            assert_eq!(
+                outcome.expect("a definite outcome"),
+                MergeCommitOutcome::Committed
+            );
+            break;
+        }
+        let error = replica.run_handed_out_merge(bake).await;
+        let error = error.expect_err("the bake does not fit there either");
+        assert!(error.is_resources_exhausted(), "{error}");
+        table
+            .assert_rows_of(&replica, "on the instance whose bake failed")
+            .await;
+        table.provider.expire_every_handed_out_merge();
+        let before = table.protected();
+        assert_eq!(table.trigger().await, Ok(true), "the writer merges");
+        assert!(table.protected() + 7 <= before, "turn {turn}: it merges");
+        for _ in 0..8 {
+            table.append(SMALL).await;
+        }
+        table.ask_while_the_bake_is_out_of_reach(&replica).await;
+        assert_eq!(backoff.last_pause(), last_pause, "no paused bake ran");
     }
-
-    let bake = table.provider.hand_out_merge(None, true, true).await;
-    let bake = bake.expect("hand out").expect("a bake is due");
-    assert!(bake.bake, "another instance may have the memory");
-    let error = replica
-        .run_handed_out_merge(bake)
-        .await
-        .expect_err("the bake does not fit there either");
-    assert!(error.is_resources_exhausted(), "{error}");
-    table
-        .assert_rows_of(&replica, "on the instance whose bake failed")
-        .await;
-
-    table.provider.expire_every_handed_out_merge();
-    let before = table.protected();
-    assert_eq!(table.trigger().await, Ok(true), "the writer merges");
-    assert!(
-        table.protected() + 7 <= before,
-        "{} of {before} protected snapshots left",
-        table.protected()
-    );
-    for _ in 0..8 {
-        table.append(SMALL).await;
-    }
-    table.ask_while_the_bake_is_out_of_reach(&replica).await;
-    assert_eq!(backoff.last_pause(), first_pause, "no paused bake ran");
-
-    // The writer's merge took inputs of the lost bake, so after the pause the bake goes
-    // to the instance that asks first. Lost once more, it is the writer's to try.
-    backoff.end_pause();
-    assert!(table.provider.leaves_bake_to_other_instances());
-    let bake = table.provider.hand_out_merge(None, true, true).await;
-    let bake = bake.expect("hand out").expect("a bake is due");
-    assert!(bake.bake, "the bake is tried again once its pause ends");
-    let error = replica.run_handed_out_merge(bake).await;
-    let error = error.expect_err("the bake still does not fit there");
-    assert!(error.is_resources_exhausted(), "{error}");
-    table.provider.expire_every_handed_out_merge();
-    table.ask_while_the_bake_is_out_of_reach(&replica).await;
-    assert_eq!(backoff.last_pause(), first_pause, "the writer did not try");
-    table.trigger().await.expect("a pass");
-    assert!(backoff.last_pause() > first_pause, "the bake failed again");
-    backoff.hold_pause();
-    table.ask_while_the_bake_is_out_of_reach(&replica).await;
-    backoff.end_pause();
-    let bake = table.provider.hand_out_merge(None, true, true).await;
-    let bake = bake.expect("hand out").expect("a bake is due");
-    assert!(bake.bake, "the bake is tried again once its pause ends");
-    let larger = table.replica(1024 * 1024 * 1024).await;
-    let merged = larger.run_handed_out_merge(bake).await;
-    let merged = merged.expect("the bake fits").expect("it holds the inputs");
-    let outcome = table.provider.commit_handed_out_merge(&merged).await;
-    assert_eq!(
-        outcome.expect("a definite outcome"),
-        MergeCommitOutcome::Committed
-    );
     assert!(
         table.provider.deletion_index_len() < 1_000,
         "the bake pruned the deletes it applied: {} left",

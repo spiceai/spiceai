@@ -1935,12 +1935,12 @@ async fn a_lost_bake_stays_the_writers_until_it_bakes() {
     slot.add_permits(1);
     pair.trigger().await;
     assert!(pair.deletes_held() < held, "the writer baked and pruned");
-    assert!(table.handed_out_merges.lock().writers.bake.is_empty());
+    assert!(!table.handed_out_merges.lock().writers.bake_turn);
     pair.assert_rows().await;
 }
 
 /// While another dataset bakes, the writer merges the snapshots of a lost bake
-/// that a merge is due for, and the bake then goes out again.
+/// that a merge is due for, and the next bake is still its own to try.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_writer_merges_beside_a_lost_bake() {
     let pair = Pair::with_a_bake_due("handed_out_bake_beside", 600_000).await;
@@ -1960,7 +1960,10 @@ async fn a_writer_merges_beside_a_lost_bake() {
     );
     assert_eq!(pair.deletes_held(), held, "no bake ran");
     assert!(table.bake_owed_now());
-    assert!(table.leaves_bake_to_other_instances());
+    assert!(!table.leaves_bake_to_other_instances());
+    slot.add_permits(1);
+    pair.trigger().await;
+    assert!(pair.deletes_held() < held, "the writer baked and pruned");
     pair.assert_rows().await;
 }
 
@@ -1973,10 +1976,10 @@ async fn a_late_bake_ends_the_writers_turn() {
     let merge = pair.hand_out().await;
     let merged = pair.merge(&merge).await;
     pair.expire_all();
-    assert!(!table.handed_out_merges.lock().writers.bake.is_empty());
+    assert!(table.handed_out_merges.lock().writers.bake_turn);
     assert_eq!(pair.commit(&merged).await, MergeCommitOutcome::Committed);
     table.expire_handed_out_merges();
-    assert!(table.handed_out_merges.lock().writers.bake.is_empty());
+    assert!(!table.handed_out_merges.lock().writers.bake_turn);
     pair.assert_rows().await;
 }
 
@@ -2157,6 +2160,15 @@ async fn a_bake_chosen_before_another_was_lost_is_not_handed_out() {
     };
     drop(table.claim_chosen(&chosen).expect("no merge holds them"));
     pair.lose_a_bake().await;
+    assert!(table.claim_chosen(&chosen).is_none());
+    // Nor while the writer's own bake is paused, over the memory ceiling too.
+    table
+        .bake_backoff
+        .record(&Err::<bool, ()>(()), Instant::now());
+    table.bake_backoff.hold_pause();
+    let over_ceiling = &table.compaction_lock.over_memory_ceiling;
+    over_ceiling.store(true, Ordering::Relaxed);
+    pair.trigger().await;
     assert!(table.claim_chosen(&chosen).is_none());
     assert!(table.protected_merge_claims.lock().is_empty());
 }
