@@ -8924,9 +8924,17 @@ async fn an_update_whose_where_clause_is_volatile_is_refused() {
                 "{label} round {round}: the refused UPDATE changed no row"
             );
         }
-        for statement in [
-            "UPDATE ledger SET v = v + 1 WHERE id IN (SELECT id FROM ledger WHERE random() < 0.5)",
-            "UPDATE ledger SET v = v + 1 WHERE id < (SELECT CAST(random() * 100 AS BIGINT))",
+        for (statement, refusal) in [
+            // DataFusion rewrites this IN subquery into a join and refuses the
+            // UPDATE before the table sees its condition.
+            (
+                "UPDATE ledger SET v = v + 1 WHERE id IN (SELECT id FROM ledger WHERE random() < 0.5)",
+                "UPDATE on table 'ledger' with an IN or an EXISTS subquery in its WHERE clause is not supported",
+            ),
+            (
+                "UPDATE ledger SET v = v + 1 WHERE id < (SELECT CAST(random() * 100 AS BIGINT))",
+                "Failed to update dataset 'ledger': its WHERE clause calls random(), which returns a different value on each call",
+            ),
         ] {
             let outcome = match ctx.sql(statement).await {
                 Ok(frame) => frame.collect().await.map(|_| ()),
@@ -8941,8 +8949,8 @@ async fn an_update_whose_where_clause_is_volatile_is_refused() {
                 );
             };
             assert!(
-                error.to_string().contains("Failed to update dataset 'ledger': its WHERE clause calls random(), which returns a different value on each call"),
-                "{label}: {statement} is refused for its volatile WHERE clause: {error}"
+                error.to_string().contains(refusal),
+                "{label}: {statement} is refused with \"{refusal}\": {error}"
             );
             assert_eq!(
                 rows,
