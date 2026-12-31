@@ -624,7 +624,8 @@ mod tests {
     #[tokio::test]
     async fn an_unavailable_store_is_not_an_iam_role_failure() {
         let params =
-            create_test_parameters(vec![("auth".to_string(), "iam_role".to_string().into())]).await;
+            create_test_parameters(vec![("s3_auth".to_string(), "iam_role".to_string().into())])
+                .await;
         let connector = create_test_connector(params);
         let dataset =
             create_test_dataset("s3://spice-datasets-gjezag77s0hu/taxi_small_samples/").await;
