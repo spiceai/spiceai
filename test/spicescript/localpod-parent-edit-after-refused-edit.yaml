@@ -1,0 +1,71 @@
+name: localpod-parent-edit-after-refused-edit
+duration: 19s
+description: >
+  A `localpod` dataset whose own edit was refused follows later edits of the
+  parent it was loaded on (#18531), and so does one with no refused edit
+  (`refused: unedited`). localpod-refused-edit-parent-edit.yaml covers more
+  kinds of refused edit.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  refused: [invalid, unedited]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: localpod-parent-edit-after-refused-edit
+  runtime: { caching: { sql_results: { enabled: false } } }
+  datasets:
+    - from: postgres:public.one
+      name: one
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+    - { from: 'localpod:one', name: reader }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec: { src: "CREATE TABLE one AS SELECT i AS \"OrderId\" FROM generate_series(1, 10) i" }
+  - start: {}
+  - query: SELECT count(*) AS n FROM reader
+    expect: { rows: [['10']] }
+    eventually: 10s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: postgres:public.one
+            name: one
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+          - { from: 'localpod:one', name: reader, check_availability_interval: soon }
+    when: { refused: invalid }
+  - assert-log: { contains: 'check_availability_interval' }
+    eventually: 15s
+    when: { refused: invalid }
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: postgres:public.one
+            name: one
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full, refresh_sql: 'SELECT * FROM one WHERE "OrderId" <= 4' }
+          - { from: 'localpod:one', name: reader, check_availability_interval: soon }
+    when: { refused: invalid }
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: postgres:public.one
+            name: one
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full, refresh_sql: 'SELECT * FROM one WHERE "OrderId" <= 4' }
+          - { from: 'localpod:one', name: reader }
+    when: { refused: unedited }
+  - query: SELECT count(*) AS n FROM one
+    expect: { rows: [['4']] }
+    eventually: 20s
+  - query: SELECT count(*) AS n FROM reader
+    expect: { rows: [['4']] }
+    eventually: 10s
