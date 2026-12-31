@@ -1,5 +1,5 @@
 name: object-native-partitioned-update
-duration: 12s
+duration: 9s
 description: >
   Readers of a partitioned Cayenne dataset see all rows throughout an UPDATE.
   After a hard restart, the replacements and the rows the UPDATE left alone
@@ -125,9 +125,23 @@ steps:
     only: [move-id]
   - query: SELECT id, ts, v FROM events
     oracle-sql: SELECT id, ts, v FROM model
+  - query: SELECT id, ts, v FROM events WHERE ts = TIMESTAMP '2026-01-01 00:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts = TIMESTAMP '2026-01-01 00:00:00'
+  - query: SELECT id, ts, v FROM events WHERE ts = TIMESTAMP '2026-01-01 01:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts = TIMESTAMP '2026-01-01 01:00:00'
+  - query: SELECT id, ts, v FROM events WHERE ts = TIMESTAMP '2026-01-01 02:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts = TIMESTAMP '2026-01-01 02:00:00'
+    only: [move-partition]
+  - query: SELECT id, ts, v FROM events WHERE ts = TIMESTAMP '2026-01-01 03:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts = TIMESTAMP '2026-01-01 03:00:00'
+    only: [move-partition]
   - restart: { kill: KILL }
   - query: SELECT id, ts, v FROM events
     oracle-sql: SELECT id, ts, v FROM model
+  - query: SELECT id, ts, v FROM events WHERE ts = TIMESTAMP '2026-01-01 00:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts = TIMESTAMP '2026-01-01 00:00:00'
+  - query: SELECT id, ts, v FROM events WHERE ts = TIMESTAMP '2026-01-01 01:00:00'
+    oracle-sql: SELECT id, ts, v FROM model WHERE ts = TIMESTAMP '2026-01-01 01:00:00'
   - query: SELECT id, ts, v FROM events WHERE ts >= TIMESTAMP '2026-01-01 02:00:00'
     oracle-sql: SELECT id, ts, v FROM model WHERE ts >= TIMESTAMP '2026-01-01 02:00:00'
     only: [move-partition]
