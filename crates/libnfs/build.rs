@@ -46,6 +46,9 @@ fn main() {
         .header("wrapper.h")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .allowlist_function("nfs_.*")
+        .allowlist_function("mount_getexports_timeout")
+        .allowlist_function("mount_free_export_list")
+        .allowlist_type("exportnode")
         .allowlist_type("nfs_.*")
         .allowlist_type("nfsdir")
         .allowlist_type("nfsfh")
@@ -106,6 +109,12 @@ fn main() {
     // We detect this by looking for "offset: u64" appearing before "buf:" in the signature.
     let bindings_content =
         std::fs::read_to_string(&bindings_path).expect("Failed to read generated bindings");
+
+    // Older versions of libnfs can only ask for the exports without a time limit.
+    println!("cargo:rustc-check-cfg=cfg(libnfs_exports_timeout)");
+    if bindings_content.contains("pub fn mount_getexports_timeout(") {
+        println!("cargo:rustc-cfg=libnfs_exports_timeout");
+    }
 
     // Find the nfs_pread function signature and check if offset comes before buf
     // New API pattern: "nfs_pread" followed by "offset:" before "buf:"

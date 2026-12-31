@@ -76,6 +76,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
+use std::time::Duration;
 
 pub use sys::{AUTH, nfs_stat_64, statvfs, timeval};
 
@@ -257,6 +258,55 @@ impl Drop for NfsFile {
                 sys::nfs_close(self.nfs.0, self.handle);
             }
         }
+    }
+}
+
+/// The directories `server` says it exports.
+///
+/// # Errors
+///
+/// Returns an error if the server cannot be asked, does not answer within `timeout`, or lists no
+/// export; libnfs does not say which. Also returns one if this libnfs cannot limit the wait.
+#[cfg(not(libnfs_exports_timeout))]
+pub fn exports(_server: &str, _timeout: Duration) -> Result<Vec<PathBuf>> {
+    NfsOperationFailedSnafu {
+        message: "this version of libnfs cannot ask for the exports with a time limit".to_string(),
+    }
+    .fail()
+}
+
+/// The directories `server` says it exports.
+///
+/// # Errors
+///
+/// Returns an error if the server cannot be asked, does not answer within `timeout`, or lists no
+/// export; libnfs does not say which.
+#[cfg(libnfs_exports_timeout)]
+pub fn exports(server: &str, timeout: Duration) -> Result<Vec<PathBuf>> {
+    let milliseconds = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    let server = CString::new(server).context(InvalidPathSnafu)?;
+    // SAFETY: `server` is a NUL-terminated string that outlives the call. The list libnfs
+    // returns, and each name in it, stays valid until `mount_free_export_list`, and every
+    // name is copied before that.
+    unsafe {
+        let list = sys::mount_getexports_timeout(server.as_ptr(), milliseconds);
+        if list.is_null() {
+            return NfsOperationFailedSnafu {
+                message: "the server returned no list of exports".to_string(),
+            }
+            .fail();
+        }
+        let mut exports = Vec::new();
+        let mut node = list;
+        while let Some(export) = node.as_ref() {
+            if !export.ex_dir.is_null() {
+                let name = CStr::from_ptr(export.ex_dir).to_bytes();
+                exports.push(PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+            }
+            node = export.ex_next;
+        }
+        sys::mount_free_export_list(list);
+        Ok(exports)
     }
 }
 
