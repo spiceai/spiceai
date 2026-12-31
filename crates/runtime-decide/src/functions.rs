@@ -24,8 +24,7 @@ use async_trait::async_trait;
 use datafusion::common::{Result, exec_err, internal_err};
 use datafusion::logical_expr::async_udf::AsyncScalarUDFImpl;
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 
 use crate::args::{CallArgs, Layout};
@@ -125,22 +124,14 @@ pub(crate) struct DecisionUdf {
 
 impl DecisionUdf {
     pub(crate) fn new(kind: Kind, decider: Arc<Decider>) -> Self {
-        let layout = kind.layout();
-        // `Any` takes every argument as it is: the input may be any type, and the
-        // constants are checked with messages that name them, while the query is planned
-        // or, for a per-query subquery, when the function runs.
-        // Fixed arities let the parameters have names; `AsyncScalarUDF` does not
-        // forward `coerce_types`, which a variable-arity signature would need.
-        let arities: Vec<TypeSignature> = (layout.required..=layout.params.len())
-            .map(TypeSignature::Any)
-            .collect();
-        let names: Vec<String> = layout.params.iter().map(ToString::to_string).collect();
-        let signature = match Signature::one_of(arities.clone(), Volatility::Volatile)
-            .with_parameter_names(names)
-        {
-            Ok(signature) => signature,
-            Err(_) => Signature::one_of(arities, Volatility::Volatile),
-        };
+        let names = kind.layout().params.iter().map(ToString::to_string);
+        // Only a user-defined signature may skip an optional parameter in a call with
+        // named arguments, such as `ai_if(x, 'c', on_error => 'null')`.
+        let signature = Signature::user_defined(Volatility::Volatile);
+        let signature = signature
+            .clone()
+            .with_parameter_names(names.collect::<Vec<_>>())
+            .unwrap_or(signature);
         Self {
             kind,
             signature,
@@ -179,6 +170,13 @@ impl ScalarUDFImpl for DecisionUdf {
         } else {
             internal_err!("{} derives its return type from its questions", self.name())
         }
+    }
+
+    /// Takes every argument as it is: the input may be of any type, and
+    /// `return_field_from_args` checks how many arguments there are and the constants,
+    /// with messages that name them.
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        Ok(arg_types.to_vec())
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {

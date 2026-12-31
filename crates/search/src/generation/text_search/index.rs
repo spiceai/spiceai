@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use std::cmp::min;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,7 @@ use arrow::{
 };
 use arrow_schema::Field;
 use async_trait::async_trait;
+pub use cayenne_text_search::analyzer::Analyzer;
 use datafusion::datasource::{DefaultTableSource, TableProvider};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
@@ -67,9 +69,6 @@ use crate::index::SearchIndex;
 pub static MEMORY_BUDGET_FOR_INDEX_WRITER: usize = 150 * 1024 * 1024;
 pub static INDEX_UNIQUE_FIELD_NAME: &str = "__spice.unique_field";
 
-/// Tantivy's built-in English Snowball-stemmed tokenizer.
-static EN_STEM_TOKENIZER_NAME: &str = "en_stem";
-
 /// Whether primary-key deletion needs the derived `INDEX_UNIQUE_FIELD_NAME` addressing field
 /// rather than an exact-match term on the primary key column(s) directly.
 ///
@@ -81,13 +80,21 @@ fn needs_unique_field(primary_key: &[String], search_fields: &[String]) -> bool 
     primary_key.len() > 1 || primary_key.iter().any(|p| search_fields.contains(p))
 }
 
-/// A [`TextOptions`] for [`tantivy::schema::TEXT`] with [`EN_STEM_TOKENIZER_NAME`] tokenization.
-/// The `text_match` in-memory fallback uses the same options, so both tokenize alike.
+/// A [`TextOptions`] for the default English analyzer.
+/// The `text_match` in-memory fallback uses these default options.
 pub(crate) fn tokenized_text_options() -> TextOptions {
+    text_options(Analyzer::default())
+}
+
+fn text_options(analyzer: Analyzer) -> TextOptions {
+    let tokenizer = match analyzer {
+        Analyzer::English => "en_stem",
+        Analyzer::Standard | Analyzer::Ascii => analyzer.name(),
+    };
     TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
             .set_index_option(IndexRecordOption::WithFreqsAndPositions)
-            .set_tokenizer(EN_STEM_TOKENIZER_NAME),
+            .set_tokenizer(tokenizer),
     )
 }
 
@@ -106,7 +113,7 @@ pub(crate) fn tokenized_text_options() -> TextOptions {
 /// work at all. A difference that only changes text analysis (a different tokenizer, e.g. an
 /// index predating a change to the tokenizer the runtime configures) still answers queries
 /// consistently with what was indexed, so it warns and continues rather than refusing to load
-/// a working index.
+/// a working index. An explicit analyzer override requires a matching persisted tokenizer.
 ///
 /// A column the persisted schema has and the configuration no longer asks for is left alone:
 /// nothing queries it.
@@ -114,6 +121,7 @@ fn ensure_persisted_schema_matches(
     path: &Path,
     persisted: &Schema,
     configured: &Schema,
+    analyzers: &BTreeMap<String, Analyzer>,
 ) -> Result<(), super::Error> {
     let path = path.display().to_string();
 
@@ -147,6 +155,18 @@ fn ensure_persisted_schema_matches(
         let persisted_tokenizer = text_tokenizer(persisted_entry.field_type());
         let configured_tokenizer = text_tokenizer(configured_entry.field_type());
         if persisted_tokenizer != configured_tokenizer {
+            ensure!(
+                !analyzers.contains_key(configured_entry.name()),
+                PersistedIndexColumnChangedSnafu {
+                    path: &path,
+                    column: configured_entry.name(),
+                    persisted: format!("analyzed with '{}'", persisted_tokenizer.unwrap_or("none")),
+                    configured: format!(
+                        "analyzed with '{}'",
+                        configured_tokenizer.unwrap_or("none")
+                    ),
+                }
+            );
             tracing::warn!(
                 "The full text search index at '{path}' indexes column '{}' with the '{}' tokenizer, but '{}' is now configured. Queries stay consistent with what the index holds; delete '{path}' so the index is rebuilt with the configured tokenizer.",
                 configured_entry.name(),
@@ -686,12 +706,40 @@ impl FullTextDatabaseIndex {
         store_field: &[String],
         stream_attached: bool,
     ) -> Result<Self, super::Error> {
+        Self::try_new_with_analyzers(
+            inner,
+            search_fields,
+            primary_key_override,
+            directory,
+            store_field,
+            stream_attached,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Create an index with analyzer overrides for individual search fields.
+    pub fn try_new_with_analyzers(
+        inner: Arc<dyn TableProvider>,
+        search_fields: Vec<String>,
+        primary_key_override: Option<Vec<String>>,
+        directory: Option<PathBuf>,
+        store_field: &[String],
+        stream_attached: bool,
+        analyzers: &BTreeMap<String, Analyzer>,
+    ) -> Result<Self, super::Error> {
+        if let Some(missing) = analyzers.keys().find(|name| !search_fields.contains(name)) {
+            return Err(super::Error::TextSearchIndexMissingColummn {
+                missing: missing.clone(),
+                index_columns: search_fields,
+            });
+        }
         let pks = Self::validate_primary_key(&inner, primary_key_override)?;
         let tantivy_schema = Self::create_tantivy_schema(
             &inner,
             search_fields.as_slice(),
             pks.as_slice(),
             store_field,
+            analyzers,
         )?;
 
         let index = if let Some(path) = directory {
@@ -700,7 +748,12 @@ impl FullTextDatabaseIndex {
                 Err(TantivyError::IndexAlreadyExists) => {
                     let persisted = tantivy::index::Index::open_in_dir(&path)
                         .context(TextSearchIndexingSnafu)?;
-                    ensure_persisted_schema_matches(&path, &persisted.schema(), &tantivy_schema)?;
+                    ensure_persisted_schema_matches(
+                        &path,
+                        &persisted.schema(),
+                        &tantivy_schema,
+                        analyzers,
+                    )?;
                     persisted
                 }
                 Err(e) => return Err(e).context(TextSearchIndexingSnafu),
@@ -708,6 +761,16 @@ impl FullTextDatabaseIndex {
         } else {
             tantivy::Index::create_in_ram(tantivy_schema)
         };
+        for (_, field) in index.schema().fields() {
+            let analyzer = text_tokenizer(field.field_type()).and_then(Analyzer::from_name);
+            if let Some(analyzer @ (Analyzer::Standard | Analyzer::Ascii)) = analyzer
+                && index.tokenizers().get(analyzer.name()).is_none()
+            {
+                index
+                    .tokenizers()
+                    .register(analyzer.name(), analyzer.build());
+            }
+        }
         let reader = index.reader().context(TextSearchIndexingSnafu)?;
         let writer = index
             .writer(MEMORY_BUDGET_FOR_INDEX_WRITER)
@@ -1243,6 +1306,7 @@ impl FullTextDatabaseIndex {
         search_fields: &[String],
         primary_key: &[String],
         store_field: &[String],
+        analyzers: &BTreeMap<String, Analyzer>,
     ) -> Result<tantivy::schema::Schema, super::Error> {
         let schema = base_table.schema();
         let mut schema_builder = tantivy::schema::Schema::builder();
@@ -1264,7 +1328,9 @@ impl FullTextDatabaseIndex {
         }
 
         for s in search_fields {
-            let mut text_opts = tokenized_text_options();
+            let mut text_opts = analyzers
+                .get(s)
+                .map_or_else(tokenized_text_options, |analyzer| text_options(*analyzer));
             if store_field.contains(s) || primary_key.contains(s) {
                 text_opts = text_opts | tantivy::schema::STORED;
             }
@@ -3359,7 +3425,7 @@ mod tests {
             .iter()
             .flat_map(|batch| {
                 batch
-                    .column_by_name("id")
+                    .column_by_name(&index.primary_key[0])
                     .expect("results carry the id column")
                     .as_any()
                     .downcast_ref::<arrow::array::Int32Array>()
@@ -3371,6 +3437,77 @@ mod tests {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    #[tokio::test]
+    async fn file_index_uses_each_fields_analyzer_after_reopen() {
+        let directory = tempfile::tempdir().expect("temporary index directory");
+        let hash = "0123456789abcdef".repeat(4);
+        let texts = ["ORDERS", "café", "cafe", hash.as_str()];
+        let batch = record_batch!(
+            ("DocumentId", Int32, [1, 2, 3, 4]),
+            ("EnglishText", Utf8, texts.to_vec()),
+            ("UnicodeText", Utf8, texts.to_vec()),
+            ("AsciiText", Utf8, texts.to_vec())
+        )
+        .expect("construct documents");
+        let table: Arc<dyn TableProvider> = Arc::new(
+            MemTable::try_new(batch.schema(), vec![vec![batch.clone()]])
+                .expect("construct document table"),
+        );
+        let analyzers = BTreeMap::from([
+            ("EnglishText".to_owned(), Analyzer::English),
+            ("UnicodeText".to_owned(), Analyzer::Standard),
+            ("AsciiText".to_owned(), Analyzer::Ascii),
+        ]);
+        let open = |analyzers: &BTreeMap<String, Analyzer>| {
+            FullTextDatabaseIndex::try_new_with_analyzers(
+                Arc::clone(&table),
+                ["EnglishText", "UnicodeText", "AsciiText"]
+                    .map(str::to_owned)
+                    .into(),
+                Some(vec!["DocumentId".to_owned()]),
+                Some(directory.path().into()),
+                &[],
+                false,
+                analyzers,
+            )
+        };
+        let index = open(&analyzers).expect("create index");
+        index
+            .compute_index(vec![batch])
+            .await
+            .expect("index documents");
+        drop(index);
+
+        let index = open(&analyzers).expect("open persisted index");
+        assert_eq!(search_ids_on(&index, "EnglishText", "order").await, [1]);
+        assert_eq!(search_ids_on(&index, "UnicodeText", "orders").await, [1]);
+        assert_eq!(
+            search_ids_on(&index, "UnicodeText", "order").await,
+            Vec::<i32>::new()
+        );
+        assert_eq!(search_ids_on(&index, "UnicodeText", "café").await, [2]);
+        assert_eq!(
+            search_ids_on(&index, "UnicodeText", "caf").await,
+            Vec::<i32>::new()
+        );
+        assert_eq!(search_ids_on(&index, "AsciiText", "caf").await, [2]);
+        assert_eq!(search_ids_on(&index, "AsciiText", "cafe").await, [3]);
+        assert_eq!(search_ids_on(&index, "AsciiText", &hash).await, [4]);
+        drop(index);
+
+        let reopened = open(&BTreeMap::new()).expect("reuse the persisted analyzer");
+        assert_eq!(search_ids_on(&reopened, "AsciiText", "caf").await, [2]);
+        drop(reopened);
+
+        let mut changed = analyzers;
+        changed.insert("AsciiText".to_owned(), Analyzer::Standard);
+        assert!(matches!(
+            open(&changed),
+            Err(super::super::Error::PersistedIndexColumnChanged { column, .. })
+                if column == "AsciiText"
+        ));
     }
 
     // Regression test for #12274: an index created before the runtime changed the tokenizer it

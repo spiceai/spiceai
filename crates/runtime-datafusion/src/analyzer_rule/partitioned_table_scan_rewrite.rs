@@ -32,12 +32,12 @@ use datafusion::{
     execution::SessionState,
     logical_expr::{
         EmptyRelation, Expr, ExprSchemable, FetchType, Limit, LogicalPlan, LogicalPlanBuilder,
-        SkipType, Sort, TableScan, Union,
+        SkipType, Sort, TableScan, TableScanBuilder, Union,
     },
     optimizer::AnalyzerRule,
     prelude::SessionContext,
 };
-use parking_lot::RwLock;
+use parking_lot_0_13::RwLock;
 
 /// A specific value for partitioning keys.
 /// For example, if a table is partitioned by:
@@ -242,11 +242,10 @@ impl AnalyzerRule for PartitionedTableScanRewrite {
                     // A filter node, not a scan filter: the optimizer pushes it into
                     // the scan only where the provider applies it, so a source that
                     // holds other partitions' rows never returns them.
-                    Some(partition_filter) => LogicalPlanBuilder::scan_with_filters(
-                        scan.table_name.clone(),
-                        source,
-                        None,
-                        filters,
+                    Some(partition_filter) => LogicalPlanBuilder::table_scan(
+                        TableScanBuilder::new(scan.table_name.clone(), source)
+                            .with_filters(filters)
+                            .build()?,
                     )?
                     .filter(partition_filter)?
                     .project(
@@ -256,11 +255,11 @@ impl AnalyzerRule for PartitionedTableScanRewrite {
                             .map(Expr::Column),
                     )?
                     .build()?,
-                    None => LogicalPlanBuilder::scan_with_filters(
-                        scan.table_name.clone(),
-                        source,
-                        scan.projection.clone(),
-                        filters,
+                    None => LogicalPlanBuilder::table_scan(
+                        TableScanBuilder::new(scan.table_name.clone(), source)
+                            .with_projection(scan.projection.clone())
+                            .with_filters(filters)
+                            .build()?,
                     )?
                     .build()?,
                 };

@@ -4187,6 +4187,19 @@ impl MetadataCatalog for CayenneCatalog {
         txn.commit().await
     }
 
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        _replaced_ids: &[String],
+        _replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "Cannot replace the key deletion vectors of table_id '{table_id}': the SQLite metastore keeps no retirement record"
+            ),
+        })
+    }
+
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
         self.metastore
             .execute_helper(ExecuteParams {
@@ -5428,6 +5441,7 @@ impl MetadataCatalog for CayenneCatalog {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                 },
             )
@@ -5532,6 +5546,7 @@ impl MetadataCatalog for CayenneCatalog {
                         recorded_statistics: None,
                         partition_values: None,
                         sketch_pending: false,
+                        layout: None,
                     })
                 },
             )
@@ -8977,6 +8992,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         let second = SnapshotFile {
             row_count: 10,
@@ -9075,6 +9091,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         catalog
             .set_snapshot_sequence(
@@ -9130,6 +9147,7 @@ mod tests {
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             })
             .collect();
 
@@ -12547,6 +12565,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         catalog
             .replace_snapshot_files(&table_id, &snapshot_id, std::slice::from_ref(&old))
@@ -12643,6 +12662,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         for file in [
             row(&current_snapshot_id, "c0.vortex", 10, 100),
@@ -12858,6 +12878,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
 
         // The per-file stats cache (`cayenne_snapshot_file_statistics`) is the
@@ -13051,6 +13072,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
 
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
@@ -13180,6 +13202,7 @@ mod tests {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         };
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
             table_id: table_id.clone(),
@@ -15815,6 +15838,7 @@ mod tests {
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             });
         }
         catalog
@@ -16035,6 +16059,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 }],
             )
             .await
@@ -16535,6 +16560,7 @@ mod tests {
                     recorded_statistics: None,
                     partition_values: None,
                     sketch_pending: false,
+                    layout: None,
                 }],
             )
             .await

@@ -88,6 +88,7 @@ fn same_file(a: &FileEntry, b: &FileEntry) -> bool {
         e_tag,
         stats,
         partition,
+        layout,
         // Never stored with an entry.
         sketch_pending: _,
     } = a;
@@ -98,6 +99,7 @@ fn same_file(a: &FileEntry, b: &FileEntry) -> bool {
         && *e_tag == b.e_tag
         && *stats == b.stats
         && *partition == b.partition
+        && *layout == b.layout
 }
 
 fn with_range(entry: &Arc<FileEntry>, range: SeqRange) -> Arc<FileEntry> {
@@ -112,15 +114,17 @@ fn with_range(entry: &Arc<FileEntry>, range: SeqRange) -> Arc<FileEntry> {
     }
 }
 
-/// `entry` without its recorded statistics. A replaced snapshot keeps the
-/// files only it names without them: a scan plans on a live snapshot, so
-/// one listing a replaced snapshot is rare, and it reads the footers instead.
+/// `entry` without its recorded statistics and layout. A replaced snapshot keeps
+/// the files only it names without them: a scan plans on a live snapshot, so
+/// one listing a replaced snapshot is rare, and it reads the footers instead,
+/// and compaction reads the layout of the current snapshot's files alone.
 fn without_stats(entry: Arc<FileEntry>) -> Arc<FileEntry> {
-    if entry.stats.is_none() {
+    if entry.stats.is_none() && entry.layout.is_none() {
         return entry;
     }
     Arc::new(FileEntry {
         stats: None,
+        layout: None,
         ..(*entry).clone()
     })
 }
@@ -1837,8 +1841,8 @@ mod tests {
     }
 
     /// A replaced snapshot keeps the files only it names without their
-    /// recorded statistics, and resolves the files it shares with its
-    /// successor with the successor's, statistics included.
+    /// recorded statistics or layout, and resolves the files it shares with its
+    /// successor with the successor's, both included.
     #[test]
     fn a_replaced_snapshot_keeps_its_own_files_without_statistics() {
         let with_stats = |path: &str, seq: i64| FileEntry {
@@ -1847,6 +1851,10 @@ mod tests {
                 blob: prost::bytes::Bytes::from(format!("stats-{path}")),
                 schema: 7,
                 dictionary_columns: None,
+            }),
+            layout: Some(p::FileLayout {
+                columns: vec![format!("column-{path}")],
+                order: p::FileOrder::Sort as i32,
             }),
             ..entry(path, seq)
         };
@@ -1899,6 +1907,7 @@ mod tests {
             "the live snapshot keeps every file's statistics"
         );
         assert_eq!(s1["b"].e_tag.as_deref(), Some("etag-b"));
+        assert_eq!(s1["b"].layout, with_stats("b", 2).layout);
         assert_eq!(s2["b"].e_tag, s1["b"].e_tag);
         assert!(!super::same_file(
             &s2["b"],
@@ -1913,6 +1922,7 @@ mod tests {
             *s1["a"],
             FileEntry {
                 stats: None,
+                layout: None,
                 ..with_stats("a", 1)
             }
         );

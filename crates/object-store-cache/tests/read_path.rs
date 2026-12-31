@@ -2281,6 +2281,7 @@ impl ObjectStore for HugeStore {
             meta: self.meta.clone(),
             range,
             attributes: object_store::Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
 
@@ -2558,6 +2559,7 @@ impl ObjectStore for GeneratedStore {
             meta: self.meta.clone(),
             range,
             attributes: object_store::Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
 
