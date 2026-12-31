@@ -5216,10 +5216,10 @@ mod tests {
         assert_eq!(current(&replayed.state), current(&written.state));
     }
 
-    /// The state can count a file as unsketched that no snapshot holds: one
-    /// recorded for a snapshot that never went live, then forgotten, until a
-    /// commit that compares every live file drops it. The table's readers and
-    /// its next open never see it.
+    /// The state can count a file as unsketched that no snapshot holds, which
+    /// an older build's checkpoint can state, until a commit that compares
+    /// every live file drops it. The table's readers and its next open never
+    /// see it.
     #[tokio::test]
     async fn an_unsketched_file_that_is_gone_is_reported_to_nobody() {
         use crate::catalog::MetadataCatalog;
@@ -5262,13 +5262,8 @@ mod tests {
                     ..proto::CreateTable::default()
                 })),
                 add("s", "a"),
-                add("never-live", "gone"),
             ],
-            vec![crate::metastore::actions::retire_files(
-                TABLE,
-                &[("gone".to_string(), 10)],
-            )],
-            vec![Action::new(Kind::ForgetRetired(proto::FileKeys {
+            vec![Action::new(Kind::MarkUnsketched(proto::FileKeys {
                 table_id: TABLE.into(),
                 keys: vec!["gone".into()],
             }))],

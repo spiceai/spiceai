@@ -1,8 +1,8 @@
 // Copyright 2026 The Spice.ai OSS Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Applying a merge's record costs what the record names, not what the table
-//! holds. The metastore applies each record while other commits wait, so one
+//! Applying a merge's record costs what the record names, not how many files
+//! the table holds. The metastore applies each record while other commits wait, so one
 //! that reads every live file holds them up longer the more files there are.
 //!
 //! Counts allocations with a `#[global_allocator]`, so it is its own test
