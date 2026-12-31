@@ -1,5 +1,5 @@
 name: cayenne-idle-update-compaction
-duration: 85s
+duration: 39s
 description: >
   After one UPDATE, the original rows and their replacements occupy too few
   protected snapshots for a count-based merge. Periodic maintenance must
