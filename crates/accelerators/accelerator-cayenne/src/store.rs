@@ -170,7 +170,10 @@ impl AcceleratedStore for CayenneStore {
     }
 
     async fn hand_out_merge(&self, room: MergeRoom) -> Result<Option<Vec<u8>>, BoxError> {
-        let merge = self.0.hand_out_merge(room.max_bytes, room.can_bake).await?;
+        let merge = self
+            .0
+            .hand_out_merge(room.max_bytes, room.can_bake, room.current_files)
+            .await?;
         Ok(merge.map(|merge| merge.to_bytes()))
     }
 

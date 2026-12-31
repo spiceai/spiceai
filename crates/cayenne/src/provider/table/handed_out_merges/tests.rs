@@ -21,8 +21,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize};
 
-use arrow::array::Int64Array;
+use arrow::array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::SessionContext;
 use datafusion_table_providers::util::{
     column_reference::ColumnReference, on_conflict::OnConflict,
@@ -31,7 +32,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use object_store_sim::Op;
-use object_store_sim::fault::FaultStore;
+use object_store_sim::fault::{Fault, FaultStore};
 
 use super::*;
 use crate::catalog::MetadataCatalog;
@@ -40,7 +41,10 @@ use crate::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
 use crate::provider::maintenance_metrics::recorded_compactions;
+use crate::provider::partition_key::PartitionKeyField;
 use crate::provider::table::CayenneTableProviderBuilder;
+use crate::provider::uncommitted_files::WrittenFileRecord;
+use crate::provider::{StagedBatch, StagedBatchId, StagedCommit};
 
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 
@@ -109,6 +113,30 @@ impl Instance {
             .collect()
             .await
             .expect("run");
+    }
+
+    /// The values of `v` in the order the table's files hold them.
+    async fn stored_values(&self, name: &str) -> Vec<i64> {
+        let batches = self
+            .ctx
+            .sql(&format!("SELECT v FROM {name}"))
+            .await
+            .expect("plan the query")
+            .collect()
+            .await
+            .expect("query");
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("int64")
+                    .values()
+                    .to_vec()
+            })
+            .collect()
     }
 
     async fn rows(&self, name: &str) -> Vec<(i64, i64)> {
@@ -207,7 +235,7 @@ impl Pair {
         assert!(
             writer
                 .table
-                .hand_out_merge(None, true)
+                .hand_out_merge(None, true, true)
                 .await
                 .expect("ask while empty")
                 .is_none(),
@@ -262,7 +290,7 @@ impl Pair {
         let merge = self
             .writer
             .table
-            .hand_out_merge(None, true)
+            .hand_out_merge(None, true, true)
             .await
             .expect("hand out")
             .expect("a merge is due");
@@ -509,7 +537,7 @@ async fn the_writer_merges_what_was_not_returned_in_time() {
     assert!(
         pair.writer
             .table
-            .hand_out_merge(None, true)
+            .hand_out_merge(None, true, true)
             .await
             .expect("ask again")
             .is_none(),
@@ -639,6 +667,7 @@ async fn a_merge_that_does_not_match_its_inputs_or_files_is_refused() {
                 input_ids,
                 cutoff,
                 bake_prefix: None,
+                files: None,
                 expires_at: Instant::now(),
                 counted: true,
                 committing: false,
@@ -837,8 +866,8 @@ async fn a_replica_with_an_old_view_merges_the_writers_latest_deletes() {
 async fn two_instances_never_take_the_same_snapshot() {
     let pair = Pair::with_batches("handed_out_twice", 9).await;
     let (first, second) = tokio::join!(
-        pair.writer.table.hand_out_merge(None, true),
-        pair.writer.table.hand_out_merge(None, true)
+        pair.writer.table.hand_out_merge(None, true, true),
+        pair.writer.table.hand_out_merge(None, true, true)
     );
     let taken: Vec<String> = [first, second]
         .into_iter()
@@ -859,7 +888,7 @@ async fn each_side_refuses_the_others_part() {
     let replica = &pair.replica.table;
     assert!(
         replica
-            .hand_out_merge(None, true)
+            .hand_out_merge(None, true, true)
             .await
             .expect("ask")
             .is_none()
@@ -1055,7 +1084,7 @@ async fn a_returned_bake_settles_inline_rows_beside_other_merges() {
     let (bake, other) = (pair.merge(&bake).await, pair.merge(&other).await);
 
     let ids: Vec<i64> = (10_005..10_105).collect();
-    let rows = arrow::array::RecordBatch::try_new(
+    let rows = RecordBatch::try_new(
         table.table_schema(),
         vec![
             Arc::new(Int64Array::from(ids.clone())),
@@ -1063,10 +1092,8 @@ async fn a_returned_bake_settles_inline_rows_beside_other_merges() {
         ],
     )
     .expect("a batch");
-    let rows = datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(
-        table.table_schema(),
-        futures::stream::iter([Ok(rows)]),
-    );
+    let rows =
+        RecordBatchStreamAdapter::new(table.table_schema(), futures::stream::iter([Ok(rows)]));
     let update = table
         .write_cdc_append_stream(Box::pin(rows), &SessionContext::new().task_ctx())
         .await
@@ -1333,7 +1360,7 @@ async fn random_writes_beside_replica_bakes(name: &'static str, inline_max_rows:
         let Some(merge) = pair
             .writer
             .table
-            .hand_out_merge(None, true)
+            .hand_out_merge(None, true, true)
             .await
             .expect("hand out")
         else {
@@ -1449,7 +1476,7 @@ async fn a_bake_the_writer_put_off_goes_out_again() {
     let lost = pair.lose_a_bake().await;
     assert!(
         table
-            .hand_out_merge(None, true)
+            .hand_out_merge(None, true, true)
             .await
             .expect("answer")
             .is_none(),
@@ -1851,13 +1878,13 @@ async fn random_writes_beside_several_merges_keep_every_row() {
         let first = pair
             .writer
             .table
-            .hand_out_merge(None, true)
+            .hand_out_merge(None, true, true)
             .await
             .expect("hand out");
         let second = pair
             .writer
             .table
-            .hand_out_merge(None, true)
+            .hand_out_merge(None, true, true)
             .await
             .expect("hand out");
         let run = async |merge: Option<HandedOutMerge>| {
@@ -1899,7 +1926,7 @@ async fn asks_at_the_same_time_each_get_a_merge_that_fits() {
     let each = all.input_bytes() / 3 + 1;
     pair.expire_all();
     *table.handed_out_merges.lock() = HandedOutMerges::default();
-    let ask = || table.hand_out_merge(Some(each), true);
+    let ask = || table.hand_out_merge(Some(each), true, true);
     let (first, second, third) = tokio::join!(ask(), ask(), ask());
     let given: Vec<HandedOutMerge> = [first, second, third]
         .into_iter()
@@ -1939,13 +1966,13 @@ async fn an_ask_that_lost_its_merge_plans_again() {
             let first = step == "ProtectedMergeSizing" && asked.fetch_add(1, Ordering::SeqCst) == 0;
             Box::pin(async move {
                 if first {
-                    let merge = Box::pin(table.hand_out_merge(Some(each), true)).await;
+                    let merge = Box::pin(table.hand_out_merge(Some(each), true, true)).await;
                     *other.lock() = merge.expect("hand out");
                 }
             })
         }
     }));
-    let merge = table.hand_out_merge(Some(each), true).await;
+    let merge = table.hand_out_merge(Some(each), true, true).await;
     *table.test_mem_tier_step_hook.lock() = None;
     let merge = merge.expect("hand out").expect("the next merge");
     let other = other.lock().take().expect("the other ask was given one");
@@ -1978,7 +2005,7 @@ async fn a_due_bake_goes_out_before_later_merges() {
     }
     assert!(table.bake_owed_now());
     let ask = async |max_bytes, can_bake| {
-        let merge = table.hand_out_merge(max_bytes, can_bake).await;
+        let merge = table.hand_out_merge(max_bytes, can_bake, true).await;
         merge.expect("hand out")
     };
     for can_bake in [true, false] {
@@ -2027,7 +2054,10 @@ async fn a_due_bake_reserves_its_own_snapshots_only() {
     let each = all.bytes / u64::try_from(all.inputs.len()).expect("a few");
     let budget = &table.compaction_lock.pass_budget;
     budget.store(each * 6, Ordering::Relaxed);
-    let merge = table.hand_out_merge(None, false).await.expect("hand out");
+    let merge = table
+        .hand_out_merge(None, false, true)
+        .await
+        .expect("hand out");
     let merge = merge.expect("a merge of the others");
     assert!(!merge.bake);
     let bake = pair.hand_out().await;
@@ -2111,4 +2141,1270 @@ async fn a_lost_merge_leaves_the_others_to_other_instances() {
             .iter()
             .all(|own| own.snapshot_id != input.snapshot_id)
     }));
+}
+
+/// How far behind the location the runtime lets a replica's queries read, unless
+/// configured.
+const DEFAULT_VIEW_LAG: Duration = Duration::from_secs(1);
+
+/// Three instances over one store, and a table without a primary key: the
+/// writer, and two that stage appends for it and merge its small files. The
+/// second serves its queries up to [`DEFAULT_VIEW_LAG`] late.
+struct Trio {
+    name: &'static str,
+    bucket: Arc<dyn ObjectStore>,
+    /// `bucket`, to hold its requests.
+    faults: Arc<FaultStore>,
+    data_url: String,
+    key: Vec<PartitionKeyField>,
+    writer: Instance,
+    others: [Instance; 2],
+    /// The rows staged and committed so far, less those deleted.
+    expected: Vec<(i64, i64)>,
+    next_batch: u64,
+}
+
+impl Trio {
+    /// Every append is a data file, and the writer runs a pass only where a test
+    /// asks for one.
+    async fn with_batches(name: &'static str, batches: u64) -> Self {
+        Self::laid_out(name, batches, Vec::new(), Vec::new()).await
+    }
+
+    /// Partitioned by `key`, with the rows of each file in the order of `sorted`.
+    async fn laid_out(
+        name: &'static str,
+        batches: u64,
+        key: Vec<PartitionKeyField>,
+        sorted: Vec<String>,
+    ) -> Self {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let bucket = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let catalog = open_catalog(&bucket, Access::Writer).await;
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            new_dataset_folder(name)
+        );
+        let ctx = SessionContext::new();
+        let written = builder(&bucket, &data_url, &catalog, &ctx)
+            .with_partition_key(key.clone())
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: keyless_schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    compaction_trigger_files: 4,
+                    // Small files of a few rows are due once there are this many.
+                    compaction_max_files_per_pick: 4,
+                    compaction_background_interval_ms: 3_600_000,
+                    sort_columns: sorted,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the writer's table");
+        written
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_RUNNING, Ordering::SeqCst);
+        let writer = Instance::new(name, ctx, written);
+        let mut others = Vec::new();
+        for lag in [Duration::ZERO, DEFAULT_VIEW_LAG] {
+            let ctx = SessionContext::new();
+            let catalog = open_catalog(&bucket, Access::Replica).await;
+            let followed = builder(&bucket, &data_url, &catalog, &ctx)
+                .with_partition_key(key.clone())
+                .open(name)
+                .await
+                .expect("open a replica's table");
+            followed.set_replica_view_lag(lag);
+            others.push(Instance::new(name, ctx, followed));
+        }
+        let mut trio = Self {
+            name,
+            bucket,
+            faults,
+            data_url,
+            key,
+            writer,
+            others: others.try_into().ok().expect("two instances"),
+            expected: Vec::new(),
+            next_batch: 0,
+        };
+        for _ in 0..batches {
+            trio.append().await;
+        }
+        trio
+    }
+
+    /// One batch of ten rows, staged by the two other instances in turn and
+    /// committed by the writer.
+    async fn append(&mut self) {
+        let staged = self.stage().await;
+        assert_eq!(
+            self.writer
+                .table
+                .commit_staged_files(staged)
+                .await
+                .expect("commit the batch"),
+            StagedCommit::Committed { rows: 10 }
+        );
+    }
+
+    /// The next batch, which the writer has yet to commit.
+    async fn stage(&mut self) -> StagedBatch {
+        let batch = self.next_batch;
+        self.next_batch += 1;
+        let first = i64::try_from(batch).expect("few batches") * 10;
+        let ids: Vec<i64> = (first..first + 10).collect();
+        let values: Vec<i64> = ids.iter().map(|id| id * 37 % 101).collect();
+        let rows = RecordBatch::try_new(
+            keyless_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(Int64Array::from(values.clone())),
+            ],
+        )
+        .expect("a batch");
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            keyless_schema(),
+            futures::stream::iter(vec![Ok(rows)]),
+        ));
+        let staged = self.others[usize::from(batch % 2 == 1)]
+            .table
+            .stage_append_files(
+                stream,
+                StagedBatchId {
+                    slice: format!("batch-{batch}"),
+                    number: 1,
+                },
+            )
+            .await
+            .expect("stage the batch");
+        self.expected.extend(ids.into_iter().zip(values));
+        staged
+    }
+
+    /// A merge of every small file that is free.
+    async fn hand_out(&self) -> Option<HandedOutMerge> {
+        self.hand_out_within(None).await
+    }
+
+    /// A merge of four small files, to an instance with room for no more.
+    async fn hand_out_four(&self) -> Option<HandedOutMerge> {
+        let table = &self.writer.table;
+        let files = table
+            .list_snapshot_files_with_sizes(&table.get_current_snapshot_id())
+            .await
+            .expect("list the files");
+        let largest = files.iter().map(|(_, size)| *size).max().expect("a file");
+        self.hand_out_within(Some(4 * largest)).await
+    }
+
+    async fn hand_out_within(&self, max_bytes: Option<u64>) -> Option<HandedOutMerge> {
+        let merge = self
+            .writer
+            .table
+            .hand_out_merge(max_bytes, true, true)
+            .await
+            .expect("hand out")?;
+        Some(HandedOutMerge::from_bytes(self.name, &merge.to_bytes()).expect("decode the hand-out"))
+    }
+
+    async fn merge(&self, instance: usize, merge: &HandedOutMerge) -> MergedSnapshot {
+        let merged = self.others[instance]
+            .table
+            .run_handed_out_merge(merge.clone())
+            .await
+            .expect("merge on another instance")
+            .expect("it holds the files");
+        MergedSnapshot::from_bytes(self.name, &merged.to_bytes()).expect("decode the merge")
+    }
+
+    async fn commit(&self, merged: &MergedSnapshot) -> MergeCommitOutcome {
+        self.writer
+            .table
+            .commit_handed_out_merge(merged)
+            .await
+            .expect("a definite outcome")
+    }
+
+    /// Deletes one row of the first file `merge` reads.
+    async fn delete_one_row_of(&mut self, merge: &HandedOutMerge) {
+        let id = self.first_id_of(merge).await;
+        self.delete(id, id).await;
+    }
+
+    /// Deletes every row of the first file `merge` reads, as an expiry deletes the
+    /// rows past their time.
+    async fn delete_file_of(&mut self, merge: &HandedOutMerge) {
+        let id = self.first_id_of(merge).await;
+        self.delete(id, id + 9).await;
+    }
+
+    async fn delete(&mut self, first: i64, last: i64) {
+        self.writer
+            .run(&format!(
+                "DELETE FROM {} WHERE id BETWEEN {first} AND {last}",
+                self.name
+            ))
+            .await;
+        self.expected.retain(|(id, _)| !(first..=last).contains(id));
+    }
+
+    /// The first id of the first file `merge` reads: the batches commit in order,
+    /// so a file's place in the table's order names its batch.
+    async fn first_id_of(&self, merge: &HandedOutMerge) -> i64 {
+        let table = &self.writer.table;
+        let mut files = table
+            .catalog()
+            .get_snapshot_files(table.table_id(), &table.get_current_snapshot_id())
+            .await
+            .expect("read the manifest");
+        files.sort_by_key(|file| file.min_sequence);
+        let name = &merge.inputs[0].files[0].name;
+        let place = files.iter().position(|file| file.file_path == *name);
+        i64::try_from(place.expect("a current file")).expect("few files") * 10
+    }
+
+    /// The lowest and highest sequence of the current snapshot's files `names`.
+    async fn sequences(&self, names: &BTreeSet<String>) -> (i64, i64) {
+        let table = &self.writer.table;
+        let files = table
+            .catalog()
+            .get_snapshot_files(table.table_id(), &table.get_current_snapshot_id())
+            .await
+            .expect("read the manifest");
+        let these = || files.iter().filter(|file| names.contains(&file.file_path));
+        assert_eq!(these().count(), names.len());
+        (
+            these().map(|file| file.min_sequence).min().expect("files"),
+            these().map(|file| file.max_sequence).max().expect("files"),
+        )
+    }
+
+    fn expire_claims(&self) {
+        let table = &self.writer.table;
+        for assigned in table.handed_out_merges.lock().assigned.values_mut() {
+            assigned.expires_at = Instant::now();
+        }
+    }
+
+    /// How the table's small-file merges ended, wherever they ran.
+    fn outcomes(&self) -> Vec<CompactionOutcome> {
+        recorded_compactions::take(self.name)
+            .into_iter()
+            .filter(|(kind, _)| *kind == CompactionKind::SubsetCurrent)
+            .map(|(_, outcome)| outcome)
+            .filter(|outcome| !outcome.as_str().starts_with("declined_"))
+            .collect()
+    }
+
+    /// The names of the current snapshot's files, as its writer committed them.
+    async fn files(&self) -> BTreeSet<String> {
+        let table = &self.writer.table;
+        table
+            .catalog()
+            .get_snapshot_files(table.table_id(), &table.get_current_snapshot_id())
+            .await
+            .expect("read the manifest")
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect()
+    }
+
+    /// What the dataset records of each of its files, but for its name.
+    async fn records(&self) -> Vec<String> {
+        let table = &self.writer.table;
+        let mut records: Vec<String> = table
+            .catalog()
+            .get_snapshot_files(table.table_id(), &table.get_current_snapshot_id())
+            .await
+            .expect("read the manifest")
+            .into_iter()
+            .map(|file| {
+                format!(
+                    "{} rows, {}..={}, {:?}, {:?}",
+                    file.row_count,
+                    file.min_sequence,
+                    file.max_sequence,
+                    file.partition_values,
+                    file.recorded_statistics.expect("statistics")
+                )
+            })
+            .collect();
+        records.sort();
+        records
+    }
+
+    /// The files `merged` names are left to the orphan sweep, which waits for any
+    /// commit of them.
+    async fn assert_stored(&self, merged: &MergedSnapshot) {
+        let data = self
+            .writer
+            .table
+            .data_files_prefix(&merged.id)
+            .expect("a data prefix")
+            .expect("in a store");
+        for file in &merged.outputs {
+            let file = crate::object_child(&data, &file.name);
+            self.bucket.head(&file).await.expect("the merged file");
+        }
+    }
+
+    /// Every instance, and one that opens the location now, serve the oracle.
+    async fn assert_rows(&self) {
+        assert_eq!(
+            self.writer.rows(self.name).await,
+            self.expected,
+            "the writer"
+        );
+        assert_eq!(
+            self.others[0].rows(self.name).await,
+            self.expected,
+            "a replica"
+        );
+        let deadline = Instant::now() + DEFAULT_VIEW_LAG * 10;
+        loop {
+            let rows = self.others[1].rows(self.name).await;
+            if rows == self.expected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a late replica: {rows:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ctx = SessionContext::new();
+        let catalog = open_catalog(&self.bucket, Access::Replica).await;
+        let opened = builder(&self.bucket, &self.data_url, &catalog, &ctx)
+            .with_partition_key(self.key.clone())
+            .open(self.name)
+            .await
+            .expect("open the location again");
+        let opened = Instance::new(self.name, ctx, opened);
+        assert_eq!(
+            opened.rows(self.name).await,
+            self.expected,
+            "a new instance"
+        );
+    }
+}
+
+fn input_names(merge: &HandedOutMerge) -> BTreeSet<String> {
+    merge
+        .inputs
+        .iter()
+        .flat_map(|input| &input.files)
+        .map(|file| file.name.clone())
+        .collect()
+}
+
+fn output_names(merged: &MergedSnapshot) -> BTreeSet<String> {
+    merged
+        .outputs
+        .iter()
+        .map(|file| file.name.clone())
+        .collect()
+}
+
+fn keyless_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]))
+}
+
+/// Small files of a table without a primary key are merged by an instance that
+/// does not write it, while the writer runs no pass. The merged files keep the
+/// place their rows had in the table's order, and a second return commits
+/// nothing again.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_instance_merges_the_small_files_of_a_table_without_a_key() {
+    let mut trio = Trio::with_batches("handed_out_small_files", 8).await;
+    let before = trio.files().await;
+    assert_eq!(before.len(), 8, "one file a batch");
+    let merge = trio
+        .hand_out_four()
+        .await
+        .expect("a merge of small files is due");
+    let inputs = input_names(&merge);
+    assert!(inputs.len() >= 2 && inputs.is_subset(&before), "{inputs:?}");
+    let sequences = trio.sequences(&inputs).await;
+    let merged = trio.merge(0, &merge).await;
+    trio.append().await;
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+    let after = trio.files().await;
+    assert!(after.is_disjoint(&inputs), "{after:?}");
+    assert_eq!(
+        after.len(),
+        before.len() + 1 - inputs.len() + merged.outputs.len()
+    );
+    assert_eq!(trio.sequences(&output_names(&merged)).await, sequences);
+    trio.assert_rows().await;
+    // The first return's record is gone: the dataset itself shows the commit.
+    assert_eq!(
+        trio.commit(&merged).await,
+        MergeCommitOutcome::AlreadyCommitted
+    );
+    assert_eq!(trio.files().await, after);
+    trio.assert_rows().await;
+    assert_eq!(trio.outcomes(), [CompactionOutcome::Committed]);
+}
+
+/// Instances that ask together and the writer merge different files at the same
+/// time, and what the others return commits while the writer still merges.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writer_and_two_instances_merge_different_files_at_once() {
+    let trio = Trio::with_batches("small_files_shared", 16).await;
+    let (first, second) = tokio::join!(trio.hand_out_four(), trio.hand_out_four());
+    let first = first.expect("a merge for the first instance");
+    let second = second.expect("a merge for the second instance");
+    assert!(input_names(&first).is_disjoint(&input_names(&second)));
+    let merged = [trio.merge(0, &first).await, trio.merge(1, &second).await];
+    let table = &trio.writer.table;
+    let returned = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    *table.test_subset_rewrite_pre_scan_hook.lock() = Some(Box::new({
+        let table = Arc::clone(table);
+        let returned = Arc::clone(&returned);
+        let merged = merged.clone();
+        move || {
+            Box::pin(async move {
+                for merged in &merged {
+                    let outcome = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        table.commit_handed_out_merge(merged),
+                    )
+                    .await
+                    .map(|outcome| outcome.expect("a definite outcome"));
+                    returned.lock().push(outcome.ok());
+                }
+            })
+        }
+    }));
+    let before = trio.files().await;
+    assert!(
+        table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the writer's share")
+    );
+    assert_eq!(
+        *returned.lock(),
+        [
+            Some(MergeCommitOutcome::Committed),
+            Some(MergeCommitOutcome::Committed)
+        ],
+        "a return does not wait for the writer's merge"
+    );
+    let after = trio.files().await;
+    let replaced: BTreeSet<String> = before.difference(&after).cloned().collect();
+    let theirs: BTreeSet<String> = &input_names(&first) | &input_names(&second);
+    assert!(theirs.is_subset(&replaced));
+    assert!(
+        replaced.len() >= theirs.len() + 2,
+        "the writer merged others"
+    );
+    assert!(
+        table
+            .handed_out_merges
+            .lock()
+            .small_files
+            .held
+            .lock()
+            .is_empty()
+    );
+    trio.assert_rows().await;
+    assert_eq!(trio.outcomes(), [CompactionOutcome::Committed; 3]);
+}
+
+/// A delete the instance reads with the files is applied; the merged files do
+/// not hold its rows, and its vectors go with the inputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_before_the_read_is_applied_by_the_merge() {
+    for (name, instance) in [
+        ("small_files_deleted_before", 0),
+        ("small_files_deleted_before_late", 1),
+    ] {
+        let mut trio = Trio::with_batches(name, 8).await;
+        // Its queries read this version for a while yet.
+        trio.others[instance].rows(name).await;
+        let merge = trio.hand_out().await.expect("a merge is due");
+        trio.delete_one_row_of(&merge).await;
+        let merged = trio.merge(instance, &merge).await;
+        assert_eq!(merged.rows_deleted, 1);
+        trio.assert_rows().await;
+        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+        trio.assert_rows().await;
+        let table = &trio.writer.table;
+        assert!(
+            table
+                .catalog()
+                .get_table_delete_files(table.table_id())
+                .await
+                .expect("read the deletes")
+                .is_empty()
+        );
+    }
+}
+
+/// A delete of a merged file's row after the instance read it drops the merge:
+/// the deleted row must not come back. The files are merged by a later pick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_after_the_read_drops_the_merge() {
+    for (name, whole_file) in [
+        ("small_files_deleted_after", false),
+        ("small_files_file_deleted_after", true),
+    ] {
+        let mut trio = Trio::with_batches(name, 8).await;
+        let merge = trio.hand_out().await.expect("a merge is due");
+        let merged = trio.merge(0, &merge).await;
+        if whole_file {
+            trio.delete_file_of(&merge).await;
+        } else {
+            trio.delete_one_row_of(&merge).await;
+        }
+        let before = trio.files().await;
+        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Overtaken);
+        assert_eq!(trio.files().await, before);
+        trio.assert_stored(&merged).await;
+        trio.assert_rows().await;
+        let again = trio.hand_out().await.expect("a merge is due again");
+        let merged = trio.merge(1, &again).await;
+        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+        trio.assert_rows().await;
+    }
+}
+
+/// Another change took an input: an overwrite of the table, or a rewrite of all
+/// its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_whose_input_is_gone_is_dropped() {
+    for (name, overwrite) in [
+        ("small_files_overwritten", true),
+        ("small_files_rewritten", false),
+    ] {
+        let mut trio = Trio::with_batches(name, 8).await;
+        let merge = trio.hand_out().await.expect("a merge is due");
+        let merged = trio.merge(0, &merge).await;
+        if overwrite {
+            trio.writer
+                .run(&format!("INSERT OVERWRITE {name} VALUES (1, 7), (2, 7)"))
+                .await;
+            trio.expected = vec![(1, 7), (2, 7)];
+        } else {
+            // The claim ran out, and the writer merged the inputs.
+            trio.expire_claims();
+            while !trio.files().await.is_disjoint(&input_names(&merge)) {
+                assert!(
+                    trio.writer
+                        .table
+                        .compact_current_snapshot_small_files()
+                        .await
+                        .expect("the writer merges what came back")
+                );
+            }
+        }
+        let before = trio.files().await;
+        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Overtaken);
+        assert_eq!(trio.files().await, before);
+        trio.assert_stored(&merged).await;
+        trio.assert_rows().await;
+    }
+}
+
+/// The files another instance merged are recorded as those the writer merges
+/// itself: the same rows, sequences, partition values and statistics, in the
+/// table's sort order.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_files_another_instance_merged_are_recorded_as_the_writers_own() {
+    let by_parity = || {
+        vec![PartitionKeyField {
+            name: "parity".to_string(),
+            expression: "id % 2".to_string(),
+            expr: datafusion::prelude::col("id") % datafusion::prelude::lit(2_i64),
+        }]
+    };
+    for (theirs, own, key, sorted) in [
+        ("small_files_theirs", "small_files_own", vec![], vec![]),
+        (
+            "small_files_theirs_by_key",
+            "small_files_own_by_key",
+            by_parity(),
+            vec![],
+        ),
+        (
+            "small_files_theirs_sorted",
+            "small_files_own_sorted",
+            vec![],
+            vec!["v".to_string()],
+        ),
+    ] {
+        let theirs = Trio::laid_out(theirs, 4, key.clone(), sorted.clone()).await;
+        let own = Trio::laid_out(own, 4, key.clone(), sorted.clone()).await;
+        assert_eq!(theirs.records().await, own.records().await);
+        let unmerged = own.files().await.len();
+        let merge = theirs.hand_out().await.expect("a merge is due");
+        let merged = theirs.merge(1, &merge).await;
+        assert_eq!(theirs.commit(&merged).await, MergeCommitOutcome::Committed);
+        assert!(
+            own.writer
+                .table
+                .compact_current_snapshot_small_files()
+                .await
+                .expect("the writer's pass")
+        );
+        assert!(own.files().await.len() < unmerged);
+        assert_eq!(theirs.records().await, own.records().await);
+        theirs.assert_rows().await;
+        let tagged = merged
+            .outputs
+            .iter()
+            .all(|file| file.partition_values.is_some());
+        assert_eq!(tagged, !key.is_empty());
+        if !sorted.is_empty() {
+            assert_eq!(merged.outputs.len(), 1);
+            let stored = theirs.writer.stored_values(theirs.name).await;
+            assert_eq!(stored.len(), 40);
+            assert!(stored.is_sorted(), "{stored:?}");
+        }
+    }
+}
+
+/// Writers are held from the check of the deletes on a merge's inputs until its
+/// record is written: a delete that comes while the record is being written waits
+/// for it, and then deletes the row from the merged file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_while_the_merge_is_recorded_waits_for_it() {
+    let mut trio = Trio::with_batches("small_files_deleted_during", 8).await;
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let id = trio.first_id_of(&merge).await;
+    let merged = trio.merge(0, &merge).await;
+    let faults = Arc::clone(&trio.faults);
+    *trio.writer.table.test_in_place_before_buffer_hook.lock() = Some(Box::new({
+        let faults = Arc::clone(&faults);
+        move || {
+            Box::pin(async move {
+                faults.arm(
+                    Op::Cas,
+                    |path| path.filename() == Some("head"),
+                    Fault::Stall,
+                );
+            })
+        }
+    }));
+    let commit = tokio::spawn({
+        let table = Arc::clone(&trio.writer.table);
+        async move { table.commit_handed_out_merge(&merged).await }
+    });
+    let record = tokio::time::timeout(Duration::from_secs(30), faults.wait_held(None))
+        .await
+        .expect("the record is being written");
+    let table = &trio.writer.table;
+    assert!(
+        table.write_lock_arc().try_lock_owned().is_err()
+            && table.visibility_lock_arc().try_lock_owned().is_err(),
+        "no write starts before the record is written"
+    );
+    let delete = tokio::spawn({
+        let ctx = trio.writer.ctx.clone();
+        let sql = format!("DELETE FROM {} WHERE id = {id}", trio.name);
+        async move { ctx.sql(&sql).await.expect("plan").collect().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!delete.is_finished(), "the commit holds writes off");
+    faults.deliver(record).await.expect("the record lands");
+    faults.respond(record).expect("the write is answered");
+    let committed = commit.await.expect("join").expect("a definite outcome");
+    assert_eq!(committed, MergeCommitOutcome::Committed);
+    delete.await.expect("join").expect("delete");
+    trio.expected.retain(|(deleted, _)| *deleted != id);
+    trio.assert_rows().await;
+}
+
+/// An instance that stops being the writer while a commit waits for its writers
+/// commits nothing, and leaves the files to whoever writes the dataset next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_waited_for_writers_checks_again_who_writes() {
+    let trio = Trio::with_batches("small_files_writer_left", 8).await;
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let merged = trio.merge(0, &merge).await;
+    let before = trio.files().await;
+    let table = Arc::clone(&trio.writer.table);
+    let writers = table.write_lock_arc();
+    let write = Arc::clone(&writers).lock_owned().await;
+    let idle = Arc::strong_count(&writers);
+    let commit = tokio::spawn({
+        let table = Arc::clone(&table);
+        let merged = merged.clone();
+        async move { table.commit_handed_out_merge(&merged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while Arc::strong_count(&writers) == idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the commit waits for the writers");
+    assert!(table.table_writes.suspend(), "the gate was open");
+    drop(write);
+    let outcome = commit.await.expect("join").expect("a definite outcome");
+    assert_eq!(outcome, MergeCommitOutcome::NotWriter);
+    assert_eq!(trio.files().await, before);
+    trio.assert_stored(&merged).await;
+}
+
+/// A file a write put in the current snapshot, whose commit is still to come, is
+/// handed to no instance, and does not keep the committed files from one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_no_commit_names_is_not_handed_out() {
+    let trio = Trio::with_batches("small_files_uncommitted", 8).await;
+    let table = &trio.writer.table;
+    let current = table.get_current_snapshot_id();
+    let written = "01b0000000000000000000000000000d_00000.vortex";
+    table
+        .uncommitted_files()
+        .note(&current, written, 8, WrittenFileRecord::default());
+    let listed = table
+        .list_snapshot_files_with_sizes(&current)
+        .await
+        .expect("list the files");
+    assert!(listed.iter().any(|(name, _)| name == written));
+    let merge = trio.hand_out().await.expect("the committed files are due");
+    assert_eq!(input_names(&merge), trio.files().await);
+    let merged = trio.merge(0, &merge).await;
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+    table.uncommitted_files().forget(&current);
+    trio.assert_rows().await;
+}
+
+/// An overwrite between the hand-out and the read leaves nothing to merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_files_overwritten_before_the_read_are_not_merged() {
+    for (name, instance) in [
+        ("small_files_overwritten_before", 0),
+        ("small_files_overwritten_before_late", 1),
+    ] {
+        let mut trio = Trio::with_batches(name, 8).await;
+        trio.others[instance].rows(name).await;
+        let merge = trio.hand_out().await.expect("a merge is due");
+        trio.writer
+            .run(&format!("INSERT OVERWRITE {name} VALUES (1, 7), (2, 7)"))
+            .await;
+        trio.expected = vec![(1, 7), (2, 7)];
+        let merged = trio.merge(instance, &merge).await;
+        assert_eq!(merged.outputs.len(), 0);
+        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Overtaken);
+        trio.assert_rows().await;
+        assert_eq!(
+            trio.outcomes(),
+            [CompactionOutcome::AbortedConcurrentChange]
+        );
+    }
+}
+
+/// An expiry that takes a whole file of a merge, before the instance reads it or
+/// after, is another change that overtook it, not a fault of the instance: a fault
+/// has it pause. The files left are due again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_that_lost_a_file_to_an_expiry_is_overtaken() {
+    for (name, before_the_read) in [
+        ("small_files_expired_before", true),
+        ("small_files_expired_after", false),
+    ] {
+        let mut trio = Trio::with_batches(name, 6).await;
+        let merge = trio.hand_out().await.expect("a merge is due");
+        let lost = &merge.inputs[0].files[0].name;
+        let merged = if before_the_read {
+            trio.delete_file_of(&merge).await;
+            trio.merge(1, &merge).await
+        } else {
+            let merged = trio.merge(1, &merge).await;
+            trio.delete_file_of(&merge).await;
+            merged
+        };
+        assert!(!trio.files().await.contains(lost), "the whole file left");
+        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Overtaken);
+        trio.assert_rows().await;
+        let again = trio.hand_out().await.expect("the others are due again");
+        let left: BTreeSet<String> = input_names(&merge)
+            .into_iter()
+            .filter(|name| name != lost)
+            .collect();
+        assert!(!input_names(&again).is_disjoint(&left));
+        let merged = trio.merge(0, &again).await;
+        assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+        trio.assert_rows().await;
+    }
+}
+
+/// The claim on files of which one left ends with the next pick, before its time:
+/// the instance that took them may be gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_claim_on_a_merge_that_lost_a_file_ends() {
+    let mut trio = Trio::with_batches("small_files_claim_ends", 5).await;
+    let merge = trio.hand_out_four().await.expect("a merge is due");
+    assert_eq!(input_names(&merge).len(), 4);
+    assert!(trio.hand_out().await.is_none(), "one file is left");
+    trio.delete_file_of(&merge).await;
+    let again = trio.hand_out().await.expect("four files are free");
+    assert_eq!(input_names(&again), trio.files().await);
+}
+
+/// An instance that does not say it merges current files, as one on an earlier
+/// version, is handed none, and does not count as one that merges them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_that_cannot_merge_small_files_is_handed_none() {
+    let trio = Trio::with_batches("small_files_unknown", 8).await;
+    let table = &trio.writer.table;
+    let merge = table.hand_out_merge(None, true, false).await;
+    assert!(merge.expect("ask").is_none());
+    assert!(!table.other_instances_merge_small_files());
+    assert!(trio.hand_out().await.is_some());
+    assert!(table.other_instances_merge_small_files());
+}
+
+/// An instance gets no more bytes than it says it can read, and nothing when no
+/// two files fit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_file_merge_fits_what_the_instance_can_read() {
+    let trio = Trio::with_batches("small_files_room", 8).await;
+    let table = &trio.writer.table;
+    let sizes = |merge: &HandedOutMerge| -> Vec<u64> {
+        merge.inputs[0].files.iter().map(|file| file.size).collect()
+    };
+    let largest = table
+        .list_snapshot_files_with_sizes(&table.get_current_snapshot_id())
+        .await
+        .expect("list the files")
+        .into_iter()
+        .map(|(_, size)| size)
+        .max()
+        .expect("files");
+    let ask = |max_bytes| table.hand_out_merge(Some(max_bytes), true, true);
+    assert!(ask(largest).await.expect("ask").is_none(), "one file");
+    let room = largest * 2;
+    let two = ask(room).await.expect("ask").expect("two files fit");
+    assert_eq!(sizes(&two).len(), 2);
+    assert!(two.input_bytes() <= room);
+    let rest = trio.hand_out().await.expect("more are due");
+    assert!(sizes(&rest).len() > 2);
+    assert!(input_names(&rest).is_disjoint(&input_names(&two)));
+}
+
+/// What an instance took and did not return in time goes to the writer without
+/// another write, and to no other instance. Until the writer merged it, a late
+/// return still commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_writer_takes_back_small_files_that_were_not_returned_in_time() {
+    let trio = Trio::with_batches("small_files_expired", 4).await;
+    let table = &trio.writer.table;
+    let merge = trio.hand_out().await.expect("a merge is due");
+    assert_eq!(
+        input_names(&merge),
+        trio.files().await,
+        "it took every file"
+    );
+    assert!(
+        !table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("a pass"),
+        "the writer leaves held files alone"
+    );
+    let merged = trio.merge(0, &merge).await;
+    trio.expire_claims();
+    assert!(
+        table.other_instances_merge_small_files(),
+        "one asked lately"
+    );
+    assert!(trio.hand_out().await.is_none(), "they are the writer's");
+    let hook_ran = Arc::new(parking_lot::Mutex::new(None));
+    *table.test_subset_rewrite_pre_scan_hook.lock() = Some(Box::new({
+        let table = Arc::clone(table);
+        let hook_ran = Arc::clone(&hook_ran);
+        let merged = merged.clone();
+        move || {
+            Box::pin(async move {
+                let late = table.commit_handed_out_merge(&merged).await;
+                *hook_ran.lock() = Some(late.expect("a definite outcome"));
+            })
+        }
+    }));
+    assert!(
+        !table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the writer merges what came back"),
+        "the late return came first"
+    );
+    assert_eq!(*hook_ran.lock(), Some(MergeCommitOutcome::Committed));
+    trio.assert_rows().await;
+    assert_eq!(
+        trio.outcomes(),
+        [
+            CompactionOutcome::Expired,
+            CompactionOutcome::Committed,
+            CompactionOutcome::AbortedConcurrentChange,
+        ]
+    );
+}
+
+/// The first instance can ask while the writer's own pass, which nobody else
+/// merged beside when it began, has listed the files. Files committed since are
+/// not in that listing, and the claim on them holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_listed_the_files_earlier_leaves_a_newer_claim_alone() {
+    let mut trio = Trio::with_batches("small_files_older_listing", 4).await;
+    let listed = trio.files().await;
+    let mut staged = Vec::new();
+    for _ in 0..4 {
+        staged.push(trio.stage().await);
+    }
+    let table = Arc::clone(&trio.writer.table);
+    let taken = Arc::new(parking_lot::Mutex::new(None));
+    *table.test_after_small_file_list_hook.lock() = Some(Box::new({
+        let table = Arc::clone(&table);
+        let taken = Arc::clone(&taken);
+        move || {
+            Box::pin(async move {
+                for batch in staged {
+                    table
+                        .commit_staged_files(batch)
+                        .await
+                        .expect("commit a batch");
+                }
+                *taken.lock() = table
+                    .hand_out_merge(None, true, true)
+                    .await
+                    .expect("hand out");
+            })
+        }
+    }));
+    table
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the writer's pass");
+    let merge = taken.lock().take().expect("a merge is due");
+    let inputs = input_names(&merge);
+    assert!(!inputs.is_subset(&listed), "it reads files committed since");
+    assert!(
+        table.handed_out_merges.lock().assigned[&merge.id]
+            .claim
+            .is_some(),
+        "its files are still held"
+    );
+    let merged = trio.merge(0, &merge).await;
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+    trio.assert_rows().await;
+}
+
+/// The change that adds a column to `table`.
+fn one_more_column(table: &CayenneTableProvider) -> arrow_tools::schema_evolution::WideningPlan {
+    let mut fields: Vec<Field> = keyless_schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.push(Field::new("added", DataType::Int64, true));
+    let change = arrow_tools::schema_evolution::classify(
+        &table.table_schema(),
+        &Schema::new(fields),
+        &arrow_tools::schema_evolution::EvolutionContext {
+            constraint_columns: &[],
+        },
+    );
+    let arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) = change else {
+        panic!("a column more widens the schema");
+    };
+    plan
+}
+
+/// Returns a merge across a change of the dataset's schema that came after the
+/// instance merged the files, or before.
+async fn a_schema_change_overtakes_a_merge(name: &'static str, merged_before: bool) {
+    let trio = Trio::with_batches(name, 4).await;
+    let table = &trio.writer.table;
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let before = if merged_before {
+        Some(trio.merge(0, &merge).await)
+    } else {
+        None
+    };
+    table
+        .evolve_schema_live(&one_more_column(table))
+        .await
+        .expect("add a column to the live table");
+    let merged = match before {
+        Some(merged) => merged,
+        None => trio.merge(0, &merge).await,
+    };
+    assert_eq!(
+        merged.outputs.is_empty(),
+        !merged_before,
+        "an instance that read the new schema merges nothing"
+    );
+    let files = trio.files().await;
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Overtaken);
+    assert_eq!(trio.files().await, files);
+    assert!(
+        trio.hand_out().await.is_some(),
+        "its files can be handed out again"
+    );
+    trio.assert_rows().await;
+}
+
+/// A change of the dataset's schema overtakes a merge that read the files before
+/// it: the merge did not fail, and its files are free for the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_change_after_the_read_overtakes_the_merge() {
+    a_schema_change_overtakes_a_merge("small_files_schema_after", true).await;
+}
+
+/// Likewise when the instance would read them after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_change_before_the_read_overtakes_the_merge() {
+    a_schema_change_overtakes_a_merge("small_files_schema_before", false).await;
+}
+
+/// A schema change that lands while a returned merge waits for the writers leaves
+/// the dataset as one that lands after its commit: with the merged files, which
+/// hold the rows of those they replaced under the schema they had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_change_while_the_commit_waits_loses_no_row() {
+    let trio = Trio::with_batches("small_files_schema_during", 4).await;
+    let table = Arc::clone(&trio.writer.table);
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let merged = trio.merge(0, &merge).await;
+    // The change stops with the writers held, before the new schema is live.
+    let statistics = table.table_statistics_persistence_lock.lock().await;
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    *table.test_schema_statistics_lock_probe.lock() =
+        Some((entered, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    let change = tokio::spawn({
+        let table = Arc::clone(&table);
+        let plan = one_more_column(&table);
+        async move { table.evolve_schema_live(&plan).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached)
+        .await
+        .expect("the change reaches its catalog update")
+        .expect("the change reports its arrival");
+    let writers = table.write_lock_arc();
+    let held = Arc::strong_count(&writers);
+    let commit = tokio::spawn({
+        let table = Arc::clone(&table);
+        let merged = merged.clone();
+        async move { table.commit_handed_out_merge(&merged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while Arc::strong_count(&writers) == held {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the commit waits for the writers");
+    drop(statistics);
+    change.await.expect("join").expect("add a column");
+    let outcome = commit.await.expect("join").expect("a definite outcome");
+    assert_eq!(outcome, MergeCommitOutcome::Committed);
+    assert_eq!(trio.files().await, output_names(&merged));
+    trio.assert_rows().await;
+    let without_a_value = format!("{} WHERE added IS NULL", trio.name);
+    for instance in [&trio.writer, &trio.others[0]] {
+        assert_eq!(instance.rows(&without_a_value).await, trio.expected);
+    }
+}
+
+/// A merge that is not the one handed out, or whose files or rows are not what
+/// it declares, does not commit, and its files go to the writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_files_that_do_not_match_what_was_handed_out_are_refused() {
+    let mut trio = Trio::with_batches("small_files_invalid", 8).await;
+    let merge = trio.hand_out_four().await.expect("a merge is due");
+    trio.delete_one_row_of(&merge).await;
+    let merged = trio.merge(0, &merge).await;
+    let before = trio.files().await;
+    let table = &trio.writer.table;
+    let picked = table.handed_out_merges.lock().assigned[&merged.id]
+        .files
+        .clone();
+    let files = merged.current_files.clone().expect("files");
+    let changed = |change: &dyn Fn(&mut MergedSnapshot)| {
+        let mut merged = merged.clone();
+        change(&mut merged);
+        merged
+    };
+    let (other, other_size) = table
+        .list_snapshot_files_with_sizes(&table.get_current_snapshot_id())
+        .await
+        .expect("list the files")
+        .into_iter()
+        .find(|(name, _)| !files.names.contains(name))
+        .expect("a file it did not merge");
+    let not_handed_out = "it is not the merge that was handed out";
+    let cases = [
+        (
+            changed(&|merged| {
+                merged
+                    .current_files
+                    .as_mut()
+                    .expect("files")
+                    .names
+                    .pop()
+                    .expect("a name");
+            }),
+            not_handed_out,
+        ),
+        (
+            changed(&|merged| merged.input_ids = vec!["another".to_string()]),
+            not_handed_out,
+        ),
+        (
+            changed(&|merged| merged.current_files = None),
+            not_handed_out,
+        ),
+        (
+            changed(&|merged| {
+                merged.rows_deleted = 0;
+                let files = merged.current_files.as_mut().expect("files");
+                files.applied_deletes.clear();
+            }),
+            "and its files hold",
+        ),
+        (
+            changed(&|merged| merged.rows_deleted = 0),
+            "and its files hold",
+        ),
+        (changed(&|merged| merged.rows_written += 1), "and it wrote"),
+        (
+            changed(&|merged| merged.outputs.push(merged.outputs[0].clone())),
+            "one of its files twice",
+        ),
+        (
+            changed(&|merged| merged.outputs[0].size += 1),
+            "bytes in storage",
+        ),
+        (
+            changed(&|merged| {
+                merged.outputs[0].name.clone_from(&other);
+                merged.outputs[0].size = other_size;
+            }),
+            "the dataset already reads its file",
+        ),
+    ];
+    for (case, reason) in &cases {
+        let outcome = trio.commit(case).await;
+        assert!(refused(&outcome).contains(reason), "{outcome:?}, {reason}");
+        let mut handed_out = table.handed_out_merges.lock();
+        assert!(handed_out.small_files.held.lock().is_empty());
+        assert!(
+            files
+                .names
+                .iter()
+                .all(|name| handed_out.writers.files.contains(name))
+        );
+        handed_out.assigned.insert(
+            merged.id.clone(),
+            Assigned {
+                claim: None,
+                input_ids: merged.input_ids.clone(),
+                cutoff: merged.cutoff,
+                bake_prefix: None,
+                files: picked.clone(),
+                expires_at: Instant::now(),
+                counted: true,
+                committing: false,
+            },
+        );
+    }
+    assert_eq!(trio.files().await, before, "nothing was committed");
+    trio.assert_rows().await;
+    assert_eq!(
+        trio.commit(&merged).await,
+        MergeCommitOutcome::Committed,
+        "the merge itself is valid"
+    );
+    trio.assert_rows().await;
+}
+
+/// A new writer has no record of a merge its predecessor handed out: it does not
+/// commit it. It hands the files out again, and the late return leaves that
+/// merge alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_writer_does_not_commit_its_predecessors_merge() {
+    let mut trio = Trio::with_batches("small_files_new_writer", 8).await;
+    let merge = trio.hand_out().await.expect("a merge is due");
+    let merged = trio.merge(0, &merge).await;
+    let ctx = SessionContext::new();
+    let catalog = open_catalog(&trio.bucket, Access::Writer).await;
+    let table = builder(&trio.bucket, &trio.data_url, &catalog, &ctx)
+        .open(trio.name)
+        .await
+        .expect("open the new writer's table");
+    let new = Instance::new(trio.name, ctx, table);
+    let old = std::mem::replace(&mut trio.writer, new);
+    let before = trio.files().await;
+    let again = trio.hand_out().await.expect("the files are due again");
+    assert_eq!(input_names(&again), input_names(&merge));
+    let error = trio
+        .writer
+        .table
+        .commit_handed_out_merge(&merged)
+        .await
+        .expect_err("no definite answer")
+        .to_string();
+    assert!(error.contains("has no record of it"), "{error}");
+    let fenced = old.table.commit_handed_out_merge(&merged).await;
+    assert!(
+        !matches!(fenced, Ok(MergeCommitOutcome::Committed)),
+        "the old writer cannot commit: {fenced:?}"
+    );
+    assert_eq!(trio.files().await, before);
+    trio.assert_rows().await;
+    let merged = trio.merge(1, &again).await;
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+    trio.assert_rows().await;
+}
+
+/// While no instance asks for merges, the writer's small-file pass holds the
+/// compaction lock alone from before it reads its files until it has committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_with_nobody_asking_holds_the_compaction_lock_alone() {
+    let trio = Trio::with_batches("small_files_nobody_asks", 8).await;
+    let table = &trio.writer.table;
+    let before = trio.files().await;
+    let held = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let note = |at: &'static str| -> super::super::TestPostCaptureHook {
+        let table = Arc::clone(table);
+        let held = Arc::clone(&held);
+        Box::new(move || {
+            Box::pin(async move {
+                let alone = table.compaction_lock.lock.try_read().is_err();
+                held.lock().push((at, alone));
+            })
+        })
+    };
+    *table.test_subset_rewrite_pre_scan_hook.lock() = Some(note("before the read"));
+    *table.test_pre_rewrite_commit_hook.lock() = Some(note("after the encode"));
+    *table.test_in_place_committed_hook.lock() = Some(note("after the commit"));
+    assert!(
+        table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the writer's pass")
+    );
+    assert_eq!(
+        *held.lock(),
+        [
+            ("before the read", true),
+            ("after the encode", true),
+            ("after the commit", true)
+        ]
+    );
+    assert!(trio.files().await.len() < before.len());
+    trio.assert_rows().await;
 }

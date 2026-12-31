@@ -2765,8 +2765,9 @@ Model: `remote-maintenance`, `remote-maintenance-prepare`, `remote-maintenance-m
 
 ### Merges the writer hands out
 
-A merge of protected snapshots runs on any instance that shares the location,
-and the writer commits it. The writer keeps the one place that commits, so a
+A merge of protected snapshots, or of the small files of a table without a
+primary key, runs on any instance that shares the location, and the writer
+commits it. The writer keeps the one place that commits, so a
 merge needs no lease and no CAS of its own, and never makes an ingest commit
 lose the head: its swap rides in the writer's next record.
 
@@ -2774,8 +2775,10 @@ lose the head: its swap rides in the writer's next record.
    (`TakeMerge` on the internal `PublisherService`), and runs up to four at a
    time, one for each six of its cores and at least one. An ask says how many
    bytes of files the instance can merge now, so that its merges together stay
-   within the budget of one compaction pass, and whether it can bake, so that it
-   runs one handed-out bake at a time. It asks again after each merge that commits.
+   within the budget of one compaction pass, whether it can bake, so that it
+   runs one handed-out bake at a time, and whether it merges
+   [small files](#small-files-of-a-table-without-a-primary-key). It asks again
+   after each merge that commits.
 2. **Hand out.** The writer chooses inputs as for a merge of its own, or for its
    own [bake](#the-bake-on-another-instance) when one is due, claims
    them in memory, commits what it holds buffered, and then answers with the
@@ -2840,11 +2843,44 @@ how long the writer waits, as after an ask that timed out.
 Returned merges have places of their own in the writer's queue of commits, so
 merges that wait for storage never keep a staged batch waiting.
 
-Only the merges of protected snapshots of tables that delete by key are handed
-out, the bake included. Merges of the current snapshot's small files, and tables
-with a lookup or full-text index, stay on the writer.
+#### Small files of a table without a primary key
 
-Model: `compaction-handout-protected`, `compaction-handout-protected-reached`, `compaction-handout-protected-no-input-guard`, `compaction-handout-protected-checks-committed`, `compaction-handout-protected-cutoff-ignores-memory`, `compaction-handout-protected-cutoff-at-landing`, `compaction-handout-protected-hands-out-above-cutoff`, `compaction-handout-protected-reads-older-head`; the holds, the sweep and lost answers: `compaction-handout-keyed`, `compaction-handout-sweep-ignores-hold`, `compaction-handout-holds-retired-output`, `compaction-handout-delete-on-refusal`.
+Such a table has no protected snapshots: its appends add files to the current
+snapshot, and its deletes name a file and its rows. The writer hands out merges
+of those files by the same steps, with these differences:
+
+- The writer picks as for a merge of its own and holds the names of the picked
+  files, in memory. Merges that run at the same time, its own included, read
+  different files.
+- The replica applies the position deletes that the head it read holds on the
+  files, and returns with the outputs how many rows of each file they hid.
+- The swap is the record of the writer's own pass: one `ReplaceFiles` in the
+  current snapshot, which retires the inputs and the deletes the merge applied.
+  The outputs keep the inputs' sequence range. The writer commits it with writes
+  held off, not in a write's commit, because a delete that loses to a merge does
+  not plan again. With writes held off it checks that the deletes on the inputs
+  are the ones the merge applied, in memory and in the catalog, and it holds
+  writes off from that check until the record is written. A delete that came
+  after the replica read drops the merge.
+- A merge that lost an input or gained a delete, before the replica read or
+  after, is answered as overtaken by another change, never as refused, so that the
+  replica asks again at once. An expiry each hour would otherwise pause every
+  replica.
+- While other instances ask, the writer merges its own share the same way: it
+  holds the files, merges without the compaction lock, and takes the lock shared
+  for the commit. A pass that held the lock alone for its whole merge would keep
+  every returned merge waiting. While none asks, that pass runs.
+
+A table whose layout only a whole rewrite keeps (`cayenne_cluster_by`, inferred
+sort columns) or with a datalake tier merges its small files on the writer.
+
+An instance says in its ask whether it merges such files. One of a build that
+does not is handed none, and a writer of such a build ignores what the ask says
+and answers with none.
+
+Tables with a lookup or full-text index stay on the writer.
+
+Model: `compaction-handout-protected`, `compaction-handout-protected-reached`, `compaction-handout-protected-no-input-guard`, `compaction-handout-protected-checks-committed`, `compaction-handout-protected-cutoff-ignores-memory`, `compaction-handout-protected-cutoff-at-landing`, `compaction-handout-protected-hands-out-above-cutoff`, `compaction-handout-protected-reads-older-head`; small files, where the writer's own share is one more worker: `compaction-handout`, `compaction-handout-reached`, `compaction-handout-work`, `compaction-handout-no-input-guard`, `compaction-handout-no-applied-deletes-guard`; the holds, the sweep and lost answers: `compaction-handout-keyed`, `compaction-handout-sweep-ignores-hold`, `compaction-handout-holds-retired-output`, `compaction-handout-delete-on-refusal`.
 
 #### The bake on another instance
 

@@ -91,6 +91,9 @@ pub struct MergeRoom {
     /// `None` when nothing bounds the bytes it reads.
     pub max_bytes: Option<u64>,
     pub can_bake: bool,
+    /// Whether it merges small files of a dataset without a primary key, which an
+    /// instance on an earlier version does not.
+    pub current_files: bool,
 }
 
 /// What a merge takes of the [`MergeRoom`] of the instance that runs it.

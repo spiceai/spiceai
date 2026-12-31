@@ -69,6 +69,7 @@ pub(super) async fn hand_out(
     let room = MergeRoom {
         max_bytes: request.max_bytes,
         can_bake: request.can_bake,
+        current_files: request.current_files,
     };
     let choose = {
         let df = Arc::clone(df);
@@ -266,6 +267,7 @@ impl Running {
         (max_bytes != Some(0)).then_some(MergeRoom {
             max_bytes,
             can_bake: self.bakes == 0,
+            current_files: true,
         })
     }
 }
@@ -488,6 +490,7 @@ async fn take(df: &DataFusion, dataset: &str, room: MergeRoom) -> Result<Option<
         dataset: dataset.to_string(),
         max_bytes: room.max_bytes,
         can_bake: room.can_bake,
+        current_files: room.current_files,
     };
     match tokio::time::timeout(ASK_TIMEOUT, client.take_merge(request)).await {
         Ok(Ok(reply)) => Ok(reply.into_inner().merge),
@@ -649,6 +652,7 @@ mod tests {
             Some(MergeRoom {
                 max_bytes,
                 can_bake,
+                current_files: true,
             })
         };
         let left = |budget| running.lock().room(budget);
