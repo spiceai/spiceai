@@ -60,25 +60,6 @@ impl MetadataCatalog for Domain {
         self.group_flush(Some(table_id), Flush::Acknowledged).await
     }
 
-    async fn discard_same_record_scope(
-        &self,
-        table_id: &str,
-        scope: Arc<crate::catalog::ScopeChanges>,
-    ) -> CatalogResult<()> {
-        loop {
-            let mut inner = self.inner.take_for_flush().await;
-            if inner.in_flight.is_none() {
-                return inner.discard_same_record_scope(table_id, &scope);
-            }
-            let changed = Arc::clone(&inner.outcomes.changed);
-            let notified = changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            drop(inner);
-            notified.await;
-        }
-    }
-
     async fn commit_pending_for_joining(
         &self,
         table_id: &str,

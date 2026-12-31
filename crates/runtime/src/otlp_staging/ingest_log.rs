@@ -1301,6 +1301,7 @@ impl Committer {
                     deadline: RESEND_DEADLINE,
                     closed: Some(closed),
                     preserve_unknown: false,
+                    send_progress: None,
                     #[cfg(test)]
                     retry_observed: None,
                 },

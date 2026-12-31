@@ -183,16 +183,6 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self.for_table(table_id).commit_pending_for(table_id).await
     }
 
-    async fn discard_same_record_scope(
-        &self,
-        table_id: &str,
-        scope: Arc<crate::catalog::ScopeChanges>,
-    ) -> CatalogResult<()> {
-        self.for_table(table_id)
-            .discard_same_record_scope(table_id, scope)
-            .await
-    }
-
     async fn table_change_revision(&self, table_id: &str) -> Option<u64> {
         self.for_table(table_id)
             .table_change_revision(table_id)

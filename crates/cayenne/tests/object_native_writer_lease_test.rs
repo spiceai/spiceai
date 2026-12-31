@@ -433,6 +433,84 @@ async fn two_instances_starting_together_both_serve_the_dataset() {
     assert_eq!(b.count_and_sum().await, expected(1..=100));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deferred_ingest_log_feature_is_in_the_committed_head_after_reopen() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let first = Instance::start(&objects, "feature-writer", LEASE).await;
+    first.create().await;
+    let table_id = first
+        .catalog
+        .get_table(TABLE)
+        .await
+        .expect("table")
+        .table_id;
+    let key = format!("spice_sys_head_features/{TABLE}");
+
+    cayenne::catalog::with_deferred_commits(async {
+        first
+            .native
+            .set_head_feature(&key, object_store_occ::headlog::INGEST_LOG, true)
+            .await
+            .expect("stage the ingest-log head feature");
+        first
+            .catalog
+            .commit_pending_for(&table_id)
+            .await
+            .expect("commit the deferred feature change");
+    })
+    .await;
+    let listed = vec![object_store_occ::headlog::INGEST_LOG.to_string()];
+    assert_eq!(
+        first.native.head_features(&key).await.expect("writer head"),
+        listed,
+        "the writer publishes the recovery marker"
+    );
+
+    drop(first);
+    let reopened = Instance::start(&objects, "feature-writer", LEASE).await;
+    assert_eq!(
+        reopened
+            .native
+            .head_features(&key)
+            .await
+            .expect("recovered head"),
+        listed,
+        "a new instance sees the durable recovery marker"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_head_feature_does_not_block_later_commits() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let first = Instance::start(&objects, "feature-rejection", LEASE).await;
+    first.create().await;
+    let key = format!("spice_sys_head_features/{TABLE}");
+    let error = first
+        .native
+        .set_head_feature(&key, "bogus", true)
+        .await
+        .expect_err("an unknown head feature is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("not a feature the application sets"),
+        "the refusal explains the invalid feature: {error}"
+    );
+    first
+        .native
+        .set_sidecar_value(&key, Some(b"still-writable".to_vec()))
+        .await
+        .expect("the next unrelated change commits");
+    assert_eq!(
+        first
+            .native
+            .sidecar_value(&key)
+            .await
+            .expect("read the value"),
+        Some(b"still-writable".to_vec())
+    );
+}
+
 /// regression test: two instances starting together on a location no instance
 /// has written both find no metastore. B creates it, but A creates it first;
 /// B's create of the registry head is refused, and B opens the metastore A

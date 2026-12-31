@@ -446,6 +446,14 @@ impl Domain {
         if !matches!(inner.head, Head::Writer(_) | Head::Lent) {
             return Err(replica_error(&inner.dataset));
         }
+        if feature == object_store_occ::headlog::NEWEST_PAYLOAD
+            || !object_store_occ::headlog::KNOWN_FEATURES.contains(&feature)
+        {
+            return Err(invalid(format!(
+                "Failed to change dataset '{}' head feature '{feature}': not a feature the application sets",
+                inner.dataset
+            )));
+        }
         inner.head_features.retain(|(name, _)| *name != feature);
         inner.head_features.push((feature, listed));
         // A lent writer may be committing a head prepared before this was asked, so only a
@@ -1652,24 +1660,6 @@ impl Inner {
         // record could resolve its source otherwise on replay than here: only
         // a record that publishes first for its tables is carried.
         let tables = self.tables_of(&actions);
-        let changes_all_tables = actions.iter().any(|action| {
-            matches!(
-                action.kind,
-                Some(Kind::CreateTable(_) | Kind::DropTable(_) | Kind::Unconverted(_))
-            )
-        });
-        Self::ensure_exclusive_scope_mutation(
-            self.pending
-                .iter()
-                .filter(|buffer| changes_all_tables || !buffer.tables.is_disjoint(&tables)),
-            &self.dataset,
-        )?;
-        if self.immediate && crate::catalog::exclusive_write_scope().is_some() {
-            return Err(invalid(format!(
-                "Failed to commit dataset '{}': its catalog cannot defer an atomic write",
-                self.dataset
-            )));
-        }
         let carry = self
             .pending
             .iter()
@@ -3457,13 +3447,20 @@ impl Inner {
 
     /// Tell the writer which head features were asked to be listed or not
     /// ([`Domain::set_head_feature`]), before a commit is prepared with it.
-    pub(super) fn follow_head_features(&mut self) {
+    pub(super) fn follow_head_features(&mut self) -> CatalogResult<()> {
         if let Head::Writer(writer) = &mut self.head {
             for (feature, listed) in &self.head_features {
-                // Only features the log reads are asked for, so this cannot be refused.
-                let _ = writer.set_feature(feature, *listed);
+                writer.set_feature(feature, *listed).map_err(|error| {
+                    CatalogError::InvalidOperationNoSource {
+                        message: format!(
+                            "Failed to change dataset '{}' head feature '{feature}': {error}",
+                            self.dataset
+                        ),
+                    }
+                })?;
             }
         }
+        Ok(())
     }
 
     /// The head writer, which only the instance that writes the log has.

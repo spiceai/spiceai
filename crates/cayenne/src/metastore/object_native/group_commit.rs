@@ -271,11 +271,7 @@ impl Inner {
         if !self.pending.iter().any(|buffer| due_for(buffer, table)) {
             return Ok(None);
         }
-        Self::ensure_exclusive_scope_publication(
-            self.pending.iter().filter(|buffer| due_for(buffer, table)),
-            &self.dataset,
-        )?;
-        self.follow_head_features();
+        self.follow_head_features()?;
         let writer = match std::mem::replace(&mut self.head, Head::Lent) {
             Head::Writer(writer) => writer,
             other => {

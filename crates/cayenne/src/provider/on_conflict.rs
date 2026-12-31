@@ -846,6 +846,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     Some(self.table.publication_outcome_flag()),
                 );
             }
+            crate::provider::update_exec::hold_update_for_test("before_delete_commit").await;
             let commit = self
                 .table
                 .metadata_catalog()

@@ -198,6 +198,9 @@ impl ExecutionPlan for CayenneUpdateExec {
         let filters = self.filters.clone();
         let validator = self.validator.clone();
         let upsert_only = self.upsert_only;
+        let held_change_location = table.data_in_object_native_location() && !upsert_only;
+        let catalog = Arc::clone(table.catalog());
+        let table_id = table.table_id().to_owned();
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
             DataType::UInt64,
@@ -283,9 +286,14 @@ impl ExecutionPlan for CayenneUpdateExec {
                 .await
         };
         let stream = futures::stream::once(async move {
-            // A deferred scope's owner commits and publishes its writes. Keep
-            // the UPDATE inside that scope if its caller goes away.
-            if crate::catalog::commits_deferred() {
+            // A deferred scope's owner commits its writes. Only a catalog
+            // that can hold both legs in one change permits cancellation
+            // before handover; a data path alone does not establish that.
+            // Once handed over, the committed publish runs in its own task.
+            if crate::catalog::commits_deferred()
+                || (held_change_location
+                    && catalog.table_change_revision(&table_id).await.is_some())
+            {
                 update.await
             } else {
                 super::finish_when_dropped::run(update).await
@@ -305,6 +313,12 @@ async fn apply_update(
     upsert_only: bool,
     context: Arc<TaskContext>,
 ) -> Result<RecordBatch, DataFusionError> {
+    if table.held_rows().is_some() && !upsert_only && crate::catalog::commits_deferred() {
+        return Err(DataFusionError::Execution(format!(
+            "Failed to update dataset '{}' (cayenne): its acknowledged rows require one atomic commit, but the caller owns a deferred commit without an atomic publication scope",
+            table.table_name()
+        )));
+    }
     // On an upsert-on-key table the insert leg alone supersedes each matched
     // row in one change. Otherwise the statement is a delete leg and an insert
     // leg, which must commit as one change and become visible together. A
@@ -326,7 +340,15 @@ async fn apply_update(
             .await?
             {
                 HeldAttempt::Committed(matched) => return affected_rows(matched),
-                HeldAttempt::NotHeld => break,
+                HeldAttempt::NotHeld => {
+                    if table.held_rows().is_some() {
+                        return Err(DataFusionError::Execution(format!(
+                            "Failed to update dataset '{}' (cayenne): its acknowledged rows require one atomic commit, but the catalog cannot hold the replacement with the delete",
+                            table.table_name()
+                        )));
+                    }
+                    break;
+                }
                 HeldAttempt::Refused => {
                     // An attempt that kept an in-memory hold leaves the
                     // table's view unknown until it reloads: the statement
@@ -440,6 +462,10 @@ async fn apply_held_update(
     let (fences, after_commit) = (table.lock_delete_publish().await, after_commit);
     #[cfg(test)]
     attach_test_fence_release(table, &fences);
+    // The publisher outlives a cancelled caller. Admit it while this UPDATE is
+    // still admitted, before the held change can commit, so a replacement
+    // provider waits for publication even if the caller disconnects.
+    let publisher_permit = table.admit_write().map_err(DataFusionError::from)?;
     let committed = after_commit
         .commit_held(catalog.as_ref(), table.table_id(), base, &held)
         .await
@@ -463,21 +489,30 @@ async fn apply_held_update(
     let publish = CommittedPublish {
         table: table.clone_for_write(),
         fences,
+        permit: publisher_permit,
         done: false,
     };
     let publishing = tokio::spawn(async move {
         let mut publish = publish;
         publish
-            .table
-            .run_under_publish_fences(&publish.fences, after_commit.run())
+            .permit
+            .within(async {
+                hold_update_for_test("after_commit").await;
+                #[cfg(test)]
+                run_test_after_held_commit(&publish.table).await;
+                publish
+                    .table
+                    .run_under_publish_fences(&publish.fences, after_commit.run())
+                    .await;
+                #[cfg(test)]
+                if PANIC_AFTER_HELD_PUBLISH
+                    .lock()
+                    .remove(publish.table.table_name())
+                {
+                    panic!("a panic a test injected after a held UPDATE published");
+                }
+            })
             .await;
-        #[cfg(test)]
-        if PANIC_AFTER_HELD_PUBLISH
-            .lock()
-            .remove(publish.table.table_name())
-        {
-            panic!("a panic a test injected after a held UPDATE published");
-        }
         publish.done = true;
     });
     #[cfg(test)]
@@ -513,6 +548,7 @@ async fn apply_held_update(
 struct CommittedPublish {
     table: CayenneTableProvider,
     fences: super::table::DeletePublishFences,
+    permit: super::hand_over::WritePermit,
     done: bool,
 }
 
@@ -661,6 +697,21 @@ async fn run_test_before_held_commit(table: &CayenneTableProvider) {
             .filter(|work| !work.is_empty())
             .map(|work| work.remove(0))
     };
+    if let Some(work) = work {
+        work.await;
+    }
+}
+
+/// Work a test runs after the held change commits and before its publisher
+/// applies either leg to the live table.
+#[cfg(test)]
+pub(crate) static AFTER_HELD_COMMIT: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, futures::future::BoxFuture<'static, ()>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+async fn run_test_after_held_commit(table: &CayenneTableProvider) {
+    let work = AFTER_HELD_COMMIT.lock().remove(table.table_name());
     if let Some(work) = work {
         work.await;
     }
@@ -825,7 +876,14 @@ static TEST_UPDATE_PAUSE: LazyLock<Option<(String, Duration)>> = LazyLock::new(|
     }
     let value = std::env::var("SPICE_TEST_CAYENNE_UPDATE_PAUSE").ok()?;
     let (point, millis) = value.split_once(':')?;
-    if !matches!(point, "after_gate" | "after_delete") {
+    if !matches!(
+        point,
+        "after_gate"
+            | "before_delete_commit"
+            | "after_delete"
+            | "before_inline_commit"
+            | "after_commit"
+    ) {
         return None;
     }
     let millis = millis.parse::<u64>().ok()?;
@@ -837,7 +895,7 @@ static TEST_UPDATE_PAUSE: LazyLock<Option<(String, Duration)>> = LazyLock::new(|
 static TEST_UPDATE_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Pause one `UPDATE` phase when an engine scenario requests it.
-async fn hold_update_for_test(point: &str) {
+pub(crate) async fn hold_update_for_test(point: &str) {
     let Some((at, duration)) = TEST_UPDATE_PAUSE.as_ref() else {
         return;
     };

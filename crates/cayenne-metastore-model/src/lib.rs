@@ -2900,6 +2900,14 @@ pub fn runs() -> Vec<Run> {
             failure: "",
         },
         Run {
+            name: "held-update-no-publisher-admission-exhaust",
+            family: "held-update",
+            mode: "no-publisher-admission",
+            bound: 0,
+            seed: None,
+            failure: "a replacement waits for committed UPDATE publication",
+        },
+        Run {
             name: "held-update-two-commits-exhaust",
             family: "held-update",
             mode: "two-commits",
@@ -5979,7 +5987,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 22] = [
+    const TEXT_ONLY: [&str; 23] = [
         "held-update",
         "action-compatibility",
         "checkpoint-packs",

@@ -1,5 +1,5 @@
 name: otlp-ingest-wal-update-recovery
-duration: 16s
+duration: 14s
 description: >
   A crash between an UPDATE's delete and replacement must leave the previously
   acknowledged log row durable and visible after recovery.
@@ -36,14 +36,19 @@ steps:
   - query: SELECT body = '${variant.name}/first/1/0' AS exact_body FROM otel_logs
     expect: { rows: [['true']] }
   - source-exec:
-      disk: ".shell python3 test/spicescript/seed/cancel-otlp-update.py '${sources.disk.path}' '${instance.http_port}'"
+      disk: ".shell python3 test/spicescript/seed/cancel-otlp-update.py '${sources.disk.path}' '${instance.http_port}' otel_logs background"
   - source-query: { disk: SELECT outcome FROM request_outcome }
-    expect: { rows: [['timeout']] }
+    expect: { rows: [['pending']] }
   - assert-log: { contains: 'Holding UPDATE at after_delete for 10000ms for a test' }
     eventually: 5s
-  - assert-log: { contains: 'another atomic write owns its buffered changes' }
-    eventually: 8s
+  - query: SELECT body = '${variant.name}/first/1/0' AS exact_body FROM otel_logs
+    expect: { rows: [['true']] }
+  - source-query: { disk: SELECT outcome FROM request_outcome }
+    expect: { rows: [['pending']] }
   - kill-spiced: {}
+  - source-query: { disk: "SELECT outcome LIKE 'transport:%' AS interrupted FROM request_outcome" }
+    expect: { rows: [['1']] }
+    eventually: 5s
   - start: { ready-timeout: 10s }
   - query: SELECT body = '${variant.name}/first/1/0' AS exact_body FROM otel_logs
     expect: { rows: [['true']] }

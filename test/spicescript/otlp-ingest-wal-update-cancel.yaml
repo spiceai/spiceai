@@ -1,8 +1,8 @@
 name: otlp-ingest-wal-update-cancel
-duration: 24s
+duration: 36s
 description: >
-  A disconnected UPDATE finishes both its delete and replacement after its
-  delete is staged, so an acknowledged log row remains visible and durable.
+  A disconnected UPDATE discards its held delete and replacement before
+  handover, so an acknowledged log row remains visible and durable.
 sources:
   disk: { kind: sqlite }
 variants:
@@ -14,6 +14,19 @@ variants:
     env:
       SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
       SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'after_delete:5000'
+    datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: '0' } } } }
+  log-before-commit:
+    env:
+      SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
+      SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'before_delete_commit:5000'
+  log-before-inline-commit:
+    env:
+      SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
+      SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'before_inline_commit:5000'
+  staged-before-commit:
+    env:
+      SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
+      SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'before_delete_commit:5000'
     datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: '0' } } } }
 spicepod:
   version: v1
@@ -41,10 +54,17 @@ steps:
     expect: { rows: [['timeout']] }
   - assert-log: { contains: 'Holding UPDATE at after_delete for 5000ms for a test' }
     eventually: 5s
-  - query: SELECT body = '${variant.name}/first/1/0${variant.name}/first/1/0' AS exact_body FROM otel_logs
+    only: [log, staged]
+  - assert-log: { contains: 'Holding UPDATE at before_delete_commit for 5000ms for a test' }
+    eventually: 5s
+    only: [log-before-commit, staged-before-commit]
+  - assert-log: { contains: 'Holding UPDATE at before_inline_commit for 5000ms for a test' }
+    eventually: 5s
+    only: [log-before-inline-commit]
+  - query: SELECT body = '${variant.name}/first/1/0' AS exact_body FROM otel_logs
     expect: { rows: [['true']] }
-    eventually: 10s
+    consistently: 7s
   - restart: {}
-  - query: SELECT body = '${variant.name}/first/1/0${variant.name}/first/1/0' AS exact_body FROM otel_logs
+  - query: SELECT body = '${variant.name}/first/1/0' AS exact_body FROM otel_logs
     expect: { rows: [['true']] }
-    eventually: 10s
+    consistently: 2s

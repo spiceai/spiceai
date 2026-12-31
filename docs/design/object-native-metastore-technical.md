@@ -1389,21 +1389,38 @@ the dataset log, hands them to the log as one change, and publishes both
 only after that record commits. A crash
 before the commit leaves the old rows visible; a crash after it recovers the
 replacement. A keyed update that changes no key or partition column uses its
-single upsert commit. Cancellation before a mutation is staged releases its
-permits. Once one is staged, the write finishes after client cancellation and
-keeps the permits and table write lock through the commit and publication.
-The update's held change cannot reach the log until the replacement is
-staged. A failed replacement drops the held change without publishing the
-delete.
+single upsert commit. Cancellation before the held change reaches the log
+discards both staged legs and releases the permits. Once the change reaches
+the log, a lost commit answer marks the table's publication outcome unknown
+before readers can pass its scan fences. A committed change completes both
+publishes even if the client disconnects. The held change cannot reach the
+log until the replacement is staged. A failed replacement drops the held
+change without publishing the delete. An inline replacement's publication
+guard checks the held change's log handover before marking the table's outcome
+unknown, so cancellation while its catalog change is still buffered leaves
+the acknowledged rows queryable without a reload.
 This prevents a new acknowledgement
 from entering the scan after the drain while the corresponding staged commit
 waits for the same write lock. The engine scenario
 `otlp-ingest-wal-update.yaml` checks the exact rows before and after an update
 with a delayed staged commit; `otlp-ingest-wal-update-recovery.yaml` kills the
 writer between delete staging and the replacement, then checks the
-acknowledged row after recovery.
-Model: `ingest-update-design-1-exhaust`, `ingest-update-split-delete-1-exhaust`,
-`ingest-update-shared-buffer-1-exhaust`, `ingest-update-failed-abort-1-exhaust`.
+acknowledged row after recovery. `otlp-ingest-wal-update-cancel.yaml` checks
+that disconnecting before handover, including while its delete is buffered,
+leaves the old row immediately readable and durable. The buffered delete
+cannot mark the live table's outcome unknown because it has not reached the
+log. The
+`otlp-ingest-wal-update-postcommit-recovery.yaml` kills the writer after the
+atomic head commit, then checks that recovery finds the replacement.
+The ingest-update models show the atomicity requirement and the split-delete
+counterexample. The held-change model separates the committed head from the
+detached publisher, client cancellation, and replacement opening. Its
+no-publisher-admission control lets replacement open after the client
+disconnects and releases its admission, but before the committed rows publish.
+Model: `ingest-update-design-1-exhaust`,
+`ingest-update-split-delete-1-exhaust`, `ingest-update-shared-buffer-1-exhaust`,
+`ingest-update-failed-abort-1-exhaust`, `held-update-held-exhaust`,
+`held-update-no-publisher-admission-exhaust`.
 When the dataset head names an ingest log, every query requires evidence of
 its segment, even if the requested suffix is empty. A writer checks the WAL's
 numbered segment list under the directory lock before replay or admission;
@@ -1867,7 +1884,15 @@ write, the object-native placement did not show the file. The same test counted
     the log, with every hold released, changed nothing anywhere: its uploads
     are orphans and the table is not reloaded. Any other unfinished UPDATE (its
     record handed over, or a hold not released) marks its outcome unknown: the
-    table refuses queries until it reloads from the head.
+    table refuses queries until it reloads from the head. This cancellation
+    rule requires a catalog that holds the two legs as one change; a local
+    SQLite catalog finishes a split update after client disconnect once its
+    delete commits, even when its data path resembles an object-native path.
+    A committed change's detached publisher carries its own write admission,
+    taken before the commit while the caller is admitted. A replacement table
+    provider waits for that publisher to finish before opening over its pins.
+    If publication ends early, it marks the outcome unknown before releasing
+    its scan fences and write admission.
   - **A volatile WHERE clause is refused.** The rows an UPDATE changes are
     chosen once to compute their new versions and again to remove them. A
     WHERE clause that calls a volatile function, such as `random()`, could
@@ -1889,7 +1914,7 @@ write, the object-native placement did not show the file. The same test counted
     renames its files into the snapshot's directory, where a listing finds
     them before the change commits, so the legs commit one after the other.
 
-  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
+  Model: `held-update-held-exhaust`, and the controls `held-update-no-publisher-admission-exhaust` (replacement opens after the head commits but before its detached publisher finishes), `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
   atomically and moves no data, but only in directory buckets, and the
   `object_store` client does not expose it. With every write at its final key,

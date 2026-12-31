@@ -2980,16 +2980,6 @@ impl MetadataCatalog for CayenneCatalog {
         Ok(())
     }
 
-    async fn discard_same_record_scope(
-        &self,
-        _table_id: &str,
-        _scope: Arc<crate::catalog::ScopeChanges>,
-    ) -> CatalogResult<()> {
-        Err(CatalogError::InvalidOperationNoSource {
-            message: "SQLite Cayenne metadata commits each change and cannot discard a buffered atomic write".to_string(),
-        })
-    }
-
     async fn table_change_revision(&self, _table_id: &str) -> Option<u64> {
         // Every change commits as it is made, so none is held back.
         None

@@ -55112,6 +55112,9 @@ impl CayenneTableProvider {
         super::finish_when_dropped::commit_may_start();
         let outcome = InlineCommitOutcome::begin(self);
         let awaiting_publish = self.hold_replaced_inlined_entries(&rewrite.replaced);
+        if crate::catalog::held_changes().is_some() {
+            super::update_exec::hold_update_for_test("before_inline_commit").await;
+        }
         let durable = self
             .commit_inlined_data_durable(rewrite, vec![appended], Some(inline_seq), delete_files)
             .await;
@@ -71563,6 +71566,7 @@ struct CarriedInlinedCache {
 struct InlineCommitOutcome {
     table: CayenneTableProvider,
     settled: AtomicBool,
+    held: Option<Arc<crate::catalog::HeldChanges>>,
 }
 
 impl InlineCommitOutcome {
@@ -71570,6 +71574,7 @@ impl InlineCommitOutcome {
         Self {
             table: table.clone_for_write(),
             settled: AtomicBool::new(false),
+            held: crate::catalog::held_changes(),
         }
     }
 
@@ -71581,7 +71586,9 @@ impl InlineCommitOutcome {
 
 impl Drop for InlineCommitOutcome {
     fn drop(&mut self) {
-        if !self.settled.load(Ordering::Relaxed) {
+        if !self.settled.load(Ordering::Relaxed)
+            && self.held.as_ref().is_none_or(|held| held.reached_log())
+        {
             self.table.mark_publication_outcome_unknown();
             self.table.clear_cached_pk_keyset();
         }

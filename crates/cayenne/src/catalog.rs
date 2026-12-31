@@ -1195,8 +1195,6 @@ tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
     static SCOPE_CHANGES: Arc<ScopeChanges>;
     static AFTER_COMMIT: Arc<AfterCommit>;
-    static EXCLUSIVE_COMMIT_OWNERS: Arc<Vec<Arc<ScopeChanges>>>;
-    static EXCLUSIVE_WRITE_SCOPE: Arc<ScopeChanges>;
     static READS_BUFFERED: ();
     static GROUPED_INLINE: Arc<GroupedInline>;
 }
@@ -1261,7 +1259,6 @@ pub(crate) async fn run_after_snapshot_check_hook(check: SnapshotCheck) {
 pub struct ScopeChanges {
     changes: parking_lot::Mutex<Vec<ScopeChange>>,
     dropped: std::sync::OnceLock<String>,
-    exclusive_owner: std::sync::OnceLock<u64>,
 }
 
 #[derive(Debug)]
@@ -1547,8 +1544,6 @@ pub struct AfterCommit {
     scope: u64,
     /// What the catalog reports about the changes it buffered for the scope.
     changes: Arc<ScopeChanges>,
-    /// Receipts of every write joined into this owner's one commit.
-    owned_scopes: parking_lot::Mutex<Vec<Arc<ScopeChanges>>>,
     publishes: parking_lot::Mutex<Vec<LeftForCommit<()>>>,
     deletes: parking_lot::Mutex<Vec<LeftForCommit<Result<(), String>>>>,
 }
@@ -1564,15 +1559,11 @@ impl Default for AfterCommit {
 
 impl std::fmt::Debug for AfterCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let owned_scopes = self.owned_scopes.lock().len();
-        let publishes = self.publishes.lock().len();
-        let deletes = self.deletes.lock().len();
         f.debug_struct("AfterCommit")
             .field("scope", &self.scope)
             .field("changes", &self.changes)
-            .field("owned_scopes", &owned_scopes)
-            .field("publishes", &publishes)
-            .field("deletes", &deletes)
+            .field("publishes", &self.publishes.lock().len())
+            .field("deletes", &self.deletes.lock().len())
             .finish()
     }
 }
@@ -1581,7 +1572,6 @@ impl AfterCommit {
     fn in_scope(scope: u64, changes: Arc<ScopeChanges>) -> Self {
         Self {
             scope,
-            owned_scopes: parking_lot::Mutex::new(vec![Arc::clone(&changes)]),
             changes,
             publishes: parking_lot::Mutex::new(Vec::new()),
             deletes: parking_lot::Mutex::new(Vec::new()),
@@ -1603,42 +1593,11 @@ impl AfterCommit {
         catalog: &dyn MetadataCatalog,
         table_id: &str,
     ) -> CatalogResult<()> {
-        if self
-            .changes
-            .exclusive_owner
-            .get()
-            .is_some_and(|owner| *owner != self.scope)
-        {
-            return Err(CatalogError::InvalidOperationNoSource {
-                message: format!(
-                    "Failed to commit table `{table_id}`: a nested write cannot publish its enclosing atomic write"
-                ),
-            });
-        }
-        let owners = Arc::new(self.owned_scopes.lock().clone());
         SCOPE_CHANGES
             .scope(
                 Arc::clone(&self.changes),
-                EXCLUSIVE_COMMIT_OWNERS.scope(owners, catalog.commit_pending_for(table_id)),
+                catalog.commit_pending_for(table_id),
             )
-            .await
-    }
-
-    /// Discard this scope's buffered changes after a write failed before its
-    /// record could be committed. The catalog must leave the prior committed
-    /// state readable; dropping the publication steps alone is insufficient.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the catalog cannot establish that the buffered
-    /// changes were discarded without a commit.
-    pub async fn discard_pending_for(
-        &self,
-        catalog: &dyn MetadataCatalog,
-        table_id: &str,
-    ) -> CatalogResult<()> {
-        catalog
-            .discard_same_record_scope(table_id, Arc::clone(&self.changes))
             .await
     }
 
@@ -1730,12 +1689,6 @@ impl AfterCommit {
         self.publishes.lock().append(&mut publishes);
         let mut deletes = std::mem::take(&mut *other.deletes.lock());
         self.deletes.lock().append(&mut deletes);
-        let mut owned = self.owned_scopes.lock();
-        for scope in std::mem::take(&mut *other.owned_scopes.lock()) {
-            if !owned.iter().any(|current| Arc::ptr_eq(current, &scope)) {
-                owned.push(scope);
-            }
-        }
         if !Arc::ptr_eq(&self.changes, &other.changes) {
             self.changes.absorb(&other.changes);
         }
@@ -1767,7 +1720,6 @@ impl AfterCommit {
         Self {
             scope: self.scope,
             changes: Arc::clone(&self.changes),
-            owned_scopes: parking_lot::Mutex::new(std::mem::take(&mut *self.owned_scopes.lock())),
             publishes: parking_lot::Mutex::new(std::mem::take(&mut *self.publishes.lock())),
             deletes: parking_lot::Mutex::new(std::mem::take(&mut *self.deletes.lock())),
         }
@@ -1887,18 +1839,6 @@ pub(crate) fn commit_left_to_scope_owner() -> bool {
     DEFERRED_COMMITS.try_with(|scope| *scope) == Ok(CommitScope::SameRecord)
 }
 
-/// Whether the current owner is publishing the record that includes `scope`.
-pub(crate) fn scope_may_publish(scope: &Arc<ScopeChanges>) -> bool {
-    EXCLUSIVE_COMMIT_OWNERS
-        .try_with(|owners| owners.iter().any(|owner| Arc::ptr_eq(owner, scope)))
-        .unwrap_or(false)
-}
-
-/// The buffered change that this write alone may commit or discard.
-pub(crate) fn exclusive_write_scope() -> Option<Arc<ScopeChanges>> {
-    EXCLUSIVE_WRITE_SCOPE.try_with(Arc::clone).ok()
-}
-
 /// Run `work` with its metastore changes deferred: a catalog that buffers may
 /// commit them as one record at the next [`MetadataCatalog::commit_pending`],
 /// instead of one commit per change. The caller must call `commit_pending`
@@ -1918,24 +1858,6 @@ pub async fn with_deferred_commits<F: std::future::Future>(work: F) -> F::Output
 /// `commit_pending` succeeds.
 pub async fn with_same_record_commits<F: std::future::Future>(work: F) -> (F::Output, AfterCommit) {
     same_record_scope(Arc::new(AfterCommit::default()), work).await
-}
-
-/// As [`with_same_record_commits`], with publication reserved for this scope's
-/// owner. Other commits may keep working, but must not carry its buffered
-/// first leg before the owner has staged the whole write.
-#[cfg(test)]
-pub(crate) async fn with_exclusive_same_record_commits<F: std::future::Future>(
-    work: F,
-) -> (F::Output, AfterCommit) {
-    let scope = NEXT_SAME_RECORD_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let after = Arc::new(AfterCommit::in_scope(
-        scope,
-        Arc::new(ScopeChanges::default()),
-    ));
-    let _ = after.changes.exclusive_owner.get_or_init(|| scope);
-    EXCLUSIVE_WRITE_SCOPE
-        .scope(Arc::clone(&after.changes), same_record_scope(after, work))
-        .await
 }
 
 tokio::task_local! {
@@ -2068,7 +1990,7 @@ impl HeldChanges {
         self.stale.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn reached_log(&self) -> bool {
+    pub(crate) fn reached_log(&self) -> bool {
         self.reached_log.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -2339,14 +2261,6 @@ pub trait MetadataCatalog: Send + Sync {
     /// [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
 
-    /// Discard the uncommitted changes of a failed same-record scope before a
-    /// reload or another write can publish them without their replacement.
-    /// Implementations that cannot defer a record return a structured error.
-    async fn discard_same_record_scope(
-        &self,
-        table_id: &str,
-        scope: Arc<ScopeChanges>,
-    ) -> CatalogResult<()>;
     /// A number that changes whenever `table_id`'s state in this catalog
     /// changes, including a change applied and not committed yet. `None` when
     /// the catalog commits every change as it is made, so it holds no change
@@ -3865,179 +3779,6 @@ mod after_commit_tests {
                 ],
             ),
             "(committed, not committed): nothing is published before the record commits"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_nested_scope_cannot_publish_an_exclusive_writes_first_change() {
-        use crate::metadata::{CreateTableOptions, VortexConfig};
-        use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
-        use object_store::{ObjectStore, memory::InMemory, path::Path};
-
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = Path::from("v1/catalog");
-        let catalog = ObjectNativeCatalog::create(Arc::clone(&store), path.clone())
-            .await
-            .expect("create the object-native catalog");
-        let table_id = catalog
-            .create_table(CreateTableOptions {
-                table_name: "orders".to_string(),
-                schema: Arc::new(arrow::datatypes::Schema::new(vec![
-                    arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
-                ])),
-                primary_key: vec!["id".to_string()],
-                on_conflict: None,
-                base_path: format!(
-                    "s3://bucket/{}/{}/data",
-                    catalog.datasets_prefix(),
-                    new_dataset_folder("orders")
-                ),
-                partition_column: None,
-                vortex_config: VortexConfig::default(),
-            })
-            .await
-            .expect("create the orders table");
-        let key = "spice_sys_applied_lsn/orders";
-        catalog
-            .set_sidecar_value(key, Some(b"old".to_vec()))
-            .await
-            .expect("commit the previously acknowledged value");
-
-        let ((deferred, nested), after) = with_exclusive_same_record_commits(async {
-            catalog
-                .set_sidecar_value(key, Some(b"delete".to_vec()))
-                .await
-                .expect("buffer the first leg");
-            let deferred = with_deferred_commits(catalog.commit_pending_for(&table_id)).await;
-            let (written, nested_after) = with_same_record_commits(
-                catalog.set_sidecar_value(key, Some(b"replacement".to_vec())),
-            )
-            .await;
-            written.expect("buffer a nested leg");
-            let nested = nested_after.commit_pending_for(&catalog, &table_id).await;
-            (deferred, nested)
-        })
-        .await;
-
-        assert!(
-            deferred
-                .expect_err("a nested deferred commit must be refused")
-                .to_string()
-                .contains("an atomic write owns its buffered changes"),
-            "the nested deferred commit cannot publish the first leg"
-        );
-        assert!(
-            nested
-                .expect_err("a nested same-record owner must be refused")
-                .to_string()
-                .contains("a nested write cannot publish its enclosing atomic write"),
-            "the nested owner cannot publish the first leg"
-        );
-        assert_eq!(
-            catalog
-                .sidecar_value(key)
-                .await
-                .expect("read committed value"),
-            Some(b"old".to_vec()),
-            "readers still see the previously acknowledged value"
-        );
-        after
-            .discard_pending_for(&catalog, &table_id)
-            .await
-            .expect("discard the incomplete exclusive write");
-        drop(after);
-        drop(catalog);
-
-        let reopened = ObjectNativeCatalog::open(store, path)
-            .await
-            .expect("reopen the catalog from durable state");
-        assert_eq!(
-            reopened
-                .sidecar_value(key)
-                .await
-                .expect("read recovered value"),
-            Some(b"old".to_vec()),
-            "recovery keeps the previously acknowledged value"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_nested_deferred_first_change_stays_with_its_exclusive_owner() {
-        use crate::metadata::{CreateTableOptions, VortexConfig};
-        use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
-        use object_store::{ObjectStore, memory::InMemory, path::Path};
-
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = Path::from("v1/catalog");
-        let catalog = ObjectNativeCatalog::create(Arc::clone(&store), path.clone())
-            .await
-            .expect("create the object-native catalog");
-        let table_id = catalog
-            .create_table(CreateTableOptions {
-                table_name: "orders".to_string(),
-                schema: Arc::new(arrow::datatypes::Schema::new(vec![
-                    arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
-                ])),
-                primary_key: vec!["id".to_string()],
-                on_conflict: None,
-                base_path: format!(
-                    "s3://bucket/{}/{}/data",
-                    catalog.datasets_prefix(),
-                    new_dataset_folder("orders")
-                ),
-                partition_column: None,
-                vortex_config: VortexConfig::default(),
-            })
-            .await
-            .expect("create the orders table");
-        let key = "spice_sys_applied_lsn/orders";
-        catalog
-            .set_sidecar_value(key, Some(b"old".to_vec()))
-            .await
-            .expect("commit the previously acknowledged value");
-
-        let (nested, after) = with_exclusive_same_record_commits(async {
-            with_deferred_commits(async {
-                catalog
-                    .set_sidecar_value(key, Some(b"delete".to_vec()))
-                    .await
-                    .expect("buffer the first leg inside a nested deferred scope");
-                catalog.commit_pending_for(&table_id).await
-            })
-            .await
-        })
-        .await;
-        assert!(
-            nested
-                .expect_err("a nested deferred scope cannot publish its first change")
-                .to_string()
-                .contains("an atomic write owns its buffered changes"),
-            "the outer atomic write owns its first buffered change"
-        );
-        assert_eq!(
-            catalog
-                .sidecar_value(key)
-                .await
-                .expect("read committed value"),
-            Some(b"old".to_vec()),
-            "readers still see the previously acknowledged value"
-        );
-        after
-            .discard_pending_for(&catalog, &table_id)
-            .await
-            .expect("discard the incomplete exclusive write");
-        drop(after);
-        drop(catalog);
-        let reopened = ObjectNativeCatalog::open(store, path)
-            .await
-            .expect("reopen the catalog from durable state");
-        assert_eq!(
-            reopened
-                .sidecar_value(key)
-                .await
-                .expect("read recovered value"),
-            Some(b"old".to_vec()),
-            "recovery keeps the previously acknowledged value"
         );
     }
 }
