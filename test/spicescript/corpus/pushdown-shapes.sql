@@ -72,8 +72,15 @@ SELECT id FROM t WHERE i BETWEEN -5 AND 5 AND s IS NOT NULL;
 SELECT id, row_number() OVER (PARTITION BY s ORDER BY id) AS rn FROM t;
 -- round of a cast to a decimal rounds the cast value: PostgreSQL is sent the
 -- cast as written, so 1.45 rounds to one place (1.5) and then to 2, not to 1.
--- sends federated: round(
+-- MySQL rounds a float to a decimal by its shortest text, so Spice makes the cast there.
+-- sends backend=postgres&federated: round(
+-- sends backend=duckdb&federated: round(
+-- sends backend=ducklake&federated: round(
 -- sends adbc: round(
--- sends federated: DECIMAL(10,1)
+-- keeps backend=mysql: round(
+-- sends backend=postgres&federated: DECIMAL(10,1)
+-- sends backend=duckdb&federated: DECIMAL(10,1)
+-- sends backend=ducklake&federated: DECIMAL(10,1)
 -- sends adbc: DECIMAL(10,1)
+-- keeps backend=mysql: DECIMAL(10,1)
 SELECT id, round(CAST(f AS DECIMAL(10,1)), 0) AS r FROM t;
