@@ -1,0 +1,276 @@
+name: snowflake-catalog-refresh
+duration: 90s
+description: >
+  A `snowflake:` catalog follows its database. It registers the tables and views that
+  `include` and `exclude` select, under the names Snowflake stores, and reads their rows.
+  A refresh adds a created table and schema, removes dropped ones, rebuilds a table created
+  again with another column, and registers a table once Snowflake lets Spice read its
+  columns. While Snowflake refuses the listing, the catalog keeps its tables, still
+  answers, and says why in the log. A second catalog on the same account and user, whose
+  database has a schema and a table of the same names, keeps its own rows throughout.
+  The server stands in for Snowflake behind an HTTPS proxy and runs the SQL that Spice
+  sends in DuckDB, so what it lists is what its databases hold. `spiced` trusts its
+  certificate through `SSL_CERT_FILE`, which macOS does not read, so run this script on
+  Linux.
+
+sources:
+  # Each instance logs in as a user of its own, NS, with databases of its own. The server runs the
+  # SQL in /tmp/NS.sql once, before it answers the next request. While /tmp/NS.refuse exists it
+  # refuses to list schemas, and it refuses the columns of each table that /tmp/NS.denied names.
+  sf:
+    kind: docker
+    image: docker.io/library/python:3.12-slim
+    ports: [8080]
+    # A test certificate for spicetest.snowflakecomputing.com, issued by test/tls/snowflake_root_cert.pem.
+    env:
+      SF_CERT: |
+        -----BEGIN CERTIFICATE-----
+        MIIBsjCCAVmgAwIBAgIUAXzx2AMxjP9EEWHINKlCOgXgb/0wCgYIKoZIzj0EAwIw
+        IjEgMB4GA1UEAwwXc3BpY2UgdGVzdCBTbm93Zmxha2UgQ0EwIBcNMjYxMjMwMTgy
+        MDIxWhgPMjEyNjEyMDYxODIwMjFaMCsxKTAnBgNVBAMMIHNwaWNldGVzdC5zbm93
+        Zmxha2Vjb21wdXRpbmcuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERrxY
+        7deMyG6KXBjV6Hfh5arIuR+p+Yt4Xv7m0Fe3uHD150w2nHU5Q1kWjLCr5STmOeTC
+        NrrWQsxS/CwNkcW+nqNiMGAwKwYDVR0RBCQwIoIgc3BpY2V0ZXN0LnNub3dmbGFr
+        ZWNvbXB1dGluZy5jb20wEwYDVR0lBAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIw
+        ADAOBgNVHQ8BAf8EBAMCB4AwCgYIKoZIzj0EAwIDRwAwRAIgfiWHPiU55IRzq6/Y
+        GsZHaReAp1NK/+SR09cXkMGdcq0CIFTUnk+KeXJIZ5/6Xjwo4FLlSoo1IMm73dww
+        thHOyRkQ
+        -----END CERTIFICATE-----
+      SF_KEY: |
+        -----BEGIN PRIVATE KEY-----
+        MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglkXUjwbbrkJQkWZH
+        75eZgzJidajaDicY/9lHAWxdzsyhRANCAARGvFjt14zIbopcGNXod+Hlqsi5H6n5
+        i3he/ubQV7e4cPXnTDacdTlDWRaMsKvlJOY55MI2utZCzFL8LA2Rxb6e
+        -----END PRIVATE KEY-----
+      SERVER: |
+        import base64, http.server, io, json, os, re, ssl, threading
+        import duckdb, pyarrow as pa
+
+        SEED = """
+            ATTACH ':memory:' AS "SHOP"; ATTACH ':memory:' AS "EU";
+            CREATE SCHEMA "SHOP"."SALES"; CREATE SCHEMA "SHOP"."OLD"; CREATE SCHEMA "SHOP"."OTHER"; CREATE SCHEMA "EU"."SALES";
+            CREATE TABLE "SHOP"."SALES"."ORDERS" AS SELECT * FROM (VALUES (1::BIGINT, 'one'), (2, 'two'), (3, NULL)) t("ID", "NAME");
+            CREATE VIEW "SHOP"."SALES"."BIG_ORDERS" AS SELECT "ID" FROM "SHOP"."SALES"."ORDERS" WHERE "ID" > 1;
+            CREATE TABLE "SHOP"."SALES"."Mixed Case" AS SELECT 7::BIGINT AS "Id";
+            CREATE TABLE "SHOP"."SALES"."DROPPED" AS SELECT 10::BIGINT AS "ID";
+            CREATE TABLE "SHOP"."SALES"."HIDDEN" AS SELECT 11::BIGINT AS "ID";
+            CREATE TABLE "SHOP"."SALES"."DENIED" AS SELECT 21::BIGINT AS "ID";
+            CREATE TABLE "SHOP"."OLD"."LAST" AS SELECT 12::BIGINT AS "ID";
+            CREATE TABLE "SHOP"."OTHER"."UNLISTED" AS SELECT 13::BIGINT AS "ID";
+            CREATE TABLE "EU"."SALES"."ORDERS" AS SELECT 100::BIGINT AS "ID", 'eu' AS "NAME";
+        """
+        # Snowflake's INFORMATION_SCHEMA views of one database, over DuckDB's.
+        # https://docs.snowflake.com/en/sql-reference/info-schema
+        VIEWS = {
+            'schemata': """SELECT schema_name AS SCHEMA_NAME FROM information_schema.schemata WHERE catalog_name = '{}'
+                AND schema_name NOT IN ('main', 'pg_catalog', 'information_schema') UNION ALL SELECT 'INFORMATION_SCHEMA'""",
+            'tables': """SELECT table_catalog, table_schema, table_name AS TABLE_NAME, table_type, NULL::VARCHAR AS comment,
+                NULL::VARCHAR AS clustering_key FROM information_schema.tables WHERE table_catalog = '{}'""",
+            'columns': """SELECT table_catalog, table_schema, table_name, column_name, ordinal_position, is_nullable, NULL::VARCHAR AS comment,
+                CASE data_type WHEN 'VARCHAR' THEN 'TEXT' ELSE 'NUMBER' END AS data_type,
+                CASE data_type WHEN 'BIGINT' THEN 38 ELSE numeric_precision END AS numeric_precision,
+                numeric_scale FROM information_schema.columns WHERE table_catalog = '{}'""",
+        }
+        users, sessions, lock = {}, {}, threading.Lock()
+        with open('/tmp/sf.pem', 'w') as f: f.write(os.environ['SF_CERT'] + os.environ['SF_KEY'])
+        TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        TLS.load_cert_chain('/tmp/sf.pem')
+
+        def ok(data): return {'code': None, 'message': None, 'success': True, 'data': data}
+        def refused(code, message):
+            return {'code': code, 'message': message, 'success': False, 'data': {'age': 0, 'errorCode': code, 'internalError': False}}
+        def result(names, count, rows=None, arrow=None):
+            return ok({'parameters': [], 'rowtype': [{'name': n, 'type': 'text', 'nullable': True} for n in names], 'rowset': rows, 'rowsetBase64': arrow,
+                       'total': count, 'returned': count, 'queryId': 'q', 'finalRoleName': 'R', 'statementTypeId': 4096, 'version': 1})
+
+        # A number travels as an unscaled integer, with its precision and scale beside it.
+        def select(db, sql):
+            answer = db.sql(sql)
+            rows, fields, columns = answer.fetchall(), [], []
+            for i, (name, type) in enumerate(zip(answer.columns, map(str, answer.types))):
+                values = [row[i] for row in rows]
+                if type == 'VARCHAR':
+                    fields.append(pa.field(name, pa.string(), True, {'logicalType': 'TEXT'}))
+                else:
+                    precision, scale = re.fullmatch(r'DECIMAL\((\d+),(\d+)\)', type).groups() if 'DECIMAL' in type else ('38', '0')
+                    values = [None if v is None else int(v.scaleb(int(scale))) if 'DECIMAL' in type else v for v in values]
+                    fields.append(pa.field(name, pa.int64(), True, {'logicalType': 'FIXED', 'precision': precision, 'scale': scale}))
+                columns.append(pa.array(values, fields[-1].type))
+            schema, out = pa.schema(fields), io.BytesIO()
+            with pa.ipc.new_stream(out, schema) as writer: writer.write_batch(pa.record_batch(columns, schema=schema))
+            return result(answer.columns, len(rows), arrow=base64.b64encode(out.getvalue()).decode())
+
+        def show_columns(db, user, database, schema, table):
+            if os.path.exists(f'/tmp/{user}.denied') and f'{schema}.{table}' in open(f'/tmp/{user}.denied').read().splitlines():
+                return refused('002003', f"SQL compilation error: Table '{schema}.{table}' does not exist or not authorized.")
+            rows = db.execute("SELECT column_name, data_type, numeric_precision, numeric_scale FROM information_schema.columns "
+                              "WHERE (table_catalog, table_schema, table_name) = (?, ?, ?) ORDER BY ordinal_position", [database, schema, table]).fetchall()
+            def described(type, precision, scale):
+                if type == 'VARCHAR': return {'type': 'TEXT', 'length': 16777216, 'byteLength': 16777216, 'nullable': True, 'fixed': False}
+                return {'type': 'FIXED', 'precision': 38 if type == 'BIGINT' else precision, 'scale': scale, 'nullable': True}
+            names = ['table_name', 'schema_name', 'column_name', 'data_type', 'null?', 'default', 'kind', 'expression', 'comment', 'database_name']
+            return result(names, len(rows), rows=[[table, schema, name, json.dumps(described(*type)), 'true', '', 'COLUMN', '', '', database]
+                                                  for name, *type in rows])
+
+        def run(user, sql):
+            db = users[user]
+            if os.path.exists(f'/tmp/{user}.sql'):
+                db.execute(open(f'/tmp/{user}.sql').read())
+                os.remove(f'/tmp/{user}.sql')
+            if sql.startswith('ALTER SESSION SET '): return result(['status'], 1, rows=[['Statement executed successfully.']])
+            if m := re.fullmatch(r'SHOW COLUMNS IN "([^"]+)"\."([^"]+)"\."([^"]+)"', sql): return show_columns(db, user, *m.groups())
+            if '.SCHEMATA' in sql and os.path.exists(f'/tmp/{user}.refuse'):
+                return refused('000606', 'No active warehouse selected in the current session.')
+            return select(db, re.sub(r'"(\w+)"\.information_schema\.(\w+)', lambda m: '(' + VIEWS[m[2].lower()].format(m[1]) + ')', sql, flags=re.I))
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args): pass
+            def do_CONNECT(self):
+                if self.path.lower() != 'spicetest.snowflakecomputing.com:443': return self.send_error(403)
+                self.send_response(200)
+                self.end_headers()
+                self.connection = TLS.wrap_socket(self.connection, server_side=True)
+                self.rfile, self.wfile = self.connection.makefile('rb'), self.connection.makefile('wb', 0)
+                self.close_connection = False
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'] or 0)) or 'null')
+                token = (re.search(r'Token="([^"]*)"', self.headers['Authorization'] or '') or [None, ''])[1]
+                with lock: out = json.dumps(self.respond(self.path.split('?')[0], token, body)).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            def respond(self, path, token, body):
+                if path.endswith('/login-request'):
+                    user, token = body['data']['LOGIN_NAME'].lower(), f'session-{len(sessions)}'
+                    if user not in users:
+                        users[user] = duckdb.connect()
+                        users[user].execute(SEED)
+                    sessions[token] = user
+                    return ok({'sessionId': 1, 'token': token, 'masterToken': 'm-' + token, 'serverVersion': '9', 'parameters': [],
+                               'sessionInfo': {'databaseName': None, 'schemaName': None, 'warehouseName': 'W', 'roleName': 'R'},
+                               'masterValidityInSeconds': 14400, 'validityInSeconds': 3600})
+                try: return run(sessions[token], body['sqlText'])
+                except Exception as e: return refused('000904', f"The stand-in cannot run {body['sqlText']}: {e!r}")
+        http.server.ThreadingHTTPServer(('0.0.0.0', 8080), Handler).serve_forever()
+    command: [bash, -c, 'pip install -q duckdb==1.4.2 pyarrow==21.0.0 && exec python -c "$SERVER"']
+    ready: python -c "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"
+
+variants:
+  stand-in:
+    env:
+      HTTPS_PROXY: http://127.0.0.1:${sources.sf.port.8080}
+      https_proxy: http://127.0.0.1:${sources.sf.port.8080}
+      SSL_CERT_FILE: ${script.dir}/../tls/snowflake_root_cert.pem
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: snowflake-catalog-refresh
+  runtime: { caching: { sql_results: { enabled: false } } }
+  catalogs:
+    - from: snowflake:SHOP
+      name: shop
+      include: ['SALES.*', 'OLD.*', 'NEW.*']
+      exclude: ['*.HIDDEN']
+      params: &account { snowflake_account: spicetest, snowflake_username: '${sources.sf.namespace}', snowflake_password: p }
+    - { from: 'snowflake:EU', name: eu, params: *account }
+
+steps:
+  - source-exec: { sf: "echo SALES.DENIED > /tmp/${sources.sf.namespace}.denied" }
+  - start: {}
+  - query: &tables >
+      SELECT table_catalog, table_schema, table_name FROM information_schema.tables
+      WHERE table_catalog IN ('shop', 'eu') AND table_schema <> 'information_schema'
+    expect:
+      rows: &before
+        - [shop, SALES, ORDERS]
+        - [shop, SALES, BIG_ORDERS]
+        - [shop, SALES, Mixed Case]
+        - [shop, SALES, DROPPED]
+        - [shop, OLD, LAST]
+        - [eu, SALES, ORDERS]
+  - assert-log:
+      contains: ["Snowflake catalog 'shop' failed to load table 'SALES.DENIED'.*not authorized"]
+  - query: &orders SELECT "ID", "NAME" FROM shop."SALES"."ORDERS"
+    expect: { rows: &orders-before [['1', one], ['2', two], ['3', null]] }
+  - query: SELECT "ID" FROM shop."SALES"."BIG_ORDERS"
+    expect: { rows: [['2'], ['3']] }
+  - query: SELECT "Id" FROM shop."SALES"."Mixed Case"
+    expect: { rows: [['7']] }
+  - query: SELECT "ID" FROM shop."SALES"."DENIED"
+    expect-error: "table 'shop.SALES.DENIED' not found"
+  - query: SELECT "ID" FROM shop."SALES"."HIDDEN"
+    expect-error: "table 'shop.SALES.HIDDEN' not found"
+  - query: SELECT "ID" FROM shop."OTHER"."UNLISTED"
+    expect-error: "table 'shop.OTHER.UNLISTED' not found"
+  - query: &eu SELECT "ID", "NAME" FROM eu."SALES"."ORDERS"
+    expect: { rows: &eu-rows [['100', eu]] }
+  # Both catalogs in one query, each table from its own database.
+  - query: &both >
+      SELECT 'shop' AS db, count(*) AS n, max("ID") AS last FROM shop."SALES"."ORDERS"
+      UNION ALL SELECT 'eu', count(*), max("ID") FROM eu."SALES"."ORDERS"
+    expect: { rows: [[shop, '3', '3'], [eu, '1', '100']] }
+
+  # Snowflake refuses the listing: nothing is removed, and both catalogs still answer.
+  - source-exec: { sf: "touch /tmp/${sources.sf.namespace}.refuse" }
+  - assert-log: { contains: ["Failed to refresh catalog 'shop'.*No active warehouse", "Failed to refresh catalog 'eu'.*No active warehouse"] }
+    eventually: 120s
+  - query: *tables
+    expect: { rows: *before }
+  - query: *orders
+    expect: { rows: *orders-before }
+  - query: *eu
+    expect: { rows: *eu-rows }
+
+  # The database changes, and Snowflake lists it again.
+  - source-exec:
+      sf: |
+        cat > /tmp/${sources.sf.namespace}.new <<'SQL'
+        DROP TABLE "SHOP"."SALES"."DROPPED";
+        DROP SCHEMA "SHOP"."OLD" CASCADE;
+        CREATE TABLE "SHOP"."SALES"."CREATED" AS SELECT 20::BIGINT AS "ID";
+        CREATE SCHEMA "SHOP"."NEW";
+        CREATE TABLE "SHOP"."NEW"."FIRST" AS SELECT 30::BIGINT AS "ID";
+        DROP TABLE "SHOP"."SALES"."ORDERS";
+        CREATE TABLE "SHOP"."SALES"."ORDERS" AS SELECT * FROM (VALUES (1::BIGINT, 'one', 9.50::DECIMAL(12, 2)), (4, 'four', 9999999999.99)) t("ID", "NAME", "TOTAL");
+        SQL
+        rm /tmp/${sources.sf.namespace}.denied /tmp/${sources.sf.namespace}.refuse
+        mv /tmp/${sources.sf.namespace}.new /tmp/${sources.sf.namespace}.sql
+  - query: *tables
+    expect:
+      rows:
+        - [shop, SALES, ORDERS]
+        - [shop, SALES, BIG_ORDERS]
+        - [shop, SALES, Mixed Case]
+        - [shop, SALES, CREATED]
+        - [shop, SALES, DENIED]
+        - [shop, NEW, FIRST]
+        - [eu, SALES, ORDERS]
+    eventually: 180s
+  - query: >
+      SELECT schema_name FROM information_schema.schemata
+      WHERE catalog_name = 'shop' AND schema_name <> 'information_schema'
+    expect: { rows: [[NEW], [OTHER], [SALES]] }
+  - query: >
+      SELECT data_type FROM information_schema.columns
+      WHERE table_catalog = 'shop' AND table_schema = 'SALES' AND table_name = 'ORDERS' AND column_name = 'TOTAL'
+    expect: { rows: [['Decimal128(12, 2)']] }
+  - query: SELECT "ID", "NAME", "TOTAL" FROM shop."SALES"."ORDERS"
+    expect: { rows: [['1', one, '9.50'], ['4', four, '9999999999.99']] }
+  - query: SELECT "ID" FROM shop."SALES"."BIG_ORDERS"
+    expect: { rows: [['4']] }
+  - query: SELECT "ID" FROM shop."SALES"."CREATED"
+    expect: { rows: [['20']] }
+  - query: SELECT "ID" FROM shop."SALES"."DENIED"
+    expect: { rows: [['21']] }
+  - query: SELECT "ID" FROM shop."NEW"."FIRST"
+    expect: { rows: [['30']] }
+  - query: SELECT "ID" FROM shop."SALES"."DROPPED"
+    expect-error: "table 'shop.SALES.DROPPED' not found"
+  - query: SELECT "ID" FROM shop."OLD"."LAST"
+    expect-error: "table 'shop.OLD.LAST' not found"
+  - query: *both
+    expect: { rows: [[shop, '2', '4'], [eu, '1', '100']] }
