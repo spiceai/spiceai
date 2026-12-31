@@ -59,8 +59,29 @@ fn arithmetic(left: ast::Expr, op: BinaryOperator, right: ast::Expr) -> ast::Exp
     ast::Expr::Nested(Box::new(ast::Expr::BinaryOp {
         left: Box::new(bigint_literal(left)),
         op,
-        right: Box::new(bigint_literal(right)),
+        right: Box::new(whole_days(bigint_literal(right))),
     }))
+}
+
+/// Spark makes a timestamp of a date to which it adds an `INTERVAL ... DAY TO SECOND`,
+/// also when that has no time, and leaves it a date with an `INTERVAL ... DAY`.
+fn whole_days(expr: ast::Expr) -> ast::Expr {
+    if let ast::Expr::Interval(interval) = &expr
+        && interval.leading_field == Some(ast::DateTimeField::Day)
+        && interval.last_field == Some(ast::DateTimeField::Second)
+        && let ast::Expr::Value(value) = interval.value.as_ref()
+        && let ast::Value::SingleQuotedString(text) = &value.value
+        && let Some(days) = text.strip_suffix(" 0:0:0.000")
+    {
+        return ast::Expr::Interval(ast::Interval {
+            value: Box::new(ast::Expr::value(ast::Value::SingleQuotedString(
+                days.to_string(),
+            ))),
+            last_field: None,
+            ..interval.clone()
+        });
+    }
+    expr
 }
 
 fn bigint_literal(expr: ast::Expr) -> ast::Expr {
@@ -311,6 +332,7 @@ impl Dialect for SparkDialect {
             Operator::Plus => Some(|l, r| arithmetic(l, BinaryOperator::Plus, r)),
             Operator::Minus => Some(|l, r| arithmetic(l, BinaryOperator::Minus, r)),
             Operator::Multiply => Some(|l, r| arithmetic(l, BinaryOperator::Multiply, r)),
+            Operator::Modulo => Some(|l, r| arithmetic(l, BinaryOperator::Modulo, r)),
             _ => self.inner.binary_operator_to_sql(op),
         }
     }

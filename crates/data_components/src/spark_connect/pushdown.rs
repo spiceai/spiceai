@@ -22,7 +22,9 @@ limitations under the License.
 
 use std::sync::Arc;
 
+use arrow::array::timezone::Tz;
 use arrow::datatypes::{DataType, TimeUnit};
+use chrono::TimeZone;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, Cast, ScalarFunction, WindowFunction};
 use datafusion::logical_expr::{
@@ -114,6 +116,19 @@ pub(super) fn is_utc(time_zone: &str) -> bool {
 fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema, utc: bool) -> bool {
     let name = call.func.name();
     let at_least = |arg: &Expr, low: i128| integer_literal(arg).is_some_and(|value| value >= low);
+    let first_is = |matches: fn(&DataType) -> bool| {
+        call.args
+            .first()
+            .and_then(|arg| arg.get_type(scope).ok())
+            .is_some_and(|t| matches(&t))
+    };
+    if matches!(
+        name,
+        "character_length" | "left" | "lower" | "right" | "substr" | "upper"
+    ) && !first_is(is_string)
+    {
+        return false;
+    }
     SCALAR_FUNCTIONS.contains(&name)
         && match (name, call.args.as_slice()) {
             // A position before the first character counts from the end in Spark.
@@ -125,15 +140,25 @@ fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema, utc: bool
             ("nullif", args) => {
                 args.iter()
                     .all(|arg| arg.get_type(scope).is_ok_and(|t| !t.is_floating()))
-                    && compare_the_same(args, scope, utc)
+                    && share_a_type(args, scope, utc)
             }
-            ("coalesce" | "greatest" | "least", args) => compare_the_same(args, scope, utc),
+            ("coalesce" | "greatest" | "least", args) => share_a_type(args, scope, utc),
             ("concat", args) => args.iter().all(|arg| reads_as_text(arg, scope)),
-            ("date_part", [part, _]) => is_one_of(part, DATE_PARTS),
+            ("date_part", [part, value]) => {
+                is_one_of(part, DATE_PARTS)
+                    && matches!(
+                        value.get_type(scope),
+                        Ok(DataType::Date32 | DataType::Timestamp(..))
+                    )
+            }
             // Spark answers with an instant, also for a date or a timestamp without a zone.
             ("date_trunc", [unit, value]) => {
                 is_one_of(unit, DATE_TRUNC_UNITS)
-                    && (utc || matches!(value.get_type(scope), Ok(DataType::Timestamp(_, Some(_)))))
+                    && match value.get_type(scope) {
+                        Ok(DataType::Timestamp(_, Some(_))) => true,
+                        Ok(DataType::Date32 | DataType::Timestamp(_, None)) => utc,
+                        _ => false,
+                    }
             }
             ("substr" | "left" | "right" | "date_part" | "date_trunc", _) => false,
             _ => true,
@@ -142,6 +167,9 @@ fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema, utc: bool
 
 fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
     let same = |left: &Expr, right: &Expr| compares_the_same(left, right, scope, utc);
+    let same_as_each = |value: &Expr, others: &[&Expr]| {
+        others.iter().all(|other| same(value, other)) && agree(others, scope, utc)
+    };
     match expr {
         Expr::BinaryExpr(binary @ BinaryExpr { left, op, right }) => match op {
             Operator::Plus
@@ -153,10 +181,8 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
             Operator::And | Operator::Or => true,
             _ => same(left, right),
         },
-        Expr::InList(list) => list.list.iter().all(|item| same(&list.expr, item)),
-        Expr::Between(between) => {
-            same(&between.expr, &between.low) && same(&between.expr, &between.high)
-        }
+        Expr::InList(list) => same_as_each(&list.expr, &list.list.iter().collect::<Vec<_>>()),
+        Expr::Between(between) => same_as_each(&between.expr, &[&between.low, &between.high]),
         Expr::InSubquery(within) => {
             match (
                 within.expr.get_type(scope),
@@ -174,10 +200,13 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
                 .chain(case.else_expr.as_deref().cloned())
                 .collect();
             case.expr.as_deref().is_none_or(|value| {
-                case.when_then_expr
+                let whens: Vec<&Expr> = case
+                    .when_then_expr
                     .iter()
-                    .all(|(when, _)| same(value, when))
-            }) && compare_the_same(&results, scope, utc)
+                    .map(|(when, _)| when.as_ref())
+                    .collect();
+                same_as_each(value, &whens)
+            }) && share_a_type(&results, scope, utc)
         }
         Expr::Cast(cast) => cast_reads_the_same(cast, scope, utc),
         Expr::TryCast(_) => false,
@@ -256,12 +285,44 @@ fn operand_digits(operand: &Expr, data_type: &DataType) -> Option<(i16, i16)> {
     decimal_digits(data_type)
 }
 
-fn compare_the_same(values: &[Expr], scope: &DFSchema, utc: bool) -> bool {
-    values.iter().enumerate().all(|(i, left)| {
-        values[i + 1..]
-            .iter()
-            .all(|right| compares_the_same(left, right, scope, utc))
+/// Whether both engines give the first type that holds all the values the same meaning.
+fn share_a_type(values: &[Expr], scope: &DFSchema, utc: bool) -> bool {
+    distinct_types(values, scope).is_some_and(|types| {
+        every_pair(&types, |left, right| {
+            types_compare_the_same(left, right, utc)
+        })
     })
+}
+
+/// Whether the values one other is compared with are read alike whichever of their types
+/// an engine compares them in. A text among them was compared with that other already.
+fn agree(values: &[&Expr], scope: &DFSchema, utc: bool) -> bool {
+    distinct_types(values.iter().copied(), scope).is_some_and(|types| {
+        every_pair(&types, |left, right| {
+            is_string(left) || is_string(right) || types_compare_the_same(left, right, utc)
+        })
+    })
+}
+
+fn distinct_types<'a>(
+    values: impl IntoIterator<Item = &'a Expr>,
+    scope: &DFSchema,
+) -> Option<Vec<DataType>> {
+    let mut types = vec![];
+    for value in values {
+        let data_type = value.get_type(scope).ok()?;
+        if !types.contains(&data_type) {
+            types.push(data_type);
+        }
+    }
+    Some(types)
+}
+
+fn every_pair(types: &[DataType], same: impl Fn(&DataType, &DataType) -> bool) -> bool {
+    types
+        .iter()
+        .enumerate()
+        .all(|(i, left)| types[i + 1..].iter().all(|right| same(left, right)))
 }
 
 /// Whether both engines bring two values to one type without changing either. A plan is
@@ -308,8 +369,8 @@ fn literal_converts(expr: &Expr, to: &DataType) -> bool {
         (from, DataType::Date32 | DataType::Timestamp(..)) if is_string(&from) => {
             text_reads_the_same(&value, to)
         }
-        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
-            value.cast_to(to).is_ok_and(|instant| !instant.is_null())
+        (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(zone))) => {
+            names_one_instant(&value, zone)
         }
         _ => false,
     }
@@ -325,7 +386,9 @@ fn text_reads_the_same(value: &ScalarValue, to: &DataType) -> bool {
         DataType::Date32 => is_plain_date(text),
         // Without a zone in the type, Spark leaves out the one in the text.
         DataType::Timestamp(_, zone) => {
-            (zone.is_some() || is_plain_date(text) || is_plain_timestamp(text))
+            let plain = is_plain_date(text) || is_plain_timestamp(text);
+            zone.as_ref()
+                .map_or(plain, |zone| !plain || names_one_instant(value, zone))
                 // Spice compares a text with a timestamp to the nanosecond.
                 && value
                     .cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()))
@@ -333,6 +396,19 @@ fn text_reads_the_same(value: &ScalarValue, to: &DataType) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a time without a zone is neither skipped nor repeated by a change of the clocks
+/// in `zone`. Of a repeated one, Spark takes the first and Spice the second.
+fn names_one_instant(value: &ScalarValue, zone: &str) -> bool {
+    let (Ok(zone), Ok(ScalarValue::TimestampNanosecond(Some(time), _))) = (
+        zone.parse::<Tz>(),
+        value.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None)),
+    ) else {
+        return false;
+    };
+    let time = chrono::DateTime::from_timestamp_nanos(time).naive_utc();
+    zone.offset_from_local_datetime(&time).single().is_some()
 }
 
 /// Whether Spice reads a value as text, and writes it as Spark does.
@@ -443,7 +519,10 @@ fn cast_reads_the_same(cast: &Cast, scope: &DFSchema, utc: bool) -> bool {
 }
 
 fn is_plain_date(text: &str) -> bool {
-    text.len() == 10 && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
+    // As in TPC-DS, `1999-5-01`.
+    text.len() <= 10
+        && text.find('-') == Some(4)
+        && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
 }
 
 fn is_plain_timestamp(text: &str) -> bool {
@@ -631,6 +710,14 @@ mod tests {
             "CASE WHEN k = 1 THEN d ELSE f END",
             "m * CAST(2 AS BIGINT)",
             "d / 7",
+            "date_part('year', s)",
+            "date_trunc('year', s)",
+            "upper(k)",
+            "coalesce(r, 0)",
+            "greatest(d, f)",
+            "CASE WHEN k = 1 THEN r ELSE 0 END",
+            "b IN (m, f)",
+            "b BETWEEN m AND f",
             "d % 2",
             "m / 2",
         ]
@@ -670,6 +757,11 @@ mod tests {
             ("CAST(d AS DECIMAL(10,1))", "CAST(`d` AS DECIMAL(10,1))"),
             ("r > 3", "(`r` > 3)"),
             ("d / 2", "(`d` / 2)"),
+            ("k * (k % 3)", "(`k` * (`k` % 3L))"),
+            ("dt + INTERVAL '1 day'", "(`dt` + INTERVAL '1' DAY)"),
+            ("dt - INTERVAL '90 days'", "(`dt` - INTERVAL '90' DAY)"),
+            ("dt >= '1999-5-01'", "(`dt` >= '1999-5-01')"),
+            ("d IN (1, 2)", "`d` IN (1, 2)"),
             (
                 "k * CASE WHEN k = 1 THEN 2 ELSE 1 END",
                 "(`k` * CASE WHEN (`k` = 1) THEN 2L ELSE 1L END)",
@@ -726,6 +818,7 @@ mod tests {
             "k = v - 53",
             "v * 1.2 > f",
             "k - coalesce(v, 0)",
+            "dt BETWEEN '1999-5-01' AND CAST('1999-5-01' AS DATE) + INTERVAL '60 days'",
             "coalesce(d, 0) + coalesce(d, 0)",
             "s || ', ' || s",
             "CAST(d AS DECIMAL(15,4)) > 0",
@@ -748,6 +841,27 @@ mod tests {
         ] {
             assert!(sent_in("Etc/UTC", sql).is_some(), "{sql} stayed in Spice");
             assert_eq!(sent_in("America/Los_Angeles", sql), None, "{sql}");
+        }
+        // 01:30 comes twice on that day, and 02:30 does not come on the other.
+        let schema = DFSchema::try_from(Schema::new(vec![Field::new(
+            "t",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("America/Los_Angeles".into())),
+            true,
+        )]))
+        .expect("a valid schema");
+        for (time, one_instant) in [
+            ("2024-11-03 01:30:00", false),
+            ("2024-03-10 02:30:00", false),
+            ("2024-11-03 03:30:00", true),
+            ("2024-11-03T01:30:00-08:00", true),
+        ] {
+            let text = Expr::Literal(ScalarValue::from(time), None);
+            let compared = datafusion::prelude::col("t").eq(text);
+            assert_eq!(
+                function_support("America/Los_Angeles").supports(&compared, Some(&schema)),
+                one_instant,
+                "{time}"
+            );
         }
         for sql in [
             "date_trunc('month', ts)",

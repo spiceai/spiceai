@@ -14,14 +14,16 @@ sources:
       SPARK_NO_DAEMONIZE: '1'
       INIT: |
         CREATE TABLE t (id INT, k INT, big INT, s STRING, dt DATE, f32 FLOAT, ts TIMESTAMP, tsn TIMESTAMP_NTZ,
-          a DECIMAL(10,2), amount DECIMAL(18,10)) USING parquet;
+          a DECIMAL(10,2), amount DECIMAL(18,10), txt STRING) USING parquet;
         INSERT INTO t VALUES
           (1, 5, 2000000000, 'a', DATE'2024-01-07', CAST(1.5 AS FLOAT), TIMESTAMP'2024-03-01 12:34:56.123456Z',
-           TIMESTAMP_NTZ'2024-03-01 12:34:56.123456', 99999999.95, 60),
+           TIMESTAMP_NTZ'2024-03-01 12:34:56.123456', 99999999.95, 60, '2024-01-07'),
           (2, 7, 1, 'b', DATE'1969-12-31', CAST(2.5 AS FLOAT), TIMESTAMP'2024-03-01 20:00:00Z',
-           TIMESTAMP_NTZ'2024-03-01 20:00:00', 1.00, 1.0000000001),
+           TIMESTAMP_NTZ'2024-03-01 20:00:00', 1.00, 1.0000000001, '2024-01-08'),
           (3, -7, 1, 'c', DATE'1970-01-01', CAST(3.5 AS FLOAT), TIMESTAMP'2024-03-02 05:00:00Z',
-           TIMESTAMP_NTZ'2024-03-02 05:00:00', 2.00, 2);
+           TIMESTAMP_NTZ'2024-03-02 05:00:00', 2.00, 2, '1970-01-01T00:30:00+01:00');
+        CREATE TABLE autumn (id INT, ts TIMESTAMP) USING parquet;
+        INSERT INTO autumn VALUES (1, TIMESTAMP'2024-11-03 08:30:00Z'), (2, TIMESTAMP'2024-11-03 09:30:00Z');
     command:
       - bash
       - -c
@@ -45,6 +47,7 @@ spicepod:
       name: t
       params: &spark { spark_remote: 'sc://${sources.spark.host}:${sources.spark.port.15002}' }
     - { from: 'spark:default.t', name: copy, params: *spark, acceleration: { enabled: true } }
+    - { from: 'spark:default.autumn', name: autumn, params: *spark }
 
 steps:
   - start: { ready: false }
@@ -67,6 +70,8 @@ steps:
     contains: ['VirtualExecutionPlan name=SparkConnect', '* 1000000000L']
     omits: [FilterExec]
   - query: SELECT big * CASE WHEN id = 1 THEN 2 ELSE 1 END AS n FROM t WHERE id = 1
+    expect: { rows: [['4000000000']] }
+  - query: SELECT big * (k % 3) AS n FROM t WHERE id = 1
     expect: { rows: [['4000000000']] }
   # The sum of two INTs does not fit in one. Without ANSI mode Spark answers -294967296.
   - query: SELECT big + big AS twice FROM copy WHERE id = 1
@@ -91,6 +96,13 @@ steps:
     expect: &tenth { rows: [['2']] }
   - query: SELECT id FROM t WHERE amount * CAST(2 AS BIGINT) > 2 AND id = 2
     expect: *tenth
+  - query: SELECT id FROM t WHERE amount * 2 > 2 AND id = 2
+    expect: *tenth
+  # 16777217.5 is 16777218 as a REAL.
+  - query: SELECT id FROM copy WHERE coalesce(f32, 0) + CAST(16777216 AS REAL) = CAST(16777218 AS REAL) ORDER BY id
+    expect: &real { rows: [['1'], ['2']] }
+  - query: SELECT id FROM t WHERE coalesce(f32, 0) + CAST(16777216 AS REAL) = CAST(16777218 AS REAL) ORDER BY id
+    expect: *real
   # A nanosecond later than the value.
   - query: SELECT id FROM copy WHERE tsn < '2024-03-01 12:34:56.123456001'
     expect: &earlier { rows: [['1']] }
@@ -102,6 +114,19 @@ steps:
     expect: &before { rows: [['2']] }
   - query: SELECT id FROM t WHERE dt = '1970-01-01T00:30:00+01:00'
     expect: *before
+
+  - query: SELECT id FROM copy WHERE date_part('year', txt) = 1969
+    expect: &year { rows: [['3']] }
+  - query: SELECT id FROM t WHERE date_part('year', txt) = 1969
+    expect: *year
+  - query: SELECT CAST(dt + INTERVAL '1 day' AS VARCHAR) AS d FROM t WHERE id = 1
+    expect: { rows: [['2024-01-08']] }
+
+  # 01:30 came twice that night. PostgreSQL takes the second too.
+  - query: SELECT id FROM autumn WHERE ts = '2024-11-03 01:30:00'
+    expect: { rows: [['2']] }
+  - query: SELECT id FROM autumn WHERE ts = TIMESTAMP '2024-11-03 01:30:00'
+    expect: { rows: [['2']] }
 
   # 20:00 in UTC is 12:00 in Los Angeles, the zone of the column.
   - query: SELECT id FROM copy WHERE date_part('hour', ts) = 12
@@ -141,7 +166,7 @@ steps:
   - query: SELECT id FROM t WHERE amount * 2 > 100
     expect: { rows: [['1']] }
   - explain: SELECT id FROM t WHERE amount * 2 > 100
-    contains: ['VirtualExecutionPlan name=SparkConnect']
+    contains: ['VirtualExecutionPlan name=SparkConnect', '* 2L']
     omits: [FilterExec]
   - query: SELECT id FROM t WHERE t.k / 2 = 2 AND initcap(t.s) = 'A'
     expect: { rows: [['1']] }

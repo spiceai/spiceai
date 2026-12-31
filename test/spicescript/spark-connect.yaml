@@ -188,6 +188,7 @@ steps:
     expect: { rows: [['1'], ['2'], ['3'], ['5']] }
   # Spark keeps nine digits after the point in this sum.
   - query: SELECT dec + dec AS twice FROM scalars WHERE id = 1
+    comparison: exact
     expect: { rows: [['2469135780246913578024691356.0246913578']] }
   - explain: SELECT dec + dec AS twice FROM scalars WHERE id = 1
     omits: ['`dec` + ']
