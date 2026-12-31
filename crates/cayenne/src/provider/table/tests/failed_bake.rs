@@ -532,8 +532,19 @@ async fn a_bake_that_runs_out_of_memory_on_another_instance_too_is_handed_out_on
     table.ask_while_the_bake_is_out_of_reach(&replica).await;
     assert_eq!(backoff.last_pause(), first_pause, "no paused bake ran");
 
-    // The writer's turn, then another instance's, once a pause.
+    // The writer's merge took inputs of the lost bake, so after the pause the bake goes
+    // to the instance that asks first. Lost once more, it is the writer's to try.
     backoff.end_pause();
+    assert!(table.provider.leaves_bake_to_other_instances());
+    let bake = table.provider.hand_out_merge(None, true, true).await;
+    let bake = bake.expect("hand out").expect("a bake is due");
+    assert!(bake.bake, "the bake is tried again once its pause ends");
+    let error = replica.run_handed_out_merge(bake).await;
+    let error = error.expect_err("the bake still does not fit there");
+    assert!(error.is_resources_exhausted(), "{error}");
+    table.provider.expire_every_handed_out_merge();
+    table.ask_while_the_bake_is_out_of_reach(&replica).await;
+    assert_eq!(backoff.last_pause(), first_pause, "the writer did not try");
     table.trigger().await.expect("a pass");
     assert!(backoff.last_pause() > first_pause, "the bake failed again");
     backoff.hold_pause();
