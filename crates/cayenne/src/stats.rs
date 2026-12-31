@@ -796,7 +796,8 @@ pub fn serialize_file_statistics(stats: &FileStatistics) -> VortexResult<Vec<u8>
 /// expected schema.
 pub fn deserialize_file_statistics(bytes: &[u8], schema: &Schema) -> VortexResult<FileStatistics> {
     let struct_dtype = vortex_struct_dtype_from_schema(schema)?;
-    let fb_stats = flatbuffers::root::<vortex::file::flatbuffers::footer::FileStatistics>(bytes)?;
+    let fb_stats =
+        flatbuffers_vortex::root::<vortex::file::flatbuffers::footer::FileStatistics>(bytes)?;
     FileStatistics::from_flatbuffer(&fb_stats, &struct_dtype, &STATISTICS_SESSION)
 }
 

@@ -355,6 +355,17 @@ pub enum Error {
     #[snafu(display("Table '{table}' may be in an inconsistent state: {message}"))]
     IncompleteWrite { table: String, message: String },
 
+    /// An UPDATE whose change committed, after which making it visible on
+    /// this instance failed. The table refuses work until it is reloaded from
+    /// its catalog, and the statement must not run again.
+    #[snafu(display(
+        "Failed to show the committed UPDATE of dataset '{table}' to queries: {source}. The UPDATE committed, so do not run it again. The dataset reloads before it serves queries again. Report this at https://github.com/spiceai/spiceai/issues"
+    ))]
+    UpdateCommittedUnpublished {
+        table: String,
+        source: tokio::task::JoinError,
+    },
+
     /// A transaction across datasets whose outcome Spice could not learn: it
     /// committed on all of them or on none. The message names the datasets,
     /// what each refuses until Spice learns the outcome, and the cause.

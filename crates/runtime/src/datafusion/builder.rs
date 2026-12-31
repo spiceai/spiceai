@@ -1216,7 +1216,7 @@ impl DataFusionBuilder {
             ddl_enabled_catalogs,
             ddl_extension_store,
             datafusion_ref,
-            state_location_check: None,
+            state_location_check: Arc::default(),
             caching,
             plans_generation: TokioRwLock::new(0),
             federated_templates: super::federated_template::FederatedTemplates::default(),
@@ -2176,6 +2176,12 @@ mod tests {
     /// Whether `name` is a Cayenne logical rule `CayenneOptimizerRules` selects.
     fn is_selectable_cayenne_logical_rule(name: &str) -> bool {
         name.starts_with("cayenne_") && name != CAYENNE_JSON_KEY_REWRITE
+    }
+
+    const CAYENNE_PROVEN_CONJUNCT_REMOVAL: &str = "CayenneProvenConjunctRemoval";
+
+    fn is_selectable_cayenne_physical_rule(name: &str) -> bool {
+        name.starts_with("Cayenne") && name != CAYENNE_PROVEN_CONJUNCT_REMOVAL
     }
 
     use arrow::datatypes::{DataType, Field, Schema};
@@ -4432,7 +4438,7 @@ mod tests {
             .physical_optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("Cayenne"))
+            .filter(|name| is_selectable_cayenne_physical_rule(name))
             .collect();
 
         assert_eq!(
@@ -4566,8 +4572,15 @@ mod tests {
             !state
                 .physical_optimizers()
                 .iter()
-                .any(|r| r.name().starts_with("Cayenne")),
+                .any(|r| is_selectable_cayenne_physical_rule(r.name())),
             "No Cayenne physical optimizer rules should be registered when rule selection is none"
+        );
+        assert!(
+            state
+                .physical_optimizers()
+                .iter()
+                .any(|r| r.name() == CAYENNE_PROVEN_CONJUNCT_REMOVAL),
+            "The Cayenne engine installs the proven conjunct removal whatever rules are selected"
         );
     }
 
@@ -5278,7 +5291,7 @@ mod tests {
             .physical_optimizers()
             .iter()
             .map(|rule| rule.name().to_string())
-            .filter(|rule_name| rule_name.starts_with("Cayenne"))
+            .filter(|rule_name| is_selectable_cayenne_physical_rule(rule_name))
             .collect();
 
         (logical_rule_names, physical_rule_names)

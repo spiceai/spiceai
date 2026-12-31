@@ -24,22 +24,49 @@ limitations under the License.
 //! query at the top level (or under `Should`, e.g. `a OR NOT b`) is wrapped as
 //! `Must(AllQuery)` plus those `MustNot` clauses. A leading `NOT x` / `-x` is
 //! therefore every document except `x`.
+//!
+//! The same pass applies [`keep_range_score`] to every clause.
 
-use tantivy::query::{AllQuery, BooleanQuery, Occur, Query};
+use tantivy::query::{AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, RangeQuery};
+use tantivy::schema::Schema;
+
+use super::index::is_fast_metadata_integer;
 
 /// Rewrite parsed full-text queries so `AND NOT` / a leading `NOT` match documents.
 #[must_use]
-pub(crate) fn rewrite_negative_clauses(query: Box<dyn Query>) -> Box<dyn Query> {
-    rewrite_boolean_query(query.as_ref(), true).unwrap_or(query)
+pub(crate) fn rewrite_negative_clauses(query: Box<dyn Query>, schema: &Schema) -> Box<dyn Query> {
+    rewrite_boolean_query(query.as_ref(), schema, true).unwrap_or(query)
 }
 
-fn rewrite_boolean_query(query: &dyn Query, wrap_pure_negative: bool) -> Option<Box<dyn Query>> {
+/// Give a range over a fast stored integer column a score of 1.0 in every segment.
+///
+/// In a segment where every document is in range, such a range becomes an `AllScorer`, which
+/// `BooleanQuery` drops from a conjunction together with its score. Hits in that segment would
+/// then rank below equal hits in other segments.
+#[must_use]
+pub(crate) fn keep_range_score(query: Box<dyn Query>, schema: &Schema) -> Box<dyn Query> {
+    let loses_score = query
+        .as_any()
+        .downcast_ref::<RangeQuery>()
+        .is_some_and(|range| is_fast_metadata_integer(schema, range.field()));
+    if loses_score {
+        Box::new(ConstScoreQuery::new(query, 1.0))
+    } else {
+        query
+    }
+}
+
+fn rewrite_boolean_query(
+    query: &dyn Query,
+    schema: &Schema,
+    wrap_pure_negative: bool,
+) -> Option<Box<dyn Query>> {
     let boolean = query.as_any().downcast_ref::<BooleanQuery>()?;
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(boolean.clauses().len());
 
     for (occur, child) in boolean.clauses() {
-        let rewritten =
-            rewrite_boolean_query(child.as_ref(), false).unwrap_or_else(|| child.box_clone());
+        let rewritten = rewrite_boolean_query(child.as_ref(), schema, false)
+            .unwrap_or_else(|| keep_range_score(child.box_clone(), schema));
         if *occur == Occur::Must
             && let Some(inner) = rewritten.as_any().downcast_ref::<BooleanQuery>()
             && is_pure_must_not(inner)
@@ -165,8 +192,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("parse {query:?}: {e}"))
     }
 
-    fn parse_rewritten(parser: &QueryParser, query: &str) -> Box<dyn Query> {
-        super::super::parse_user_query(parser, query)
+    fn parse_rewritten(parser: &QueryParser, index: &Index, query: &str) -> Box<dyn Query> {
+        super::super::parse_user_query(parser, &index.schema(), query)
             .unwrap_or_else(|e| panic!("parse_user_query {query:?}: {e}"))
     }
 
@@ -227,8 +254,8 @@ mod tests {
 
     #[test]
     fn rewrite_flattens_and_not_to_the_and_minus_shape() {
-        let (parser, _) = parser_and_index();
-        let rewritten = describe_query(parse_rewritten(&parser, "a AND NOT b").as_ref());
+        let (parser, index) = parser_and_index();
+        let rewritten = describe_query(parse_rewritten(&parser, &index, "a AND NOT b").as_ref());
         let and_minus = describe_query(parse_raw(&parser, "a AND -b").as_ref());
         assert_eq!(
             rewritten, and_minus,
@@ -236,26 +263,26 @@ mod tests {
         );
         assert_eq!(
             rewritten,
-            describe_query(parse_rewritten(&parser, "a AND -b").as_ref()),
+            describe_query(parse_rewritten(&parser, &index, "a AND -b").as_ref()),
             "rewriting AND - must be a no-op"
         );
     }
 
     #[test]
     fn rewrite_turns_a_leading_not_into_all_except() {
-        let (parser, _) = parser_and_index();
+        let (parser, index) = parser_and_index();
         assert!(
             parser.parse_query("NOT furiously").is_err(),
             "Tantivy forbids a query of only excluding terms"
         );
-        let described = describe_query(parse_rewritten(&parser, "NOT furiously").as_ref());
+        let described = describe_query(parse_rewritten(&parser, &index, "NOT furiously").as_ref());
         assert!(
             described.starts_with("(+* -"),
             "NOT x must become Must(AllQuery) + MustNot(x), got {described}"
         );
         assert_eq!(
             described,
-            describe_query(parse_rewritten(&parser, "-furiously").as_ref()),
+            describe_query(parse_rewritten(&parser, &index, "-furiously").as_ref()),
             "NOT x and a leading -x must rewrite the same way"
         );
     }
@@ -279,7 +306,7 @@ mod tests {
         ];
         for (and_not, minus, expected) in cases {
             let raw = parse_raw(&parser, and_not);
-            let rewritten = rewrite_negative_clauses(raw.box_clone());
+            let rewritten = rewrite_negative_clauses(raw.box_clone(), &index.schema());
             let minus_query = parse_raw(&parser, minus);
             let raw_count = hit_count(&index, raw.as_ref());
             let rewritten_count = hit_count(&index, rewritten.as_ref());
@@ -303,12 +330,18 @@ mod tests {
     fn not_alone_matches_every_document_except_the_term() {
         let (parser, index) = parser_and_index();
         assert_eq!(
-            hit_count(&index, parse_rewritten(&parser, "NOT furiously").as_ref()),
+            hit_count(
+                &index,
+                parse_rewritten(&parser, &index, "NOT furiously").as_ref()
+            ),
             3,
             "NOT furiously must keep the three documents that do not contain it"
         );
         assert_eq!(
-            hit_count(&index, parse_rewritten(&parser, "-furiously").as_ref()),
+            hit_count(
+                &index,
+                parse_rewritten(&parser, &index, "-furiously").as_ref()
+            ),
             3
         );
     }
@@ -318,7 +351,7 @@ mod tests {
         let (parser, index) = parser_and_index();
         let dolphins = hit_count(&index, parse_raw(&parser, "dolphins").as_ref());
         let raw = parse_raw(&parser, "dolphins OR NOT furiously");
-        let rewritten = rewrite_negative_clauses(raw.box_clone());
+        let rewritten = rewrite_negative_clauses(raw.box_clone(), &index.schema());
         assert_eq!(dolphins, 3);
         assert_eq!(
             hit_count(&index, raw.as_ref()),
