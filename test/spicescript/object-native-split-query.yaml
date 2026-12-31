@@ -6,9 +6,8 @@ description: >
   logs dataset (`runtime.params.cayenne_vnext: enabled`). A and B split their
   queries over all three, whatever they cost (a test control), and C runs its
   own alone but reads files for the others. The same queries return the same
-  rows on each, and rows the scenario knows: counts, groups, and the first rows
-  of an order. Then C is killed, and the next queries of A and B, split over an
-  instance that is gone, still return every row.
+  rows on each, and rows the scenario knows. Then C is killed, and the next
+  queries of A and B, split over an instance that is gone, still return every row.
 
 sources:
   lake: { kind: rustfs }
@@ -93,9 +92,6 @@ steps:
         - ['a', 'load', '1000', '20']
         - ['b', 'load', '1000', '20']
         - ['c', 'load', '1000', '20']
-  - &first_rows
-    query: SELECT body FROM otel_logs WHERE body LIKE '%/load/7/%' ORDER BY body DESC LIMIT 3
-    expect: { rows: [['c/load/7/9'], ['c/load/7/8'], ['c/load/7/7']] }
   - query: SELECT count(*) AS n FROM otel_logs WHERE body LIKE 'none%'
     expect: { rows: [['0']] }
   - assert-log: { contains: "Reading \\d+ data files of dataset 'otel_logs' for a query of another instance" }
@@ -108,8 +104,6 @@ steps:
   - kill-spiced: {}
     only: c
   - <<: *groups
-    only: [a, b]
-  - <<: *first_rows
     only: [a, b]
   - assert-log: { contains: 'so this instance runs it alone' }
     only: [a, b]

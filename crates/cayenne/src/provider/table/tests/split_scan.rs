@@ -24,7 +24,7 @@ use super::inline_json_keys;
 use super::staged_files::Fixture;
 use super::*;
 use crate::metastore::object_native::NativeCatalogConfig;
-use crate::optimizer_rules::{CayenneFileAggregateCacheRewriter, CayenneTopKFileOrder};
+use crate::optimizer_rules::CayenneFileAggregateCacheRewriter;
 use crate::provider::split_scan::{CayenneFilesScanExec, SplitOver, run_part, split_scan};
 use arrow::array::{Int64Array, StringArray};
 use datafusion::datasource::MemTable;
@@ -75,8 +75,7 @@ async fn table(name: &'static str, ctx: &SessionContext) -> (Fixture, Vec<i64>) 
 fn session() -> SessionContext {
     let state = SessionStateBuilder::new()
         .with_default_features()
-        .with_config(SessionConfig::new().with_target_partitions(4))
-        .with_physical_optimizer_rule(Arc::new(CayenneTopKFileOrder::new()));
+        .with_config(SessionConfig::new().with_target_partitions(4));
     SessionContext::new_with_state(state.build())
 }
 
@@ -176,18 +175,12 @@ async fn split_aggregates_read_every_row_once() {
         format!(
             "SELECT id % 5 AS k, avg(value) AS a FROM {name} WHERE id > 200 GROUP BY 1 HAVING count(*) > 2 ORDER BY 2 LIMIT 3"
         ),
-        format!("SELECT id, value FROM {name} ORDER BY id DESC LIMIT 7"),
-        format!("SELECT id FROM {name} WHERE id % 100 = 1 ORDER BY value LIMIT 9"),
     ] {
         let plan = plan(&ctx, &query).await;
         let whole = displayable(plan.as_ref()).indent(true).to_string();
         let Some(split) = split(&plan) else {
             panic!("{query} was not split:\n{whole}");
         };
-        // A top-K is split after it ran for a while, which must not show in the parts.
-        if query.contains("LIMIT 7") || query.contains("LIMIT 9") {
-            rows(&ctx, plan).await;
-        }
         for shares in &split.shares {
             assert_eq!(shares.len(), SERVERS);
             for share in shares {

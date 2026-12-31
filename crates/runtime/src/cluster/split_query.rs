@@ -41,7 +41,6 @@ use datafusion::execution::{
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::{
     RecordBatchReceiverStreamBuilder, RecordBatchStreamAdapter,
 };
@@ -90,11 +89,6 @@ const BUILD_HEADER: HeaderName = HeaderName::from_static("spice-build");
 /// About how much longer a query takes for being split: it plans and sends the
 /// parts, waits for the last of them and adds them up.
 const SPLIT_COST: Duration = Duration::from_millis(20);
-
-/// How long a top-K runs alone before it is split. What it reads shows only then:
-/// it is done after the newest files when they hold enough matching rows, and
-/// reads every file when there are too few.
-const TOP_K_ALONE: Duration = Duration::from_millis(50);
 
 /// For end-to-end tests: with `off` this server splits none of its queries, with
 /// `always` those too that are not worth it. It runs its part of the others'
@@ -255,11 +249,9 @@ impl QueryServers {
         alone: Arc<dyn ExecutionPlan>,
         parts: Arc<Parts>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let top_k = self.test != TestSplit::Always && split.exists(collects_top_k)?;
         Ok(Arc::new(SplitQueryExec {
             input: one_partition(split),
             alone: one_partition(alone),
-            alone_for: top_k.then_some(TOP_K_ALONE),
             parts,
             link: Arc::clone(&self.link),
         }))
@@ -296,15 +288,6 @@ async fn run_collection(
         })
     })
     .map(|plan| plan.data)
-}
-
-/// Whether `node` collects the rows of a top-K that each server runs.
-fn collects_top_k(node: &Arc<dyn ExecutionPlan>) -> Result<bool> {
-    let parts = node.children().into_iter();
-    let mut parts = parts.filter(|_| node.is::<NetworkCoalesceExec>());
-    parts.try_fold(false, |found, part| {
-        Ok(found || part.exists(|node| Ok(node.is::<SortExec>() && node.fetch().is_some()))?)
-    })
 }
 
 /// The servers one query is split over.
@@ -579,8 +562,6 @@ struct SplitQueryExec {
     input: Arc<dyn ExecutionPlan>,
     /// The plan that was not split.
     alone: Arc<dyn ExecutionPlan>,
-    /// How long `alone` runs before the parts are sent, if it does.
-    alone_for: Option<Duration>,
     parts: Arc<Parts>,
     link: Arc<ServerLink>,
 }
@@ -596,11 +577,7 @@ impl fmt::Debug for SplitQueryExec {
 
 impl DisplayAs for SplitQueryExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SplitQueryExec: servers={}", self.parts.servers().len())?;
-        match self.alone_for {
-            Some(alone_for) => write!(f, ", alone_for={alone_for:?}"),
-            None => Ok(()),
-        }
+        write!(f, "SplitQueryExec: servers={}", self.parts.servers().len())
     }
 }
 
@@ -665,7 +642,6 @@ impl ExecutionPlan for SplitQueryExec {
         let split_context = Arc::clone(&context);
         Ok(split_or_alone(
             self.schema(),
-            self.alone_for,
             move || split.execute_split(partition, &split_context),
             move || alone.execute(partition, Arc::clone(&context)),
             Arc::clone(&self.parts),
@@ -710,28 +686,16 @@ impl SplitQueryExec {
     }
 }
 
-/// The rows of `alone` when it returns the first within `alone_for`, else of
-/// `split`, or again of `alone` when `split` fails before its first row for a
-/// reason that is not the query's own. Once rows were returned a failure is an
+/// The rows of `split`, or of `alone` when `split` fails before its first row for
+/// a reason that is not the query's own. Once rows were returned a failure is an
 /// error: `alone` would return them again.
 fn split_or_alone(
     schema: SchemaRef,
-    alone_for: Option<Duration>,
     split: impl FnOnce() -> Result<SendableRecordBatchStream> + Send + 'static,
-    alone: impl Fn() -> Result<SendableRecordBatchStream> + Send + 'static,
+    alone: impl FnOnce() -> Result<SendableRecordBatchStream> + Send + 'static,
     parts: Arc<Parts>,
 ) -> SendableRecordBatchStream {
     let rows = futures::stream::once(async move {
-        // Stopped, not dropped, when its time is up: should the parts fail, it goes
-        // on from there.
-        let mut started = None;
-        if let Some(alone_for) = alone_for {
-            let mut rows = alone()?;
-            if let Ok(first) = tokio::time::timeout(alone_for, rows.next()).await {
-                return Ok(futures::stream::iter(first).chain(rows).boxed());
-            }
-            started = Some(rows);
-        }
         let failed = match split() {
             Ok(mut split) => match split.next().await {
                 Some(Err(source)) => source,
@@ -745,10 +709,7 @@ fn split_or_alone(
         tracing::debug!(
             "A query split over several instances failed, so this instance runs it alone: {failed}"
         );
-        let mut alone = match started {
-            Some(rows) => rows,
-            None => alone()?,
-        };
+        let mut alone = alone()?;
         let first = alone.next().await.transpose()?;
         parts.made_up_for(&failed);
         Ok(futures::stream::iter(first.map(Ok)).chain(alone).boxed())
@@ -857,7 +818,6 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::limit::LocalLimitExec;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn rows(answers: Vec<Result<i64>>) -> SendableRecordBatchStream {
         let batches: Vec<_> = answers
@@ -889,7 +849,6 @@ mod tests {
     async fn answer(split: Result<SendableRecordBatchStream>) -> (Vec<RecordBatch>, bool) {
         let mut stream = split_or_alone(
             batch(0).schema(),
-            None,
             move || split,
             || Ok(rows(vec![Ok(7)])),
             parts(&Arc::default()),
@@ -945,49 +904,9 @@ mod tests {
                 Some(value) => Ok(rows(vec![Ok(value)])),
                 None => Err(failure()),
             };
-            let answers = split_or_alone(batch(0).schema(), None, split, alone, parts);
+            let answers = split_or_alone(batch(0).schema(), split, alone, parts);
             assert_eq!(answers.collect::<Vec<_>>().await[0].is_ok(), at_fault);
             assert_eq!(failed.contains(&server("other")), at_fault);
-        }
-    }
-
-    /// A top-K that takes long alone is split, and goes on alone, from where it
-    /// was, when the split fails.
-    #[tokio::test(start_paused = true)]
-    async fn a_query_run_alone_for_a_while_is_split_when_it_takes_longer() {
-        let limit = Duration::from_millis(100);
-        for (takes, split_fails, returned, splits) in [
-            (limit / 2, false, 7, 0),
-            (limit * 2, false, 1, 1),
-            (limit * 2, true, 7, 1),
-        ] {
-            let (starts, sent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-            let split = {
-                let sent = Arc::clone(&sent);
-                move || {
-                    sent.fetch_add(1, Ordering::Relaxed);
-                    let lost = DataFusionError::Execution("the server stopped".to_string());
-                    Ok(rows(vec![if split_fails { Err(lost) } else { Ok(1) }]))
-                }
-            };
-            let alone = {
-                let starts = Arc::clone(&starts);
-                move || {
-                    starts.fetch_add(1, Ordering::Relaxed);
-                    let rows = futures::stream::once(async move {
-                        tokio::time::sleep(takes).await;
-                        Ok(batch(7))
-                    });
-                    Ok(Box::pin(RecordBatchStreamAdapter::new(batch(0).schema(), rows)) as _)
-                }
-            };
-            let parts = parts(&Arc::default());
-            let answers = split_or_alone(batch(0).schema(), Some(limit), split, alone, parts);
-            let answers: Vec<_> = answers.collect().await;
-            assert_eq!(answers.len(), 1);
-            assert_eq!(*answers[0].as_ref().expect("a row"), batch(returned));
-            assert_eq!(starts.load(Ordering::Relaxed), 1);
-            assert_eq!(sent.load(Ordering::Relaxed), splits);
         }
     }
 

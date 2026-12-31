@@ -347,20 +347,6 @@ impl VortexSource {
         self
     }
 
-    /// This source with each filter it holds replaced by what `rewrite` makes of it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of `rewrite`.
-    pub fn map_filters(
-        mut self,
-        rewrite: impl Fn(Arc<dyn PhysicalExpr>) -> DFResult<Arc<dyn PhysicalExpr>>,
-    ) -> DFResult<Self> {
-        self.full_predicate = self.full_predicate.map(&rewrite).transpose()?;
-        self.vortex_predicate = self.vortex_predicate.map(&rewrite).transpose()?;
-        Ok(self)
-    }
-
     /// The number of splits this source decodes CONCURRENTLY inside one file scan
     /// for `base_config`.
     ///

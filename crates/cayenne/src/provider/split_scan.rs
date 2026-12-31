@@ -14,8 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Runs a query's partial aggregate, or its top-K, on every server that shares a
-//! table.
+//! Runs a query's partial aggregate on every server that shares a table.
 //!
 //! [`split_scan`] rewrites a finished physical plan
 //!
@@ -31,8 +30,6 @@ limitations under the License.
 //!                         Partial aggregate <- its own data files
 //!                      <- Partial aggregate <- rows in memory, here
 //! ```
-//!
-//! and a top-K into one over each server's top-K and the rows in memory.
 //!
 //! The server that took the query planned the scan, so its view of the table
 //! is the only one the query reads: which data files hold its rows, and which
@@ -98,7 +95,7 @@ use super::scan::{CayenneAccelerationExec, SharedTable, SnapshotScanRef};
 use super::scan_cost::time_saved;
 use super::table::CayenneTableProvider;
 use crate::json_shred::{computes_json_key, reads_memory};
-use crate::optimizer_rules::{CayenneFileAggregateCacheRewriter, CayenneTopKFileOrder};
+use crate::optimizer_rules::CayenneFileAggregateCacheRewriter;
 
 /// The servers a plan is split over, and the nodes that reach them.
 pub struct SplitOver<'a> {
@@ -119,24 +116,15 @@ pub struct SplitOver<'a> {
 pub type ShareNode<'a> = dyn Fn(Arc<dyn ExecutionPlan>, Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>>
     + 'a;
 
-/// `plan` with its partial aggregate or top-K run on the servers of `over`, or
-/// `None` for a plan that is not one of those of one shared table under nodes
-/// that only combine its rows, or is not worth splitting.
+/// `plan` with its partial aggregate run on the servers of `over`, or `None` for
+/// a plan that is not an aggregate of one shared table under nodes that only
+/// combine its rows, or is not worth splitting.
 ///
 /// # Errors
 ///
 /// Returns an error if a node of the plan cannot be rebuilt over new inputs.
 pub fn split_scan(
     plan: &Arc<dyn ExecutionPlan>,
-    over: &SplitOver<'_>,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    split_beneath(plan, None, over)
-}
-
-/// [`split_scan`] for a `plan` that `scan` is above, if any is.
-fn split_beneath(
-    plan: &Arc<dyn ExecutionPlan>,
-    scan: Option<&CayenneAccelerationExec>,
     over: &SplitOver<'_>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let cached = plan.downcast_ref::<CayenneFileAggregateExec>();
@@ -147,19 +135,13 @@ fn split_beneath(
     {
         return Ok(Some(split));
     }
-    if let Some(sort) = plan.downcast_ref::<SortExec>()
-        && let Some(split) = split_top_k(plan, sort, scan, over)?
-    {
-        return Ok(Some(split));
-    }
     if !combines_states(plan) {
         return Ok(None);
     }
     let [input] = plan.children()[..] else {
         return Ok(None);
     };
-    let scan = plan.downcast_ref::<CayenneAccelerationExec>().or(scan);
-    split_beneath(input, scan, over)?
+    split_scan(input, over)?
         .map(|input| over_input(plan, input))
         .transpose()
 }
@@ -189,8 +171,6 @@ fn combines_states(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<GlobalLimitExec>()
         || plan.is::<LocalLimitExec>()
         || plan.is::<CooperativeExec>()
-        || plan.is::<SchemaCastScanExec>()
-        || plan.is::<CayenneAccelerationExec>()
 }
 
 fn split_aggregate(
@@ -237,100 +217,9 @@ fn split_aggregate(
     }
 }
 
-/// `sort`, over what the same top-K keeps of each server's files and the rows in
-/// memory. The optimizer moves a top-K beneath the node of the scan, which is
-/// `above` then, to the union of the files and the rows in memory.
-fn split_top_k(
-    plan: &Arc<dyn ExecutionPlan>,
-    sort: &SortExec,
-    above: Option<&CayenneAccelerationExec>,
-    over: &SplitOver<'_>,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if sort.fetch().is_none() || plan.output_partitioning().partition_count() > 1 {
-        return Ok(None);
-    }
-    let Some(mut scan) = above.map_or_else(|| Scan::find(sort.input()), Scan::of) else {
-        return Ok(None);
-    };
-    let top_k = |input| {
-        let sort = SortExec::new(sort.expr().clone(), input).with_fetch(sort.fetch());
-        Arc::new(sort) as Arc<dyn ExecutionPlan>
-    };
-    // A top-K narrows its filter to the rows before the last one it keeps, which
-    // would drop that row from another. So `sort`, the parts and the one above
-    // them each have their own.
-    let part = top_k(Arc::clone(sort.input()));
-    let filter = |sort: &Arc<dyn ExecutionPlan>| sort.dynamic_expressions_produced().pop();
-    scan.top_k = filter(plan)
-        .and_then(|filter| filter.expression_id())
-        .zip(filter(&part));
-    if !(over.worth)(time_saved(sort.input(), over.servers)?) {
-        return Ok(None);
-    }
-    let Some(Parts {
-        files: Some(files),
-        here,
-    }) = parts(sort.input(), &scan, over)?
-    else {
-        return Ok(None);
-    };
-    if let Some((filter, _)) = &scan.top_k {
-        for rows in here.iter().chain([&files]) {
-            if rows.exists(|node| holds(node, *filter))? {
-                return Ok(None);
-            }
-        }
-    }
-    let collected = (over.collect)(over_input(&part, files)?)?;
-    let collected: Arc<dyn ExecutionPlan> = match above {
-        Some(_) => collected,
-        None => Arc::new(scan.exec.holding_files_for(collected)),
-    };
-    let mut rows = vec![collected];
-    rows.extend(here);
-    let Some(rows) = union(rows)? else {
-        return Ok(None);
-    };
-    Ok(Some(top_k(Arc::new(CoalescePartitionsExec::new(rows)))))
-}
-
-/// Whether `node` itself evaluates the expression with the ID `filter`.
-fn holds(node: &Arc<dyn ExecutionPlan>, filter: u64) -> Result<bool> {
-    let mut holds = false;
-    node.apply_expressions(&mut |root| {
-        root.apply(|expr| {
-            holds |= expr.expression_id() == Some(filter);
-            Ok(TreeNodeRecursion::Continue)
-        })
-    })?;
-    Ok(holds)
-}
-
-/// `predicate` with the dynamic filter `own` where it has the one with the ID
-/// `filter`.
-fn with_own_filter(
-    predicate: Arc<dyn PhysicalExpr>,
-    filter: u64,
-    own: &Arc<dyn PhysicalExpr>,
-) -> Result<Arc<dyn PhysicalExpr>> {
-    predicate
-        .transform_up(|expr| {
-            if expr.expression_id() != Some(filter) {
-                return Ok(Transformed::no(expr));
-            }
-            // The scan may have other indices for the columns the top-K compares.
-            let columns = expr.children().into_iter().map(Arc::clone).collect();
-            Arc::clone(own)
-                .with_new_children(columns)
-                .map(Transformed::yes)
-        })
-        .data()
-}
-
 /// One server's part of a split plan as that server runs it: its partial
 /// aggregate answers files from the per-file aggregate cache of the table, which
-/// this server's own queries use too, if the whole plan did, and its top-K reads
-/// the best files first.
+/// this server's own queries use too, if the whole plan did.
 ///
 /// # Errors
 ///
@@ -346,36 +235,27 @@ pub fn run_part(part: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> 
             })
         })
         .data()?;
-    let options = ConfigOptions::default();
-    let part = CayenneTopKFileOrder::new().optimize(part, &options)?;
-    CayenneFileAggregateCacheRewriter.optimize(part, &options)
+    CayenneFileAggregateCacheRewriter.optimize(part, &ConfigOptions::default())
 }
 
-/// The one scan of a shared table beneath a partial aggregate or a top-K.
+/// The one scan of a shared table beneath a partial aggregate.
 struct Scan<'a> {
     exec: &'a CayenneAccelerationExec,
     table: &'a Arc<SharedTable>,
     /// Whether the aggregate may answer files from the per-file aggregate cache.
     cached: bool,
-    /// The ID of the top-K's dynamic filter, and the one of each server's top-K.
-    top_k: Option<(u64, Arc<dyn PhysicalExpr>)>,
 }
 
 impl<'a> Scan<'a> {
-    fn of(exec: &'a CayenneAccelerationExec) -> Option<Self> {
-        Some(Self {
-            exec,
-            table: exec.shared_table()?,
-            cached: false,
-            top_k: None,
-        })
-    }
-
     fn find(plan: &'a Arc<dyn ExecutionPlan>) -> Option<Self> {
         let mut plan = plan;
         loop {
             if let Some(exec) = plan.downcast_ref::<CayenneAccelerationExec>() {
-                return Self::of(exec);
+                return Some(Self {
+                    exec,
+                    table: exec.shared_table()?,
+                    cached: false,
+                });
             }
             if !maps_rows(plan) {
                 return None;
@@ -496,13 +376,13 @@ fn file_shares(
     let Some((config, source)) = vortex_scan(plan) else {
         return Ok(None);
     };
-    let top_k = scan.top_k.as_ref();
     let plain_scan = config.limit.is_none()
         && config.output_partitioning.is_none()
         && config.table_partition_cols().is_empty()
-        && !config.file_source().filter().is_some_and(|predicate| {
-            changes_while_running(&predicate, top_k.map(|(filter, _)| *filter))
-        })
+        && !config
+            .file_source()
+            .filter()
+            .is_some_and(|predicate| changes_while_running(&predicate))
         && !reads_json_keys(config);
     if !plain_scan {
         return Ok(None);
@@ -523,15 +403,9 @@ fn file_shares(
             group.push(file.clone());
         }
     }
-    let source = match top_k {
-        Some((filter, own)) => source
-            .clone()
-            .map_filters(|predicate| with_own_filter(predicate, *filter, own))?,
-        None => source.clone(),
-    };
     // The scan's statistics and order describe all of its files.
     let base = FileScanConfigBuilder::from(config.clone())
-        .with_source(Arc::new(source))
+        .with_source(Arc::new(source.clone()))
         .with_file_groups(Vec::new())
         .with_statistics(Statistics::new_unknown(
             config.file_source().table_schema().table_schema(),
@@ -577,15 +451,10 @@ fn reads_json_keys(config: &FileScanConfig) -> bool {
             .is_some_and(|filter| computes_json_key(&filter))
 }
 
-/// Whether a query changes `predicate` while it runs, but for the dynamic filter
-/// `top_k`.
-fn changes_while_running(predicate: &Arc<dyn PhysicalExpr>, top_k: Option<u64>) -> bool {
+/// Whether a query changes `predicate` while it runs.
+fn changes_while_running(predicate: &Arc<dyn PhysicalExpr>) -> bool {
     predicate.is::<DynamicFilterPhysicalExpr>()
-        && (top_k.is_none() || predicate.expression_id() != top_k)
-        || predicate
-            .children()
-            .into_iter()
-            .any(|child| changes_while_running(child, top_k))
+        || predicate.children().into_iter().any(changes_while_running)
 }
 
 /// Whether every row stored in `file` is a row of the table.
