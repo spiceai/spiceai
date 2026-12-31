@@ -41,6 +41,8 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_sim::Op;
 use object_store_sim::fault::{Applied, Fault, FaultStore};
 
+mod paging;
+
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const TABLE: &str = "orders";
 /// Short, so a lapse takes well under a second.

@@ -33,6 +33,7 @@ use super::paged::{
 use super::{
     Candidate, CoversFiles, FileState, IndexRun, IndexView, Layers, MERGE_FANOUT,
     REWRITE_RETIRED_ROWS_IN, RunEntry, TieredIndex, any_live, live_files, outdated, tier,
+    transition_runs,
 };
 use crate::persist;
 
@@ -294,6 +295,86 @@ impl TieredIndex {
             )));
         }
         added
+    }
+
+    /// Makes the paged runs of a replica those its writer has registered: the
+    /// published ones `keep` accepts and `add`. Of runs over one file, as a
+    /// merged run and a source of it are, the one with the most live files owns
+    /// it, and a paged run owns a file before any resident one. Returns the runs
+    /// of either kind that own no file and are not published.
+    ///
+    /// The caller takes `live` as for [`Self::publish_paged`].
+    pub fn follow_paged(
+        &self,
+        add: Vec<PagedRun>,
+        keep: impl Fn(&PagedRun) -> bool,
+        live: &HashSet<&str>,
+    ) -> Vec<Arc<PagedRun>> {
+        let _swap = self.swap.lock();
+        let now = self.layers.load_full();
+        let mut left = Vec::new();
+        let mut candidates: Vec<(usize, RunEntry<PagedRun>)> = Vec::new();
+        let published = now.paged.iter().cloned();
+        let added = add.into_iter().map(|run| RunEntry {
+            files: vec![FileState::Retired; run.files().len()].into(),
+            run: Arc::new(run),
+        });
+        for (at, entry) in published.chain(added).enumerate() {
+            if entry.run.encoding() != self.encoder.word_identity()
+                || (at < now.paged.len() && !keep(&entry.run))
+            {
+                left.push(entry.run);
+                continue;
+            }
+            let files = entry.run.files().iter();
+            candidates.push((files.filter(|file| live.contains(&***file)).count(), entry));
+        }
+        candidates.sort_by_key(|(live, entry)| (std::cmp::Reverse(*live), entry.run.len()));
+        let mut owned: HashSet<Arc<str>> = HashSet::new();
+        let mut paged = Vec::with_capacity(candidates.len());
+        for (_, entry) in candidates {
+            let files: Arc<[FileState]> = (entry.run.files().iter())
+                .map(|file| {
+                    if live.contains(&**file) && owned.insert(Arc::clone(file)) {
+                        FileState::Seen
+                    } else {
+                        FileState::Retired
+                    }
+                })
+                .collect();
+            if any_live(&files) {
+                let run = entry.run;
+                paged.push(RunEntry { run, files });
+            } else {
+                left.push(entry.run);
+            }
+        }
+        let (runs, _) = transition_runs(&now.runs, |file, state| {
+            if owned.contains(file) {
+                FileState::Retired
+            } else {
+                state
+            }
+        });
+        self.layers
+            .store(Arc::new(Layers::new(runs, paged, Arc::clone(&now.filter))));
+        left
+    }
+
+    /// Lets go of the published paged runs `keep` rejects, and returns them.
+    pub fn retain_paged(&self, keep: impl Fn(&PagedRun) -> bool) -> Vec<Arc<PagedRun>> {
+        let _swap = self.swap.lock();
+        let now = self.layers.load_full();
+        let (kept, left): (Vec<_>, Vec<_>) =
+            (now.paged.iter().cloned()).partition(|entry| keep(&entry.run));
+        if !left.is_empty() {
+            self.layers.store(Arc::new(Layers::new(
+                now.runs.clone(),
+                kept,
+                Arc::clone(&now.filter),
+            )));
+        }
+        left.into_iter().map(|entry| entry.run).collect()
     }
 
     /// Publishes paged runs of a write that is not visible yet, as

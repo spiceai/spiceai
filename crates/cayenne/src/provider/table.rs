@@ -5729,8 +5729,8 @@ pub enum IndexPersistence {
     #[default]
     Enabled,
     /// Enabled, with runs paged out: only a directory of their pages stays in
-    /// memory. Applies to tables on a local disk outside the object-native
-    /// location.
+    /// memory. Applies to tables on a local disk or in the object-native
+    /// location, where replicas read the runs whatever their own setting.
     Paged(super::lookup_index::IndexPaging),
 }
 
@@ -19678,8 +19678,9 @@ impl CayenneTableProvider {
                     .catalog
                     .as_any()
                     .is::<crate::metastore::object_native::ObjectNativeCatalog>();
-                url.scheme() == "file" && !shared
+                url.scheme() == "file" || shared
             }),
+            admission: Some(Arc::clone(&self.write_admission)),
         };
         let Some(state) = &self.lookup_index else {
             if !self.table_writes.allows() {
@@ -36240,7 +36241,7 @@ impl CayenneTableProvider {
             };
             let is_run = std::path::Path::new(name)
                 .extension()
-                .is_some_and(|extension| extension == "run");
+                .is_some_and(|extension| extension == "run" || extension == "prun");
             if dir != super::constants::LOOKUP_INDEX_DIR_NAME || !is_run {
                 continue;
             }
@@ -50044,7 +50045,7 @@ impl CayenneTableProvider {
             let schema = self.table_schema();
             let changed_schema = (schema != metadata.schema).then_some(metadata.schema.as_ref());
             let registered = index.followed_runs_to_load(registered, changed_schema);
-            if !registered.is_empty() {
+            if !registered.load.is_empty() {
                 let completion = self.start_replica_index_load(
                     Arc::clone(index),
                     view.clone(),
@@ -50079,7 +50080,7 @@ impl CayenneTableProvider {
         index: Arc<super::lookup_index::LookupIndexState>,
         target: ReplicaCatalogView,
         read: ReplicaHeadRead,
-        registered: Vec<crate::metadata::IndexRunRecord>,
+        registered: super::lookup_index::FollowedRuns,
         metadata: TableMetadata,
     ) -> tokio::sync::watch::Receiver<bool> {
         let (done, completion) = tokio::sync::watch::channel(false);
@@ -50147,12 +50148,17 @@ impl CayenneTableProvider {
         } else {
             reload.await?;
         }
-        if let (Some(index), Some(runs)) = (&self.lookup_index, runs) {
+        if let (Some(index), Some(view)) = (&self.lookup_index, view)
+            && index.follows_persisted_runs()
+            && (runs.is_some() || index.holds_paged())
+        {
+            let registered = view.reader.list_index_runs(&self.table_metadata.table_id);
+            let registered = super::lookup_index::registered_ids(&registered);
             let index = Arc::clone(index);
             let cancel = tokio_util::sync::CancellationToken::new();
             let _cancel_on_drop = cancel.clone().drop_guard();
             if let Err(error) = tokio::task::spawn_blocking(move || {
-                index.adopt_followed(runs, &cancel);
+                index.adopt_followed(runs, &registered, &cancel);
             })
             .await
             {

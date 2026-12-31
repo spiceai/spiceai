@@ -21,7 +21,7 @@ use super::{CayenneTableProvider, RawScanInput};
 use crate::provider::deletion_strategy::PositionDeletionVector;
 use crate::provider::inlined_cache::InlinedViewEntry;
 use crate::provider::lookup_index::{LookupIndexView, RUNTIME_INDEX_MAX_ROWS, file_name};
-use crate::provider::lookup_index_pages::PageLoadError;
+use crate::provider::lookup_index_pages::{PageLoadError, SHARED_LOOKUP_TIME};
 use crate::provider::on_conflict::PkDeletionSnapshot;
 use crate::provider::pk_index::{
     CachedPkIndex, CachedPkKeyset, PkDigestSet, RowLocation, pk_digest_bytes,
@@ -933,6 +933,7 @@ impl CayenneTableProvider {
         let mut candidates = HashedCandidates::new();
         let mut selected = 0_usize;
         let mut windows = Windows::of(total);
+        let deadline = tokio::time::Instant::now() + SHARED_LOOKUP_TIME;
         while let Some((first, count)) = windows.next() {
             let columns: Vec<ArrayRef> = (columns.iter())
                 .map(|column| column.slice(first, count))
@@ -956,7 +957,7 @@ impl CayenneTableProvider {
             );
             let limit = budget.saturating_sub(reservation.size());
             let pages = match lookup
-                .load_pages(index.index()?, index.shape, keys, &held, limit)
+                .load_pages(index.index()?, index.shape, keys, &held, limit, deadline)
                 .await
             {
                 Ok(pages) => pages,

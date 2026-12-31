@@ -197,6 +197,12 @@ impl WriteAdmission {
         })
     }
 
+    /// [`Self::enter_change_that_keeps_rows`], for the index, whose changes
+    /// go around [`FencedCatalog`].
+    pub(super) fn enter_index_change(self: &Arc<Self>) -> Option<ChangeGuard> {
+        self.enter_change_that_keeps_rows()
+    }
+
     /// Let a catalog change through, which runs until the returned guard
     /// drops: always while the admission is open, and once it is closed only
     /// while a write it admitted still runs, which the take-over waits for.
@@ -370,7 +376,7 @@ impl Drop for WritePermit {
 }
 
 /// One catalog change [`FencedCatalog`] let through, running until this drops.
-struct ChangeGuard {
+pub(super) struct ChangeGuard {
     admission: Arc<WriteAdmission>,
 }
 
