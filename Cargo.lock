@@ -7568,7 +7568,7 @@ dependencies = [
 [[package]]
 name = "datafusion-table-providers"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=cc41b5b779ae7860152c70445419305592bbb892#cc41b5b779ae7860152c70445419305592bbb892"
+source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=c526ca39d0af77e9027f6f12fdd719789ad18d20#c526ca39d0af77e9027f6f12fdd719789ad18d20"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",
@@ -7599,6 +7599,7 @@ dependencies = [
  "num-traits",
  "once_cell",
  "pem",
+ "percent-encoding",
  "postgres-native-tls",
  "r2d2",
  "r2d2_adbc",

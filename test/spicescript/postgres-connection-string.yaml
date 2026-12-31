@@ -1,0 +1,34 @@
+name: postgres-connection-string
+duration: 5s
+description: >
+  `pg_connection_string` takes a URI and key=value pairs, and a password that
+  contains an equals sign works in both.
+
+sources: { src: { kind: postgres } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-connection-string
+  datasets:
+    - from: postgres:public.t
+      name: by_uri
+      params:
+        pg_connection_string: 'postgresql://equals_${sources.src.namespace}:ab%3Dcd%3D%3D@127.0.0.1:${sources.src.params.pg_port}/${sources.src.params.pg_db}?sslmode=disable'
+    - from: postgres:public.t
+      name: by_pairs
+      params:
+        pg_connection_string: 'host=127.0.0.1 port=${sources.src.params.pg_port} user=equals_${sources.src.namespace} password=ab=cd== dbname=${sources.src.params.pg_db} sslmode=disable'
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v text);
+        INSERT INTO t VALUES (1, 'a'), (2, NULL);
+        CREATE ROLE equals_${sources.src.namespace} LOGIN PASSWORD 'ab=cd==';
+        GRANT SELECT ON t TO equals_${sources.src.namespace};
+  - start: {}
+  - query: SELECT id, v FROM by_uri ORDER BY id
+    expect: { rows: [['1', a], ['2', null]] }
+  - query: SELECT id, v FROM by_pairs ORDER BY id
+    expect: { rows: [['1', a], ['2', null]] }

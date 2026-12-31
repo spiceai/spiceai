@@ -1,7 +1,3 @@
-# Known failing (#15545): many PostgreSQL types register but
-# cannot be read, an array with a NULL element cannot be read, a NULL
-# composite value panics the query, and some types keep their table out of the
-# catalog altogether. Move this script to test/spicescript/ once it passes.
 name: postgres-type-coverage
 duration: 4s
 description: >
@@ -89,8 +85,9 @@ steps:
     oracle-sql: SELECT id, v FROM t_mood
   - query: SELECT id, v FROM pg.public.t_posint
     oracle-sql: SELECT id, v FROM t_posint
-  - query: SELECT id, v FROM pg.public.t_pair
-    oracle-sql: SELECT id, v::text FROM t_pair
+  # Over HTTP: a composite answers as a struct, which the text of the oracle cannot be compared with.
+  - http: { path: /v1/sql, method: POST, body: 'SELECT id, v FROM pg.public.t_pair ORDER BY id' }
+    expect: { status: 200, body-contains: '[{"id":1,"v":{"n":1,"s":"a"}},{"id":2,"v":null}]' }
   - query: SELECT id, v FROM pg.public.t_int_array
     oracle-sql: SELECT id, v FROM t_int_array
   - query: SELECT id, v FROM pg.public.t_text_array

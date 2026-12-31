@@ -2244,7 +2244,7 @@ mod function_support_tests {
 
     mod bigquery_corpus;
 
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -2254,9 +2254,10 @@ mod function_support_tests {
     };
     use adbc_core::{Connection, Database, Optionable, PartitionedResult, Statement};
     use arrow::array::{
-        ArrayRef, Int32Array, RecordBatch, RecordBatchReader, StringArray,
-        TimestampMicrosecondArray, UInt32Array, UnionArray,
+        Array, ArrayRef, Int32Array, ListArray, RecordBatch, RecordBatchReader, StringArray,
+        StructArray, TimestampMicrosecondArray, UInt32Array, UnionArray,
     };
+    use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit, UnionFields};
     use arrow::record_batch::RecordBatchIterator;
     use arrow::util::pretty::pretty_format_batches;
@@ -2366,6 +2367,46 @@ mod function_support_tests {
                 submitted_sql,
             )
         }
+    }
+
+    /// The answer to `get_objects`, as far as Spice reads it: every table under its schema,
+    /// whichever schema was asked for, as from a driver that reads a schema's name as a pattern.
+    fn objects_of<'a>(tables: impl Iterator<Item = &'a TableReference>) -> RecordBatch {
+        let mut by_schema = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for table in tables {
+            by_schema
+                .entry(table.schema().expect("a stub table names its schema"))
+                .or_default()
+                .insert(table.table());
+        }
+        let list = |lengths: Vec<usize>, items: StructArray| -> ArrayRef {
+            let item = Arc::new(Field::new_list_field(items.data_type().clone(), true));
+            Arc::new(ListArray::new(
+                item,
+                OffsetBuffer::from_lengths(lengths),
+                Arc::new(items),
+                None,
+            ))
+        };
+        let names: ArrayRef = Arc::new(StringArray::from_iter_values(
+            by_schema.values().flatten().copied(),
+        ));
+        let tables = StructArray::try_from(vec![("table_name", names)]).expect("the tables");
+        let names: ArrayRef = Arc::new(StringArray::from_iter_values(by_schema.keys().copied()));
+        let schemas = StructArray::try_from(vec![
+            ("db_schema_name", names),
+            (
+                "db_schema_tables",
+                list(by_schema.values().map(BTreeSet::len).collect(), tables),
+            ),
+        ])
+        .expect("the schemas");
+        let catalog: ArrayRef = Arc::new(StringArray::from(vec!["stub"]));
+        RecordBatch::try_from_iter([
+            ("catalog_name", catalog),
+            ("catalog_db_schemas", list(vec![by_schema.len()], schemas)),
+        ])
+        .expect("one catalog")
     }
 
     struct StubConnection {
@@ -2505,7 +2546,9 @@ mod function_support_tests {
             _table_type: Option<Vec<&str>>,
             _column_name: Option<&str>,
         ) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
-            Err(not_implemented("get_objects"))
+            let objects = objects_of(self.schemas.keys());
+            let schema = objects.schema();
+            Ok(Box::new(RecordBatchIterator::new([Ok(objects)], schema)))
         }
 
         fn get_table_schema(
@@ -2781,6 +2824,30 @@ mod function_support_tests {
             expected.push([probes, vec![sql.to_string()]].concat());
         }
         assert_eq!(submitted, expected);
+    }
+
+    /// A catalog asks for the tables of one schema at a time, and a driver may answer with the
+    /// tables of others too.
+    #[tokio::test]
+    async fn a_schemas_tables_are_listed_without_those_of_other_schemas() {
+        let table = |schema, table| (TableReference::partial(schema, table), Schema::empty());
+        let pool = AdbcConnectionPoolBuilder::new(StubDatabase {
+            schemas: Arc::new(HashMap::from([
+                table("sales_1", "orders"),
+                table("sales_1", "items"),
+                table("salesX1", "secret"),
+            ])),
+            ..StubDatabase::default()
+        })
+        .build()
+        .expect("build the stub ADBC pool");
+        let connection = pool.connect().await.expect("a connection");
+        let listed = connection
+            .as_sync()
+            .expect("an ADBC connection answers synchronously")
+            .tables("sales_1")
+            .expect("the tables of the schema");
+        assert_eq!(listed, ["items", "orders"]);
     }
 
     /// Every connection of a pool on the `PostgreSQL` driver runs in UTC, so that the
