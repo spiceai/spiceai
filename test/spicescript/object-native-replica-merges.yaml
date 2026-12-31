@@ -182,5 +182,5 @@ steps:
     only: a
   - *same_rows
   - assert-log:
-      count: { "could not merge files for instance": 1 }
+      count: { "Dataset 'orders' \\(cayenne\\) could not merge files for instance": 1 }
     only: b
