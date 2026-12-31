@@ -459,6 +459,8 @@ message CayenneFilesScanExecNode {
     bytes files = 3;
     // Prost-encoded `datafusion.PhysicalExprNode`: what every row read satisfies.
     optional bytes predicate = 4;
+    // An aggregate of the rows may come from the receiver's per-file aggregate cache.
+    bool cached = 5;
 }
 
 // Headered CSV/TSV scan that binds columns by header name.

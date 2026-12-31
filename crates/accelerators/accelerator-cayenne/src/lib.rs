@@ -5088,11 +5088,12 @@ impl DataAccelerator for CayenneAccelerator {
         plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
         split: &dyn data_accelerator_api::ServerSplit,
     ) -> datafusion::error::Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>> {
-        cayenne::provider::split_scan::split_partial_aggregate(
+        cayenne::provider::split_scan::split_scan(
             plan,
             &cayenne::provider::split_scan::SplitOver {
                 servers: split.servers(),
                 home: &|file_name| split.home(file_name),
+                worth: &|alone| split.worth(alone),
                 shares: &|whole, shares| split.shares(whole, shares),
                 collect: &|plan| split.collect(plan),
             },

@@ -120,6 +120,7 @@ impl SpicePhysicalCodec {
                     table_id: scan.table_id,
                     files: scan.files,
                     predicate: scan.predicate,
+                    cached: scan.cached,
                 },
             )),
         }))
@@ -158,6 +159,7 @@ impl SpicePhysicalCodec {
                 table_id: node.table_id,
                 files: node.files,
                 predicate: node.predicate,
+                cached: node.cached,
             },
             &ExecutionPlanDecodeCtx::new(&decoder),
         )

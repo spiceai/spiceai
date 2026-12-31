@@ -345,6 +345,8 @@ pub struct EngineFilesScan {
     pub files: Vec<u8>,
     /// What every row read satisfies, in the engine's own form.
     pub predicate: Option<Vec<u8>>,
+    /// Whether the engine may answer an aggregate of the rows from its cache.
+    pub cached: bool,
 }
 
 /// The servers a query's plan is split over, and the nodes that reach them.
@@ -354,6 +356,9 @@ pub trait ServerSplit: Send + Sync {
 
     /// Which server, below [`Self::servers`], reads the data file of a name.
     fn home(&self, file_name: &str) -> usize;
+
+    /// Whether to split a scan that takes one server about `alone`.
+    fn worth(&self, alone: std::time::Duration) -> bool;
 
     /// The node each server runs its own plan of: `shares` by server, which
     /// together read each row of `whole` once.

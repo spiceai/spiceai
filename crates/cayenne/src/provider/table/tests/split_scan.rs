@@ -24,11 +24,11 @@ use super::inline_json_keys;
 use super::staged_files::Fixture;
 use super::*;
 use crate::metastore::object_native::NativeCatalogConfig;
-use crate::provider::split_scan::{
-    CayenneFilesScanExec, SplitOver, run_part, split_partial_aggregate,
-};
+use crate::optimizer_rules::{CayenneFileAggregateCacheRewriter, CayenneTopKFileOrder};
+use crate::provider::split_scan::{CayenneFilesScanExec, SplitOver, run_part, split_scan};
 use arrow::array::{Int64Array, StringArray};
 use datafusion::datasource::MemTable;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::displayable;
 use datafusion::physical_plan::union::UnionExec;
@@ -73,7 +73,11 @@ async fn table(name: &'static str, ctx: &SessionContext) -> (Fixture, Vec<i64>) 
 }
 
 fn session() -> SessionContext {
-    SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4))
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(SessionConfig::new().with_target_partitions(4))
+        .with_physical_optimizer_rule(Arc::new(CayenneTopKFileOrder::new()));
+    SessionContext::new_with_state(state.build())
 }
 
 struct Split {
@@ -84,11 +88,12 @@ struct Split {
 
 fn split(plan: &Arc<dyn ExecutionPlan>) -> Option<Split> {
     let scans = RefCell::new(Vec::new());
-    let split = split_partial_aggregate(
+    let split = split_scan(
         plan,
         &SplitOver {
             servers: SERVERS,
             home: &|file| file.bytes().map(usize::from).sum::<usize>() % SERVERS,
+            worth: &|_| true,
             shares: &|whole, shares| {
                 scans.borrow_mut().push((Arc::clone(&whole), shares));
                 Ok(whole)
@@ -171,12 +176,18 @@ async fn split_aggregates_read_every_row_once() {
         format!(
             "SELECT id % 5 AS k, avg(value) AS a FROM {name} WHERE id > 200 GROUP BY 1 HAVING count(*) > 2 ORDER BY 2 LIMIT 3"
         ),
+        format!("SELECT id, value FROM {name} ORDER BY id DESC LIMIT 7"),
+        format!("SELECT id FROM {name} WHERE id % 100 = 1 ORDER BY value LIMIT 9"),
     ] {
         let plan = plan(&ctx, &query).await;
         let whole = displayable(plan.as_ref()).indent(true).to_string();
         let Some(split) = split(&plan) else {
             panic!("{query} was not split:\n{whole}");
         };
+        // A top-K is split after it ran for a while, which must not show in the parts.
+        if query.contains("LIMIT 7") || query.contains("LIMIT 9") {
+            rows(&ctx, plan).await;
+        }
         for shares in &split.shares {
             assert_eq!(shares.len(), SERVERS);
             for share in shares {
@@ -195,7 +206,7 @@ async fn split_aggregates_read_every_row_once() {
 }
 
 /// A server's part takes what it computed of a file before from the cache its
-/// own queries use, and returns the same rows.
+/// own queries use, when the whole plan did, and returns the same rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_answers_files_from_the_servers_cache() {
     let ctx = session();
@@ -206,8 +217,13 @@ async fn a_part_answers_files_from_the_servers_cache() {
         fixture.name
     );
     let whole = rows(&ctx, plan(&ctx, &query).await).await;
-    for hits in [0, FILES.unsigned_abs()] {
-        let split = split(&plan(&ctx, &query).await).expect("the query is split");
+    let cached = SessionStateBuilder::from(ctx.state())
+        .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()))
+        .build();
+    let cached = SessionContext::new_with_state(cached);
+    let files = FILES.unsigned_abs();
+    for (planned, hits) in [(&ctx, 0), (&ctx, 0), (&cached, 0), (&cached, files)] {
+        let split = split(&plan(planned, &query).await).expect("the query is split");
         assert_eq!(rows(&ctx, split.plan).await, whole);
         assert_eq!(cache.counters().hits, hits);
     }

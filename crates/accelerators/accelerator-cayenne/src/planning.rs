@@ -344,12 +344,17 @@ impl data_accelerator_api::EnginePhysicalCodec for CayennePhysicalCodec {
         let Some(scan) = node.downcast_ref::<CayenneFilesScanExec>() else {
             return Ok(None);
         };
-        let NamedFiles { files, predicate } = scan.encode(ctx)?;
+        let NamedFiles {
+            files,
+            predicate,
+            cached,
+        } = scan.encode(ctx)?;
         Ok(Some(EngineFilesScan {
             table: scan.table().name.to_string(),
             table_id: scan.table().id.to_string(),
             files,
             predicate,
+            cached,
         }))
     }
     fn decode_files_scan(
@@ -374,6 +379,7 @@ impl data_accelerator_api::EnginePhysicalCodec for CayennePhysicalCodec {
             &NamedFiles {
                 files: scan.files,
                 predicate: scan.predicate,
+                cached: scan.cached,
             },
             ctx,
         )
