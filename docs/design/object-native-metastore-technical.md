@@ -3030,6 +3030,12 @@ the writer prunes.
   writer does not leave a bake when the index is over its memory ceiling. An
   instance runs one bake at a time, its own included, and drops a handed-out
   merge that it cannot start by about when the writer takes it back.
+- **When it does not fit in memory.** A bake that runs out of memory on the writer
+  pauses the writer's bakes, and its merges go on. Another instance is still given
+  the bake, as it may have more memory. If it runs out too, its claim on the inputs
+  ends as for any lost merge, and the bake is not handed out again until the writer's
+  pause ends, so the claims do not keep the inputs from the merges. That instance
+  keeps serving, and takes no merge of the dataset until the claim's time is over.
 
 The model needs no run of its own for this: it hands out any two snapshots, and
 its prune can come at any step, right after a bake's swap included.
