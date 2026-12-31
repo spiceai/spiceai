@@ -187,10 +187,9 @@ async fn a_reload_between_a_merges_reads_brings_no_replaced_row_back() {
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
         assert!(table.staged_key_deletes.oldest().is_none(), "let go");
-        assert!(
-            merge().await.expect("a merge"),
-            "it passes the loaded delete"
-        );
+        merge().await.expect("a merge");
+        let left = table.protected_snapshots.load().len();
+        assert!(left <= 4, "a merge passes the loaded delete: {left} left");
         let ctx = SessionContext::new();
         assert_eq!(collect_id_value_pairs(&ctx, &table, name).await, expected);
     }
