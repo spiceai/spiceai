@@ -135,6 +135,12 @@ steps:
     expect: { rows: [['1']] }
   - query: SELECT id, sum(big) OVER (ORDER BY big GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM t WHERE id < 3 ORDER BY id
     expect: { rows: [['1', '2000000001'], ['2', '1']] }
+  - query: SELECT id, count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '12 hours' PRECEDING AND CURRENT ROW) AS n FROM t ORDER BY id
+    expect: { rows: [['1', '1'], ['2', '2'], ['3', '2']] }
+  - query: SELECT id FROM t WHERE f32 < 1e309 ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3']] }
+  - query: SELECT greatest(id) AS g, id, k, grouping(id, k) AS m FROM t WHERE id = 1 GROUP BY ROLLUP (id, k)
+    expect: { rows: [['1', '1', '5', '0'], ['1', '1', null, '1'], [null, null, null, '3']] }
   - query: SELECT row_number() OVER () AS n FROM t
     expect: { rows: [['1'], ['2'], ['3']] }
   - query: SELECT id, lag(ts, 1, '2024-11-03 01:30:00') OVER (ORDER BY id) AS x FROM copy WHERE id = 1

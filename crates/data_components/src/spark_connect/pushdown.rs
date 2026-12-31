@@ -30,7 +30,8 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::col;
 use datafusion::logical_expr::expr::{AggregateFunction, Cast, ScalarFunction, WindowFunction};
 use datafusion::logical_expr::{
-    BinaryExpr, Expr, ExprSchemable, Like, Operator, WindowFrameUnits, WindowFunctionDefinition,
+    BinaryExpr, Expr, ExprSchemable, Like, Operator, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowFunctionDefinition,
 };
 use runtime_udfs_api::FunctionSupportBuilder;
 
@@ -96,6 +97,8 @@ pub(super) fn function_support(time_zone: &str) -> FunctionSupport {
         ))
         .aggregate_call(Arc::new(|call: &AggregateFunction| {
             AGGREGATE_FUNCTIONS.contains(&call.func.name())
+                // Spark's `grouping` takes one column.
+                && (call.func.name() != "grouping" || call.params.args.len() == 1)
         }))
         .window_call(Arc::new(|call: &WindowFunction| match &call.fun {
             // Spark refuses `DISTINCT` and `FILTER` over a window, and has no `GROUPS`.
@@ -103,7 +106,7 @@ pub(super) fn function_support(time_zone: &str) -> FunctionSupport {
                 AGGREGATE_FUNCTIONS.contains(&aggregate.name())
                     && !call.params.distinct
                     && call.params.filter.is_none()
-                    && call.params.window_frame.units != WindowFrameUnits::Groups
+                    && is_frame_spark_takes(&call.params.window_frame)
             }
             WindowFunctionDefinition::WindowUDF(window) => {
                 UNFRAMED_WINDOW_FUNCTIONS.contains(&window.name())
@@ -149,6 +152,8 @@ fn scalar_call_reads_the_same(call: &ScalarFunction, scope: &DFSchema, utc: bool
                 distinct_types(args, scope)
                     .is_some_and(|types| matches!(types.as_slice(), [t] if !t.is_floating()))
             }
+            // Spark's `greatest` and `least` take two values or more.
+            ("greatest" | "least", [_]) => false,
             ("coalesce" | "greatest" | "least", args) => share_a_type(args, scope, utc),
             ("concat", args) => args.iter().all(|arg| reads_as_text(arg, scope)),
             ("date_part", [part, value]) => {
@@ -230,6 +235,8 @@ fn expression_reads_the_same(expr: &Expr, scope: &DFSchema, utc: bool) -> bool {
         Expr::Literal(value, _) => {
             holds_whole_microseconds(value)
                 && !value.data_type().is_unsigned_integer()
+                // Written as a number, `inf` and `NaN` name a column.
+                && !matches!(value, ScalarValue::Float64(Some(value)) if !value.is_finite())
                 && !matches!(
                     value.data_type(),
                     // Spark reads `1.5E0` as a `DOUBLE`.
@@ -291,6 +298,25 @@ fn holds_a_narrow_literal(binary: &BinaryExpr) -> bool {
             })
             .unwrap_or(true)
     })
+}
+
+/// Spark has no `GROUPS`. The offset of a `RANGE` frame is text until the types of a plan are
+/// coerced, and Spark takes a number or an interval.
+fn is_frame_spark_takes(frame: &WindowFrame) -> bool {
+    let has_an_offset =
+        [&frame.start_bound, &frame.end_bound]
+            .into_iter()
+            .any(|bound| match bound {
+                WindowFrameBound::Preceding(offset) | WindowFrameBound::Following(offset) => {
+                    !offset.is_null()
+                }
+                WindowFrameBound::CurrentRow => false,
+            });
+    match frame.units {
+        WindowFrameUnits::Rows => true,
+        WindowFrameUnits::Range => !has_an_offset,
+        WindowFrameUnits::Groups => false,
+    }
 }
 
 /// Whether an interval can be written as months, or as days and a time of day. One sign
@@ -854,6 +880,9 @@ mod tests {
             r"s LIKE '\a%'",
             r"s LIKE 'a\'",
             "s LIKE s",
+            "f < 1e309",
+            "greatest(k)",
+            "count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '12 hours' PRECEDING AND CURRENT ROW)",
             "lag(ts, 1, '2024-11-03 01:30:00') OVER (ORDER BY k)",
         ]
         .into_iter()
@@ -927,6 +956,10 @@ mod tests {
             ),
             ("s IS DISTINCT FROM 'a'", "(`s` IS DISTINCT FROM 'a')"),
             ("s LIKE 'x%'", "`s` LIKE 'x%'"),
+            (
+                "sum(k) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+                "sum(`k`) OVER (ORDER BY `k` ASC NULLS LAST ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            ),
             (r"s LIKE 'x\%\_\\'", r"`s` LIKE 'x\\%\\_\\\\'"),
         ] {
             let sql_sent = sent(sql).unwrap_or_else(|| panic!("{sql} stayed in Spice"));
