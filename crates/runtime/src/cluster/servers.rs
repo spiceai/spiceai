@@ -43,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tonic::service::{Interceptor, InterceptorLayer};
 use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 use tower::layer::util::{Identity, Stack};
 
 /// How often a server that is loading its datasets looks whether it is ready.
@@ -384,7 +385,7 @@ pub(crate) async fn serve_publisher(
         None => {
             server
                 .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
+                    TcpIncoming::from(listener).with_nodelay(Some(true)),
                     shutdown_signal.cancelled(),
                 )
                 .await
