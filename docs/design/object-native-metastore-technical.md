@@ -822,13 +822,16 @@ local directory syncs each file) never queues one write per page.
   index's length) or pages holding fewer than half its page bytes, so a reader
   fetches at most about twice the bytes it uses, or that would list more than
   `MAX_PACKS` (16) objects, its own included, writes those pages into its own
-  object instead, oldest objects first, from the bytes the caller gave or with
-  ranged reads of only those pages: one read per run of adjacent pages, at
-  most `MAX_PACKS` at once, so no byte between them is read. A reader makes at
-  most `MAX_PACKS` reads of checkpoint objects, and an object is not kept for
-  the sake of a few pages. Which pages are written again depends only on the
-  floor's checkpoint and the new root, so every attempt at `at` on the same
-  floor writes the same bytes.
+  object instead, from the bytes the caller gave or with ranged reads of only
+  those pages: one read per run of adjacent pages, at most `MAX_PACKS` at once,
+  so no byte between them is read. To list no more than `MAX_PACKS`, it gives up
+  the smallest objects, by the bytes it uses of them: as many as needed, then
+  each no larger than what its own object already takes. A large object stays
+  while it is used, so a few changed pages do not write the root again. A
+  reader makes at most `MAX_PACKS` reads of checkpoint objects, and an object is
+  not kept for the sake of a few pages. Which pages are written again depends
+  only on the floor's checkpoint and the new root, so every attempt at `at` on
+  the same floor writes the same bytes.
 - **Readers check everything they read.** A reader reads the floor's object,
   then each other pack it lists with one ranged read, in parallel; it checks
   each index against its digest and each page against the digest and length

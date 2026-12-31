@@ -975,8 +975,9 @@ impl Writer {
     ///
     /// A kept page's object stays while the floor lists it, so the checkpoint
     /// writes again the pages it keeps from an object it would use less than
-    /// half of, or from beyond the newest [`MAX_PACKS`] objects, its own
-    /// included; a reader then makes at most [`MAX_PACKS`] reads.
+    /// half of, and, when it would list more than [`MAX_PACKS`] objects, its
+    /// own included, those from the smallest; a reader then makes at most
+    /// [`MAX_PACKS`] reads.
     ///
     /// `encode` runs on the rayon pool, off the caller's task.
     /// # Errors
@@ -1330,8 +1331,8 @@ const BATCHES: &str = "wal";
 const CHECKPOINTS: &str = "checkpoints";
 
 /// The most packed objects a checkpoint lists pages in, its own included. A
-/// reader reads each with one ranged request; pages beyond the newest are
-/// written again.
+/// reader reads each with one ranged request; to list no more, a checkpoint
+/// writes the pages of the smallest again.
 pub const MAX_PACKS: usize = 16;
 
 /// The head feature of a log whose heads may hold the payload of their
@@ -1356,9 +1357,9 @@ pub struct CheckpointUpload {
     pub repacked_pages: usize,
     pub repacked_bytes: u64,
     /// Of the repacked pages, those written again because their object would
-    /// keep fewer than half its pages, because it is older than the newest
-    /// [`MAX_PACKS`]` - 1` kept, or because the root takes them in another
-    /// order than their object holds them.
+    /// keep fewer than half its pages, because it is one of the smallest of
+    /// more than [`MAX_PACKS`]` - 1` kept, or because the root takes them in
+    /// another order than their object holds them.
     pub repacked_sparse: usize,
     pub repacked_beyond_max_packs: usize,
     pub repacked_order_break: usize,
