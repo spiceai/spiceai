@@ -4173,7 +4173,7 @@ mod tests {
         );
     }
 
-    /// Follows the committed acceleration, and holds the end of each replay
+    /// Follows the committed acceleration, and holds the end of its replay
     /// until released, saying when the replay has reached it.
     #[derive(Debug)]
     struct HeldReplayIndex {
@@ -4299,6 +4299,7 @@ mod tests {
             cache.tables_changed_since(&read, an_hour_on),
             "while the replay runs, a result read through the index is neither served nor kept, whenever its read began"
         );
+        let during = std::time::Instant::now();
 
         release.send_replace(true);
         timeout(Duration::from_secs(30), replay)
@@ -4307,8 +4308,8 @@ mod tests {
             .expect("the replay does not panic")
             .expect("the replay succeeds");
         assert!(
-            cache.tables_changed_since(&read, before),
-            "a result read through the index before the replay ended is not kept after it"
+            cache.tables_changed_since(&read, during),
+            "a result whose read began while the replay ran is not kept after it"
         );
         assert!(
             !cache.tables_changed_since(&read, an_hour_on),
