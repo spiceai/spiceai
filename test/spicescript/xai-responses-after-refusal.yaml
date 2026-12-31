@@ -160,9 +160,10 @@ steps:
   - source-query: { xai: "[ $(grep -c '^grok-second refused' /tmp/${sources.xai.namespace}/checks) -ge 6 ] && echo checked again" }
     expect: { rows: [[checked again]] }
     eventually: 90s
-  # The waits grow: the first is 1 s and the fifth 8 s, each 30% more or less. No
-  # constant wait can double its shortest. An executor's own check would fall between the scheduler's.
-  - source-query: { xai: "awk '/^grok-second refused/ { if (n++) { gap = $3 - last; if (n == 2 || gap < least) least = gap } last = $3 } END { if (gap > 2 * least) print \"backs off\" }' /tmp/${sources.xai.namespace}/checks" }
+  # The waits grow: the first is 1 s and the fifth 8 s, each 30% more or less, so none is under
+  # 0.7 s, and no constant wait can double its shortest. An executor's own check would fall
+  # between the scheduler's.
+  - source-query: { xai: "awk '/^grok-second refused/ { if (n++) { gap = $3 - last; if (n == 2 || gap < least) least = gap } last = $3 } END { if (least > 0.5 && gap > 2 * least) print \"backs off\" }' /tmp/${sources.xai.namespace}/checks" }
     expect: { rows: [[backs off]] }
     cluster: false
   - http:
@@ -192,7 +193,8 @@ steps:
   - source-exec: { xai: 'touch /tmp/${sources.xai.namespace}/accept-grok-second' }
   - source-query: { xai: "grep -E 'first accepted|second accepted' /tmp/${sources.xai.namespace}/checks | cut -d' ' -f1,2" }
     expect: { rows: [[grok-first accepted]] }
-    consistently: 20s
+    # Longer than the wait the removed model's checks were in, 21 s and 30% at most.
+    consistently: 45s
   - http:
       method: POST
       path: /v1/responses
