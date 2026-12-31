@@ -870,6 +870,7 @@ impl Domain {
                 Head::ReplicatedCopy,
                 opened.lease,
                 Replayed {
+                    recent_files: RecentFiles::default(),
                     state,
                     floor_state: DatasetState::default(),
                     since_floor: Vec::new(),
@@ -950,7 +951,59 @@ impl Domain {
         }
     }
 }
+
+/// Only log records date files. Checkpoint entries have no commit time, and
+/// a snapshot carrying a live file forward does not restart its hour.
+#[derive(Default)]
+pub(super) struct RecentFiles {
+    prune_at_ms: u64,
+    by_table: std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
+}
+
+impl RecentFiles {
+    fn observe(&mut self, before: &DatasetState, record: &Record) {
+        if !*crate::disk_cache::FETCH_NEW_FILES || record.committed_unix_ms == 0 {
+            return;
+        }
+        let cutoff = crate::disk_cache::fetch_cutoff_ms();
+        if cutoff >= self.prune_at_ms {
+            for times in self.by_table.values_mut() {
+                times.retain(|_, ms| *ms >= cutoff);
+            }
+            self.prune_at_ms = cutoff.saturating_add(60_000);
+        }
+        if record.committed_unix_ms < cutoff {
+            return;
+        }
+        for action in &record.actions {
+            let (id, files) = match &action.kind {
+                Some(Kind::AddFiles(a)) => (&a.table_id, &a.files),
+                Some(Kind::AddFilesFrom(a)) => (&a.table_id, &a.own),
+                Some(Kind::ReplaceFiles(a)) => (&a.table_id, &a.outputs),
+                _ => continue,
+            };
+            let times = self.by_table.entry(id.clone()).or_default();
+            let table = before.tables.get(id);
+            let live = table.map(cayenne_metastore_actions::TableState::live_snapshots);
+            for file in files {
+                if let (Some(t), Some(snapshots)) = (table, &live)
+                    && snapshots.iter().any(|s| {
+                        t.files
+                            .contains_key(&(Arc::from(*s), Arc::from(file.path.as_str())))
+                    })
+                {
+                    continue;
+                }
+                times
+                    .entry(file.path.clone())
+                    .or_insert(record.committed_unix_ms);
+            }
+        }
+    }
+}
+
 pub(super) struct Replayed {
+    recent_files: RecentFiles,
     pub(super) state: DatasetState,
     floor_state: DatasetState,
     since_floor: Vec<(u64, Vec<Record>)>,
@@ -1030,12 +1083,14 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
         &state,
         opened.floor,
     );
+    let mut recent_files = RecentFiles::default();
     let mut since_floor = Vec::with_capacity(opened.records.len());
     for entry in opened.records {
         let records = commit_records(entry.record.payload)?;
         let before = state.clone();
         for record in &records {
             state.apply(record).map_err(invalid)?;
+            recent_files.observe(&before, record);
         }
         state_reader::note_retired_changes(&mut retired_changed, &before, &state, entry.commit);
         since_floor.push((entry.commit, records));
@@ -1044,6 +1099,7 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
         return Err(invalid("unconverted actions in native catalog history"));
     }
     Ok(Replayed {
+        recent_files,
         state,
         floor_state,
         since_floor,
@@ -1611,6 +1667,7 @@ impl Inner {
                 tracing::error!("{message}");
                 return;
             }
+            self.recent_files.observe(&before, record);
             committed.commit = commit;
             committed.note_retired_changes(&before, commit);
         }
@@ -1681,6 +1738,7 @@ impl Domain {
         }
         let table = inner.table(table_id)?;
         let size = |size: i64| u64::try_from(size).unwrap_or(0);
+        let times = inner.recent_files.by_table.get(table_id);
         let data = table
             .live_files()
             .into_iter()
@@ -1688,6 +1746,9 @@ impl Domain {
                 key: cayenne_metastore_actions::TableState::file_key(path),
                 size: size(entry.size),
                 seq: entry.max_seq,
+                prefetch: times
+                    .and_then(|times| times.get(path))
+                    .map(|ms| (*ms, entry.e_tag.clone())),
             })
             .collect();
         let deletions = table
@@ -1699,6 +1760,7 @@ impl Domain {
                 key: table.delete_file_key(dv),
                 size: size(dv.size),
                 seq: dv.seq,
+                prefetch: None,
             })
             .collect();
         // A retired file keeps its row until its delete, so it is told apart.
@@ -3088,6 +3150,7 @@ impl Inner {
         (head, lease, replayed): (Head, u64, Replayed),
     ) -> (Self, OpenSummary) {
         let Replayed {
+            recent_files,
             state,
             floor_state,
             since_floor,
@@ -3118,6 +3181,7 @@ impl Inner {
                         .with_retired_changes(retired_changed),
                 ),
                 head,
+                recent_files,
                 revision: 0,
                 followed_revisions: std::collections::VecDeque::new(),
                 timed_followed_revision: None,
@@ -3202,13 +3266,14 @@ impl Inner {
                 // A failed replay publishes none of the batch.
                 let published_ms = reader.published_ms();
                 let mut followed = DatasetStateReader::clone(&self.reader);
-                let (oldest, latest) = match Self::apply_followed(&mut followed, entries) {
-                    Ok(times) => times,
-                    Err(error) => {
-                        self.reread = true;
-                        return Err(error);
-                    }
-                };
+                let (oldest, latest) =
+                    match Self::apply_followed(&mut followed, entries, &mut self.recent_files) {
+                        Ok(times) => times,
+                        Err(error) => {
+                            self.reread = true;
+                            return Err(error);
+                        }
+                    };
                 self.reader = Arc::new(followed);
                 self.revision += 1;
                 self.note_followed_revision(oldest.or(Some(published_ms)), latest);
@@ -3336,6 +3401,7 @@ impl Inner {
         self.replace_state(&replayed);
         self.revision += 1;
         self.note_followed_revision(oldest, latest);
+        self.recent_files = replayed.recent_files;
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
         // An upload staged from the replaced floor state is not recorded.
@@ -3351,6 +3417,7 @@ impl Inner {
     fn apply_followed(
         reader: &mut DatasetStateReader,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
+        recent_files: &mut RecentFiles,
     ) -> CatalogResult<(Option<u64>, Option<u64>)> {
         let mut oldest: Option<u64> = None;
         let mut latest = None;
@@ -3363,6 +3430,7 @@ impl Inner {
             let before = reader.state.clone();
             for record in &records {
                 reader.state.apply(record).map_err(invalid)?;
+                recent_files.observe(&before, record);
             }
             reader.commit = entry.commit;
             reader.note_retired_changes(&before, entry.commit);

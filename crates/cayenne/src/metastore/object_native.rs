@@ -216,6 +216,8 @@ struct Unconfirmed {
 }
 
 struct Inner {
+    /// File commit times learned from the log, never part of a checkpoint.
+    recent_files: domain::RecentFiles,
     /// Shared with the state published for reads until the next change, which
     /// copies it first if it is still shared: a copy shares the state's
     /// collections, so it costs what the change touches, not the state's size.

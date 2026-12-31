@@ -142,6 +142,12 @@ use crate::store::{Cacheable, CachedObjectStore};
 use crate::util::{not_found_ok, sync_dir, to_usize};
 use crate::volume::{Reserve, Space, Statvfs, VolumeSpace, Watermarks, watermarks};
 
+tokio::task_local! {
+    // A chunk's ticket and queued writes keep the sender alive. Only the
+    // prefetch waits for them, never a query sharing the same blocks.
+    static PREFETCH: watch::Sender<u64>;
+}
+
 /// Size of the blocks objects are cached in.
 const BLOCK_BYTES: u64 = 1 << 20;
 /// How long a read waits on another read's fetch of the same block before
@@ -453,6 +459,10 @@ pub struct NodeCacheStats {
     pub cold_read_bytes: u64,
     /// Block bytes reads fetched from object stores to fill the cache.
     pub fetched_bytes_query: u64,
+    /// Files made fully resident by prefetching at least one block.
+    pub prefetched_files: u64,
+    /// Bytes fetched by prefetch GETs, including partially filled files.
+    pub prefetched_bytes: u64,
     /// Block bytes of uploads through the wrapper written into the cache
     /// (write-through).
     pub written_through_bytes: u64,
@@ -592,6 +602,8 @@ struct Counters {
     warm_read_bytes: AtomicU64,
     cold_read_bytes: AtomicU64,
     fetched_query: AtomicU64,
+    prefetched_files: AtomicU64,
+    prefetched_bytes: AtomicU64,
     written_through: AtomicU64,
     fill_bytes: AtomicU64,
     read_fill_bytes: AtomicU64,
@@ -783,6 +795,8 @@ pub(crate) struct Namespace {
     /// eviction could not be made durable: the namespace's reads go to the
     /// store and nothing of it is written, until the cache is opened again.
     disabled: OnceLock<String>,
+    /// Opt-in upload history survives eviction, so a prefetch skips local writes.
+    uploads: OnceLock<Mutex<HashMap<Arc<str>, Instant>>>,
 }
 
 impl Namespace {
@@ -790,6 +804,7 @@ impl Namespace {
         Self {
             name,
             disabled: OnceLock::new(),
+            uploads: OnceLock::new(),
         }
     }
 
@@ -1126,6 +1141,7 @@ fn release_slots(core: &Core, mut guards: Vec<SlotGuard>) {
 #[derive(Debug)]
 struct Ticket {
     core: Arc<Core>,
+    prefetch: Option<watch::Sender<u64>>,
     ns: Arc<Namespace>,
     path: Arc<str>,
     /// Changes only for an upload's ticket, under the gates lock, when the
@@ -1809,6 +1825,8 @@ impl NodeCache {
             warm_read_bytes: load(&c.warm_read_bytes),
             cold_read_bytes: load(&c.cold_read_bytes),
             fetched_bytes_query: load(&c.fetched_query),
+            prefetched_files: load(&c.prefetched_files),
+            prefetched_bytes: load(&c.prefetched_bytes),
             written_through_bytes: load(&c.written_through),
             fill_bytes: load(&c.fill_bytes),
             read_fill_bytes: load(&c.read_fill_bytes),
@@ -1949,6 +1967,11 @@ impl NodeCache {
         // Created if missing: blocks from before a restart belong to a
         // namespace no call may have named yet.
         let ns = core.namespace(namespace);
+        if let Some(uploads) = ns.uploads.get() {
+            uploads
+                .lock()
+                .retain(|_, at| at.elapsed() <= Duration::from_hours(1));
+        }
         let mut paths: HashSet<Arc<str>> = core
             .store
             .paths_under(namespace, prefix.as_ref())
@@ -2045,6 +2068,7 @@ impl NodeCache {
                 generation: AtomicU64::new(gate.generation),
                 changes: gate.changes,
                 upload: true,
+                prefetch: None,
                 owns_hold: AtomicBool::new(true),
                 committed: OnceLock::new(),
             })
@@ -2068,6 +2092,94 @@ impl NodeCache {
             fed: 0,
             refused,
         }
+    }
+
+    /// Remember uploads in this namespace for the one-hour prefetch window.
+    pub fn track_uploads(&self, namespace: &str) {
+        self.core
+            .namespace(namespace)
+            .uploads
+            .get_or_init(Mutex::default);
+    }
+
+    /// Bytes available below the low watermark, including pending admissions
+    /// in the disk usage.
+    #[must_use]
+    pub fn prefetch_room(&self) -> u64 {
+        let low = self.core.limits.lock().marks.low;
+        low.saturating_sub(self.core.committed_bytes())
+    }
+
+    /// Fetch missing blocks of an immutable object through its wrapped store.
+    /// Stop at the low watermark to leave room for reads and uploads.
+    ///
+    /// # Errors
+    /// Propagates a failed read of the wrapped store.
+    pub async fn prefetch(
+        &self,
+        namespace: &str,
+        store: &dyn ObjectStore,
+        path: &Path,
+        size: u64,
+        mut tag: Option<String>,
+    ) -> object_store::Result<()> {
+        let ns = self.core.namespace(namespace);
+        let block = self.block_bytes();
+        if size == 0
+            || ns
+                .uploads
+                .get()
+                .is_some_and(|uploads| uploads.lock().contains_key(path.as_ref()))
+            || self.resident_info(namespace, path).is_some_and(|info| {
+                info.meta.size == Some(size) && info.blocks == size.div_ceil(block)
+            })
+        {
+            return Ok(());
+        }
+        let mut fetched = 0;
+        let mut start = 0;
+        while start < size && !ns.is_disabled() && !self.core.is_closed() {
+            let remaining = size - start;
+            let needed = (remaining / block)
+                .saturating_mul(entry_len(block))
+                .saturating_add(if remaining.is_multiple_of(block) {
+                    0
+                } else {
+                    entry_len(remaining % block)
+                });
+            if needed > self.prefetch_room() {
+                break;
+            }
+            let end = start.saturating_add(self.chunk_bytes()).min(size);
+            let options = GetOptions::new()
+                .with_range(Some(start..end))
+                .with_if_match(tag.take());
+            let (sender, mut written) = watch::channel(0);
+            let result = PREFETCH
+                .scope(sender, store.get_opts(path, options))
+                .await?;
+            if result.meta.size != size || result.range != (start..end) {
+                return Err(object_store::Error::Generic {
+                    store: "NodeCache",
+                    source: format!("unexpected size or range while fetching '{path}'").into(),
+                });
+            }
+            tag = result.meta.e_tag.clone();
+            let mut stream = result.into_stream();
+            while stream.try_next().await?.is_some() {}
+            drop(stream);
+            while written.changed().await.is_ok() {}
+            fetched += *written.borrow();
+            start = end;
+        }
+        let complete = start == size
+            && self.resident_info(namespace, path).is_some_and(|info| {
+                info.meta.size == Some(size) && info.blocks == size.div_ceil(block)
+            });
+        if complete && fetched > 0 {
+            add(&self.core.counters.prefetched_files, 1);
+        }
+        Ok(())
     }
 
     /// The size and metadata of an object with resident blocks: what lets a
@@ -2654,10 +2766,12 @@ impl FillPart {
                 }));
             }
         };
-        add(
-            &core.counters.fetched_query,
-            bytes.iter().map(|b| b.len() as u64).sum(),
-        );
+        let fetched = bytes.iter().map(|b| b.len() as u64).sum();
+        if ticket.prefetch.is_some() {
+            add(&core.counters.prefetched_bytes, fetched);
+        } else {
+            add(&core.counters.fetched_query, fetched);
+        }
         let meta = Arc::new(meta);
         let mut out = Vec::with_capacity(bytes.len());
         let mut jobs = Vec::with_capacity(bytes.len());
@@ -2902,6 +3016,7 @@ impl Core {
             generation: AtomicU64::new(generation),
             changes,
             upload: false,
+            prefetch: PREFETCH.try_with(Clone::clone).ok(),
             owns_hold: AtomicBool::new(false),
             committed: OnceLock::new(),
         })
@@ -3116,7 +3231,13 @@ impl Core {
             self.count_dropped(DroppedReason::Changed, len);
             return;
         }
-        let Some(admitted) = self.make_room(entry_len(len)).await else {
+        let admission = if ticket.prefetch.is_some() {
+            let low = self.limits.lock().marks.low;
+            self.admit(entry_len(len), low)
+        } else {
+            self.make_room(entry_len(len)).await
+        };
+        let Some(admitted) = admission else {
             self.count_dropped(DroppedReason::NoRoom, len);
             return;
         };
@@ -3129,6 +3250,9 @@ impl Core {
         drop(admitted);
         match put {
             Ok(Put::Written) => {
+                if let Some(bytes) = &ticket.prefetch {
+                    bytes.send_modify(|total| *total += len);
+                }
                 add(&self.counters.fill_bytes, len);
                 if matches!(cause, WriteCause::Upload) {
                     add(&self.counters.written_through, len);
@@ -3685,6 +3809,11 @@ impl Upload {
         if !released {
             self.fail().await;
             return;
+        }
+        if let Some(uploads) = self.ticket.ns.uploads.get() {
+            uploads
+                .lock()
+                .insert(Arc::clone(&self.path), Instant::now());
         }
         if let Some(feed) = self.feed.take() {
             let _ = feed.send(Feed::Last {

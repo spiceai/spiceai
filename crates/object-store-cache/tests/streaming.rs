@@ -33,6 +33,71 @@ use crate::support::{FaultStore, MIB, TestStore, all_paths, config, data, put, t
 
 const SIZE: u64 = 4 * MIB;
 
+/// A query already read the short tail. Only the missing 10 MiB count as
+/// prefetched, in two GETs, with no reclaim for the next file.
+#[tokio::test]
+async fn prefetch_fills_missing_chunks_below_the_low_watermark() {
+    let dir = tempfile::tempdir().expect("directory");
+    let mut budget = config(dir.path());
+    budget.budget_bytes = 12 * MIB;
+    let cache = NodeCache::open(budget).await.expect("open");
+    let store = Arc::new(TestStore::default());
+    let cached = wrap(&cache, &store);
+    let path = Path::from("a.vortex");
+    let size = 10 * MIB + 17;
+    let bytes = data(11, size);
+    put(&store, path.as_ref(), &bytes).await;
+    let tail = cached
+        .get_range(&path, size - 17..size)
+        .await
+        .expect("tail");
+    assert_eq!(tail, bytes.slice(to_usize(size - 17)..));
+    cache.wait_idle().await;
+    assert_eq!(store.gets(), 1);
+    cache
+        .prefetch("s3://bucket/", cached.as_ref(), &path, size, None)
+        .await
+        .expect("fill");
+    assert_eq!(cache.stats().prefetched_files, 1);
+    assert_eq!(cache.stats().prefetched_bytes, 10 * MIB);
+    assert_eq!(store.gets(), 3);
+    let next = Path::from("b.vortex");
+    put(&store, next.as_ref(), &data(12, MIB)).await;
+    cache
+        .prefetch("s3://bucket/", cached.as_ref(), &next, MIB, None)
+        .await
+        .expect("skip");
+    assert_eq!(cache.stats().prefetched_files, 1);
+    assert_eq!(cache.stats().prefetched_bytes, 10 * MIB);
+    assert_eq!(store.gets(), 3);
+    assert_eq!(cache.stats().evicted_bytes_size, 0);
+    store.fail.store(true, Ordering::SeqCst);
+    assert_eq!(drain(&cached, &path).await, (bytes, false));
+}
+
+#[tokio::test]
+async fn prefetch_stops_on_a_changed_object_and_counts_only_the_first_chunk() {
+    let dir = tempfile::tempdir().expect("directory");
+    let cache = open(dir.path()).await;
+    let store = Arc::new(TestStore::default());
+    let cached = wrap(&cache, &store);
+    let path = Path::from("a.vortex");
+    put(&store, path.as_ref(), &data(1, SIZE)).await;
+    let replacement = data(2, SIZE);
+    *store.swap_before_get.lock() = Some((2, path.clone(), replacement.clone()));
+    let error = cache
+        .prefetch("s3://bucket/", cached.as_ref(), &path, SIZE, None)
+        .await
+        .expect_err("second chunk must match the first");
+    assert!(
+        matches!(error, object_store::Error::Precondition { .. }),
+        "{error}"
+    );
+    assert_eq!(cache.stats().prefetched_files, 0);
+    assert_eq!(cache.stats().prefetched_bytes, MIB);
+    assert_eq!(drain(&cached, &path).await, (replacement, false));
+}
+
 /// One block per GET and one GET at a time: every chunk is one GET, so
 /// each chunk boundary is a point where the object can change.
 async fn open(dir: &std::path::Path) -> Arc<NodeCache> {

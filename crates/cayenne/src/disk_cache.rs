@@ -30,8 +30,8 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -70,6 +70,15 @@ pub const CLOSE_AT_SHUTDOWN: Duration = Duration::from_secs(30);
 
 /// How often a table's failed reconciliation rounds are reported, at most once.
 const RECONCILE_WARN_PERIOD: Duration = Duration::from_secs(60);
+
+pub(crate) static FETCH_NEW_FILES: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_FETCH_NEW_FILES").as_deref() == Ok("1"));
+
+pub(crate) fn fetch_cutoff_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis())
+        .unwrap_or_default()
+        .saturating_sub(3_600_000)
+}
 
 struct Installed {
     cache: Arc<NodeCache>,
@@ -231,6 +240,7 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    LazyLock::force(&FETCH_NEW_FILES);
     register_deferred(DeferredAction::Open(Box::new(move || Box::pin(opener()))))
 }
 
@@ -616,6 +626,13 @@ async fn report_errors(installed: Arc<Installed>, mut room_reports: RoomReports)
             _ = every_period.tick() => {}
         }
         let stats = installed.cache.stats();
+        if *FETCH_NEW_FILES {
+            tracing::info!(
+                "The Cayenne warm tier at '{dir}' has fetched {} new files and {} bytes since opening.",
+                stats.prefetched_files,
+                stats.prefetched_bytes
+            );
+        }
         let errors = stats.read_errors + stats.fill_errors + stats.evict_errors;
         if let Some(message) = minute_warning(
             &dir,
@@ -699,6 +716,9 @@ impl DiskCacheBinding {
     /// location keeps its datasets under `datasets`.
     #[must_use]
     pub fn new(cache: Arc<NodeCache>, namespace: &str, datasets: Path) -> Self {
+        if *FETCH_NEW_FILES {
+            cache.track_uploads(namespace);
+        }
         Self {
             cache,
             namespace: Arc::from(namespace),
@@ -785,6 +805,23 @@ impl TableDiskCache {
             binding,
             wake: Arc::new(Notify::new()),
             warned: Mutex::new(None),
+        }
+    }
+
+    pub(crate) async fn fetch(
+        &self,
+        store: &dyn ObjectStore,
+        path: Path,
+        size: u64,
+        tag: Option<String>,
+    ) {
+        let binding = &self.binding;
+        if let Err(error) = binding
+            .cache()
+            .prefetch(binding.namespace(), store, &path, size, tag)
+            .await
+        {
+            tracing::debug!(%path, %error, "Could not fetch a new data file for the warm tier");
         }
     }
 

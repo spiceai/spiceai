@@ -174,6 +174,8 @@ pub struct CommittedFile {
     pub size: u64,
     /// The newest sequence the file holds.
     pub seq: i64,
+    /// Commit time and optional `ETag` of a data file the warm tier may fetch.
+    pub(crate) prefetch: Option<(u64, Option<String>)>,
 }
 
 /// The files of a table's committed state ([`ObjectNativeCatalog::cacheable_files`]).

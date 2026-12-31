@@ -198,6 +198,7 @@ impl Objects {
             .find(|r| r.key.block_size == block_size)?;
         Some(ObjectInfo {
             meta: Arc::clone(&r.meta),
+            blocks: r.digests.len() as u64,
         })
     }
 }

@@ -582,6 +582,141 @@ async fn resident(node: &Node, path: &Path, range: Range<u64>) -> bool {
     node.probe.get_range(path, range).await.is_ok()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconcile_fetches_new_files_only_when_enabled() {
+    // The switch is read once per process. Exercise each startup without
+    // changing the environment of any concurrent test.
+    const SWITCH: &str = "SPICED_TEST_FETCH_NEW_FILES";
+    const ARM: &str = "CAYENNE_FETCH_TEST_ARM";
+    let Ok(arm) = std::env::var(ARM) else {
+        for arm in ["off", "on"] {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            child
+                .args([
+                    "--exact",
+                    "disk_cache_test::reconcile_fetches_new_files_only_when_enabled",
+                ])
+                .env(ARM, arm)
+                .env_remove(SWITCH);
+            if arm == "on" {
+                child.env(SWITCH, "1");
+            }
+            let output = tokio::task::spawn_blocking(move || child.output())
+                .await
+                .expect("join startup arm")
+                .expect("run startup arm");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{arm}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    let enabled = arm == "on";
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer_dir = TempDir::new().expect("writer cache dir");
+    let writer_cache = open_cache(&writer_dir, 64 << 20).await;
+    let writer = Node::open(&objects, Access::Writer, Some(&writer_cache)).await;
+    let url = writer.data_url("orders");
+    let written = writer.create("orders", &url).await;
+    let dir = TempDir::new().expect("cache dir");
+    let cache = open_cache(&dir, 64 << 20).await;
+    let replica = Node::open(&objects, Access::Replica, Some(&cache)).await;
+    // Open without starting background rounds so the read counts bracket
+    // exactly one adoption and one reconciliation.
+    let table = replica
+        .builder(&url)
+        .open("orders")
+        .await
+        .expect("open replica");
+    write(&written, rows(1, 100), InsertOp::Append).await;
+    table
+        .follow_committed_revision()
+        .await
+        .expect("follow writer");
+    let files = replica.data_files(&table).await;
+    assert_eq!(files.len(), 1);
+    let (path, size) = &files[0];
+    let expected = objects
+        .get_range(path, 0..*size)
+        .await
+        .expect("writer's bytes");
+    assert_eq!(replica.requests.take_data_reads(), 0);
+    table.reconcile_disk_cache_now().await;
+    cache.wait_idle().await;
+    assert_eq!(
+        replica.requests.take_data_reads(),
+        usize::from(enabled),
+        "round reads"
+    );
+    assert_eq!(
+        cache.stats().resident_bytes,
+        if enabled { *size } else { 0 }
+    );
+    let actual = replica
+        .data_store
+        .get_range(path, 0..*size)
+        .await
+        .expect("read on replica");
+    assert_eq!(actual, expected);
+    assert_eq!(
+        replica.requests.take_data_reads(),
+        usize::from(!enabled),
+        "first read"
+    );
+
+    // The writer can also publish a file another node staged. Its background
+    // reconciler must notice that commit without a catalog reload.
+    if enabled {
+        use cayenne::provider::{StagedBatchId, StagedCommit};
+        use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+
+        writer_cache.wait_idle().await;
+        writer_cache
+            .evict_unreferenced(NAMESPACE, &Path::default(), |_| false)
+            .await;
+        assert_eq!(writer_cache.stats().resident_bytes, 0);
+        writer.requests.take_data_reads();
+        let input = RecordBatchStreamAdapter::new(
+            schema(),
+            futures::stream::once(async { Ok(rows(101, 200)) }),
+        );
+        let batch = table
+            .stage_append_files(
+                Box::pin(input),
+                StagedBatchId {
+                    slice: "remote".into(),
+                    number: 1,
+                },
+            )
+            .await
+            .expect("stage on replica");
+        let staged_size = batch.files[0].size;
+        assert_eq!(
+            written.commit_staged_files(batch).await.expect("publish"),
+            StagedCommit::Committed { rows: 100 }
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while writer_cache.stats().resident_bytes < staged_size {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("writer's background round");
+        written.reconcile_disk_cache_now().await;
+        assert_eq!(
+            writer.requests.take_data_reads(),
+            1,
+            "fetch only the remote file"
+        );
+        assert!(!resident(&writer, path, 0..*size).await);
+        assert_eq!(writer.sum("orders").await, (200, 201_000));
+    }
+}
+
 /// A writer that restarts on the same cache directory serves the files it
 /// read through the cache before the restart from the cache: a query then
 /// reads no data file from the location.

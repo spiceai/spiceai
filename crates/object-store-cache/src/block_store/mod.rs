@@ -371,6 +371,8 @@ impl StoredMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectInfo {
     pub meta: Arc<StoredMeta>,
+    /// Number of this object's blocks in the index.
+    pub blocks: u64,
 }
 
 /// Which write stream an entry comes from. Each stream appends to its own

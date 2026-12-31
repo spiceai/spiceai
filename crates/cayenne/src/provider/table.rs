@@ -16489,6 +16489,43 @@ impl CayenneTableProvider {
             evicted_bytes = evicted,
             "Reconciled the disk cache with the table's committed files"
         );
+        if *crate::disk_cache::FETCH_NEW_FILES && cache.prefetch_room() > 0 {
+            let began = Instant::now();
+            let mut data = files.data;
+            data.retain(|file| file.prefetch.is_some());
+            data.sort_unstable_by_key(|file| {
+                std::cmp::Reverse(file.prefetch.as_ref().map(|(ms, _)| *ms))
+            });
+            // The reconciler runs one round at a time. Yield to a newer
+            // manifest after the current pair rather than draining a stale list.
+            let store = storage.store().as_ref();
+            stream::iter(data)
+                .take_while(|file| {
+                    let newer = began.elapsed() >= Self::DISK_CACHE_MIN_ROUND_GAP
+                        && futures::FutureExt::now_or_never(disk_cache.wake.notified()).is_some();
+                    if newer {
+                        disk_cache.wake.notify_one();
+                    }
+                    std::future::ready(
+                        !newer
+                            && !self.is_maintenance_closed()
+                            && file
+                                .prefetch
+                                .as_ref()
+                                .is_some_and(|(ms, _)| *ms >= crate::disk_cache::fetch_cutoff_ms()),
+                    )
+                })
+                .for_each_concurrent(2, |file| {
+                    let path = Self::retired_file_location(&root, &file.key);
+                    disk_cache.fetch(
+                        store,
+                        path,
+                        file.size,
+                        file.prefetch.and_then(|(_, tag)| tag),
+                    )
+                })
+                .await;
+        }
     }
 
     /// Test-only: one [`Self::reconcile_disk_cache`] round now.
@@ -28691,6 +28728,13 @@ impl CayenneTableProvider {
     /// input (writes, deletes, refresh, compaction, snapshot flips).
     fn notify_scan_input_change(&self) {
         self.scan_input_version.fetch_add(1, Ordering::Release);
+        // A writer also publishes files staged or merged by other nodes
+        // without reloading its catalog.
+        if let Some(cache) = &self.disk_cache
+            && *crate::disk_cache::FETCH_NEW_FILES
+        {
+            cache.wake.notify_one();
+        }
     }
 
     /// Convert typed PK values into raw key bytes for deletion vector writing.
@@ -55968,7 +56012,12 @@ impl CayenneTableProvider {
             if self.data_in_object_native_location() {
                 task::spawn(Self::run_replica_view_refresh(Arc::downgrade(self)));
                 if self.disk_cache.is_some() {
-                    task::spawn(Self::run_disk_cache_reconciler(Arc::downgrade(self)));
+                    let round = Self::run_disk_cache_reconciler(Arc::downgrade(self));
+                    if *crate::disk_cache::FETCH_NEW_FILES {
+                        drop(super::compaction::spawn_compaction(round));
+                    } else {
+                        task::spawn(round);
+                    }
                 }
                 let mut tables = OBJECT_NATIVE_TABLES.lock();
                 tables.retain(|table| table.strong_count() > 0);
