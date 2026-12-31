@@ -972,8 +972,8 @@ pub struct Refresher {
     initial_snapshot: Option<InitialSnapshot>,
 
     initial_load_completed: Arc<watch::Sender<bool>>,
-    /// A client's write to the acceleration was planned or made, so queries are
-    /// answered from it whether or not the initial load has completed.
+    /// A client's write to the source and the acceleration has committed, so queries
+    /// are answered from it whether or not the initial load has completed.
     written_directly: AtomicBool,
     disable_federation: bool,
     semaphore: Option<Arc<Semaphore>>,
