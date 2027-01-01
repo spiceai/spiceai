@@ -1761,7 +1761,13 @@ impl std::fmt::Debug for ExternalLink {
         f.debug_struct("ExternalLink")
             .field("chunk_index", &self.chunk_index)
             .field("external_link", &url_without_query(&self.external_link))
-            .field("next_chunk_internal_link", &self.next_chunk_internal_link)
+            .field(
+                "next_chunk_internal_link",
+                &self
+                    .next_chunk_internal_link
+                    .as_deref()
+                    .map(url_without_query),
+            )
             .finish()
     }
 }
@@ -6133,29 +6139,114 @@ mod tests {
         assert_no_presigned_query(&lines);
     }
 
-    /// A result chunk link's `Debug` output omits the link's query string, which carries the
-    /// link's storage credentials.
+    /// A result chunk link's `Debug` output omits the query string and fragment of both the
+    /// link and the next chunk's link, either of which can carry storage credentials.
     #[test]
     fn presigned_query_redaction_databricks_external_link_debug() {
         use crate::resilient_http::test_support::{
             PRESIGNED_PATH, PRESIGNED_QUERY, assert_no_presigned_query,
         };
 
-        let link = ExternalLink {
-            chunk_index: 0,
-            external_link: format!(
-                "https://bucket.s3.us-west-2.amazonaws.com{PRESIGNED_PATH}?{PRESIGNED_QUERY}"
+        let next_path = "/api/2.0/sql/statements/redaction-probe-statement/result/chunks/1";
+        for (next_chunk_internal_link, expected_next) in [
+            (None, "None".to_string()),
+            (
+                Some(format!("{next_path}?{PRESIGNED_QUERY}")),
+                format!("Some({next_path:?})"),
             ),
-            next_chunk_internal_link: None,
-        };
+            (
+                Some(format!("{next_path}#{PRESIGNED_QUERY}")),
+                format!("Some({next_path:?})"),
+            ),
+        ] {
+            let link = ExternalLink {
+                chunk_index: 0,
+                external_link: format!(
+                    "https://bucket.s3.us-west-2.amazonaws.com{PRESIGNED_PATH}?{PRESIGNED_QUERY}"
+                ),
+                next_chunk_internal_link,
+            };
 
-        let debug = format!("{link:?}");
-        println!("debug output: {debug}");
-        assert!(
-            debug.contains(PRESIGNED_PATH),
-            "the output should still name the link's path: {debug}"
-        );
-        assert_no_presigned_query(&[debug]);
+            let debug = format!("{link:?}");
+            println!("debug output: {debug}");
+            assert_eq!(
+                debug,
+                format!(
+                    "ExternalLink {{ chunk_index: 0, external_link: \
+                     \"https://bucket.s3.us-west-2.amazonaws.com{PRESIGNED_PATH}\", \
+                     next_chunk_internal_link: {expected_next} }}"
+                ),
+            );
+            assert_no_presigned_query(&[debug]);
+        }
+    }
+
+    /// A statement result's link keeps its chunk index and both links exactly as the warehouse
+    /// sent them, whether the next link is a string, null, or absent, and whatever other
+    /// fields the link carries.
+    #[test]
+    fn external_link_from_value_reads_links() {
+        use crate::resilient_http::test_support::{PRESIGNED_PATH, PRESIGNED_QUERY};
+
+        let external_link =
+            format!("https://bucket.s3.us-west-2.amazonaws.com{PRESIGNED_PATH}?{PRESIGNED_QUERY}");
+        let next_link =
+            "/api/2.0/sql/statements/redaction-probe-statement/result/chunks/4?row_offset=400";
+
+        for (case, value, expected_chunk_index, expected_next) in [
+            (
+                "string next link",
+                json!({
+                    "chunk_index": 1,
+                    "external_link": external_link,
+                    "next_chunk_internal_link": next_link,
+                }),
+                1,
+                Some(next_link),
+            ),
+            (
+                "omitted next link",
+                json!({"chunk_index": 0, "external_link": external_link}),
+                0,
+                None,
+            ),
+            (
+                "null next link",
+                json!({
+                    "chunk_index": 2,
+                    "external_link": external_link,
+                    "next_chunk_internal_link": null,
+                }),
+                2,
+                None,
+            ),
+            (
+                "extra response metadata",
+                json!({
+                    "chunk_index": 3,
+                    "row_offset": 300,
+                    "row_count": 100,
+                    "byte_count": 4096,
+                    "next_chunk_index": 4,
+                    "expiration": "2026-01-01T00:15:00.000Z",
+                    "http_headers": {"x-ms-blob-type": "BlockBlob"},
+                    "external_link": external_link,
+                    "next_chunk_internal_link": next_link,
+                }),
+                3,
+                Some(next_link),
+            ),
+        ] {
+            let link = ExternalLink::from_value(value)
+                .unwrap_or_else(|error| panic!("{case}: the link should parse: {error}"));
+            assert_eq!(link.chunk_index, expected_chunk_index, "{case}");
+            assert_eq!(link.external_link, external_link, "{case}");
+            assert_eq!(
+                link.next_chunk_internal_link.as_deref(),
+                expected_next,
+                "{case}"
+            );
+        }
     }
 
     /// A malformed result chunk link fails the read with an error whose message, `Debug`
