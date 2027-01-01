@@ -239,7 +239,7 @@ arrow-csv = "60.3.0"
 arrow-flight = "60.3.0"
 arrow-ipc = "60.3.0"
 arrow-json = "60.3.0"
-arrow-odbc = "26.0.4" # 26.0 accepts arrow ">=29, <61", so it resolves to the workspace Arrow 60
+arrow-odbc = "27.1.0" # 27.1 accepts arrow ">=29, <61", so it resolves to the workspace Arrow 60
 arrow-row = "60.3.0"
 arrow-schema = "60.3.0"
 async-openai = { git = "https://github.com/spiceai/async-openai", rev = "652040f216286ae8dff15c128fdcc58388a83ed3", features = [
@@ -388,7 +388,7 @@ object_store = { version = "0.14.2", features = [
     "azure",
     "http",
 ] }
-odbc-api = { version = "29.2" } # arrow-odbc 26.0 requires odbc-api >=29.2, <30
+odbc-api = { version = "30" } # arrow-odbc 27.1 requires odbc-api >=30, <31
 opendal = { version = "0.58", default-features = false, features = ["services-s3", "services-fs", "services-gcs", "services-memory"] }
 # The fork moves orc-rust 0.9.0 (Arrow 59) to the workspace Arrow 60.
 # Do not use datafusion-orc; the FileFormat lives in crates/dataformat-orc.
