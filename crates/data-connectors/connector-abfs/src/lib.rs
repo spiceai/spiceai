@@ -24,6 +24,7 @@ use data_connector_api::parameters::{
     Validator,
     azure::{
         AzureAccountValidator, AzureAuthValidator, AzureEndpointValidator, AzureSasTokenNormalizer,
+        names_account,
     },
 };
 use data_connector_api::{
@@ -202,7 +203,6 @@ impl AzureBlobFS {
         let Some(schema_source) = dataset.params.get("schema_source_path") else {
             return Ok(());
         };
-        let names_account = |url: &str| Url::parse(url).is_ok_and(|url| !url.username().is_empty());
         // The emulator has an account of its own.
         if !self.is_set("account")
             && !self.is_true("use_emulator")

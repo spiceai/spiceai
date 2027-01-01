@@ -96,7 +96,15 @@ fn from_names_account(component: &ConnectorComponent) -> bool {
     let ConnectorComponent::Dataset(dataset) = component else {
         return false;
     };
-    url::Url::parse(&dataset.from).is_ok_and(|url| !url.username().is_empty())
+    names_account(&dataset.from)
+}
+
+/// Whether `url` is `abfs[s]://<container>@<account>.<service host>/<path>`.
+#[must_use]
+pub fn names_account(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        !url.username().is_empty() && url.host_str().is_some_and(|host| !host.starts_with('.'))
+    })
 }
 
 /// Validates required Azure account parameter.
@@ -394,6 +402,7 @@ mod tests {
             ("abfs://container@account.dfs.core.windows.net/path/", true),
             ("abfss://container@account.dfs.core.windows.net/path/", true),
             ("abfs://container/path/", false),
+            ("abfs://container@.dfs.core.windows.net/path/", false),
         ] {
             let mut params = create_test_params(HashMap::new());
             params.component =
