@@ -77,20 +77,23 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
-    Column, DFSchema, DFSchemaRef, JoinType, Result, exec_err, internal_err, plan_err,
+    Column, DFSchema, DFSchemaRef, JoinType, Result, ScalarValue, exec_err, internal_err, plan_err,
 };
 use datafusion::datasource::DefaultTableSource;
 use datafusion::error::Result as DFResult;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{
-    Distinct, Extension, Filter, LogicalPlan, TableSource, UserDefinedLogicalNode,
-    UserDefinedLogicalNodeCore, Volatility,
+    BinaryExpr, Distinct, ExprSchemable, Extension, Filter, LogicalPlan, Operator, TableSource,
+    UserDefinedLogicalNode, UserDefinedLogicalNodeCore, Volatility, binary_expr, lit, try_cast,
+    when,
 };
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -550,7 +553,9 @@ fn collect_copy_filters(
                 Some(Expr::from(alias.input.schema().qualified_field(index)))
             });
             if alias.alias.table() == cte_name && alias.input.as_ref() == body {
-                out.push(conjunction(conjuncts));
+                // In the CTE the guard of a filter can be missing or run later.
+                let filter = conjunction(conjuncts);
+                out.push(filter.map(|filter| keep_failing_rows(filter, body.schema())));
                 return;
             }
             collect_copy_filters(&alias.input, cte_name, body, &conjuncts, out);
@@ -612,6 +617,197 @@ fn movable_conjuncts(predicate: &Expr) -> Vec<Expr> {
             !expr_contains_subquery(expr) && !expr.contains_outer() && !expr.is_volatile()
         })
         .collect()
+}
+
+/// The filter in a form that cannot fail. It also keeps the rows on which the
+/// original fails: the original runs above the CTE, and fails there unless
+/// another filter drops them. So the CTE gets no other rows than from the
+/// original, except where that one fails. A filter for which this is not
+/// certain stays as it is.
+fn keep_failing_rows(filter: Expr, schema: &DFSchemaRef) -> Expr {
+    // An operation that the optimizer removes does not fail.
+    let context = SimplifyContext::builder()
+        .with_schema(Arc::clone(schema))
+        .build();
+    let tried = ExprSimplifier::new(context)
+        .simplify(filter.clone())
+        .and_then(|simplified| or_failure(simplified, schema));
+    match tried {
+        Ok(tried) if tried.transformed => tried.data,
+        _ => filter,
+    }
+}
+
+fn or_failure(filter: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    match filter {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: op @ (Operator::And | Operator::Or),
+            right,
+        }) => {
+            let (left, right) = (or_failure(*left, schema)?, or_failure(*right, schema)?);
+            Ok(Transformed::new_transformed(
+                binary_expr(left.data, op, right.data),
+                left.transformed || right.transformed,
+            ))
+        }
+        filter if !reads_every_operand(&filter)? => Ok(Transformed::no(filter)),
+        filter => {
+            let mut failures = Vec::new();
+            let tried = filter.transform_up(|node| {
+                Ok(match null_on_failure(&node, schema)? {
+                    Some((tried, fails)) => {
+                        failures.push(fails);
+                        Transformed::yes(tried)
+                    }
+                    None => Transformed::no(node),
+                })
+            })?;
+            Ok(tried.update_data(|tried| failures.into_iter().fold(tried, Expr::or)))
+        }
+    }
+}
+
+/// Whether this is a comparison that evaluates its operands for every row, and
+/// is NULL if one of them is.
+fn reads_every_operand(filter: &Expr) -> Result<bool> {
+    let compares = match filter {
+        Expr::Not(filter) => return reads_every_operand(filter),
+        Expr::BinaryExpr(binary) => matches!(
+            binary.op,
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+        ),
+        Expr::InList(in_list) => !in_list.list.iter().any(Expr::any_column_refs),
+        _ => false,
+    };
+    Ok(compares
+        && !filter.exists(|node| {
+            Ok(node.short_circuits() || matches!(node, Expr::HigherOrderFunction(_)))
+        })?)
+}
+
+/// For an operation that can fail for one row and not for another: the same
+/// with NULL for such a row, and the condition on which it fails.
+fn null_on_failure(expr: &Expr, schema: &DFSchema) -> Result<Option<(Expr, Expr)>> {
+    let with_try_cast = |from: &Expr, to: DataType| {
+        let tried = try_cast(from.clone(), to);
+        let fails = from.clone().is_not_null().and(tried.clone().is_null());
+        (tried, fails)
+    };
+    let null_if = |fails: &Expr, operand: &Expr| {
+        let null = ScalarValue::try_new_null(&operand.get_type(schema)?)?;
+        when(fails.clone(), lit(null)).otherwise(operand.clone())
+    };
+    match expr {
+        Expr::Cast(cast) if cast.expr.any_column_refs() => {
+            let to = expr.get_type(schema)?;
+            let fits = to.is_nested() || always_fits(&cast.expr.get_type(schema)?, &to);
+            Ok((!fits).then(|| with_try_cast(&cast.expr, to)))
+        }
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: op @ (Operator::Divide | Operator::Modulo),
+            right,
+        }) if right.any_column_refs() => {
+            let divisor = right.get_type(schema)?;
+            if !divisor.is_integer() && !divisor.is_decimal() {
+                return Ok(None);
+            }
+            let is_zero = right
+                .as_ref()
+                .clone()
+                .eq(lit(ScalarValue::new_zero(&divisor)?));
+            let tried = binary_expr(left.as_ref().clone(), *op, null_if(&is_zero, right)?);
+            let fails = if left.any_column_refs() {
+                left.as_ref().clone().is_not_null().and(is_zero)
+            } else {
+                is_zero
+            };
+            Ok(Some((tried, fails)))
+        }
+        Expr::ScalarFunction(function) => {
+            let [text] = function.args.as_slice() else {
+                return Ok(None);
+            };
+            let parsed = match function.name() {
+                "to_date" => DataType::Date32,
+                name if name == "to_unixtime" || name.starts_with("to_timestamp") => {
+                    DataType::Timestamp(TimeUnit::Nanosecond, None)
+                }
+                _ => return Ok(None),
+            };
+            if !text.any_column_refs() || !text.get_type(schema)?.is_string() {
+                return Ok(None);
+            }
+            let (_, fails) = with_try_cast(text, parsed);
+            let args = vec![null_if(&fails, text)?];
+            let tried = ScalarFunction::new_udf(Arc::clone(&function.func), args);
+            Ok(Some((Expr::ScalarFunction(tried), fails)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether a cast to `to` works for every value of `from`. Dates and times
+/// count as always in range.
+fn always_fits(from: &DataType, to: &DataType) -> bool {
+    if from == to {
+        return true;
+    }
+    let to_binary = matches!(
+        to,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    );
+    if from.is_string() {
+        return to.is_string() || to_binary;
+    }
+    if to.is_string() {
+        return !from.is_binary();
+    }
+    if to.is_integer() {
+        let (from_width, to_width) = (from.primitive_width(), to.primitive_width());
+        return match (from.is_signed_integer(), to.is_signed_integer()) {
+            (true, true) => from_width <= to_width,
+            (true, false) => false,
+            (false, true) if from.is_unsigned_integer() => from_width < to_width,
+            (false, false) if from.is_unsigned_integer() => from_width <= to_width,
+            (false, _) => matches!(from, DataType::Boolean),
+        };
+    }
+    if to.is_decimal() {
+        return match (decimal_digits(from), decimal_digits(to)) {
+            // Rounding to fewer places can add a digit.
+            (Some((from, from_scale)), Some((to, to_scale))) => {
+                from < to || (from == to && from_scale <= to_scale)
+            }
+            _ => false,
+        };
+    }
+    true
+}
+
+/// The most digits before the decimal point, and the digits after it.
+fn decimal_digits(data_type: &DataType) -> Option<(i16, i16)> {
+    Some(match data_type {
+        DataType::Int8 | DataType::UInt8 => (3, 0),
+        DataType::Int16 | DataType::UInt16 => (5, 0),
+        DataType::Int32 | DataType::UInt32 => (10, 0),
+        DataType::Int64 => (19, 0),
+        DataType::UInt64 => (20, 0),
+        DataType::Decimal32(precision, scale)
+        | DataType::Decimal64(precision, scale)
+        | DataType::Decimal128(precision, scale)
+        | DataType::Decimal256(precision, scale) => {
+            let scale = i16::from(*scale);
+            (i16::from(*precision) - scale, scale)
+        }
+        _ => return None,
+    })
 }
 
 /// `conjuncts` in the columns of an input, without those that name a column
@@ -1248,7 +1444,7 @@ impl RecordBatchStream for CteScanStream {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::catalog::MemTable;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::optimizer::Optimizer;
@@ -1741,7 +1937,8 @@ mod tests {
         let ctx = session_with_rule();
         collect_sql(
             &ctx,
-            "CREATE TABLE emp(id BIGINT, manager_id BIGINT, active BOOLEAN) AS VALUES (1, 2, true)",
+            "CREATE TABLE emp(id BIGINT, manager_id BIGINT, active BOOLEAN, name VARCHAR) \
+             AS VALUES (1, 2, true, 'a')",
         )
         .await?;
         for (query, filter) in [
@@ -1766,6 +1963,28 @@ mod tests {
                 "emp.manager_id > Int64(3) OR emp.active",
             ),
             (
+                "SELECT e.id FROM staff e JOIN staff m ON e.manager_id = m.id \
+                 WHERE CAST(e.name AS BIGINT) > 0 AND lower(e.name) = 'a' AND m.active",
+                "(TRY_CAST(emp.name AS Int64) > Int64(0) OR \
+                 emp.name IS NOT NULL AND TRY_CAST(emp.name AS Int64) IS NULL) \
+                 AND lower(emp.name) = Utf8(\"a\") OR emp.active",
+            ),
+            (
+                "SELECT e.id FROM staff e JOIN staff m ON e.manager_id = m.id \
+                 WHERE 6 / e.id > 1 AND m.active",
+                "Int64(6) / CASE WHEN emp.id = Int64(0) THEN Int64(NULL) ELSE emp.id END > Int64(1) \
+                 OR emp.id = Int64(0) OR emp.active",
+            ),
+            (
+                "SELECT l.id FROM (SELECT id, 6 / id > 1 AS low, id AS n FROM staff) l \
+                 WHERE l.low AND 6 / l.n > 1 AND l.n > 3 UNION ALL \
+                 SELECT id FROM staff WHERE 6 / id > 1",
+                "(Int64(6) / CASE WHEN emp.id = Int64(0) THEN Int64(NULL) ELSE emp.id END > Int64(1) \
+                 OR emp.id = Int64(0)) AND emp.id > Int64(3) OR \
+                 Int64(6) / CASE WHEN emp.id = Int64(0) THEN Int64(NULL) ELSE emp.id END > Int64(1) \
+                 OR emp.id = Int64(0)",
+            ),
+            (
                 "SELECT l.id FROM (SELECT id, 'a' AS kind FROM staff) l \
                  JOIN staff m ON l.id = m.id WHERE l.kind = 'b' AND l.id > 3 AND m.active",
                 "Utf8(\"a\") = Utf8(\"b\") AND emp.id > Int64(3) OR emp.active",
@@ -1782,12 +2001,112 @@ mod tests {
                 "emp.id > Int64(3) OR emp.active",
             ),
         ] {
-            let sql = format!("WITH staff AS (SELECT id, manager_id, active FROM emp) {query}");
+            let sql =
+                format!("WITH staff AS (SELECT id, manager_id, active, name FROM emp) {query}");
             let rewritten = apply_rule(unoptimized(&ctx, &sql).await?)?.data;
             let Some(LogicalPlan::Filter(producer)) = materialized_producer(&rewritten) else {
                 panic!("the producer has no filter: {rewritten}");
             };
             assert_eq!(producer.predicate.to_string(), filter, "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn casts_that_always_fit() {
+        use DataType::{
+            Binary, Boolean, Date32, Decimal128, Float64, Int32, Int64, UInt32, UInt64, Utf8,
+        };
+        for (from, to, fits) in [
+            (Int32, Int64, true),
+            (Int64, Int32, false),
+            (UInt32, Int64, true),
+            (UInt64, Int64, false),
+            (Int32, UInt64, false),
+            (UInt32, UInt64, true),
+            (Float64, Int64, false),
+            (Boolean, Int32, true),
+            (Int64, Float64, true),
+            (Int64, Decimal128(21, 2), true),
+            (Int64, Decimal128(20, 2), false),
+            (Decimal128(7, 2), Decimal128(8, 3), true),
+            (Decimal128(7, 2), Decimal128(6, 1), false),
+            (Decimal128(7, 2), Decimal128(7, 1), true),
+            (Float64, Decimal128(38, 2), false),
+            (Utf8, DataType::Utf8View, true),
+            (Utf8, Date32, false),
+            (Utf8, Boolean, false),
+            (Binary, Utf8, false),
+        ] {
+            assert_eq!(always_fits(&from, &to), fits, "{from} to {to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_that_can_fail_keeps_its_guard() -> Result<()> {
+        let ctx = session_with_rule();
+        collect_sql(
+            &ctx,
+            "CREATE TABLE item AS SELECT value AS id, \
+             CASE WHEN value = 1 THEN 7 WHEN value % 2 = 0 THEN 0 ELSE -1000 END AS num, \
+             CASE WHEN value = 1 THEN '7' ELSE 'N/A' END AS name, \
+             CASE WHEN value = 1 THEN '2024-06-01' ELSE 'N/A' END AS day \
+             FROM generate_series(1, 10)",
+        )
+        .await?;
+        for filter in [
+            "CAST(s.name AS BIGINT) > 0",
+            "NOT CAST(s.name AS BIGINT) < 0",
+            "arrow_cast(s.name, 'Int64') > 0",
+            "to_date(s.day) > DATE '2024-01-01'",
+            "to_timestamp(s.day) > TIMESTAMP '2024-01-01'",
+            "to_unixtime(s.day) > 0",
+            "CAST(s.num AS TINYINT) + 1 > 0",
+            "CAST(s.num AS INT UNSIGNED) + 1 > 0",
+            "CAST(s.num AS DECIMAL(3, 2)) + 1 > 0",
+            "CAST(s.num AS DECIMAL(3, 2)) > 6.5",
+            "CAST(s.num AS DECIMAL(3, 2)) < 1000",
+            "100 / s.num > 1",
+        ] {
+            let sql = format!(
+                "WITH stock AS (SELECT * FROM item) \
+                 SELECT id FROM (SELECT *, id = 1 AS listed FROM stock) s WHERE s.listed AND {filter} \
+                 UNION ALL SELECT id FROM stock WHERE id = 1"
+            );
+            let rows = i64_col(&materialized_sql(&ctx, &sql).await?, 0);
+            assert_eq!(rows, [Some(1), Some(1)], "{sql}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filter_that_can_fail_still_restricts_the_cte() -> Result<()> {
+        let ctx = session_with_rule();
+        collect_sql(
+            &ctx,
+            "CREATE TABLE emp(id BIGINT, name VARCHAR, num BIGINT, per BIGINT) \
+             AS VALUES (1, '7', 1, 2), (2, '42', 2, 2), (1000, 'N/A', NULL, 0), (NULL, 'N/A', 1, 2)",
+        )
+        .await?;
+        for filter in [
+            "CAST(s.id AS INT) = 1 AND s.id > 0",
+            "CAST(s.id AS INT) = 1 AND s.low",
+            "CAST(s.id AS INT) BETWEEN 0 AND 1 AND s.low",
+            "CAST(s.id AS INT) IN (0, 1) AND s.low",
+            "CAST(s.id AS DECIMAL(3, 1)) = 1 AND s.low",
+            "CAST(s.id + s.id AS DECIMAL(3, 1)) = 2 AND s.low",
+            "s.num % s.per = 1 AND s.id > 0",
+            "6 / s.id > 5 AND s.low",
+            "(s.id < 3 AND CAST(s.id AS INT) < 2) AND s.low",
+            "CASE WHEN s.id < 3 THEN 6 / s.id END > 5 AND s.low",
+        ] {
+            let sql = format!(
+                "WITH staff AS (SELECT *, CAST(name AS BIGINT) AS n FROM emp) \
+                 SELECT n FROM (SELECT *, id < 2 AS low FROM staff) s WHERE {filter} \
+                 UNION ALL SELECT n FROM staff WHERE id = 2 ORDER BY n"
+            );
+            let rows = i64_col(&materialized_sql(&ctx, &sql).await?, 0);
+            assert_eq!(rows, [Some(7), Some(42)], "{sql}");
         }
         Ok(())
     }
