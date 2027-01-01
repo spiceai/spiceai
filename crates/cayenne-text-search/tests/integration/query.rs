@@ -20,7 +20,7 @@ use std::num::NonZeroU64;
 
 use cayenne_text_search::analyzer::Analyzer;
 use cayenne_text_search::query::{
-    Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
+    Error, FileVisibility, Hit, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
     TextSearchConfig, matches, plan_matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, RunHeader, Token, encode_run};
@@ -1671,5 +1671,218 @@ async fn queries_that_are_not_one_term_do_not_take_the_single_term_count() {
         } else {
             assert_eq!(count, None, "{query}");
         }
+    }
+}
+
+async fn count_plan(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    query: &str,
+) -> MatchPlan {
+    let mut request = SearchRequest::new(query, "Body", usize::MAX);
+    request.allow_regexes();
+    plan_matches(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("plan count")
+    .expect("nonempty expression")
+}
+
+#[tokio::test]
+async fn regex_counts_read_postings_only_for_overlap_or_deletes() {
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+
+    // File a has just one matching term, b has a row matching two terms, c has
+    // a deletion and d has no matches. The second run also contains a (not owned)
+    // and a file outside the snapshot. Neither can contribute to the count.
+    let a = ["connection connection", "unrelated", "connection"];
+    let b = ["connection transaction", "transaction", "unrelated"];
+    let c = ["transaction", "transaction", "unrelated"];
+    let d = ["unrelated", "", "unrelated"];
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let first = build_run(&[("a", &a), ("d", &d)]);
+    let section = Header::decode(&first, first.len() as u64)
+        .expect("decode fixture header")
+        .rows_bytes;
+    let second = build_run(&[("a", &a), ("b", &b), ("c", &c), ("stale", &a)]);
+    let runs = [
+        upload(&local, "first", first).await,
+        upload(&local, "second", second).await,
+    ];
+    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("first"), section)]));
+    let files = ["a", "b", "c", "d"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_owned(),
+                FileVisibility {
+                    row_count: 3,
+                    deleted_rows: if name == "c" { &[0] } else { &[] },
+                },
+            )
+        })
+        .collect();
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    let plan = count_plan(&store, &runs, &snapshot, "Body:/.*tion/").await;
+    let (count, remaining) = plan
+        .split_dictionary_count(plan.files().map(str::to_owned).collect())
+        .expect("split dictionary count");
+    assert_eq!(count, 2);
+    assert_eq!(remaining, ["b", "c"]);
+    let matches = plan
+        .stream(&store, &runs, remaining, Arc::new(|_| true), 2)
+        .map_ok(|file| (file.file, file.rows.into_iter().collect::<Vec<_>>()))
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("read remaining postings");
+    assert_eq!(
+        matches,
+        [("b".to_owned(), vec![0, 1]), ("c".to_owned(), vec![1])]
+    );
+    assert_eq!(store.take_length_bytes(), 0, "first run needs no postings");
+    // Independent oracle over the visible input rows, counting each row at most once.
+    let expected = a
+        .iter()
+        .chain(&b)
+        .chain(&c[1..])
+        .chain(&d)
+        .filter(|text| text.split_whitespace().any(|term| term.ends_with("tion")))
+        .count() as u64;
+    assert_eq!(
+        count
+            + matches
+                .iter()
+                .map(|(_, rows)| rows.len() as u64)
+                .sum::<u64>(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn regex_counts_require_the_regex_alone_to_decide_membership() {
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+
+    let store = InMemory::new();
+    let (run, files) = single_file(&store, &["connection", "other", "connection"]).await;
+    let runs = [run];
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    // Unary + and a score boost preserve the two matching rows. A negation or
+    // optional regex next to * must still evaluate rows without the term.
+    let expected = [
+        ("+Body:/.*tion/", 2, vec![]),
+        ("(Body:/.*tion/)^2", 2, vec![]),
+        // Tantivy parses the unparenthesized boosted value as a literal.
+        ("Body:/.*tion/^2", 0, vec![]),
+        ("-Body:/.*tion/", 0, vec![1]),
+        ("Body:/.*tion/ OR *", 0, vec![0, 1, 2]),
+    ];
+    let mut actual = Vec::new();
+    for (query, _, _) in &expected {
+        let plan = count_plan(&store, &runs, &snapshot, query).await;
+        let (count, remaining) = plan
+            .split_dictionary_count(plan.files().map(str::to_owned).collect())
+            .expect("split dictionary count");
+        let rows = plan
+            .stream(&store, &runs, remaining, Arc::new(|_| true), 1)
+            .map_ok(|file| file.rows)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("read remaining rows")
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        actual.push((*query, count, rows));
+    }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn dictionary_counts_reject_impossible_posting_counts() {
+    let store = InMemory::new();
+    let mut bytes = build_run(&[("a", &["connection", "", ""])]);
+    // The last three header varints are posting count, ROWS size and
+    // POSITIONS size, each one byte in this fixture.
+    let end = usize::try_from(Header::byte_len(&bytes, bytes.len() as u64).expect("header size"))
+        .expect("header offset");
+    assert_eq!(bytes[end - 3], 1);
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 3,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    // Two postings fit in this file but not in the two-byte ROWS slice.
+    // Four exceed even the physical row count.
+    for bad_count in [2, 4] {
+        bytes[end - 3] = bad_count;
+        let runs = [upload(&store, &format!("bad-count-{bad_count}"), bytes.clone()).await];
+        let regex = count_plan(&store, &runs, &snapshot, "Body:/.*tion/").await;
+        let literal = count_plan(&store, &runs, &snapshot, "connection").await;
+        for result in [
+            regex
+                .split_dictionary_count(regex.files().map(str::to_owned).collect())
+                .map(|(count, _)| Some(count)),
+            literal.single_term_count(&store, &runs, 1).await,
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Format {
+                        source: cayenne_text_search::Error::InvalidRun {
+                            reason: "invalid posting count"
+                        }
+                    })
+                ),
+                "header count {bad_count}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn dictionary_counts_accept_dense_full_and_partial_blocks() {
+    // With all row gaps and frequencies minus one zero, each full 128-posting
+    // block needs only two width bytes. A partial block uses two varints per row.
+    for count in [1, 127, 128, 129, 255, 256, 257] {
+        let store = InMemory::new();
+        let (run, files) = single_file(&store, &vec!["connection"; count]).await;
+        let runs = [run];
+        let snapshot = Snapshot {
+            files: &files,
+            total_field_bytes: 0,
+        };
+        let regex = count_plan(&store, &runs, &snapshot, "Body:/.*tion/").await;
+        assert_eq!(
+            regex
+                .split_dictionary_count(regex.files().map(str::to_owned).collect())
+                .expect("count dense postings"),
+            (count as u64, vec![]),
+        );
+        assert_eq!(
+            single_term_count(&store, &runs, &snapshot, "connection").await,
+            Some(count as u64)
+        );
     }
 }

@@ -31,7 +31,7 @@ use roaring::RoaringBitmap;
 use snafu::{OptionExt, ResultExt, ensure};
 
 use super::headers::{LoadedBlocks, RunHeaderCache, RunIndex, RunTerm};
-use super::plan::{Pattern, Plan};
+use super::plan::{Leaf, Pattern, Plan};
 use super::row_sets::{LeafRows, Universe};
 use super::{
     CancelledSnafu, FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result,
@@ -374,11 +374,36 @@ pub(super) async fn plan_reads(
             cache.read_blocks(store, &runs[*run_id], header, &terms, &ranges, regex)
         })
         .collect::<Vec<_>>();
-    let mut blocks: Vec<LoadedBlocks> = futures::stream::iter(reads)
-        .buffered(read_concurrency)
-        .try_collect()
-        .await?;
+    let mut loaded = futures::stream::iter(reads).buffered(read_concurrency);
+    // A standalone regex has no global term limit, score or phrase offsets to resolve.
+    // Drop each run's dictionary as soon as its matched listings are assigned.
+    if scoring == Scoring::Unscored
+        && regex.is_some()
+        && plan.expr.equivalent_to(Leaf::Expansion(0))
+    {
+        let mut requests = Vec::new();
+        for (run_id, header, file_ids) in &headers {
+            let blocks = loaded.try_next().await?.context(InvalidSnapshotSnafu {
+                reason: "missing dictionary blocks for a live run",
+            })?;
+            regex_reads(&mut requests, *run_id, header, file_ids, snapshot, &blocks).await?;
+        }
+        // Every listed term belongs only to expansion zero. Route them all through
+        // one decoder slot, which ORs their live row IDs into that expansion.
+        return Ok((
+            requests,
+            DecodeShape {
+                uses: TermUses {
+                    uses: vec![TermUse::Expansions],
+                    expansions: vec![vec![0]],
+                },
+                expansions: 1,
+                standalone_regex: true,
+            },
+        ));
+    }
 
+    let mut blocks: Vec<LoadedBlocks> = loaded.try_collect().await?;
     if !plan.expansions.is_empty() {
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
         for ((_, _, file_ids), blocks) in headers.iter().zip(&blocks) {
@@ -466,13 +491,7 @@ pub(super) async fn plan_reads(
                     let positions = &list.positions_bytes;
                     let eager = phrase_terms.contains(&term)
                         && positions.end - positions.start <= eager_positions_bytes;
-                    Some(ListingRead {
-                        term,
-                        count: list.posting_count,
-                        rows: list.rows_bytes.clone(),
-                        positions: list.positions_bytes.clone(),
-                        eager,
-                    })
+                    Some(ListingRead::new(term, list, eager))
                 })
                 .collect::<Vec<_>>();
             // No row of a file without a listing for a required term can match.
@@ -503,8 +522,57 @@ pub(super) async fn plan_reads(
     let shape = DecodeShape {
         uses,
         expansions: plan.expansions.len(),
+        standalone_regex: false,
     };
     Ok((requests, shape))
+}
+
+/// Gather matching listings in one dictionary pass. The header's file IDs index
+/// the output slots directly, leaving files outside this run's ownership empty.
+async fn regex_reads(
+    requests: &mut Vec<FileRead>,
+    run_id: usize,
+    header: &RunIndex,
+    file_ids: &[u64],
+    snapshot: &Snapshot<'_>,
+    blocks: &LoadedBlocks,
+) -> Result<()> {
+    let mut by_file = vec![None; header.files.len()];
+    for &file_id in file_ids {
+        let id = usize::try_from(file_id).ok().context(OverflowSnafu)?;
+        let file = header.files.get(id).context(OverflowSnafu)?;
+        let visible = snapshot
+            .files
+            .get(&*file.name)
+            .context(InvalidSnapshotSnafu {
+                reason: "owned index file is absent from the snapshot",
+            })?;
+        by_file[id] = Some(FileRead {
+            name: file.name.to_string(),
+            run_id,
+            row_count: file.row_count,
+            deleted: visible.deleted_rows.into(),
+            lengths: file.row_lengths_bytes.clone(),
+            listings: Vec::new(),
+            driver: None,
+        });
+    }
+    for entry in blocks.terms() {
+        for list in &entry.listings {
+            tokio::task::consume_budget().await;
+            let id = usize::try_from(list.file_id).ok().context(OverflowSnafu)?;
+            if let Some(read) = by_file.get_mut(id).context(OverflowSnafu)? {
+                read.listings.push(ListingRead::new(0, list, false));
+            }
+        }
+    }
+    requests.extend(
+        by_file
+            .into_iter()
+            .flatten()
+            .filter(|read| !read.listings.is_empty()),
+    );
+    Ok(())
 }
 
 /// One file's listings to read, and what decoding them needs. It owns its data, so a
@@ -531,6 +599,15 @@ impl FileRead {
         &self.name
     }
 
+    /// One posting list with no deletes counts matching rows exactly. More than one
+    /// list may share rows, so the decoder has to union their live row IDs.
+    pub(super) fn dictionary_count(&self) -> Result<Option<u64>> {
+        match self.listings.as_slice() {
+            [listing] if self.deleted.is_empty() => listing.checked_count(self.row_count).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// Live postings of `term` in this file: the dictionary's posting count when no row is
     /// deleted, else the term's ROWS slice read and decoded without the deleted rows.
     pub(super) async fn live_count(
@@ -542,11 +619,9 @@ impl FileRead {
         let Some(listing) = self.listings.iter().find(|listing| listing.term == term) else {
             return Ok(0);
         };
-        if listing.count == 0 || listing.count > self.row_count {
-            return Err(invalid_payload("invalid posting count"));
-        }
+        let count = listing.checked_count(self.row_count)?;
         if self.deleted.is_empty() {
-            return Ok(listing.count);
+            return Ok(count);
         }
         let bytes = read_range(store, path, listing.rows.clone()).await?;
         let visible = FileVisibility {
@@ -569,10 +644,40 @@ struct ListingRead {
     eager: bool,
 }
 
+impl ListingRead {
+    fn new(term: usize, list: &crate::PostingList, eager: bool) -> Self {
+        Self {
+            term,
+            count: list.posting_count,
+            rows: list.rows_bytes.clone(),
+            positions: list.positions_bytes.clone(),
+            eager,
+        }
+    }
+
+    fn checked_count(&self, row_count: u64) -> Result<u64> {
+        if self.count == 0 || self.count > row_count {
+            return Err(invalid_payload("invalid posting count"));
+        }
+        // Check what the ROWS length can rule out without reading the postings.
+        // A full block needs two bit widths, each trailing posting two varints,
+        // and every block except the last a skip entry of three varints.
+        let count = u128::from(self.count);
+        let block = POSTING_BLOCK as u128;
+        let skips = (count - 1) / block;
+        let minimum = 2 * (count / block + count % block) + 3 * skips;
+        if u128::from(self.rows.end.saturating_sub(self.rows.start)) < minimum {
+            return Err(invalid_payload("invalid posting count"));
+        }
+        Ok(self.count)
+    }
+}
+
 /// What decoding a file needs from the plan.
 pub(super) struct DecodeShape {
     uses: TermUses,
     expansions: usize,
+    pub(super) standalone_regex: bool,
 }
 
 /// The postings of `read`'s file: its listings in one request, decoded on a blocking thread.

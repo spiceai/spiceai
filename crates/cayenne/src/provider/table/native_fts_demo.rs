@@ -1595,25 +1595,30 @@ impl ExecutionPlan for NativeMatchExec {
             } else {
                 0
             };
-            let batches = row_ranges(rows, inputs.output_batch_rows)
-                .map(|range| {
-                    RecordBatch::try_new_with_options(
-                        Arc::clone(&schema),
-                        Vec::new(),
-                        &RecordBatchOptions::new().with_row_count(Some(range.len())),
-                    )
-                    .map_err(DataFusionError::from)
-                })
-                .collect::<Vec<_>>();
+            let batches =
+                count_batches(&schema, rows, inputs.output_batch_rows).collect::<Vec<_>>();
             return Ok(Box::pin(RecordBatchStreamAdapter::new(
                 schema,
                 futures::stream::iter(batches),
             )));
         }
         let keep = self.keep_check();
+        // A regex can select a single term in some files and overlapping terms in
+        // others. Only the latter and files with deletions need posting reads.
+        let (count, files) = if schema.fields().is_empty()
+            && check.is_none()
+            && self.pushed.is_empty()
+            && let Some(plan) = inputs.plan.as_ref()
+        {
+            plan.split_dictionary_count(files).map_err(external)?
+        } else {
+            (0, files)
+        };
         let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
         let tx = builder.tx();
-        builder.spawn(async move { match_partition(inputs, files, keep, schema, check, tx).await });
+        builder.spawn(async move {
+            match_partition(inputs, files, count, keep, schema, check, tx).await
+        });
         Ok(builder.build())
     }
 }
@@ -1679,11 +1684,28 @@ impl RowCheck {
     }
 }
 
+/// Empty projections carry the matching row count in batches without columns.
+fn count_batches(
+    schema: &SchemaRef,
+    rows: usize,
+    batch_rows: usize,
+) -> impl Iterator<Item = Result<RecordBatch>> {
+    row_ranges(rows, batch_rows).map(move |range| {
+        RecordBatch::try_new_with_options(
+            Arc::clone(schema),
+            Vec::new(),
+            &RecordBatchOptions::new().with_row_count(Some(range.len())),
+        )
+        .map_err(DataFusionError::from)
+    })
+}
+
 /// Match, filter and read back the files of one partition, sending each file's rows as soon
 /// as they are read. Stops at the limit, or when the receiver is dropped.
 async fn match_partition(
     inputs: Arc<MatchInputs>,
     names: Vec<String>,
+    count: u64,
     keep: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     schema: SchemaRef,
     check: Option<RowCheck>,
@@ -1695,10 +1717,19 @@ async fn match_partition(
     let partitions = inputs.partitions.max(1);
     let reads = (inputs.read_concurrency / partitions).max(2);
     let hydrates = (inputs.hydrate_concurrency / partitions).max(2);
+    let count = usize::try_from(count).map_err(external)?;
+    let mut sent = count.min(inputs.limit.unwrap_or(usize::MAX));
+    for batch in count_batches(&schema, sent, inputs.output_batch_rows) {
+        if tx.send(Ok(batch?)).await.is_err() {
+            return Ok(());
+        }
+    }
+    if inputs.limit == Some(sent) || names.is_empty() {
+        return Ok(());
+    }
     let mut files = plan.stream(inputs.data.index_store(), &inputs.runs, names, keep, reads);
     let mut pending = futures::stream::FuturesOrdered::new();
     let mut exhausted = false;
-    let mut sent = 0_usize;
     loop {
         while !exhausted && pending.len() < hydrates {
             match files.try_next().await.map_err(external)? {
@@ -1771,15 +1802,7 @@ async fn read_matched(
     }
     if schema.fields().is_empty() {
         // Only the row count is needed, as for `count(*)`.
-        return row_ranges(row_count, inputs.output_batch_rows)
-            .map(|range| {
-                Ok(RecordBatch::try_new_with_options(
-                    Arc::clone(&schema),
-                    Vec::new(),
-                    &RecordBatchOptions::new().with_row_count(Some(range.len())),
-                )?)
-            })
-            .collect();
+        return count_batches(&schema, row_count, inputs.output_batch_rows).collect();
     }
     let batches = read_file_rows(&inputs.data, &object, schema.fields(), &rows).await?;
     if batches.iter().map(RecordBatch::num_rows).sum::<usize>() != row_count {
