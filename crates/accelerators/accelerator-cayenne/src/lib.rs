@@ -1086,6 +1086,25 @@ pub fn register_cayenne_telemetry() {
         })
         .build();
 
+    // --- Ingest logs: how long the oldest acknowledged export of a dataset has
+    // waited for its commit. Only a dataset whose exports are acknowledged at an
+    // ingest log reports, so the series is absent for every other dataset.
+    let _ = meter
+        .u64_observable_gauge("dataset_acceleration_commit_lag_ms")
+        .with_description(
+            "Age of the oldest export acknowledged at the dataset's ingest log and not yet committed; 0 when none waits.",
+        )
+        .with_unit("ms")
+        .with_callback(|obs| {
+            for (dataset, lag) in cayenne::commit_lags() {
+                obs.observe(
+                    u64::try_from(lag.as_millis()).unwrap_or(u64::MAX),
+                    &[opentelemetry::KeyValue::new("dataset", dataset)],
+                );
+            }
+        })
+        .build();
+
     // --- Process-global encode-concurrency budget ---
     let _ = meter
         .u64_observable_gauge("cayenne_encode_permits_available")
@@ -4887,6 +4906,9 @@ impl DataAccelerator for CayenneAccelerator {
                 });
             }
         };
+        let storage = |error: CheckpointError| StoredReplicaTableError::Storage {
+            source: Box::new(error),
+        };
         let not_arrived = || StoredReplicaTable::NotArrived {
             recorded_address: Arc::clone(&recorded_address),
             configured_address: check.location().to_owned(),
@@ -4942,10 +4964,27 @@ impl DataAccelerator for CayenneAccelerator {
             let columns = key.iter().map(ToString::to_string).collect::<Vec<_>>();
             definition = definition.with_list_setting("primary_key", &columns);
         }
-        match catalog
-            .stored_replica_table(&source.name().to_string(), &definition)
-            .await
-        {
+        let name = source.name().to_string();
+        let mut stored = catalog.stored_replica_table(&name, &definition).await;
+        if stored.is_ok() {
+            let initial_load =
+                native_sidecar::NativeSidecar::new(Arc::clone(&catalog), name.clone())
+                    .blob_checkpoint_store(runtime_checkpoint_api::INITIAL_LOAD_TABLE)
+                    .map_err(storage)?
+                    .get()
+                    .await
+                    .map_err(storage)?;
+            if initial_load.is_none() {
+                return Ok(StoredReplicaTable::AwaitingInitialLoad {
+                    recorded_address,
+                    configured_address: check.location().to_owned(),
+                });
+            }
+            // The version with the record can be newer than the one read above, and have
+            // another schema. The table opens after this, so it holds what the load committed.
+            stored = catalog.stored_replica_table(&name, &definition).await;
+        }
+        match stored {
             Ok(table) => Ok(StoredReplicaTable::Present {
                 schema: table.schema,
                 primary_key: table.primary_key,
@@ -9306,6 +9345,7 @@ mod tests {
                     1,
                     data_accelerator_api::store::StageBatchAs::EngineChoice,
                     usize::MAX,
+                    None,
                 )
                 .await
                 .expect("stage a batch through the registered table")

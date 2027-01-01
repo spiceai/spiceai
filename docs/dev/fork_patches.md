@@ -141,7 +141,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `a4cf384628471b502b8a21f231203e29cdeaf51b` | `spiceai-56` |
+| [vortex](#vortex) | `c38d747e9175a266d60d6505f90bfa7ce479693a` | `spiceai-56` |
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
@@ -232,8 +232,15 @@ row here. Its behaviour is covered where the code lives, by
 `…::test_write_large_batch_target_file_size_disabled` and
 `…::test_target_file_size_uses_single_sink_input_partition`.
 
+The move to spiceai/vortex#132's merge on `spiceai-56` keeps the audited 0.99
+patches and adds the selected-row filter evaluation in fork ledger row 35. The
+repo-side guard below evaluates an incoming selected-row mask on a real Vortex
+file, then reads it through Spice's opener with an access plan. Both filters
+exclude a row whose arithmetic would overflow.
+
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
+| Selected-row filter evaluation in `PartitionedEval::into_mask_future` (`vortex-layout`; spiceai/vortex#132) | A file scan evaluates a fallible multi-column filter on rows the access plan already excluded, so an overflow in a deleted row fails a query whose retained rows have valid results | silent (query failure) | `crates/vortex/src/persistent/opener.rs::selected_rows_filter_two_columns_without_evaluating_excluded_rows` |
 | Arrow `Map` support (`vortex-arrow`). Upstreamed: `0.86.1` has a native `DType::Map` (vortex-data/vortex#9107, #9111), which replaces the fork's alias and map-entry recursion; the guards stay because they pin the behaviour, not the patch | Every write of a `Map` column fails with `Array encoding not implemented for Arrow data type Map(...)`. The table is created happily first, so it surfaces only on flush | silent | `crates/vortex/src/persistent/mod.rs::map_column_roundtrips_through_a_vortex_file`, and `crates/cayenne/src/schema.rs::vortex_encodes_exactly_the_types_not_listed_as_unsupported` for the whole type list |
 | Tokio one-shot for the spawned-task result channel (`vortex-io/src/runtime/handle.rs`). Dropped at 0.99: upstream no longer uses the `oneshot` crate, whose receiver released a stored waker while the sender could still call it. Its `futures::channel::oneshot` drops the waker outside its lock | Reentrant waker drop on the cancellation path → `SIGSEGV` under ordinary query cancellation, if the `oneshot` crate comes back | silent (crash) | `crates/cayenne/tests/vortex_task_cancellation.rs`, which crashes on the `oneshot` crate's channel (0.1.11 and 0.1.13) and passes on upstream's |
 | Fixed-offset timezone resolution in timestamp extension types (`vortex-temporal`). Mostly upstreamed: from 0.99 upstream's resolver accepts every offset the fork's did. Still carried: reading a value as a zoned instant resolves through it too, where upstream looks up names only | Panic `failed to find time zone '+00:00'` reading any `timestamptz` column whose offset is numeric rather than named | silent (panic) | `crates/cayenne/tests/fixed_offset_timezone_test.rs::fixed_offset_timezone_column_survives_a_vortex_file_write`, which covers writing and reading such a column. The part still carried is tested in the fork only |

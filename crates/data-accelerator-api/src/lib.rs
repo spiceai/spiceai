@@ -73,8 +73,9 @@ pub use planning::{
     LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
 pub use store::{
-    AcceleratedStore, EngineTransaction, MergeCommitOutcome, PublishOutcome, StageBatchAs,
-    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
+    AcceleratedStore, EngineTransaction, HeldRows, IngestLogHome, MergeCommitOutcome,
+    PublishOutcome, StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm, StagedCheckpoint,
+    StagedRowsBound, TransactionCommitError,
 };
 
 pub mod keep_first;
@@ -576,6 +577,12 @@ pub enum StoredReplicaTable {
     NotReplicated,
     /// The catalog or table has not arrived. Carries the writer and copy addresses.
     NotArrived {
+        recorded_address: Arc<str>,
+        configured_address: String,
+    },
+    /// The table has arrived, but its writer had not completed the initial load
+    /// (`INITIAL_LOAD_TABLE`) in the version that has.
+    AwaitingInitialLoad {
         recorded_address: Arc<str>,
         configured_address: String,
     },
