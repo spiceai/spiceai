@@ -1743,3 +1743,166 @@ async fn a_buffered_header_can_reject_incomplete_coverage_before_dictionary_read
     );
     store.check_released();
 }
+
+/// A large owner must not drain all its postings before later runs get
+/// a chance to claim files. One of the two slots waits on the last header.
+#[tokio::test]
+async fn posting_backlog_leaves_room_for_later_run_discovery() {
+    use cayenne_text_search::query::count_matches;
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let first = build_run(&names.map(|name| (name, &["red"][..])));
+    let rows = RunHeader::decode(&first, first.len() as u64)
+        .expect("first header")
+        .dictionary
+        .rows_bytes();
+    let bytes = rows.end - rows.start;
+    let runs = [
+        upload(&local, "first", first).await,
+        upload(&local, "late", build_run(&[("i", &["red"])])).await,
+        upload(&local, "last", build_run(&[("j", &["red"])])).await,
+    ];
+    let files = names
+        .into_iter()
+        .chain(["i", "j"])
+        .map(|name| {
+            (
+                name.to_owned(),
+                FileVisibility {
+                    row_count: 1,
+                    deleted_rows: &[],
+                },
+            )
+        })
+        .collect();
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 30,
+    };
+    let mut store =
+        read_store::ReadStore::new(local, BTreeMap::from([(Path::from("first"), rows)]));
+    store.hold_header("late", "last", 0);
+    let config = TextSearchConfig {
+        read_concurrency: NonZeroUsize::new(2).expect("two reads"),
+        ..Default::default()
+    };
+    let count = tokio::time::timeout(
+        Duration::from_secs(5),
+        count_matches(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &SearchRequest::new("red", "Body", usize::MAX),
+            &config,
+        ),
+    )
+    .await
+    .expect("header progress")
+    .expect("count");
+    assert_eq!(count, 10);
+    // All eight equal-size postings are in the header prefix. One is
+    // fetched separately before the next free slot goes to discovery.
+    assert_eq!(store.bytes_at_release(), bytes + bytes / names.len() as u64);
+    assert_eq!(store.take_payload_bytes(), bytes);
+    store.check_released();
+}
+
+#[tokio::test]
+async fn concurrent_phrase_streams_share_a_plan_but_not_candidate_batches() {
+    use cayenne_text_search::query::{FileMatches, plan_matches};
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let wide = format!("{}red fox", "pad ".repeat(64));
+    let a = build_run(&[("A", &["red fox", "red blue fox", &wide])]);
+    let b = build_run(&[("B", &["fox red", "red fox red fox", "red fox"])]);
+    let start = |bytes: &[u8]| {
+        RunHeader::decode(bytes, bytes.len() as u64)
+            .expect("run header")
+            .dictionary
+            .rows_bytes()
+            .start
+    };
+    let mut store = read_store::ReadStore::new(local, BTreeMap::new());
+    store.hold_read(("first", start(&a)), "second", start(&b));
+    let runs = [
+        upload(&store, "first", a).await,
+        upload(&store, "second", b).await,
+    ];
+    let files = BTreeMap::from([
+        (
+            "A".to_owned(),
+            FileVisibility {
+                row_count: 3,
+                deleted_rows: &[],
+            },
+        ),
+        (
+            "B".to_owned(),
+            FileVisibility {
+                row_count: 3,
+                deleted_rows: &[2],
+            },
+        ),
+    ]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 0,
+    };
+    let config = TextSearchConfig {
+        match_batch_size: std::num::NonZeroUsize::MIN,
+        ..Default::default()
+    };
+    let plan = plan_matches(
+        &store,
+        &headers(),
+        &runs,
+        &snapshot,
+        &mut analyzer(),
+        &SearchRequest::new("\"red fox\"", "Body", usize::MAX),
+        &config,
+    )
+    .await
+    .expect("plan")
+    .expect("non-empty phrase");
+    let a = plan.stream(
+        &store,
+        &runs,
+        vec!["A".into(), "B".into()],
+        Arc::new(|_| true),
+        1,
+    );
+    let b = plan.stream(
+        &store,
+        &runs,
+        vec!["B".into(), "A".into()],
+        Arc::new(|name| name == "B"),
+        1,
+    );
+    let (both, only_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(a.try_collect::<Vec<_>>(), b.try_collect::<Vec<_>>())
+    })
+    .await
+    .expect("both streams progress")
+    .expect("both streams read");
+    let hits_a = || FileMatches {
+        file: "A".into(),
+        rows: [0, 2].into_iter().collect(),
+    };
+    let hits_b = || FileMatches {
+        file: "B".into(),
+        rows: [1].into_iter().collect(),
+    };
+    assert_eq!(both, [hits_a(), hits_b()]);
+    assert_eq!(only_b, [hits_b()]);
+    store.check_released();
+}

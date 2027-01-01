@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use cayenne_text_search::object_path;
 use cayenne_text_search::query::{
     FileMatches, FileVisibility, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
-    TextSearchConfig, plan_matches, search,
+    TextSearchConfig, count_matches, plan_matches, search,
 };
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
@@ -639,34 +639,46 @@ impl NativeTextQuery {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema(),
         };
-        let request = self.query.request(&self.text, &self.column);
-        let plan = {
-            let visibility = visibility(&live);
-            plan_matches(
-                data.index_store(),
-                self.table.context.full_text_index().run_headers(),
-                &runs,
-                &Snapshot {
-                    files: &visibility,
-                    total_field_bytes: 0,
-                },
-                &mut self.analyzer.build(),
-                &request,
-                &self.config.text_search,
-            )
-            .await
-            .map_err(external)?
-        };
-        let files: Arc<[String]> = plan.as_ref().map_or_else(Arc::default, |plan| {
-            plan.files().map(str::to_owned).collect()
-        });
-        let partitions = state
-            .config()
-            .target_partitions()
-            .clamp(1, files.len().max(1));
+        let headers = self.table.context.full_text_index().run_headers();
+        // Even a zero-column projection can have a residual row predicate
+        // or a pushed limit. Both still need the ordinary row stream.
+        let (read, files, partitions) =
+            if schema.fields().is_empty() && predicate.is_none() && limit.is_none() {
+                let read = MatchRead::Count {
+                    headers: headers.clone(),
+                    column: self.column.clone(),
+                    analyzer: self.analyzer,
+                    config: self.config.text_search,
+                };
+                (read, live.keys().cloned().collect(), 1)
+            } else {
+                let visibility = visibility(&live);
+                let plan = plan_matches(
+                    data.index_store(),
+                    headers,
+                    &runs,
+                    &Snapshot {
+                        files: &visibility,
+                        total_field_bytes: 0,
+                    },
+                    &mut self.analyzer.build(),
+                    &self.query.request(&self.text, &self.column),
+                    &self.config.text_search,
+                )
+                .await
+                .map_err(external)?;
+                let files: Arc<[String]> = plan.as_ref().map_or_else(Arc::default, |plan| {
+                    plan.files().map(str::to_owned).collect()
+                });
+                let partitions = state
+                    .config()
+                    .target_partitions()
+                    .clamp(1, files.len().max(1));
+                (MatchRead::Rows(plan), files, partitions)
+            };
         let inputs = MatchInputs {
             text: self.text.clone(),
-            plan,
+            read,
             data,
             file_order: self.table.sorted_file_order(&table_schema),
             table_schema,
@@ -1301,13 +1313,24 @@ fn files_failing_statistics(
         .collect()
 }
 
-/// What every partition of a [`NativeMatchExec`] reads: the table's data files and index
-/// runs, pinned by the scan view until the plan is dropped.
+/// How this scan consumes the native index runs.
+enum MatchRead {
+    /// Posting reads planned once for all partitions, or no matches.
+    Rows(Option<MatchPlan>),
+    /// No columns or row predicates. Delay all reads until execution so
+    /// EXPLAIN never runs a count. Each file can be counted as it arrives.
+    Count {
+        headers: RunHeaderCache,
+        column: String,
+        analyzer: Analyzer,
+        config: TextSearchConfig,
+    },
+}
+
+/// The files and index runs pinned by the scan view until the plan is dropped.
 struct MatchInputs {
     text: String,
-    /// The posting reads of every live file, planned once for all partitions. `None` when
-    /// the query matches nothing.
-    plan: Option<MatchPlan>,
+    read: MatchRead,
     data: DataFiles,
     table_schema: SchemaRef,
     /// A candidate order. Only an individual file’s footer proves it.
@@ -1366,7 +1389,11 @@ impl NativeMatchExec {
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
             Partitioning::UnknownPartitioning(inputs.partitions),
-            EmissionType::Incremental,
+            if matches!(inputs.read, MatchRead::Count { .. }) {
+                EmissionType::Final
+            } else {
+                EmissionType::Incremental
+            },
             Boundedness::Bounded,
         ));
         Self {
@@ -1509,6 +1536,9 @@ impl DisplayAs for NativeMatchExec {
             self.inputs.limit,
             self.pushed.len()
         )?;
+        if matches!(self.inputs.read, MatchRead::Count { .. }) {
+            write!(f, ", count_matches")?;
+        }
         if let Some(top_k) = &self.top_k {
             write!(f, ", {top_k}")?;
         }
@@ -1571,7 +1601,11 @@ impl ExecutionPlan for NativeMatchExec {
             .map(|result| Arc::clone(&result.filter))
             .collect();
         let propagation = FilterPushdownPropagation::all_unsupported(child_pushdown_result);
-        if self.top_k.is_some() || phase != FilterPushdownPhase::Post || filters.is_empty() {
+        if self.top_k.is_some()
+            || matches!(self.inputs.read, MatchRead::Count { .. })
+            || phase != FilterPushdownPhase::Post
+            || filters.is_empty()
+        {
             return Ok(propagation);
         }
         let mut pushed = self.pushed.clone();
@@ -1607,6 +1641,15 @@ impl ExecutionPlan for NativeMatchExec {
         }
         let inputs = Arc::clone(&self.inputs);
         let schema = Arc::clone(&self.schema);
+        if matches!(inputs.read, MatchRead::Count { .. }) {
+            if partition != 0 {
+                return Err(invalid("Native text count has one partition"));
+            }
+            let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
+            let tx = builder.tx();
+            builder.spawn(async move { count_partition(&inputs, &schema, tx).await });
+            return Ok(builder.build());
+        }
         let check = RowCheck::new(
             &inputs.table_schema,
             inputs.predicate.as_ref(),
@@ -1688,6 +1731,53 @@ impl RowCheck {
     }
 }
 
+/// Emit exactly the same empty tuples as a zero-column scan, in bounded
+/// batches. A projection of a constant and COUNT(*) both depend on their number.
+async fn count_partition(
+    inputs: &MatchInputs,
+    schema: &SchemaRef,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
+) -> Result<()> {
+    let MatchRead::Count {
+        headers,
+        column,
+        analyzer,
+        config,
+    } = &inputs.read
+    else {
+        return Err(invalid("Native text count requires a count plan"));
+    };
+    let visible = visibility(&inputs.live);
+    let count = count_matches(
+        inputs.data.index_store(),
+        headers,
+        &inputs.runs,
+        &Snapshot {
+            files: &visible,
+            total_field_bytes: 0,
+        },
+        &mut analyzer.build(),
+        &LocalTextQuery::Match.request(&inputs.text, column),
+        config,
+    )
+    .await
+    .map_err(external)?;
+    let mut remaining = usize::try_from(count).map_err(external)?;
+    while remaining > 0 {
+        let len = remaining.min(inputs.output_batch_rows);
+        let batch = RecordBatch::try_new_with_options(
+            Arc::clone(schema),
+            Vec::new(),
+            &RecordBatchOptions::new().with_row_count(Some(len)),
+        )?;
+        if tx.send(Ok(batch)).await.is_err() {
+            break;
+        }
+        remaining -= len;
+    }
+    Ok(())
+}
+
 /// Match, filter and read back the files of one partition, sending each file's rows as soon
 /// as they are read. Stops at the limit, or when the receiver is dropped.
 async fn match_partition(
@@ -1698,7 +1788,7 @@ async fn match_partition(
     check: Option<RowCheck>,
     tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
 ) -> Result<()> {
-    let Some(plan) = inputs.plan.as_ref() else {
+    let MatchRead::Rows(Some(plan)) = &inputs.read else {
         return Ok(());
     };
     let partitions = inputs.partitions.max(1);

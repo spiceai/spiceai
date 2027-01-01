@@ -55,6 +55,60 @@ impl PositionsKey {
     }
 }
 
+#[derive(Default, Clone)]
+struct PositionBlock {
+    selected: u128,
+    first_span: usize,
+}
+
+/// Scratch storage for one batch, reused within a file. Listing ordinals
+/// include deleted postings, so no query-time row renumbering is needed.
+#[derive(Default)]
+pub(super) struct Positions {
+    blocks: Vec<Vec<PositionBlock>>,
+    needed: Vec<(usize, usize)>,
+    values: Vec<u64>,
+    spans: Vec<Range<usize>>,
+}
+
+impl Positions {
+    pub(super) fn clear(&mut self) {
+        for (term, block) in self.needed.drain(..) {
+            self.blocks[term][block].selected = 0;
+        }
+        self.values.clear();
+        self.spans.clear();
+    }
+
+    pub(super) fn need(&mut self, key: PositionsKey) {
+        if self.blocks.len() <= key.term {
+            self.blocks.resize_with(key.term + 1, Vec::new);
+        }
+        let blocks = &mut self.blocks[key.term];
+        let block = key.block();
+        if blocks.len() <= block {
+            blocks.resize_with(block + 1, PositionBlock::default);
+        }
+        let selected = &mut blocks[block].selected;
+        if *selected == 0 {
+            self.needed.push((key.term, block));
+        }
+        *selected |= 1 << (key.ordinal % POSTING_BLOCK);
+    }
+
+    pub(super) fn get(&self, key: PositionsKey) -> Option<&[u64]> {
+        let block = self.blocks.get(key.term)?.get(key.block())?;
+        let bit = 1_u128 << (key.ordinal % POSTING_BLOCK);
+        if block.selected & bit == 0 {
+            return None;
+        }
+        // Spans follow the set bits in posting order.
+        let rank = (block.selected & (bit - 1)).count_ones() as usize;
+        let span = self.spans.get(block.first_span + rank)?;
+        self.values.get(span.clone())
+    }
+}
+
 pub(super) struct Posting {
     pub(super) row: u64,
     frequency: u64,
@@ -217,15 +271,15 @@ impl FilePostings {
             .filter(|posting| posting.row == row)
     }
 
-    /// The positions of every posting in the listing blocks named by `needed` (term,
-    /// block). Reads the blocks whose listings were not read whole with their rows, in one
-    /// request.
+    /// Read needed blocks in one request, retaining only candidate positions.
     pub(super) async fn positions(
         &self,
         store: &dyn ObjectStore,
         path: &Path,
-        needed: &BTreeSet<(usize, usize)>,
-    ) -> Result<BTreeMap<PositionsKey, Vec<u64>>> {
+        out: &mut Positions,
+    ) -> Result<()> {
+        out.needed.sort_unstable();
+        let needed = &out.needed;
         let mut ranges = Vec::new();
         let mut sources = Vec::with_capacity(needed.len());
         for &(term, block) in needed {
@@ -253,7 +307,6 @@ impl FilePostings {
             }
         }
         let mut fetched = read_ranges(store, path, &ranges).await?.into_iter();
-        let mut out = BTreeMap::new();
         for (&(term, block), source) in needed.iter().zip(sources) {
             tokio::task::consume_budget().await;
             let listing = self.listings[term].as_ref().context(OverflowSnafu)?;
@@ -264,13 +317,18 @@ impl FilePostings {
             };
             let first = block * POSTING_BLOCK;
             let last = (first + POSTING_BLOCK).min(listing.frequencies.len());
-            let decoded = decode_positions_block(&bytes, &listing.frequencies[first..last])
-                .context(FormatSnafu)?;
-            for (ordinal, positions) in (first..).zip(decoded) {
-                out.insert(PositionsKey { term, ordinal }, positions);
-            }
+            let entry = &mut out.blocks[term][block];
+            entry.first_span = out.spans.len();
+            decode_positions_block(
+                &bytes,
+                &listing.frequencies[first..last],
+                entry.selected,
+                &mut out.values,
+                &mut out.spans,
+            )
+            .context(FormatSnafu)?;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -355,6 +413,7 @@ impl Reader<'_> {
         let mut queued = Vec::new();
         let mut pending = FuturesUnordered::new();
         let mut files = Vec::new();
+        let mut prefer_header = false;
         loop {
             // Once every header has been claimed, incomplete coverage is
             // definitive, even if another dictionary or posting is stalled.
@@ -364,9 +423,25 @@ impl Reader<'_> {
                     reason: "at least one live file has no index run"
                 }
             );
-            // Finish work for a known owner before starting another run.
+            // Alternate postings and discovery when both are ready. A
+            // single owner can have thousands of files. Keep claimed
+            // dictionaries in the lookahead budget until they start.
             while pending.len() < self.config.read_concurrency.get() {
-                if let Some(read) = queued.pop() {
+                let idle = queued.is_empty() && expanded.is_empty() && claimed.is_empty();
+                let ahead = self.runs.len() - unread.len() - next + claimed.len();
+                if (prefer_header || idle)
+                    && ahead < lookahead
+                    && let Some((id, run)) = unread.next()
+                {
+                    prefer_header = false;
+                    pending.push(
+                        self.cache
+                            .read(self.store, run, self.config)
+                            .map_ok(move |index| Completed::Header(id, index))
+                            .boxed(),
+                    );
+                } else if let Some(read) = queued.pop() {
+                    prefer_header = true;
                     let job = consume(read, Arc::clone(&shape), Arc::clone(&plan));
                     pending.push(job.map_ok(Completed::File).boxed());
                 } else if let Some((run, blocks)) = expanded.pop() {
@@ -383,15 +458,6 @@ impl Reader<'_> {
                             Ok(Completed::Dictionary(run, blocks))
                         }
                         .boxed(),
-                    );
-                } else if self.runs.len() - unread.len() - next < lookahead
-                    && let Some((id, run)) = unread.next()
-                {
-                    pending.push(
-                        self.cache
-                            .read(self.store, run, self.config)
-                            .map_ok(move |index| Completed::Header(id, index))
-                            .boxed(),
                     );
                 } else {
                     break;
@@ -825,6 +891,23 @@ fn push_row(bitmap: &mut RoaringBitmap, row: u64) -> Result<()> {
 
 /// The live rows of `rows`, an increasing run of one listing's rows, added to `bitmap`.
 fn push_live(bitmap: &mut RoaringBitmap, rows: &[u64], live: &mut LiveRows<'_>) -> Result<()> {
+    // The decoder has already proved strict monotonicity. When a whole
+    // block is live and consecutive, set its bits in one operation.
+    if let [first, .., last] = rows
+        && last.checked_sub(*first) == Some(rows.len() as u64 - 1)
+        && live.contains(*first)
+        && live.deleted.first().is_none_or(|deleted| deleted > last)
+    {
+        let first = bitmap_row(*first)?;
+        let last = bitmap_row(*last)?;
+        if bitmap.max().is_some_and(|max| max >= first) {
+            return Err(super::Error::InvalidSnapshot {
+                reason: "posting rows are not strictly increasing",
+            });
+        }
+        bitmap.insert_range(first..=last);
+        return Ok(());
+    }
     for &row in rows {
         if live.contains(row) {
             push_row(bitmap, row)?;

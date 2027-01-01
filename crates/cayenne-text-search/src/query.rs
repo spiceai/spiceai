@@ -50,7 +50,7 @@ use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use tantivy::tokenizer::TextAnalyzer;
 
 use crate::WORD;
-use candidates::{PhraseCounts, ROW_BATCH_SIZE, find_candidates};
+use candidates::{CandidateReader, PhraseCounts, ROW_BATCH_SIZE};
 use postings::{ReadPlan, Reader, Scoring, load_file};
 use scoring::Weights;
 use top_hits::TopHits;
@@ -284,13 +284,15 @@ pub async fn search(
         let (_, possible) = row_sets::evaluate(&plan.expr, &plan, file, &universe).into_parts();
         let possible = possible.into_rows(&universe);
         let mut rows = possible.iter().map(u64::from);
+        let mut reader = CandidateReader::new(store, path);
         loop {
             let batch = rows.by_ref().take(ROW_BATCH_SIZE).collect::<Vec<_>>();
             if batch.is_empty() {
                 break;
             }
             let cutoff = top.threshold().map(|threshold| (&weights, threshold));
-            let hits = find_candidates(store, path, file, &plan, &batch, cutoff, PhraseCounts::All)
+            let hits = reader
+                .find_candidates(file, &plan, &batch, cutoff, PhraseCounts::All)
                 .await?;
             let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
             let buffers = read_ranges(store, path, &ranges).await?;

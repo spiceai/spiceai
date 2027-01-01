@@ -27,7 +27,7 @@ use object_store::ObjectStore;
 use roaring::RoaringBitmap;
 use tantivy::tokenizer::TextAnalyzer;
 
-use super::candidates::{PhraseCounts, find_candidates};
+use super::candidates::{CandidateReader, PhraseCounts};
 use super::plan::Plan;
 use super::postings::{
     DecodeShape, FilePostings, FileRead, ReadPlan, Reader, Scoring, load_file_then,
@@ -305,6 +305,9 @@ pub async fn count_matches(
 /// term's rows when possible instead of copying the bitmap to count it.
 fn count_file_matches(file: &FilePostings, plan: &Plan) -> Result<u64> {
     let universe = file.universe();
+    if let Some(count) = super::row_sets::binary_count(&plan.expr, file, &universe) {
+        return Ok(count);
+    }
     let Matched::Sure(rows) = evaluate(&plan.expr, plan, file, &universe) else {
         return Err(Error::InvalidSnapshot {
             reason: "undecided rows in a query without phrases",
@@ -331,14 +334,15 @@ async fn verify(
         } => {
             let path = &runs[file.run_id].path;
             let mut unsure = unsure.iter().map(u64::from);
+            let mut reader = CandidateReader::new(store, path);
             loop {
                 let batch = unsure.by_ref().take(match_batch_size).collect::<Vec<_>>();
                 if batch.is_empty() {
                     break;
                 }
-                for hit in
-                    find_candidates(store, path, &file, plan, &batch, None, PhraseCounts::First)
-                        .await?
+                for hit in reader
+                    .find_candidates(&file, plan, &batch, None, PhraseCounts::First)
+                    .await?
                 {
                     rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
                 }

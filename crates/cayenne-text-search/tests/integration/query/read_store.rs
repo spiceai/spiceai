@@ -39,6 +39,7 @@ struct Gate {
     release: (Path, u64),
     ready: Notify,
     slots: Semaphore,
+    tracked_at_release: AtomicU64,
 }
 
 /// The real file store with a count of bytes requested from row-length sections.
@@ -74,6 +75,7 @@ impl ReadStore {
             release: (Path::from(release), offset),
             ready: Notify::new(),
             slots: Semaphore::new(2),
+            tracked_at_release: AtomicU64::new(0),
         });
     }
 
@@ -88,6 +90,14 @@ impl ReadStore {
 
     pub(super) fn release(&self) {
         self.gate.as_ref().expect("held read").ready.notify_one();
+    }
+
+    pub(super) fn bytes_at_release(&self) -> u64 {
+        self.gate
+            .as_ref()
+            .expect("held read")
+            .tracked_at_release
+            .load(Ordering::Relaxed)
     }
 
     pub(super) fn check_released(&mut self) {
@@ -171,6 +181,8 @@ impl ObjectStore for ReadStore {
                 .try_acquire()
                 .expect("two concurrent reads at most");
             if path == &gate.release.0 && gate.release.1 == 0 {
+                gate.tracked_at_release
+                    .store(self.length_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
                 gate.ready.notify_one();
             }
             if path == &gate.held.0 && gate.held.1 == 0 {
@@ -196,6 +208,8 @@ impl ObjectStore for ReadStore {
                 .try_acquire()
                 .expect("two concurrent reads at most");
             if path == &gate.release.0 && ranges.iter().any(|r| r.start == gate.release.1) {
+                gate.tracked_at_release
+                    .store(self.length_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
                 gate.ready.notify_one();
             }
             if path == &gate.held.0 && ranges.iter().any(|r| r.start == gate.held.1) {
