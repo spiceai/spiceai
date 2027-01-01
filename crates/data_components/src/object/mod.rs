@@ -53,8 +53,6 @@ enum Selection {
     /// The one object the URL names or, when it is a folder with a dot in its name, the objects
     /// below it whose file name ends with this.
     Object(Path, Option<String>),
-    /// This object only, also when others are below its name.
-    File(Path),
     /// The objects whose file name ends with this.
     Suffix(String),
 }
@@ -85,24 +83,81 @@ impl ObjectStoreContext {
 
     /// The objects a scan reads.
     fn list(&self) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let mut ctx = self.clone();
-        stream::once(async move {
+        self.read(self.store.list(self.list_prefix().as_ref()))
+    }
+
+    fn read(
+        &self,
+        listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        match &self.selection {
             // Only a store without real folders can hold both `a.txt` and `a.txt/b.txt`.
-            if ctx.lists_markers
-                && let Selection::Object(path, _) = &ctx.selection
-            {
-                let found = ctx.store.head(path).await;
-                let listing = || ctx.store.list(ctx.list_prefix().as_ref());
-                match is_one_file(path, found, listing).await {
-                    Ok(true) => ctx.selection = Selection::File(path.clone()),
-                    Ok(false) => {}
-                    Err(error) => return stream::once(future::ready(Err(error))).boxed(),
+            Selection::Object(path, _) if self.lists_markers => {
+                let (ctx, path) = (self.clone(), path.clone());
+                stream::once(ctx.read_file_or_folder(path, listed))
+                    .flatten()
+                    .boxed()
+            }
+            _ => self.select(listed),
+        }
+    }
+
+    /// The object at `path` alone when there is one, and otherwise the objects below it. A store
+    /// lists its keys in order, so the file `a.txt` comes before the marker `a.txt/`, and both
+    /// before `a.txt/b.txt`.
+    async fn read_file_or_folder(
+        self,
+        path: Path,
+        listed: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let ctx = self.clone();
+        let mut listed = listed
+            .filter(move |meta| future::ready(meta.as_ref().map_or(true, |meta| ctx.in_scan(meta))))
+            .boxed();
+        let one = |meta| stream::once(future::ready(meta)).boxed();
+        let first = match listed.next().await {
+            None => return stream::empty().boxed(),
+            Some(Ok(meta)) if meta.location == path && meta.size > 0 => return one(Ok(meta)),
+            Some(Ok(meta)) if meta.location == path => {
+                let found = self.store.head(&path).await;
+                match resolve_empty(meta, found) {
+                    None => None,
+                    Some(Ok(Listed::File(meta))) => return one(Ok(meta)),
+                    Some(Ok(Listed::FileOrMarker(meta))) => {
+                        return one(match self.store.list(Some(&path)).next().await {
+                            None => Ok(meta),
+                            Some(Ok(_)) => Err(object_store::Error::PermissionDenied {
+                                path: path.to_string(),
+                                source: format!(
+                                    "'{path}' is listed as an empty object and as a folder, and Spice is not allowed to read it to tell which one `from` names. Allow Spice to read '{path}', or end `from` with '/' to read the folder"
+                                )
+                                .into(),
+                            }),
+                            Some(Err(error)) => Err(error),
+                        });
+                    }
+                    Some(Err(error)) => return one(Err(error)),
                 }
             }
-            ctx.select(ctx.store.list(ctx.list_prefix().as_ref()))
-        })
-        .flatten()
-        .boxed()
+            Some(first) => Some(first),
+        };
+        let below = stream::iter(first)
+            .chain(listed)
+            .filter_map(move |meta| {
+                future::ready(match meta {
+                    Ok(meta) if meta.location == path && meta.size == 0 => None,
+                    Ok(meta) if meta.location == path => Some(Err(object_store::Error::Generic {
+                        store: "object store",
+                        source: format!(
+                            "'{path}' is a file and a folder, and the store listed the folder first. End `from` with '/' to read the folder"
+                        )
+                        .into(),
+                    })),
+                    meta => Some(meta),
+                })
+            })
+            .boxed();
+        self.select(below)
     }
 
     /// The objects of `listed` that a scan reads. S3 lists the folder marker `a.txt/` as `a.txt`,
@@ -150,7 +205,6 @@ impl ObjectStoreContext {
         }
         match &self.selection {
             Selection::All => true,
-            Selection::File(path) => meta.location == *path,
             Selection::Object(path, suffix) => {
                 meta.location == *path
                     || (meta.location.prefix_matches(path)
@@ -159,49 +213,6 @@ impl ObjectStoreContext {
             Selection::Suffix(suffix) => file_name_ends_with(meta, suffix),
         }
     }
-}
-
-/// Whether `path` names a file, given the lookup of it, rather than only a folder.
-async fn is_one_file(
-    path: &Path,
-    found: object_store::Result<ObjectMeta>,
-    listing: impl FnOnce() -> BoxStream<'static, object_store::Result<ObjectMeta>>,
-) -> object_store::Result<bool> {
-    let readable = match found {
-        Ok(meta) if meta.size > 0 => return Ok(true),
-        // SMB and NFS answer so for a folder too, but do not list it.
-        Ok(_) => true,
-        Err(object_store::Error::NotFound { .. }) => return Ok(false),
-        // Credentials that can list but not read still answer a metadata table.
-        Err(
-            object_store::Error::PermissionDenied { .. }
-            | object_store::Error::Unauthenticated { .. },
-        ) => false,
-        Err(error) => return Err(error),
-    };
-    let (mut empty, mut below) = (false, false);
-    let mut listed = listing();
-    while let Some(meta) = listed.next().await {
-        let meta = meta?;
-        if meta.location == *path {
-            if readable || meta.size > 0 {
-                return Ok(true);
-            }
-            empty = true;
-        } else {
-            below |= meta.location.prefix_matches(path);
-        }
-        if empty && below {
-            return Err(object_store::Error::PermissionDenied {
-                path: path.to_string(),
-                source: format!(
-                    "'{path}' is listed as an empty object and as a folder, and Spice is not allowed to read it to tell which one `from` names. Allow Spice to read '{path}', or end `from` with '/' to read the folder"
-                )
-                .into(),
-            });
-        }
-    }
-    Ok(false)
 }
 
 /// The files read so far whose location starts that of the last one. A store lists its keys in
@@ -344,7 +355,6 @@ mod tests {
                 parse_prefix_and_selection(&url, extension.map(str::to_string)).expect("parses");
             let selection = match selection {
                 Selection::All => "all".to_string(),
-                Selection::File(path) => format!("file {path}"),
                 Selection::Object(path, _) => format!("object {path}"),
                 Selection::Suffix(suffix) => format!("suffix {suffix}"),
             };
@@ -506,58 +516,207 @@ mod tests {
         }
     }
 
-    /// SMB and NFS answer the lookup of a folder with an empty object, and list files only.
-    /// Credentials that can only list are refused the lookup.
+    /// What a dataset on `d/a.txt` reads from a store that lists `keys` in this order. Without
+    /// `readable`, each lookup is refused, as with credentials that can only list.
     #[tokio::test]
-    async fn decides_file_or_folder_by_lookup_and_listing() {
+    async fn reads_a_file_or_a_folder_and_never_both() {
         use super::*;
+        use futures::TryStreamExt;
 
-        let meta = |location: &str, size| ObjectMeta {
-            location: Path::from(location),
-            last_modified: chrono::DateTime::UNIX_EPOCH,
-            size,
-            e_tag: None,
-            version: None,
-        };
-        let refused = || {
-            Err(object_store::Error::PermissionDenied {
-                path: "d/a.txt".to_string(),
-                source: "refused".into(),
-            })
-        };
-        let path = Path::from("d/a.txt");
-        let below = meta("d/a.txt/b.txt", 1);
-        for (found, listed, expected) in [
-            (Ok(meta("d/a.txt", 0)), vec![below.clone()], false),
+        const LIST_ONLY: &str = "not allowed to read it to tell";
+        for (readable, keys, expected) in [
             (
-                Ok(meta("d/a.txt", 0)),
-                vec![below.clone(), meta("d/a.txt", 0)],
                 true,
+                &["d/a.txt", "d/a.txt/b.txt"][..],
+                Ok(&["d/a.txt"][..]),
             ),
-            (refused(), vec![below.clone(), meta("d/a.txt", 3)], true),
+            (true, &["d/a.txt/", "d/a.txt/b.txt"], Ok(&["d/a.txt/b.txt"])),
             (
-                refused(),
-                vec![meta("d/a.txt", 0), meta("d/a.txt2", 1)],
-                false,
+                true,
+                &["d/a.txt 0", "d/a.txt/", "d/a.txt/b.txt"],
+                Ok(&["d/a.txt 0"]),
             ),
-            (refused(), vec![below.clone()], false),
+            (true, &["d/a.txt/"], Ok(&[])),
+            (true, &["d/a.txt0", "d/b.txt"], Ok(&[])),
+            (false, &["d/a.txt", "d/a.txt/b.txt"], Ok(&["d/a.txt"])),
+            (false, &["d/a.txt/b.txt", "error"], Ok(&["d/a.txt/b.txt"])),
+            (false, &["d/a.txt 0"], Ok(&["d/a.txt 0"])),
+            (false, &["d/a.txt 0", "d/a.txt/b.txt"], Err(LIST_ONLY)),
+            (false, &["d/a.txt 0", "d/a.txt/"], Err(LIST_ONLY)),
+            (false, &["d/a.txt/", "d/a.txt/b.txt"], Err(LIST_ONLY)),
+            (true, &["d/a.txt/b.txt", "d/a.txt/"], Ok(&["d/a.txt/b.txt"])),
+            (
+                true,
+                &["d/a.txt/b.txt", "d/a.txt"],
+                Err("listed the folder first"),
+            ),
         ] {
-            let label = format!("{found:?} {listed:?}");
-            let listed = futures::stream::iter(listed.into_iter().map(Ok)).boxed();
-            let is_file = is_one_file(&path, found, || listed).await;
-            assert_eq!(is_file.expect("decided"), expected, "{label}");
+            let store: Arc<dyn ObjectStore> = Arc::new(ListingStore {
+                readable,
+                keys: keys.to_vec(),
+            });
+            let url = Url::parse("s3://bucket/d/a.txt").expect("valid url");
+            let ctx =
+                ObjectStoreContext::try_new(store, &url, Some(".txt".into())).expect("parses");
+            // As a query with a `LIMIT` of the number of rows expected, where there are any.
+            let limit = expected.map_or(usize::MAX, |keys| keys.len().max(1));
+            let found: Result<Vec<_>, _> = ctx.list().take(limit).try_collect().await;
+            match (found, expected) {
+                (Ok(found), Ok(expected)) => {
+                    let found: Vec<String> = found
+                        .iter()
+                        .map(|meta| {
+                            let empty = if meta.size == 0 { " 0" } else { "" };
+                            format!("{}{empty}", meta.location)
+                        })
+                        .collect();
+                    assert_eq!(found, expected, "{readable} {keys:?}");
+                }
+                (Err(error), Err(expected)) => {
+                    assert!(error.to_string().contains(expected), "{error}");
+                }
+                (found, expected) => panic!("{readable} {keys:?}: {found:?}, not {expected:?}"),
+            }
+        }
+    }
+
+    /// Lists `keys` in their order, as S3 does: a key that ends with `/` is an empty marker, one
+    /// that ends with ` 0` an empty file, and `error` a page that fails.
+    #[derive(Debug)]
+    struct ListingStore {
+        readable: bool,
+        keys: Vec<&'static str>,
+    }
+
+    impl std::fmt::Display for ListingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ListingStore")
+        }
+    }
+
+    impl ListingStore {
+        fn meta(key: &str) -> super::ObjectMeta {
+            let name = key.trim_end_matches(" 0");
+            super::ObjectMeta {
+                location: super::Path::parse(name).expect("a valid path"),
+                last_modified: chrono::DateTime::UNIX_EPOCH,
+                size: if name != key || key.ends_with('/') {
+                    0
+                } else {
+                    7
+                },
+                e_tag: None,
+                version: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::ObjectStore for ListingStore {
+        async fn get_opts(
+            &self,
+            location: &super::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            assert!(options.head, "only looked up");
+            let path = location.to_string();
+            if !self.readable {
+                return Err(object_store::Error::PermissionDenied {
+                    path,
+                    source: "refused".into(),
+                });
+            }
+            let file = |key: &&&str| !key.ends_with('/') && key.trim_end_matches(" 0") == path;
+            let Some(key) = self.keys.iter().find(file) else {
+                return Err(object_store::Error::NotFound {
+                    path,
+                    source: "no such key".into(),
+                });
+            };
+            let meta = Self::meta(key);
+            Ok(object_store::GetResult {
+                range: 0..meta.size,
+                payload: object_store::GetResultPayload::Stream(super::StreamExt::boxed(
+                    futures::stream::empty(),
+                )),
+                meta,
+                attributes: object_store::Attributes::default(),
+                extensions: object_store::Extensions::default(),
+            })
         }
 
-        // The empty object can be the file `d/a.txt` or the marker `d/a.txt/`.
-        for listed in [
-            vec![meta("d/a.txt", 0), below.clone()],
-            vec![below.clone(), meta("d/a.txt", 0)],
-        ] {
-            let listed = futures::stream::iter(listed.into_iter().map(Ok)).boxed();
-            let error = is_one_file(&path, refused(), || listed)
-                .await
-                .expect_err("either one");
-            assert!(error.to_string().contains("end `from` with '/'"), "{error}");
+        fn list(
+            &self,
+            prefix: Option<&super::Path>,
+        ) -> super::BoxStream<'static, object_store::Result<super::ObjectMeta>> {
+            let prefix = prefix
+                .map(|prefix| format!("{prefix}/"))
+                .unwrap_or_default();
+            let listed: Vec<_> = self
+                .keys
+                .iter()
+                .filter(|key| **key == "error" || key.starts_with(&prefix))
+                .map(|key| match *key {
+                    "error" => Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "the next page failed".into(),
+                    }),
+                    key => Ok(Self::meta(key)),
+                })
+                .collect();
+            super::StreamExt::boxed(futures::stream::iter(listed))
+        }
+
+        async fn put_opts(
+            &self,
+            _: &super::Path,
+            _: object_store::PutPayload,
+            _: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            Err(object_store::Error::NotImplemented {
+                operation: "put_opts".into(),
+                implementer: "ListingStore".into(),
+            })
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _: &super::Path,
+            _: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            Err(object_store::Error::NotImplemented {
+                operation: "put_multipart_opts".into(),
+                implementer: "ListingStore".into(),
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            _: super::BoxStream<'static, object_store::Result<super::Path>>,
+        ) -> super::BoxStream<'static, object_store::Result<super::Path>> {
+            super::StreamExt::boxed(futures::stream::empty())
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            _: Option<&super::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            Err(object_store::Error::NotImplemented {
+                operation: "list_with_delimiter".into(),
+                implementer: "ListingStore".into(),
+            })
+        }
+
+        async fn copy_opts(
+            &self,
+            _: &super::Path,
+            _: &super::Path,
+            _: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            Err(object_store::Error::NotImplemented {
+                operation: "copy_opts".into(),
+                implementer: "ListingStore".into(),
+            })
         }
     }
 
@@ -634,7 +793,7 @@ mod tests {
             let ctx =
                 ObjectStoreContext::try_new(store, &url, Some(".txt".into())).expect("parses");
             let found: Vec<_> = ctx
-                .select(futures::stream::iter(listed).boxed())
+                .read(futures::stream::iter(listed).boxed())
                 .try_collect()
                 .await
                 .expect("lists");
@@ -672,7 +831,7 @@ mod tests {
             let url = Url::parse(url).expect("valid url");
             let ctx = ObjectStoreContext::try_new(store, &url, None).expect("parses");
             let found: Vec<_> = ctx
-                .select(futures::stream::iter([Ok(empty)]).boxed())
+                .read(futures::stream::iter([Ok(empty)]).boxed())
                 .try_collect()
                 .await
                 .expect("lists");
