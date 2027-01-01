@@ -167,6 +167,21 @@ impl Drop for Merging {
     }
 }
 
+impl Drop for LookupIndexState {
+    fn drop(&mut self) {
+        let mut paged = false;
+        for shape in self.shapes.load().iter() {
+            for run in shape.index.view().paged_runs() {
+                self.account.index_pages().forget_run(run.id());
+                paged = true;
+            }
+        }
+        if paged {
+            self.account.release_index_pages();
+        }
+    }
+}
+
 /// A paged run written and opened again, not registered yet.
 struct Written {
     run: PagedRun,
@@ -253,7 +268,7 @@ impl LookupIndexState {
 
     /// Whether runs would be paged out, had a reconcile seen their files, or
     /// may be once those of a large write are finished.
-    fn settling_due(&self) -> bool {
+    pub(crate) fn settling_due(&self) -> bool {
         let Some((_, paging)) = self.pager() else {
             return false;
         };

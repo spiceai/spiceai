@@ -152,6 +152,18 @@ impl IndexCeilings {
         self.pages.cache.insert(page);
     }
 
+    /// Gives back the memory the cache no longer needs for the pages it has.
+    fn release_pages(&self) {
+        let reserved = self.pages.reserved.lock();
+        let held = reserved.size();
+        let wanted = (self.pages.cache.bytes() / 3 * 4).next_multiple_of(PAGE_CACHE_STEP_BYTES);
+        if wanted < held {
+            self.pages.cache.resize(wanted);
+            reserved.shrink(held - wanted);
+            self.resident.give_back(held - wanted);
+        }
+    }
+
     /// How many bytes the pool, which refused `growth`, lacks for it: as far as
     /// is known, when it has no limit or keeps some back.
     fn pool_missing(&self, growth: usize) -> usize {
@@ -450,6 +462,12 @@ impl CayenneMemoryAccount {
     /// allows.
     pub(crate) fn keep_index_page(&self, page: &Arc<Page>) {
         self.index_ceilings.keep_page(page);
+    }
+
+    /// Gives back the memory that [`Self::index_pages`] holds and does not need,
+    /// after a table's pages were let go of.
+    pub(crate) fn release_index_pages(&self) {
+        self.index_ceilings.release_pages();
     }
 
     /// Working memory for building a secondary index of `table_name`, charged to
