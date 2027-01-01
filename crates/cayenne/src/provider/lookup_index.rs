@@ -804,9 +804,12 @@ impl LookupIndexView {
         self.persisted_views()
             .into_iter()
             .flat_map(|(key, view)| {
-                view.run_list()
-                    .into_iter()
+                let paged = paging::registered_ids(&key, view.paged_runs());
+                let resident = view.run_list().into_iter();
+                resident
                     .map(move |run| (key.clone(), run_file_name(&run)))
+                    .chain(paged)
+                    .collect::<Vec<_>>()
             })
             .collect()
     }
@@ -2017,7 +2020,7 @@ impl LookupIndexState {
     /// without making new coverage visible.
     pub(crate) async fn load_followed(
         &self,
-        registered: Vec<IndexRunRecord>,
+        FollowedRuns { load, registered }: FollowedRuns,
         live: HashSet<String>,
         schema: &arrow_schema::Schema,
     ) -> Result<Option<PreparedFollowedRuns>, PersistedReadError> {
@@ -2052,16 +2055,20 @@ impl LookupIndexState {
         let mut loaded = persisted
             .load_registered(
                 &keys,
-                registered,
+                load,
                 Some(&self.account),
                 &view.held_runs(),
-                Some((&view, &live)),
+                Some(&Followed {
+                    view: &view,
+                    live: &live,
+                    paged: view.paged_files(&registered),
+                }),
             )
             .await?;
         if loaded.refused {
             self.report_refusal();
         }
-        if loaded.runs.iter().all(Vec::is_empty) {
+        if loaded.runs.iter().all(Vec::is_empty) && loaded.paged.iter().all(Vec::is_empty) {
             return Ok(None);
         }
         tokio::task::spawn_blocking(move || {
@@ -2077,6 +2084,7 @@ impl LookupIndexState {
                 keys,
                 live: Arc::new(live),
                 runs,
+                paged: loaded.paged,
                 reservation: loaded.reservation,
             })
         })
@@ -2094,15 +2102,15 @@ impl LookupIndexState {
         &self,
         mut registered: Vec<IndexRunRecord>,
         schema: Option<&arrow_schema::Schema>,
-    ) -> Vec<IndexRunRecord> {
+    ) -> FollowedRuns {
         let Some(persisted) = self.persisted_runs.get() else {
-            return Vec::new();
+            return FollowedRuns::default();
         };
         let before = self.published();
         let held = before.held_runs();
         let keys = if let Some(schema) = schema {
             let Ok(shapes) = self.shapes_for(schema) else {
-                return Vec::new();
+                return FollowedRuns::default();
             };
             shapes
                 .0
@@ -2117,50 +2125,74 @@ impl LookupIndexState {
                 .collect()
         };
         persisted.prune_followed_runs(&registered);
+        let ids = registered_ids(&registered);
+        let paged = before.paged_files(&ids);
         let skipped = persisted.skipped.lock();
+        let damaged = persisted.damaged.lock();
         registered.retain(|run| {
-            if !keys.contains(&run.index_key) {
+            let key = paging::resident_dir(&run.index_key);
+            if !keys.contains(key) {
                 return false;
             }
             let id = (run.index_key.clone(), run.run_name.clone());
             !held.contains(&id)
+                && !damaged.contains(&id)
                 && skipped.get(&id).is_none_or(|files| {
-                    !before
-                        .shapes
-                        .iter()
-                        .zip(&before.views)
-                        .any(|(shape, view)| {
-                            shape.persisted_dir() == run.index_key
-                                && files.iter().all(|file| view.covers(file))
-                        })
+                    !before.shapes.iter().zip(&before.views).zip(&paged).any(
+                        |((shape, view), paged)| {
+                            shape.persisted_dir() == key
+                                && files
+                                    .iter()
+                                    .all(|file| view.covers(file) || paged.contains(&**file))
+                        },
+                    )
                 })
         });
-        registered
+        drop((skipped, damaged));
+        FollowedRuns {
+            load: registered,
+            registered: ids,
+        }
     }
 
     pub(crate) fn adopt_followed(
         self: &Arc<Self>,
-        mut prepared: PreparedFollowedRuns,
+        prepared: Option<PreparedFollowedRuns>,
+        registered: &HashSet<RunId>,
         cancel: &tokio_util::sync::CancellationToken,
     ) {
         let publishing = self.publish_lock.lock();
         if cancel.is_cancelled() {
             return;
         }
-        if !self.reserve_loaded_publication(prepared.reservation.take()) {
+        let Some(mut prepared) = prepared else {
+            self.retain_registered(registered);
+            return;
+        };
+        let resident = prepared.runs.iter().any(Option::is_some);
+        if !self.reserve_loaded_publication(prepared.reservation.take(), resident) {
+            self.retain_registered(registered);
+            drop(publishing);
             self.report_refusal();
             return;
         }
         let live_names: HashSet<_> = prepared.live.iter().map(String::as_str).collect();
         *self.live_files.lock() = Some(Arc::clone(&prepared.live));
         let shapes = self.shapes.load_full();
-        for ((key, runs), shape) in prepared
+        for (((key, runs), paged), shape) in prepared
             .keys
             .into_iter()
             .zip(prepared.runs)
+            .zip(prepared.paged)
             .zip(shapes.iter())
         {
             shape.index.reconcile_followed(&live_names);
+            let paged = if shape.persisted_dir() == key {
+                paged
+            } else {
+                Vec::new()
+            };
+            self.follow_paged(shape, paged, registered, &live_names);
             if shape.persisted_dir() == key
                 && let Some(runs) = runs
             {
@@ -2180,12 +2212,17 @@ impl LookupIndexState {
     /// The caller holds the publication lock. The decoded runs already pay
     /// for their own publication. Budget for duplicated metadata of runs
     /// already held before modifying any of the layers.
-    fn reserve_loaded_publication(&self, reservation: Option<LookupIndexReservation>) -> bool {
+    fn reserve_loaded_publication(
+        &self,
+        reservation: Option<LookupIndexReservation>,
+        resident: bool,
+    ) -> bool {
         let Some(mut reservation) = reservation else {
             return false;
         };
-        let Some(scratch) = self
-            .run_bytes()
+        // Publishing paged runs alone copies nothing of the resident ones.
+        let copied = if resident { self.run_bytes() } else { 0 };
+        let Some(scratch) = copied
             .checked_mul(PUBLISH_SCRATCH_FACTOR)
             .and_then(|scratch| reservation.scratch().checked_add(scratch))
         else {
@@ -2215,7 +2252,7 @@ impl LookupIndexState {
         let publishing = self.publish_lock.lock();
         let live_names: HashSet<&str> = live.iter().map(String::as_str).collect();
         *self.live_files.lock() = Some(Arc::new(live.clone()));
-        if !self.reserve_loaded_publication(loaded.reservation.take()) {
+        if !self.reserve_loaded_publication(loaded.reservation.take(), true) {
             self.report_refusal();
             return false;
         }
@@ -2226,11 +2263,20 @@ impl LookupIndexState {
         {
             // First, so that a run paged out before a crash keeps its files
             // from the resident run it was written from.
-            shape.index.publish_paged(paged, &live_names);
             if followed {
+                let registered = paged.iter().filter_map(|run| {
+                    let file = PagedRunFile::of(run)?;
+                    Some((
+                        paging::paged_dir(&shape.persisted_dir()),
+                        file.name().to_string(),
+                    ))
+                });
+                let registered = registered.collect();
+                self.follow_paged(shape, paged, &registered, &live_names);
                 shape.index.reconcile(&live_names);
                 shape.index.publish_followed(runs, &live_names);
             } else {
+                shape.index.publish_paged(paged, &live_names);
                 shape.index.publish_visible(runs, &live_names);
             }
         }
@@ -3643,6 +3689,7 @@ pub(crate) struct PersistedRuns {
     table_id: String,
     writes: DataWriteGate,
     paging: Option<IndexPaging>,
+    admission: Option<Arc<super::hand_over::WriteAdmission>>,
     /// The directory every key's run directory sits in.
     root: object_store::path::Path,
     /// The same directory on the local disk, when that is where it is.
@@ -3671,6 +3718,9 @@ pub(crate) struct PersistedRuns {
     skipped: Mutex<HashMap<RunId, CoveredFiles>>,
     /// Runs that memory was refused to when the table opened.
     refused: Mutex<HashMap<RunId, CoveredFiles>>,
+    /// Paged runs a replica found unreadable, left alone for as long as they
+    /// are registered.
+    damaged: Mutex<HashSet<RunId>>,
     /// In the object-native location: run files kept unregistered because all
     /// the data files they cover can still be read, so the same run may be
     /// built again and register the same file. Each sync retires those whose
@@ -3679,7 +3729,7 @@ pub(crate) struct PersistedRuns {
 }
 
 /// A persisted run, by its key's directory and its name.
-type RunId = (String, String);
+pub(crate) type RunId = (String, String);
 
 /// The names of the data files a persisted run covers, shared between the
 /// maps that track it.
@@ -3694,6 +3744,8 @@ pub(crate) struct PersistedTable {
     pub(crate) writes: DataWriteGate,
     /// Whether and when runs are paged out.
     pub(crate) paging: Option<IndexPaging>,
+    /// Refuses this provider's changes once another replaced it.
+    pub(crate) admission: Option<Arc<super::hand_over::WriteAdmission>>,
 }
 
 /// Field order keeps decoded runs and prepared filters charged until freed.
@@ -3701,7 +3753,31 @@ pub(crate) struct PreparedFollowedRuns {
     keys: Vec<String>,
     live: Arc<HashSet<String>>,
     runs: Vec<Option<PreparedFollowed>>,
+    paged: Vec<Vec<PagedRun>>,
     reservation: Option<LookupIndexReservation>,
+}
+
+/// The registered runs of a head a replica follows: all of them, and those it
+/// is to load.
+#[derive(Default)]
+pub(crate) struct FollowedRuns {
+    pub(crate) load: Vec<IndexRunRecord>,
+    registered: HashSet<RunId>,
+}
+
+pub(crate) fn registered_ids(registered: &[IndexRunRecord]) -> HashSet<RunId> {
+    let ids = registered.iter();
+    ids.map(|run| (run.index_key.clone(), run.run_name.clone()))
+        .collect()
+}
+
+/// What a replica that loads runs for another version of its table holds.
+struct Followed<'a> {
+    view: &'a LookupIndexView,
+    /// The files of the version followed.
+    live: &'a HashSet<String>,
+    /// Per key, [`LookupIndexView::paged_files`].
+    paged: Vec<HashSet<Arc<str>>>,
 }
 
 struct LoadedRuns {
@@ -3795,6 +3871,7 @@ impl PersistedRuns {
             in_flight,
             writes,
             paging,
+            admission,
         } = table;
         Self {
             in_flight,
@@ -3806,6 +3883,7 @@ impl PersistedRuns {
             table_id,
             writes,
             paging,
+            admission,
             root,
             local_root: (url::Url::parse(location).ok())
                 .filter(|location| location.scheme() == "file")
@@ -3818,6 +3896,7 @@ impl PersistedRuns {
             write_runs: Mutex::new(HashMap::new()),
             skipped: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
+            damaged: Mutex::new(HashSet::new()),
             kept: Mutex::new(HashSet::new()),
         }
     }
@@ -4005,8 +4084,18 @@ impl PersistedRuns {
             .collect();
         for (key, view) in views {
             let paged = paging::paged_dir(key);
-            for file in view.paged_runs().filter_map(|run| PagedRunFile::of(run)) {
-                existing.remove(&(paged.clone(), file.name().to_string()));
+            for run in view.paged_runs() {
+                let Some(file) = PagedRunFile::of(run) else {
+                    continue;
+                };
+                let id = (paged.clone(), file.name().to_string());
+                existing.remove(&id);
+                if held.is_some() {
+                    let files: Vec<String> = run.files().iter().map(ToString::to_string).collect();
+                    let registered = registered_files.entry(key).or_default();
+                    registered.extend(files.iter().cloned());
+                    self.covering.lock().insert(id, files.into());
+                }
             }
             for run in view.run_list() {
                 let name = run_file_name(&run);
@@ -4073,6 +4162,9 @@ impl PersistedRuns {
                 // not retired: its name then cannot be one a delete in flight
                 // removes. A run refused here keeps its file unregistered.
                 let registered = if let Some(native) = self.native_catalog() {
+                    let Ok(_change) = self.enter_change() else {
+                        return Ok(());
+                    };
                     native
                         .register_index_run_covering(
                             &record,
@@ -4130,7 +4222,8 @@ impl PersistedRuns {
                 .and_then(std::sync::Weak::upgrade);
             if held.is_some() {
                 let (key, _) = &id;
-                let waiting = waiting_files.get(key.as_str());
+                let resident = paging::resident_dir(key);
+                let waiting = waiting_files.get(resident);
                 // Newer commits may already appear in `existing`. Only retire a
                 // run from a stale view if this sync has registered coverage for
                 // every one of its files.
@@ -4154,11 +4247,9 @@ impl PersistedRuns {
                     if waiting
                         .is_some_and(|waiting| files.iter().any(|file| waiting.contains(file)))
                         || (pending
-                            && !registered_files
-                                .get(key.as_str())
-                                .is_some_and(|registered| {
-                                    files.iter().all(|file| registered.contains(file))
-                                }))
+                            && !registered_files.get(resident).is_some_and(|registered| {
+                                files.iter().all(|file| registered.contains(file))
+                            }))
                     {
                         continue;
                     }
@@ -4185,8 +4276,9 @@ impl PersistedRuns {
     /// lands, removes nothing a registered run names. The run is unregistered
     /// and its file retired in one commit, and the retirement sweep deletes it.
     /// While all its data files can still be read, it is unregistered and its
-    /// file kept: the same run, built again, registers that file. A run whose
-    /// file cannot be described is unregistered and its file left.
+    /// file kept: the same run, built again, registers that file. A paged run,
+    /// whose name is unique, is retired at once. A run whose file cannot be
+    /// described is unregistered and its file left.
     ///
     /// Elsewhere it is unregistered, then its file deleted; an orphan left by a
     /// failed deletion is eligible for cleanup during a successful open.
@@ -4207,11 +4299,15 @@ impl PersistedRuns {
         let known = self.covering.lock().get(&id).cloned();
         let files: Option<Arc<[String]>> = match known {
             Some(files) => Some(files),
+            None if crate::metastore::object_native::is_paged_run(name) => Some(Arc::from([])),
             None => self.describe(&path, name).await.map(Into::into),
         };
         if !self.writes.allows() {
             return Ok(());
         }
+        let Ok(change) = self.enter_change() else {
+            return Ok(());
+        };
         if let Some(files) = &files
             && native
                 .retire_index_run(
@@ -4229,6 +4325,8 @@ impl PersistedRuns {
             self.kept.lock().remove(&id);
             return Ok(());
         }
+        // The catalog fences the change below itself.
+        drop(change);
         if !self.writes.allows() {
             return Ok(());
         }
@@ -4281,9 +4379,13 @@ impl PersistedRuns {
                     run_key,
                     // Unregistered when it was kept, so its size is not known.
                     size: 0,
+                    rule: crate::metastore::object_native::RetireIndexRun::of_unregistered(name),
                 },
             )
             .collect();
+        let Ok(_change) = self.enter_change() else {
+            return Ok(());
+        };
         let retired = native
             .retire_index_runs(&self.table_id, &runs, &self.in_flight.held_keys())
             .await
@@ -4336,6 +4438,9 @@ impl PersistedRuns {
         self.skipped
             .lock()
             .retain(|(key, name), _| registered.contains(&(key, name)));
+        self.damaged
+            .lock()
+            .retain(|(key, name)| registered.contains(&(key, name)));
     }
 
     /// Keeps a run that memory was refused to registered, for the next open to
@@ -4353,7 +4458,7 @@ impl PersistedRuns {
         mut registered: Vec<IndexRunRecord>,
         account: Option<&Arc<CayenneMemoryAccount>>,
         held: &HashSet<RunId>,
-        replica: Option<(&LookupIndexView, &HashSet<String>)>,
+        replica: Option<&Followed<'_>>,
     ) -> Result<LoadedRuns, PersistedReadError> {
         let mut loaded = LoadedRuns {
             runs: keys.iter().map(|_| Vec::new()).collect(),
@@ -4364,19 +4469,26 @@ impl PersistedRuns {
         };
         let mut kept = HashSet::new();
         if let Some(account) = account
-            && self.paging.is_some()
-            && replica.is_none()
-            && self.writes.allows()
+            && self.reads_paged()
         {
-            self.load_paged(keys, &mut registered, account, &mut loaded, &mut kept)
+            let of = (keys, replica);
+            self.load_paged(of, &mut registered, account, &mut loaded, &mut kept)
                 .await?;
         }
+        let newly_paged: Vec<HashSet<Arc<str>>> = (loaded.paged.iter())
+            .map(|runs| {
+                let files = runs.iter().flat_map(|run| run.files().iter().cloned());
+                files.collect()
+            })
+            .collect();
         let mut reads = Vec::new();
         let progress = replica.map(|_| RunLoadProgress::new());
         let read = |slot, path, record| {
             let progress = progress.as_ref();
+            let newly_paged = &newly_paged;
             async move {
                 let account = account.ok_or(PersistedReadError::BudgetRefused)?;
+                let replica = replica.map(|followed| (followed, &newly_paged[slot]));
                 let read = self.read_registered(slot, path, record, account, replica, progress);
                 if let Some(progress) = progress {
                     progress.until_stalled(read).await
@@ -4498,10 +4610,10 @@ impl PersistedRuns {
         path: &object_store::path::Path,
         record: &IndexRunRecord,
         account: &Arc<CayenneMemoryAccount>,
-        replica: Option<(&LookupIndexView, &HashSet<String>)>,
+        replica: Option<(&Followed<'_>, &HashSet<Arc<str>>)>,
         progress: Option<&RunLoadProgress>,
     ) -> Result<Option<(IndexRun, u64, LookupIndexReservation)>, PersistedReadError> {
-        if let Some((view, live)) = replica {
+        if let Some((followed, newly_paged)) = replica {
             let id = (record.index_key.clone(), record.run_name.clone());
             let skipped = self.skipped.lock().get(&id).cloned();
             let files: Option<CoveredFiles> = match skipped {
@@ -4517,9 +4629,12 @@ impl PersistedRuns {
                 .map(Into::into),
             };
             if let Some(files) = files
-                && files
-                    .iter()
-                    .all(|file| !live.contains(file) || view.views[slot].covers(file))
+                && files.iter().all(|file| {
+                    !followed.live.contains(file)
+                        || followed.view.views[slot].covers(file)
+                        || followed.paged[slot].contains(&**file)
+                        || newly_paged.contains(&**file)
+                })
             {
                 self.skipped.lock().insert(id, files);
                 return Ok(None);
@@ -4721,6 +4836,15 @@ impl PersistedRuns {
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
     }
 
+    /// Lets a change that goes around the table's fenced catalog through until
+    /// the guard drops. An error once a newer provider took the table over.
+    fn enter_change(&self) -> Result<Option<super::hand_over::ChangeGuard>, ()> {
+        match &self.admission {
+            Some(admission) => admission.enter_index_change().map(Some).ok_or(()),
+            None => Ok(None),
+        }
+    }
+
     /// The key the retirement record names run `name` of index `key` by,
     /// relative to the table's directory.
     fn retired_key(key: &str, name: &str) -> String {
@@ -4765,7 +4889,12 @@ impl PersistedRuns {
                 else {
                     continue;
                 };
-                let Some(files) = self.describe(&meta.location, name).await else {
+                let files = if crate::metastore::object_native::is_paged_run(name) {
+                    Some(Vec::new())
+                } else {
+                    self.describe(&meta.location, name).await
+                };
+                let Some(files) = files else {
                     tracing::debug!(table = %self.table_name, run_file = %meta.location, "Leaving an unregistered file under the persisted secondary index that cannot be read as a run");
                     continue;
                 };
@@ -4787,8 +4916,14 @@ impl PersistedRuns {
                     files: &run.files,
                     run_key: &run.run_key,
                     size: run.size,
+                    rule: crate::metastore::object_native::RetireIndexRun::of_unregistered(
+                        &run.id.1,
+                    ),
                 })
                 .collect();
+            let Ok(_change) = self.enter_change() else {
+                return;
+            };
             match native
                 .retire_index_runs(&self.table_id, &runs, &self.in_flight.held_keys())
                 .await
@@ -7039,6 +7174,7 @@ mod tests {
                 in_flight: Arc::default(),
                 writes: DataWriteGate::open(),
                 paging: None,
+                admission: None,
             },
             data.join(super::super::constants::LOOKUP_INDEX_DIR_NAME),
             TABLE,
@@ -7104,6 +7240,105 @@ mod tests {
         assert_eq!(persistence.covering.lock().get(&(key, name)), None);
     }
 
+    /// A replaced provider can still have a sync to finish while its
+    /// replacement opens: the runs are the replacement's then.
+    #[tokio::test]
+    async fn a_replaced_provider_changes_no_registered_run() {
+        use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+        use crate::provider::hand_over::{HandOver, WriteAdmission};
+
+        const TABLE: &str = "replaced";
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let catalog = Arc::new(
+            ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&store),
+                object_store::path::Path::from("state/cayenne/v1/catalog"),
+                "s3://bucket/state/cayenne/v1",
+            )
+            .await
+            .expect("open the object-native catalog"),
+        );
+        catalog.init().await.expect("initialize the catalog");
+        let data = catalog
+            .datasets_prefix()
+            .clone()
+            .join(new_dataset_folder(TABLE).as_str())
+            .join("data");
+        let table_id = catalog
+            .create_table(crate::metadata::CreateTableOptions {
+                table_name: TABLE.to_owned(),
+                schema: keyed_schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: format!("s3://bucket/{data}"),
+                partition_column: None,
+                vortex_config: crate::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create the table");
+
+        let admission = || {
+            let closed = tokio::sync::watch::channel(false).0;
+            WriteAdmission::new(Arc::default(), Arc::new(closed))
+        };
+        let (replaced, replacement) = (admission(), admission());
+        let hand_over = HandOver::default();
+        drop(hand_over.take_over(&replaced).await);
+        let persistence = PersistedRuns::new(
+            TABLE.to_owned(),
+            Arc::clone(&store),
+            PersistedTable {
+                catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                table_id: table_id.clone(),
+                in_flight: Arc::default(),
+                writes: DataWriteGate::open(),
+                paging: None,
+                admission: Some(replaced),
+            },
+            data.join(super::super::constants::LOOKUP_INDEX_DIR_NAME),
+            TABLE,
+            vec!["key".to_owned()],
+            (
+                PersistenceCoordinator::for_location(TABLE.to_owned()),
+                Arc::new(()),
+            ),
+        );
+        let gone: CoveredFiles = Arc::from(["gone.vortex".to_owned()]);
+        for name in ["resident.run", "paged.prun"] {
+            catalog
+                .register_index_run(&IndexRunRecord {
+                    table_id: table_id.clone(),
+                    index_key: "key".to_owned(),
+                    run_name: name.to_owned(),
+                    row_count: 1,
+                    size_bytes: 1,
+                })
+                .await
+                .expect("register a run");
+            let id = ("key".to_owned(), name.to_owned());
+            persistence.covering.lock().insert(id, Arc::clone(&gone));
+        }
+        let kept = ("key".to_owned(), "kept.prun".to_owned());
+        persistence.covering.lock().insert(kept.clone(), gone);
+        persistence.kept.lock().insert(kept);
+        store
+            .put(&persistence.path("key", "unregistered.prun"), "run".into())
+            .await
+            .expect("store an unregistered run");
+
+        let _opening = hand_over.take_over(&replacement).await;
+        persistence.sync_views(&[]).await.expect("sync");
+        persistence.retire_kept().await.expect("retire kept runs");
+        persistence.delete_unregistered(&HashSet::new()).await;
+
+        let runs = catalog.list_index_runs(&table_id).await.expect("list runs");
+        let mut names: Vec<_> = runs.iter().map(|run| run.run_name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["paged.prun", "resident.run"]);
+        let retired = catalog.retired_files(&table_id).await.expect("retired");
+        assert_eq!(retired.into_iter().flatten().count(), 0, "retired files");
+    }
+
     #[tokio::test]
     async fn lookup_index_encoding_refusal_logs_all_deferred_runs() {
         use crate::provider::uncommitted_files::{UncommittedFiles, WrittenFileRecord};
@@ -7130,6 +7365,7 @@ mod tests {
                     in_flight: Arc::clone(&in_flight),
                     writes: DataWriteGate::open(),
                     paging: None,
+                    admission: None,
                 },
                 &datafusion::datasource::listing::ListingTableUrl::parse("s3://bucket/keyed/")
                     .expect("run location"),
@@ -7227,6 +7463,7 @@ mod tests {
                                 in_flight: Arc::default(),
                                 writes: DataWriteGate::open(),
                                 paging: None,
+                                admission: None,
                             },
                             &datafusion::datasource::listing::ListingTableUrl::parse(format!(
                                 "s3://bucket/{name}/"

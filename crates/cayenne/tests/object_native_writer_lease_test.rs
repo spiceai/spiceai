@@ -41,6 +41,8 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_sim::Op;
 use object_store_sim::fault::{Applied, Fault, FaultStore};
 
+mod paging;
+
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const TABLE: &str = "orders";
 /// Short, so a lapse takes well under a second.
@@ -6630,6 +6632,7 @@ async fn kept_run_files_are_retired_together_in_one_commit() {
                 files,
                 run_key,
                 size: 0,
+                rule: cayenne::metastore::object_native::RetireIndexRun::FileGone,
             },
         )
         .collect();

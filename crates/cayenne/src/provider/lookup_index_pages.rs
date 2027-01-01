@@ -46,6 +46,8 @@ const PAGE_OVERHEAD_BYTES: usize = 256;
 pub(crate) struct PagedRunFile {
     store: Arc<dyn ObjectStore>,
     open: Arc<OpenFile>,
+    /// Whether other processes read the file too.
+    shared: bool,
     run: u64,
     account: Arc<CayenneMemoryAccount>,
 }
@@ -96,9 +98,37 @@ impl PagedRunFile {
         Arc::new(Self {
             store: Arc::clone(store),
             open: OpenFile::share(store, path),
+            shared: false,
             run,
             account: Arc::clone(account),
         })
+    }
+
+    /// A file other processes read too, which this one never deletes.
+    pub(crate) fn shared(
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+        run: u64,
+        account: &Arc<CayenneMemoryAccount>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store: Arc::clone(store),
+            open: Arc::new(OpenFile {
+                store: Arc::clone(store),
+                path: path.clone(),
+                unwanted: AtomicBool::new(false),
+            }),
+            shared: true,
+            run,
+            account: Arc::clone(account),
+        })
+    }
+
+    async fn read_ranges(&self, ranges: &[Range<u64>]) -> object_store::Result<Vec<bytes::Bytes>> {
+        match ranges {
+            [range] => Ok(vec![self.read(range.clone()).await?]),
+            ranges => self.store.get_ranges(self.path(), ranges).await,
+        }
     }
 
     /// The file attached to `run`.
@@ -194,12 +224,26 @@ impl Drop for OpenFile {
 pub(crate) enum PageLoadError {
     #[snafu(display("The query memory pool refused pages of a secondary index"))]
     Refused,
+    #[snafu(display("Pages of a secondary index were not read in time"))]
+    TimedOut,
     #[snafu(display("Failed to read a page of a secondary index: {source}"))]
     Unavailable { source: object_store::Error },
     /// The run's file is gone or is not what was written.
     #[snafu(display("A paged secondary index run cannot be read: {message}"))]
     Damaged { run: Arc<PagedRun>, message: String },
 }
+
+/// Bytes between two pages of a shared file that are read rather than starting
+/// another request, and the most one request reads.
+const MERGED_GAP_BYTES: u64 = 64 << 10;
+const MERGED_READ_BYTES: u64 = 1 << 20;
+
+/// Reads of shared files this process has under way at once, over all tables.
+static SHARED_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+
+/// How long the pages of one lookup in shared files may take, over all of its
+/// reads. The data files are read in full instead after it.
+pub(crate) const SHARED_LOOKUP_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Keys past which finding their pages leaves the async workers.
 const INLINE_KEYS: usize = 64;
@@ -280,7 +324,6 @@ pub(crate) async fn load_run_pages(
     };
     let mut pages = Vec::with_capacity(ids.len());
     let mut missing = Vec::new();
-    let mut reading = 0_usize;
     for id in ids {
         let range = run
             .page_bytes(id)
@@ -288,67 +331,135 @@ pub(crate) async fn load_run_pages(
         if let Some(page) = account.index_pages().get(run.id(), id) {
             charge(page.heap_bytes().saturating_add(PAGE_OVERHEAD_BYTES))?;
             pages.push(page);
-            continue;
+        } else {
+            missing.push((id, range));
         }
-        let stored = usize::try_from(range.end - range.start).unwrap_or(usize::MAX);
-        // The bytes read and the page decoded from them, which for a filter
-        // page also passes through a list of words.
-        let copies = match id {
-            PageId::Filter(_) => 3,
-            PageId::Keys(_) => 2,
-        };
-        let bytes = stored
-            .saturating_mul(copies)
-            .saturating_add(PAGE_OVERHEAD_BYTES);
-        charge(bytes)?;
-        reading = reading.saturating_add(bytes);
-        missing.push((id, range));
     }
     if missing.is_empty() {
         return Ok(pages);
     }
     let file = PagedRunFile::of(&run).ok_or_else(|| damaged("it has no file".to_string()))?;
-    let ranges: Vec<_> = missing.iter().map(|(_, range)| range.clone()).collect();
-    let read = match file.store.get_ranges(file.path(), &ranges).await {
-        Ok(read) => read,
-        Err(source) => {
-            let end = ranges.iter().map(|range| range.end).max().unwrap_or(0);
-            return Err(if file.lost(&source, end).await {
-                damaged(source.to_string())
-            } else {
-                PageLoadError::Unavailable { source }
-            });
-        }
-    };
-    if read.len() != missing.len() {
-        return Err(damaged("the store returned other ranges".to_string()));
-    }
-    let decoding = Arc::clone(&run);
-    let charged = Arc::clone(held);
-    let decoded = off_workers(missing.len() > INLINE_PAGES, move || {
-        // Kept until this is done, even when the lookup is cancelled.
-        let _charged = charged;
-        missing
-            .iter()
-            .zip(read)
-            .map(|((id, _), bytes)| decoding.decode_page(*id, &bytes).map(Arc::new))
-            .collect::<Result<Vec<_>, _>>()
-    })
-    .await?
-    .map_err(|error| damaged(error.to_string()))?;
-    let kept = (decoded.iter())
-        .map(|page| page.heap_bytes().saturating_add(PAGE_OVERHEAD_BYTES))
-        .fold(0_usize, usize::saturating_add);
-    if kept > reading {
-        charge(kept - reading)?;
+    let reads = if file.shared {
+        merge_reads(missing)
     } else {
-        held.shrink(reading - kept);
-    }
-    for page in decoded {
-        account.keep_index_page(&page);
-        pages.push(page);
+        vec![PageRead {
+            ranges: missing.iter().map(|(_, range)| range.clone()).collect(),
+            pages: missing,
+        }]
+    };
+    let (run, file, charge, damaged) = (&run, &file, &charge, &damaged);
+    let mut reads = futures::stream::iter(reads.into_iter().map(|read| async move {
+        let _permit = if file.shared {
+            SHARED_READS.acquire().await.ok()
+        } else {
+            None
+        };
+        let bytes = read.working_bytes();
+        charge(bytes)?;
+        let found = match file.read_ranges(&read.ranges).await {
+            Ok(found) => found,
+            Err(source) => {
+                let end = read.ranges.iter().map(|range| range.end).max().unwrap_or(0);
+                return Err(if file.lost(&source, end).await {
+                    damaged(source.to_string())
+                } else {
+                    PageLoadError::Unavailable { source }
+                });
+            }
+        };
+        let decoding = Arc::clone(run);
+        let charged = Arc::clone(held);
+        let decoded = off_workers(read.pages.len() > INLINE_PAGES, move || {
+            // Kept until this is done, even when the lookup is cancelled.
+            let _charged = charged;
+            read.decode(&decoding, &found)
+        })
+        .await?
+        .map_err(damaged)?;
+        let kept = (decoded.iter())
+            .map(|page| page.heap_bytes().saturating_add(PAGE_OVERHEAD_BYTES))
+            .fold(0_usize, usize::saturating_add);
+        if kept > bytes {
+            charge(kept - bytes)?;
+        } else {
+            held.shrink(bytes - kept);
+        }
+        Ok(decoded)
+    }))
+    .buffer_unordered(PARALLEL_RUN_READS);
+    while let Some(decoded) = reads.try_next().await? {
+        for page in decoded {
+            account.keep_index_page(&page);
+            pages.push(page);
+        }
     }
     Ok(pages)
+}
+
+/// Pages read together, from `ranges` of their run's file.
+#[derive(Debug, PartialEq)]
+struct PageRead {
+    ranges: Vec<Range<u64>>,
+    pages: Vec<(PageId, Range<u64>)>,
+}
+
+impl PageRead {
+    /// What reading and decoding the pages takes.
+    fn working_bytes(&self) -> usize {
+        let len = |range: &Range<u64>| usize::try_from(range.end - range.start);
+        let read = self.ranges.iter().map(|r| len(r).unwrap_or(usize::MAX));
+        let decoded = self.pages.iter().map(|(id, range)| {
+            // A filter page also passes through a list of words.
+            let copies = if matches!(id, PageId::Filter(_)) {
+                2
+            } else {
+                1
+            };
+            (len(range).unwrap_or(usize::MAX))
+                .saturating_mul(copies)
+                .saturating_add(PAGE_OVERHEAD_BYTES)
+        });
+        read.chain(decoded).fold(0, usize::saturating_add)
+    }
+
+    /// The pages, out of `found`, the bytes of each range.
+    fn decode(&self, run: &PagedRun, found: &[bytes::Bytes]) -> Result<Vec<Arc<Page>>, String> {
+        (self.pages.iter())
+            .map(|(id, page)| {
+                let bytes = self.ranges.iter().zip(found).find_map(|(range, bytes)| {
+                    let from = usize::try_from(page.start.checked_sub(range.start)?).ok()?;
+                    let to = usize::try_from(page.end.checked_sub(range.start)?).ok()?;
+                    (page.end <= range.end).then(|| bytes.get(from..to))
+                });
+                let bytes = bytes.flatten().ok_or("the store returned other ranges")?;
+                run.decode_page(*id, bytes)
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    }
+}
+
+/// Reads of `pages` of a shared file: pages near each other are read at once.
+fn merge_reads(mut pages: Vec<(PageId, Range<u64>)>) -> Vec<PageRead> {
+    pages.sort_by_key(|(_, range)| range.start);
+    let mut reads: Vec<PageRead> = Vec::new();
+    for (id, page) in pages {
+        if let Some(read) = reads.last_mut()
+            && let [range] = read.ranges.as_mut_slice()
+            && page.start.saturating_sub(range.end) <= MERGED_GAP_BYTES
+            && page.end - range.start <= MERGED_READ_BYTES
+        {
+            range.end = range.end.max(page.end);
+            read.pages.push((id, page));
+        } else {
+            reads.push(PageRead {
+                ranges: vec![page.clone()],
+                pages: vec![(id, page)],
+            });
+        }
+    }
+    reads
 }
 
 #[cfg(test)]
@@ -561,5 +672,31 @@ mod tests {
         assert!(fixture.stored().await);
         PagedRunFile::delete(&fixture.store, &fixture.path).await;
         assert!(!fixture.stored().await);
+    }
+
+    #[test]
+    fn near_pages_of_a_shared_file_are_read_together() {
+        use super::{MERGED_GAP_BYTES as GAP, MERGED_READ_BYTES as MOST, PageId, merge_reads};
+        let read = |pages: &[std::ops::Range<u64>]| -> Vec<_> {
+            let pages = pages.iter().map(|page| (PageId::Keys(0), page.clone()));
+            merge_reads(pages.collect())
+                .into_iter()
+                .map(|read| (read.ranges[0].clone(), read.pages.len()))
+                .collect()
+        };
+        assert_eq!(read(&[]), []);
+        assert_eq!(
+            read(&[20..30, 0..10, 30 + GAP..40 + GAP]),
+            [(0..40 + GAP, 3)]
+        );
+        assert_eq!(read(&[0..10, 11 + GAP..12 + GAP]).len(), 2, "too far apart");
+        assert_eq!(read(&[0..10, 10..MOST]), [(0..MOST, 2)]);
+        assert_eq!(read(&[0..10, 10..MOST + 1]).len(), 2, "too long");
+        let long = 0..2 * MOST;
+        assert_eq!(
+            read(std::slice::from_ref(&long)),
+            [(long, 1)],
+            "one long page"
+        );
     }
 }

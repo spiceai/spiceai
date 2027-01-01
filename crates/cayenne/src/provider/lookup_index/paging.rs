@@ -28,12 +28,14 @@ use std::io::Write;
 
 use key_index::tiered::{LoadedPages, PagedMerge, PagedRun, Pages};
 
-use super::super::lookup_index_pages::{PageLoadError, PagedRunFile, load_pages, load_run_pages};
+use super::super::lookup_index_pages::{
+    PageLoadError, PagedRunFile, SHARED_LOOKUP_TIME, load_pages, load_run_pages,
+};
 use super::{
-    Arc, Bytes, CayenneMemoryAccount, Duration, Entries, HashMap, HashSet, IndexRun,
+    Arc, Bytes, CayenneMemoryAccount, Duration, Entries, Followed, HashMap, HashSet, IndexRun,
     IndexRunRecord, Instant, LoadedRuns, LookupIndexReservation, LookupIndexState, LookupIndexView,
     MemoryConsumer, MemoryReservation, ObjectStore, ObjectStoreExt, Ordering, PersistedReadError,
-    PersistedRuns, Shape, TieredIndex, file_name,
+    PersistedRuns, RunId, Shape, TieredIndex, file_name,
 };
 use object_store::path::Path;
 use parking_lot::Mutex;
@@ -102,6 +104,19 @@ pub(super) fn resident_dir(dir: &str) -> &str {
     dir.strip_suffix("-paged").unwrap_or(dir)
 }
 
+/// The registrations of `paged`, runs of the key whose resident runs are in
+/// `dir`.
+pub(super) fn registered_ids<'a>(
+    dir: &str,
+    paged: impl Iterator<Item = &'a Arc<PagedRun>>,
+) -> Vec<RunId> {
+    let dir = paged_dir(dir);
+    paged
+        .filter_map(|run| PagedRunFile::of(run))
+        .map(|file| (dir.clone(), file.name().to_string()))
+        .collect()
+}
+
 /// The pages a query's lookup loaded, charged to the pool until dropped.
 pub(crate) struct ProbePages {
     pages: LoadedPages,
@@ -136,6 +151,25 @@ impl LookupIndexView {
     pub(crate) fn indexes(&self, path: &str) -> bool {
         let name = file_name(path);
         (self.views.iter()).all(|view| view.covers(name) || view.covers_paged(name))
+    }
+
+    /// Per key, the files its paged runs among `registered` hold.
+    pub(super) fn paged_files(&self, registered: &HashSet<RunId>) -> Vec<HashSet<Arc<str>>> {
+        (self.shapes.iter().zip(&self.views))
+            .map(|(shape, view)| {
+                let dir = paged_dir(&shape.persisted_dir());
+                let held = view.paged_runs().filter(|run| {
+                    PagedRunFile::of(run).is_some_and(|file| {
+                        registered.contains(&(dir.clone(), file.name().to_string()))
+                    })
+                });
+                let files = held.flat_map(|run| run.files().iter());
+                files
+                    .filter(|file| view.covers_paged(file))
+                    .cloned()
+                    .collect()
+            })
+            .collect()
     }
 
     pub(crate) fn has_paged(&self, shape: usize) -> bool {
@@ -178,6 +212,54 @@ struct Written {
 }
 
 impl LookupIndexState {
+    /// Makes the paged runs of `shape` on a replica those of its writer. The
+    /// caller holds `publish_lock`, and repins and charges.
+    pub(super) fn follow_paged(
+        &self,
+        shape: &Shape,
+        paged: Vec<PagedRun>,
+        registered: &HashSet<RunId>,
+        live: &HashSet<&str>,
+    ) {
+        let dir = paged_dir(&shape.persisted_dir());
+        let id = |run: &PagedRun| {
+            PagedRunFile::of(run).map(|file| (dir.clone(), file.name().to_string()))
+        };
+        let keep = |run: &PagedRun| id(run).is_some_and(|id| registered.contains(&id));
+        for run in shape.index.follow_paged(paged, keep, live) {
+            if let Some(persisted) = self.persisted_runs.get()
+                && let Some(id) = id(&run).filter(|id| registered.contains(id))
+            {
+                let files = run.files().iter().map(ToString::to_string).collect();
+                persisted.skipped.lock().insert(id, files);
+            }
+        }
+    }
+
+    /// Lets go of the paged runs that are not `registered`. The caller holds
+    /// `publish_lock`.
+    pub(super) fn retain_registered(&self, registered: &HashSet<RunId>) {
+        let mut changed = false;
+        for shape in self.shapes.load().iter() {
+            let dir = paged_dir(&shape.persisted_dir());
+            let left = shape.index.retain_paged(|run| {
+                PagedRunFile::of(run).is_some_and(|file| {
+                    registered.contains(&(dir.clone(), file.name().to_string()))
+                })
+            });
+            changed |= !left.is_empty();
+        }
+        if changed {
+            self.repin();
+            self.charge_held();
+        }
+    }
+
+    pub(crate) fn holds_paged(&self) -> bool {
+        let shapes = self.shapes.load();
+        (shapes.iter()).any(|shape| shape.index.view().paged_runs().next().is_some())
+    }
+
     fn pager(&self) -> Option<(Arc<PersistedRuns>, IndexPaging)> {
         let persisted = self.persisted_runs.get()?;
         if self.paging_replaced.load(Ordering::Acquire) {
@@ -236,6 +318,11 @@ impl LookupIndexState {
         !waiting && (self.page_out_due(paging) || self.next_paged_merge().is_some())
     }
 
+    /// Whether replicas read the runs this instance registers.
+    fn shares_runs(&self) -> bool {
+        (self.persisted_runs.get()).is_some_and(|runs| runs.native_catalog().is_some())
+    }
+
     /// Whether memory was refused to a run that no runs were paged out for yet.
     fn refused_since_paging(&self) -> bool {
         let refused = self.memory_refused.lock().runs;
@@ -246,8 +333,12 @@ impl LookupIndexState {
     fn page_out_wanted(&self, paging: IndexPaging) -> bool {
         match paging {
             IndexPaging::Always => true,
+            // A replica may have less memory than its writer, and pages out
+            // nothing itself.
             IndexPaging::UnderPressure => {
-                self.account.indexes_nearly_full() || self.refused_since_paging()
+                self.shares_runs()
+                    || self.account.indexes_nearly_full()
+                    || self.refused_since_paging()
             }
         }
     }
@@ -361,8 +452,8 @@ impl LookupIndexState {
                 }
                 let total: usize = runs.iter().map(|(_, run)| run.heap_bytes()).sum();
                 let mut left = match paging {
-                    IndexPaging::Always => total,
-                    IndexPaging::UnderPressure => total.div_ceil(2),
+                    IndexPaging::UnderPressure if !self.shares_runs() => total.div_ceil(2),
+                    _ => total,
                 };
                 for (shape, run) in runs {
                     if left == 0 || !self.owns(&persisted).await {
@@ -458,7 +549,7 @@ impl LookupIndexState {
                 let Some(source) = source else {
                     return Err(error);
                 };
-                self.let_go(&shape.index, source, &error);
+                self.let_go(shape, source, &error);
                 return Ok(true);
             }
         };
@@ -482,10 +573,7 @@ impl LookupIndexState {
         write: impl FnOnce(PartWriter) -> Result<(PagedRun, PartWriter), String> + Send + 'static,
     ) -> Result<Written, String> {
         let _writing = (WRITERS.acquire().await).map_err(|error| error.to_string())?;
-        let part = PART_BYTES
-            .min(self.account.index_build_bytes() / (2 * PARTS_HELD))
-            .min(bytes.saturating_mul(2))
-            .max(64 << 10);
+        let part = part_bytes(self.shares_runs(), self.account.index_build_bytes(), bytes);
         let mut working = self.build_reservation();
         if !working.try_resize(part * PARTS_HELD + reading) {
             return Err("the memory pool refused the memory to write a run".to_string());
@@ -526,7 +614,8 @@ impl LookupIndexState {
             })
         }
         .await;
-        if opened.is_err() {
+        // Elsewhere than on local disk the orphan sweep removes the file.
+        if opened.is_err() && persisted.native_catalog().is_none() {
             PagedRunFile::delete(&persisted.store, &path).await;
         }
         opened
@@ -554,6 +643,7 @@ impl LookupIndexState {
             row_count: run.len() as u64,
             size_bytes: size,
         };
+        let files: Vec<String> = run.files().iter().map(ToString::to_string).collect();
         let swapped = async {
             let generation = persisted.coordinator.owner.lock().await;
             if !std::sync::Weak::ptr_eq(&generation, &Arc::downgrade(&persisted.owner))
@@ -561,11 +651,13 @@ impl LookupIndexState {
             {
                 return Ok(false);
             }
-            persisted
-                .catalog
-                .register_index_run(&record)
+            if !persisted
+                .register_paged(&record, &files)
                 .await
-                .map_err(|error| format!("register {path}: {error}"))?;
+                .map_err(|error| format!("register {path}: {error}"))?
+            {
+                return Ok(false);
+            }
             let swapped = {
                 let _publishing = self.publish_lock.lock();
                 // A schema change may have given the key a new index meanwhile.
@@ -596,18 +688,30 @@ impl LookupIndexState {
         }
         .await;
         if !matches!(swapped, Ok(true)) {
-            PagedRunFile::delete(&persisted.store, &path).await;
+            if persisted.native_catalog().is_none() {
+                PagedRunFile::delete(&persisted.store, &path).await;
+            } else {
+                let id = (record.index_key, record.run_name);
+                persisted.covering.lock().insert(id.clone(), files.into());
+                persisted.kept.lock().insert(id);
+            }
         }
         swapped
     }
 
     /// Lets go of a paged run whose file cannot be read: its files are read in
     /// full until they are indexed again.
-    fn let_go(&self, index: &TieredIndex, run: &Arc<PagedRun>, reason: &str) {
+    fn let_go(&self, shape: &Shape, run: &Arc<PagedRun>, reason: &str) {
         {
             let _publishing = self.publish_lock.lock();
-            if !index.drop_paged_run(run) {
+            if !shape.index.drop_paged_run(run) {
                 return;
+            }
+            if let Some(persisted) = self.persisted_runs.get()
+                && !persisted.writes.allows()
+            {
+                let ids = registered_ids(&shape.persisted_dir(), std::iter::once(run));
+                persisted.damaged.lock().extend(ids);
             }
             self.charge_held();
             self.repin();
@@ -632,18 +736,19 @@ impl LookupIndexState {
         keys: Vec<Vec<u8>>,
         held: &Arc<MemoryReservation>,
         limit: usize,
+        deadline: tokio::time::Instant,
     ) -> Result<LoadedPages, PageLoadError> {
-        let loaded = load_pages(
-            &self.account,
-            &index.views[shape],
-            &Arc::new(keys),
-            held,
-            limit,
-        )
-        .await;
+        let keys = Arc::new(keys);
+        let loading = load_pages(&self.account, &index.views[shape], &keys, held, limit);
+        let loaded = if self.shares_runs() {
+            let loaded = tokio::time::timeout_at(deadline, loading).await;
+            loaded.unwrap_or(Err(PageLoadError::TimedOut))
+        } else {
+            loading.await
+        };
         match &loaded {
             Err(PageLoadError::Damaged { run, message }) => {
-                self.let_go(&index.shapes[shape].index, run, message);
+                self.let_go(&index.shapes[shape], run, message);
             }
             Err(error) => {
                 tracing::debug!(table = %self.table_name, %error, "Pages of a secondary index were not loaded");
@@ -669,8 +774,9 @@ impl LookupIndexState {
         let limit =
             (self.account.pool_limit()).map_or(usize::MAX, |limit| limit / QUERY_PAGES_POOL_SHARE);
         let keys = keys.iter().flatten().cloned().collect();
+        let deadline = tokio::time::Instant::now() + SHARED_LOOKUP_TIME;
         let pages = self
-            .load_pages(index, shape, keys, &held, limit)
+            .load_pages(index, shape, keys, &held, limit, deadline)
             .await
             .ok()?;
         Some(ProbePages { pages, _held: held })
@@ -813,6 +919,18 @@ impl Write for PartWriter {
     }
 }
 
+/// The parts to write a run of about `bytes` bytes in. An object store refuses
+/// parts below 5 MiB; on local disk they fit the `share` of memory of builds.
+fn part_bytes(shared: bool, share: usize, bytes: usize) -> usize {
+    if shared {
+        return PART_BYTES;
+    }
+    PART_BYTES
+        .min(share / (2 * PARTS_HELD))
+        .min(bytes.saturating_mul(2))
+        .max(64 << 10)
+}
+
 /// Stores the parts received as one object, and returns its size.
 async fn store_parts(
     store: &dyn ObjectStore,
@@ -877,6 +995,40 @@ impl PersistedRuns {
         }
     }
 
+    /// Whether registered paged runs are read: a replica reads those its writer
+    /// made, whatever its own setting.
+    pub(super) fn reads_paged(&self) -> bool {
+        if self.writes.allows() {
+            self.paging.is_some()
+        } else {
+            self.native_catalog().is_some()
+        }
+    }
+
+    /// Registers a paged run over `files`. Returns whether it did: not when a
+    /// shared table has lost one of them since, or a newer provider has it.
+    async fn register_paged(
+        &self,
+        record: &IndexRunRecord,
+        files: &[String],
+    ) -> crate::catalog::CatalogResult<bool> {
+        let Some(native) = self.native_catalog() else {
+            self.catalog.register_index_run(record).await?;
+            return Ok(true);
+        };
+        let Ok(_change) = self.enter_change() else {
+            return Ok(false);
+        };
+        native
+            .register_index_run_covering(
+                record,
+                files,
+                &Self::retired_key(&record.index_key, &record.run_name),
+                &self.in_flight.held_keys(),
+            )
+            .await
+    }
+
     /// Opens the paged run at `path`, of `size` bytes, which was written for
     /// `index`. One that `replaces` runs still held is charged beside them, to
     /// the builds' share.
@@ -937,22 +1089,29 @@ impl PersistedRuns {
         if !reserve(&mut held, run.heap_bytes() + run.files().len() * 2, 0) {
             return Err(PersistedReadError::BudgetRefused);
         }
-        let file = PagedRunFile::open(&self.store, path, run.id(), account);
+        let file = if self.native_catalog().is_some() {
+            PagedRunFile::shared(&self.store, path, run.id(), account)
+        } else {
+            PagedRunFile::open(&self.store, path, run.id(), account)
+        };
         Ok((run.with_attached(file), held))
     }
 
     /// Opens the paged runs among `registered`, taking their records out of it,
     /// and those of the resident runs whose every file the paged ones cover,
     /// which the next sync removes. A paged run that is damaged is removed.
-    /// Every file still wanted is added to `kept`.
+    /// Every file still wanted is added to `kept`. A replica removes nothing,
+    /// and leaves out what it cannot open now.
     pub(super) async fn load_paged(
         &self,
-        keys: &[String],
+        (keys, replica): (&[String], Option<&Followed<'_>>),
         registered: &mut Vec<IndexRunRecord>,
         account: &Arc<CayenneMemoryAccount>,
         loaded: &mut LoadedRuns,
         kept: &mut HashSet<Path>,
     ) -> Result<(), PersistedReadError> {
+        let writer = self.writes.allows() && replica.is_none();
+        let deadline = tokio::time::Instant::now() + crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
         for (slot, key) in keys.iter().enumerate() {
             let dir = paged_dir(key);
             let index = u128::from_str_radix(key, 16)
@@ -964,20 +1123,42 @@ impl PersistedRuns {
             let mut covered: HashSet<Arc<str>> = HashSet::new();
             for record in paged {
                 let path = self.path(&dir, &record.run_name);
-                let opened = self
-                    .open_paged(&path, record.size_bytes, index, account, false)
-                    .await
-                    .and_then(|opened| {
-                        if opened.0.len() as u64 == record.row_count {
-                            return Ok(opened);
-                        }
-                        Err(PersistedReadError::unreadable(
-                            "paged run does not match its registry record",
-                        ))
-                    });
+                let id = (dir.clone(), record.run_name.clone());
+                if let Some(followed) = replica {
+                    let skipped = self.skipped.lock();
+                    let owned = |file: &String| {
+                        !followed.live.contains(file) || followed.paged[slot].contains(&**file)
+                    };
+                    if (skipped.get(&id)).is_some_and(|files| files.iter().all(owned)) {
+                        continue;
+                    }
+                }
+                let opening = self.open_paged(&path, record.size_bytes, index, account, false);
+                let opened = if writer {
+                    opening.await
+                } else {
+                    let opened = tokio::time::timeout_at(deadline, opening).await;
+                    opened.unwrap_or_else(|_| {
+                        Err(PersistedReadError::Interrupted {
+                            message: "a paged run was not read before the deadline".to_string(),
+                        })
+                    })
+                };
+                let opened = opened.and_then(|opened| {
+                    if opened.0.len() as u64 == record.row_count {
+                        return Ok(opened);
+                    }
+                    Err(PersistedReadError::unreadable(
+                        "paged run does not match its registry record",
+                    ))
+                });
                 match opened {
                     Ok((run, held)) => {
                         kept.insert(path);
+                        if writer && self.native_catalog().is_some() {
+                            let files = run.files().iter().map(ToString::to_string).collect();
+                            self.covering.lock().insert(id, files);
+                        }
                         covered.extend(run.files().iter().cloned());
                         loaded.bytes = loaded.bytes.saturating_add(run.heap_bytes() as u64);
                         loaded.paged[slot].push(run);
@@ -987,6 +1168,13 @@ impl PersistedRuns {
                                 .map_err(|_| PersistedReadError::BudgetRefused)?,
                             None => loaded.reservation = Some(held),
                         }
+                    }
+                    Err(error) if !writer => {
+                        loaded.refused |= matches!(error, PersistedReadError::BudgetRefused);
+                        if matches!(error, PersistedReadError::Unreadable { .. }) {
+                            self.damaged.lock().insert(id);
+                        }
+                        tracing::debug!(table = %self.table_name, run_file = %path, %error, "A paged secondary index run is unavailable; its files can be scanned");
                     }
                     Err(PersistedReadError::BudgetRefused) => {
                         loaded.refused = true;
@@ -1003,7 +1191,7 @@ impl PersistedRuns {
                     Err(error) => return Err(error),
                 }
             }
-            if covered.is_empty() {
+            if covered.is_empty() || replica.is_some() {
                 continue;
             }
             for record in std::mem::take(registered) {
@@ -1012,6 +1200,10 @@ impl PersistedRuns {
                     && let Some(files) = self.describe(&path, &record.run_name).await
                     && files.iter().all(|file| covered.contains(file.as_str()))
                 {
+                    if !writer {
+                        let id = (record.index_key, record.run_name);
+                        self.skipped.lock().insert(id, files.into());
+                    }
                     kept.insert(path);
                 } else {
                     registered.push(record);

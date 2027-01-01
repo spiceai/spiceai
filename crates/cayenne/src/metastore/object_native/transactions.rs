@@ -970,7 +970,8 @@ impl ObjectNativeCatalog {
     /// Unregister lookup-index run `run_name` of `index_key` and retire its
     /// file `run_key`, in one commit, once one of the data files `files` it
     /// covers is gone (`in_flight`, the files this process's writes hold
-    /// uncommitted, are not). Returns whether the file is retired.
+    /// uncommitted, are not), or at once when its name is unique. Returns
+    /// whether the file is retired.
     /// # Errors
     /// Returns an error when the commit is not accepted, as when another
     /// instance has taken writing the table over.
@@ -989,6 +990,11 @@ impl ObjectNativeCatalog {
             files,
             run_key,
             size: 0,
+            rule: if super::is_paged_run(run_name) {
+                super::RetireIndexRun::Now
+            } else {
+                super::RetireIndexRun::FileGone
+            },
         };
         Ok(self
             .retire_index_runs(table_id, &[run], in_flight)

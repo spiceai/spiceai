@@ -770,3 +770,42 @@ fn a_files_guard_outlives_every_reader() {
     drop(merge);
     assert_eq!(Arc::strong_count(&guard), 1);
 }
+
+/// A replica holds the paged runs its writer registers, whichever order they
+/// arrive in, and covers each file once.
+#[test]
+fn a_replica_holds_the_registered_paged_runs() {
+    let write = |run: &IndexRun| run.write_paged(INDEX, Vec::new()).expect("write").0;
+    let index = TieredIndex::new(encoder());
+    let live = HashSet::from(["a", "b", "c"]);
+    let covers = |file| covered(&index.view(), file);
+    index.publish_visible(vec![run_of("a", &[1]), run_of("c", &[3])], &live);
+
+    let [a, b] = ["a", "b"].map(|file| write(&run_of(file, &[1])));
+    let sources = [a.id(), b.id()];
+    assert_eq!(index.follow_paged(vec![a, b], |_| true, &live).len(), 0);
+    assert_eq!(covers("a"), (false, true), "a paged run owns its file");
+    assert_eq!(covers("c"), (true, false));
+
+    let merged = write(&two_file_run([&[1], &[1]]));
+    let id = merged.id();
+    let left = index.follow_paged(vec![merged], |_| true, &live);
+    let left: HashSet<u64> = left.iter().map(|run| run.id()).collect();
+    assert_eq!(
+        left,
+        HashSet::from(sources),
+        "the merged run stands for both"
+    );
+    assert_eq!(index.view().paged_runs().count(), 1);
+
+    let stale = index.follow_paged(vec![write(&run_of("a", &[1]))], |_| true, &live);
+    assert_eq!(stale.len(), 1);
+    assert_eq!((covers("a"), covers("b")), ((false, true), (false, true)));
+
+    let left = index.follow_paged(vec![write(&run_of("a", &[1]))], |run| run.id() != id, &live);
+    assert_eq!(left.len(), 1, "an unregistered run goes");
+    assert_eq!((covers("a"), covers("b")), ((false, true), (false, false)));
+
+    assert_eq!(index.retain_paged(|_| false).len(), 1);
+    assert_eq!((covers("a"), covers("c")), ((false, false), (true, false)));
+}

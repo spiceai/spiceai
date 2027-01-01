@@ -138,6 +138,7 @@ impl Fixture {
             in_flight: Arc::default(),
             writes: DataWriteGate::open(),
             paging: Some(IndexPaging::UnderPressure),
+            admission: None,
         };
         let location = ListingTableUrl::parse(location).expect("location");
         let live = FILES.map(str::to_string).to_vec();
@@ -776,6 +777,15 @@ async fn an_unfinished_upload_is_removed_at_open() {
     assert_eq!(state.shapes.load()[0].index.view().paged_runs().count(), 4);
     assert!(!staged.exists());
     assert!(path.exists());
+}
+
+/// S3 refuses parts below 5 MiB, however small the pool or the run.
+#[test]
+fn parts_of_a_shared_file_are_never_too_small() {
+    for (share, bytes) in [(1 << 20, 1), (usize::MAX, 1), (1 << 20, usize::MAX)] {
+        assert_eq!(part_bytes(true, share, bytes), 5 << 20);
+        assert!(part_bytes(false, share, bytes) < 5 << 20);
+    }
 }
 
 /// Opening a table in an object store deletes nothing on the local disk, where
