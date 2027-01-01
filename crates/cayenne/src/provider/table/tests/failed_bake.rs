@@ -23,7 +23,7 @@ limitations under the License.
 //! the bake.
 
 use super::*;
-use crate::full_text_index::FullTextWrite;
+use crate::full_text_index::{FullTextWrite, NativeTextSearchConfig};
 use crate::metadata::{DeletionMode, ObjectStoreConfig};
 use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use crate::provider::partition_key::PartitionKeyField;
@@ -89,6 +89,7 @@ fn padding(id: i64) -> String {
 /// compaction runs unprompted.
 struct Table {
     bake_memory: BakeMemory,
+    search_config: NativeTextSearchConfig,
     bucket: Arc<dyn ObjectStore>,
     data_url: String,
     provider: Arc<CayenneTableProvider>,
@@ -113,6 +114,7 @@ impl Table {
         bucket: &Arc<dyn ObjectStore>,
         data_url: &str,
         pool_bytes: usize,
+        search_config: NativeTextSearchConfig,
     ) -> CayenneTableProviderBuilder {
         let builder = CayenneTableProviderBuilder::new(Arc::new(catalog), runtime_env(pool_bytes))
             .with_object_store(ObjectStoreConfig {
@@ -125,15 +127,26 @@ impl Table {
                 expression: "id % 1".to_string(),
                 expr: col("id") % lit(1_i64),
             }]),
-            BakeMemory::TextIndex => builder.with_full_text_write(FullTextWrite::new(
-                "pad".to_string(),
-                "test-whole-text".to_string(),
-                |text, emit| emit(text, 0),
-            )),
+            BakeMemory::TextIndex => builder.with_full_text_write(
+                FullTextWrite::new(
+                    "pad".to_string(),
+                    "test-whole-text".to_string(),
+                    |text, emit| emit(text, 0),
+                )
+                .with_search_config(search_config),
+            ),
         }
     }
 
     async fn create(bake_memory: BakeMemory, pool_bytes: usize) -> Self {
+        Self::create_with_search(bake_memory, pool_bytes, NativeTextSearchConfig::default()).await
+    }
+
+    async fn create_with_search(
+        bake_memory: BakeMemory,
+        pool_bytes: usize,
+        search_config: NativeTextSearchConfig,
+    ) -> Self {
         let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let catalog = Self::catalog(&bucket).await;
         catalog.init().await.expect("init the catalog");
@@ -142,41 +155,49 @@ impl Table {
             catalog.datasets_prefix(),
             new_dataset_folder(NAME)
         );
-        let provider = Self::builder(bake_memory, catalog, &bucket, &data_url, pool_bytes)
-            .create(CreateTableOptions {
-                table_name: NAME.to_string(),
-                schema: Arc::new(Schema::new(vec![
-                    Field::new("id", DataType::Int64, false),
-                    Field::new("v", DataType::Int64, false),
-                    Field::new("pad", DataType::Utf8, false),
-                ])),
-                primary_key: vec!["id".to_string()],
-                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-                    "id".to_string(),
-                ]))),
-                base_path: data_url.clone(),
-                partition_column: None,
-                vortex_config: VortexConfig {
-                    cluster_by: match bake_memory {
-                        BakeMemory::Sort => vec!["v".to_string()],
-                        BakeMemory::TextIndex => Vec::new(),
-                    },
-                    deletion_mode: DeletionMode::Key,
-                    inline_max_rows: 0,
-                    inline_max_bytes: 0,
-                    inline_max_buffer_bytes: 0,
-                    compaction_background_interval_ms: 3_600_000,
-                    ..VortexConfig::default()
+        let provider = Self::builder(
+            bake_memory,
+            catalog,
+            &bucket,
+            &data_url,
+            pool_bytes,
+            search_config,
+        )
+        .create(CreateTableOptions {
+            table_name: NAME.to_string(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("pad", DataType::Utf8, false),
+            ])),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                cluster_by: match bake_memory {
+                    BakeMemory::Sort => vec!["v".to_string()],
+                    BakeMemory::TextIndex => Vec::new(),
                 },
-            })
-            .await
-            .expect("create the table");
+                deletion_mode: DeletionMode::Key,
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the table");
         provider
             .post_write_compaction_state
             .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
         Self::give_own_bake_slot(&provider);
         Self {
             bake_memory,
+            search_config,
             bucket,
             data_url,
             provider: Arc::new(provider),
@@ -204,6 +225,7 @@ impl Table {
             &self.bucket,
             &self.data_url,
             pool_bytes,
+            self.search_config,
         )
         .open(NAME)
         .await
@@ -454,6 +476,104 @@ async fn a_bake_whose_text_index_runs_out_of_memory_leaves_the_merges_running() 
         table.protected()
     );
     table.assert_rows("after the merge").await;
+}
+
+/// The provider uploads each run only after its reservation fits beside the
+/// observations held for the publication, and releases the runs afterward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_text_publication_waits_for_prior_run_upload() {
+    use crate::full_text_index::{object_path, observed_rows_for_test};
+    use crate::provider::uncommitted_files::WrittenFileRecord;
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+    use std::num::NonZeroUsize;
+
+    let search = NativeTextSearchConfig {
+        run_target_rows: NonZeroUsize::new(64).expect("each file forms one run"),
+        ..NativeTextSearchConfig::default()
+    };
+    assert!(
+        cpu_budget::cpu_budget().cayenne_write_concurrency_ceiling() >= 2,
+        "the regression requires concurrent run encoding"
+    );
+    let config = FullTextWrite::new(
+        "pad".to_string(),
+        "test-whole-text".to_string(),
+        |text, emit| emit(text, 0),
+    )
+    .with_search_config(search);
+    let words: Vec<_> = (0..64).map(|row| format!("word{row:03}")).collect();
+    let text: Vec<_> = words.iter().map(String::as_str).collect();
+    let sizing_pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let (sized, run_bytes) =
+        observed_rows_for_test(&config, &sizing_pool, &text).expect("estimate one observed run");
+    drop(sized);
+    assert_eq!(sizing_pool.reserved(), 0);
+    let pool_bytes = run_bytes * 4 + run_bytes / 2;
+    let table = Table::create_with_search(BakeMemory::TextIndex, pool_bytes, search).await;
+    let pool = Arc::clone(&table.provider.context.runtime_env().memory_pool);
+    assert_eq!(pool.reserved(), 0, "the provider starts with pool headroom");
+
+    let write_key = "full-text-admission";
+    let snapshot_id = "full-text-admission";
+    let mut files = Vec::new();
+    for index in 0..3 {
+        let name = format!("file{index}.vortex");
+        table
+            .provider
+            .uncommitted_files
+            .note(write_key, &name, 1, WrittenFileRecord::default());
+        let (observed, bytes) = observed_rows_for_test(&config, &pool, &text)
+            .expect("observe one file in the provider pool");
+        assert_eq!(bytes, run_bytes);
+        table
+            .provider
+            .uncommitted_files
+            .note_full_text(write_key, &name, Ok(observed));
+        files.push((name, 1));
+    }
+    assert_eq!(pool.reserved(), run_bytes * 3);
+
+    let staged = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        table
+            .provider
+            .stage_covering_full_text_runs(write_key, snapshot_id, &files),
+    )
+    .await
+    .expect("the full-text publication finishes")
+    .expect("the provider uploads every run");
+    assert_eq!(staged.len(), 3);
+    let url = ListingTableUrl::parse(CayenneTableProvider::snapshot_dir_url(
+        table.provider.data_root(),
+        table.provider.table_id(),
+        snapshot_id,
+    ))
+    .expect("the publication directory");
+    for (index, run) in staged.iter().enumerate() {
+        assert_eq!(
+            run.files,
+            vec![(
+                table.provider.data_file_key(snapshot_id, &files[index].0),
+                64
+            )]
+        );
+        assert_eq!(run.record.row_count, 64);
+        let bytes = table
+            .bucket
+            .get(&object_path(url.prefix(), &run.record))
+            .await
+            .expect("the run was uploaded")
+            .bytes()
+            .await
+            .expect("read the run");
+        assert_eq!(
+            run.record.size_bytes,
+            u64::try_from(bytes.len()).expect("run size fits in u64")
+        );
+    }
+    assert_eq!(pool.reserved(), run_bytes * 3, "only observations remain");
+    table.provider.uncommitted_files.forget(write_key);
+    assert_eq!(pool.reserved(), 0, "publication releases every run");
 }
 
 /// A bake that fails for another reason than memory ends its trigger with the
