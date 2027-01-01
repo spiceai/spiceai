@@ -215,15 +215,14 @@ impl FilePostings {
             .filter(|posting| posting.row == row)
     }
 
-    /// The positions of every posting in the listing blocks named by `needed` (term,
-    /// block). Reads the blocks whose listings were not read whole with their rows, in one
-    /// request.
+    /// The encoded positions of the listing blocks named by `needed` (term, block). Reads the
+    /// blocks whose listings were not read whole with their rows, in one request.
     pub(super) async fn positions(
         &self,
         store: &dyn ObjectStore,
         path: &Path,
         needed: &BTreeSet<(usize, usize)>,
-    ) -> Result<BTreeMap<PositionsKey, Vec<u64>>> {
+    ) -> Result<Positions<'_>> {
         let mut ranges = Vec::new();
         let mut sources = Vec::with_capacity(needed.len());
         for &(term, block) in needed {
@@ -251,24 +250,69 @@ impl FilePostings {
             }
         }
         let mut fetched = read_ranges(store, path, &ranges).await?.into_iter();
-        let mut out = BTreeMap::new();
+        let mut encoded = BTreeMap::new();
         for (&(term, block), source) in needed.iter().zip(sources) {
-            tokio::task::consume_budget().await;
             let listing = self.listings[term].as_ref().context(OverflowSnafu)?;
             let bytes = if listing.eager_positions.is_some() {
                 source
             } else {
                 fetched.next().context(OverflowSnafu)?
             };
-            let first = block * POSTING_BLOCK;
-            let last = (first + POSTING_BLOCK).min(listing.frequencies.len());
-            let decoded = decode_positions_block(&bytes, &listing.frequencies[first..last])
-                .context(FormatSnafu)?;
-            for (ordinal, positions) in (first..).zip(decoded) {
-                out.insert(PositionsKey { term, ordinal }, positions);
-            }
+            encoded.insert((term, block), bytes);
         }
-        Ok(out)
+        Ok(Positions {
+            file: self,
+            encoded,
+            decoded: BTreeMap::new(),
+        })
+    }
+}
+
+/// The positions of a batch of candidate rows, decoded one listing block per term at a time.
+/// Rows taken in ascending order decode each block once.
+pub(super) struct Positions<'a> {
+    file: &'a FilePostings,
+    /// By term and block.
+    encoded: BTreeMap<(usize, usize), Bytes>,
+    /// By term: a block, and the positions of each of its postings.
+    decoded: BTreeMap<usize, (usize, Vec<Vec<u64>>)>,
+}
+
+impl Positions<'_> {
+    /// Decodes the block that holds the positions of `term` in `row`, for [`Self::get`].
+    pub(super) fn decode(&mut self, row: u64, term: usize) -> Result<()> {
+        let missing = InvalidSnapshotSnafu {
+            reason: "missing phrase positions",
+        };
+        let block = self
+            .file
+            .posting(row, term)
+            .context(missing)?
+            .positions
+            .block();
+        if self
+            .decoded
+            .get(&term)
+            .is_some_and(|(decoded, _)| *decoded == block)
+        {
+            return Ok(());
+        }
+        let bytes = self.encoded.get(&(term, block)).context(missing)?;
+        let listing = self.file.listings[term].as_ref().context(missing)?;
+        let first = block * POSTING_BLOCK;
+        let last = (first + POSTING_BLOCK).min(listing.frequencies.len());
+        let positions = decode_positions_block(bytes, &listing.frequencies[first..last])
+            .context(FormatSnafu)?;
+        self.decoded.insert(term, (block, positions));
+        Ok(())
+    }
+
+    /// The positions of a posting whose block is the last one decoded for its term.
+    pub(super) fn get(&self, key: PositionsKey) -> Option<&Vec<u64>> {
+        let (block, positions) = self.decoded.get(&key.term)?;
+        (*block == key.block())
+            .then(|| positions.get(key.ordinal % POSTING_BLOCK))
+            .flatten()
     }
 }
 

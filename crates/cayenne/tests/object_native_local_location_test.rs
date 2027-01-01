@@ -2569,6 +2569,16 @@ async fn a_text_search_filters_on_added_and_widened_columns() {
     )
     .await;
 
+    // A search that reads neither `at` nor another column that changed is not affected.
+    let unaffected = ctx
+        .read_table(Arc::clone(&planned_before))
+        .expect("read search")
+        .select_columns(&["id"])
+        .expect("select")
+        .count()
+        .await
+        .expect("a search of a column that did not change");
+    assert_eq!(unaffected, 1);
     // Row 3 is at 3.5 s, which the schema this search was planned with can't hold.
     let error = ctx
         .read_table(planned_before)

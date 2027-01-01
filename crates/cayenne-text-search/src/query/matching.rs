@@ -78,8 +78,7 @@ pub struct TextSearchConfig {
     /// decide. Each batch costs one round trip, for the positions of its rows.
     pub match_batch_size: NonZeroUsize,
     /// Candidate rows of a file that [`search`](super::search) scores at once. Each batch costs
-    /// up to two round trips, for the positions and the row lengths of its rows, and holds the
-    /// decoded positions in memory, for each of the files scored at once.
+    /// up to two round trips, for the positions and the row lengths of its rows.
     pub search_batch_size: NonZeroUsize,
     /// Object reads in flight at once while run headers, dictionary blocks and postings are
     /// read. [`matches`] also reads and decodes up to this many files ahead of the file it

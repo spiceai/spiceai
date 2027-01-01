@@ -551,7 +551,14 @@ impl NativeTextQuery {
     }
 
     /// The scan view and what a search reads under it: the live files and the index runs.
-    async fn prepare(&self, state: &dyn Session) -> Result<Prepared> {
+    /// Fails when a column of `projection` or `filters` has changed since planning to a type
+    /// that the planned one can't hold.
+    async fn prepare(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+    ) -> Result<Prepared> {
         let table = &self.table;
         if table
             .catalog()
@@ -593,7 +600,17 @@ impl NativeTextQuery {
                 .await?;
         // A hit must not be filtered or returned at less precision than it was written with.
         let captured = table.table_schema();
-        for field in self.table_schema.fields() {
+        let filtered: HashSet<&str> = filters
+            .iter()
+            .flat_map(Expr::column_refs)
+            .map(|column| column.name.as_str())
+            .collect();
+        for (index, field) in self.table_schema.fields().iter().enumerate() {
+            if projection.is_some_and(|projection| !projection.contains(&index))
+                && !filtered.contains(field.name().as_str())
+            {
+                continue;
+            }
             let Ok(current) = captured.field_with_name(field.name()) else {
                 continue;
             };
@@ -631,7 +648,7 @@ impl NativeTextQuery {
             live,
             runs,
             view,
-        } = self.prepare(state).await?;
+        } = self.prepare(state, projection, filters).await?;
         let table = &self.table;
         let store = data.index_store();
         let row_filter = self.row_filter(state, &data, &live, filters)?;
@@ -691,7 +708,7 @@ impl NativeTextQuery {
             live,
             runs,
             view,
-        } = self.prepare(state).await?;
+        } = self.prepare(state, projection, filters).await?;
         // The filters also apply to the matched rows, so these files cannot add a row.
         let mut live = live;
         for name in self.files_ruled_out(state, &live, filters) {
@@ -1916,6 +1933,28 @@ async fn live_field_bytes(
         .ok_or_else(|| invalid("Native text length overflow"))
 }
 
+/// `batch` with its columns at the types of `fields`, in order. Fails on a value that doesn't
+/// fit.
+fn cast_columns(batch: &RecordBatch, fields: &Fields) -> Result<RecordBatch> {
+    let options = arrow::compute::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(fields)
+        .map(|(column, field)| {
+            arrow::compute::cast_with_options(column, field.data_type(), &options)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields.clone())),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
 fn holds_time_or_decimal(data_type: &DataType) -> bool {
     match data_type {
         DataType::Struct(fields) => fields
@@ -1955,9 +1994,8 @@ async fn read_file_rows(
                 "Native text hit points outside its acknowledged batch",
             ));
         }
-        return Ok(vec![arrow::compute::take_record_batch(
-            &projected, &indices,
-        )?]);
+        let taken = arrow::compute::take_record_batch(&projected, &indices)?;
+        return Ok(vec![cast_columns(&taken, fields)?]);
     }
     let session = data.format.session().clone();
     let file = data
@@ -2046,22 +2084,7 @@ async fn read_file_rows(
             .map_err(external)?;
         let batch = RecordBatch::from(array.as_struct().clone());
         batches.push(if widened {
-            let columns = batch
-                .columns()
-                .iter()
-                .zip(fields)
-                .map(|(column, field)| {
-                    arrow::compute::cast_with_options(
-                        column,
-                        field.data_type(),
-                        &arrow::compute::CastOptions {
-                            safe: false,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            RecordBatch::try_new(Arc::new(Schema::new(fields.clone())), columns)?
+            cast_columns(&batch, fields)?
         } else {
             batch
         });
