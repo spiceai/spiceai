@@ -413,6 +413,12 @@ impl Inner {
 
     /// [`send_commit`] with this log's own writer.
     async fn send(&mut self, record: &Record) -> Sent {
+        if let Err(error) = self.follow_head_features() {
+            return Sent::NotSaved {
+                cause: error.to_string(),
+                reopen: false,
+            };
+        }
         let Self {
             head: Head::Writer(writer),
             unconfirmed: Some(unconfirmed),

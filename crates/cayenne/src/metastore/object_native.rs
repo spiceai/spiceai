@@ -243,6 +243,9 @@ struct Inner {
     /// collections, so it costs what the change touches, not the state's size.
     reader: Arc<DatasetStateReader>,
     head: Head,
+    /// The head features asked to be listed or not ([`Domain::set_head_feature`]): the writer
+    /// is told before each commit it sends, as it may be lent out when one is asked for.
+    head_features: Vec<(&'static str, bool)>,
     /// Rises when a change is buffered, records are followed from the writer, or
     /// the state is read again. The commit of a buffered change does not raise it
     /// again, so equal revisions can be of different committed states. A table

@@ -17,6 +17,8 @@ limitations under the License.
 //! `text_search` and `text_match` over a Cayenne table's native full-text index runs,
 //! reading the rows an ordinary scan of the table reads.
 
+mod held;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -60,7 +62,7 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use roaring::RoaringBitmap;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex_datafusion::VortexFormat;
 
 use super::CayenneTableProvider;
@@ -568,21 +570,9 @@ impl NativeTextQuery {
         let url = ListingTableUrl::parse(store_config.url.as_str())?.object_store();
         // The view pins the files it captured until it is dropped, after the hits are read
         // back.
-        let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
-        let view = table
-            .scan_view_for_query(state, reuse, confirm_head)
-            .await?;
-        if table.data_in_object_native_location() {
-            table.ensure_publication_outcome_known().map_err(external)?;
-        }
-        let read_deadline = table.query_read_deadline();
-        #[cfg(test)]
-        {
-            let hook = table.test_post_scan_view_selection_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
+        let input = table.query_input(state, &[]).await?;
+        let view = input.scan_view;
+        let read_deadline = input.read_deadline;
         table.text_query_gate.pass().await;
         let guard = &view.raw.scan_guard;
         let store = match &read_deadline {
@@ -593,8 +583,12 @@ impl NativeTextQuery {
             None => Arc::clone(&store_config.store),
         };
         let read = self.view_files(state, &view, &store).await;
-        let (live, runs) = within_deadline(read_deadline.as_ref(), &view, read)?;
+        let (mut live, mut runs) = within_deadline(read_deadline.as_ref(), &view, read)?;
+        let held =
+            held::HeldIndex::prepare(table, input.held, Arc::clone(&store), &mut live, &mut runs)
+                .await?;
         let data = DataFiles {
+            held,
             format: Arc::clone(&table.snapshot_format),
             runtime_env: Arc::clone(state.runtime_env()),
             store,
@@ -662,12 +656,12 @@ impl NativeTextQuery {
         projection: Option<&[usize]>,
     ) -> Result<Vec<RecordBatch>> {
         let table = &self.table;
-        let store = &data.store;
+        let store = data.index_store();
         // Every live file feeds the BM25 statistics.
         let visibility = visibility(live);
         let run_headers = table.context.full_text_index().run_headers();
         let total_field_bytes = live_field_bytes(
-            store.as_ref(),
+            store,
             run_headers,
             runs,
             &visibility,
@@ -676,7 +670,7 @@ impl NativeTextQuery {
         .await?;
         let request = self.query.request(&self.text, &self.column);
         let found = search(
-            store.as_ref(),
+            store,
             run_headers,
             runs,
             &Snapshot {
@@ -738,7 +732,7 @@ impl NativeTextQuery {
         let plan = {
             let visibility = visibility(&live);
             let plan = plan_matches(
-                data.store.as_ref(),
+                data.index_store(),
                 self.table.context.full_text_index().run_headers(),
                 &runs,
                 &Snapshot {
@@ -1059,12 +1053,22 @@ fn live_object(live: &BTreeMap<String, LiveFile>, file: &str) -> Result<ObjectMe
 /// size, through the same footer and segment caches.
 #[derive(Clone)]
 struct DataFiles {
+    held: Option<Arc<held::HeldIndex>>,
     /// The format the table's scans read with, so reads check the same `ETag`s.
     format: Arc<VortexFormat>,
     runtime_env: Arc<RuntimeEnv>,
     store: Arc<dyn ObjectStore>,
     /// The URL the table's scans read `store` under; it keys the shared caches.
     url: ObjectStoreUrl,
+}
+
+impl DataFiles {
+    fn index_store(&self) -> &dyn ObjectStore {
+        match &self.held {
+            Some(held) => held.as_ref(),
+            None => self.store.as_ref(),
+        }
+    }
 }
 
 /// The hit `rows` of `fields` of the Vortex file `object`, as one batch of `schema`.
@@ -1767,7 +1771,7 @@ async fn match_partition(
     let partitions = inputs.partitions.max(1);
     let reads = (inputs.read_concurrency / partitions).max(2);
     let hydrates = (inputs.hydrate_concurrency / partitions).max(2);
-    let mut files = plan.stream(inputs.data.store.as_ref(), &inputs.runs, names, keep, reads);
+    let mut files = plan.stream(inputs.data.index_store(), &inputs.runs, names, keep, reads);
     let mut pending = futures::stream::FuturesOrdered::new();
     let mut exhausted = false;
     let mut sent = 0_usize;
@@ -1924,6 +1928,26 @@ async fn read_file_rows(
     fields: &Fields,
     rows: &RoaringBitmap,
 ) -> Result<Vec<RecordBatch>> {
+    if let Some(batch) = data
+        .held
+        .as_ref()
+        .and_then(|index| index.batches.get(&object.location))
+    {
+        let projection = fields
+            .iter()
+            .map(|f| batch.schema_ref().index_of(f.name()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let projected = batch.project(&projection)?;
+        let indices = arrow::array::UInt32Array::from_iter_values(rows.iter());
+        if rows.max().is_some_and(|i| i as usize >= batch.num_rows()) {
+            return Err(invalid(
+                "Native text hit points outside its acknowledged batch",
+            ));
+        }
+        return Ok(vec![arrow::compute::take_record_batch(
+            &projected, &indices,
+        )?]);
+    }
     let session = data.format.session().clone();
     let file = data
         .format
@@ -1954,10 +1978,8 @@ async fn read_file_rows(
     let mut batches = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(external)? {
         let mut execution = session.create_execution_ctx();
-        let arrow_session = execution.session().clone();
-        let array = arrow_session
-            .arrow()
-            .execute_arrow(chunk, Some(&target), &mut execution)
+        let array = chunk
+            .execute_arrow(Some(&target), &mut execution)
             .map_err(external)?;
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }
@@ -1997,10 +2019,8 @@ async fn read_file(
     let mut batches = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(external)? {
         let mut execution = session.create_execution_ctx();
-        let arrow_session = execution.session().clone();
-        let array = arrow_session
-            .arrow()
-            .execute_arrow(chunk, Some(&target), &mut execution)
+        let array = chunk
+            .execute_arrow(Some(&target), &mut execution)
             .map_err(external)?;
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }
