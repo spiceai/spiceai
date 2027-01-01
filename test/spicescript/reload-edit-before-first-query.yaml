@@ -30,6 +30,9 @@ spicepod:
       name: corrected
     - <<: *edited
       name: untouched
+    - &reader
+      <<: *edited
+      name: reader
 
 variants:
   memory: cayenne-memory
@@ -47,7 +50,7 @@ steps:
         b.csv: "id,v\n10,b10\n20,b20\n30,b30\n"
   - start: {}
   # None of them has contacted its source.
-  - assert-log: { count: { 'Registering dataset as deferred': 4 } }
+  - assert-log: { count: { 'Registering dataset as deferred': 5 } }
 
   # The file connector refuses an `unsupported_type_action`.
   - edit-spicepod:
@@ -89,4 +92,24 @@ steps:
   # A dataset no edit named still loads at its first query.
   - query: SELECT id, v FROM untouched ORDER BY id
     expect: { rows: [['1', a1], ['3', a3]] }
+  # `reader` still waits for its first query.
+  - wait-metric: { name: dataset_active_count, labels: { engine: cayenne }, above: 3, timeout: 20s }
+    except: not_accelerated
+  - wait-metric: { name: dataset_active_count, labels: { engine: cayenne }, below: 5, timeout: 20s }
+    except: not_accelerated
+
+  # It becomes a reader of a dataset that the same edit adds, which waits for its first query too.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - <<: *edited
+            name: parent
+          - <<: *reader
+            from: localpod:parent
+  - query: SELECT id, v FROM parent ORDER BY id
+    expect: { rows: [['1', a1], ['3', a3]] }
+    eventually: 30s
+  - query: SELECT id, v FROM reader ORDER BY id
+    expect: { rows: [['1', a1], ['3', a3]] }
+    eventually: 30s
   - assert-log: { lacks: 'Bootstrap generation was consumed or superseded' }

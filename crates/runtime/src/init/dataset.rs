@@ -952,7 +952,9 @@ impl Runtime {
     /// `None` when it can be built, but not kept:
     /// - a sink takes its schema from the stored acceleration;
     /// - a queue that delivers to Drasi continues where the one of the previous table
-    ///   stops.
+    ///   stops;
+    /// - a `localpod` reader that waits for its first query waits again, and a connector
+    ///   it already holds would bind it to a parent that has not loaded.
     async fn connector_for_edit(
         &self,
         ds: &Arc<Dataset>,
@@ -970,10 +972,9 @@ impl Runtime {
             return Ok(None);
         }
         let connector = self.get_dataconnector_from_dataset(Arc::clone(ds)).await?;
-        Ok(
-            (!runtime_acceleration::acceleration::is_sink_connector(ds.source()))
-                .then_some(connector),
-        )
+        let rebuilt = runtime_acceleration::acceleration::is_sink_connector(ds.source())
+            || (localpod_parent(ds).is_some() && self.df.awaits_initialization(&ds.name).await);
+        Ok((!rebuilt).then_some(connector))
     }
 
     /// [`Self::initialize_datasets_accelerators`] for an edited `ds` whose previous table
@@ -2479,7 +2480,8 @@ impl Runtime {
         cause: CacheInvalidation,
         bootstrap: &AcceleratorBootstrap,
     ) -> bool {
-        let was_registered = self.df.table_exists(&ds_name);
+        // A dataset still waiting for its first query was never counted or monitored.
+        let was_registered = self.df.serves_loaded_dataset(&ds_name).await;
         if was_registered && let Some(datasets_health_monitor) = &self.datasets_health_monitor {
             datasets_health_monitor
                 .deregister_dataset(&ds_name.to_string())
