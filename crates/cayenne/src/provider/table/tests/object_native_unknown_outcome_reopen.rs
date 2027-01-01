@@ -754,3 +754,97 @@ async fn a_failed_change_asks_for_no_reopen_once_another_instance_takes_the_leas
     b.quiesce().await;
     a.quiesce().await;
 }
+
+/// Closing a table does not wait for its storage sample, neither for the one its
+/// last maintenance pass would take nor for one already waiting. The sample reads
+/// the catalog, which waits up to a minute while the dataset reads its state back
+/// after a commit that was dropped unanswered.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_table_ends_a_storage_sample_waiting_for_a_read_back() {
+    for sample_waits in [false, true] {
+        close_during_a_read_back(sample_waits).await;
+    }
+}
+
+async fn close_during_a_read_back(sample_waits: bool) {
+    use object_store_sim::{
+        Op,
+        fault::{Fault, FaultStore},
+    };
+
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+    fn is_head(path: &ObjectStorePath) -> bool {
+        path.filename() == Some("head")
+    }
+
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let (provider, catalog, _store) = create_object_native_test_table_on_store(
+        "orders",
+        &SessionContext::new(),
+        VortexConfig {
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+        ["id", "value"],
+        None,
+        Vec::new(),
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+    )
+    .await;
+    let native = catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog");
+
+    faults.arm(Op::Cas, is_head, Fault::Hold);
+    {
+        let mut commit = std::pin::pin!(native.set_sidecar_value("loaded/orders", Some(vec![1])));
+        tokio::select! {
+            result = &mut commit => panic!("the commit was answered: {result:?}"),
+            held = tokio::time::timeout(WITHIN, faults.wait_held(None)) => {
+                held.expect("the commit writes the head");
+            }
+        }
+        // The read-back waits until the end of the test.
+        faults.gate_reads(is_head);
+    }
+    tokio::time::timeout(WITHIN, faults.wait_gated(1))
+        .await
+        .expect("the dataset reads its state back");
+
+    provider.schedule_post_write_maintenance(
+        None,
+        true,
+        false,
+        0,
+        provider
+            .reserve_live_rows_delta()
+            .published(provider.statistics_epoch()),
+    );
+    let gate = Arc::clone(&provider.footprint_sample_gate);
+    if sample_waits {
+        eventually(WITHIN, "the background pass takes a sample", || {
+            gate.in_flight.load(Ordering::Acquire)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            gate.in_flight.load(Ordering::Acquire),
+            "the sample waits for the read-back"
+        );
+    }
+    tokio::time::timeout(WITHIN, provider.quiesce())
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the close waits for the sample (already waiting: {sample_waits})")
+        });
+    assert_ne!(
+        gate.last_attempt_ms.load(Ordering::Relaxed),
+        0,
+        "the last pass reached the sample"
+    );
+    assert!(
+        native.reads_state_back(provider.table_id()),
+        "the dataset still reads its state back"
+    );
+}

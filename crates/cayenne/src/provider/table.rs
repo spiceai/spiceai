@@ -5586,7 +5586,8 @@ pub struct CayenneTableProvider {
     /// wait for the bake slot, a whole-table reclaim's wait for its permit
     /// ([`Self::whole_table_reclaim_permit`]), a position-delete merge's wait for
     /// the visibility lock, the deletion-vector count's catalog read
-    /// ([`Self::refresh_key_deletion_vector_count`]), a manifest-rebuild retry's
+    /// ([`Self::refresh_key_deletion_vector_count`]), the storage sample's
+    /// catalog reads ([`Self::sample_footprint`]), a manifest-rebuild retry's
     /// backoff ([`Self::schedule_manifest_rebuild_retry`]), a file read to
     /// rebuild missing sketches ([`Self::sketch_unsketched_files_except`]), and
     /// the write-driven task's read ([`Self::protected_merge_would_select`]) and
@@ -21944,7 +21945,15 @@ impl CayenneTableProvider {
             // `succeeded` only when the storage sample actually published: a
             // failed metastore read leaves the gauges stale, and stamping the
             // cadence anyway would hold them stale for the full interval.
-            if self.sample_storage_metrics().await {
+            // The sample's catalog reads wait while the dataset reads its state
+            // back. Closing maintenance ends them.
+            let mut closed = self.maintenance_close.subscribe();
+            let sampled = tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => false,
+                sampled = self.sample_storage_metrics() => sampled,
+            };
+            if sampled {
                 guard.succeeded();
             }
         }
@@ -38440,16 +38449,16 @@ impl CayenneTableProvider {
     ///
     /// Closing maintenance ends these waits at once: a bake's wait for the bake
     /// slot, a whole-table reclaim's wait for its permit, a position-delete
-    /// merge's wait for the visibility lock, the deletion-vector count's catalog
-    /// read, a file read to rebuild missing sketches, a manifest-rebuild
-    /// retry's backoff, and the write-driven task's merge-selection read and
-    /// its wait for `write_lock`. A cold-tier GC reads no further and issues no
-    /// further delete. The rest of the maintenance this waits for runs to its
-    /// end, even where it waits for a writer, a publish or a catalog read:
-    /// a step holding `compaction_lock` (a position-delete
-    /// rewrite's waits for writers and publishes included), a scheduled inline
-    /// checkpoint, which takes `write_lock`, a cold-tier tick's promotion and
-    /// datalake merge, a GC delete already issued, an orphaned-DV sweep, a
+    /// merge's wait for the visibility lock, the catalog reads of the
+    /// deletion-vector count and the storage sample, a file read to rebuild
+    /// missing sketches, a manifest-rebuild retry's backoff, and the
+    /// write-driven task's merge-selection read and its wait for `write_lock`.
+    /// A cold-tier GC reads no further and issues no further delete. The rest of
+    /// the maintenance this waits for runs to its end, even where it waits for a
+    /// writer, a publish or a catalog read: a step holding `compaction_lock` (a
+    /// position-delete rewrite's waits for writers and publishes included), a
+    /// scheduled inline checkpoint, which takes `write_lock`, a cold-tier tick's
+    /// promotion and datalake merge, a GC delete already issued, an orphaned-DV sweep, a
     /// snapshot-directory sweep and the file deletions it started, a manifest
     /// rebuild, and queued retention, statistics and listing-refresh passes.
     ///
