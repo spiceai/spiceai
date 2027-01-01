@@ -475,11 +475,10 @@ impl FileBasedDeletionSink {
                 return Err(error);
             }
             // The main snapshot's files need no empty snapshot, and removing them frees
-            // space on a full volume. The next pass retries the rest, or reports the error.
-            tracing::debug!(
-                table = %self.table_name,
-                %error,
-                "Retention: kept the protected snapshots, because the empty snapshot could not be registered"
+            // space on a full volume.
+            tracing::warn!(
+                "Failed to remove some expired files of dataset '{}' (cayenne), so they keep using disk space until a later retention check removes them. Cause: {error}",
+                self.table_name
             );
             emptied_snapshot_ids.clear();
             protected_scans.clear();
