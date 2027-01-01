@@ -71,6 +71,62 @@ pub fn managed_duckdb_options(
     options
 }
 
+/// A connection pool setting that no pool can be built with.
+#[derive(Debug, PartialEq, Eq, snafu::Snafu)]
+pub enum PoolLimitsError {
+    #[snafu(display(
+        "Invalid value for parameter '{name}': expected a positive integer, got '{value}'"
+    ))]
+    NotPositive { name: &'static str, value: String },
+
+    #[snafu(display(
+        "Invalid value for parameter 'connection_pool_min_idle': {min_idle} is more than the {max_size} connections `connection_pool_size` allows. Lower `connection_pool_min_idle` or raise `connection_pool_size`"
+    ))]
+    MinIdleAboveSize { min_idle: u32, max_size: u32 },
+}
+
+/// The connection counts of an ADBC pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolLimits {
+    pub max_size: Option<u32>,
+    pub min_idle: Option<u32>,
+}
+
+impl PoolLimits {
+    /// Reads `connection_pool_size` and `connection_pool_min_idle`.
+    ///
+    /// The pool builder panics when `min_idle` is above `max_size`, so that is
+    /// refused here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a value is not a positive integer, or when
+    /// `min_idle` is above `max_size`.
+    pub fn parse(max_size: Option<&str>, min_idle: Option<&str>) -> Result<Self, PoolLimitsError> {
+        let positive = |name: &'static str, value: Option<&str>| {
+            value
+                .map(|v| match v.parse::<u32>() {
+                    Ok(parsed) if parsed > 0 => Ok(parsed),
+                    _ => Err(PoolLimitsError::NotPositive {
+                        name,
+                        value: v.to_string(),
+                    }),
+                })
+                .transpose()
+        };
+        let limits = Self {
+            max_size: positive("connection_pool_size", max_size)?,
+            min_idle: positive("connection_pool_min_idle", min_idle)?,
+        };
+        match (limits.min_idle, limits.max_size) {
+            (Some(min_idle), Some(max_size)) if min_idle > max_size => {
+                Err(PoolLimitsError::MinIdleAboveSize { min_idle, max_size })
+            }
+            _ => Ok(limits),
+        }
+    }
+}
+
 /// Errors during blocking ADBC initialization.
 #[derive(Debug, snafu::Snafu)]
 pub enum AdbcInitError {
@@ -1050,6 +1106,49 @@ mod tests {
         let opts = build_db_options("snowflake", "uri://db", None, None, Some("=value;good=ok"));
         assert_eq!(opts.len(), 2); // uri + good (empty key skipped)
         assert_eq!(opts[1].0, OptionDatabase::Other("adbc.good".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod pool_limits_tests {
+    use super::{PoolLimits, PoolLimitsError};
+
+    #[test]
+    fn pool_limits_accept_only_counts_the_pool_can_be_built_with() {
+        for (max_size, min_idle) in [("1", "1"), ("5", "1"), ("5", "5")] {
+            let limits = PoolLimits::parse(Some(max_size), Some(min_idle)).expect("valid limits");
+            assert_eq!(
+                limits.max_size.map(|n| n.to_string()).as_deref(),
+                Some(max_size)
+            );
+            assert_eq!(
+                limits.min_idle.map(|n| n.to_string()).as_deref(),
+                Some(min_idle)
+            );
+        }
+        assert_eq!(
+            PoolLimits::parse(Some("5"), Some("6")),
+            Err(PoolLimitsError::MinIdleAboveSize {
+                min_idle: 6,
+                max_size: 5
+            })
+        );
+        for bad in ["0", "-1", "", "ten", "4294967296"] {
+            assert_eq!(
+                PoolLimits::parse(Some(bad), Some("1")),
+                Err(PoolLimitsError::NotPositive {
+                    name: "connection_pool_size",
+                    value: bad.to_string()
+                })
+            );
+            assert_eq!(
+                PoolLimits::parse(Some("5"), Some(bad)),
+                Err(PoolLimitsError::NotPositive {
+                    name: "connection_pool_min_idle",
+                    value: bad.to_string()
+                })
+            );
+        }
     }
 }
 

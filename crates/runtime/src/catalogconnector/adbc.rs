@@ -34,9 +34,10 @@ use async_trait::async_trait;
 use data_components::RefreshableCatalogProvider;
 use data_components::adbc_database::AdbcDatabase;
 use data_components::adbc_helpers::{
-    BIGQUERY_SKIP_QUERY_RESULT_TABLES, DUCKDB_DRIVER, build_db_options, connection_secrets,
-    dialect_for_driver, driver_entrypoint, enrich_with_bigquery_metadata, is_bigquery_driver,
-    scrub_connection_secrets, skip_bigquery_query_result_tables,
+    BIGQUERY_SKIP_QUERY_RESULT_TABLES, DUCKDB_DRIVER, PoolLimits, PoolLimitsError,
+    build_db_options, connection_secrets, dialect_for_driver, driver_entrypoint,
+    enrich_with_bigquery_metadata, is_bigquery_driver, scrub_connection_secrets,
+    skip_bigquery_query_result_tables,
 };
 use data_components::catalog_filter::TableSelector;
 use data_components::skipped_table::SkippedTable;
@@ -97,10 +98,8 @@ pub enum Error {
     #[snafu(display("Missing required parameter: uri"))]
     MissingUri,
 
-    #[snafu(display(
-        "Invalid value for parameter '{name}': expected a positive integer, got '{value}'"
-    ))]
-    InvalidPoolParameter { name: String, value: String },
+    #[snafu(transparent)]
+    InvalidPoolLimits { source: PoolLimitsError },
 
     #[snafu(display("Failed to load ADBC driver '{driver_location}': {source}"))]
     UnableToLoadDriver {
@@ -210,10 +209,22 @@ impl CatalogConnector for AdbcCatalog {
             })?;
 
         let (driver_name, pool) = create_pool(&self.params).await.map_err(|e| {
-            super::Error::UnableToGetCatalogProvider {
-                connector: PREFIX.to_string(),
-                connector_component: connector_component.clone(),
-                source: Box::new(e),
+            let connector = PREFIX.to_string();
+            let connector_component = connector_component.clone();
+            // Only a Spicepod edit clears these, so they must not be retried.
+            match e {
+                Error::InvalidPoolLimits { .. } | Error::InMemoryUriNotSupported => {
+                    super::Error::InvalidConfigurationNoSource {
+                        connector,
+                        connector_component,
+                        message: e.to_string(),
+                    }
+                }
+                e => super::Error::UnableToGetCatalogProvider {
+                    connector,
+                    connector_component,
+                    source: Box::new(e),
+                },
             }
             .redact_secrets(&self.params.parameters)
         })?;
@@ -312,6 +323,18 @@ pub fn catalog_dialect_for_driver(driver_name: &str) -> Option<Arc<dyn Dialect +
     }
 }
 
+/// The name the source knows a discovered table by.
+///
+/// A database without schemas, such as `SQLite`, reports its tables under a schema
+/// with an empty name. It has no schema of that name to qualify a table with.
+fn source_table_reference(schema_name: &str, table_name: &str) -> TableReference {
+    if schema_name.is_empty() {
+        TableReference::bare(table_name)
+    } else {
+        TableReference::partial(schema_name, table_name)
+    }
+}
+
 /// Maximum number of concurrent ADBC table provider creation tasks during catalog discovery.
 const CATALOG_DISCOVERY_CONCURRENCY: usize = 10;
 
@@ -342,27 +365,14 @@ async fn create_pool(params: &ConnectorParams) -> Result<(String, Arc<ADBCPool<A
     let db_options = build_db_options(driver_name, &uri_str, username, password, driver_options);
     let secrets = connection_secrets(driver_name, &uri_str, password, driver_options);
 
-    let parse_pool_param = |name: &str| -> Result<Option<u32>> {
-        match params.parameters.get(name).expose().ok() {
-            Some(v) => {
-                let parsed = v.parse::<u32>().map_err(|_| Error::InvalidPoolParameter {
-                    name: name.to_string(),
-                    value: v.to_string(),
-                })?;
-                if parsed == 0 {
-                    return Err(Error::InvalidPoolParameter {
-                        name: name.to_string(),
-                        value: v.to_string(),
-                    });
-                }
-                Ok(Some(parsed))
-            }
-            None => Ok(None),
-        }
-    };
-
-    let pool_size = parse_pool_param("connection_pool_size")?;
-    let pool_min_idle = parse_pool_param("connection_pool_min_idle")?;
+    let pool_limits = PoolLimits::parse(
+        params.parameters.get("connection_pool_size").expose().ok(),
+        params
+            .parameters
+            .get("connection_pool_min_idle")
+            .expose()
+            .ok(),
+    )?;
     let driver_name = driver_name.to_string();
 
     if uri_str == ":memory:" || uri_str.contains("mode=memory") {
@@ -404,8 +414,8 @@ async fn create_pool(params: &ConnectorParams) -> Result<(String, Arc<ADBCPool<A
         }
 
         let pool = AdbcConnectionPoolBuilder::new(AdbcDatabase::new(db, &driver_name))
-            .with_max_size(pool_size)
-            .with_min_idle(pool_min_idle)
+            .with_max_size(pool_limits.max_size)
+            .with_min_idle(pool_limits.min_idle)
             .build()
             .map_err(|e| {
                 UnableToCreateConnectionPoolSnafu {
@@ -619,8 +629,7 @@ impl AdbcCatalogProvider {
                     let schema_ref = &schema_name_owned;
                     let dialect = dialect.clone();
                     async move {
-                        let table_ref =
-                            TableReference::partial(schema_ref.to_owned(), table_name.clone());
+                        let table_ref = source_table_reference(schema_ref, &table_name);
                         let result: ProviderResult = match table_factory
                             .table_provider(table_ref.clone(), dialect)
                             .await

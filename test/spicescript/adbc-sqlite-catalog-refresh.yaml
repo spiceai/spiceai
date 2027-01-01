@@ -1,0 +1,48 @@
+name: adbc-sqlite-catalog-refresh
+duration: 61s
+tags: [long]
+description: >
+  An ADBC catalog follows tables added and removed in the database on its own
+  refresh, without a restart.
+
+sources:
+  src: { kind: sqlite }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-sqlite-catalog-refresh
+  catalogs:
+    - from: adbc
+      name: lite
+      params: ${sources.src.adbc_params}
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE kept (id INTEGER, v TEXT);
+        INSERT INTO kept VALUES (1, 'one'), (2, NULL);
+        CREATE TABLE dropped (id INTEGER);
+        INSERT INTO dropped VALUES (9);
+  - start: {}
+  - query: SELECT id, v FROM lite."".kept
+    expect: { rows: [[1, one], [2, null]] }
+  - query: SELECT id FROM lite."".dropped
+    expect: { rows: [[9]] }
+
+  - source-exec:
+      src: |
+        CREATE TABLE added (id INTEGER, v TEXT);
+        INSERT INTO added VALUES (3, 'three'), (4, NULL);
+        DROP TABLE dropped;
+  - query: SELECT id, v FROM lite."".added
+    expect: { rows: [[3, three], [4, null]] }
+    eventually: 150s
+  - query: >
+      SELECT table_name FROM information_schema.tables
+      WHERE table_catalog = 'lite' AND table_schema <> 'information_schema'
+    expect: { rows: [[kept], [added]] }
+    eventually: 150s
+  # Text not asked before, so no cached plan can answer it.
+  - query: SELECT max(id) AS gone FROM lite."".dropped
+    expect-error: not found
