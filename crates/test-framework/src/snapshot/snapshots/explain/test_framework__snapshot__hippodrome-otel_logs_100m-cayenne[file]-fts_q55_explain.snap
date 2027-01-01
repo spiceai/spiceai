@@ -8,7 +8,7 @@ description: "Query: q55"
 | logical_plan  | Sort: cnt DESC NULLS FIRST                                                                                                                                       |
 |               |   Projection: otel_logs.SeverityText, count(Int64(1)) AS cnt                                                                                                     |
 |               |     Aggregate: groupBy=[[otel_logs.SeverityText]], aggr=[[count(Int64(1))]]                                                                                      |
-|               |       TableScan: otel_logs projection=[SeverityText]                                                                                                             |
+|               |       TableScan: otel_logs projection=[SeverityText], full_filters=[text_match(otel_logs.Body, Utf8("charge"))]                                                  |
 | physical_plan | SortPreservingMergeExec: [cnt@1 DESC]                                                                                                                            |
 |               |   ProjectionExec: expr=[SeverityText@0 as SeverityText, count(Int64(1))@1 as cnt]                                                                                |
 |               |     SortExec: expr=[count(Int64(1))@1 DESC], preserve_partitioning=[true]                                                                                        |

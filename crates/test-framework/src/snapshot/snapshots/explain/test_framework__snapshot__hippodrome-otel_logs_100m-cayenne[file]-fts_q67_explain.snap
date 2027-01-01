@@ -8,7 +8,7 @@ description: "Query: q67"
 | logical_plan  | Sort: cnt DESC NULLS FIRST, fetch=20                                                                                                                                        |
 |               |   Projection: otel_logs.SeverityText, otel_logs.ScopeName, count(Int64(1)) AS cnt                                                                                           |
 |               |     Aggregate: groupBy=[[otel_logs.SeverityText, otel_logs.ScopeName]], aggr=[[count(Int64(1))]]                                                                            |
-|               |       TableScan: otel_logs projection=[SeverityText, ScopeName]                                                                                                             |
+|               |       TableScan: otel_logs projection=[SeverityText, ScopeName], full_filters=[text_match(otel_logs.Body, Utf8("+(error failed)"))]                                         |
 | physical_plan | SortPreservingMergeExec: [cnt@2 DESC], fetch=20                                                                                                                             |
 |               |   ProjectionExec: expr=[SeverityText@0 as SeverityText, ScopeName@1 as ScopeName, count(Int64(1))@2 as cnt]                                                                 |
 |               |     SortExec: TopK(fetch=20), expr=[count(Int64(1))@2 DESC], preserve_partitioning=[true]                                                                                   |

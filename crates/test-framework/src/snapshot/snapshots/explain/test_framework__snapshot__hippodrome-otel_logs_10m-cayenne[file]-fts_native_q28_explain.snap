@@ -7,7 +7,7 @@ description: "Query: q28"
 +---------------+--------------------------------------------------------------------------------------------------------------+
 | logical_plan  | Projection: count(Int64(1)) AS count(*)                                                                      |
 |               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                          |
-|               |     TableScan: otel_logs projection=[]                                                                       |
+|               |     TableScan: otel_logs projection=[], full_filters=[text_match(otel_logs.Body, Utf8("+error -cache"))]     |
 | physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                         |
 |               |   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]                                                  |
 |               |     CoalescePartitionsExec                                                                                   |

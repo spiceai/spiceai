@@ -32,6 +32,9 @@ limitations under the License.
 //!   TableScan: logs                                      =>     TableScan: logs (TextMatchProvider)
 //! ```
 //!
+//! The call stays in the filters of the new scan, so that the scan does not compare equal to a
+//! scan of the same table with another query or with none.
+//!
 //! `push_down_filter` then pushes the other predicates into the new scan.
 
 use std::sync::{Arc, LazyLock};
@@ -295,7 +298,7 @@ impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
         let (calls, rest): (Vec<&Expr>, Vec<&Expr>) = split_conjunction(&filter.predicate)
             .into_iter()
             .partition(|e| is_text_match(e));
-        let [Expr::ScalarFunction(call)] = calls.as_slice() else {
+        let [Expr::ScalarFunction(function)] = calls.as_slice() else {
             return Ok(None);
         };
         for expr in &rest {
@@ -316,15 +319,24 @@ impl<E: TableProviderExplorer> TextMatchToIndexScan<E> {
             return Ok(None);
         };
 
-        let Some(call) = TextMatchCall::from_function(call) else {
+        let Some(call) = TextMatchCall::from_function(function) else {
             return Ok(None);
         };
+        let column = Column::new(Some(scan.table_name.clone()), call.column.name.clone());
+        let query_filter = Expr::ScalarFunction(ScalarFunction {
+            func: Arc::clone(&function.func),
+            args: std::iter::once(Expr::Column(column))
+                .chain(function.args.iter().skip(1).cloned())
+                .collect(),
+        });
         let Some(provider) = self.text_match_provider(&table, call)? else {
             return Ok(None);
         };
 
         let mut new_scan = scan.clone();
-        new_scan.source = provider_as_source(Arc::new(provider));
+        new_scan.source =
+            provider_as_source(Arc::new(provider.with_query_filter(query_filter.clone())));
+        new_scan.filters.push(query_filter);
         let new_input = input.with_scan(new_scan)?;
 
         let plan = match conjunction(rest.into_iter().cloned()) {
@@ -663,6 +675,34 @@ mod tests {
             .await,
             vec![3]
         );
+    }
+
+    #[tokio::test]
+    async fn scans_with_different_queries_are_not_merged() {
+        let ctx = context().await;
+        for (sql, expected) in [
+            (
+                "SELECT (SELECT count(*) FROM logs) * 10 \
+                 + (SELECT count(*) FROM logs WHERE text_match(body, 'failed'))",
+                vec![52],
+            ),
+            (
+                "SELECT (SELECT count(*) FROM logs WHERE text_match(body, 'failed')) * 10 \
+                 + (SELECT count(*) FROM logs WHERE text_match(body, '+failed +order'))",
+                vec![21],
+            ),
+            (
+                "SELECT l.id FROM logs AS l WHERE text_match(l.body, 'failed') ORDER BY l.id",
+                vec![1, 3],
+            ),
+            (
+                "SELECT id FROM (SELECT * FROM logs WHERE text_match(body, 'failed')) f \
+                 WHERE text_match(body, 'cart')",
+                vec![3],
+            ),
+        ] {
+            assert_eq!(ids(&ctx, sql).await, expected, "{sql}");
+        }
     }
 
     /// The row-by-row fallback answers the calls the rule leaves in place.

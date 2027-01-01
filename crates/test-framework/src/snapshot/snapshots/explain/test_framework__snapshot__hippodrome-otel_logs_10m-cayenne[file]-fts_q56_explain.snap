@@ -7,7 +7,7 @@ description: "Query: q56"
 +---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | Projection: otel_logs.SeverityText, count(Int64(1)) AS cnt                                                                                                  |
 |               |   Aggregate: groupBy=[[otel_logs.SeverityText]], aggr=[[count(Int64(1))]]                                                                                   |
-|               |     TableScan: otel_logs projection=[SeverityText]                                                                                                          |
+|               |     TableScan: otel_logs projection=[SeverityText], full_filters=[text_match(otel_logs.Body, Utf8("+failed +order"))]                                       |
 | physical_plan | ProjectionExec: expr=[SeverityText@0 as SeverityText, count(Int64(1))@1 as cnt]                                                                             |
 |               |   AggregateExec: mode=FinalPartitioned, gby=[SeverityText@0 as SeverityText], aggr=[count(Int64(1))]                                                        |
 |               |     RepartitionExec: partitioning=Hash([SeverityText@0], 32), input_partitions=32                                                                           |

@@ -8,7 +8,7 @@ description: "Query: q62"
 | logical_plan  | Sort: minute ASC NULLS LAST                                                                                                                                                  |
 |               |   Projection: date_trunc(Utf8("minute"),otel_logs.Timestamp) AS minute, count(Int64(1)) AS cnt                                                                               |
 |               |     Aggregate: groupBy=[[date_trunc(Utf8("minute"), otel_logs.Timestamp)]], aggr=[[count(Int64(1))]]                                                                         |
-|               |       TableScan: otel_logs projection=[Timestamp]                                                                                                                            |
+|               |       TableScan: otel_logs projection=[Timestamp], full_filters=[text_match(otel_logs.Body, Utf8("+failed +order"))]                                                         |
 | physical_plan | SortPreservingMergeExec: [minute@0 ASC NULLS LAST]                                                                                                                           |
 |               |   ProjectionExec: expr=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 as minute, count(Int64(1))@1 as cnt]                                                                |
 |               |     SortExec: expr=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 ASC NULLS LAST], preserve_partitioning=[true]                                                           |

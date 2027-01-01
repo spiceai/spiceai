@@ -32,7 +32,8 @@ use datafusion::{
     datasource::TableType,
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::{
-        Expr, LogicalPlanBuilder, TableProviderFilterPushDown, expr_rewriter::unnormalize_cols,
+        Expr, LogicalPlanBuilder, TableProviderFilterPushDown,
+        expr_rewriter::{unnormalize_col, unnormalize_cols},
         utils::conjunction,
     },
     physical_expr::{PhysicalExprRef, expressions::Column as PhysicalColumn},
@@ -130,6 +131,8 @@ pub trait TextMatchBackend: Debug + Send + Sync {
 pub struct TextMatchProvider {
     backend: Arc<dyn TextMatchBackend>,
     query: TextMatchQuery,
+    /// The filter of the table scan that stands for `query`.
+    query_filter: Option<Expr>,
 }
 
 impl TextMatchProvider {
@@ -139,7 +142,19 @@ impl TextMatchProvider {
         query: TextMatchQuery,
     ) -> DataFusionResult<Self> {
         backend.validate_query(&query)?;
-        Ok(Self { backend, query })
+        Ok(Self {
+            backend,
+            query,
+            query_filter: None,
+        })
+    }
+
+    /// Names the filter that stands for the query in the filters of the table scan. `DataFusion`
+    /// compares scans by their filters, not by their providers.
+    #[must_use]
+    pub fn with_query_filter(mut self, filter: Expr) -> Self {
+        self.query_filter = Some(unnormalize_col(filter));
+        self
     }
 
     #[must_use]
@@ -177,13 +192,18 @@ impl TableProvider for TextMatchProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let filters: Vec<Expr> = filters
+            .iter()
+            .filter(|filter| self.query_filter.as_ref() != Some(*filter))
+            .cloned()
+            .collect();
         self.backend
             .scan(
                 state,
                 TextMatchScan {
                     query: &self.query,
                     projection,
-                    filters,
+                    filters: &filters,
                     limit,
                 },
             )
