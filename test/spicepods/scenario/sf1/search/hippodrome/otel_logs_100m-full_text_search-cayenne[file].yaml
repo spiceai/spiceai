@@ -17,6 +17,9 @@ name: hippodrome-otel_logs_100m-cayenne[file]-fts
 # `S3_*` secrets name (locally, `testoperator object-store`).
 # `scripts/searchbench_slice_otel_logs.py --rows 100000000` writes it.
 runtime:
+  # 16 cores, the same as a 16 vCPU host, on any runner type.
+  cpu:
+    cores: "16"
   caching:
     sql_results:
       enabled: false

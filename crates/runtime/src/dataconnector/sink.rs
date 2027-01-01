@@ -143,13 +143,10 @@ pub(crate) async fn loaded_checkpoint_schema(dataset: &Dataset) -> Option<Schema
 /// engine keeps the wait-for-first-write behavior.
 pub(crate) fn registers_from_acceleration(
     acceleration: Option<&Acceleration>,
-    source: &dyn DataConnector,
+    source: &SinkConnector,
 ) -> bool {
     acceleration.is_some_and(|settings| settings.engine == Engine::Cayenne)
-        && source
-            .as_any()
-            .downcast_ref::<SinkConnector>()
-            .is_some_and(SinkConnector::has_known_schema)
+        && source.has_known_schema()
 }
 
 /// What the connector a dataset of `spec` loads with stores ([`SinkConnector::stores`]): the
