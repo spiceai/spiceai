@@ -501,6 +501,35 @@ async fn position_compaction_declines_after_a_write_that_ended_unpublished() {
     assert_eq!(table.rows().await, rows, "compacted");
 }
 
+/// Closing the table's maintenance ends the wait of position compaction for a staged
+/// write, so a reload does not wait for that write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_maintenance_ends_the_wait_of_position_compaction() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let catalog = catalog_in(&dir).await;
+    let mode = DeletionMode::Position;
+    let table = Table::empty("file_delete_position_closed", &dir, &catalog, mode).await;
+    let _held = table.provider.hold_post_write_maintenance();
+    for rows in [&[(3, 0), (5, 0)][..], &[(3, 1), (5, 1)], &[(1, 0)]] {
+        table.write(rows).await;
+    }
+    let staged = table.stage_replacement().await;
+    let provider = Arc::clone(&table.provider);
+    let pass =
+        tokio::spawn(async move { provider.rewrite_current_snapshot_for_compaction().await });
+    let deadline = Instant::now() + TIMEOUT;
+    while !table.provider.append_admission_held_exclusively() {
+        assert!(!pass.is_finished() && Instant::now() < deadline, "no wait");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    table.provider.maintenance_close.send_replace(true);
+    let pass = tokio::time::timeout(TIMEOUT, pass).await;
+    let pass = pass.expect("the wait ends").expect("the pass runs");
+    assert!(!pass.expect("the pass declines"));
+    staged.finish().await.expect("the write publishes");
+    assert_eq!(table.rows().await, [(1, 1), (2, 1), (3, 1), (5, 1)]);
+}
+
 /// Key 7 is current in the main snapshot, and an expired version in the only
 /// protected snapshot replaces it. Retention that removes the expired version does not
 /// bring the replaced one back, with or without a write staged meanwhile.

@@ -49489,12 +49489,14 @@ impl CayenneTableProvider {
     /// write's delete names a row of a file the rewrite replaces, or an inline
     /// row it moves to a file, and would not reach the row's new copy.
     ///
-    /// `None` when those writes did not publish within the drain timeout, or one
-    /// ended unpublished: the pass must decline.
+    /// `None` when those writes did not publish within the drain timeout, one ended
+    /// unpublished, or maintenance closes meanwhile: the pass must decline.
     async fn hold_writers_for_position_rewrite(&self) -> Option<PositionRewriteGuards> {
         let write = if self.upsert_bloom_eligible() {
+            let mut closed = self.maintenance_close.subscribe();
             tokio::select! {
                 biased;
+                _ = closed.wait_for(|closed| *closed) => return None,
                 () = self.staged_inline_tombstone_abandoned() => return None,
                 write = self.lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT) => write?,
             }
