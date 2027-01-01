@@ -1217,6 +1217,8 @@ struct BootstrapOwnerState {
     revoked: bool,
     /// The accelerator was initialized for this owner, whatever became of it since.
     initialized: bool,
+    /// The connector built before the initialization, for the load that follows it.
+    connector: Option<Arc<dyn DataConnector>>,
 }
 
 impl BootstrapOwner {
@@ -1224,6 +1226,7 @@ impl BootstrapOwner {
         let mut state = self.state.lock();
         state.revoked = true;
         state.generation.take();
+        state.connector.take();
     }
 }
 
@@ -1257,6 +1260,23 @@ impl AcceleratorBootstrap {
         self.owner
             .as_ref()
             .is_some_and(|owner| owner.state.lock().revoked)
+    }
+
+    /// Keeps `connector` for the load this bootstrap is for.
+    pub(crate) fn keep_connector(&self, connector: Arc<dyn DataConnector>) {
+        if let Some(owner) = &self.owner {
+            let mut state = owner.state.lock();
+            if !state.revoked {
+                state.connector = Some(connector);
+            }
+        }
+    }
+
+    /// Takes the connector of [`Self::keep_connector`], which only one load uses.
+    pub(crate) fn take_connector(&self) -> Option<Arc<dyn DataConnector>> {
+        self.owner
+            .as_ref()
+            .and_then(|owner| owner.state.lock().connector.take())
     }
 
     pub(crate) fn was_initialized(&self) -> bool {

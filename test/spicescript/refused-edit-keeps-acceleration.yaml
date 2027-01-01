@@ -50,8 +50,10 @@ steps:
         edited: { from: 'unknownconnector:a' }
   - assert-log: { contains: "Unknown data connector 'unknownconnector'" }
     eventually: 15s
-  - assert-status: { dataset: edited, status: Error }
+  - assert-status: { dataset: edited, status: Error, message-contains: "Unknown data connector 'unknownconnector'" }
     eventually: 15s
+  - http: { path: '/v1/datasets?status=true' }
+    expect: { status: 200, body-lacks: ['Not served'] }
   - assert-files: { unchanged-since: loaded }
   - query: SELECT id, v FROM edited ORDER BY id
     expect: { rows: [['1', a1], ['2', a2]] }
