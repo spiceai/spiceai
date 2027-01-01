@@ -579,10 +579,11 @@ async fn retention_leaves_no_snapshot_in_a_table_without_files() {
     assert_eq!(table.rows().await, [] as [(i64, i64); 0]);
 }
 
-/// Retention that cannot register the empty snapshot still removes the expired files
-/// of the main snapshot, which frees space on a full volume, and nothing else.
+/// When the empty snapshot cannot be registered, a client's delete removes nothing.
+/// Scheduled retention removes the expired files of the main snapshot, which frees
+/// space on a full volume, and reports the error once it has nothing else to remove.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retention_removes_the_main_files_when_it_cannot_register_the_empty_snapshot() {
+async fn a_failed_registration_of_the_empty_snapshot_removes_no_protected_file() {
     let dir = tempfile::tempdir().expect("temp dir");
     let catalog = catalog_in(&dir).await;
     let table = Table::empty("file_delete_fails", &dir, &catalog, DeletionMode::Key).await;
@@ -600,14 +601,15 @@ async fn retention_removes_the_main_files_when_it_cannot_register_the_empty_snap
              BEGIN SELECT RAISE(ABORT, 'refused here'); END",
         )
         .expect("refuse new snapshots");
-    let error = ended(table.start_delete(true)).await;
-    error.expect_err("the delete fails");
+    let refused = ended(table.start_delete(false)).await;
+    refused.expect_err("the client's delete fails");
+    assert_eq!(table.rows().await, rows, "it removed nothing");
+    assert_eq!(ended(table.start_delete(true)).await, Ok(1), "key 9");
     let rows = [(3, EXPIRED), (7, EXPIRED), (8, 0)];
-    assert_eq!(
-        table.rows().await,
-        rows,
-        "the failed delete removed key 9's file, and brought no row back"
-    );
+    assert_eq!(table.rows().await, rows, "no replaced row came back");
+    let refused = ended(table.start_delete(true)).await;
+    refused.expect_err("nothing else can be removed");
+    assert_eq!(table.rows().await, rows);
     metastore
         .execute_batch("DROP TRIGGER refuse")
         .expect("accept new snapshots");

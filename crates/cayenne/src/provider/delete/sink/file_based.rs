@@ -59,6 +59,9 @@ pub(crate) struct FileBasedDeletionResult {
     /// IDs of protected snapshots that were fully emptied
     /// (all files expired and deleted).
     pub emptied_snapshot_ids: Vec<String>,
+    /// Snapshot directory URLs where files were actually deleted.
+    /// Used for targeted list-files cache invalidation.
+    pub invalidated_snapshot_urls: Vec<String>,
 }
 
 /// Result of scanning a single listing table for retention-eligible files.
@@ -255,7 +258,6 @@ impl FileBasedDeletionSink {
     /// Returns the total number of deleted rows.
     async fn delete_eligible_files(
         &self,
-        listing_table: &ListingTable,
         eligible_files: &[(ObjectMeta, Option<usize>)],
         object_store: &dyn ObjectStore,
         source: &str,
@@ -283,6 +285,7 @@ impl FileBasedDeletionSink {
                 });
                 break;
             };
+            // Delete the file from the object store. This does not invalidate the listing table cache; cache invalidation is handled separately.
             crate::provider::finish_when_dropped::commit_may_start();
             match object_store.delete(&meta.location).await {
                 Ok(()) => {
@@ -322,11 +325,6 @@ impl FileBasedDeletionSink {
                     break;
                 }
             }
-        }
-
-        // Scans must not list the removed files, also when a later step fails.
-        if let Some(url) = listing_table.table_paths().first() {
-            CayenneTableProvider::invalidate_list_files_cache(&self.runtime_env, url.as_str());
         }
 
         // Exact paths are invalidated only after DeleteObject confirms that the
@@ -440,6 +438,7 @@ impl FileBasedDeletionSink {
             .get_store(object_store_url.as_ref())?;
 
         let mut total_deleted_rows: u64 = 0;
+        let mut invalidated_snapshot_urls = Vec::new();
 
         // 1. Discover eligible files in the main listing table and in the protected
         // snapshot tables. Resolve listings here, inside `write_lock`, so a snapshot
@@ -465,23 +464,37 @@ impl FileBasedDeletionSink {
             }
             protected_scans.push((snapshot_table, scan));
         }
+        if main_keeps_files
+            && let Err(error) = self
+                .replace_last_protected_snapshot(&emptied_snapshot_ids)
+                .await
+        {
+            if !matches!(self.source, DeletionRequestSource::TimeRetention)
+                || main_scan.files.is_empty()
+            {
+                return Err(error);
+            }
+            // The main snapshot's files need no empty snapshot, and removing them frees
+            // space on a full volume. The next pass retries the rest, or reports the error.
+            tracing::debug!(
+                table = %self.table_name,
+                %error,
+                "Retention: kept the protected snapshots, because the empty snapshot could not be registered"
+            );
+            emptied_snapshot_ids.clear();
+            protected_scans.clear();
+        }
 
-        // 2. Delete them. The main snapshot's go first: they need no empty snapshot, and
-        // removing them frees space when a full volume refuses to register one.
+        // 2. Delete them.
         if !main_scan.files.is_empty() {
             let rows = self
-                .delete_eligible_files(
-                    &listing_table,
-                    &main_scan.files,
-                    object_store.as_ref(),
-                    "main",
-                )
+                .delete_eligible_files(&main_scan.files, object_store.as_ref(), "main")
                 .await?;
             total_deleted_rows = total_deleted_rows.saturating_add(rows);
-        }
-        if main_keeps_files {
-            self.replace_last_protected_snapshot(&emptied_snapshot_ids)
-                .await?;
+
+            if let Some(url) = listing_table.table_paths().first() {
+                invalidated_snapshot_urls.push(url.as_str().to_string());
+            }
         }
         for (idx, (snapshot_table, scan)) in protected_scans.iter().enumerate() {
             if scan.files.is_empty() {
@@ -489,9 +502,13 @@ impl FileBasedDeletionSink {
             }
             let source = format!("snapshot[{idx}]");
             let rows = self
-                .delete_eligible_files(snapshot_table, &scan.files, object_store.as_ref(), &source)
+                .delete_eligible_files(&scan.files, object_store.as_ref(), &source)
                 .await?;
             total_deleted_rows = total_deleted_rows.saturating_add(rows);
+
+            if let Some(url) = snapshot_table.table_paths().first() {
+                invalidated_snapshot_urls.push(url.as_str().to_string());
+            }
         }
 
         if total_deleted_rows == 0 {
@@ -504,6 +521,7 @@ impl FileBasedDeletionSink {
         Ok(FileBasedDeletionResult {
             total_deleted_rows,
             emptied_snapshot_ids,
+            invalidated_snapshot_urls,
         })
     }
 }
@@ -542,6 +560,12 @@ impl DeletionSink for FileBasedDeletionSink {
         let result = self.delete_from_internal().await?;
         if result.total_deleted_rows == 0 {
             self.provider.left_keys().take_back(unknown);
+        }
+
+        // Invalidate the list-files cache for snapshot directories where
+        // files were deleted, so the next scan sees the updated listing.
+        for url in &result.invalidated_snapshot_urls {
+            CayenneTableProvider::invalidate_list_files_cache(&self.runtime_env, url);
         }
 
         // Clean up emptied protected snapshots: catalog, in-memory map, and directory.
