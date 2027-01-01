@@ -99,6 +99,14 @@ fn calculate_physical_field_type(
 ) -> DFResult<DataType> {
     // Check if the logical type is one that doesn't roundtrip through DType
     Ok(match logical_type {
+        // The adapter must see the stored width to cast it to variable-length binary in Arrow.
+        DataType::Binary | DataType::LargeBinary if matches!(dtype, DType::FixedSizeBinary(..)) => {
+            arrow_session
+                .to_arrow_field("", dtype)
+                .map_err(|e| exec_datafusion_err!("Failed to convert dtype to arrow: {e}"))?
+                .data_type()
+                .clone()
+        }
         // Non-view string/binary types become view types after roundtrip
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
             if dtype.is_binary() || dtype.is_utf8() {
@@ -112,6 +120,13 @@ fn calculate_physical_field_type(
 
         // Dictionary types lose their encoding when converted to DType, and RunEndEncoded loses its encoding.
         DataType::Dictionary(..) | DataType::RunEndEncoded(..) => logical_type.clone(),
+
+        // Variant exports a struct, but has no Vortex struct fields to reconcile.
+        DataType::Struct(_) if dtype.is_variant() => arrow_session
+            .to_arrow_field("", dtype)
+            .map_err(|e| exec_datafusion_err!("Failed to convert dtype to arrow: {e}"))?
+            .data_type()
+            .clone(),
 
         // For struct types, recursively check each field
         DataType::Struct(logical_fields) => {
@@ -291,13 +306,49 @@ fn calculate_physical_field_type(
 mod tests {
     use std::sync::Arc;
 
+    use crate::convert::CONVERSION_SESSION;
     use arrow_schema::Fields;
-    use vortex::arrow::ArrowSession;
+    use vortex::arrow::ArrowSessionExt;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
     use vortex::dtype::StructFields;
 
     use super::*;
+
+    #[test]
+    fn fixed_binary_keeps_its_width_for_arrow_casts() -> anyhow::Result<()> {
+        let arrow = CONVERSION_SESSION.arrow();
+        let physical = Schema::new(vec![Field::new_struct(
+            "Payload",
+            vec![Field::new("Hash", DataType::FixedSizeBinary(4), true)],
+            false,
+        )]);
+        let logical = Schema::new(vec![Field::new_struct(
+            "Payload",
+            vec![Field::new("Hash", DataType::Binary, true)],
+            false,
+        )]);
+        let dtype = arrow.from_arrow_schema(&physical)?;
+        assert_eq!(
+            calculate_physical_schema(&dtype, &logical, &arrow)?,
+            physical
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn variant_uses_arrow_storage_type() -> anyhow::Result<()> {
+        let arrow = CONVERSION_SESSION.arrow();
+        let variant = DType::Variant(Nullability::Nullable);
+        let schema = Schema::new(vec![arrow.to_arrow_field("Payload", &variant)?]);
+        assert!(matches!(schema.field(0).data_type(), DataType::Struct(_)));
+        let dtype = DType::Struct(
+            StructFields::from_iter([("Payload", variant)]),
+            Nullability::NonNullable,
+        );
+        assert_eq!(calculate_physical_schema(&dtype, &schema, &arrow)?, schema);
+        Ok(())
+    }
 
     #[test]
     fn test_dict_conversion() {
@@ -316,7 +367,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("dictionary physical schema should be calculated");
 
         // Should preserve the dictionary type from the logical schema
@@ -363,7 +414,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("map physical schema should be calculated");
 
         assert_eq!(physical_schema.field(0).data_type(), &map_type);
@@ -403,7 +454,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("map physical schema should be calculated");
 
         assert_eq!(physical_schema.field(0).data_type(), &map_type);
@@ -431,8 +482,9 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let physical = calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
-            .expect("schema should reconcile by name");
+        let physical =
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
+                .expect("schema should reconcile by name");
 
         // Output follows the DType field order; types come from the matching
         // reference fields.
@@ -459,8 +511,9 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let physical = calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
-            .expect("duplicate-name reconciliation should pick the first match");
+        let physical =
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
+                .expect("duplicate-name reconciliation should pick the first match");
 
         assert_eq!(physical.field(0).data_type(), &DataType::Utf8);
     }
@@ -487,7 +540,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("utf8/binary physical schema should be calculated");
 
         assert_eq!(physical_schema.field(0).data_type(), &DataType::Utf8);
@@ -508,7 +561,8 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let result = calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default());
+        let result =
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow());
         assert!(
             result
                 .expect_err("incompatible dtype should fail schema calculation")
@@ -528,7 +582,8 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let result = calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default());
+        let result =
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow());
         assert!(
             result
                 .expect_err("incompatible dtype should fail schema calculation")
@@ -575,7 +630,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("nested struct physical schema should be calculated");
 
         // Check outer structure
@@ -618,7 +673,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("list-with-dict physical schema should be calculated");
 
         if let DataType::List(elem_field) = physical_schema.field(0).data_type() {
@@ -638,7 +693,8 @@ mod tests {
 
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
 
-        let result = calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default());
+        let result =
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow());
         assert!(result.is_err());
         assert!(
             result
@@ -679,7 +735,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("metadata-preserving physical schema should be calculated");
 
         assert_eq!(physical_schema.metadata(), &schema_metadata);
@@ -712,7 +768,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("nested-list element-metadata physical schema should be calculated");
 
         if let DataType::List(elem_field) = physical_schema.field(0).data_type() {
@@ -750,7 +806,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("control-byte column names should reconcile");
 
         let names: Vec<&str> = physical_schema
@@ -801,7 +857,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("control-byte struct field names should reconcile");
 
         let DataType::Struct(labels) = physical_schema.field(0).data_type() else {
@@ -831,7 +887,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("unmatched control-byte column names should not be escaped");
 
         let names: Vec<&str> = physical_schema
@@ -869,7 +925,7 @@ mod tests {
         );
 
         let physical_schema =
-            calculate_physical_schema(&dtype, &logical_schema, &ArrowSession::default())
+            calculate_physical_schema(&dtype, &logical_schema, &CONVERSION_SESSION.arrow())
                 .expect("unmatched nested control-byte names should not be escaped");
 
         let DataType::Struct(labels) = physical_schema.field(0).data_type() else {

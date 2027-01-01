@@ -18,11 +18,11 @@ spicepod:
   datasets:
     - from: postgres:public.a
       name: a
-      params: ${sources.src.params}
+      params: { $merge: '${sources.src.params}', pg_replication_status_interval: 2m }
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id, on_conflict: { id: upsert } }
     - from: postgres:public.b
       name: b
-      params: ${sources.src.params}
+      params: { $merge: '${sources.src.params}', pg_replication_status_interval: 2m }
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id, on_conflict: { id: upsert } }
 defaults:
   cluster-partition-by: { '*': id }
@@ -105,13 +105,15 @@ steps:
   # Restarts with the source idle: a dataset whose stream has caught up is
   # ready in seconds, without waiting for unrelated writes on the server to
   # move its WAL (#15038).
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
-  - restart: { ready-timeout: 10s }
+  # Nor does it wait for the next keepalive due, which is after the limit here
+  # (`pg_replication_status_interval`).
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }
+  - restart: { ready-timeout: 20s }

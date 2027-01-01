@@ -53,7 +53,7 @@ static CAYENNE_CREATION_REWRITE_RULES: TypeRewriteRules = &[&Float16ToFloat32];
 pub static CAYENNE_TYPE_REWRITE_RULES: TypeRewriteRules =
     &[&Float16ToFloat32, &TimestampToMicrosecond];
 
-/// The Arrow types Vortex has no array encoding for.
+/// The Arrow types Cayenne accepts for Vortex storage.
 ///
 /// Deliberately a frozen list rather than a question put to Vortex during the walk. Probing
 /// per node would track Vortex exactly and, done bottom-up, would still attribute a failure
@@ -266,10 +266,9 @@ fn handle_unsupported_type(
 /// represents second, millisecond, microsecond and nanosecond timestamps, so a
 /// table stores the precision its source reports.
 ///
-/// Types Vortex has no encoding for (`Interval`, `Duration`, `FixedSizeBinary`,
-/// `Union`), and `RunEndEncoded`, which Cayenne does not accept yet, are handled
-/// according to `unsupported_type_action`
-/// at the top level. Nested unsupported types error unless the action is `warn`,
+/// Cayenne applies `unsupported_type_action` to top-level `Interval`, `Duration`,
+/// `FixedSizeBinary`, `Union` and `RunEndEncoded` columns.
+/// Nested unsupported types error unless the action is `warn`,
 /// because schema-only string conversion or field removal would not preserve
 /// nested data correctly.
 ///
@@ -324,7 +323,7 @@ mod tests {
     use datafusion_table_providers::UnsupportedTypeAction;
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
-    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
     use vortex_session::VortexSession;
 
     use super::{
@@ -485,9 +484,8 @@ mod tests {
         families
     }
 
-    /// Ask Vortex, for one representative of every Arrow type family, whether it can
-    /// actually store a column of that type, and require the answer to match
-    /// [`is_vortex_supported_type`] exactly.
+    /// Check Cayenne's supported types against Vortex's Arrow conversions,
+    /// accounting for types Cayenne refuses by policy.
     ///
     /// The probe is the pair of conversions a write and a read go through - import the Arrow
     /// array into Vortex, then execute it back to the same Arrow type - run on an empty
@@ -511,14 +509,18 @@ mod tests {
         let mut disagreements = Vec::new();
         for data_type in arrow_type_families() {
             let claimed = is_vortex_supported_type(&data_type);
-            let refused_by_policy = matches!(data_type, DataType::RunEndEncoded(..));
+            // Arrow conversion alone does not guarantee a type is writable in the default edition.
+            let refused_by_policy = matches!(
+                data_type,
+                DataType::RunEndEncoded(..) | DataType::Duration(_) | DataType::FixedSizeBinary(_)
+            );
             match (claimed, vortex_can_encode(&session, &data_type)) {
+                (true, _) if refused_by_policy => {
+                    disagreements.push(format!("{data_type} must be refused by Cayenne"));
+                }
                 (true, Err(why)) => disagreements.push(format!(
                     "{data_type} is listed as supported but Vortex cannot encode it: {why}"
                 )),
-                // Vortex stores run-end encoded columns, but accepting them widens what a
-                // Cayenne table can be created with, so it stays refused until that is a
-                // reviewed product change.
                 (false, Ok(())) if refused_by_policy => {}
                 (false, Ok(())) => disagreements.push(format!(
                     "{data_type} is listed as unsupported but Vortex encodes it, so Cayenne \
@@ -546,10 +548,8 @@ mod tests {
             .arrow()
             .from_arrow_array(empty, true)
             .map_err(|e| format!("writing it fails: {e}"))?;
-        session
-            .arrow()
+        array
             .execute_arrow(
-                array,
                 Some(&Field::new("probe", data_type.clone(), true)),
                 &mut session.create_execution_ctx(),
             )
@@ -643,27 +643,25 @@ mod tests {
 
     #[test]
     fn unsupported_type_errors_when_action_is_error() {
-        let schema = Schema::new(vec![Field::new(
-            "d",
-            DataType::Duration(TimeUnit::Second),
-            false,
-        )]);
-        let err = transform_schema_for_vortex(&schema, UnsupportedTypeAction::Error)
-            .expect_err("Duration should be unsupported");
-        // The message a user sees names the column and its type, and the setting that
-        // converts it instead.
-        assert!(
-            matches!(
-                &err,
-                datafusion::error::DataFusionError::Execution(message) if message
-                    == "Unsupported data type(s) in schema: 'd' (type: Duration(Second)). By \
-                        default, unsupported types cause an error. To convert top-level \
-                        unsupported columns to strings, set 'unsupported_type_action: string'; \
-                        nested unsupported types must be removed or rewritten to preserve data \
-                        correctness."
-            ),
-            "{err:?}"
-        );
+        for (data_type, name) in [
+            (DataType::Duration(TimeUnit::Second), "Duration(Second)"),
+            (DataType::FixedSizeBinary(4), "FixedSizeBinary(4)"),
+        ] {
+            let schema = Schema::new(vec![Field::new("d", data_type, false)]);
+            let err = transform_schema_for_vortex(&schema, UnsupportedTypeAction::Error)
+                .expect_err("Cayenne must refuse this column");
+            let expected = format!(
+                "Unsupported data type(s) in schema: 'd' (type: {name}). By \
+                 default, unsupported types cause an error. To convert top-level \
+                 unsupported columns to strings, set 'unsupported_type_action: string'; \
+                 nested unsupported types must be removed or rewritten to preserve data \
+                 correctness."
+            );
+            assert!(
+                matches!(&err, datafusion::error::DataFusionError::Execution(message) if message == &expected),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

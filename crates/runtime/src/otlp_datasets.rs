@@ -53,6 +53,7 @@ use crate::opentelemetry_logs::{LOGS_STORE_SCHEMA, LOGS_TIME_COLUMN};
 use crate::opentelemetry_profiles::{PROFILES_STORE_SCHEMA, PROFILES_TIME_COLUMN};
 use crate::opentelemetry_store::{METRICS_STORE_SCHEMA, OTLP_METRICS_PARAM};
 use crate::opentelemetry_traces::{TRACES_STORE_SCHEMA, TRACES_TIME_COLUMN};
+use crate::staged_ingest::AppendFailure;
 
 /// The `otlp` connector's name, as in `from: otlp:<signal>`.
 pub use runtime_acceleration::acceleration::OTLP_CONNECTOR;
@@ -683,6 +684,19 @@ pub fn load_failed_message(signal: OtlpSignal, table: &TableReference) -> String
     )
 }
 
+/// Retryable refusal while a dataset still owes replay of acknowledged exports.
+#[must_use]
+pub(crate) fn recovery_pending_export_message(
+    signal: OtlpSignal,
+    table: &TableReference,
+) -> String {
+    format!(
+        "The OpenTelemetry {} export was not stored in dataset '{}': its acknowledged ingest log has not been recovered. Retry after recovery; the dataset status names the cause. See: {OTLP_DOCS}",
+        signal.name(),
+        table.to_quoted_string()
+    )
+}
+
 /// W5, for a signal dataset that failed to load, which holds its signal's exports back.
 #[must_use]
 pub fn refused_while_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
@@ -742,12 +756,23 @@ pub(crate) async fn loaded_targets(
     targets: Vec<StoreTarget>,
     once_tracer: &OnceTracer,
 ) -> Result<Vec<StoreTarget>, String> {
+    // Registration may temporarily remove a table after an ingest-log open
+    // fails. Routing runs before `store_export`, but the recovery barrier
+    // still holds until this table's acknowledged log has been replayed.
+    let recovery_pending = |table: &TableReference| {
+        runtime
+            .and_then(Weak::upgrade)
+            .is_some_and(|runtime| runtime.status().dataset_recovery_pending(table))
+    };
     match readiness(
         targets,
         |table| engine.is_writable(table),
         |table| load_failed(runtime, table),
     ) {
         Readiness::Ready(targets) => with_table_columns(engine, signal, targets).await,
+        Readiness::NotLoaded { table, .. } if recovery_pending(&table) => {
+            Err(recovery_pending_export_message(signal, &table))
+        }
         Readiness::NotLoaded {
             table,
             failed: false,
@@ -1271,15 +1296,24 @@ impl SignalStore {
         // takes instead of doing that work while every append queued behind it waits. Only a
         // direct write takes a prepared payload, matched by its batches' buffers, so each set
         // of columns is prepared once.
-        if let Some(engine) = df.as_ref().and_then(|df| df.accelerator_engine.as_ref()) {
+        if let Some(df) = df.as_ref()
+            && let Some(engine) = df.accelerator_engine.as_ref()
+        {
             let mut prepared: Vec<&Option<Vec<usize>>> = Vec::new();
             for (target, projected, stages) in &writes {
-                if !stages && !prepared.contains(&&target.projection) {
+                if !stages
+                    && !prepared.contains(&&target.projection)
+                    && crate::staged_ingest::writes_here(
+                        df,
+                        &crate::otlp_staging::staged_name(&target.table),
+                    )
+                {
                     engine.prepare_append(projected);
                     prepared.push(&target.projection);
                 }
             }
         }
+        let writer_deadline = tokio::time::Instant::now() + crate::staged_ingest::WRITER_WAIT;
         for (target, projected, stages) in writes {
             let table = &target.table;
             if stages && let Some(df) = df.as_ref() {
@@ -1294,7 +1328,7 @@ impl SignalStore {
                 .await
                 {
                     tracing::warn!(
-                        "Failed to store OpenTelemetry {name} in dataset '{}' through a staged batch, so the export was refused and the exporter will retry it. Cause: {}",
+                        "Failed to store OpenTelemetry {name} in dataset '{}' through a staged batch, so the exporter received an error and may retry it. Cause: {}",
                         table.to_quoted_string(),
                         status.message()
                     );
@@ -1312,50 +1346,46 @@ impl SignalStore {
             // one that stores another since the export was routed refuses the write, and the
             // retry is routed by what the dataset stores now.
             let written = match df.as_ref() {
-                Some(df) => df
-                    .write_data_storing(
+                Some(df) => {
+                    crate::staged_ingest::append(
+                        df,
                         table,
-                        runtime_query_engine::query_engine::DataUpdate {
-                            schema: target.schema(),
-                            data: projected,
-                            update_type: UpdateType::Append,
-                        },
+                        target.schema(),
+                        projected,
                         self.signal,
+                        writer_deadline,
                     )
                     .await
-                    .map_err(|e| {
-                        let refusal =
-                            crate::datafusion::scheduler_refusal_reason(&e).map(str::to_string);
-                        (e.to_string(), refusal)
-                    }),
+                }
                 None => self
                     .datafusion
                     .write_data(table, target.schema(), projected, UpdateType::Append)
                     .await
-                    .map_err(|e| {
-                        let refusal =
-                            crate::datafusion::scheduler_write_refusal(&e).map(str::to_string);
-                        (e.to_string(), refusal)
-                    }),
+                    .map_err(AppendFailure::from),
             };
-            if let Err((e, refusal)) = written {
+            if let Err(failure) = written {
                 let dataset = table.to_quoted_string();
-                // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
-                if let Some(reason) = refusal {
-                    warn_once!(
-                        self.once_tracer,
-                        "{}",
-                        format!(
-                            "OpenTelemetry {name} dataset '{dataset}' cannot store exports: {reason}"
-                        )
-                    );
-                    return Err(Status::unimplemented(format!(
-                        "The OpenTelemetry {name} dataset '{dataset}' cannot store this export: {reason}"
-                    )));
+                match failure {
+                    // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
+                    AppendFailure::Unsupported(reason) => {
+                        warn_once!(
+                            self.once_tracer,
+                            "{}",
+                            format!(
+                                "OpenTelemetry {name} dataset '{dataset}' cannot store exports: {reason}"
+                            )
+                        );
+                        return Err(Status::unimplemented(format!(
+                            "The OpenTelemetry {name} dataset '{dataset}' cannot store this export: {reason}"
+                        )));
+                    }
+                    AppendFailure::Here(cause) => tracing::warn!(
+                        "Failed to write OpenTelemetry {name} to dataset '{dataset}', so the export was refused and the exporter will retry it. Cause: {cause}"
+                    ),
+                    AppendFailure::Elsewhere(cause) => tracing::warn!(
+                        "Failed to store OpenTelemetry {name} in dataset '{dataset}' through the instance that writes it, so the export was refused and the exporter will retry it. Cause: {cause}"
+                    ),
                 }
-                tracing::warn!(
-                    "Failed to write OpenTelemetry {name} to dataset '{dataset}', so the export was refused and the exporter will retry it. Cause: {e}"
-                );
                 return Err(Status::unavailable(format!(
                     "Failed to write to the OpenTelemetry {name} dataset '{dataset}'; retry the export"
                 )));

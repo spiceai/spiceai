@@ -20,6 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use http::{HeaderMap, HeaderValue};
+use runtime_datafusion::error::is_ingest_log_unreadable;
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 use runtime_search::error::Error as VectorSearchError;
 use runtime_search::request::{SearchRequest, SearchRequestHTTPJson};
@@ -46,6 +47,20 @@ fn bad_request(message: impl std::fmt::Display) -> Response {
         Json(serde_json::json!({"error": message.to_string()})),
     )
         .into_response()
+}
+
+fn search_has_unreadable_ingest_log(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if cause
+            .downcast_ref::<datafusion::error::DataFusionError>()
+            .is_some_and(is_ingest_log_unreadable)
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
 }
 
 /// Validates basic `/v1/search` request parameters, returning an error message
@@ -142,7 +157,8 @@ fn validate_request(payload: &SearchRequestHTTPJson) -> Option<&'static str> {
                     "error": "Unexpected internal server error occurred"
                 })
             ))
-        )
+        ),
+        (status = 503, description = "An acknowledged ingest log record is unreadable")
     )
 ))]
 pub(crate) async fn post(
@@ -236,12 +252,13 @@ pub(crate) async fn post(
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         },
         Err(e) => {
-            let error_type = match e {
+            let error_type = match &e {
+                _ if search_has_unreadable_ingest_log(&e) => StatusCode::SERVICE_UNAVAILABLE,
                 VectorSearchError::NoTablesWithSearchFound {}
                 | VectorSearchError::CannotVectorSearchDataset { .. }
                 | VectorSearchError::CannotSearchDataset { .. } => StatusCode::BAD_REQUEST,
                 VectorSearchError::NotCached {} => StatusCode::GATEWAY_TIMEOUT,
-                VectorSearchError::SearchPipelineError { ref source } if source.is_user_error() => {
+                VectorSearchError::SearchPipelineError { source } if source.is_user_error() => {
                     StatusCode::BAD_REQUEST
                 }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,

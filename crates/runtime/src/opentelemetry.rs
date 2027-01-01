@@ -66,6 +66,7 @@ use crate::opentelemetry_store::{
     MAX_STORE_BATCH_ROWS, MAX_STORE_BATCH_STRING_BYTES, MAX_STORE_EXPORT_STRING_BYTES, StoreExport,
 };
 use crate::otlp_datasets::{OtlpSignal, StoreTarget};
+use crate::staged_ingest::AppendFailure;
 use runtime_query_engine::query_engine::{QueryEngine, UpdateType};
 use util::tracers::OnceTracer;
 use util::warn_once;
@@ -80,8 +81,9 @@ pub enum Error {
     #[snafu(display(
         "Failed to ingest OpenTelemetry metric {metric}: metric type {data_type} is not supported. \
         Supported metric types are Gauge, Sum and Histogram; its data points were rejected. \
-        A metrics store dataset (`otlp_metrics: all`) stores every metric type. \
-        See: https://spiceai.org/docs/features/observability"
+        To store every metric type, add a dataset with `from: otlp:metrics`, \
+        `access: read_write` and Cayenne acceleration. \
+        See: https://spiceai.org/docs/features/data-ingestion#metrics-store"
     ))]
     UnsupportedMetricDataType {
         metric: String,
@@ -91,7 +93,7 @@ pub enum Error {
     #[snafu(display(
         "Failed to ingest OpenTelemetry metric {metric}: its table has more than one column named \
         {columns}, so no export can be written to it. Drop and recreate the dataset for {metric} \
-        to resume ingesting this metric. See: https://spiceai.org/docs/features/observability"
+        to resume ingesting this metric. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"
     ))]
     MetricTableHasDuplicateColumns { metric: String, columns: String },
 
@@ -414,6 +416,7 @@ impl Service {
             .as_ref()
             .and_then(Weak::upgrade)
             .map(|runtime| runtime.datafusion());
+        let writer_deadline = tokio::time::Instant::now() + crate::staged_ingest::WRITER_WAIT;
         let mut failed = false;
         for batch in batches {
             let batch = match batch {
@@ -434,74 +437,47 @@ impl Service {
                         return StoreOutcome::Failed;
                     }
                 };
-                // This instance takes no write to a dataset another instance writes, so
-                // the rows go to that instance. Building the dataset here first tells
-                // which instance that is.
-                if let Some(df) = df.as_ref()
-                    && df
-                        .ensure_sink_dataset_storing(
-                            table.clone(),
-                            batch.schema(),
-                            Some(OtlpSignal::Metrics),
-                        )
-                        .await
-                        .is_ok()
-                    && let Some(writer) =
-                        crate::staged_ingest::writer_elsewhere(df, &table.to_string())
-                {
-                    match crate::staged_ingest::append_at(
-                        df,
-                        &table.to_string(),
-                        &writer,
-                        &batch,
-                        Some(OtlpSignal::Metrics),
-                    )
-                    .await
-                    {
-                        Ok(rows) => tracing::debug!(
-                            "OpenTelemetry export: instance '{writer}' stored {rows} data point(s) in metrics store dataset '{table}', which it writes"
-                        ),
-                        Err(cause) => {
-                            tracing::warn!(
-                                "Failed to store OpenTelemetry metrics in metrics store dataset '{table}' through instance '{writer}', which writes it, so the export was refused and the exporter will retry it. Cause: {cause}"
-                            );
-                            failed = true;
-                        }
-                    }
-                    continue;
-                }
-                // The table must still store metrics when the rows are inserted: an edit that
-                // replaced it with one that stores something else since the export was routed
-                // refuses the write, and the retry is routed by what the dataset stores now.
+                // The rows go to the instance that writes the dataset, this one or another.
+                // Building the dataset here first tells which instance that is; a failure
+                // to build it is the write's to report. The table must still store metrics
+                // when the rows are inserted: an edit that replaced it with one that stores
+                // something else since the export was routed refuses the write, and the
+                // retry is routed by what the dataset stores now.
                 let written = match df.as_ref() {
-                    Some(df) => df
-                        .write_data_storing(
+                    Some(df) => {
+                        let _ = df
+                            .ensure_sink_dataset_storing(
+                                table.clone(),
+                                batch.schema(),
+                                Some(OtlpSignal::Metrics),
+                            )
+                            .await;
+                        crate::staged_ingest::append(
+                            df,
                             table,
-                            runtime_query_engine::query_engine::DataUpdate {
-                                schema: batch.schema(),
-                                data: vec![batch],
-                                update_type: UpdateType::Append,
-                            },
+                            batch.schema(),
+                            vec![batch],
                             OtlpSignal::Metrics,
+                            writer_deadline,
                         )
                         .await
-                        .map_err(|e| {
-                            let refusal =
-                                crate::datafusion::scheduler_refusal_reason(&e).map(str::to_string);
-                            (e.to_string(), refusal)
-                        }),
+                    }
                     None => self
                         .datafusion
                         .write_data(table, batch.schema(), vec![batch], UpdateType::Append)
                         .await
-                        .map_err(|e| {
-                            let refusal =
-                                crate::datafusion::scheduler_write_refusal(&e).map(str::to_string);
-                            (e.to_string(), refusal)
-                        }),
+                        .map_err(AppendFailure::from),
                 };
-                if let Err((e, refusal)) = written {
-                    if let Some(reason) = refusal {
+                match written {
+                    Ok(()) => {}
+                    Err(AppendFailure::Elsewhere(cause)) => {
+                        tracing::warn!(
+                            "Failed to store OpenTelemetry metrics in metrics store dataset '{table}' through the instance that writes it, so the export was refused and the exporter will retry it. Cause: {cause}"
+                        );
+                        failed = true;
+                    }
+                    // Exporters do not retry `UNIMPLEMENTED`, and a retry cannot succeed here.
+                    Err(AppendFailure::Unsupported(reason)) => {
                         warn_once!(
                             self.once_tracer,
                             "{}",
@@ -513,13 +489,15 @@ impl Service {
                             "The OpenTelemetry metrics store dataset '{table}' cannot store this export: {reason}"
                         ));
                     }
-                    tracing::warn!(
-                        "Failed to write OpenTelemetry metrics to metrics store dataset '{table}': {e}. \
+                    Err(AppendFailure::Here(e)) => {
+                        tracing::warn!(
+                            "Failed to write OpenTelemetry metrics to metrics store dataset '{table}': {e}. \
                         This export falls back to per-metric datasets, so metrics without a writable \
                         per-metric dataset are rejected and the exporter is asked to retry. \
                         Check that '{table}' is loaded and writable (`access: read_write`)."
-                    );
-                    failed = true;
+                        );
+                        failed = true;
+                    }
                 }
             }
             if failed {
@@ -909,7 +887,7 @@ fn number_data_points_to_record_batch(
                     if !warned_value_type {
                         warned_value_type = true;
                         tracing::warn!(
-                            "Metric '{metric}' sent a value that does not fit the {} column already storing it, so that data point was rejected. Report '{metric}' with one value type from the exporter producing it. See: https://spiceai.org/docs/features/observability",
+                            "Metric '{metric}' sent a value that does not fit the {} column already storing it, so that data point was rejected. Report '{metric}' with one value type from the exporter producing it. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets",
                             column_type_name(&values_type),
                         );
                     }
@@ -1520,7 +1498,7 @@ fn attributes_to_fields_and_columns(
             if !row_keys.insert(key_str) {
                 if warned_duplicates.insert(key_str) {
                     tracing::warn!(
-                        "Metric '{metric}' has a data point that carries the attribute '{key_str}' more than once: the first value is kept and the later values are ignored. Remove the duplicated attribute from the exporter producing this metric. See: https://spiceai.org/docs/features/observability"
+                        "Metric '{metric}' has a data point that carries the attribute '{key_str}' more than once: the first value is kept and the later values are ignored. Remove the duplicated attribute from the exporter producing this metric. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"
                     );
                 }
                 continue;
@@ -1546,11 +1524,11 @@ fn attributes_to_fields_and_columns(
                     let value_type = attribute_value_type_name(value);
                     if let Some(stored) = stored {
                         tracing::warn!(
-                            "Metric '{metric}' sent attribute '{key_str}' as a {value_type} that does not fit the {stored} column already storing it, so it is recorded as NULL. Send '{key_str}' with one type, or with values that convert exactly, from the exporter producing this metric. See: https://spiceai.org/docs/features/observability"
+                            "Metric '{metric}' sent attribute '{key_str}' as a {value_type} that does not fit the {stored} column already storing it, so it is recorded as NULL. Send '{key_str}' with one type, or with values that convert exactly, from the exporter producing this metric. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"
                         );
                     } else {
                         tracing::warn!(
-                            "Metric '{metric}' sent attribute '{key_str}' as a {value_type}, which cannot be stored as a column, so it is recorded as NULL. Send '{key_str}' as a string, boolean, integer, double or bytes value from the exporter producing this metric. See: https://spiceai.org/docs/features/observability"
+                            "Metric '{metric}' sent attribute '{key_str}' as a {value_type}, which cannot be stored as a column, so it is recorded as NULL. Send '{key_str}' as a string, boolean, integer, double or bytes value from the exporter producing this metric. See: https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"
                         );
                     }
                 }
@@ -3097,6 +3075,16 @@ mod tests {
             message.contains("gc_pause_seconds") && message.contains("Summary"),
             "error must name the metric and its type, got: {message}"
         );
+        assert!(
+            message.contains("from: otlp:metrics")
+                && message.contains("access: read_write")
+                && message.contains("Cayenne"),
+            "error must explain how to configure a writable metrics store: {message}"
+        );
+        assert!(
+            message.ends_with("https://spiceai.org/docs/features/data-ingestion#metrics-store"),
+            "unexpected documentation link: {message}"
+        );
 
         let exponential = Data::ExponentialHistogram(ExponentialHistogram {
             data_points: vec![ExponentialHistogramDataPoint::default(); 2],
@@ -3192,6 +3180,11 @@ mod tests {
         assert!(
             message.contains("Drop and recreate"),
             "error must tell the operator how to recover, got: {message}"
+        );
+        assert!(
+            message
+                .ends_with("https://spiceai.org/docs/features/data-ingestion#per-metric-datasets"),
+            "unexpected documentation link: {message}"
         );
     }
 

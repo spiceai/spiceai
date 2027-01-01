@@ -1,0 +1,283 @@
+name: cluster-distinct-local-state
+duration: 84s
+description: >
+  A cluster of two executors, each in a container of its own, with a Cayenne
+  file acceleration partitioned by a non-key column and refreshed in full every
+  two seconds. In the `shared` variant the state location is in the work
+  directory every node mounts, one filesystem. In the `distinct` variant it is
+  a path under `/tmp`, which each container and the scheduler have on their
+  own filesystem: the same `file://` URL, different disks, as for hosts that
+  each mount a local volume at one path. Every query must return the source's
+  rows: after the first load, after rows move between partitions, are deleted
+  and are inserted into a new partition, and on each of many repeated queries,
+  which the scheduler spreads over both executors. A `file://` location is
+  never taken as shared, so each executor keeps its own copy in the SQLite
+  metastore, as without `cayenne_vnext`, in both variants.
+
+sources:
+  src: { kind: files }
+
+variants:
+  shared:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+  distinct:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file:///tmp/spice-state-${instance.id}/' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-distinct-local-state
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - from: 'file:${sources.src.path}/acct.csv'
+      name: acct
+      params: { file_format: csv }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_check_interval: 2s
+        primary_key: id
+        partition_by: [region]
+
+defaults:
+  cluster: { executors: 2, containers: true }
+
+steps:
+  - source-exec:
+      src: |
+        acct.csv: |
+          id,region,v
+          1,b,10
+          2,a,20
+          3,b,30
+          4,a,40
+          5,b,50
+          6,a,60
+          7,b,70
+          8,a,80
+          9,b,90
+          10,a,100
+          11,b,110
+          12,a,120
+          13,b,130
+          14,a,140
+          15,b,150
+          16,a,160
+          17,b,170
+          18,a,180
+          19,b,190
+          20,a,200
+          21,b,210
+          22,a,220
+          23,b,230
+          24,a,240
+          25,b,250
+          26,a,260
+          27,b,270
+          28,a,280
+          29,b,290
+          30,a,300
+          31,b,310
+          32,a,320
+          33,b,330
+          34,a,340
+          35,b,350
+          36,a,360
+          37,b,370
+          38,a,380
+          39,b,390
+          40,a,400
+          41,b,410
+          42,a,420
+          43,b,430
+          44,a,440
+          45,b,450
+          46,a,460
+          47,b,470
+          48,a,480
+          49,b,490
+          50,a,500
+          51,b,510
+          52,a,520
+          53,b,530
+          54,a,540
+          55,b,550
+          56,a,560
+          57,b,570
+          58,a,580
+          59,b,590
+          60,a,600
+          61,b,610
+          62,a,620
+          63,b,630
+          64,a,640
+          65,b,650
+          66,a,660
+          67,b,670
+          68,a,680
+          69,b,690
+          70,a,700
+          71,b,710
+          72,a,720
+          73,b,730
+          74,a,740
+          75,b,750
+          76,a,760
+          77,b,770
+          78,a,780
+          79,b,790
+          80,a,800
+          81,b,810
+          82,a,820
+          83,b,830
+          84,a,840
+          85,b,850
+          86,a,860
+          87,b,870
+          88,a,880
+          89,b,890
+          90,a,900
+          91,b,910
+          92,a,920
+          93,b,930
+          94,a,940
+          95,b,950
+          96,a,960
+          97,b,970
+          98,a,980
+          99,b,990
+          100,a,1000
+  - start: { ready: false }
+  - query: SELECT region, count(*) AS n, sum(id) AS ids, sum(v) AS vs FROM acct GROUP BY region ORDER BY region
+    expect: { rows: [['a', '50', '2550', '25500'], ['b', '50', '2500', '25000']] }
+    eventually: 120s
+  - explain: SELECT count(*) AS n FROM acct
+    contains: [FlightSqlExec]
+  - background: { id: loaded, query: 'SELECT count(*) AS n, sum(id) AS ids FROM acct', expect: { n: '100', ids: '5050' }, every: 0ms }
+  - sleep: 10s
+  - stop-background: loaded
+  - source-exec:
+      src: |
+        acct.csv: |
+          id,region,v
+          1,a,11
+          2,b,21
+          3,a,31
+          4,b,41
+          5,a,51
+          6,b,61
+          7,a,71
+          8,b,81
+          9,a,91
+          10,b,101
+          11,b,110
+          12,a,120
+          13,b,130
+          14,a,140
+          15,b,150
+          16,a,160
+          17,b,170
+          18,a,180
+          19,b,190
+          20,a,200
+          21,b,210
+          22,a,220
+          23,b,230
+          24,a,240
+          25,b,250
+          26,a,260
+          27,b,270
+          28,a,280
+          29,b,290
+          30,a,300
+          31,b,310
+          32,a,320
+          33,b,330
+          34,a,340
+          35,b,350
+          36,a,360
+          37,b,370
+          38,a,380
+          39,b,390
+          40,a,400
+          41,b,410
+          42,a,420
+          43,b,430
+          44,a,440
+          45,b,450
+          46,a,460
+          47,b,470
+          48,a,480
+          49,b,490
+          50,a,500
+          51,b,510
+          52,a,520
+          53,b,530
+          54,a,540
+          55,b,550
+          56,a,560
+          57,b,570
+          58,a,580
+          59,b,590
+          60,a,600
+          61,b,610
+          62,a,620
+          63,b,630
+          64,a,640
+          65,b,650
+          66,a,660
+          67,b,670
+          68,a,680
+          69,b,690
+          70,a,700
+          71,b,710
+          72,a,720
+          73,b,730
+          74,a,740
+          75,b,750
+          76,a,760
+          77,b,770
+          78,a,780
+          79,b,790
+          80,a,800
+          81,b,810
+          82,a,820
+          83,b,830
+          84,a,840
+          85,b,850
+          86,a,860
+          87,b,870
+          88,a,880
+          89,b,890
+          90,a,900
+          91,b,910
+          92,a,920
+          93,b,930
+          94,a,940
+          95,b,950
+          96,a,960
+          97,b,970
+          98,a,980
+          101,c,1010
+          102,c,1020
+          103,c,1030
+          104,c,1040
+          105,c,1050
+  - query: SELECT region, count(*) AS n, sum(id) AS ids, sum(v) AS vs FROM acct GROUP BY region ORDER BY region
+    expect: { rows: [['a', '49', '2445', '24455'], ['b', '49', '2406', '24065'], ['c', '5', '515', '5150']] }
+    eventually: 60s
+  - background: { id: changed, query: 'SELECT count(*) AS n, sum(id) AS ids, sum(v) AS vs FROM acct', expect: { n: '103', ids: '5366', vs: '53670' }, every: 0ms }
+  - sleep: 20s
+  - stop-background: changed
+  - assert-log: { executor: 0, contains: "Dataset 'acct' uses the SQLite Cayenne metastore although" }
+  - assert-log: { executor: 1, contains: "Dataset 'acct' uses the SQLite Cayenne metastore although" }
