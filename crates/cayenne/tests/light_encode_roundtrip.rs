@@ -53,7 +53,7 @@ use futures::StreamExt;
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::array::stream::ArrayStreamAdapter;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex::buffer::ByteBufferMut;
 use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_session::VortexSession;
@@ -338,10 +338,8 @@ async fn roundtrip(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.expect("scan chunk must succeed");
         let mut ctx = read_session.create_execution_ctx();
-        let arrow_session = ctx.session().clone();
-        let arrow = arrow_session
-            .arrow()
-            .execute_arrow(chunk, None, &mut ctx)
+        let arrow = chunk
+            .execute_arrow(None, &mut ctx)
             .expect("arrow conversion must succeed");
         got.push(RecordBatch::from(arrow.as_struct().clone()));
     }
