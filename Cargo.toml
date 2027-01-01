@@ -330,7 +330,7 @@ datafusion-proto-common = "56.1.0"
 datafusion-pruning = "56.1.0"
 datafusion-spark = "56.1.0"
 datafusion-substrait = "56.1.0"
-datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "cc41b5b779ae7860152c70445419305592bbb892" } # branch: spiceai-56
+datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "046b9fefb4c8827bee9782c0e8d041a81f8922f9" } # branch: sgrebnov/mysql-tcp-keepalive
 delta_kernel = { version = "0.32.0", features = ["arrow-60", "internal-api"] }
 delta_kernel_default_engine = { version = "0.32.0", default-features = false, features = [
     "arrow-60",

@@ -100,7 +100,7 @@ const PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec::component("connection_string")
         .description(
             "Full MySQL DSN. Overrides `host`, `tcp_port`, `user`, `pass` and `db` if set. \
-             Its `pool_min`, `pool_max` and `abs_conn_ttl` query settings are used unless the \
+             Its `pool_min`, `pool_max`, `abs_conn_ttl` and `tcp_keepalive` query settings are used unless the \
              matching Spicepod parameter is set; setting both to different values is an error.",
         )
         .examples(&["mysql://app:secret@db.internal:3306/analytics"])
@@ -145,6 +145,10 @@ const PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec::component("connection_max_lifetime")
         .description(pool::CONNECTION_MAX_LIFETIME_DESCRIPTION)
         .default("5m")
+        .help_link(MYSQL_DOCS),
+    ParameterSpec::component("tcp_keepalive")
+        .description(pool::TCP_KEEPALIVE_DESCRIPTION)
+        .default("15s")
         .help_link(MYSQL_DOCS),
     ParameterSpec::component("time_zone")
         .description("The time zone to use for the connection. Default is '+00:00' (UTC).")
@@ -369,6 +373,7 @@ fn resolve_pool_settings(params: &ConnectorParams) -> pool::Result<PoolSettings>
             pool_min: params.user_set("pool_min"),
             pool_max: params.user_set("pool_max"),
             connection_max_lifetime: params.user_set("connection_max_lifetime"),
+            tcp_keepalive: params.user_set("tcp_keepalive"),
             connection_string: params.parameters.get("connection_string").expose().ok(),
         },
         Some(if is_changes_mode {
