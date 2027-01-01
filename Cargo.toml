@@ -48,6 +48,7 @@ members = [
     "crates/redact",
     "crates/google-genai",
     "crates/hash-index",
+    "crates/ingest-wal",
     "crates/huggingface-hub",
     "crates/key-index",
     "crates/llama-cpp",
@@ -239,7 +240,7 @@ arrow-csv = "60.3.0"
 arrow-flight = "60.3.0"
 arrow-ipc = "60.3.0"
 arrow-json = "60.3.0"
-arrow-odbc = "26.0.4" # 26.0 accepts arrow ">=29, <61", so it resolves to the workspace Arrow 60
+arrow-odbc = "27.1.0" # 27.1 accepts arrow ">=29, <61", so it resolves to the workspace Arrow 60
 arrow-row = "60.3.0"
 arrow-schema = "60.3.0"
 async-openai = { git = "https://github.com/spiceai/async-openai", rev = "652040f216286ae8dff15c128fdcc58388a83ed3", features = [
@@ -387,7 +388,7 @@ object_store = { version = "0.14.2", features = [
     "azure",
     "http",
 ] }
-odbc-api = { version = "29.2" } # arrow-odbc 26.0 requires odbc-api >=29.2, <30
+odbc-api = { version = "30" } # arrow-odbc 27.1 requires odbc-api >=30, <31
 opendal = { version = "0.58", default-features = false, features = ["services-s3", "services-fs", "services-gcs", "services-memory"] }
 # The fork moves orc-rust 0.9.0 (Arrow 59) to the workspace Arrow 60.
 # Do not use datafusion-orc; the FileFormat lives in crates/dataformat-orc.
@@ -482,7 +483,7 @@ stateright = "=0.31.0"
 suppaftp = { version = "12.2.1", features = ["tokio"] }
 syn = { version = "2", features = ["full", "extra-traits"] }
 sysinfo = "0.38.4"
-system-adapter-protocol = { git = "https://github.com/spiceai/spicebench.git", rev = "fd65da90c436dc107669e62a7c3501c444d7729e", features = ["client", "server"] } # branch: sgrebnov/arrow-60 TEMPORARY: fork PR to follow at finalization
+system-adapter-protocol = { git = "https://github.com/spiceai/spicebench.git", rev = "78fc3a9e468256603b8d5ef9868ce81d57b7852d", features = ["client", "server"] } # branch: trunk
 tantivy = "0.26.0"
 tantivy-fst = "0.5.0"
 tempfile = "3"
@@ -546,26 +547,25 @@ vstd = "=0.0.0-2026-12-13-1030"
 wasmtime = { version = "48.0.9", default-features = false, features = ["cranelift", "runtime", "std"] }
 wat = "1.248.0"
 
-# Each is the version its user's generated types are compiled against: Arrow's IPC
-# types for `arrow_tools`, Vortex's footer types for `cayenne`.
+# The version the generated types are compiled against: Arrow's IPC types for
+# `arrow_tools`, Vortex's footer types for `cayenne`.
 flatbuffers = "26.12.11"
-flatbuffers-vortex = { package = "flatbuffers", version = "25.2.10" }
 
 # Vortex tagged releases publish version 0.1.0 in their Cargo.toml, not the actual release version,
 # so we specify git deps here directly. The [patch.crates-io] entries below exist to override
 # transitive vortex dependencies pulled in by other patched crates.
-vortex = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
-vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
-vortex-btrblocks = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
-vortex-compressor = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
+vortex = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
+vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
+vortex-btrblocks = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
+vortex-compressor = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
 vortex-datafusion = { path = "crates/vortex" }
-vortex-io = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a", features = ["tokio"] } # branch: spiceai-56 (vortex 0.93.0)
-vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
-vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
-vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
+vortex-io = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a", features = ["tokio"] } # branch: spiceai-56 (vortex 0.99.0)
+vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
+vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
+vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
 
 x509-certificate = "0.25.0"
-spiceai = { git = "https://github.com/spiceai/spice-rs.git", rev = "e4b7280ec01526e679e84a6ef0481ccb04ccdc64" } # branch: sgrebnov/spiceai-60 TEMPORARY: fork PR to follow at finalization
+spiceai = { git = "https://github.com/spiceai/spice-rs.git", rev = "4032dd47cb6c83ee2402c349cbd8895d51d24fc6" } # branch: trunk
 
 [profile.release-lto]
 inherits = "release"
@@ -758,12 +758,12 @@ arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "5e0dcb1
 arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "5e0dcb1f21044950fa66aa05a448bd76403bc962" } # branch: spiceai-60 (arrow 60.3.0 + spice patches)
 parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "5e0dcb1f21044950fa66aa05a448bd76403bc962" }      # branch: spiceai-60 (arrow 60.3.0 + spice patches)
 
-vortex = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
-vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
+vortex = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
+vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
 vortex-datafusion = { path = "crates/vortex" }
-vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
-vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
-vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "9371b9add5acd87be62c747c1c9cc66b1fca492a" } # branch: spiceai-56 (vortex 0.93.0)
+vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
+vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
+vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "c38d747e9175a266d60d6505f90bfa7ce479693a" } # branch: spiceai-56 (vortex 0.99.0)
 
 # `ttf-parser` is unmaintained (RUSTSEC-2026-0192). The workspace vendors it under
 # `crates/vendor/ttf-parser` for `lopdf` and `pdf-extract`; this patch routes the
