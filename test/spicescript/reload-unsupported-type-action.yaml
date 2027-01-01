@@ -6,10 +6,12 @@ description: >
   takes effect without a restart: a PostgreSQL `jsonb` column joins the table
   with `string` and leaves it with `ignore`, as when Spice starts with that
   setting, whether the dataset is federated or accelerated in memory or in a
-  file. An acceleration file changes its columns as `on_schema_change` allows:
-  not at all by default. A dataset whose connector refuses the setting loads
+  file. An acceleration changes its columns as `on_schema_change` allows, and a
+  file keeps them by default. A memory acceleration does not drop a column, so
+  that step leaves it out. A dataset whose connector refuses the setting loads
   once the setting is removed, and a loaded one keeps its acceleration, and the
-  rows that only the acceleration holds, when the setting is added.
+  rows that only the acceleration holds, when the setting is added. Removing the
+  setting again makes it Ready.
 
 sources:
   src: { kind: postgres }
@@ -98,7 +100,7 @@ steps:
   - edit-spicepod:
       datasets: { docs: { unsupported_type_action: ignore } }
   - query: SELECT * FROM docs ORDER BY id
-    except: memory
+    except: [memory, file_default_policy]
     expect: { rows: [['1', a], ['2', b], ['3', null]] }
     eventually: 60s
 
@@ -119,6 +121,8 @@ steps:
       datasets: { loaded: { unsupported_type_action: ignore } }
   - assert-log: { contains: ['dataset loaded \(file\)\. Unsupported type action is not enabled'] }
     eventually: 60s
+  - assert-status: { dataset: loaded, status: Error, message-contains: 'Unsupported type action is not enabled' }
+    eventually: 60s
   - assert-files: { unchanged-since: loaded }
     only: [file, file_create]
   - query: SELECT * FROM loaded ORDER BY id
@@ -127,3 +131,14 @@ steps:
   - query: SELECT * FROM loaded ORDER BY id
     only: federated
     expect: { rows: [['9', z]] }
+
+  # The correction.
+  - edit-spicepod:
+      datasets: { loaded: { unsupported_type_action: null } }
+  - assert-status: { dataset: loaded, status: Ready }
+    eventually: 60s
+  - refresh: loaded
+    except: federated
+  - query: SELECT * FROM loaded ORDER BY id
+    expect: { rows: [['9', z]] }
+    eventually: 60s
