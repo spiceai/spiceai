@@ -1489,6 +1489,62 @@ fn a_queued_stop_closes_a_backlog_when_space_is_released() {
 }
 
 #[test]
+fn a_release_between_queued_appends_keeps_one_commit_group() {
+    let dir = tempfile::tempdir().expect("temporary log");
+    let storage = crate::storage::Directory::<false>(dir.path().to_path_buf());
+    let segment = storage.path(0);
+    let opts = Options::new(8 * BLOCK, 2);
+    let mut engine = Engine::open(storage, opts, None, 1, &mut |_, _| {}).expect("open");
+    let id = *engine.log_id();
+    assert_eq!(engine.append(&[b"a", b"b"]).expect("seed"), 2);
+    let mut cursor = crate::Cursor::open(dir.path()).expect("claim cursor");
+    cursor.publish(&id, 2).expect("publish seed");
+
+    // Queue the entire burst before starting the writer, independent of thread timing.
+    let (commands, receiver) = std::sync::mpsc::channel();
+    let acks = [3, 4].map(|seq| {
+        if seq == 4 {
+            commands
+                .send(crate::Command::Release(1))
+                .expect("release seed");
+        }
+        let (reply, ack) = tokio::sync::oneshot::channel();
+        commands
+            .send(crate::Command::Append(payload(seq, 100), reply))
+            .expect("queue record");
+        ack
+    });
+    // The next release has a stop behind it. It must still be handled
+    // after publishing the pending writes, even with the sender gone.
+    commands
+        .send(crate::Command::Release(2))
+        .expect("release second seed");
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    commands
+        .send(crate::Command::Stop(stop))
+        .expect("queue stop");
+    drop(commands);
+    crate::write(engine, &receiver, cursor);
+    stopped.blocking_recv().expect("stop reply").expect("stop");
+    for (seq, ack) in (3..=4).zip(acks) {
+        assert_eq!(ack.blocking_recv().expect("reply").expect("ack"), seq);
+    }
+    // After the segment header and the seed group, both records must
+    // precede the same inline witness. A split writes a witness after 3.
+    let bytes = std::fs::read(segment).expect("read segment");
+    let fourth = crate::format::decode_frame(&bytes, 2 * BLOCK + frame_len(100), &id)
+        .expect("frame following record 3");
+    assert_eq!((fourth.seq, fourth.witness, fourth.durable), (4, false, 2));
+
+    let mut replay = Records::new();
+    let _log = Log::open(dir.path(), opts, 3, &mut |seq, data| {
+        replay.push((seq, data.to_vec()));
+    })
+    .expect("reopen after releasing the seed");
+    assert_eq!(replay, vec![(3, payload(3, 100)), (4, payload(4, 100))]);
+}
+
+#[test]
 fn a_stream_of_releases_cannot_starve_a_ready_group() {
     // A second release does not need to wake the worker. It can start
     // writing, even while further releases keep the channel nonempty.
