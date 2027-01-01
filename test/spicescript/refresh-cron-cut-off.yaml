@@ -60,7 +60,7 @@ steps:
     eventually: 20s
 
   # The next cron time starts both refreshes, and they wait at the gate.
-  - source-exec: { src: [UPDATE versions SET ver = 2, INSERT INTO gate VALUES (1)] }
+  - source-exec: { src: [INSERT INTO gate VALUES (1), UPDATE versions SET ver = 2] }
   - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%items%' AND pid <> pg_backend_pid()" }
     expect: { rows: [['2']] }
     eventually: 135s

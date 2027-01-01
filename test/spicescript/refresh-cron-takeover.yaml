@@ -60,7 +60,7 @@ steps:
     eventually: 20s
     only: a
   # The next cron time starts both refreshes on the writer, and they wait at the gate.
-  - source-exec: { src: [UPDATE versions SET ver = 2, INSERT INTO gate VALUES (1)] }
+  - source-exec: { src: [INSERT INTO gate VALUES (1), UPDATE versions SET ver = 2] }
     only: a
   - source-query: { src: "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND query LIKE '%items%' AND pid <> pg_backend_pid()" }
     expect: { rows: [['2']] }
@@ -74,7 +74,7 @@ steps:
     only: b
   - query: *rows
     expect: { rows: [['1000', '1000']] }
-    eventually: 60s
+    eventually: 20s
     only: b
   - kill-spiced: {}
     only: a
@@ -89,6 +89,9 @@ steps:
   - query: *rows
     expect: { rows: [['2000', '2000']] }
     eventually: 120s
+    only: b
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, min(ver) AS low FROM items UNION ALL SELECT count(*), count(DISTINCT id), min(ver) FROM items_view
+    expect: { rows: [['1000', '1000', '2'], ['1000', '1000', '2']] }
     only: b
   # Before the next cron time, which would have refreshed them too.
   - source-query: { src: "SELECT now() < at + interval '4 minutes' AS before_next FROM cut_off" }
