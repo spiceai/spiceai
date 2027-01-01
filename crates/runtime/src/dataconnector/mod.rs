@@ -144,6 +144,26 @@ pub async fn create_new_connector(
     Some(result)
 }
 
+/// The error [`create_new_connector`] returns for `ds` because its connector does not
+/// take the `unsupported_type_action` it sets.
+pub(crate) async fn unsupported_type_action_refusal(ds: &Dataset) -> Option<DataConnectorError> {
+    let source = ds.source();
+    // Neither is built by `create_new_connector`.
+    if ds.unsupported_type_action.is_none()
+        || ds.is_snapshot_source()
+        || source == localpod::LOCALPOD_DATACONNECTOR
+    {
+        return None;
+    }
+    let factory = get_connector_factory(source).await?;
+    (!factory.supports_unsupported_type_action()).then(|| {
+        DataConnectorError::UnsupportedTypeAction {
+            dataconnector: source.to_string(),
+            connector_component: ds.into(),
+        }
+    })
+}
+
 // [`DataConnectorFactory`] added here should not hold live resources (e.g. cached connection pools).
 // If a factory is ever added that owns a live resource, must reimplement an `unregister_all`.
 pub async fn register_all() {

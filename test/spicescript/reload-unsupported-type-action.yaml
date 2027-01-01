@@ -6,8 +6,10 @@ description: >
   takes effect without a restart: a PostgreSQL `jsonb` column joins the table
   with `string` and leaves it with `ignore`, as when Spice starts with that
   setting, whether the dataset is federated or accelerated in memory or in a
-  file. A dataset whose connector refuses the setting loads once the setting is
-  removed, and a loaded one keeps its rows when the setting is added.
+  file. An acceleration file changes its columns as `on_schema_change` allows:
+  not at all by default. A dataset whose connector refuses the setting loads
+  once the setting is removed, and a loaded one keeps its acceleration, and the
+  rows that only the acceleration holds, when the setting is added.
 
 sources:
   src: { kind: postgres }
@@ -15,8 +17,20 @@ sources:
 
 variants:
   federated: {}
-  memory: cayenne-memory
-  file: cayenne-file
+  memory:
+    datasets:
+      '*': { acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }, on_schema_change: drop_and_recreate }
+  # Every row goes to a data file, not to the metastore.
+  file:
+    datasets:
+      '*':
+        acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, params: { cayenne_inline_max_rows: '0' } }
+        on_schema_change: drop_and_recreate
+  file_default_policy: cayenne-file
+  # An accepted edit deletes the files of this mode and loads them again.
+  file_create:
+    datasets:
+      '*': { acceleration: { enabled: true, engine: cayenne, mode: file_create, params: { cayenne_inline_max_rows: '0' } } }
 
 spicepod:
   version: v1
@@ -61,14 +75,30 @@ steps:
   # A column the table did not have.
   - edit-spicepod:
       datasets: { docs: { unsupported_type_action: string } }
-  - query: SELECT * FROM docs ORDER BY id
+  # A file acceleration takes the column at once and its values at a refresh.
+  - query: SELECT count(*) AS n FROM information_schema.columns WHERE table_name = 'docs' AND column_name = 'doc'
+    only: file
+    expect: { rows: [['1']] }
+    eventually: 60s
+  - refresh: docs
+    only: file
+  - query: SELECT id, doc, note FROM docs ORDER BY id
+    except: file_default_policy
     expect: { rows: [['1', '{"k": 1}', a], ['2', null, b], ['3', '[]', null]] }
     eventually: 60s
+  - assert-log: { contains: ['Schema mismatch between remote table and acceleration for docs'] }
+    only: file_default_policy
+    eventually: 60s
+  - query: SELECT * FROM docs ORDER BY id
+    only: file_default_policy
+    expect: { rows: [['1', a], ['2', b], ['3', null]] }
 
-  # And back out again.
+  # And back out again. A memory acceleration keeps the column, as it does for
+  # any edit that removes one.
   - edit-spicepod:
       datasets: { docs: { unsupported_type_action: ignore } }
   - query: SELECT * FROM docs ORDER BY id
+    except: memory
     expect: { rows: [['1', a], ['2', b], ['3', null]] }
     eventually: 60s
 
@@ -78,10 +108,22 @@ steps:
     expect: { rows: [['1', a], ['2', b]] }
     eventually: 60s
 
-  # The refused edit is reported, and the loaded table stays.
+  # The refused edit is reported, and the acceleration stays. The source has
+  # other rows by then, so loading it again would show.
+  - source-exec:
+      lake: |
+        f.csv: "id,v\n9,z\n"
+  - mark-files: { id: loaded, matching: ['/data/loaded/.*\.vortex$'] }
+    only: [file, file_create]
   - edit-spicepod:
       datasets: { loaded: { unsupported_type_action: ignore } }
   - assert-log: { contains: ['dataset loaded \(file\)\. Unsupported type action is not enabled'] }
     eventually: 60s
+  - assert-files: { unchanged-since: loaded }
+    only: [file, file_create]
   - query: SELECT * FROM loaded ORDER BY id
+    only: [memory, file, file_default_policy, file_create]
     expect: { rows: [['1', a], ['2', b]] }
+  - query: SELECT * FROM loaded ORDER BY id
+    only: federated
+    expect: { rows: [['9', z]] }

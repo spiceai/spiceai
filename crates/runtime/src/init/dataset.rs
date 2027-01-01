@@ -901,6 +901,22 @@ impl Runtime {
         crate::Error::UnableToInitializeDataConnector { source: err.into() }
     }
 
+    /// Refuses an edit that sets `unsupported_type_action` on a serving dataset whose
+    /// connector does not take it, before the accelerator is initialized: that drains
+    /// the serving acceleration, and deletes its files with `mode: file_create`.
+    async fn refuse_unsupported_type_action(&self, ds: &Dataset) -> Result<()> {
+        if !self.df.table_exists(&ds.name) {
+            return Ok(());
+        }
+        match dataconnector::unsupported_type_action_refusal(ds).await {
+            Some(err) => Err(self.report_connector_failure(
+                ds,
+                Error::UnableToInitializeDataConnector { source: err.into() },
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Registers the component metrics `data_connector` offers for `ds`.
     fn register_connector_metrics(ds: &Dataset, data_connector: &Arc<dyn DataConnector>) {
         let source = ds.source();
@@ -4191,7 +4207,17 @@ impl Runtime {
         // the edits before walking dependencies: a refused parent must not
         // recreate a child's `file_create` acceleration, and a refused child
         // may still have to follow a parent replaced by this same apply.
-        let mut init_results = self.initialize_datasets_accelerators(&edits).await;
+        let mut init_results = HashMap::with_capacity(edits.len());
+        let mut accepted = Vec::with_capacity(edits.len());
+        for ds in &edits {
+            match self.refuse_unsupported_type_action(ds).await {
+                Ok(()) => accepted.push(Arc::clone(ds)),
+                Err(err) => {
+                    init_results.insert(ds.name.clone(), Err(err));
+                }
+            }
+        }
+        init_results.extend(self.initialize_datasets_accelerators(&accepted).await);
         let changed_embeddings = crate::init::embedding::changed_embeddings(current_app, new_app);
         let mut changed_datasets = Vec::new();
         let mut dependents = Vec::with_capacity(new_app.datasets.len());
