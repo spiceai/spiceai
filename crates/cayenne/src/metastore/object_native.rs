@@ -532,9 +532,11 @@ enum Settles {
     /// The takeover this log asked its writer lease for, which replaces its
     /// state.
     Takeover,
-    /// This instance handed the log over before it could: it moves the head
-    /// itself unless another instance has, since none may be there to.
-    HandedOver,
+    /// The log, unless another instance has moved its head: no renewal takes it
+    /// over here, because this instance handed it over or writes it for one
+    /// operation while its unit is declined, and no other instance may be there
+    /// to.
+    Itself,
 }
 
 /// How a log's owner is named in what it reports.

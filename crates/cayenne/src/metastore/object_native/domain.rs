@@ -110,10 +110,17 @@ impl Domain {
     /// unit opens them once every member is taken over. Returns whether this
     /// process did not write the log before.
     pub(super) async fn take_over_at(&self, generation: u64) -> CatalogResult<bool> {
+        self.take_over_settling(generation, Settles::Recovery).await
+    }
+
+    /// [`Self::take_over_at`], with what then settles a commit whose outcome is
+    /// unknown.
+    async fn take_over_settling(&self, generation: u64, settles: Settles) -> CatalogResult<bool> {
         let mut inner = self.inner.take().await;
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
         inner.become_writer(Some(generation)).await?;
+        inner.settles = settles;
         self.name_unit_writer();
         Ok(!was_writer)
     }
@@ -204,7 +211,7 @@ impl Domain {
         self.name_writer(handoff.recipient().map(Arc::from));
         // Before the flush, which may stop part way, or leave the outcome of
         // its own commit unknown.
-        inner.settles = Settles::HandedOver;
+        inner.settles = Settles::Itself;
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
@@ -311,7 +318,9 @@ impl Domain {
         let Some(generation) = unit.take_alone(&prefix).await? else {
             return Ok(false);
         };
-        if let Err(error) = self.take_over_at(generation).await {
+        // The declined unit renews nothing, so no takeover follows a commit this
+        // operation leaves unknown, as when it is cancelled.
+        if let Err(error) = self.take_over_settling(generation, Settles::Itself).await {
             unit.end_alone(self, &prefix).await;
             return Err(error);
         }
@@ -593,7 +602,13 @@ impl Domain {
     ) -> CatalogResult<ReplicaCatalogView> {
         self.ensure_late_arrival_ready()?;
         let mut inner = self.inner.take().await;
-        let followed = inner.follow(served).await?;
+        let mut followed = inner.follow(served).await?;
+        // A stopped log serves none of its state ([`Self::take_serving`]).
+        if !matches!(inner.stop, None | Some(Stop::Replica)) {
+            drop(inner);
+            inner = self.take_serving().await?;
+            followed = inner.follow(served).await?;
+        }
         Ok(ReplicaCatalogView {
             followed,
             reader: Arc::clone(inner.readers_state()),
@@ -2826,9 +2841,9 @@ impl Inner {
     /// the committed state of a fenced one.
     pub(super) async fn recover(&mut self) -> CatalogResult<()> {
         match (self.stop, &self.retake) {
-            // A hand-over may stop part way, leaving the log unresolved with
-            // no renewal to come: only this moves the head.
-            (Some(Stop::Unresolved | Stop::Fenced), _) if self.settles == Settles::HandedOver => {
+            // No renewal is to come, as after a hand-over that stopped part
+            // way: only this moves the head.
+            (Some(Stop::Unresolved | Stop::Fenced), _) if self.settles == Settles::Itself => {
                 self.settle_unknown_commit().await?;
                 self.reload_committed(fenced_message(&self.dataset)).await
             }
@@ -2931,8 +2946,8 @@ impl Inner {
         }
     }
     /// Move the head past a commit whose outcome is unknown, if there is one,
-    /// for a log this instance hands over: no renewal takes it over here again,
-    /// and no other instance may be there to. The head moves only from the
+    /// for a log no renewal takes over here again ([`Settles::Itself`]), when no
+    /// other instance may be there to. The head moves only from the
     /// generation this instance wrote it at. A next writer's lease that was
     /// granted the generation this uses finds it taken, and its next renewal
     /// takes a later one.
