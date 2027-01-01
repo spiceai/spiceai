@@ -2362,6 +2362,9 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "An acknowledged ingest log record is unreadable"
           }
         }
       }
