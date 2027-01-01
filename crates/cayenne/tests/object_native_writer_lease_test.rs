@@ -406,25 +406,7 @@ impl Instance {
     }
 
     async fn count_and_sum(&self) -> (i64, i64) {
-        let batches = self
-            .ctx
-            .sql(&format!(
-                "SELECT count(*), coalesce(sum(v), 0) FROM {TABLE}"
-            ))
-            .await
-            .expect("plan")
-            .collect()
-            .await
-            .expect("execute");
-        let value = |column: usize| {
-            batches[0]
-                .column(column)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("Int64")
-                .value(0)
-        };
-        (value(0), value(1))
+        count_and_sum_in(&self.ctx).await
     }
 
     /// Requests that changed the location: writes and deletes, lease objects
@@ -7018,6 +7000,36 @@ async fn rows_answered(table: Arc<dyn TableProvider>) -> Option<usize> {
         .ok()
 }
 
+/// The count of the table's rows in `ctx` and the sum of `v`.
+async fn count_and_sum_in(ctx: &SessionContext) -> (i64, i64) {
+    let batches = ctx
+        .sql(&format!(
+            "SELECT count(*), coalesce(sum(v), 0) FROM {TABLE}"
+        ))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("execute");
+    let value = |column: usize| {
+        batches[0]
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64")
+            .value(0)
+    };
+    (value(0), value(1))
+}
+
+/// The count of `table`'s rows and the sum of `v`.
+async fn count_and_sum_of(table: &Arc<dyn TableProvider>) -> (i64, i64) {
+    let ctx = SessionContext::new();
+    ctx.register_table(TABLE, Arc::clone(table))
+        .expect("register");
+    count_and_sum_in(&ctx).await
+}
+
 /// Wait until `table` answers `rows` rows.
 async fn wait_for_rows(table: &Arc<dyn TableProvider>, rows: usize) {
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -7133,6 +7145,62 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
     assert_eq!(b.count_and_sum().await, expected(1..=30));
     a.open_table(&data_url).await;
     assert_eq!(a.count_and_sum().await, expected(1..=30));
+}
+
+/// The commit that stops listing a head feature loses its answer. Until it can
+/// no longer land, a request to list the feature is refused: the head this
+/// instance last read still lists it, but the commit can still remove it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_feature_is_not_reported_listed_while_its_removal_can_still_land() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let lease = Duration::from_mins(2);
+    let a =
+        Arc::new(Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await);
+    a.create().await;
+    let key = format!("spice_sys_head_features/{TABLE}");
+    let feature = object_store_occ::headlog::INGEST_LOG;
+    a.native
+        .set_head_feature(&key, feature, true)
+        .await
+        .expect("list the feature");
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+    a.requests
+        .gate_reads(|path: &Path| path.as_ref().contains("/leases/"));
+    let head_down = Arc::default();
+    let removal = {
+        let (a, key) = (Arc::clone(&a), key.clone());
+        async move {
+            a.native
+                .set_head_feature(&key, feature, false)
+                .await
+                .map_err(|error| datafusion::error::DataFusionError::External(Box::new(error)))
+        }
+    };
+    let (removal, late) = lose_the_commit_of(removal, &a, &head, &head_down).await;
+    let listed = tokio::time::timeout(
+        Duration::from_secs(5),
+        a.native.set_head_feature(&key, feature, true),
+    )
+    .await;
+    assert!(
+        !matches!(listed, Ok(Ok(()))),
+        "the feature is reported listed while its removal can still land"
+    );
+    a.requests.deliver(late).await.expect("the removal lands");
+    head_down.store(false, std::sync::atomic::Ordering::SeqCst);
+    a.requests.open_reads();
+    let _removed = removal.await.expect("the removal's task");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while let Err(error) = a.native.set_head_feature(&key, feature, true).await {
+        assert!(Instant::now() < deadline, "A lists the feature: {error}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(a);
+    let reopened = Instance::start(&objects, "a", LEASE).await;
+    assert_eq!(
+        reopened.native.head_features(&key).await.expect("the head"),
+        vec![feature.to_string()]
+    );
 }
 
 /// A writer that shuts down with a commit whose outcome is unknown, and whose
@@ -7251,8 +7319,10 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
         let commit = a.requests.held_bytes(late).expect("the held commit");
         assert_eq!(a.files_not_in_head(&objects, &commit).await, 1);
         head_down.store(false, std::sync::atomic::Ordering::SeqCst);
-        // Long enough for the log to read the head and ask for its takeover.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The log read the head, and the takeover it asked for waits at the gate.
+        tokio::time::timeout(Duration::from_secs(15), a.requests.wait_gated(1))
+            .await
+            .expect("the log asks for its takeover");
         assert!(
             a.native.is_reading_back(TABLE),
             "lands={lands}: the dataset serves a state the UPDATE can still change"
@@ -7287,8 +7357,13 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
                 .expect_err("the commit can no longer land");
         }
         wait_for_rows(&earlier, 10).await;
-        a.open_table(&data_url).await;
         let applied = if lands { 5 } else { 0 };
+        assert_eq!(
+            count_and_sum_of(&earlier).await,
+            (count, sum + applied),
+            "lands={lands}: the replaced table"
+        );
+        a.open_table(&data_url).await;
         assert_eq!(
             a.count_and_sum().await,
             (count, sum + applied),

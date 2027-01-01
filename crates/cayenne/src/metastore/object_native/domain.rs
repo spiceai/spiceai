@@ -476,6 +476,9 @@ impl Domain {
                 inner.dataset
             )));
         }
+        // The head a stopped log last read can still be changed by a commit
+        // whose outcome is unknown.
+        inner.ensure_accepting()?;
         inner.head_features.retain(|(name, _)| *name != feature);
         inner.head_features.push((feature, listed));
         // A lent writer may be committing a head prepared before this was asked, so only a

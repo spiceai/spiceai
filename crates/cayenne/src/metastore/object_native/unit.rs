@@ -68,6 +68,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+/// The least time between two renewals asked for through
+/// [`UnitLease::renew_now`]. A renewal that is due does not wait for it.
+const ASKED_RENEWAL_GAP: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Clone, Copy)]
 pub(super) enum Handoff<'a> {
     Transfer(Option<&'a str>),
@@ -1790,16 +1794,26 @@ impl UnitLease {
     /// Keep the lease while any member is open, renewing first at `first`:
     /// renew it, take every member over once it lapses or is handed to this
     /// instance, step down when another instance took it, and answer handoff
-    /// requests.
+    /// requests. A renewal a member asks for comes at least
+    /// [`ASKED_RENEWAL_GAP`] after the last one asked for: the takeover it
+    /// leads to can end with an outcome that is unknown again, which asks for
+    /// another.
     fn keep_while_open(self: &Arc<Self>, first: tokio::time::Instant) {
         let unit = Arc::downgrade(self);
         let renew_now = self.renew_now();
         tokio::spawn(async move {
             let mut at = first;
+            let mut next_asked = tokio::time::Instant::now();
             loop {
+                let asked = async {
+                    renew_now.notified().await;
+                    tokio::time::sleep_until(next_asked).await;
+                };
                 tokio::select! {
                     () = tokio::time::sleep_until(at) => {}
-                    () = renew_now.notified() => {}
+                    () = asked => {
+                        next_asked = tokio::time::Instant::now() + ASKED_RENEWAL_GAP;
+                    }
                 }
                 let Some(unit) = unit.upgrade() else {
                     break;
@@ -2497,6 +2511,130 @@ mod tests {
                 .expect("a leased log has a unit")
                 .keep()
                 .await;
+        }
+
+        /// A takeover that resolves a decided transaction with a commit whose
+        /// outcome is unknown again asks for the next takeover, which does the
+        /// same: they follow each other at a bounded pace, not in a loop, and
+        /// the log resumes once the commit lands.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn takeovers_that_end_unknown_again_are_paced() {
+            use crate::{
+                catalog::{CatalogPublication, MetadataCatalog},
+                metadata::{CreateTableOptions, VortexConfig},
+                metastore::object_native::position,
+            };
+            use cayenne_metastore_actions::proto;
+            use object_store_sim::{Op, fault::FaultStore};
+            use prost::Message;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            const TXN: &str = "01a19500-0000-7000-8000-000000000000";
+            const WATCHED: std::time::Duration = std::time::Duration::from_secs(2);
+            let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+            let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+            let units = units(&store, "a", WriteUnits::default());
+            let x = Arc::new(
+                Domain::create_with_config(
+                    Arc::clone(&store),
+                    Path::from("x"),
+                    NativeCatalogConfig {
+                        publish_attempts: 1,
+                        retry_delay: std::time::Duration::from_millis(1),
+                        ..config("a")
+                    },
+                    true,
+                    None,
+                    "x",
+                    Some(&units),
+                )
+                .await
+                .expect("create the dataset log"),
+            );
+            x.join_unit().await;
+            let table = x
+                .create_table(CreateTableOptions {
+                    table_name: "x".to_string(),
+                    schema: Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                        "id",
+                        arrow_schema::DataType::Int64,
+                        false,
+                    )])),
+                    primary_key: Vec::new(),
+                    on_conflict: None,
+                    base_path: "s3://bucket/v1/datasets/x/data".to_string(),
+                    partition_column: None,
+                    vortex_config: VortexConfig::default(),
+                })
+                .await
+                .expect("create the table");
+            let reservation = x.inner.reserve().await;
+            x.prepare(
+                TXN,
+                &[CatalogPublication {
+                    table_id: &table,
+                    snapshot_id: "txn",
+                    snapshot_sequence: 1,
+                    insert_sequence: None,
+                    delete_files: &[],
+                    insert_pk_bytes: &[],
+                    inline_tombstone: None,
+                    pending_durable_flips: &[],
+                    dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
+                    files: &[],
+                    joins_current_snapshot: false,
+                    full_text_runs: &[],
+                    lookup_runs: &[],
+                }],
+            )
+            .await
+            .expect("prepare the transaction");
+            drop(reservation);
+            store
+                .put(
+                    &Path::from(format!("transactions/{TXN}/decision")),
+                    PutPayload::from(
+                        proto::Decision {
+                            outcome: proto::Outcome::Commit as i32,
+                        }
+                        .encode_to_vec(),
+                    ),
+                )
+                .await
+                .expect("decide the transaction");
+
+            // The first head write after a renewal is the takeover; every
+            // other one is a commit, and fails.
+            let lease = Path::from("x/leases/writer.json");
+            let head = Path::from("x/head");
+            let renewed = AtomicBool::new(false);
+            faults.fail_while(Op::Cas, move |path| {
+                if path == &lease {
+                    renewed.store(true, Ordering::SeqCst);
+                }
+                path == &head && !renewed.swap(false, Ordering::SeqCst)
+            });
+            let before = x.writer_generation().await.expect("a writes x");
+            x.commit_actions(vec![position("other", "1", Some(vec![1]))])
+                .await
+                .expect_err("the commit fails");
+            tokio::time::sleep(WATCHED).await;
+            faults.clear_rules();
+            let takeovers = self::head(&store, "x").await.expect("a head") - before;
+            assert!(
+                (2..=3).contains(&takeovers),
+                "{takeovers} takeovers in {WATCHED:?}"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while x.writer_generation().await.is_none() {
+                assert!(std::time::Instant::now() < deadline, "x is written again");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(
+                x.inner.take().await.reader.state.prepared.is_empty(),
+                "the transaction is resolved"
+            );
         }
 
         /// A unit one of whose members never opens keeps its writes closed,
