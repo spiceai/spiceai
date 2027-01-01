@@ -14,16 +14,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Which filters `SchemaCastScanExec` lets the optimizer move below its cast.
+//! What `SchemaCastScanExec` lets the optimizer conclude about a column it casts.
 
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, SchemaRef};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::expressions::{col, is_not_null};
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::ChildrenPropertiesMode;
 use datafusion::physical_plan::filter_pushdown::{FilterPushdownPhase, PushedDown};
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::{ExecutionPlan, Partitioning, ReplaceChildrenOptions};
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 
 fn schema(types: &[DataType]) -> SchemaRef {
@@ -56,7 +58,10 @@ fn a_filter_on_a_recast_column_stays_above_only_when_asked_to() {
     };
     let strict: Arc<dyn ExecutionPlan> = Arc::new(cast().recast_columns_stay_above());
     let rebuilt = Arc::clone(&strict)
-        .with_new_children(vec![Arc::new(EmptyExec::new(Arc::clone(&held)))])
+        .replace_children(
+            vec![Arc::new(EmptyExec::new(Arc::clone(&held)))],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
         .expect("the cast is rebuilt");
 
     let plans: [(&dyn ExecutionPlan, _); 3] = [
@@ -84,5 +89,28 @@ fn a_filter_on_a_recast_column_stays_above_only_when_asked_to() {
             .map(|filter| matches!(filter.discriminant, PushedDown::Yes))
             .collect();
         assert_eq!(forwarded, expected);
+    }
+}
+
+/// Equal values of two types can have different hashes, so rows that were partitioned by one type
+/// are not partitioned by the other.
+#[test]
+fn a_recast_column_ends_the_claim_to_the_partitioning_of_the_input() {
+    for (from, to, kept) in [
+        (DataType::Utf8, DataType::Utf8, true),
+        (DataType::Utf8, DataType::Utf8View, false),
+    ] {
+        let held = schema(&[from, DataType::Int64]);
+        let key = col("c0", &held).expect("the column exists");
+        let input = RepartitionExec::try_new(
+            Arc::new(EmptyExec::new(held)),
+            Partitioning::Hash(vec![key], 3),
+        )
+        .expect("the input is partitioned");
+        let cast = SchemaCastScanExec::new(Arc::new(input), schema(&[to, DataType::Int64]))
+            .recast_columns_stay_above();
+        let partitioning = cast.properties().output_partitioning();
+        assert_eq!(partitioning.partition_count(), 3);
+        assert_eq!(matches!(partitioning, Partitioning::Hash(..)), kept);
     }
 }

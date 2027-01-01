@@ -41,8 +41,8 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
-    InputDistributionRequirements, PhysicalExpr, PlanProperties, ReplaceChildrenOptions,
-    SortOrderPushdownResult, StatisticsArgs, StatisticsContext,
+    InputDistributionRequirements, Partitioning, PhysicalExpr, PlanProperties,
+    ReplaceChildrenOptions, SortOrderPushdownResult, StatisticsArgs, StatisticsContext,
     expressions::{Column, PhysicalSortExpr},
 };
 use futures::StreamExt;
@@ -68,16 +68,28 @@ impl SchemaCastScanExec {
     /// Without this, both move below the cast as they are written, for the output's types. They can
     /// mean something else there: as text, `10 days` comes before `2 days`, a narrower float rounds
     /// a sum to another value, and `Utf8` cannot be compared with a `Utf8View` literal.
+    ///
+    /// The input's partitioning is not claimed either when a column is cast: equal values of two
+    /// types can have different hashes, so a join would miss matches.
     #[must_use]
     pub fn recast_columns_stay_above(mut self) -> Self {
         self.holds_recast_columns = true;
+        if !self.held_columns().is_empty() {
+            let partitions = self.properties.output_partitioning().partition_count();
+            self.properties = Arc::new(
+                PlanProperties::clone(&self.properties)
+                    .with_partitioning(Partitioning::UnknownPartitioning(partitions)),
+            );
+        }
         self
     }
 
     fn recast(&self, input: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Self {
-        Self {
-            holds_recast_columns: self.holds_recast_columns,
-            ..Self::new(input, schema)
+        let cast = Self::new(input, schema);
+        if self.holds_recast_columns {
+            cast.recast_columns_stay_above()
+        } else {
+            cast
         }
     }
 
