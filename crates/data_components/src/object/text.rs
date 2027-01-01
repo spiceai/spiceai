@@ -44,7 +44,10 @@ use object_store::{GetResult, ObjectMeta, ObjectStore, ObjectStoreExt, path::Pat
 use snafu::ResultExt;
 use std::{fmt, sync::Arc};
 
-use crate::object::filter::filter_object_meta;
+use crate::{
+    file_schema_drift::{is_acceleration_refresh, is_appending_acceleration_refresh},
+    object::filter::filter_object_meta,
+};
 
 use super::{ObjectStoreContext, metadata::MetadataColumn};
 use url::Url;
@@ -57,6 +60,9 @@ pub struct ObjectStoreTextTable {
 
     metadata_columns: Vec<MetadataColumn>,
     constraints: Constraints,
+
+    /// The path of the dataset's `from`, for errors. The rest of the URL can hold credentials.
+    source_path: String,
 }
 
 impl std::fmt::Debug for ObjectStoreTextTable {
@@ -81,6 +87,7 @@ impl ObjectStoreTextTable {
             metadata_columns: metadata_columns.unwrap_or_default(),
 
             constraints: Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]),
+            source_path: url.path().to_string(),
         })
     }
 
@@ -203,12 +210,27 @@ impl TableProvider for ObjectStoreTextTable {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let mut object_metas = self.list_and_filter_objects(filters, limit).await?;
+        // A full refresh would replace the accelerated rows with none. An appending one replaces
+        // nothing, and filters can leave out every file of a source that has some.
+        if object_metas.is_empty()
+            && is_acceleration_refresh(state)
+            && !is_appending_acceleration_refresh(state)
+            && self.list_and_filter_objects(&[], Some(1)).await?.is_empty()
+        {
+            return Err(DataFusionError::External(Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "No data files are yet available at '{}'. The source path is missing or has no matching files.",
+                    self.source_path
+                ),
+            ))));
+        }
         if let Some(l) = limit {
             object_metas.truncate(l);
         }
@@ -393,6 +415,67 @@ pub(crate) fn to_sendable_stream(
                     yield Ok(batch);
                 },
                 Err(e) => yield Err(DataFusionError::Execution(format!("{e}"))),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_schema_drift::{
+        mark_acceleration_refresh, mark_appending_acceleration_refresh,
+    };
+    use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+    use object_store::memory::InMemory;
+
+    /// Only a full refresh of a source without a file is refused.
+    #[tokio::test]
+    async fn a_full_refresh_of_a_source_without_files_fails() {
+        let store = Arc::new(InMemory::new());
+        let url = Url::parse("s3://key:CANARY@bucket/notes/").expect("valid url");
+        let table = ObjectStoreTextTable::try_new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            &url,
+            Some(".txt".to_string()),
+            None,
+            None,
+        )
+        .expect("a table");
+
+        let query = SessionConfig::new();
+        let (mut full, mut append) = (query.clone(), query.clone());
+        mark_acceleration_refresh(&mut full);
+        mark_appending_acceleration_refresh(&mut append);
+        let sessions = [query, append, full].map(SessionContext::new_with_config);
+        let other_file = [col("location").eq(lit("notes/other.txt"))];
+
+        // A file with another extension is not one of the dataset's.
+        let path = Path::from("notes/n.csv");
+        store.put(&path, "x".into()).await.expect("written");
+        for (session, refused) in sessions.iter().zip([false, false, true]) {
+            for filters in [&[][..], &other_file] {
+                let scan = table.scan(&session.state(), None, filters, None).await;
+                assert_eq!(scan.is_err(), refused, "{scan:?}");
+                if let Err(error) = scan {
+                    let error = error.to_string();
+                    assert!(
+                        error.contains("No data files are yet available at '/notes/'"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+
+        // An empty file is a row with no text, and a filter that no file matches is no error.
+        let path = Path::from("notes/n.txt");
+        store.put(&path, "".into()).await.expect("written");
+        for session in &sessions {
+            for filters in [&[][..], &other_file] {
+                table
+                    .scan(&session.state(), None, filters, None)
+                    .await
+                    .expect("the source has a file");
             }
         }
     }

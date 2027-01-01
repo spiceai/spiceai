@@ -1,0 +1,70 @@
+name: text-source-removed-keeps-acceleration
+duration: 5s
+description: >
+  When every source file of an accelerated text dataset is removed, a full refresh
+  fails and the last loaded rows stay. A dataset that appends adds no row and stays
+  ready. Once there are files again, the next full refresh loads them.
+
+sources:
+  lake: { kind: files }
+
+variants:
+  cayenne:
+    datasets: &accelerated
+      notes: &full { acceleration: { enabled: true, engine: cayenne, refresh_mode: full, refresh_retry_enabled: false } }
+      one_note: *full
+      appended: { acceleration: { enabled: true, engine: cayenne, refresh_mode: append, refresh_retry_enabled: false } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: text-source-removed-keeps-acceleration
+  datasets:
+    - from: 'file:${sources.lake.path}/notes/'
+      name: notes
+      # The harness writes and removes CSV files. This dataset reads each one as a text.
+      params: &text { file_format: txt, file_extension: .csv }
+    - from: 'file:${sources.lake.path}/notes/part-00000.csv'
+      name: one_note
+      params: *text
+    - from: 'file:${sources.lake.path}/notes/'
+      name: appended
+      params: *text
+
+steps:
+  - generate:
+      lake: &notes
+        table: notes
+        rows: 4
+        seed: 7
+        files: 2
+        format: csv
+        columns: [{ name: id, sequence: 1 }]
+  - start: {}
+  - query: SELECT count(*) AS files FROM notes
+    expect: { rows: [[2]] }
+  - query: SELECT count(*) AS files FROM one_note
+    expect: { rows: [[1]] }
+  - query: SELECT count(*) AS files FROM appended
+    expect: { rows: [[2]] }
+
+  # An empty directory.
+  - generate:
+      lake: { <<: *notes, rows: 0, files: 0 }
+  - refresh: { dataset: notes, expect-error: true }
+  - refresh: { dataset: one_note, expect-error: true }
+  - assert-log: { contains: 'dataset notes .*No data files are yet available at' }
+  - assert-log: { contains: 'dataset one_note .*No data files are yet available at' }
+  - query: SELECT content FROM notes ORDER BY content
+    expect: { rows: [["id\n1\n2\n"], ["id\n3\n4\n"]] }
+  - query: SELECT content FROM one_note
+    expect: { rows: [["id\n1\n2\n"]] }
+  - refresh: appended
+  - query: SELECT count(*) AS files FROM appended
+    expect: { rows: [[2]] }
+
+  - generate:
+      lake: { <<: *notes, rows: 3, files: 3 }
+  - refresh: notes
+  - query: SELECT content FROM notes ORDER BY content
+    expect: { rows: [["id\n1\n"], ["id\n2\n"], ["id\n3\n"]] }
