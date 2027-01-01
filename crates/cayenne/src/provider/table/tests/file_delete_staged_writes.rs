@@ -400,65 +400,71 @@ async fn an_inline_flush_for_a_delete_is_refused_while_a_staged_write_replaces_a
     );
 }
 
-/// Compaction of a table with position deletes flushes the inline rows too. Here a
-/// write stages between that pass's check for staged writes and its `write_lock`.
+/// A write stages between the check for staged writes that compaction of a table with
+/// position deletes makes and its `write_lock`. The write replaces key 1, which is
+/// inline, or key 3, which is in a file the pass rewrites.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn position_compaction_keeps_one_row_for_a_key_a_staged_write_replaces() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let catalog = catalog_in(&dir).await;
-    let table = Table::empty(
-        "file_delete_position",
-        &dir,
-        &catalog,
-        DeletionMode::Position,
-    )
-    .await;
-    let held = table.provider.hold_post_write_maintenance();
-    for rows in [&[(3, 0), (5, 0)][..], &[(3, 1), (5, 1)], &[(1, 0)]] {
-        table.write(rows).await;
+    for (replaced, rows) in [
+        (1, [(1, 2), (2, 2), (3, 1), (5, 1)]),
+        (3, [(1, 0), (2, 2), (3, 2), (5, 1)]),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let catalog = catalog_in(&dir).await;
+        let table = Table::empty(
+            "file_delete_position",
+            &dir,
+            &catalog,
+            DeletionMode::Position,
+        )
+        .await;
+        let held = table.provider.hold_post_write_maintenance();
+        for rows in [&[(3, 0), (5, 0)][..], &[(3, 1), (5, 1)], &[(1, 0)]] {
+            table.write(rows).await;
+        }
+        assert_eq!(
+            table.provider.cached_inlined_row_count(),
+            1,
+            "premise: key 1 is inline"
+        );
+        let writer = table.provider.write_lock_arc().lock_owned().await;
+        let table = Arc::new(table);
+        let (writing, compacting) = (Arc::clone(&table), Arc::clone(&table));
+        // `write_lock` is fair: the write, which asks first, takes it first.
+        let stage = tokio::spawn(async move { writing.stage(&[(replaced, 2), (2, 2)]).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let compaction = tokio::spawn(async move {
+            compacting
+                .provider
+                .compact_current_snapshot_small_files()
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !compaction.is_finished(),
+            "premise: compaction waits for `write_lock`"
+        );
+        drop(writer);
+        let staged = stage.await.expect("the write stages");
+        let compacted = tokio::time::timeout(TIMEOUT, compaction).await;
+        let compacted = compacted
+            .expect("compaction ends")
+            .expect("compaction runs");
+        staged.finish().await.expect("the write publishes");
+        assert_eq!(table.rows().await, rows, "key {replaced}");
+        assert_eq!(
+            compacted.expect("compaction"),
+            replaced == 3,
+            "key {replaced}: a pass that would flush a replaced row is left to the next trigger"
+        );
+        let compacted = table.provider.compact_current_snapshot_small_files().await;
+        assert!(compacted.expect("compaction"), "the next pass compacts");
+        assert_eq!(table.rows().await, rows, "key {replaced}: compacted");
+        drop(held);
+        let mut table = Arc::into_inner(table).expect("the tasks ended");
+        table.reopen().await;
+        assert_eq!(table.rows().await, rows, "key {replaced}: reopened");
     }
-    assert_eq!(
-        table.provider.cached_inlined_row_count(),
-        1,
-        "premise: key 1 is inline"
-    );
-    let writer = table.provider.write_lock_arc().lock_owned().await;
-    let table = Arc::new(table);
-    let (writing, compacting) = (Arc::clone(&table), Arc::clone(&table));
-    // `write_lock` is fair: the write, which asks first, takes it first.
-    let stage = tokio::spawn(async move { writing.stage_replacement().await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let compaction = tokio::spawn(async move {
-        compacting
-            .provider
-            .compact_current_snapshot_small_files()
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !compaction.is_finished(),
-        "premise: compaction waits for `write_lock`"
-    );
-    drop(writer);
-    let staged = stage.await.expect("the write stages");
-    let compacted = tokio::time::timeout(TIMEOUT, compaction).await;
-    let compacted = compacted
-        .expect("compaction ends")
-        .expect("compaction runs");
-    staged.finish().await.expect("the write publishes");
-    let rows = [(1, 1), (2, 1), (3, 1), (5, 1)];
-    assert_eq!(table.rows().await, rows);
-    assert!(
-        !compacted.expect("compaction"),
-        "the pass is left to the next trigger"
-    );
-    let compacted = table.provider.compact_current_snapshot_small_files().await;
-    assert!(compacted.expect("compaction"), "the next pass compacts");
-    assert_eq!(table.rows().await, rows);
-    drop(held);
-    let mut table = Arc::into_inner(table).expect("the tasks ended");
-    table.reopen().await;
-    assert_eq!(table.rows().await, rows, "reopened");
 }
 
 /// Key 7 is current in the main snapshot, and an expired version in the only
@@ -570,7 +576,7 @@ async fn retention_leaves_no_snapshot_in_a_table_without_files() {
     drop(held);
     table.reopen().await;
     assert!(table.provider.protected_snapshot_ids().is_empty());
-    assert!(table.rows().await.is_empty());
+    assert_eq!(table.rows().await, [] as [(i64, i64); 0]);
 }
 
 /// Retention that cannot register the empty snapshot deletes nothing.
