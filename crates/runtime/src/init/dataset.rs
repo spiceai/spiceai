@@ -845,9 +845,10 @@ impl Runtime {
 
     async fn load_dataset_connector(&self, ds: Arc<Dataset>) -> Result<Arc<dyn DataConnector>> {
         self.dataset_loads.attempting(&ds.name);
-        self.build_dataset_connector(Arc::clone(&ds))
-            .await
-            .map_err(|err| self.report_connector_failure(&ds, err))
+        match self.build_dataset_connector(Arc::clone(&ds)).await {
+            Ok(connector) => Ok(connector),
+            Err(err) => Err(self.report_connector_failure(&ds, err).await),
+        }
     }
 
     /// Builds `ds`'s connector and registers the component metrics it offers.
@@ -872,8 +873,8 @@ impl Runtime {
 
     /// Builds the connector of an edited `ds` if initializing its accelerator deletes the
     /// files that its registered table reads, so an edit that cannot load leaves that
-    /// table whole. Returns the connector to load with, or `None` for a sink: it takes its
-    /// schema from the stored acceleration, so it is built again once that is gone.
+    /// table whole. Returns the connector to load with, or `None` when it has to be built
+    /// again once the previous acceleration is gone.
     async fn connector_before_recreate(
         &self,
         ds: &Arc<Dataset>,
@@ -884,14 +885,13 @@ impl Runtime {
         }) else {
             return Ok(None);
         };
-        // The initialization refuses or skips these itself, and deletes nothing. A replica
-        // needs no connector.
+        // The initialization refuses or skips these itself, and deletes nothing. Only a
+        // table that is known not to be a replica loads from its source.
         if !self.df.table_exists(&ds.name)
             || check_dataset(ds, self.role()).is_err()
-            || matches!(
+            || !matches!(
                 self.stored_replica_table(ds).await,
-                Ok(data_accelerator_api::StoredReplicaTable::Present { .. }
-                    | data_accelerator_api::StoredReplicaTable::NotArrived { .. })
+                Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
             )
         {
             return Ok(None);
@@ -920,17 +920,42 @@ impl Runtime {
             return Err(err);
         }
         self.dataset_loads.attempting(&ds.name);
-        match self.get_dataconnector_from_dataset(Arc::clone(ds)).await {
-            Ok(connector) => Ok((!runtime_acceleration::acceleration::is_sink_connector(
-                ds.source(),
-            ))
-            .then_some(connector)),
+        match self.connector_for_edit(ds).await {
+            Ok(connector) => Ok(connector),
             Err(err) => {
-                let err = self.report_connector_failure(ds, err);
+                let err = self.report_connector_failure(ds, err).await;
                 tracing::error!("Unable to update dataset {}: {err}", ds.name);
                 Err(err)
             }
         }
+    }
+
+    /// The connector to load an edited `ds` with, built while its previous table serves.
+    /// `None` when it can be built, but not kept:
+    /// - a sink takes its schema from the stored acceleration;
+    /// - a queue that delivers to Drasi continues where the one of the previous table
+    ///   stops.
+    async fn connector_for_edit(
+        &self,
+        ds: &Arc<Dataset>,
+    ) -> Result<Option<Arc<dyn DataConnector>>> {
+        if let Some(drasi) = ds.drasi.as_ref().filter(|drasi| is_drasi_forwarding(drasi)) {
+            crate::drasi::delivery_sink(ds, drasi).map_err(|source| {
+                Error::UnableToInitializeDataConnector {
+                    source: Box::new(source),
+                }
+            })?;
+            let mut without_delivery = Dataset::clone(ds);
+            without_delivery.drasi = None;
+            self.get_dataconnector_from_dataset(Arc::new(without_delivery))
+                .await?;
+            return Ok(None);
+        }
+        let connector = self.get_dataconnector_from_dataset(Arc::clone(ds)).await?;
+        Ok(
+            (!runtime_acceleration::acceleration::is_sink_connector(ds.source()))
+                .then_some(connector),
+        )
     }
 
     /// [`Self::initialize_datasets_accelerators`] for the edits of a Spicepod change. No
@@ -974,11 +999,11 @@ impl Runtime {
     /// `try_load_dataset_once` and the hot-reload path in `update_dataset` --
     /// propagate it without reporting it again, so one failure is counted once and
     /// writes one status. See #12365.
-    fn report_connector_failure(&self, ds: &Dataset, err: Error) -> Error {
+    async fn report_connector_failure(&self, ds: &Dataset, err: Error) -> Error {
         let spaced_tracer = Arc::clone(&self.spaced_tracer);
         let ds_name = &ds.name;
-        // A table that is still registered goes on serving.
-        let message = if self.df.table_exists(ds_name) {
+        // A table that loaded before goes on serving.
+        let message = if self.df.serves_loaded_dataset(ds_name).await {
             err.to_string()
         } else {
             load_failure_status(ds, &err.to_string())

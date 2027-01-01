@@ -70,6 +70,19 @@ steps:
   - query: SELECT v FROM edited ORDER BY id DESC
     expect: { rows: [[a2], [a1]] }
 
+  # The source loads, but what forwards its changes cannot be set up.
+  - edit-spicepod:
+      datasets:
+        edited:
+          from: 'file:${sources.lake.path}/b.csv'
+          params: *csv
+          drasi: { forwarding: enabled, source_id: lake, transport: http }
+  - assert-log: { contains: 'drasi_http_endpoint' }
+    eventually: 15s
+  - assert-files: { unchanged-since: loaded }
+  - query: SELECT id, v FROM edited ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+
   # The table that stands still refreshes from the source it was loaded from.
   - source-exec:
       lake: |
@@ -80,7 +93,7 @@ steps:
 
   - edit-spicepod:
       datasets:
-        edited: { from: 'file:${sources.lake.path}/b.csv', params: *csv }
+        edited: { drasi: { forwarding: disabled } }
   - query: SELECT id, v FROM edited ORDER BY id
     expect: { rows: [['10', b10]] }
     eventually: 30s
