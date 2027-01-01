@@ -315,7 +315,13 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
         }
         _ => {
             let source_scheme = runtime_object_store::registry::source_scheme(url.scheme());
-            let source_url = runtime_object_store::registry::replace_scheme(url, source_scheme)?;
+            let mut source_url =
+                runtime_object_store::registry::replace_scheme(url, source_scheme)?;
+            // An error quotes the URL, and only its path is needed.
+            source_url.set_fragment(None);
+            source_url.set_query(None);
+            let _ = source_url.set_username("");
+            let _ = source_url.set_password(None);
             let (_, obj_prefix) = object_store::parse_url(&source_url)?;
             let obj_prefix_path = PathBuf::from(&obj_prefix.to_string()); // Convert to std::path::PathBuf
             Ok(obj_prefix_path)
@@ -397,6 +403,12 @@ mod tests {
             let error = get_prefix(&Url::parse(url).expect("valid url")).expect_err(url);
             assert!(error.to_string().contains("over FTP or SFTP"), "{error}");
         }
+        let error = get_prefix(
+            &Url::parse("smb://ann:CANARY1@host/share/?k=CANARY2#user=ann&pass=CANARY3")
+                .expect("valid url"),
+        )
+        .expect_err("a scheme that is not known");
+        assert!(!format!("{error} {error:?}").contains("CANARY"), "{error}");
         assert_eq!(select("sftp://host//a//b/", None), expected("a/b", "all"));
         assert_eq!(
             select(
@@ -649,9 +661,7 @@ mod tests {
             &self,
             prefix: Option<&super::Path>,
         ) -> super::BoxStream<'static, object_store::Result<super::ObjectMeta>> {
-            let prefix = prefix
-                .map(|prefix| format!("{prefix}/"))
-                .unwrap_or_default();
+            let prefix = prefix.map_or_default(|prefix| format!("{prefix}/"));
             let listed: Vec<_> = self
                 .keys
                 .iter()
@@ -744,7 +754,7 @@ mod tests {
         assert!(!read.insert(&Path::from("d/a.txt")));
         assert!(!read.contains(&Path::from("d/a.txt/b.txt")));
         assert!(!read.contains(&Path::from("d/b.txt")));
-        assert!(read.0.is_empty());
+        assert_eq!(read.0, []);
     }
 
     #[tokio::test]

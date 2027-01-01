@@ -109,43 +109,14 @@ const PARTITION_INFER_FILE_LIMIT: usize = 10;
 /// publish an incomplete schema for that full scan.
 const ORC_COLLECTION_SCHEMA_INFER_FILE_LIMIT: usize = 10_000;
 
-/// Where [`ListingSuffix`] was resolved from. Display and secret-masking
-/// follow this origin rather than comparing the suffix string to a parameter:
-/// a secret `file_format: csv` still lists as the hardcoded `.csv`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListingSuffixOrigin {
-    /// Configured `file_extension`.
-    FileExtension,
-    /// Fallback `.{file_format}` for document and unknown formats.
-    FileFormat,
-    /// Path suffix or a structured format's hardcoded default (for example `.csv`).
-    Default,
-}
-
-/// The listing suffix [`ListingTableConnector::get_file_format_and_extension`]
-/// resolved, plus the parameter that produced it when one did.
+/// The listing suffix [`ListingTableConnector::get_file_format_and_extension`] resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListingSuffix {
-    value: String,
-    origin: ListingSuffixOrigin,
-}
+pub struct ListingSuffix(String);
 
 impl ListingSuffix {
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.value
-    }
-
-    /// How this suffix should appear in a user-facing error or warning.
-    #[must_use]
-    fn display(&self, params: &Parameters) -> String {
-        match self.origin {
-            ListingSuffixOrigin::FileExtension => {
-                params.display_value("file_extension", &self.value)
-            }
-            ListingSuffixOrigin::FileFormat => params.display_value("file_format", &self.value),
-            ListingSuffixOrigin::Default => self.value.clone(),
-        }
+        &self.0
     }
 }
 
@@ -153,37 +124,37 @@ impl Deref for ListingSuffix {
     type Target = str;
 
     fn deref(&self) -> &str {
-        &self.value
+        &self.0
     }
 }
 
 impl AsRef<str> for ListingSuffix {
     fn as_ref(&self) -> &str {
-        &self.value
+        &self.0
     }
 }
 
 impl Display for ListingSuffix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.value)
+        f.write_str(&self.0)
     }
 }
 
 impl PartialEq<str> for ListingSuffix {
     fn eq(&self, other: &str) -> bool {
-        self.value == other
+        self.0 == other
     }
 }
 
 impl PartialEq<&str> for ListingSuffix {
     fn eq(&self, other: &&str) -> bool {
-        self.value == *other
+        self.0 == *other
     }
 }
 
 impl PartialEq<String> for ListingSuffix {
     fn eq(&self, other: &String) -> bool {
-        self.value == *other
+        self.0 == *other
     }
 }
 
@@ -1556,7 +1527,7 @@ pub trait ListingTableConnector: DataConnector {
             (Some(format), _) if is_document_file_format(format) => {
                 Ok((
                     None,
-                    file_format_listing_extension(
+                    listing_extension(
                         configured_extension.as_ref(),
                         path_extension.as_ref(),
                         &format!(".{format}"),
@@ -1589,7 +1560,7 @@ pub trait ListingTableConnector: DataConnector {
                             );
                             Ok((
                                 None,
-                                file_format_listing_extension(
+                                listing_extension(
                                     configured_extension.as_ref(),
                                     path_extension.as_ref(),
                                     &format!(".{format}"),
@@ -1614,7 +1585,7 @@ pub trait ListingTableConnector: DataConnector {
                         );
                         Ok((
                             None,
-                            file_format_listing_extension(
+                            listing_extension(
                                 configured_extension.as_ref(),
                                 path_extension.as_ref(),
                                 &format!(".{format}"),
@@ -1638,10 +1609,7 @@ pub trait ListingTableConnector: DataConnector {
             let (file_format, suffix) = result?;
             Ok((
                 file_format,
-                ListingSuffix {
-                    value: format_selected_listing_extension(suffix.as_str()),
-                    origin: suffix.origin,
-                },
+                ListingSuffix(format_selected_listing_extension(suffix.as_str())),
             ))
         } else {
             result
@@ -2610,57 +2578,21 @@ fn listing_extension(
     default_extension: &str,
     file_compression_type: FileCompressionType,
 ) -> ListingSuffix {
-    listing_suffix(
-        configured_extension,
-        path_extension,
-        default_extension,
-        file_compression_type,
-        ListingSuffixOrigin::Default,
-    )
-}
-
-fn file_format_listing_extension(
-    configured_extension: Option<&ParsedFileExtension>,
-    path_extension: Option<&ParsedFileExtension>,
-    default_extension: &str,
-    file_compression_type: FileCompressionType,
-) -> ListingSuffix {
-    listing_suffix(
-        configured_extension,
-        path_extension,
-        default_extension,
-        file_compression_type,
-        ListingSuffixOrigin::FileFormat,
-    )
-}
-
-fn listing_suffix(
-    configured_extension: Option<&ParsedFileExtension>,
-    path_extension: Option<&ParsedFileExtension>,
-    default_extension: &str,
-    file_compression_type: FileCompressionType,
-    fallback_origin: ListingSuffixOrigin,
-) -> ListingSuffix {
     if let Some(extension) = configured_extension {
-        return ListingSuffix {
-            value: extension.file_extension.clone(),
-            origin: ListingSuffixOrigin::FileExtension,
-        };
+        return ListingSuffix(extension.file_extension.clone());
     }
 
     if let Some(extension) = path_extension
         && extension.format_extension.as_deref() == Some(default_extension.trim_start_matches('.'))
     {
-        return ListingSuffix {
-            value: extension.file_extension.clone(),
-            origin: ListingSuffixOrigin::Default,
-        };
+        return ListingSuffix(extension.file_extension.clone());
     }
 
-    ListingSuffix {
-        value: format!("{}{}", default_extension, file_compression_type.get_ext()),
-        origin: fallback_origin,
-    }
+    ListingSuffix(format!(
+        "{}{}",
+        default_extension,
+        file_compression_type.get_ext()
+    ))
 }
 
 /// Whether `format` decodes text values into the file schema's types (JSON and CSV), which it
