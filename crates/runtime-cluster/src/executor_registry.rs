@@ -4335,6 +4335,10 @@ mod tests {
             !registry.serves_every_partition(&table, false),
             "one is not ready"
         );
+        assert!(
+            registry.serves_every_partition(&table, true),
+            "the ready one serves all of a shared copy"
+        );
         ready_executor(&registry, "executor-2", "").await;
         for (why, first, whole) in [
             ("each holds its partition", loaded("p2", &[0]), true),

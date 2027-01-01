@@ -1632,17 +1632,7 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
         return;
     };
 
-    let registry = datafusion.executor_registry();
-    let clients = match registry {
-        Some(registry) => registry.flight_sql_clients_snapshot().await,
-        None => HashMap::new(),
-    };
-    if tracker
-        .is_table_loaded(table, &metadata, datafusion, |executor| {
-            registry.is_none() || clients.contains_key(executor)
-        })
-        .await
-    {
+    if tracker.is_table_loaded(table, &metadata, datafusion).await {
         // Gate readiness on having received at least one executor statistics
         // report for this table. Distributed query plans need the reported
         // row-count statistics to size joins (so DataFusion's cost-based swap
@@ -1653,6 +1643,7 @@ pub(crate) async fn evaluate_table_readiness(datafusion: &DataFusion, table: &Ta
         // `local_executor_table_statistics`), after its load report and
         // periodically. A table without partitions may never get a report. Only
         // gates distributed mode: single-node has no registry.
+        let registry = datafusion.executor_registry();
         if let Some(registry) = registry
             && !metadata.partitions.is_empty()
             && !registry.has_statistics_for(table)
