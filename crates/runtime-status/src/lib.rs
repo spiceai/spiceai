@@ -207,7 +207,8 @@ impl DatasetRecovery<'_> {
     }
 
     /// Publish `Ready` after replay when the visible error came from the
-    /// recovery gate or a failed prior recovery. Preserve a new refresh error.
+    /// recovery gate, an unreadable ingest log or a failed prior recovery.
+    /// Preserve any other refresh error.
     pub fn finish_ready(mut self, replay_gate_error: String) {
         self.replay_gate_error = Some(replay_gate_error);
         self.finished = true;
@@ -253,6 +254,8 @@ impl Drop for DatasetRecovery<'_> {
                 Some(ComponentStatus::Initializing | ComponentStatus::Refreshing) => true,
                 Some(ComponentStatus::Error(Some(message))) => {
                     is_recovery_gate_error(&message, gate_error)
+                        // A refresh can have read this error before the replay cleared it.
+                        || is_unreadable_ingest_log_error(self.table, &message)
                         || (!current.error_during_recovery
                             && self.prior_recovery_error.as_deref() == Some(message.as_str()))
                 }
@@ -751,11 +754,7 @@ impl RuntimeStatus {
             });
         let prior_recovery_error = prior_replay_failure.as_deref().and_then(|failure| {
             match self.get_dataset_status(table) {
-                Some(ComponentStatus::Error(Some(message)))
-                    if message == failure || is_unreadable_ingest_log_error(table, &message) =>
-                {
-                    Some(message)
-                }
+                Some(ComponentStatus::Error(Some(message))) if message == failure => Some(message),
                 _ => None,
             }
         });
@@ -2674,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_replay_preserves_a_wal_read_error_written_during_retry() {
+    fn successful_replay_clears_a_wal_read_error_written_during_retry() {
         let status = RuntimeStatus::new();
         let logs = TableReference::bare("logs");
         let retry = status.begin_dataset_recovery(&logs);
@@ -2685,12 +2684,12 @@ mod tests {
 
         assert_eq!(
             status.get_dataset_status(&logs),
-            Some(ComponentStatus::error_with_message(error))
+            Some(ComponentStatus::Ready)
         );
     }
 
     #[test]
-    fn successful_replay_preserves_a_reissued_prior_wal_read_error() {
+    fn successful_replay_clears_a_reissued_prior_wal_read_error() {
         let status = RuntimeStatus::new();
         let logs = TableReference::bare("logs");
         let failed = status.begin_dataset_recovery(&logs);
@@ -2705,8 +2704,45 @@ mod tests {
 
         assert_eq!(
             status.get_dataset_status(&logs),
-            Some(ComponentStatus::error_with_message(error))
+            Some(ComponentStatus::Ready)
         );
+    }
+
+    #[test]
+    fn an_unreadable_log_error_after_a_successful_replay_stays() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let unreadable = |record: u64| {
+            ComponentStatus::error_with_message(format!(
+                "Failed to query dataset 'logs' (cayenne): acknowledged ingest log record {record} of '/state/000000.seg{UNREADABLE_LOG_SOURCE_SUFFIX}"
+            ))
+        };
+        let gate = || "acknowledged ingest log has not been recovered".to_string();
+
+        // A refresh reports damage before the replay succeeds.
+        status.update_dataset(&logs, ComponentStatus::Refreshing);
+        let first = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, unreadable(2));
+        first.finish_ready(gate());
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+
+        // Damage found after that.
+        status.update_dataset(&logs, unreadable(3));
+        assert_eq!(status.get_dataset_status(&logs), Some(unreadable(3)));
+
+        // Damage found by a later load while an earlier one is still to finish.
+        let earlier = status.begin_dataset_recovery(&logs);
+        let later = status.begin_dataset_recovery(&logs);
+        assert_eq!(status.get_dataset_status(&logs), Some(unreadable(3)));
+        status.update_dataset(&logs, unreadable(4));
+        earlier.finish_ready(gate());
+        assert_eq!(status.get_dataset_status(&logs), Some(unreadable(4)));
+        drop(later);
+        assert_eq!(status.get_dataset_status(&logs), Some(unreadable(4)));
+        assert!(status.dataset_recovery_pending(&logs));
     }
 
     #[test]
