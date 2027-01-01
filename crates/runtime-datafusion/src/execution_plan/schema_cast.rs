@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow_tools::record_batch;
 use async_stream::stream;
 use async_trait::async_trait;
@@ -52,14 +52,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-fn is_text(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Dictionary(_, values) => is_text(values),
-        DataType::RunEndEncoded(_, values) => is_text(values.data_type()),
-        data_type => data_type.is_string(),
-    }
-}
-
 pub struct SchemaCastScanExec {
     input: Arc<dyn ExecutionPlan>,
     /// The target schema requested by the caller
@@ -67,23 +59,42 @@ pub struct SchemaCastScanExec {
     /// The actual output schema (target schema with nullability adjustments from input)
     output_schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    holds_recast_columns: bool,
 }
 
 impl SchemaCastScanExec {
-    /// The output columns whose values compare or add up differently in the input. As text,
-    /// `10 days` comes before `2 days`, and a narrower float rounds a sum to another value.
-    fn columns_compared_differently(&self) -> HashSet<usize> {
+    /// Keeps a filter or sort on a column that this casts to another type above the cast.
+    ///
+    /// Without this, both move below the cast as they are written, for the output's types. They can
+    /// mean something else there: as text, `10 days` comes before `2 days`, a narrower float rounds
+    /// a sum to another value, and `Utf8` cannot be compared with a `Utf8View` literal.
+    #[must_use]
+    pub fn recast_columns_stay_above(mut self) -> Self {
+        self.holds_recast_columns = true;
+        self
+    }
+
+    fn recast(&self, input: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Self {
+        Self {
+            holds_recast_columns: self.holds_recast_columns,
+            ..Self::new(input, schema)
+        }
+    }
+
+    /// The output columns that a filter or sort must stay above the cast for.
+    fn held_columns(&self) -> HashSet<usize> {
+        if !self.holds_recast_columns {
+            return HashSet::new();
+        }
         let input = self.input.schema();
         self.output_schema
             .fields()
             .iter()
             .enumerate()
             .filter(|(_, field)| {
-                input.field_with_name(field.name()).is_ok_and(|column| {
-                    let (from, to) = (column.data_type(), field.data_type());
-                    is_text(from) != is_text(to)
-                        || (from.is_floating() && to.is_floating() && from != to)
-                })
+                input
+                    .field_with_name(field.name())
+                    .is_ok_and(|column| column.data_type() != field.data_type())
             })
             .map(|(index, _)| index)
             .collect()
@@ -93,7 +104,9 @@ impl SchemaCastScanExec {
         let [input]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|_| {
             DataFusionError::Execution("SchemaCastScanExec expects exactly one input".to_string())
         })?;
-        Ok(Arc::new(Self::new(input, Arc::clone(&self.target_schema))))
+        Ok(Arc::new(
+            self.recast(input, Arc::clone(&self.target_schema)),
+        ))
     }
 
     pub fn new(input: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Self {
@@ -142,6 +155,7 @@ impl SchemaCastScanExec {
             target_schema: schema,
             output_schema,
             properties,
+            holds_recast_columns: false,
         }
     }
 
@@ -379,6 +393,7 @@ impl fmt::Debug for SchemaCastScanExec {
             .field("target_schema", &self.target_schema)
             .field("output_schema", &self.output_schema)
             .field("properties", &self.properties)
+            .field("holds_recast_columns", &self.holds_recast_columns)
             .finish()
     }
 }
@@ -588,9 +603,9 @@ impl ExecutionPlan for SchemaCastScanExec {
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let target_schema = Arc::clone(&self.target_schema);
-        self.input.with_fetch(limit).map(|plan| {
-            Arc::new(SchemaCastScanExec::new(plan, target_schema)) as Arc<dyn ExecutionPlan>
-        })
+        self.input
+            .with_fetch(limit)
+            .map(|plan| Arc::new(self.recast(plan, target_schema)) as Arc<dyn ExecutionPlan>)
     }
 
     fn fetch(&self) -> Option<usize> {
@@ -620,7 +635,7 @@ impl ExecutionPlan for SchemaCastScanExec {
         let Some(input) = self.input.try_swapping_with_projection(&input_projection)? else {
             return Ok(None);
         };
-        let swapped = SchemaCastScanExec::new(input, target_schema);
+        let swapped = self.recast(input, target_schema);
         if swapped.schema() != projection.schema() {
             return Ok(None);
         }
@@ -633,8 +648,8 @@ impl ExecutionPlan for SchemaCastScanExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        let recast = self.columns_compared_differently();
-        if recast.is_empty() {
+        let held = self.held_columns();
+        if held.is_empty() {
             return FilterDescription::from_children(parent_filters, &self.children());
         }
         let input = self.input.schema();
@@ -644,7 +659,7 @@ impl ExecutionPlan for SchemaCastScanExec {
             .iter()
             .enumerate()
             .filter(|(index, field)| {
-                !recast.contains(index)
+                !held.contains(index)
                     && input
                         .fields()
                         .get(*index)
@@ -678,19 +693,17 @@ impl ExecutionPlan for SchemaCastScanExec {
         &self,
         order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>, DataFusionError> {
-        let recast = self.columns_compared_differently();
+        let held = self.held_columns();
         if order
             .iter()
             .flat_map(|sort| collect_columns(&sort.expr))
-            .any(|column| recast.contains(&column.index()))
+            .any(|column| held.contains(&column.index()))
         {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
         let target_schema = Arc::clone(&self.target_schema);
         let result = self.input.try_pushdown_sort(order)?;
-        Ok(result.map(|plan| {
-            Arc::new(SchemaCastScanExec::new(plan, target_schema)) as Arc<dyn ExecutionPlan>
-        }))
+        Ok(result.map(|plan| Arc::new(self.recast(plan, target_schema)) as Arc<dyn ExecutionPlan>))
     }
 
     /// Not serializable. Forwarding to the input would ship a plan without the

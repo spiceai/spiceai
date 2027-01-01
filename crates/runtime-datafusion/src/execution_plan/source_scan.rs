@@ -33,8 +33,9 @@ use super::wrap_with_filter;
 ///
 /// The source gets the filters it accepts, except those on a column whose values the accelerated
 /// table holds as another type: text compares differently from the interval it was made from. The
-/// filters the source does not apply exactly are applied to its rows here, and the limit after them. Columns are matched by name: `refresh_sql` can select a
-/// subset of the source's columns, in another order.
+/// filters the source does not apply exactly are applied to its rows here, and the limit after them.
+/// Columns are matched by name: `refresh_sql` can select a subset of the source's columns, in
+/// another order.
 ///
 /// `table_schema` is the accelerated table's, whose types the filters are written for, and
 /// `output_schema` its projection that the caller reads.
@@ -170,7 +171,7 @@ fn cast_to(plan: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Arc<dyn Execution
     if plan.schema().fields() == schema.fields() {
         plan
     } else {
-        Arc::new(SchemaCastScanExec::new(plan, schema))
+        Arc::new(SchemaCastScanExec::new(plan, schema).recast_columns_stay_above())
     }
 }
 

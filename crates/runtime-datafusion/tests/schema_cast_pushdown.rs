@@ -35,52 +35,54 @@ fn schema(types: &[DataType]) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-/// A filter stays above the cast when its column compares differently below it. The other columns
-/// of the same scan keep their pushdown.
+/// With `recast_columns_stay_above`, a filter stays above the cast when its column has another type
+/// below it, and the other columns of the same scan keep their pushdown. Without it, each filter
+/// moves below the cast.
 #[test]
-fn a_filter_stays_above_a_cast_that_changes_how_its_column_compares() {
-    let text_dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-    let number_dictionary =
-        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64));
+fn a_filter_on_a_recast_column_stays_above_only_when_asked_to() {
+    let interval = DataType::Interval(IntervalUnit::DayTime);
     let columns = [
-        (DataType::Int64, DataType::Int64, PushedDown::Yes),
-        (DataType::Utf8, DataType::Utf8View, PushedDown::Yes),
-        (text_dictionary, DataType::Utf8, PushedDown::Yes),
-        (DataType::Float32, DataType::Float32, PushedDown::Yes),
-        (DataType::Float16, DataType::Float32, PushedDown::No),
-        (
-            DataType::Interval(IntervalUnit::DayTime),
-            DataType::Utf8,
-            PushedDown::No,
-        ),
-        (number_dictionary, DataType::Utf8, PushedDown::No),
-        (DataType::Utf8, DataType::Int64, PushedDown::No),
+        (DataType::Int64, DataType::Int64),
+        (DataType::Utf8View, DataType::Utf8View),
+        (DataType::Utf8, DataType::Utf8View),
+        (DataType::Float16, DataType::Float32),
+        (interval, DataType::Utf8),
     ];
-    let held = schema(&columns.each_ref().map(|(from, _, _)| from.clone()));
-    let read = schema(&columns.each_ref().map(|(_, to, _)| to.clone()));
-    let cast = SchemaCastScanExec::new(Arc::new(EmptyExec::new(held)), Arc::clone(&read));
-    let filters = read
-        .fields()
-        .iter()
-        .map(|field| {
-            is_not_null(col(field.name(), &read).expect("the column exists"))
-                .expect("a valid filter")
-        })
-        .collect();
-
-    let described = cast
-        .gather_filters_for_pushdown(FilterPushdownPhase::Pre, filters, &ConfigOptions::new())
-        .expect("the filters are described");
-
-    let [forwarded] = &described.parent_filters()[..] else {
-        panic!("the cast has one input");
+    let held = schema(&columns.each_ref().map(|(from, _)| from.clone()));
+    let read = schema(&columns.each_ref().map(|(_, to)| to.clone()));
+    let cast = || {
+        let input = Arc::new(EmptyExec::new(Arc::clone(&held)));
+        SchemaCastScanExec::new(input, Arc::clone(&read))
     };
-    assert_eq!(forwarded.len(), columns.len());
-    for ((from, to, expected), forwarded) in columns.iter().zip(forwarded) {
-        assert_eq!(
-            matches!(forwarded.discriminant, PushedDown::Yes),
-            matches!(expected, PushedDown::Yes),
-            "{from} cast to {to}"
-        );
+    let strict: Arc<dyn ExecutionPlan> = Arc::new(cast().recast_columns_stay_above());
+    let rebuilt = Arc::clone(&strict)
+        .with_new_children(vec![Arc::new(EmptyExec::new(Arc::clone(&held)))])
+        .expect("the cast is rebuilt");
+
+    let plans: [(&dyn ExecutionPlan, _); 3] = [
+        (&cast(), [true; 5]),
+        (strict.as_ref(), [true, true, false, false, false]),
+        (rebuilt.as_ref(), [true, true, false, false, false]),
+    ];
+    for (plan, expected) in plans {
+        let filters = read
+            .fields()
+            .iter()
+            .map(|field| {
+                is_not_null(col(field.name(), &read).expect("the column exists"))
+                    .expect("a valid filter")
+            })
+            .collect();
+        let described = plan
+            .gather_filters_for_pushdown(FilterPushdownPhase::Pre, filters, &ConfigOptions::new())
+            .expect("the filters are described");
+        let [forwarded] = &described.parent_filters()[..] else {
+            panic!("the cast has one input");
+        };
+        let forwarded: Vec<bool> = forwarded
+            .iter()
+            .map(|filter| matches!(filter.discriminant, PushedDown::Yes))
+            .collect();
+        assert_eq!(forwarded, expected);
     }
 }
