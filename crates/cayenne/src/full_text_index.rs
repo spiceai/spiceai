@@ -406,6 +406,14 @@ impl FullTextError {
             },
         }
     }
+
+    /// Keep a refused memory reservation distinct from other query failures.
+    pub(crate) fn into_datafusion_error(self) -> DataFusionError {
+        match self {
+            Self::OutOfMemory(message) => DataFusionError::ResourcesExhausted(message),
+            Self::Failed(message) => DataFusionError::Execution(message),
+        }
+    }
 }
 
 impl From<String> for FullTextError {
@@ -710,6 +718,28 @@ pub(crate) fn encode_observed(
         })
         .collect::<Result<Vec<_>, String>>()?;
     encode_builders(builders, pool)
+}
+
+/// Analyze and encode unpublished batches with the writer's analyzer
+/// and memory accounting. The run belongs only to the querying snapshot.
+pub(crate) fn encode_held(
+    config: &FullTextWrite,
+    batches: &std::collections::BTreeMap<Path, RecordBatch>,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
+    let mut inputs = Vec::with_capacity(batches.len());
+    for (name, batch) in batches {
+        let column = batch
+            .column_by_name(&config.column)
+            .ok_or_else(|| format!("The export has no '{}' column", config.column))?;
+        let mut file = PendingFile::new(pool);
+        file.analyze(config, column)?;
+        inputs.push((name.as_ref(), file));
+    }
+    encode_builders(
+        inputs.iter().map(|(name, file)| (*name, &file.builder)),
+        pool,
+    )
 }
 
 /// Encode analyzed rows, each under its file's final key, into one run.

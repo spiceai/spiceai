@@ -59,6 +59,11 @@ pub enum SpiceExternalError {
     SchemaChangedDuringPlanning {
         table: String,
     },
+    /// An acknowledged ingest-log record is unreadable, so this dataset cannot
+    /// answer a complete query until its log is repaired.
+    IngestLogUnreadable {
+        message: String,
+    },
 }
 
 impl SpiceExternalError {
@@ -80,6 +85,30 @@ impl SpiceExternalError {
     ) -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(Self::SchemaChangedDuringPlanning { table })
     }
+
+    #[must_use]
+    pub fn ingest_log_unreadable(message: String) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(Self::IngestLogUnreadable { message })
+    }
+}
+
+/// The same recovery instruction for a writer and every replica of an
+/// affected Cayenne dataset.
+#[must_use]
+pub fn unreadable_ingest_log_message(dataset: &str, seq: u64, path: &std::path::Path) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): acknowledged ingest log record {seq} of '{}' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        path.display()
+    )
+}
+
+/// Refuse queries between loading a dataset and verifying the acknowledged
+/// exports that its ingest log may still hold.
+#[must_use]
+pub fn unrecovered_ingest_log_message(dataset: &str) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): its acknowledged ingest log has not been recovered, so a complete result cannot be returned. Retry after recovery. If the dataset stays unavailable, inspect `/v1/datasets?status=true` and restore the named log file from backup. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
 }
 
 impl std::error::Error for SpiceExternalError {}
@@ -91,7 +120,8 @@ impl Display for SpiceExternalError {
                 f,
                 "Acceleration not ready; loading initial data for {dataset_name}"
             ),
-            SpiceExternalError::PartitionsUnavailable { message } => write!(f, "{message}"),
+            SpiceExternalError::PartitionsUnavailable { message }
+            | SpiceExternalError::IngestLogUnreadable { message } => write!(f, "{message}"),
             SpiceExternalError::SchemaChangedDuringPlanning { table } => write!(
                 f,
                 "Table '{table}' changed schema while planning the query, so no result rows were returned. Retry the query to read the table with its new schema."
@@ -128,6 +158,16 @@ pub fn is_partitions_unavailable(e: &DataFusionError) -> bool {
         source
             .downcast_ref::<SpiceExternalError>()
             .is_some_and(|e| matches!(e, SpiceExternalError::PartitionsUnavailable { .. }))
+    })
+}
+
+/// Whether a query would omit an acknowledged export from a damaged ingest log.
+#[must_use]
+pub fn is_ingest_log_unreadable(e: &DataFusionError) -> bool {
+    has_external_cause(e, &|source| {
+        source
+            .downcast_ref::<SpiceExternalError>()
+            .is_some_and(|e| matches!(e, SpiceExternalError::IngestLogUnreadable { .. }))
     })
 }
 
