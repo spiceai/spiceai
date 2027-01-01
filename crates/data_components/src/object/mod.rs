@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 pub mod filter;
 pub mod metadata;
@@ -114,7 +114,7 @@ impl ObjectStoreContext {
         let ctx = self.clone();
         let store = Arc::clone(&self.store);
         let lists_markers = self.lists_markers;
-        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let seen = Arc::new(Mutex::new(ReadFiles::default()));
         let files = Arc::clone(&seen);
         listed
             .filter(move |meta| {
@@ -167,27 +167,65 @@ async fn is_one_file(
     found: object_store::Result<ObjectMeta>,
     listing: impl FnOnce() -> BoxStream<'static, object_store::Result<ObjectMeta>>,
 ) -> object_store::Result<bool> {
-    let smallest = match found {
+    let readable = match found {
         Ok(meta) if meta.size > 0 => return Ok(true),
         // SMB and NFS answer so for a folder too, but do not list it.
-        Ok(_) => 0,
+        Ok(_) => true,
         Err(object_store::Error::NotFound { .. }) => return Ok(false),
-        // Credentials that can list but not read still answer a metadata table. An empty object
-        // can be the marker `a.txt/`.
+        // Credentials that can list but not read still answer a metadata table.
         Err(
             object_store::Error::PermissionDenied { .. }
             | object_store::Error::Unauthenticated { .. },
-        ) => 1,
+        ) => false,
         Err(error) => return Err(error),
     };
+    let (mut empty, mut below) = (false, false);
     let mut listed = listing();
     while let Some(meta) = listed.next().await {
         let meta = meta?;
-        if meta.location == *path && meta.size >= smallest {
-            return Ok(true);
+        if meta.location == *path {
+            if readable || meta.size > 0 {
+                return Ok(true);
+            }
+            empty = true;
+        } else {
+            below |= meta.location.prefix_matches(path);
+        }
+        if empty && below {
+            return Err(object_store::Error::PermissionDenied {
+                path: path.to_string(),
+                source: format!(
+                    "'{path}' is listed as an empty object and as a folder, and Spice is not allowed to read it to tell which one `from` names. Allow Spice to read '{path}', or end `from` with '/' to read the folder"
+                )
+                .into(),
+            });
         }
     }
     Ok(false)
+}
+
+/// The files read so far whose location starts that of the last one. A store lists its keys in
+/// order, so `a.txt` is still here when the marker `a.txt/` follows, and the rest can go.
+#[derive(Default)]
+struct ReadFiles(Vec<Path>);
+
+impl ReadFiles {
+    fn contains(&mut self, location: &Path) -> bool {
+        while let Some(last) = self.0.last()
+            && !location.as_ref().starts_with(last.as_ref())
+        {
+            self.0.pop();
+        }
+        self.0.last() == Some(location)
+    }
+
+    fn insert(&mut self, location: &Path) -> bool {
+        let new = !self.contains(location);
+        if new {
+            self.0.push(location.clone());
+        }
+        new
+    }
 }
 
 enum Listed {
@@ -199,9 +237,9 @@ enum Listed {
 impl Listed {
     /// The object, unless a file of its location is in `seen`. What can be a marker is not
     /// added, so it never hides a file that is listed after it.
-    fn unless_read(self, seen: &mut HashSet<Path>) -> Option<ObjectMeta> {
+    fn unless_read(self, seen: &mut ReadFiles) -> Option<ObjectMeta> {
         match self {
-            Self::File(meta) => seen.insert(meta.location.clone()).then_some(meta),
+            Self::File(meta) => seen.insert(&meta.location).then_some(meta),
             Self::FileOrMarker(meta) => (!seen.contains(&meta.location)).then_some(meta),
         }
     }
@@ -274,8 +312,6 @@ pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error
     }
 }
 
-const MAX_SUFFIX_LENGTH: usize = 95;
-
 fn parse_prefix_and_selection(
     url: &Url,
     suffix: Option<String>,
@@ -291,15 +327,6 @@ fn parse_prefix_and_selection(
             .unwrap_or_default()
             .to_string();
         return Ok((folder, Selection::Object(object_path(&prefix), suffix)));
-    }
-    if let Some(suffix) = &suffix
-        && suffix.len() > MAX_SUFFIX_LENGTH
-    {
-        return Err(format!(
-            "File extension too long ({} chars). Maximum allowed: {MAX_SUFFIX_LENGTH}",
-            suffix.len()
-        )
-        .into());
     }
     Ok((prefix, suffix.map_or(Selection::All, Selection::Suffix)))
 }
@@ -333,6 +360,12 @@ mod tests {
         assert_eq!(
             select("s3://bucket/reports.v1/", Some(".txt")),
             expected("reports.v1", "suffix .txt")
+        );
+        // A suffix is compared as text, whatever its length.
+        let long = format!(".{}", "x".repeat(200));
+        assert_eq!(
+            select("s3://bucket/reports.v1/", Some(&long)),
+            expected("reports.v1", &format!("suffix {long}"))
         );
         assert_eq!(
             select("s3://bucket/notes/report(1).txt", Some(".txt")),
@@ -502,8 +535,11 @@ mod tests {
                 true,
             ),
             (refused(), vec![below.clone(), meta("d/a.txt", 3)], true),
-            // Refused, an empty object can be the marker `d/a.txt/`.
-            (refused(), vec![meta("d/a.txt", 0), below.clone()], false),
+            (
+                refused(),
+                vec![meta("d/a.txt", 0), meta("d/a.txt2", 1)],
+                false,
+            ),
             (refused(), vec![below.clone()], false),
         ] {
             let label = format!("{found:?} {listed:?}");
@@ -511,6 +547,45 @@ mod tests {
             let is_file = is_one_file(&path, found, || listed).await;
             assert_eq!(is_file.expect("decided"), expected, "{label}");
         }
+
+        // The empty object can be the file `d/a.txt` or the marker `d/a.txt/`.
+        for listed in [
+            vec![meta("d/a.txt", 0), below.clone()],
+            vec![below.clone(), meta("d/a.txt", 0)],
+        ] {
+            let listed = futures::stream::iter(listed.into_iter().map(Ok)).boxed();
+            let error = is_one_file(&path, refused(), || listed)
+                .await
+                .expect_err("either one");
+            assert!(error.to_string().contains("end `from` with '/'"), "{error}");
+        }
+    }
+
+    /// Keys that sort between `a.txt` and `a.txt/` do not make a scan forget the file, and the
+    /// others are not kept.
+    #[test]
+    fn keeps_only_files_whose_marker_can_follow() {
+        use super::*;
+
+        let mut read = ReadFiles::default();
+        for i in 0..10_000 {
+            assert!(read.insert(&Path::from(format!("d/{i:05}.txt"))));
+            assert_eq!(read.0.len(), 1);
+        }
+        for key in [
+            "d/a.txt",
+            "d/a.txt b",
+            "d/a.txt-1",
+            "d/a.txt-10",
+            "d/a.txt.gz",
+        ] {
+            assert!(read.insert(&Path::from(key)), "{key}");
+        }
+        assert!(read.contains(&Path::from("d/a.txt")));
+        assert!(!read.insert(&Path::from("d/a.txt")));
+        assert!(!read.contains(&Path::from("d/a.txt/b.txt")));
+        assert!(!read.contains(&Path::from("d/b.txt")));
+        assert!(read.0.is_empty());
     }
 
     #[tokio::test]
@@ -646,7 +721,7 @@ mod tests {
         };
         let file = || Listed::File(meta(7, 1_000, None));
         let read = |objects: Vec<Listed>| -> Vec<u64> {
-            let mut seen = HashSet::new();
+            let mut seen = ReadFiles::default();
             let read = objects.into_iter().filter_map(|o| o.unless_read(&mut seen));
             read.map(|meta| meta.size).collect()
         };
@@ -662,27 +737,5 @@ mod tests {
             resolve_empty(listed, Err(timeout)),
             Some(Err(object_store::Error::Generic { .. }))
         ));
-    }
-
-    #[test]
-    fn refuses_a_suffix_longer_than_the_limit() {
-        use super::*;
-
-        let url = Url::parse("file:///tmp/").expect("valid url");
-        let context = |length| {
-            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-            ObjectStoreContext::try_new(store, &url, Some("-".repeat(length)))
-        };
-
-        context(MAX_SUFFIX_LENGTH).expect("the longest suffix");
-        let error = context(MAX_SUFFIX_LENGTH + 1).expect_err("a longer suffix");
-        assert!(error.to_string().contains("too long"), "{error}");
-
-        let (_, one_file) = parse_prefix_and_selection(
-            &Url::parse("file:///tmp/n.txt").expect("valid url"),
-            Some("-".repeat(MAX_SUFFIX_LENGTH + 1)),
-        )
-        .expect("a file is compared by its path");
-        assert!(matches!(one_file, Selection::Object(..)));
     }
 }
