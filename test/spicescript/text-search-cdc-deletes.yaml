@@ -4,10 +4,12 @@ description: >
   A full-text index on a change-captured Cayenne dataset drops the documents the
   source deletes: text_search returns exactly the documents whose body holds the
   term, after deletes that arrive through change capture and after a restart
-  that rebuilds the acceleration because its replication slot was dropped. A
-  dataset whose full-text `row_id` is not its primary key stops at the first
-  delete with an error that says to set `row_id` to the primary key, and its
-  index keeps agreeing with its table.
+  that rebuilds the acceleration because its replication slot was dropped. With
+  the Tantivy index, a dataset whose full-text `row_id` is not its primary key
+  stops at the first delete with an error that says to set `row_id` to the
+  primary key, and its index keeps agreeing with its table. Cayenne's native
+  index (object-native) finds rows by data file and row number, not by
+  `row_id`, so the same dataset applies the delete to its table and its index.
 
 sources:
   src: { kind: postgres }
@@ -83,16 +85,31 @@ steps:
     oracle-sql: SELECT id FROM docs WHERE body LIKE '%fox%'
     eventually: 30s
 
-  # The delete cannot reach the index of `bad`: the change stream stops before
-  # the delete, says to key the index on the primary key, and the index keeps
-  # agreeing with the table (it never holds a row the table dropped).
+  # The delete cannot reach the Tantivy index of `bad`: the change stream
+  # stops before the delete, says to key the index on the primary key, and the
+  # index keeps agreeing with the table (it never holds a row the table dropped).
   - assert-status: { dataset: bad, status: Error, message-contains: "Set `row_id` to the dataset's primary key" }
     eventually: 60s
+    only: as-written
   - query: SELECT id FROM bad WHERE id IN (3, 101) AND body LIKE '%fox%'
     id: bad_table
     expect: {}
+    only: as-written
   - query: SELECT id FROM text_search(bad, 'fox') WHERE id IN (3, 101)
     expect: { same-as: bad_table }
+    only: as-written
+  # The native index needs no `row_id`: `bad` stays ready, and its table and
+  # its index both drop the deleted rows.
+  - query: SELECT id FROM bad
+    oracle-sql: SELECT id FROM bad_docs
+    eventually: 60s
+    only: object-native
+  - query: SELECT id FROM text_search(bad, 'fox')
+    oracle-sql: SELECT id FROM bad_docs WHERE body LIKE '%fox%'
+    eventually: 30s
+    only: object-native
+  - assert-status: { dataset: bad, status: Ready }
+    only: object-native
   - query: SELECT id FROM text_search(bad, 'fox') WHERE id NOT IN (3, 101)
     oracle-sql: SELECT id FROM bad_docs WHERE body LIKE '%fox%' AND id NOT IN (3, 101)
 
@@ -105,8 +122,8 @@ steps:
         DELETE FROM docs WHERE id IN (1, 5, 7, 102);
         UPDATE docs SET body = 'the quick fox again' WHERE id = 2;
         SELECT pg_drop_replication_slot('tsd_docs_' || current_database());
-  # `bad` stops again at the delete its slot still holds, so readiness is not
-  # waited for.
+  # On as-written, `bad` stops again at the delete its slot still holds, so
+  # readiness is not waited for.
   - start: { ready: false }
   - query: SELECT id FROM docs
     oracle-sql: SELECT id FROM docs

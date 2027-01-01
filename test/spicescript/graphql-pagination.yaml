@@ -1,0 +1,108 @@
+name: graphql-pagination
+duration: 2s
+description: >
+  A paginated `graphql:` dataset returns every page's rows, forwards and
+  backwards, through a page that has none. A page that says more rows follow
+  but gives no way to request them, with a cursor that is null, empty, absent
+  or the one just sent, fails the query with an error that names the dataset;
+  it never ends the scan as a shorter answer. A `LIMIT` that the rows read
+  so far satisfy still answers, but never with the rows of a page sent twice. A refresh that meets such a page fails and
+  keeps the rows of the last one. The mock endpoint's pages are the reference
+  for every expected row.
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: graphql-pagination
+  datasets:
+    - from: 'graphql:${sources.api.url}/fwd'
+      name: fwd
+      params: &fwd { json_pointer: /data/items/nodes, graphql_query: 'query { items(first: 2) { nodes { id } pageInfo { hasNextPage endCursor } } }' }
+    - from: 'graphql:${sources.api.url}/back'
+      name: back
+      params: { json_pointer: /data/items/nodes, graphql_query: 'query { items(last: 2) { nodes { id } pageInfo { hasPreviousPage startCursor } } }' }
+    - from: 'graphql:${sources.api.url}/acc'
+      name: acc
+      params: *fwd
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+
+steps:
+  - source-exec:
+      api:
+        - '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1}],"pageInfo":{"hasNextPage":false,"endCursor":"1"}}}}'' }'
+        - '{ path: /back, body: ''{"data":{"items":{"nodes":[{"id":1}],"pageInfo":{"hasPreviousPage":false,"startCursor":"1"}}}}'' }'
+        - '{ path: /acc, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2},{"id":3}],"pageInfo":{"hasNextPage":false,"endCursor":"3"}}}}'' }'
+  - start: {}
+
+  # Every page, one of them empty. Later routes are matched first.
+  - source-exec:
+      api:
+        - '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":4}],"pageInfo":{"hasNextPage":false,"endCursor":"c"}}}}'' }'
+        - '{ path: /fwd, times: 1, body: ''{"data":{"items":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"c"}}}}'' }'
+        - '{ path: /fwd, times: 1, body: ''{"data":{"items":{"nodes":[{"id":3}],"pageInfo":{"hasNextPage":true,"endCursor":"b"}}}}'' }'
+        - '{ path: /fwd, times: 1, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":"a"}}}}'' }'
+        - '{ path: /back, body: ''{"data":{"items":{"nodes":[{"id":1}],"pageInfo":{"hasPreviousPage":false,"startCursor":"b"}}}}'' }'
+        - '{ path: /back, times: 1, body: ''{"data":{"items":{"nodes":[{"id":2},{"id":3}],"pageInfo":{"hasPreviousPage":true,"startCursor":"b"}}}}'' }'
+  - query: SELECT id FROM fwd ORDER BY id
+    expect: { rows: [[1], [2], [3], [4]] }
+  - query: SELECT id FROM back ORDER BY id
+    expect: { rows: [[1], [2], [3]] }
+
+  # The second page repeats the cursor it was requested with.
+  - source-exec:
+      api:
+        - '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":3},{"id":4}],"pageInfo":{"hasNextPage":true,"endCursor":"a"}}}}'' }'
+        - '{ path: /fwd, times: 1, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":"a"}}}}'' }'
+        - '{ path: /back, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasPreviousPage":true,"startCursor":"b"}}}}'' }'
+        - '{ path: /back, times: 1, body: ''{"data":{"items":{"nodes":[{"id":3},{"id":4}],"pageInfo":{"hasPreviousPage":true,"startCursor":"b"}}}}'' }'
+  - query: SELECT id FROM fwd ORDER BY id
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned the cursor it had just been sent. Check the `pageInfo` the endpoint returns for this query."
+  - query: SELECT id FROM back ORDER BY id
+    expect-error: "Failed to read every row of dataset 'back' (graphql): after 2 rows the endpoint reported that more follow, but returned the cursor it had just been sent. Check the `pageInfo` the endpoint returns for this query."
+
+  # An endpoint that ignores the cursor sends its first page again. The repeated rows
+  # never fill a limit.
+  - source-exec:
+      api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":"a"}}}}'' }'
+  - query: SELECT id FROM fwd LIMIT 4
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned the cursor it had just been sent. Check the `pageInfo` the endpoint returns for this query."
+  - query: SELECT id FROM fwd LIMIT 2
+    expect: { rows: [[1], [2]] }
+
+  # A cursor that is null, empty, a number, or absent.
+  - source-exec:
+      api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":null}}}}'' }'
+  - query: SELECT id FROM fwd
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
+  - query: SELECT count(*) AS n FROM fwd
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
+  # Rows that satisfy the limit are the whole answer.
+  - query: SELECT id FROM fwd LIMIT 2
+    expect: { rows: [[1], [2]] }
+  - query: SELECT id FROM fwd LIMIT 3
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
+  - source-exec:
+      api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":""}}}}'' }'
+  - query: SELECT id FROM fwd
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
+  - source-exec:
+      api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":7}}}}'' }'
+  - query: SELECT id FROM fwd
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 2 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
+  - source-exec:
+      api: '{ path: /fwd, body: ''{"data":{"items":{"nodes":null,"pageInfo":{"hasNextPage":true}}}}'' }'
+  - query: SELECT id FROM fwd
+    expect-error: "Failed to read every row of dataset 'fwd' (graphql): after 0 rows the endpoint reported that more follow, but returned no cursor to request them with. Check the `pageInfo` the endpoint returns for this query."
+
+  # A refresh cut short fails, and the last one's rows stay.
+  - query: SELECT id FROM acc ORDER BY id
+    expect: { rows: [[1], [2], [3]] }
+  - source-exec:
+      api: '{ path: /acc, body: ''{"data":{"items":{"nodes":[{"id":1}],"pageInfo":{"hasNextPage":true,"endCursor":null}}}}'' }'
+  - refresh: acc
+    expect-error: true
+  - assert-log: { contains: ["dataset 'acc' \\(graphql\\): after 1 rows .* returned no cursor to request them with"] }
+  - query: SELECT id FROM acc ORDER BY id
+    expect: { rows: [[1], [2], [3]] }

@@ -22,24 +22,26 @@ limitations under the License.
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use arrow::array::{Array, Int64Array};
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cayenne::metadata::{
-    CdcDurability, CreateTableOptions, DeletionMode, ObjectStoreConfig, VortexConfig,
+    CdcDurability, CreateTableOptions, DeleteFile, DeletionMode, ObjectStoreConfig, VortexConfig,
 };
 use cayenne::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
+use cayenne::optimizer_rules::CayenneFileAggregateCacheRewriter;
 use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::datasource::TableProvider;
-use datafusion::prelude::{SessionContext, col, lit};
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion_table_providers::util::{
     column_reference::ColumnReference, on_conflict::OnConflict,
 };
@@ -48,8 +50,9 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions,
 };
 use object_store_sim::Op;
 use object_store_sim::fault::{Fault, FaultStore};
@@ -70,7 +73,14 @@ struct CountingStore {
     forbidden_hits: AtomicUsize,
     /// COPY and RENAME requests, of any key.
     copies: AtomicUsize,
+    /// A GET of this object waits until this many of its bytes are asked for at
+    /// once, for [`HELD_GET`] at most.
+    held: parking_lot::RwLock<(String, u64)>,
+    held_bytes: AtomicU64,
+    most_held_bytes: AtomicU64,
 }
+
+const HELD_GET: Duration = Duration::from_secs(2);
 
 impl CountingStore {
     fn new() -> Self {
@@ -82,7 +92,39 @@ impl CountingStore {
             forbidden: parking_lot::RwLock::new(String::new()),
             forbidden_hits: AtomicUsize::new(0),
             copies: AtomicUsize::new(0),
+            held: parking_lot::RwLock::new((String::new(), 0)),
+            held_bytes: AtomicU64::new(0),
+            most_held_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Holds each ranged GET of `key` from now on until `bytes` of it are asked
+    /// for at once, except those too small to read rows.
+    fn hold(&self, key: &str, bytes: u64) {
+        *self.held.write() = (key.to_string(), bytes);
+        self.most_held_bytes.store(0, Ordering::SeqCst);
+    }
+
+    /// The most bytes of the held object asked for at once.
+    fn most_held_bytes(&self) -> u64 {
+        self.most_held_bytes.load(Ordering::SeqCst)
+    }
+
+    async fn wait_if_held(&self, location: &Path, bytes: u64) {
+        let wanted = {
+            let held = self.held.read();
+            if held.0 != location.as_ref() || bytes < 1 << 18 {
+                return;
+            }
+            held.1
+        };
+        let in_flight = self.held_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.most_held_bytes.fetch_max(in_flight, Ordering::SeqCst);
+        let deadline = Instant::now() + HELD_GET;
+        while self.most_held_bytes() < wanted && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.held_bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
     /// Count every request under `prefix` from now on.
@@ -175,6 +217,9 @@ impl ObjectStore for CountingStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         self.note(Some(location));
+        if let Some(GetRange::Bounded(range)) = &options.range {
+            self.wait_if_held(location, range.end - range.start).await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -184,6 +229,8 @@ impl ObjectStore for CountingStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         self.note(Some(location));
+        let bytes = ranges.iter().map(|range| range.end - range.start).sum();
+        self.wait_if_held(location, bytes).await;
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -398,6 +445,33 @@ async fn create_in_with_deletion_vectors(
     Arc<CayenneTableProvider>,
     SessionContext,
 ) {
+    create_with_schema(
+        name,
+        schema(),
+        primary_key,
+        on_conflict,
+        vortex_config,
+        root,
+        deletion_vectors,
+    )
+    .await
+}
+
+/// [`create_in_with_deletion_vectors`] for a table of `schema`.
+async fn create_with_schema(
+    name: &str,
+    schema: Arc<Schema>,
+    primary_key: &[&str],
+    on_conflict: Option<OnConflict>,
+    vortex_config: VortexConfig,
+    root: &str,
+    deletion_vectors: InlineDeletionVectors,
+) -> (
+    Setup,
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
     let counting = Arc::new(CountingStore::new());
     let faults = Arc::new(FaultStore::new(
         Arc::clone(&counting) as Arc<dyn ObjectStore>
@@ -406,7 +480,7 @@ async fn create_in_with_deletion_vectors(
     let catalog = open_catalog_at(&store, &format!("{root}/state/cayenne/v1")).await;
     let folder = new_dataset_folder(name);
     let data_prefix = format!("{}/{folder}/data", catalog.datasets_prefix());
-    let setup = Setup {
+    let mut setup = Setup {
         counting,
         store,
         faults,
@@ -420,7 +494,7 @@ async fn create_in_with_deletion_vectors(
         builder(&setup, Arc::clone(&catalog), &ctx)
             .create(CreateTableOptions {
                 table_name: name.to_string(),
-                schema: schema(),
+                schema,
                 primary_key: primary_key.iter().map(ToString::to_string).collect(),
                 on_conflict,
                 base_path: setup.data_url.clone(),
@@ -430,6 +504,8 @@ async fn create_in_with_deletion_vectors(
             .await
             .expect("create the table"),
     );
+    setup.data_url = table.table_path_str().to_string();
+    setup.data_prefix = crate::common::data_prefix_in(root, &table);
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
     (setup, catalog, table, ctx)
@@ -579,7 +655,12 @@ async fn add_dataset_with_retention(
     );
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
-    (data_url, data_prefix, table, ctx)
+    (
+        table.table_path_str().to_string(),
+        crate::common::data_prefix_in("s3://bucket", &table),
+        table,
+        ctx,
+    )
 }
 
 /// `<location>/cayenne/v1/datasets` from a dataset's data prefix.
@@ -602,10 +683,22 @@ async fn reopen_in(
     SessionContext,
 ) {
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(store).await);
+    let (table, ctx) = open_on(&catalog, store, data_url, name).await;
+    (catalog, table, ctx)
+}
+
+/// A table over `store`'s objects opened on `catalog`, as the runtime reopens
+/// a dataset whose table asked for it.
+async fn open_on(
+    catalog: &Arc<dyn MetadataCatalog>,
+    store: &Arc<dyn ObjectStore>,
+    data_url: &str,
+    name: &str,
+) -> (Arc<CayenneTableProvider>, SessionContext) {
     let ctx = SessionContext::new();
     let table = Arc::new(
         crate::common::table_builder_on_store(
-            Arc::clone(&catalog),
+            Arc::clone(catalog),
             ctx.runtime_env(),
             ObjectStoreConfig {
                 url: url::Url::parse(data_url).expect("data url"),
@@ -621,7 +714,7 @@ async fn reopen_in(
     table.wait_for_orphan_sweep().await;
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
-    (catalog, table, ctx)
+    (table, ctx)
 }
 
 /// The exact text of a query over a committed file the store lost.
@@ -839,7 +932,9 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
         .expect("truncate the data file");
 
     drop((table, ctx, catalog));
-    let (_catalog, _table, ctx) = reopen_in(&setup.store, &setup.data_url, "truncated").await;
+    let (reopened, reopened_table, ctx) =
+        reopen_in(&setup.store, &setup.data_url, "truncated").await;
+    setup.counting.forbid(&victim);
     let result = ctx
         .sql("SELECT id, v FROM truncated")
         .await
@@ -860,6 +955,47 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
     let object = victim
         .strip_prefix(&format!("{}/", setup.data_prefix))
         .expect("the file is under the data prefix");
+    let expected = format!(
+        "Failed to query dataset 'truncated' (cayenne): data file '{object}' in '{}' is unreadable (it changed after Spice wrote it), so {PARTIAL}. Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        setup.data_url
+    );
+    assert!(
+        message.contains(&expected),
+        "expected {expected}, got {message}"
+    );
+
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        1,
+        "a 412 must not be retried"
+    );
+
+    // Without If-Match the range check must still catch the short read.
+    drop((ctx, reopened_table, reopened));
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        data_file_digests: false,
+        ..vortex_config()
+    };
+    let table = builder(&setup, Arc::new(open_catalog(&setup.store).await), &ctx)
+        .with_context(cayenne::CayenneContext::new(
+            &config,
+            ctx.runtime_env(),
+            "truncated",
+        ))
+        .open("truncated")
+        .await
+        .expect("reopen without version checks");
+    ctx.register_table("truncated", Arc::new(table))
+        .expect("register");
+    let message = ctx
+        .sql("SELECT id, v FROM truncated")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect_err("a short read must still fail")
+        .to_string();
     let head = format!(
         "Failed to query dataset 'truncated' (cayenne): data file '{object}' in '{}' is unreadable (it has {kept} bytes, fewer than the ",
         setup.data_url
@@ -1721,6 +1857,12 @@ impl KeyedSetup {
         )
     }
 
+    /// Reads the data path `table` was created at.
+    fn created(&mut self, table: &CayenneTableProvider) {
+        self.data_url = table.table_path_str().to_string();
+        self.data_prefix = crate::common::data_prefix_in("s3://bucket", table);
+    }
+
     /// The bucket, or the bucket behind `latency` for every request.
     fn store(&self, latency: Option<Duration>) -> Arc<dyn ObjectStore> {
         let bucket: Arc<dyn ObjectStore> = Arc::clone(&self.bucket) as Arc<dyn ObjectStore>;
@@ -1752,7 +1894,7 @@ impl KeyedSetup {
     }
 
     async fn create(
-        &self,
+        &mut self,
         name: &str,
         store: &Arc<dyn ObjectStore>,
         catalog: Arc<dyn MetadataCatalog>,
@@ -1775,6 +1917,7 @@ impl KeyedSetup {
                 .await
                 .expect("create the keyed table"),
         );
+        self.created(&table);
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");
         (table, ctx)
@@ -1936,7 +2079,7 @@ async fn sorted_rows(ctx: &SessionContext, name: &str) -> Vec<(i64, i64)> {
 /// acknowledged rows, with no reload.
 async fn change_stream_reopens_from_the_store_alone(durability: CdcDurability) {
     let name = "cdc_orders";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2077,7 +2220,7 @@ async fn cdc_delete_key_list(table: &Arc<CayenneTableProvider>, ids: &[i64]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
     let name = "cdc_inline_key_deletes";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2195,7 +2338,7 @@ async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bake_keeps_the_key_deletes_that_hide_inline_rows() {
     let name = "cdc_inline_key_deletes_bake";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2302,7 +2445,7 @@ async fn sql_delete_count(ctx: &SessionContext, name: &str, id: i64) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
     let name = "cdc_inline_scope_deletes";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -2358,6 +2501,124 @@ async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
     );
 }
 
+/// A change-stream table without a primary key, holding `seed`.
+async fn append_only_stream(
+    name: &str,
+    seed: &[(i64, i64)],
+) -> (
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        setup
+            .builder(&setup.store(None), Arc::clone(&catalog), &ctx)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: setup.data_url.clone(),
+                partition_column: None,
+                vortex_config: cdc_config(CdcDurability::File),
+            })
+            .await
+            .expect("create the table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    cdc_upsert(&table, seed).await;
+    table.drain_in_flight_maintenance().await.expect("drain");
+    (catalog, table, ctx)
+}
+
+/// The row count the table reports as exact, if it does.
+fn exact_count(table: &CayenneTableProvider) -> Option<usize> {
+    match table.optimizer_table_statistics()?.num_rows {
+        datafusion::common::stats::Precision::Exact(rows) => Some(rows),
+        _ => None,
+    }
+}
+
+/// A row count reported as exact answers `COUNT(*)` without a scan, so at every
+/// step of a burst's append it is the count a scan returns: while the append is
+/// only buffered, once its record commits but before the burst publishes it, and
+/// after. Each step reads a table of its own, whose listing nothing has cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exact_count_matches_a_scan_at_every_step_of_a_bursts_append() {
+    let mut seen = Vec::new();
+    for (step, name) in [
+        "count_while_buffered",
+        "count_once_committed",
+        "count_once_published",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (catalog, table, ctx) = append_only_stream(name, &prefix_rows(50)).await;
+        assert_eq!(exact_count(&table), Some(50), "precondition: {name}");
+        let ((), after_commit) = cayenne::catalog::with_same_record_commits(async {
+            cdc_upsert(&table, &prefix_rows(100)[50..]).await;
+        })
+        .await;
+        let mut after_commit = Some(after_commit);
+        if step >= 1 {
+            catalog
+                .commit_pending_for(table.table_id())
+                .await
+                .expect("commit the scope");
+        }
+        if step >= 2 {
+            after_commit.take().expect("not run yet").run().await;
+        }
+        table.drain_in_flight_maintenance().await.expect("drain");
+        let exact = exact_count(&table);
+        seen.push((name, exact, sorted_rows(&ctx, name).await.len()));
+    }
+    for (name, exact, scanned) in &seen {
+        assert!(
+            exact.is_none_or(|exact| exact == *scanned),
+            "{name}: an exact count of {exact:?} over {scanned} scanned rows, of {seen:?}"
+        );
+    }
+    assert_eq!(
+        seen[2],
+        ("count_once_published", Some(100), 100),
+        "a published append is counted exactly"
+    );
+}
+
+/// A full rewrite that runs between the commit of a burst's record and its
+/// publish reads the burst's rows and counts them, so the publish does not count
+/// them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_between_a_bursts_commit_and_its_publish_counts_its_rows_once() {
+    let name = "rewrite_before_publish";
+    let (catalog, table, ctx) = append_only_stream(name, &prefix_rows(50)).await;
+    let ((), after_commit) = cayenne::catalog::with_same_record_commits(async {
+        cdc_upsert(&table, &prefix_rows(100)[50..]).await;
+    })
+    .await;
+    catalog
+        .commit_pending_for(table.table_id())
+        .await
+        .expect("commit the scope");
+    assert!(
+        table.force_full_compaction().await.expect("rewrite"),
+        "precondition: the rewrite commits"
+    );
+    after_commit.run().await;
+    table.drain_in_flight_maintenance().await.expect("drain");
+    assert_eq!(
+        (exact_count(&table), sorted_rows(&ctx, name).await),
+        (Some(100), prefix_rows(100)),
+        "the exact count and the rows"
+    );
+}
+
 /// A checkpoint of a RAM tier that holds the deletes of many source transactions
 /// writes one deletion-vector object for its pure deletes and one for its
 /// re-inserted keys, not one per transaction, and the rows stay exact through a
@@ -2366,7 +2627,7 @@ async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
 async fn a_checkpoint_writes_one_deletion_vector_object_per_commit() {
     const TRANSACTIONS: i64 = 40;
     let name = "dv_per_checkpoint";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2430,7 +2691,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
     const UPSERTS: i64 = 200;
     const DELAY: Duration = Duration::from_millis(20);
     let name = "dv_open";
-    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
+    let (mut setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     // No compaction, so every vector the upserts write is still there at open.
@@ -2493,7 +2754,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
 async fn a_failed_deletion_vector_read_at_open_is_an_error_not_more_rows() {
     const UPSERTS: i64 = 20;
     let name = "dv_fault";
-    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
+    let (mut setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -2562,7 +2823,7 @@ async fn a_failed_deletion_vector_read_at_open_is_an_error_not_more_rows() {
 async fn every_new_query_session_reads_the_datasets_files() {
     const SESSIONS: usize = 200;
     let name = "sessions";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -3047,7 +3308,7 @@ async fn scans_do_not_wait_for_a_slow_head_write() {
     // is the apply's.
     table.drain_in_flight_maintenance().await.expect("drain");
     let before = i64::try_from(sorted_rows(&ctx, name).await.len()).expect("row count");
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let rows: Vec<(i64, i64)> = (before + 1..=before + 50).map(|id| (id, id * 10)).collect();
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
@@ -3173,7 +3434,7 @@ async fn a_scan_during_a_held_change_stream_commit_answers_the_prior_rows() {
     table.drain_in_flight_maintenance().await.expect("drain");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
         async move { cdc_upsert(&table, &prefix_rows(100).split_off(50)).await }
@@ -3231,7 +3492,7 @@ async fn a_scan_during_a_held_append_commit_answers_the_prior_rows() {
         .expect("register");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(51..101))).await }
@@ -3337,7 +3598,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
     // Every head write of the append goes through; the first one after the
     // append returns is its maintenance's statistics write, and is held.
     let (table, ctx) = open_cold(&fixture, name).await;
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let mut append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(201..251))).await }
@@ -3350,7 +3611,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
         if append.is_finished() {
             break held;
         }
-        faults.arm(Op::Cas, is_head, Fault::Hold);
+        faults.arm(Op::Cas, is_head, Fault::Stall);
         faults
             .deliver(held)
             .await
@@ -3365,15 +3626,19 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
             _ = faults.wait_held(last) => {}
         }
     };
+    let head_writes = || {
+        faults
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Cas && is_head(&request.path))
+            .count()
+    };
+    let before = head_writes();
     let during = tokio::time::timeout(Duration::from_secs(10), sorted_rows(&ctx, name))
         .await
         .expect("a scan does not wait for the held statistics write");
     assert_eq!(during, prefix_rows(250));
-    assert_eq!(
-        faults.held_ids().last(),
-        Some(&held),
-        "the statistics write is still held"
-    );
+    assert_eq!(head_writes(), before, "the statistics write is still held");
     let counters = table.scan_file_statistics_counters();
     assert_eq!(
         counters.persisted_hits,
@@ -3524,7 +3789,7 @@ async fn run_seal_arm(seal: bool) -> SealArm {
         Field::new("v", DataType::Int64, false),
         Field::new("note", DataType::Utf8, false),
     ]));
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(Some(DELAY));
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let ctx = SessionContext::new();
@@ -3545,6 +3810,7 @@ async fn run_seal_arm(seal: bool) -> SealArm {
             .await
             .expect("create"),
     );
+    setup.created(&table);
     table.install_slot_advancer(Arc::new(NoopSlotAdvancer));
     let (log_before, log_objects_before) =
         bytes_and_objects(&setup.bucket, &setup.data_prefix, false).await;
@@ -3723,6 +3989,123 @@ async fn a_first_keyed_load_with_repeated_keys_names_only_the_files_it_keeps() {
     );
 }
 
+/// Refreshes a dataset that deletes by position twice, from rows `0..4000`, of
+/// which `repeated` arrive a second time with a higher `v`, and returns the
+/// deletion vectors that hide the first copies. One row per key, the last to
+/// arrive, is read after each refresh, after a restart, after a full compaction,
+/// and after another restart.
+async fn refresh_with_repeated_keys(
+    repeated: std::ops::Range<i64>,
+    deletion_vectors: InlineDeletionVectors,
+) -> Vec<DeleteFile> {
+    let (mut setup, catalog, _table, _ctx) = create("anchor").await;
+    setup.deletion_vectors = deletion_vectors;
+    let config = VortexConfig {
+        deletion_mode: DeletionMode::Position,
+        compaction_trigger_files: 1_000_000,
+        compaction_trigger_protected_snapshots: 1_000_000,
+        compaction_trigger_snapshot_age_ms: 0,
+        compaction_background_interval_ms: 0,
+        ..vortex_config()
+    };
+    let (data_url, _, table, ctx) =
+        add_dataset_with_config(&setup, &catalog, "refreshed", &["id"], config).await;
+    let table_id = catalog
+        .get_table("refreshed")
+        .await
+        .expect("table")
+        .table_id;
+    let rows = |ids: std::ops::Range<i64>, add: i64| {
+        rows_batch(&ids.map(|id| (id, id * 10 + add)).collect::<Vec<_>>())
+    };
+    let mut expected = (0, 0);
+    for add in [10_000, 20_000] {
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![rows(0..4000, 0), rows(repeated.clone(), add)]],
+            schema(),
+            None,
+        )
+        .expect("input");
+        let insert = table
+            .insert_into(
+                &ctx.state(),
+                input,
+                datafusion_expr::dml::InsertOp::Overwrite,
+            )
+            .await
+            .expect("plan the refresh");
+        datafusion::physical_plan::collect(insert, ctx.task_ctx())
+            .await
+            .expect("refresh");
+        expected = (
+            4000,
+            expected_sum(0, 3999) + add * (repeated.end - repeated.start),
+        );
+        assert_eq!(
+            count_and_sum(&ctx, "refreshed").await,
+            expected,
+            "refreshed, {add} added"
+        );
+    }
+    let vectors = catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("deletion vectors");
+    table.drain_in_flight_maintenance().await.expect("drain");
+    drop((table, ctx, catalog));
+
+    let (catalog, table, ctx) = reopen_in(&setup.store, &data_url, "refreshed").await;
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "restarted"
+    );
+    assert!(
+        table.force_full_compaction().await.expect("compact"),
+        "it rewrote the files"
+    );
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "compacted"
+    );
+    table.drain_in_flight_maintenance().await.expect("drain");
+    drop((table, ctx, catalog));
+
+    let (_catalog, _table, ctx) = reopen_in(&setup.store, &data_url, "refreshed").await;
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        expected,
+        "restarted after the compaction"
+    );
+    vectors
+}
+
+/// A refresh that hides repeated keys in one data file records one deletion
+/// vector.
+#[tokio::test]
+async fn a_refresh_with_a_repeated_key_in_one_file_keeps_its_last_row() {
+    let vectors = refresh_with_repeated_keys(0..1, InlineDeletionVectors::default()).await;
+    assert_eq!(vectors.len(), 1);
+}
+
+/// A refresh that hides repeated keys in several data files records a deletion
+/// vector for each, all in its one commit.
+#[tokio::test]
+async fn a_refresh_with_repeated_keys_in_several_files_keeps_their_last_rows() {
+    let vectors = refresh_with_repeated_keys(0..4000, InlineDeletionVectors::default()).await;
+    assert!(vectors.len() > 1, "the refresh wrote several data files");
+    assert!(vectors.iter().all(DeleteFile::is_inline));
+}
+
+/// The same with the deletion vectors in objects instead of in the record.
+#[tokio::test]
+async fn a_refresh_with_repeated_keys_and_vector_objects_keeps_their_last_rows() {
+    let vectors = refresh_with_repeated_keys(0..4000, InlineDeletionVectors::Never).await;
+    assert!(vectors.len() > 1, "the refresh wrote several data files");
+    assert!(!vectors.iter().any(DeleteFile::is_inline));
+}
+
 /// A dataset's data path is recorded relative to the location and read back
 /// resolved against the URL the catalog was opened at: the catalog recognizes
 /// its datasets' data in both forms, and only under that URL, so a drop deletes
@@ -3890,7 +4273,7 @@ async fn deletion_vectors_stay_bounded_under_a_steady_change_stream() {
     // Eight cycles of vectors: what one slow rewrite may leave beyond the floor.
     const FLOOR_SLACK: usize = 16;
     let name = "dv_churn";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (mut setup, catalog) = KeyedSetup::new(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let config = VortexConfig {
@@ -4167,7 +4550,16 @@ async fn writes_and_maintenance_of_a_placed_dataset_list_nothing() {
             .expect("stored table")
             .current_snapshot_id
     };
+    let retired_count = || async {
+        catalog
+            .retired_files(&events_id)
+            .await
+            .expect("read the retirement record")
+            .unwrap_or_default()
+            .len()
+    };
     let before_compaction = current().await;
+    let retired_before_compaction = retired_count().await;
     for first in (3001..=6000).step_by(1000) {
         run(
             &ctx,
@@ -4191,7 +4583,10 @@ async fn writes_and_maintenance_of_a_placed_dataset_list_nothing() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     settle(&tables).await;
-    let compacted = current().await != before_compaction;
+    // A compaction rewrites the snapshot under a new id, or, committed in
+    // place, keeps the id and retires the files it merged; appends retire none.
+    let compacted =
+        current().await != before_compaction || retired_count().await > retired_before_compaction;
     phases.push(lists_of(&setup, &watched, "compaction"));
 
     // A position delete writes a deletion vector. Its scan reads the files the
@@ -4812,6 +5207,215 @@ async fn a_sql_delete_all_counts_rows_in_a_protected_snapshot_of_an_upsert() {
     a_sql_key_delete_counts_rows_in_a_protected_snapshot(true, true).await;
 }
 
+const HOUR: i64 = 3_600_000_000_000;
+
+async fn timed_table(
+    name: &str,
+    key: Vec<cayenne::provider::partition_key::PartitionKeyField>,
+    seconds: u64,
+) -> (Setup, String, Arc<CayenneTableProvider>, SessionContext) {
+    use arrow::datatypes::TimeUnit;
+    let (setup, catalog, _anchor, ctx) = create("anchor").await;
+    let prefix = format!(
+        "{}/{}/data",
+        catalog_datasets_prefix(&setup.data_prefix),
+        new_dataset_folder(name)
+    );
+    let url = format!("s3://bucket/{prefix}");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(
+            "EventTime",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            true,
+        ),
+    ]));
+    let table = crate::common::table_builder_on_store(
+        catalog,
+        ctx.runtime_env(),
+        ObjectStoreConfig {
+            url: url::Url::parse(&url).expect("data URL"),
+            store: Arc::clone(&setup.store),
+        },
+    )
+    .with_partition_key(key)
+    .with_time_retention_filter_builder(
+        cayenne::TimeRetentionFilterBuilder::try_new("EventTime", seconds, &schema)
+            .expect("time column"),
+    )
+    .create(CreateTableOptions {
+        table_name: name.to_string(),
+        schema: Arc::clone(&schema),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: url.clone(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            compaction_background_interval_ms: 0,
+            compaction_trigger_files: 1000,
+            ..vortex_config()
+        },
+    })
+    .await
+    .expect("time table");
+    let table = Arc::new(table);
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    table.wait_for_orphan_sweep().await;
+    let url = table.table_path_str().to_string();
+    (setup, url, table, ctx)
+}
+
+fn timed_rows(
+    table: &CayenneTableProvider,
+    first: i64,
+    times: Vec<Option<i64>>,
+) -> arrow::array::RecordBatch {
+    use arrow::array::{RecordBatch, TimestampNanosecondArray};
+    let ids = Int64Array::from_iter_values((first..).take(times.len()));
+    RecordBatch::try_new(
+        table.schema(),
+        vec![
+            Arc::new(ids.clone()),
+            Arc::new(ids),
+            Arc::new(TimestampNanosecondArray::from(times).with_timezone("UTC")),
+        ],
+    )
+    .expect("rows")
+}
+
+async fn delete_before(table: &CayenneTableProvider, ctx: &SessionContext, nanos: i64) -> u64 {
+    use arrow::array::AsArray;
+    use datafusion::{common::ScalarValue, logical_expr::ident};
+    let cutoff = ScalarValue::TimestampNanosecond(Some(nanos), Some("UTC".into()));
+    let plan = table
+        .delete_from(&ctx.state(), vec![ident("EventTime").lt(lit(cutoff))])
+        .await
+        .expect("plan");
+    let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("retention");
+    output[0]
+        .column(0)
+        .as_primitive::<arrow::datatypes::UInt64Type>()
+        .value(0)
+}
+
+/// An entire expired file needs no GET, including when a previous position
+/// delete already hid a row. The cutoff row and null times survive a restart.
+#[tokio::test]
+async fn time_retention_does_not_read_wholly_expired_files() {
+    const NAME: &str = "timed";
+    let (setup, url, table, ctx) = timed_table(NAME, Vec::new(), u64::MAX).await;
+    let prefix = url.strip_prefix("s3://bucket/").expect("data path");
+    crate::common::insert_batch(&table, timed_rows(&table, 1, vec![Some(1), Some(HOUR - 1)]))
+        .await
+        .expect("old file");
+    table.flush_pending_maintenance().await.expect("settle");
+    let expired = objects_under(&setup, prefix, ".vortex").await;
+    assert_eq!(expired.len(), 1);
+    run(&ctx, "DELETE FROM timed WHERE id = 1").await;
+    crate::common::insert_batch(&table, timed_rows(&table, 3, vec![Some(2), Some(HOUR)]))
+        .await
+        .expect("mixed file");
+    crate::common::insert_batch(&table, timed_rows(&table, 5, vec![Some(HOUR - 1), None]))
+        .await
+        .expect("the maximum alone cannot expire a nullable file");
+    table.flush_pending_maintenance().await.expect("settle");
+    setup.counting.forbid(&expired[0]);
+    assert_eq!(
+        delete_before(&table, &ctx, HOUR).await,
+        3,
+        "only ids 2, 3 and 5 are newly deleted"
+    );
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened the expired file"
+    );
+    let expected = [(4, 4), (6, 6)];
+    assert_eq!(sorted_rows(&ctx, NAME).await, expected);
+    table.quiesce().await;
+    let (_, _, reopened) = reopen_in(&setup.store, &url, NAME).await;
+    assert_eq!(sorted_rows(&reopened, NAME).await, expected);
+}
+
+/// The periodic worker can leave a partial hour stored. The same comparison
+/// in SQL must delete rows, and the next closed hour counts only the survivors.
+#[tokio::test]
+async fn time_retention_defers_only_the_partial_hour_until_it_closes() {
+    use arrow::array::AsArray;
+    use cayenne::provider::partition_key::PartitionKeyField;
+    use datafusion::logical_expr::ident;
+    const NAME: &str = "hourly";
+    // Place the read cutoff near 01:30 UTC on the first day of the epoch.
+    // No row is within 29 minutes of that cutoff.
+    let seconds = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() - 5400;
+    let key = PartitionKeyField {
+        name: "hour".to_string(),
+        expression: "date_trunc('hour', \"EventTime\")".to_string(),
+        expr: datafusion::functions::expr_fn::date_trunc(lit("hour"), ident("EventTime")),
+    };
+    let (setup, url, table, writer) = timed_table(NAME, vec![key], seconds).await;
+    let times = [1, HOUR + 1, 2 * HOUR - 1, 2 * HOUR, HOUR + 2];
+    crate::common::insert_batch(&table, timed_rows(&table, 0, times.map(Some).into()))
+        .await
+        .expect("three hours");
+    table.flush_pending_maintenance().await.expect("settle");
+
+    // The first and last ids are both hidden. The coordinator must not
+    // substitute either physical bound or the number of stored rows.
+    let stats = table.optimizer_table_statistics().expect("statistics");
+    assert_eq!(stats.num_rows, Precision::Inexact(5));
+    let ids = &stats.column_statistics[0];
+    assert!(!matches!(ids.min_value, Precision::Exact(_)));
+    assert!(!matches!(ids.max_value, Precision::Exact(_)));
+    let worker = SessionContext::new_with_config_rt(
+        writer
+            .state()
+            .config()
+            .clone()
+            .with_extension(Arc::new(util::session_state::TimeRetentionDelete)),
+        writer.runtime_env(),
+    );
+    setup
+        .counting
+        .forbid(url.strip_prefix("s3://bucket/").expect("data path"));
+    assert_eq!(
+        delete_before(&table, &worker, HOUR + HOUR / 2).await,
+        1,
+        "only the closed hour is retired"
+    );
+    assert_eq!(delete_before(&table, &worker, HOUR + HOUR / 2).await, 0);
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened tagged data"
+    );
+    let batches = writer
+        .sql("SELECT count(*), min(id), max(id) FROM hourly")
+        .await
+        .expect("aggregates")
+        .collect()
+        .await
+        .expect("execute");
+    let values = [0, 1, 2].map(|i| {
+        batches[0]
+            .column(i)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0)
+    });
+    assert_eq!(values, [2, 2, 3]);
+    assert_eq!(sorted_rows(&writer, NAME).await, [(2, 2), (3, 3)]);
+
+    // The two hidden rows in the partial hour still exist. A plain delete
+    // takes id 1. At the exact hour end retention takes ids 2 and 4.
+    assert_eq!(delete_before(&table, &writer, HOUR + 2).await, 1);
+    assert_eq!(delete_before(&table, &worker, 2 * HOUR).await, 2);
+    assert_eq!(sorted_rows(&writer, NAME).await, [(3, 3)]);
+}
+
 /// Retention of a dataset whose data is in the location lists nothing: it finds
 /// the expired rows in the files each live snapshot's committed state names, on
 /// a table without a key (position deletes) and on a keyed one (key deletes).
@@ -5017,6 +5621,20 @@ async fn a_subset_compaction_copies_nothing() {
         )
         .await;
     }
+    // Statistics of a write are stored in the background, and an update retires
+    // the statistics object it replaces. Let the queued updates finish here, and
+    // leave out below what they retired.
+    table
+        .flush_pending_maintenance()
+        .await
+        .expect("finish the queued statistics updates");
+    let retired_before: std::collections::BTreeSet<String> = catalog
+        .retired_files(&table_id)
+        .await
+        .expect("read the retirement record")
+        .expect("a committed retirement record")
+        .into_iter()
+        .collect();
     let before = catalog
         .get_table("events")
         .await
@@ -5082,6 +5700,7 @@ async fn a_subset_compaction_copies_nothing() {
         .expect("read the retirement record")
         .unwrap_or_default()
         .into_iter()
+        .filter(|key| !retired_before.contains(key))
         .collect();
 
     // Within T, the earlier reader can still open every input file.
@@ -5105,7 +5724,8 @@ async fn a_subset_compaction_copies_nothing() {
             compacted,
             path,
             copies,
-            before != after,
+            // Committed in place: the snapshot keeps its id.
+            before == after,
             // The picked files are retired, and the rest are carried under their keys.
             !retired.is_empty(),
             source_files.difference(&retired).count() > 0,
@@ -5130,13 +5750,11 @@ async fn a_subset_compaction_copies_nothing() {
             (16_000, expected_sum(1, 16_000)),
             (16_000, expected_sum(1, 16_000)),
         ),
-        "compacted by the subset path, copies, a new snapshot, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
+        "compacted by the subset path, copies, the snapshot kept, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
     );
-    // The pass schedules a follow-up pass, which can commit after the sweep
-    // above observed the retired files and retire more. Let it finish and keep
-    // further passes off, and observe what it retired, so the retention
-    // elapsed below covers every retired file.
-    let settled = table.hold_compaction().await;
+    // Work that runs in the background can still retire a file. Let it finish and
+    // sweep once more: the retention below elapses only for files a sweep has seen.
+    table.drain_in_flight_maintenance().await.expect("drain");
     table.sweep_retired_files_now().await;
     table.elapse_data_file_retention();
     table.sweep_retired_files_now().await;
@@ -5151,7 +5769,6 @@ async fn a_subset_compaction_copies_nothing() {
         count_and_sum(&ctx, "events").await,
         (16_000, expected_sum(1, 16_000))
     );
-    drop(settled);
 }
 
 /// A query that runs while a subset compaction is encoding reads every file of
@@ -5536,7 +6153,7 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
         let head = head.clone();
         setup
             .faults
-            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Hold);
+            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Stall);
     };
 
     run(
@@ -5873,6 +6490,187 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         count_and_sum(&ctx, "refreshed").await,
         (10, expected_sum(1, 10))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
+    use cayenne::full_text_index::{FullTextWrite, object_path};
+    use cayenne_text_search::{FullTextColumn, Header};
+
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let native = open_catalog(&store).await;
+    let data_prefix = format!(
+        "{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder("docs")
+    );
+    let data_url = format!("s3://bucket/{data_prefix}");
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data URL"),
+                store: Arc::clone(&store),
+            },
+        )
+        .with_full_text_write(FullTextWrite::new(
+            "body".to_string(),
+            "test-whitespace-v1".to_string(),
+            |text, emit| {
+                for (position, term) in text.split_whitespace().enumerate() {
+                    emit(term, position as u64)?;
+                }
+                Ok(())
+            },
+        ))
+        .create(CreateTableOptions {
+            table_name: "docs".to_string(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("body", DataType::Utf8, false),
+            ])),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_background_interval_ms: 0,
+                ..vortex_config()
+            },
+        })
+        .await
+        .expect("create indexed table"),
+    );
+    let data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
+    ctx.register_table("docs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register indexed table");
+
+    run(&ctx, "INSERT INTO docs VALUES (1, 10, 'red red')").await;
+    run(&ctx, "INSERT INTO docs VALUES (2, 20, 'blue')").await;
+    let table_id = table.table_id();
+    let before = catalog
+        .get_table("docs")
+        .await
+        .expect("source snapshot")
+        .current_snapshot_id;
+    let source_files = catalog
+        .get_snapshot_files(table_id, &before)
+        .await
+        .expect("source manifest");
+    let source_paths: std::collections::BTreeSet<_> = source_files
+        .iter()
+        .map(|file| file.file_path.as_str())
+        .collect();
+    assert_eq!(source_paths.len(), 2);
+    let index_key = FullTextColumn {
+        name: "body",
+        analyzer: "test-whitespace-v1",
+    }
+    .index_key();
+    let fts_runs = || async {
+        let mut runs = catalog.list_index_runs(table_id).await.expect("index runs");
+        runs.retain(|run| run.index_key == index_key);
+        runs.sort_unstable_by(|left, right| left.run_name.cmp(&right.run_name));
+        runs
+    };
+    let before_runs = fts_runs().await;
+    assert_eq!(before_runs.len(), 2);
+
+    faults.fail_while(Op::Create, |path: &Path| {
+        path.as_ref().contains("/_fts_index/")
+    });
+    let error = table
+        .force_full_compaction()
+        .await
+        .expect_err("FTS upload failed");
+    assert!(
+        error.to_string().contains("write a full-text run"),
+        "{error}"
+    );
+    faults.clear_rules();
+    assert_eq!(
+        catalog
+            .get_table("docs")
+            .await
+            .expect("snapshot after fault")
+            .current_snapshot_id,
+        before
+    );
+    assert_eq!(fts_runs().await, before_runs);
+    assert_eq!(count_and_sum(&ctx, "docs").await, (2, 30));
+
+    assert!(
+        table
+            .force_full_compaction()
+            .await
+            .expect("retry compaction")
+    );
+    let after = catalog
+        .get_table("docs")
+        .await
+        .expect("compacted snapshot")
+        .current_snapshot_id;
+    assert_ne!(before, after);
+    let replacement_files = catalog
+        .get_snapshot_files(table_id, &after)
+        .await
+        .expect("replacement manifest");
+    // Compaction writes one file per output partition, so the count varies.
+    assert!(!replacement_files.is_empty(), "no replacement Vortex files");
+    assert!(
+        replacement_files
+            .iter()
+            .all(|file| !source_paths.contains(file.file_path.as_str()))
+    );
+    let after_runs = fts_runs().await;
+    assert_eq!(after_runs.len(), 3);
+    assert!(before_runs.iter().all(|run| after_runs.contains(run)));
+    let run = after_runs
+        .iter()
+        .find(|run| !before_runs.contains(run))
+        .expect("compacted run");
+    assert_eq!(run.row_count, 2);
+    let root = Path::from(data_prefix).join(table_id);
+    let bytes = store
+        .get(&object_path(&root, run))
+        .await
+        .expect("read compacted run")
+        .bytes()
+        .await
+        .expect("compacted run bytes");
+    let header = Header::decode(&bytes, run.size_bytes).expect("decode compacted run");
+    let mut run_files: Vec<_> = header
+        .files
+        .iter()
+        .map(|file| (file.name, file.row_count))
+        .collect();
+    run_files.sort_unstable();
+    let mut replacement_rows: Vec<_> = replacement_files
+        .iter()
+        .map(|file| {
+            (
+                file.file_path.as_str(),
+                u64::try_from(file.row_count).expect("non-negative row count"),
+            )
+        })
+        .collect();
+    replacement_rows.sort_unstable();
+    assert_eq!(run_files, replacement_rows);
+    assert_eq!(run_files.iter().map(|(_, rows)| rows).sum::<u64>(), 2);
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .map(|term| term.term.as_str())
+            .collect::<Vec<_>>(),
+        vec!["blue", "red"]
+    );
+    assert_eq!(count_and_sum(&ctx, "docs").await, (2, 30));
 }
 
 /// The NDV sketches the table's statistics record publishes.
@@ -6508,4 +7306,2030 @@ async fn an_unreadable_unsketched_file_leaves_only_itself_unsketched() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     table.quiesce().await;
+}
+
+/// The conditional writes to `setup`'s dataset that applied since `from`
+/// entries of the request log: the dataset's own head writes.
+fn dataset_head_writes(setup: &Setup, from: usize) -> Vec<String> {
+    let dataset = setup
+        .data_prefix
+        .strip_suffix("/data")
+        .expect("the data prefix ends in /data")
+        .to_string();
+    setup.faults.log()[from..]
+        .iter()
+        .filter(|applied| applied.op == Op::Cas && applied.result.is_ok())
+        .map(|applied| applied.path.to_string())
+        .filter(|path| path.starts_with(&dataset) && path.ends_with("head"))
+        .collect()
+}
+
+/// The action kinds of each record in `dataset`'s log window, oldest first.
+async fn log_action_kinds(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec<Vec<String>> {
+    use prost::Message;
+    let log = cayenne::metastore::object_native::dataset_log_at(
+        Arc::clone(store),
+        &Path::from(CATALOG),
+        dataset,
+    )
+    .await
+    .expect("read the registry")
+    .expect("the dataset has a log");
+    let (reader, _) = object_store_occ::headlog::Reader::open(Arc::clone(store), log)
+        .await
+        .expect("open the head log");
+    reader
+        .state()
+        .head
+        .window
+        .iter()
+        .map(|entry| {
+            let record = object_store_occ::headlog::Record::decode(entry.encoded.as_ref())
+                .expect("log record");
+            object_store_occ::headlog::Group::decode(record.payload)
+                .expect("group")
+                .payloads
+                .into_iter()
+                .flat_map(|payload| {
+                    cayenne_metastore_actions::Record::decode(payload)
+                        .expect("catalog record")
+                        .actions
+                })
+                .map(|action| {
+                    let kind = format!("{:?}", action.kind);
+                    kind.split(['(', ' ']).nth(1).unwrap_or(&kind).to_string()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A keyless UPDATE whose replacement rows cannot be uploaded changes no row:
+/// its tombstones and its replacements commit together or not at all. The
+/// table may refuse until its dataset reloads, which then serves the rows as
+/// they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_whose_upload_fails_changes_no_row() {
+    let (setup, catalog, _table, ctx) = create("ledger").await;
+    run(
+        &ctx,
+        "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    assert_eq!(
+        count_and_sum(&ctx, "ledger").await,
+        (100, expected_sum(1, 100))
+    );
+    for op in [Op::Put, Op::MultipartComplete] {
+        let data_prefix = setup.data_prefix.clone();
+        setup.faults.arm(
+            op,
+            move |path: &Path| {
+                path.as_ref().starts_with(&data_prefix) && path.as_ref().ends_with(".vortex")
+            },
+            Fault::Fail,
+        );
+    }
+    let from = setup.faults.log().len();
+    let failed = ctx
+        .sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+        .await
+        .expect("plan")
+        .collect()
+        .await;
+    eprintln!(
+        "update: {:?}; head writes {:?}",
+        failed.as_ref().map(|_| ()),
+        dataset_head_writes(&setup, from)
+    );
+    assert!(
+        failed.is_err(),
+        "the UPDATE whose upload failed reports an error"
+    );
+    setup.faults.clear_rules();
+    let before = (100, expected_sum(1, 100));
+    let read = try_count_and_sum(&ctx, "ledger").await;
+    eprintln!("read after the failed UPDATE: {read:?}");
+    match read {
+        Ok(read) => assert_eq!(read, before, "a failed UPDATE changes no row"),
+        Err(error) => assert!(
+            error.contains("could not confirm whether it committed"),
+            "the table serves the rows as they were or refuses until a reload: {error}"
+        ),
+    }
+    // The reload the runtime runs for a refusing table.
+    let (_reloaded, reloaded_ctx) =
+        open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
+    assert_eq!(
+        try_count_and_sum(&reloaded_ctx, "ledger").await,
+        Ok(before),
+        "the reloaded dataset holds the rows as they were"
+    );
+}
+
+/// A table setup an UPDATE runs over: a label, the key columns, the conflict
+/// handling, the storage, the statement, and the expected outcome.
+type UpdateCase<'a, Outcome> = (
+    &'a str,
+    Vec<&'a str>,
+    Option<OnConflict>,
+    VortexConfig,
+    &'a str,
+    Outcome,
+);
+
+/// A keyless UPDATE publishes the dataset head once, and a reader that runs
+/// while that head write is in flight sees the table before the UPDATE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
+    let mut failures = Vec::new();
+    let upsert = || {
+        Some(OnConflict::Upsert(ColumnReference::new(vec![
+            "id".to_string(),
+        ])))
+    };
+    let set_v = "UPDATE ledger SET v = v + 1 WHERE id <= 10";
+    let move_key = "UPDATE ledger SET id = id + 1000, v = v + 1 WHERE id <= 10";
+    // Moves ids 1..=10 onto the existing ids 11..=20. The UPDATE is refused
+    // and changes nothing, as on trunk ("the new 'id' of 10 rows match a key
+    // already stored, so nothing was changed").
+    let onto_existing = "UPDATE ledger SET id = id + 10, v = v + 1 WHERE id <= 10";
+    let changed = Some((100, expected_sum(1, 100) + 10));
+    let onto_existing_after = None;
+    let cases: Vec<UpdateCase<'_, _>> = vec![
+        (
+            "keyless files",
+            vec![],
+            None,
+            vortex_config(),
+            set_v,
+            changed,
+        ),
+        // Rows 1..=10 are spread over three files, one per INSERT.
+        (
+            "keyless files, matched rows in three files",
+            vec![],
+            None,
+            vortex_config(),
+            "UPDATE ledger SET v = v + 1 WHERE id % 10 = 0",
+            changed,
+        ),
+        (
+            "keyless inline",
+            vec![],
+            None,
+            VortexConfig::default(),
+            set_v,
+            changed,
+        ),
+        (
+            "keyed keep-first files",
+            vec!["id"],
+            None,
+            vortex_config(),
+            set_v,
+            changed,
+        ),
+        (
+            "keyed upsert, key assigned, files",
+            vec!["id"],
+            upsert(),
+            vortex_config(),
+            move_key,
+            changed,
+        ),
+        (
+            "keyed upsert, key assigned onto existing keys, files",
+            vec!["id"],
+            upsert(),
+            vortex_config(),
+            onto_existing,
+            onto_existing_after,
+        ),
+        (
+            "keyed upsert, key assigned onto existing keys, inline",
+            vec!["id"],
+            upsert(),
+            VortexConfig::default(),
+            onto_existing,
+            onto_existing_after,
+        ),
+        (
+            "keyed upsert files (one-record path today)",
+            vec!["id"],
+            upsert(),
+            vortex_config(),
+            set_v,
+            changed,
+        ),
+    ];
+    for (label, key, on_conflict, config, update_sql, after) in cases {
+        let (setup, _catalog, _table, ctx) =
+            create_keyed_with_config("ledger", &key, on_conflict, config).await;
+        if label.contains("three files") {
+            for (first, last) in [(1, 33), (34, 66), (67, 100)] {
+                run(
+                    &ctx,
+                    &format!("INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"),
+                )
+                .await;
+            }
+        } else {
+            run(
+                &ctx,
+                "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+            )
+            .await;
+        }
+        let before = (100, expected_sum(1, 100));
+        assert_eq!(count_and_sum(&ctx, "ledger").await, before);
+
+        let records_before = log_action_kinds(&setup.store, "ledger").await;
+        let from = setup.faults.log().len();
+        let dataset = setup
+            .data_prefix
+            .strip_suffix("/data")
+            .expect("data prefix")
+            .to_string();
+        let is_head = move |path: &Path| {
+            path.as_ref().starts_with(&dataset) && path.as_ref().ends_with("head")
+        };
+        setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+        let update = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.sql(update_sql).await?.collect().await }
+        });
+        let wait = std::time::Duration::from_secs(5);
+        let mut seen = Vec::new();
+        let mut between_reads = Vec::new();
+        let mut after_held = None;
+        loop {
+            let Ok(held) = tokio::time::timeout(wait, setup.faults.wait_held(after_held)).await
+            else {
+                break;
+            };
+            // A scan may wait behind the UPDATE's publish fences while its
+            // head write is in flight; it then reads once the write lands.
+            let mut reader = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { try_count_and_sum(&ctx, "ledger").await }
+            });
+            let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut reader).await;
+            setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+            let delivered = tokio::time::timeout(wait, setup.faults.deliver(held)).await;
+            let responded = setup.faults.respond(held);
+            let read = match early {
+                Ok(read) => Some(read),
+                Err(_) => tokio::time::timeout(wait, reader).await.ok(),
+            };
+            eprintln!("{label}: held head write {held}; reader {read:?}");
+            seen.push(read.map(|joined| joined.expect("reader task")));
+            let between = tokio::time::timeout(
+                wait,
+                tokio::spawn({
+                    let ctx = ctx.clone();
+                    async move { try_count_and_sum(&ctx, "ledger").await }
+                }),
+            )
+            .await;
+            eprintln!(
+                "{label}: delivered {held}: {delivered:?}; responded {responded:?}; reader after it {between:?}"
+            );
+            between_reads.push(between.ok().map(|joined| joined.expect("reader task")));
+            after_held = Some(held);
+        }
+        setup.faults.clear_rules();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), update)
+            .await
+            .expect("the UPDATE ends")
+            .expect("update task");
+        eprintln!(
+            "{label}: UPDATE {:?}; records since: {:?}",
+            outcome.as_ref().map(|_| ()),
+            &log_action_kinds(&setup.store, "ledger").await[records_before.len()..]
+        );
+        let after = match (after, outcome) {
+            (Some(after), Err(error)) => {
+                failures.push(format!("{label}: the UPDATE failed: {error}"));
+                after
+            }
+            (Some(after), Ok(outcome)) => {
+                let reported: u64 = outcome
+                    .iter()
+                    .filter_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<arrow::array::UInt64Array>()
+                            .map(|counts| counts.iter().flatten().sum::<u64>())
+                    })
+                    .sum();
+                // Every changing UPDATE here matches 10 rows (hand arithmetic).
+                if reported != 10 {
+                    failures.push(format!(
+                        "{label}: the UPDATE reported {reported} rows, not 10"
+                    ));
+                }
+                after
+            }
+            (None, Err(error)) => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("rows match a key already stored, so nothing was changed"),
+                    "{label}: {error}"
+                );
+                before
+            }
+            (None, Ok(_)) => panic!("{label}: the UPDATE onto stored keys was not refused"),
+        };
+        let writes = dataset_head_writes(&setup, from);
+        let records_after = log_action_kinds(&setup.store, "ledger").await;
+        let new_records = records_after[records_before.len()..].to_vec();
+        let data_records: Vec<_> = new_records
+            .iter()
+            // Statistics and sequence reservations change no row.
+            .filter(|record| {
+                record
+                    .iter()
+                    .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+            })
+            .collect();
+        eprintln!("{label}: records the UPDATE and its maintenance added {new_records:?}");
+        eprintln!(
+            "{label}: reader during held head writes saw {seen:?}; head writes {}",
+            writes.len()
+        );
+        let final_state = try_count_and_sum(&ctx, "ledger").await;
+        if final_state != Ok(after) {
+            failures.push(format!("{label}: final {final_state:?} != {after:?}"));
+        }
+        if seen.is_empty() && after != before {
+            failures.push(format!(
+                "{label}: no head write was held, so no reader ran during one"
+            ));
+        }
+        if !seen
+            .iter()
+            .all(|seen| *seen == Some(Ok(before)) || *seen == Some(Ok(after)))
+        {
+            failures.push(format!(
+                "{label}: a reader during a held head write saw {seen:?}"
+            ));
+        }
+        eprintln!("{label}: readers after each delivered head write saw {between_reads:?}");
+        if between_reads.iter().any(|read| {
+            read.as_ref()
+                .is_some_and(|read| *read != Ok(before) && *read != Ok(after))
+        }) {
+            failures.push(format!(
+                "{label}: a reader between head writes saw {between_reads:?}"
+            ));
+        }
+        if data_records.len() != usize::from(after != before) {
+            failures.push(format!(
+                "{label}: the UPDATE's rows and deletes span {} records: {data_records:?}",
+                data_records.len()
+            ));
+        }
+        // The one record removes the matched rows and adds their replacements.
+        let removes = |kind: &String| {
+            [
+                "AddDeleteFiles",
+                "AddInlineDeleteFiles",
+                "RemoveInlinedData",
+                "UpdateInlinedData",
+            ]
+            .contains(&kind.as_str())
+        };
+        let adds = |kind: &String| ["AddFiles", "AddInlinedData"].contains(&kind.as_str());
+        if let [record] = data_records.as_slice()
+            && !(record.iter().any(removes) && record.iter().any(adds))
+        {
+            failures.push(format!(
+                "{label}: the UPDATE's record does not both remove and add rows: {record:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Seeded `splitmix64`, so a failing run can be repeated with its seed.
+fn next_random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Keyed UPDATEs give the rows `DuckDB` gives for the same statement on the
+/// same seeded rows, on keep-first and upsert tables, inline and in files,
+/// with lower- and mixed-case columns. The oracle's table has no key
+/// constraint, because `DuckDB` checks a key row by row while an UPDATE runs
+/// and would refuse a permutation the statement as a whole leaves valid. A
+/// statement is refused, changing nothing, exactly when its result has a NULL
+/// or repeated key (#14576); otherwise it reports the rows its predicate
+/// matched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_updates_match_duckdb() {
+    let seed: u64 = std::env::var("KEYED_UPDATE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or_else(|| {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+                    % u128::from(u64::MAX),
+            )
+            .expect("fits")
+        });
+    eprintln!("KEYED_UPDATE_SEED={seed}");
+    let oracle = duckdb_oracle::Connection::open_in_memory()
+        .expect("load the DuckDB oracle (ADBC_DRIVER_PATH from scripts/libduckdb.py)");
+    // (SET, WHERE) over `{id}` and `{v}`; 40 rows with keys 1..=40.
+    let statements = [
+        ("{v} = {v} + 1", "{id} <= 10"),
+        ("{id} = 11 - {id}", "{id} <= 10"),
+        (
+            "{id} = CASE WHEN {id} = 3 THEN 4 ELSE 3 END",
+            "{id} IN (3, 4)",
+        ),
+        ("{id} = {id} + 1", "{id} >= 30"),
+        ("{id} = 41 - {id}", "TRUE"),
+        ("{id} = {id} + 1000, {v} = {v} + 1", "{id} % 7 = 0"),
+        ("{id} = NULL", "{id} = 5"),
+        ("{id} = 100", "{id} <= 2"),
+        ("{id} = {id} + 10", "{id} <= 10"),
+        ("{id} = {id} * 2", "{id} <= 20"),
+        ("{v} = NULL", "{id} % 3 = 0"),
+        ("{v} = {v} - 1", "TRUE"),
+        ("{v} = {v} * 2", "{id} > 1000"),
+    ];
+    let mut random = seed;
+    let mut cases = 0;
+    for (id, v) in [("id", "v"), ("Id", "Val")] {
+        let quote = |sql: &str| {
+            sql.replace("{id}", &format!("\"{id}\""))
+                .replace("{v}", &format!("\"{v}\""))
+        };
+        for keeps in ["keep-first", "upsert"] {
+            let on_conflict = (keeps == "upsert")
+                .then(|| OnConflict::Upsert(ColumnReference::new(vec![id.to_string()])));
+            for (storage, config) in [
+                ("inline", VortexConfig::default()),
+                ("files", vortex_config()),
+            ] {
+                for (set, predicate) in statements {
+                    cases += 1;
+                    let label = format!("{keeps} {storage} \"{id}\": SET {set} WHERE {predicate}");
+                    let rows: Vec<(i64, Option<i64>)> = (1..=40)
+                        .map(|key| {
+                            let value = next_random(&mut random);
+                            (
+                                key,
+                                (!value.is_multiple_of(10))
+                                    .then(|| i64::try_from(value % 1000).expect("fits")),
+                            )
+                        })
+                        .collect();
+                    let values = rows
+                        .iter()
+                        .map(|(key, value)| {
+                            format!(
+                                "({key}, {})",
+                                value.map_or("NULL".to_string(), |value| value.to_string())
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let update = quote(&format!("UPDATE t SET {set} WHERE {predicate}"));
+                    let before = sorted_pairs(
+                        rows.iter()
+                            .map(|(key, value)| (Some(*key), *value))
+                            .collect(),
+                    );
+
+                    oracle
+                        .execute_batch(&quote(&format!(
+                            "DROP TABLE IF EXISTS t; CREATE TABLE t ({{id}} BIGINT NOT NULL, {{v}} BIGINT); INSERT INTO t VALUES {values}"
+                        )))
+                        .expect("load the oracle's rows");
+                    let matched = int64_pairs(
+                        &oracle
+                            .query(&quote(&format!(
+                                "SELECT count(*), NULL::BIGINT FROM t WHERE {predicate}"
+                            )))
+                            .expect("count the oracle's matched rows"),
+                    )[0]
+                    .0
+                    .expect("a count");
+                    let expected = if let Err(error) = oracle.execute_batch(&update) {
+                        eprintln!("{label}: the oracle refuses: {error}");
+                        None
+                    } else {
+                        let after = sorted_pairs(int64_pairs(
+                            &oracle
+                                .query(&quote("SELECT {id}, {v} FROM t"))
+                                .expect("read the oracle"),
+                        ));
+                        let mut keys: Vec<_> = after.iter().map(|(key, _)| *key).collect();
+                        keys.dedup();
+                        (keys.len() == after.len() && keys.iter().all(Option::is_some))
+                            .then_some(after)
+                    };
+
+                    let schema = Arc::new(Schema::new(vec![
+                        Field::new(id, DataType::Int64, false),
+                        Field::new(v, DataType::Int64, true),
+                    ]));
+                    let (setup, _catalog, _table, ctx) = create_with_schema(
+                        "t",
+                        schema,
+                        &[id],
+                        on_conflict.clone(),
+                        config.clone(),
+                        "s3://bucket",
+                        InlineDeletionVectors::default(),
+                    )
+                    .await;
+                    run(&ctx, &format!("INSERT INTO t VALUES {values}")).await;
+                    let records_before = log_action_kinds(&setup.store, "t").await.len();
+                    let result = match ctx.sql(&update).await {
+                        Ok(frame) => frame.collect().await,
+                        Err(error) => Err(error),
+                    };
+                    let read = ctx
+                        .sql(&quote("SELECT {id}, {v} FROM t"))
+                        .await
+                        .expect("plan the read")
+                        .collect()
+                        .await;
+                    let served_rows = match read {
+                        Ok(batches) => sorted_pairs(int64_pairs(&batches)),
+                        Err(error) => panic!(
+                            "{label}: the table does not serve reads after the UPDATE ({result:?}): {error} (seed {seed})"
+                        ),
+                    };
+                    // Every row change of the UPDATE is in one record of the
+                    // log, and nothing it writes commits outside it.
+                    let data_records: Vec<_> = log_action_kinds(&setup.store, "t").await
+                        [records_before..]
+                        .iter()
+                        .filter(|record| {
+                            record
+                                .iter()
+                                .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+                        })
+                        .cloned()
+                        .collect();
+                    let changes = expected.is_some() && matched > 0;
+                    assert_eq!(
+                        data_records.len(),
+                        usize::from(changes),
+                        "{label}: the UPDATE's records: {data_records:?} (seed {seed})"
+                    );
+                    match (&expected, result) {
+                        (None, Err(error)) => {
+                            eprintln!("{label}: refused: {error}");
+                            assert_eq!(
+                                served_rows, before,
+                                "{label}: a refused UPDATE changes nothing (seed {seed})"
+                            );
+                        }
+                        (Some(after), Ok(batches)) => {
+                            let reported = batches
+                                .first()
+                                .and_then(|batch| {
+                                    batch
+                                        .column(0)
+                                        .as_any()
+                                        .downcast_ref::<arrow::array::UInt64Array>()
+                                })
+                                .map(|counts| counts.value(0));
+                            assert_eq!(
+                                &served_rows, after,
+                                "{label}: the rows DuckDB gives (seed {seed})"
+                            );
+                            assert_eq!(
+                                reported,
+                                Some(u64::try_from(matched).expect("a count")),
+                                "{label}: the UPDATE reports the rows it matched (seed {seed})"
+                            );
+                        }
+                        (expected, result) => panic!(
+                            "{label}: expected {}, got {result:?}; table {served_rows:?} (seed {seed})",
+                            if expected.is_some() {
+                                "the oracle's rows"
+                            } else {
+                                "a refusal"
+                            }
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{cases} keyed UPDATE cases matched DuckDB (seed {seed})");
+}
+
+/// The rows of two-column `Int64` batches.
+fn int64_pairs(batches: &[arrow::record_batch::RecordBatch]) -> Vec<(Option<i64>, Option<i64>)> {
+    let mut pairs = Vec::new();
+    for batch in batches {
+        let column = |index: usize| {
+            batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("an Int64 column")
+        };
+        let (keys, values) = (column(0), column(1));
+        for row in 0..batch.num_rows() {
+            pairs.push((
+                (!keys.is_null(row)).then(|| keys.value(row)),
+                (!values.is_null(row)).then(|| values.value(row)),
+            ));
+        }
+    }
+    pairs
+}
+
+fn sorted_pairs(mut pairs: Vec<(Option<i64>, Option<i64>)>) -> Vec<(Option<i64>, Option<i64>)> {
+    pairs.sort_unstable();
+    pairs
+}
+
+/// While keyless UPDATEs repeat, some cancelled at a random point (a client
+/// that disconnects), readers in other tasks only ever see the table before
+/// or after a whole UPDATE: 100 rows, whose sum moves by 10 per UPDATE that
+/// committed. An UPDATE's held change served to another task, or half of one
+/// committed, shows as 90 or 110 rows. A cancellation may leave the table
+/// refusing until its dataset reloads; the test reloads it on the same
+/// catalog, as the runtime does, and the dataset reloaded from the store at
+/// the end holds what readers last saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancelled() {
+    const REFUSED: &str = "could not confirm whether it committed";
+    let seed = std::env::var("KEYLESS_UPDATE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or_else(|| {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+                    % u128::from(u64::MAX),
+            )
+            .expect("fits")
+        });
+    eprintln!("KEYLESS_UPDATE_SEED={seed}");
+    let iterations: usize = std::env::var("KEYLESS_UPDATE_ITERATIONS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(60);
+    let mut random = seed;
+    for (label, config) in [
+        ("keyless inline", VortexConfig::default()),
+        ("keyless files", vortex_config()),
+    ] {
+        let (setup, catalog, _table, ctx) =
+            create_keyed_with_config("ledger", &[], None, config).await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let base = expected_sum(1, 100);
+        // The dataset as the runtime serves it: replaced when it reloads.
+        let current = Arc::new(std::sync::Mutex::new(ctx));
+        let serving = |current: &Arc<std::sync::Mutex<SessionContext>>| {
+            current.lock().expect("serving context").clone()
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let current = Arc::clone(&current);
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    let (mut polls, mut refused) = (0_u64, 0_u64);
+                    let mut bad = Vec::new();
+                    let mut last = base;
+                    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                        let ctx = serving(&current);
+                        polls += 1;
+                        match try_count_and_sum(&ctx, "ledger").await {
+                            Ok((count, sum)) => {
+                                if count != 100 || (sum - base) % 10 != 0 || sum < last {
+                                    bad.push(format!("({count}, {sum})"));
+                                }
+                                last = sum;
+                            }
+                            Err(error) if error.contains(REFUSED) => {
+                                refused += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            Err(error) => bad.push(error),
+                        }
+                    }
+                    (polls, refused, bad)
+                })
+            })
+            .collect();
+        let (mut succeeded, mut cancelled, mut refused_updates, mut reloads) =
+            (0_i64, 0_u64, 0_u64, 0_u64);
+        let mut failed = Vec::new();
+        let mut reload_times = Vec::new();
+        for _ in 0..iterations {
+            let update = tokio::spawn({
+                let ctx = serving(&current);
+                async move {
+                    ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+                        .await?
+                        .collect()
+                        .await
+                }
+            });
+            let result = if next_random(&mut random).is_multiple_of(3) {
+                Some(update.await.expect("update task"))
+            } else {
+                let delay = next_random(&mut random) % 40;
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                if update.is_finished() {
+                    Some(update.await.expect("update task"))
+                } else {
+                    update.abort();
+                    let _ = update.await;
+                    cancelled += 1;
+                    None
+                }
+            };
+            match result {
+                Some(Ok(_)) => succeeded += 1,
+                Some(Err(error)) if error.to_string().contains(REFUSED) => refused_updates += 1,
+                Some(Err(error)) => failed.push(error.to_string()),
+                None => {}
+            }
+            // The runtime reloads a dataset whose table refuses.
+            if try_count_and_sum(&serving(&current), "ledger")
+                .await
+                .is_err_and(|error| error.contains(REFUSED))
+            {
+                let refused_at = Instant::now();
+                let (_table, reloaded) =
+                    open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
+                try_count_and_sum(&reloaded, "ledger")
+                    .await
+                    .expect("the reloaded dataset serves reads");
+                reload_times.push(refused_at.elapsed());
+                *current.lock().expect("serving context") = reloaded;
+                reloads += 1;
+            }
+        }
+        // A last UPDATE publishes only after every earlier write has, so once
+        // it returns no cancelled UPDATE's detached publish is still running.
+        // A table that refuses is reloaded first, as the runtime does.
+        let mut settled = false;
+        for _ in 0..3 {
+            let ctx = serving(&current);
+            let last = async {
+                ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+                    .await?
+                    .collect()
+                    .await
+            }
+            .await;
+            match last {
+                Ok(_) => {
+                    succeeded += 1;
+                    settled = true;
+                    break;
+                }
+                Err(error) if error.to_string().contains(REFUSED) => {
+                    let (_table, reloaded) =
+                        open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
+                    *current.lock().expect("serving context") = reloaded;
+                    reloads += 1;
+                }
+                Err(error) => panic!("{label}: the last UPDATE fails: {error} (seed {seed})"),
+            }
+        }
+        assert!(settled, "{label}: the last UPDATE applies (seed {seed})");
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let (mut polls, mut refused_reads) = (0, 0);
+        let mut bad = Vec::new();
+        for reader in readers {
+            let (reader_polls, reader_refused, reader_bad) = reader.await.expect("reader task");
+            polls += reader_polls;
+            refused_reads += reader_refused;
+            bad.extend(reader_bad);
+        }
+        reload_times.sort_unstable();
+        if let Some(max) = reload_times.last() {
+            let p99 = reload_times[(reload_times.len() * 99).div_ceil(100) - 1];
+            eprintln!(
+                "{label}: {} reloads, refusal to serving again: p99 {p99:?}, max {max:?}",
+                reload_times.len()
+            );
+        }
+        let ctx = serving(&current);
+        let last_read = try_count_and_sum(&ctx, "ledger").await;
+        eprintln!(
+            "{label}: seed {seed}, {iterations} UPDATEs: {succeeded} succeeded, {cancelled} cancelled, {refused_updates} refused, {} failed {failed:?}; {reloads} reloads; {polls} reader polls, {refused_reads} refused, {} bad {bad:?}; last read {last_read:?}",
+            failed.len(),
+            bad.len()
+        );
+        if !bad.is_empty() || last_read.as_ref().is_ok_and(|(count, _)| *count != 100) {
+            // Whether the store holds it too, or only this process's view.
+            let (_reopened_catalog, _reopened, reopened_ctx) =
+                reopen_in(&setup.store, &setup.data_url, "ledger").await;
+            eprintln!(
+                "{label}: reopened from the store: {:?}",
+                try_count_and_sum(&reopened_ctx, "ledger").await
+            );
+        }
+        assert!(
+            bad.is_empty(),
+            "{label}: readers saw part of an UPDATE: {bad:?} (seed {seed})"
+        );
+        assert!(
+            failed.is_empty(),
+            "{label}: UPDATEs failed: {failed:?} (seed {seed})"
+        );
+        let (count, sum) = last_read.expect("the reloaded dataset serves reads");
+        assert_eq!(count, 100, "{label}: final row count (seed {seed})");
+        assert_eq!((sum - base) % 10, 0, "{label}: final sum (seed {seed})");
+        let committed = (sum - base) / 10;
+        assert!(
+            // Every UPDATE of the loop, and the last one.
+            committed >= succeeded && committed <= i64::try_from(iterations + 1).expect("fits"),
+            "{label}: {committed} committed, {succeeded} succeeded (seed {seed})"
+        );
+        assert!(
+            polls > 0 && cancelled > 0 && succeeded > 0,
+            "{label}: the run exercised readers, cancellations and successes (seed {seed})"
+        );
+        // The log still accepts changes after the cancellations.
+        run(&ctx, "UPDATE ledger SET v = v + 1 WHERE id <= 10").await;
+        assert_eq!(
+            count_and_sum(&ctx, "ledger").await,
+            (100, sum + 10),
+            "{label}: an UPDATE after the cancellations (seed {seed})"
+        );
+        // What committed, independent of this process's view.
+        let (_reopened_catalog, _reopened, reopened_ctx) =
+            reopen_in(&setup.store, &setup.data_url, "ledger").await;
+        assert_eq!(
+            try_count_and_sum(&reopened_ctx, "ledger").await,
+            Ok((100, sum + 10)),
+            "{label}: the store holds what readers see (seed {seed})"
+        );
+    }
+}
+
+/// Count and sum, or the error a query returns while the table reloads.
+async fn try_count_and_sum(ctx: &SessionContext, name: &str) -> Result<(i64, i64), String> {
+    let batches = ctx
+        .sql(&format!("SELECT count(*), coalesce(sum(v), 0) FROM {name}"))
+        .await
+        .map_err(|error| error.to_string())?
+        .collect()
+        .await
+        .map_err(|error| error.to_string())?;
+    let batch = &batches[0];
+    let value = |column: usize| {
+        batch
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("int64 column")
+            .value(0)
+    };
+    Ok((value(0), value(1)))
+}
+
+/// A keyless UPDATE cancelled after its record's head write landed, but
+/// before it learned so, has an unknown outcome from its own point of view:
+/// the table serves the UPDATE's rows or refuses until its dataset reloads,
+/// never the state before the committed record or part of it, and the
+/// reloaded dataset serves the UPDATE, one record in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_cancelled_with_its_landed_head_write_unanswered_is_read_back() {
+    for (label, config) in [
+        ("keyless files", vortex_config()),
+        ("keyless inline", VortexConfig::default()),
+    ] {
+        let (setup, catalog, _table, ctx) =
+            create_keyed_with_config("ledger", &[], None, config).await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let after = (100, expected_sum(1, 100) + 10);
+        let records_before = log_action_kinds(&setup.store, "ledger").await.len();
+        let mut reopens = catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .expect("an object-native catalog")
+            .reopen_watch("ledger")
+            .expect("the dataset's log follows reload requests");
+        reopens.borrow_and_update();
+        let dataset = setup
+            .data_prefix
+            .strip_suffix("/data")
+            .expect("data prefix")
+            .to_string();
+        let is_head = move |path: &Path| {
+            path.as_ref().starts_with(&dataset) && path.as_ref().ends_with("head")
+        };
+        setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+        let update = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+                    .await?
+                    .collect()
+                    .await
+            }
+        });
+        let wait = std::time::Duration::from_secs(5);
+        let mut after_held = None;
+        let mut cancelled_unanswered = false;
+        while let Ok(held) = tokio::time::timeout(wait, setup.faults.wait_held(after_held)).await {
+            setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+            tokio::time::timeout(wait, setup.faults.deliver(held))
+                .await
+                .expect("deliver the head write")
+                .expect("the head write lands");
+            let records = log_action_kinds(&setup.store, "ledger").await;
+            let landed_data = records[records_before..].iter().any(|record| {
+                record
+                    .iter()
+                    .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+            });
+            if landed_data {
+                update.abort();
+                cancelled_unanswered = true;
+                break;
+            }
+            setup.faults.respond(held).expect("answer the head write");
+            after_held = Some(held);
+        }
+        setup.faults.clear_rules();
+        assert!(
+            cancelled_unanswered,
+            "{label}: the UPDATE's record landed while its head write was held"
+        );
+        let _ = update.await;
+        // The table either serves the UPDATE or, as on trunk, refuses reads
+        // until its dataset reloads: never the state before a record that
+        // committed, never part of it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut reads = Vec::new();
+        while Instant::now() < deadline {
+            reads.push(try_count_and_sum(&ctx, "ledger").await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!(
+            "{label}: {} reads after the cancellation; first {:?}, last {:?}",
+            reads.len(),
+            reads.first(),
+            reads.last()
+        );
+        assert!(
+            reads.iter().all(|read| match read {
+                Ok(read) => *read == after,
+                Err(error) => error.contains("could not confirm whether it committed"),
+            }),
+            "{label}: every read serves the UPDATE or refuses until a reload: {reads:?}"
+        );
+        if reads.iter().any(Result::is_err) {
+            tokio::time::timeout(Duration::from_secs(10), reopens.changed())
+                .await
+                .expect("the refusing table asks for its dataset to reload")
+                .expect("the dataset's log is open");
+        }
+        // The reload the runtime runs on that request: the dataset reopened
+        // on its catalog from what committed.
+        let (_reopened, reopened_ctx) =
+            open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
+        assert_eq!(
+            try_count_and_sum(&reopened_ctx, "ledger").await,
+            Ok(after),
+            "{label}: the reloaded dataset serves the landed UPDATE"
+        );
+        let data_records: Vec<_> = log_action_kinds(&setup.store, "ledger").await[records_before..]
+            .iter()
+            .filter(|record| {
+                record
+                    .iter()
+                    .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            data_records.len(),
+            1,
+            "{label}: the UPDATE is one record in the log: {data_records:?}"
+        );
+    }
+}
+
+/// The current snapshot's data files of `name`, sorted, and how many deletion
+/// vectors the table has live.
+async fn live_files_and_vectors(
+    catalog: &Arc<dyn MetadataCatalog>,
+    name: &str,
+) -> (Vec<String>, usize) {
+    let stored = catalog.get_table(name).await.expect("stored table");
+    let mut files: Vec<String> = catalog
+        .get_snapshot_files(&stored.table_id, &stored.current_snapshot_id)
+        .await
+        .expect("manifest")
+        .into_iter()
+        .map(|file| file.file_path)
+        .collect();
+    files.sort();
+    let vectors = catalog
+        .get_table_delete_files(&stored.table_id)
+        .await
+        .expect("deletion vectors")
+        .len();
+    (files, vectors)
+}
+
+/// The rows of `ledger` after `rounds` rounds of adding 1 to `v` for ids 1 to
+/// 50, from `v = id * 10` for ids 1 to 100.
+fn ledger_after(rounds: i64) -> Vec<(i64, i64)> {
+    (1..=100)
+        .map(|id| (id, id * 10 + if id <= 50 { rounds } else { 0 }))
+        .collect()
+}
+
+/// A keyless UPDATE whose delete leg empties a data file takes the file out of
+/// the snapshot in its one record, as a DELETE that commits on its own does,
+/// rather than writing a deletion vector that hides every row of it. The
+/// reference is the same rows deleted and re-inserted statement by statement:
+/// after each round both leave the same number of live files and deletion
+/// vectors, and neither grows with the number of rounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_that_empties_a_file_takes_it_out_of_the_snapshot() {
+    const ROUNDS: i64 = 6;
+    let mut arms = Vec::new();
+    for arm in ["held update", "delete then insert"] {
+        let (_setup, catalog, _table, ctx) = create_with_deletion_vector_objects("ledger").await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let mut rounds = Vec::new();
+        for round in 1..=ROUNDS {
+            if arm == "held update" {
+                run(&ctx, "UPDATE ledger SET v = v + 1 WHERE id <= 50").await;
+            } else {
+                run(&ctx, "DELETE FROM ledger WHERE id <= 50").await;
+                run(
+                    &ctx,
+                    &format!(
+                        "INSERT INTO ledger SELECT value AS id, value * 10 + {round} AS v FROM generate_series(1, 50)"
+                    ),
+                )
+                .await;
+            }
+            assert_eq!(
+                sorted_rows(&ctx, "ledger").await,
+                ledger_after(round),
+                "{arm}, round {round}: the rows"
+            );
+            let (files, vectors) = live_files_and_vectors(&catalog, "ledger").await;
+            rounds.push((files.len(), vectors));
+        }
+        eprintln!("{arm}: (live files, live deletion vectors) per round: {rounds:?}");
+        arms.push(rounds);
+    }
+    assert_eq!(
+        arms[0], arms[1],
+        "the held UPDATE leaves the live files and deletion vectors the same rows deleted and re-inserted leave"
+    );
+    assert_eq!(
+        arms[0].first(),
+        arms[0].last(),
+        "the held UPDATE's live files and deletion vectors do not grow with the rounds"
+    );
+}
+
+/// A keyless UPDATE whose delete leg takes a file out of the snapshot, with
+/// the process gone once its record landed and before it learned so or
+/// published anything: the removal is in that one record, and a restart serves
+/// the UPDATE whole, with no data file or row live twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_that_removes_a_file_survives_a_crash_after_its_record_lands() {
+    let (setup, catalog, table, ctx) = create("ledger").await;
+    run(
+        &ctx,
+        "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    let (base_files, _) = live_files_and_vectors(&catalog, "ledger").await;
+    // The first UPDATE writes its replacement rows to a file of their own,
+    // which the second one empties.
+    run(&ctx, "UPDATE ledger SET v = v + 1 WHERE id <= 50").await;
+    let (files_before, _) = live_files_and_vectors(&catalog, "ledger").await;
+    let emptied: Vec<&String> = files_before
+        .iter()
+        .filter(|file| !base_files.contains(file))
+        .collect();
+    assert_eq!(
+        emptied.len(),
+        1,
+        "precondition: the first UPDATE's replacement rows are in one file: base {base_files:?}, after {files_before:?}"
+    );
+    let emptied = emptied[0].clone();
+    let records_before = log_action_kinds(&setup.store, "ledger").await.len();
+    let dataset = setup
+        .data_prefix
+        .strip_suffix("/data")
+        .expect("data prefix")
+        .to_string();
+    let is_head =
+        move |path: &Path| path.as_ref().starts_with(&dataset) && path.as_ref().ends_with("head");
+    setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+    let update = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 50")
+                .await?
+                .collect()
+                .await
+        }
+    });
+    // Readers on the table the UPDATE runs on, across its commit and its
+    // cancellation: each sees the rows before the UPDATE or after it, or is
+    // refused until the dataset reloads, never part of it.
+    let reading = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let ctx = ctx.clone();
+            let reading = Arc::clone(&reading);
+            tokio::spawn(async move {
+                let mut reads = Vec::new();
+                while reading.load(std::sync::atomic::Ordering::Acquire) {
+                    reads.push(sorted_rows_or_error(&ctx, "ledger").await);
+                    tokio::task::yield_now().await;
+                }
+                reads
+            })
+        })
+        .collect();
+    let wait = Duration::from_secs(5);
+    let mut after_held = None;
+    let mut landed = None;
+    while let Ok(held) = tokio::time::timeout(wait, setup.faults.wait_held(after_held)).await {
+        setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+        tokio::time::timeout(wait, setup.faults.deliver(held))
+            .await
+            .expect("deliver the head write")
+            .expect("the head write lands");
+        let records = log_action_kinds(&setup.store, "ledger").await;
+        if let Some(record) = records[records_before..].iter().find(|record| {
+            record
+                .iter()
+                .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+        }) {
+            // The process ends here: nothing after the landed head write runs.
+            update.abort();
+            landed = Some(record.clone());
+            break;
+        }
+        setup.faults.respond(held).expect("answer the head write");
+        after_held = Some(held);
+    }
+    setup.faults.clear_rules();
+    let landed = landed.expect("the UPDATE's record landed while its head write was held");
+    assert!(
+        landed.iter().any(|kind| kind == "RemoveFiles"),
+        "the UPDATE's one record takes the emptied file out of the snapshot: {landed:?}"
+    );
+    let _ = update.await;
+    // Long enough for the readers that waited on the UPDATE's fences to run
+    // once they were released.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reading.store(false, std::sync::atomic::Ordering::Release);
+    let mut reads = Vec::new();
+    for reader in readers {
+        reads.extend(reader.await.expect("reader"));
+    }
+    let (before, after) = (ledger_after(1), ledger_after(2));
+    let unexpected: Vec<_> = reads
+        .iter()
+        .filter(|read| match read {
+            Ok(rows) => *rows != before && *rows != after,
+            Err(error) => !error.contains("could not confirm whether it committed"),
+        })
+        .collect();
+    eprintln!(
+        "{} reads across the UPDATE: {} before it, {} after it, {} refused",
+        reads.len(),
+        reads
+            .iter()
+            .filter(|read| read.as_ref().is_ok_and(|rows| *rows == before))
+            .count(),
+        reads
+            .iter()
+            .filter(|read| read.as_ref().is_ok_and(|rows| *rows == after))
+            .count(),
+        reads.iter().filter(|read| read.is_err()).count(),
+    );
+    assert!(
+        unexpected.is_empty(),
+        "every read sees the table before or after the UPDATE, or is refused until a reload: {unexpected:?}"
+    );
+    drop((table, ctx, catalog));
+
+    let (catalog, _table, ctx) = reopen_in(&setup.store, &setup.data_url, "ledger").await;
+    assert_eq!(
+        sorted_rows(&ctx, "ledger").await,
+        after,
+        "the restarted dataset serves both UPDATEs whole, each row once"
+    );
+    let (files_after, _) = live_files_and_vectors(&catalog, "ledger").await;
+    let mut unique = files_after.clone();
+    unique.dedup();
+    assert_eq!(unique, files_after, "no data file is live twice");
+    let added = files_after
+        .iter()
+        .filter(|file| !files_before.contains(file))
+        .count();
+    let removed: Vec<&String> = files_before
+        .iter()
+        .filter(|file| !files_after.contains(file))
+        .collect();
+    assert_eq!(
+        (removed, added),
+        (vec![&emptied], 1),
+        "the UPDATE took out exactly the file it emptied and added one replacement: before {files_before:?}, after {files_after:?}"
+    );
+    let data_records: Vec<_> = log_action_kinds(&setup.store, "ledger").await[records_before..]
+        .iter()
+        .filter(|record| {
+            record
+                .iter()
+                .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        data_records.len(),
+        1,
+        "the UPDATE, its removal included, is one record in the log: {data_records:?}"
+    );
+}
+
+/// A keyless UPDATE cancelled after its replacement rows were uploaded, but
+/// before its change was handed to the log, never committed: the table keeps
+/// serving the rows as they were without a reload, and the uploaded file is an
+/// orphan that the orphan sweep reclaims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_cancelled_before_its_record_is_not_reloaded() {
+    let (setup, catalog, table, ctx) =
+        create_keyed_with_config("ledger", &[], None, vortex_config()).await;
+    run(
+        &ctx,
+        "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    let before = (100, expected_sum(1, 100));
+    let records_before = log_action_kinds(&setup.store, "ledger").await.len();
+    let mut reopens = catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog")
+        .reopen_watch("ledger")
+        .expect("the dataset's log follows reload requests");
+    reopens.borrow_and_update();
+    let data_prefix = setup.data_prefix.clone();
+    let is_data_file = move |path: &Path| {
+        path.as_ref().starts_with(&data_prefix) && path.as_ref().ends_with(".vortex")
+    };
+    let from = setup.faults.log().len();
+    for op in [Op::Put, Op::MultipartComplete] {
+        setup.faults.arm(op, is_data_file.clone(), Fault::Hold);
+    }
+    let update = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+                .await?
+                .collect()
+                .await
+        }
+    });
+    let held = tokio::time::timeout(Duration::from_secs(10), setup.faults.wait_held(None))
+        .await
+        .expect("the UPDATE uploads its replacement rows");
+    tokio::time::timeout(Duration::from_secs(5), setup.faults.deliver(held))
+        .await
+        .expect("deliver the upload")
+        .expect("the upload lands");
+    let mut uploaded: Vec<String> = setup.faults.log()[from..]
+        .iter()
+        .filter(|applied| {
+            matches!(applied.op, Op::Put | Op::MultipartComplete)
+                && applied.result.is_ok()
+                && is_data_file(&applied.path)
+        })
+        .map(|applied| applied.path.to_string())
+        .collect();
+    uploaded.dedup();
+    assert_eq!(
+        uploaded.len(),
+        1,
+        "the UPDATE's one replacement file landed: {uploaded:?}"
+    );
+    // Cancelled while it waits for the upload's answer: the change is still
+    // held in memory, and nothing of it reached the log.
+    update.abort();
+    assert!(
+        update
+            .await
+            .expect_err("the UPDATE was cancelled")
+            .is_cancelled(),
+        "the UPDATE ended by its cancellation"
+    );
+    setup.faults.clear_rules();
+
+    assert_eq!(
+        try_count_and_sum(&ctx, "ledger").await,
+        Ok(before),
+        "the cancelled UPDATE changed no row, and the table serves without a reload"
+    );
+    assert_eq!(
+        log_action_kinds(&setup.store, "ledger").await.len(),
+        records_before,
+        "nothing of the cancelled UPDATE reached the log"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), reopens.changed())
+            .await
+            .is_err(),
+        "the table did not ask for its dataset to reload"
+    );
+
+    // The uploaded files are in the store and named by no commit, so they are
+    // left for the orphan sweep; a later commit dates them older than the head.
+    for path in &uploaded {
+        assert!(
+            setup.store.head(&Path::from(path.as_str())).await.is_ok(),
+            "the cancelled UPDATE's file {path} is still in the store"
+        );
+    }
+    run(&ctx, "INSERT INTO ledger VALUES (101, 1010)").await;
+    table.set_orphan_age_floor(Duration::ZERO);
+    let report = table
+        .sweep_orphan_files_now()
+        .await
+        .expect("the orphan sweep");
+    assert_eq!(report.skipped, None, "the orphan sweep ran");
+    for path in &uploaded {
+        let file = path.rsplit('/').next().expect("a file name");
+        assert!(
+            report.retired.iter().any(|key| key.ends_with(file)),
+            "the orphan sweep retires the cancelled UPDATE's file {file}: {report:?}"
+        );
+    }
+    assert_eq!(
+        try_count_and_sum(&ctx, "ledger").await,
+        Ok((101, expected_sum(1, 100) + 1010)),
+        "the table serves the rows as they were plus the later insert"
+    );
+}
+
+/// Records the epochs a table reports durable to its change source.
+#[derive(Default)]
+struct RecordingSlotAdvancer {
+    durable: parking_lot::Mutex<Vec<u64>>,
+}
+
+#[async_trait]
+impl cayenne::SlotAdvancer for RecordingSlotAdvancer {
+    async fn on_checkpoint_durable(&self, durable_epoch: u64) {
+        self.durable.lock().push(durable_epoch);
+    }
+}
+
+/// A key-moving UPDATE of a change-stream table whose rows are still only in
+/// memory, cancelled at each of its data uploads in turn: the rows are never
+/// lost. The UPDATE makes them durable in a record of their own before its
+/// change opens, so the table serves, and the store holds after a checkpoint,
+/// the rows as they were or as the UPDATE left them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_update_never_loses_rows_a_change_stream_held_in_memory() {
+    let seed: Vec<(i64, i64)> = (1..=20).map(|id| (id, id * 10)).collect();
+    // `UPDATE ... SET id = id + 1000 WHERE id <= 5` by hand.
+    let mut updated: Vec<(i64, i64)> = (6..=20).map(|id| (id, id * 10)).collect();
+    updated.extend((1..=5).map(|id| (id + 1000, id * 10)));
+    // Upload 1 is the change stream's own record; later ones belong to the
+    // UPDATE's held change.
+    let mut cancelled_in_held_change = 0;
+    let mut completed = 0;
+    for abort_at in 1..=4_usize {
+        let name = "cdc_orders";
+        let (mut setup, catalog) = KeyedSetup::new(name).await;
+        let faults = Arc::new(FaultStore::new(setup.store(None)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+        let (table, ctx) = setup
+            .create(name, &store, catalog, cdc_config(CdcDurability::Memory))
+            .await;
+        let advancer = Arc::new(RecordingSlotAdvancer::default());
+        table.install_slot_advancer(Arc::clone(&advancer) as Arc<dyn cayenne::SlotAdvancer>);
+        cdc_upsert(&table, &seed).await;
+        assert_eq!(
+            sorted_rows(&ctx, name).await,
+            seed,
+            "precondition: the change stream's rows"
+        );
+        assert!(
+            advancer.durable.lock().is_empty(),
+            "precondition: nothing acknowledged"
+        );
+        let data_prefix = setup.data_prefix.clone();
+        let is_data = move |path: &Path| {
+            path.as_ref().starts_with(&data_prefix) && path.as_ref().ends_with(".vortex")
+        };
+        let hold = || {
+            for op in [Op::Put, Op::MultipartComplete] {
+                faults.arm(op, is_data.clone(), Fault::Hold);
+            }
+        };
+        hold();
+        let update = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                ctx.sql(&format!("UPDATE {name} SET id = id + 1000 WHERE id <= 5"))
+                    .await?
+                    .collect()
+                    .await
+            }
+        });
+        let mut after = None;
+        let mut reached = 0;
+        let mut aborted = false;
+        while let Ok(held) =
+            tokio::time::timeout(Duration::from_secs(3), faults.wait_held(after)).await
+        {
+            reached += 1;
+            tokio::time::timeout(Duration::from_secs(5), faults.deliver(held))
+                .await
+                .expect("deliver the upload")
+                .expect("the upload lands");
+            if reached == abort_at {
+                update.abort();
+                aborted = true;
+                break;
+            }
+            hold();
+            faults.respond(held).expect("answer the upload");
+            after = Some(held);
+        }
+        faults.clear_rules();
+        let outcome = update.await;
+        let either = |rows: &Result<Vec<(i64, i64)>, String>| {
+            rows.as_ref()
+                .is_ok_and(|rows| *rows == seed || *rows == updated)
+        };
+        let read = sorted_rows_or_error(&ctx, name).await;
+        match &outcome {
+            Err(join) if aborted && join.is_cancelled() => {
+                if abort_at >= 2 {
+                    cancelled_in_held_change += 1;
+                }
+                assert!(
+                    either(&read),
+                    "abort at upload {abort_at}: the table serves {read:?}"
+                );
+            }
+            Ok(Ok(_)) if !aborted => {
+                completed += 1;
+                assert_eq!(
+                    read,
+                    Ok(updated.clone()),
+                    "abort at upload {abort_at} never reached ({reached} uploads): the UPDATE applied"
+                );
+            }
+            other => panic!(
+                "abort at upload {abort_at} (aborted {aborted}, {reached} uploads): the UPDATE ended {other:?}; the table serves {read:?}"
+            ),
+        }
+        // A source position acknowledged as durable means its rows survive
+        // without another checkpoint: reopen first, checkpoint only if none was.
+        let acknowledged = advancer.durable.lock().clone();
+        if acknowledged.is_empty() {
+            table
+                .checkpoint_mem_tier()
+                .await
+                .expect("checkpoint after the UPDATE");
+        }
+        let (_reopened, reopened_ctx, _) = setup.reopen(name, &store).await;
+        let stored = sorted_rows_or_error(&reopened_ctx, name).await;
+        assert_eq!(
+            stored, read,
+            "abort at upload {abort_at} (acknowledged epochs {acknowledged:?}): the store holds what the table served"
+        );
+    }
+    assert!(
+        cancelled_in_held_change > 0 && completed > 0,
+        "an UPDATE was cancelled inside its held change ({cancelled_in_held_change}) and one ran to the end ({completed})"
+    );
+}
+
+async fn sorted_rows_or_error(ctx: &SessionContext, name: &str) -> Result<Vec<(i64, i64)>, String> {
+    let batches = ctx
+        .sql(&format!("SELECT id, v FROM {name} ORDER BY id"))
+        .await
+        .map_err(|e| e.to_string())?
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id")
+                .clone();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("v")
+                .clone();
+            (0..batch.num_rows()).map(move |row| (ids.value(row), values.value(row)))
+        })
+        .collect())
+}
+
+/// An UPDATE whose WHERE clause calls a volatile function is refused before it
+/// writes anything: the rows it updates are chosen once for their new values
+/// and again to remove them, and `random()` would choose different rows each
+/// time, losing some and duplicating the keys of others. A volatile function
+/// in SET is computed once, so that UPDATE applies with every row and key kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_whose_where_clause_is_volatile_is_refused() {
+    let seeded: Vec<(i64, i64)> = (1..=100).map(|id| (id, id * 10)).collect();
+    for (label, config) in [
+        ("files", vortex_config()),
+        ("inline", VortexConfig::default()),
+    ] {
+        let (_setup, _catalog, _table, ctx) =
+            create_keyed_with_config("ledger", &["id"], None, config).await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        for round in 0..20 {
+            let refused = ctx
+                .sql("UPDATE ledger SET v = v + 1 WHERE random() < 0.5")
+                .await
+                .expect("plan the statement");
+            let Err(error) = refused.collect().await else {
+                let rows = sorted_rows_or_error(&ctx, "ledger").await;
+                let distinct = rows.as_ref().map(|rows| {
+                    rows.iter()
+                        .map(|(id, _)| *id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                });
+                panic!(
+                    "{label} round {round}: the UPDATE was applied; the table now has {:?} rows and {distinct:?} distinct ids (seeded 100)",
+                    rows.as_ref().map(Vec::len)
+                );
+            };
+            let error = error.to_string();
+            assert!(
+                error.contains("Failed to update dataset 'ledger': its WHERE clause calls random(), which returns a different value on each call, so the rows to update can't be chosen once. Nothing was changed. Use a condition that doesn't call a volatile function."),
+                "{label} round {round}: {error}"
+            );
+            assert_eq!(
+                sorted_rows_or_error(&ctx, "ledger").await,
+                Ok(seeded.clone()),
+                "{label} round {round}: the refused UPDATE changed no row"
+            );
+        }
+        for (statement, refusal) in [
+            // DataFusion rewrites this IN subquery into a join and refuses the
+            // UPDATE before the table sees its condition.
+            (
+                "UPDATE ledger SET v = v + 1 WHERE id IN (SELECT id FROM ledger WHERE random() < 0.5)",
+                "UPDATE on table 'ledger' with an IN or an EXISTS subquery in its WHERE clause is not supported",
+            ),
+            (
+                "UPDATE ledger SET v = v + 1 WHERE id < (SELECT CAST(random() * 100 AS BIGINT))",
+                "Failed to update dataset 'ledger': its WHERE clause calls random(), which returns a different value on each call",
+            ),
+        ] {
+            let outcome = match ctx.sql(statement).await {
+                Ok(frame) => frame.collect().await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            let rows = sorted_rows_or_error(&ctx, "ledger").await;
+            eprintln!("{label}: {statement}: {outcome:?}");
+            let Err(error) = outcome else {
+                panic!(
+                    "{label}: {statement} was applied; the table now has {:?} rows",
+                    rows.as_ref().map(Vec::len)
+                );
+            };
+            assert!(
+                error.to_string().contains(refusal),
+                "{label}: {statement} is refused with \"{refusal}\": {error}"
+            );
+            assert_eq!(
+                rows,
+                Ok(seeded.clone()),
+                "{label}: {statement} changed no row ({error})"
+            );
+        }
+        let batches = ctx
+            .sql("UPDATE ledger SET v = CAST(random() * 1000 AS BIGINT) + 100000 WHERE id <= 50")
+            .await
+            .expect("plan the volatile SET")
+            .collect()
+            .await
+            .expect("a volatile SET applies");
+        assert_eq!(
+            update_row_count(&batches),
+            50,
+            "{label}: the volatile SET reports 50 rows"
+        );
+        let rows = sorted_rows_or_error(&ctx, "ledger").await.expect("read");
+        assert_eq!(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            (1..=100).collect::<Vec<_>>(),
+            "{label}: every key once after the volatile SET"
+        );
+        assert!(
+            rows[..50]
+                .iter()
+                .all(|(_, v)| (100_000..101_000).contains(v)),
+            "{label}: the 50 matched rows take new values: {:?}",
+            &rows[..50]
+        );
+        assert_eq!(
+            rows[50..],
+            seeded[50..],
+            "{label}: the other rows are unchanged"
+        );
+
+        // A table that keeps the last version of each key supersedes the rows
+        // its insert leg writes, choosing them once, so a volatile WHERE
+        // clause applies there.
+        let (_setup, _catalog, _table, ctx) = create_keyed_with_config(
+            "upserted",
+            &["id"],
+            Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            if label == "files" {
+                vortex_config()
+            } else {
+                VortexConfig::default()
+            },
+        )
+        .await;
+        run(
+            &ctx,
+            "INSERT INTO upserted SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let batches = ctx
+            .sql("UPDATE upserted SET v = v + 1 WHERE random() < 0.5")
+            .await
+            .expect("plan the upsert UPDATE")
+            .collect()
+            .await
+            .expect("a volatile WHERE clause applies on an upsert table");
+        let reported = update_row_count(&batches);
+        let rows = sorted_rows_or_error(&ctx, "upserted").await.expect("read");
+        assert_eq!(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            (1..=100).collect::<Vec<_>>(),
+            "{label}: every key once after the upsert UPDATE"
+        );
+        let updated = rows.iter().filter(|(id, v)| *v == id * 10 + 1).count();
+        assert!(
+            rows.iter()
+                .all(|(id, v)| *v == id * 10 || *v == id * 10 + 1),
+            "{label}: each row is unchanged or gained 1: {rows:?}"
+        );
+        assert_eq!(
+            u64::try_from(updated).expect("fits"),
+            reported,
+            "{label}: the rows that gained 1 are the rows the UPDATE reports"
+        );
+    }
+}
+
+/// The row count an UPDATE reports.
+fn update_row_count(batches: &[arrow::record_batch::RecordBatch]) -> u64 {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .expect("a UInt64 count")
+                .values()
+                .to_vec()
+        })
+        .sum()
+}
+
+/// A repeated aggregate over more files than the scan has partitions takes all
+/// but the newest file from the per-file aggregate cache. It reads that one
+/// file several ranges at a time, not one range after another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_one_file_an_aggregate_reads_is_read_several_ranges_at_a_time() {
+    a_new_file_is_read_several_ranges_at_a_time(1, false).await;
+}
+
+/// With as many new files as the scan has partitions, each file's share of the
+/// decoding is one range at a time. A filtered aggregate still has several ranges
+/// of each in flight, because it waits for the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_of_many_files_an_aggregate_reads_has_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, false).await;
+}
+
+/// Files at the edge of a filter's range are not cached: the ordinary scan reads
+/// them, with several ranges of each in flight too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_at_the_edge_of_a_range_have_several_ranges_in_flight() {
+    a_new_file_is_read_several_ranges_at_a_time(8, true).await;
+}
+
+/// Runs a cached aggregate again after `new_files` more files are written. With
+/// `edge`, its filter keeps every `id` of a new file but the last.
+async fn a_new_file_is_read_several_ranges_at_a_time(new_files: u64, edge: bool) {
+    const CACHED_FILES: i64 = 12;
+    /// Text that does not compress. The file stores it in ranges of 1 MiB, and a
+    /// scan split of 8,192 rows lies in at most two of them.
+    const BODY_BYTES: usize = 128;
+    const NEW_ROWS: i64 = 32_768;
+    /// 2.5 MiB, more than the two ranges of one split.
+    const MORE_THAN_ONE_SPLIT: u64 = 5 << 19;
+
+    let (setup, catalog, _, _) = create("other").await;
+    let datasets = catalog_datasets_prefix(&setup.data_prefix);
+    let data_prefix = format!("{datasets}/{}/data", new_dataset_folder("logs"));
+    let data_url = format!("s3://bucket/{data_prefix}");
+    let state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(8))
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            // Not through `setup.faults`, which serves one GET at a time.
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data url"),
+                store: Arc::clone(&setup.counting) as Arc<dyn ObjectStore>,
+            },
+        )
+        .create(CreateTableOptions {
+            table_name: "logs".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_trigger_files: 1_000_000,
+                compaction_trigger_protected_snapshots: 1_000_000,
+                compaction_trigger_snapshot_age_ms: 0,
+                compaction_background_interval_ms: 0,
+                write_concurrency: Some(1),
+                ..vortex_config()
+            },
+        })
+        .await
+        .expect("create the table"),
+    );
+    let data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
+    ctx.register_table("logs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut body = || {
+        let mut text = String::with_capacity(BODY_BYTES);
+        while text.len() < BODY_BYTES {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            text.push(char::from(
+                b' ' + u8::try_from(random % 95).expect("below 95"),
+            ));
+        }
+        text
+    };
+    let bound = if edge {
+        1_000_000 + NEW_ROWS - 1
+    } else {
+        i64::MAX
+    };
+    let edge_filter = if edge {
+        format!(" AND id < {bound}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT count(*), coalesce(sum(id), 0) FROM logs WHERE body LIKE '%a7%'{edge_filter}"
+    );
+    let mut expected = (0, 0);
+    let mut write = async |ids: Range<i64>| {
+        // A row past the filter's bound matches its text, so only the bound keeps it out.
+        let bodies: Vec<String> = ids
+            .clone()
+            .map(|id| if id < bound { body() } else { "a7".to_string() })
+            .collect();
+        for (id, body) in ids.clone().zip(&bodies) {
+            if body.contains("a7") && id < bound {
+                expected = (expected.0 + 1, expected.1 + id);
+            }
+        }
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids)),
+                Arc::new(StringArray::from(bodies)),
+            ],
+        )
+        .expect("rows");
+        crate::common::insert_batch(table.as_ref(), rows)
+            .await
+            .expect("insert a file");
+        expected
+    };
+
+    let mut answer = (0, 0);
+    for file in 0..CACHED_FILES {
+        answer = write(file * 100..(file + 1) * 100).await;
+    }
+    // The second run of a shape keeps its files' states whatever their size.
+    for _ in 0..2 {
+        assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
+    }
+    let before = objects_under(&setup, &data_prefix, ".vortex").await;
+    for _ in 0..new_files {
+        answer = write(1_000_000..1_000_000 + NEW_ROWS).await;
+    }
+    let new: Vec<String> = objects_under(&setup, &data_prefix, ".vortex")
+        .await
+        .into_iter()
+        .filter(|key| !before.contains(key))
+        .collect();
+    assert_eq!(new.len() as u64, new_files, "an insert writes one file");
+
+    setup.counting.hold(&new[0], MORE_THAN_ONE_SPLIT);
+    let counters = table.file_aggregate_cache_counters();
+    assert_eq!(count_and_sum_of(&ctx, &sql).await, answer);
+    let after = table.file_aggregate_cache_counters();
+    assert_eq!(
+        (after.hits - counters.hits, after.fills - counters.fills),
+        (12, if edge { 0 } else { new_files }),
+        "every file but the new ones is answered from the cache"
+    );
+    let most = setup.counting.most_held_bytes();
+    assert!(
+        most >= MORE_THAN_ONE_SPLIT,
+        "the new file was read one split at a time: at most {most} bytes were asked for at once"
+    );
+}
+
+/// INSERTs that stay inline, UPDATEs and DELETEs of the same rows of a table
+/// without a key all run at once, in a store whose head writes take a few
+/// milliseconds. An acknowledged INSERT's row that no DELETE names is there
+/// once, changed at most once by each UPDATE that ran beside it; every UPDATE
+/// of a row that is there throughout counts; and a reopened table holds the
+/// same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_inserts_beside_updates_and_deletes_keep_their_rows() {
+    const ROUNDS: i64 = 20;
+    const INSERTS: i64 = 4;
+    const UPDATES: i64 = 2;
+    let (fixture, _) = crate::common::TestFixture::object_native_through(|store| {
+        Arc::new(LatencyStore::new(
+            store,
+            LatencyProfile::default().with(
+                Op::Cas,
+                Delay::new(Duration::from_millis(5), Duration::from_millis(15)),
+            ),
+            1,
+        )) as Arc<dyn ObjectStore>
+    })
+    .await
+    .expect("object-native fixture");
+    let name = "ledger";
+    // As the runtime inserts rows it holds in full: one write per statement.
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new()
+            .with_extension(Arc::new(datafusion_dml::InsertAsOneWrite)),
+    );
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+            fixture
+                .data_store
+                .config
+                .clone()
+                .expect("an object-native data store"),
+        )
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: fixture.data_store.base_path(name),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the keyless table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    run(&ctx, "INSERT INTO ledger VALUES (0, 0)").await;
+    let catalog = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    assert_eq!(
+        inline_row_count(&catalog, table.table_id()).await,
+        1,
+        "premise: a single-row INSERT stays inline"
+    );
+
+    for round in 0..ROUNDS {
+        let first = 1 + round * INSERTS;
+        let mut statements = vec![format!("DELETE FROM ledger WHERE id = {first}")];
+        for id in first..first + INSERTS {
+            statements.push(format!("INSERT INTO ledger VALUES ({id}, {})", id * 10));
+        }
+        for _ in 0..UPDATES {
+            statements.push(format!("UPDATE ledger SET v = v + 1 WHERE id >= {first}"));
+            statements.push("UPDATE ledger SET v = v + 1 WHERE id = 0".to_string());
+        }
+        // Each kind of statement starts at another moment of the others' commits
+        // from round to round.
+        let mut after = round * 3;
+        let mut running = tokio::task::JoinSet::new();
+        for sql in statements {
+            after = (after + 7) % 20;
+            let delay = Duration::from_millis(after.unsigned_abs());
+            let ctx = ctx.clone();
+            running.spawn(async move {
+                tokio::time::sleep(delay).await;
+                run(&ctx, &sql).await;
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(60), running.join_all())
+            .await
+            .expect("every statement ends");
+    }
+
+    let rows = sorted_rows(&ctx, name).await;
+    let deleted = |id: i64| id > 0 && (id - 1) % INSERTS == 0;
+    let kept: Vec<i64> = rows
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !deleted(*id))
+        .collect();
+    let expected: Vec<i64> = (0..=ROUNDS * INSERTS).filter(|id| !deleted(*id)).collect();
+    assert_eq!(kept, expected, "every row no DELETE names is there, once");
+    assert_eq!(rows[0], (0, ROUNDS * UPDATES), "every UPDATE counts");
+    for (id, v) in &rows[1..] {
+        assert!(
+            (0..=UPDATES).contains(&(v - id * 10)),
+            "row {id} holds {v}: changed more than once by an UPDATE"
+        );
+    }
+    let (_reopened, reopened_ctx) = open_cold(&fixture, name).await;
+    assert_eq!(sorted_rows(&reopened_ctx, name).await, rows, "reopened");
 }

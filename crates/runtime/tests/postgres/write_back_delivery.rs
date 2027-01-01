@@ -210,7 +210,7 @@ fn cdc_dataset(
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Changes),
         primary_key: Some("id".to_string()),
         write_mode,

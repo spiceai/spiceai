@@ -120,7 +120,7 @@ pub struct PreparedOverwrite {
     /// The new snapshot's manifest, for the commit to record; `None` when it is
     /// recorded already, or there is none.
     manifest: Option<Vec<SnapshotFile>>,
-    full_text_run: Option<crate::metadata::IndexRunRecord>,
+    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for
     /// [`Self::finish`] to publish. Unset when the caller committed through
@@ -129,6 +129,43 @@ pub struct PreparedOverwrite {
     /// The overwrite's admission as a write of its table, held until it is
     /// published or rolled back (see [`super::hand_over`]).
     _permit: super::hand_over::WritePermit,
+    _uncommitted_files: PreparedSnapshotFiles,
+    /// How far [`Self::apply_owned_txn`] got, held for the whole of each call
+    /// so two calls on one handle never overlap.
+    publication: tokio::sync::Mutex<Publication>,
+}
+
+/// What a prepared overwrite's own publication has done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publication {
+    /// No commit has been tried, so nothing can name the overwrite's files.
+    Unattempted,
+    /// Publication started, so a commit may have been tried and accepted: its
+    /// files stay, and the handle publishes no more. Once the commit returns, the files are no
+    /// longer held as in flight, so a retry could name files the orphan sweep
+    /// removed after a refused commit.
+    Attempted,
+    /// A lookup-index upload failed before any commit and the overwrite's
+    /// files were removed: the handle can no longer publish.
+    Abandoned,
+}
+
+/// Releasing a prepared handle makes any unpublished files available to the
+/// ordinary orphan sweep. Committed and uncertain publications keep the
+/// existing catalog protections; this guard deletes no objects.
+struct PreparedSnapshotFiles {
+    _snapshot: super::uncommitted_files::SnapshotFilesGuard,
+    storage: Option<Arc<crate::dataset_storage::DatasetStorage>>,
+    deletion_paths: Vec<std::path::PathBuf>,
+}
+
+impl Drop for PreparedSnapshotFiles {
+    fn drop(&mut self) {
+        super::delete::vector_io::release_deletion_files(
+            self.storage.as_deref(),
+            self.deletion_paths.iter().map(std::path::PathBuf::as_path),
+        );
+    }
 }
 
 impl std::fmt::Debug for PreparedOverwrite {
@@ -235,10 +272,71 @@ impl PreparedOverwrite {
     /// either commits before this commit, which replaces its record, or runs
     /// after it and finds them dropped.
     ///
+    /// A handle publishes once: a call made after an earlier one started its
+    /// commit, whatever that commit's outcome, is refused, and the caller runs
+    /// the overwrite again.
+    ///
     /// # Errors
     ///
-    /// Returns any error surfaced by the catalog's `commit_overwrite`.
+    /// Returns any error surfaced by the catalog's `commit_overwrite`, and an
+    /// error when this handle already started publishing or was abandoned.
     pub async fn apply_owned_txn(&self) -> CatalogResult<()> {
+        let mut publication = self.publication.lock().await;
+        // Upload index objects only for a write entering publication. A prepared
+        // overwrite can be discarded without leaving unregistered run objects.
+        match *publication {
+            Publication::Unattempted => {}
+            Publication::Attempted => {
+                return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "The overwrite of table {} already started publishing, so it cannot publish again (its outcome may be unknown); run the overwrite again",
+                        self.table.table_name()
+                    ),
+                });
+            }
+            Publication::Abandoned => {
+                return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "The overwrite of table {} was abandoned after its lookup index could not be uploaded; run the overwrite again",
+                        self.table.table_name()
+                    ),
+                });
+            }
+        }
+        let lookup_runs = if self.manifest.is_some() {
+            match self
+                .table
+                .stage_lookup_runs(
+                    &self.new_snapshot_id,
+                    &self.table.uncommitted_files().files(&self.new_snapshot_id),
+                )
+                .await
+            {
+                Ok(runs) => runs,
+                Err(source) => {
+                    // Before any commit nothing names these files, so remove
+                    // them now, as a failed prepare would, rather than leave a
+                    // whole snapshot to the orphan sweep. The handle holds the
+                    // table's write guard, so no other commit can name them.
+                    *publication = Publication::Abandoned;
+                    self.table
+                        .remove_unpublished_snapshot_dir(&self.new_snapshot_id)
+                        .await;
+                    remove_deletion_vectors(
+                        &self.delete_files,
+                        self.table.dataset_storage().map(AsRef::as_ref),
+                    )
+                    .await;
+                    return Err(crate::catalog::CatalogError::InvalidOperation {
+                        message: "Could not prepare the overwrite's lookup index".to_string(),
+                        source: Box::new(source),
+                    });
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        *publication = Publication::Attempted;
         let _stats_persistence_guard = self.table.lock_table_statistics_persistence().await;
         let table_statistics = self
             .table
@@ -254,9 +352,10 @@ impl PreparedOverwrite {
                 &self.delete_files,
                 self.manifest
                     .as_deref()
-                    .map(|files| crate::catalog::OverwriteManifest {
+                    .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_run: self.full_text_run.as_ref(),
+                        full_text_runs: &self.full_text_runs,
+                        lookup_runs: &lookup_runs,
                     }),
                 table_statistics.as_ref(),
             )
@@ -398,6 +497,7 @@ impl PreparedOverwrite {
                     .as_ref()
                     .map(|inlined| InlinedOverwritePublish {
                         row_count: inlined.record_count,
+                        stored_bytes: inlined.data_ipc.len(),
                         sequence_number: inlined.sequence_number,
                     }),
                 &self.position_deletions,
@@ -718,7 +818,13 @@ impl CayenneTableProvider {
         let write_guard = self
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
             .await?;
+        // Key resolution reads columns by position and the sort compares their
+        // values, so both need the rows as the table holds them. A schema change
+        // takes the write lock, so the schema read here is the one written.
+        let data = super::table::cast_stream(data, self.table_schema());
         let permit = self.admit_write()?;
+        // Before the commit: one that reports an error can still have landed.
+        self.left_keys().note_unknown();
         // Also hold `mem_checkpoint_lock` until the overwrite is published or
         // rolled back. A checkpoint or seal of the in-memory CDC tier takes only
         // this lock at one shard, and the rows it would make durable are rows this
@@ -749,10 +855,19 @@ impl CayenneTableProvider {
                 // empty table. See `prepublish_inlined_overwrite`.
                 self.prepublish_inlined_overwrite(InlinedOverwritePublish {
                     row_count: inlined.data.record_count,
+                    stored_bytes: inlined.data.data_ipc.len(),
                     sequence_number: inlined.data.sequence_number,
                 });
                 return Ok(PreparedOverwrite {
                     table: self.clone_for_write(),
+                    _uncommitted_files: PreparedSnapshotFiles {
+                        _snapshot: super::uncommitted_files::SnapshotFilesGuard::new(
+                            self.uncommitted_files_shared(),
+                            &new_snapshot_id,
+                        ),
+                        storage: self.dataset_storage().cloned(),
+                        deletion_paths: Vec::new(),
+                    },
                     write_guard: Some(write_guard),
                     checkpoint_guard: Some(checkpoint_guard),
                     new_snapshot_id,
@@ -763,9 +878,10 @@ impl CayenneTableProvider {
                     delete_files: Vec::new(),
                     position_deletions: HashMap::new(),
                     manifest: None,
-                    full_text_run: None,
+                    full_text_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
                     _permit: permit,
+                    publication: tokio::sync::Mutex::new(Publication::Unattempted),
                 });
             }
             OverwriteAdmission::Fallback(stream) => stream,
@@ -824,11 +940,6 @@ impl CayenneTableProvider {
         // names them, so a stop before that record leaves them for the next
         // open to sketch.
         let write_policy = write_policy.marking_unsketched();
-
-        let write_policy = super::delta_encoding::WritePolicy {
-            observe_full_text: true,
-            ..write_policy
-        };
 
         // A first load has no rows of its own to cut split points from; it may
         // take them from the head of its input instead (`input_range_plan`).
@@ -1031,7 +1142,7 @@ impl CayenneTableProvider {
             }
         };
 
-        let full_text_run = match self
+        let full_text_runs = match self
             .stage_full_text_run(
                 &new_snapshot_id,
                 &new_snapshot_id,
@@ -1047,6 +1158,17 @@ impl CayenneTableProvider {
         };
         Ok(PreparedOverwrite {
             table: self.clone_for_write(),
+            _uncommitted_files: PreparedSnapshotFiles {
+                _snapshot: super::uncommitted_files::SnapshotFilesGuard::new(
+                    self.uncommitted_files_shared(),
+                    &new_snapshot_id,
+                ),
+                storage: self.dataset_storage().cloned(),
+                deletion_paths: delete_files
+                    .iter()
+                    .map(|file| std::path::PathBuf::from(&file.path))
+                    .collect(),
+            },
             write_guard: Some(write_guard),
             checkpoint_guard: Some(checkpoint_guard),
             new_snapshot_id,
@@ -1057,9 +1179,10 @@ impl CayenneTableProvider {
             delete_files,
             position_deletions,
             manifest,
-            full_text_run,
+            full_text_runs,
             committed_statistics: OnceLock::new(),
             _permit: permit,
+            publication: tokio::sync::Mutex::new(Publication::Unattempted),
         })
     }
 
@@ -1097,9 +1220,9 @@ impl CayenneTableProvider {
 
     /// Remove an unpublished snapshot's files, best-effort: a file left behind
     /// is an object no commit names. In an object store, the snapshot's own
-    /// prefix is listed and deleted in batched requests, and the manifest rows
-    /// recorded for it before the commit are dropped; the caller guarantees
-    /// that no commit made the snapshot live.
+    /// prefix is listed and deleted in batched requests, and any manifest rows
+    /// recorded for it are dropped; the caller guarantees that no commit made
+    /// the snapshot live.
     async fn remove_unpublished_snapshot_dir(&self, snapshot_id: &str) {
         if self.data_in_store() {
             self.remove_unpublished_snapshot_objects(snapshot_id).await;
@@ -1390,9 +1513,16 @@ impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
         footer: &vortex::file::Footer,
         partition: Option<&[datafusion::scalar::ScalarValue]>,
         digest: Option<u128>,
+        e_tag: Option<&str>,
     ) {
         if let Some(inner) = &self.inner {
-            inner.file_written(file_path, size, footer, partition, digest);
+            inner.file_written(file_path, size, footer, partition, digest, e_tag);
+        }
+    }
+
+    fn file_staged(&self, file_path: &object_store::path::Path, footer: &vortex::file::Footer) {
+        if let Some(inner) = &self.inner {
+            inner.file_staged(file_path, footer);
         }
     }
 
@@ -1567,6 +1697,179 @@ mod tests {
         .await
         .expect("create table");
         (temp_dir, provider)
+    }
+
+    /// A replace whose columns arrive in another order and with another type
+    /// keeps every distinct key: keys are resolved, and rows sorted, as the
+    /// table holds them.
+    #[tokio::test]
+    async fn an_overwrite_with_reordered_and_retyped_columns_keeps_every_key() {
+        use arrow::array::{AsArray, StringArray};
+        use arrow::datatypes::Int64Type;
+        use datafusion_table_providers::util::{
+            column_reference::ColumnReference, on_conflict::OnConflict,
+        };
+
+        let temp_dir = TempDir::new().expect("tempdir");
+        let data_dir = temp_dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}",
+                temp_dir.path().join("cayenne.db").to_string_lossy()
+            ))
+            .expect("catalog"),
+        );
+        catalog.init().await.expect("catalog init");
+        let ctx = SessionContext::new();
+        let int = |name: &str| Field::new(name, DataType::Int64, false);
+        let provider = CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+        )
+        .create(CreateTableOptions {
+            table_name: "reordered_overwrite".to_string(),
+            schema: Arc::new(Schema::new(vec![int("id"), int("v"), int("n")])),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: data_dir.to_string_lossy().to_string(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                sort_columns: vec!["n".to_string()],
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                inline_max_buffer_bytes: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create table");
+
+        let reordered = Arc::new(Schema::new(vec![
+            int("v"),
+            int("id"),
+            Field::new("n", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&reordered),
+            vec![
+                Arc::new(Int64Array::from(vec![7, 7, 8])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["9", "9", "10"])),
+            ],
+        )
+        .expect("batch");
+        let prepared = provider
+            .begin_overwrite(
+                Box::pin(RecordBatchStreamAdapter::new(
+                    reordered,
+                    futures::stream::iter(vec![Ok(batch)]),
+                )),
+                1,
+            )
+            .await
+            .expect("begin_overwrite");
+        prepared.apply_owned_txn().await.expect("apply_owned_txn");
+        prepared.finish().await.expect("finish");
+
+        let batches = ctx
+            .read_table(Arc::new(provider))
+            .expect("read the table")
+            .collect()
+            .await
+            .expect("collect");
+        let mut rows: Vec<[i64; 3]> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = |i: usize| batch.column(i).as_primitive::<Int64Type>().values();
+                (0..batch.num_rows())
+                    .map(|row| [column(0)[row], column(1)[row], column(2)[row]])
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, [[1, 7, 9], [2, 7, 9], [3, 8, 10]]);
+    }
+
+    /// A replace that waits while the table gains a column writes that column's
+    /// values.
+    #[tokio::test]
+    async fn an_overwrite_that_waits_for_a_schema_change_keeps_the_new_column() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int64Type;
+        use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+
+        let (_temp_dir, table) = setup_sorted(vec!["id".to_string()]).await;
+        let table = Arc::new(table);
+        let stored = table.table_schema();
+        let mut fields: Vec<_> = stored.fields().iter().cloned().collect();
+        fields.push(Arc::new(Field::new("added", DataType::Int64, true)));
+        let widened = Arc::new(Schema::new(fields));
+        let SchemaEvolution::Widening(plan) = classify(
+            &stored,
+            &widened,
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+        ) else {
+            panic!("an added nullable column is a widening");
+        };
+        let batch = RecordBatch::try_new(
+            Arc::clone(&widened),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 1])),
+                Arc::new(Int64Array::from(vec![20, 10])),
+            ],
+        )
+        .expect("batch");
+
+        let held = table.write_lock_arc().lock_owned().await;
+        let mut evolve = std::pin::pin!(table.evolve_schema_live(&plan));
+        assert!(futures::poll!(&mut evolve).is_pending());
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let mut overwrite = std::pin::pin!(table.begin_overwrite(
+            Box::pin(RecordBatchStreamAdapter::new(
+                widened,
+                futures::stream::iter(vec![Ok(batch)]),
+            )),
+            1,
+        ));
+        assert!(futures::poll!(&mut overwrite).is_pending());
+        drop(held);
+        let (evolved, prepared) = futures::join!(evolve, overwrite);
+        evolved.expect("the schema change");
+        let prepared = prepared.expect("begin_overwrite");
+        prepared.apply_owned_txn().await.expect("apply_owned_txn");
+        prepared.finish().await.expect("finish");
+
+        let batches = SessionContext::new()
+            .read_table(Arc::clone(&table) as _)
+            .expect("read the table")
+            .collect()
+            .await
+            .expect("collect");
+        let mut rows: Vec<(i64, Option<i64>)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = |name: &str| {
+                    batch
+                        .column_by_name(name)
+                        .expect("the column")
+                        .as_primitive::<Int64Type>()
+                        .clone()
+                };
+                let (id, added) = (column("id"), column("added"));
+                (0..batch.num_rows())
+                    .map(|row| (id.value(row), added.iter().nth(row).flatten()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, [(1, Some(10)), (2, Some(20))]);
     }
 
     /// A sorted whole-table replace must emit ONE sequence of files.

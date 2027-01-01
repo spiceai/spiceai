@@ -52,7 +52,8 @@ mod volume;
 
 pub use error::{Error, Result};
 pub use node_cache::{
-    BLOCKS_DIR, NodeCache, NodeCacheConfig, NodeCacheStats, default_file_bytes, volume_floor_bytes,
+    BLOCKS_DIR, NodeCache, NodeCacheConfig, NodeCacheStats, VolumeRoom, default_file_bytes,
+    volume_floor_bytes,
 };
 pub use store::Cacheable;
 pub use volume::{Space, Statvfs, VolumeSpace};
@@ -67,7 +68,7 @@ pub mod testing {
     pub use crate::block_store::codec::{crc32c_concat, entry_len};
     #[cfg(unix)]
     pub use crate::block_store::slab::{
-        Layout, READ_SLOTS, ReadHook, SLAB_DIR, SlabPutEvent, SlabPutHook, SlabStore,
+        Layout, ReadHook, SLAB_DIR, SlabPutEvent, SlabPutHook, SlabStore,
     };
     pub use crate::block_store::{
         BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, Parts, PartsError,

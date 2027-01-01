@@ -45,7 +45,7 @@ use secrecy::SecretString;
 use crate::hub::{Hub, HubConfig};
 use crate::location::RepoId;
 use crate::store::{HuggingFaceStore, store_url};
-use crate::{HuggingFace, PARAMETERS};
+use crate::{DataConnectorError, HuggingFace, PARAMETERS};
 use huggingface_hub::settings::{Environment, Token, TokenScope, TokenSource};
 
 const C1: &str = "1111111111111111111111111111111111111111";
@@ -65,6 +65,8 @@ struct Repo {
     branches: HashMap<String, String>,
     commits: HashMap<String, BTreeMap<String, File>>,
     gated: bool,
+    /// What the refusal of a gated repository says.
+    gate_message: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +94,16 @@ struct Faults {
     /// API responses cut off half way through their body, by endpoint (`revision`, `tree`,
     /// `paths-info`).
     api_truncated: HashMap<&'static str, u32>,
+    /// How the CDN fails every read of a CSV header.
+    header_reads: Option<HeaderFault>,
+}
+
+#[derive(Clone, Copy)]
+enum HeaderFault {
+    /// Answered 503.
+    Refused,
+    /// Cut off half way through what is left of the body.
+    CutOff,
 }
 
 #[derive(Default)]
@@ -441,15 +453,16 @@ async fn hub_handler(State(mock): State<Mock>, request: Request<Body>) -> Respon
         ["api", "datasets", owner, name, "paths-info", commit] => {
             // As on the Hub, a gated dataset's paths are described only to an account with
             // access, while its revisions and tree are public.
-            if state
+            if let Some(repo) = state
                 .repos
                 .get(&format!("{owner}/{name}"))
-                .is_some_and(|repo| repo.gated)
+                .filter(|repo| repo.gated)
             {
                 return hub_error(
                     StatusCode::UNAUTHORIZED,
                     "GatedRepo",
-                    "Access to dataset is restricted.",
+                    repo.gate_message
+                        .unwrap_or("Access to dataset is restricted."),
                 );
             }
             let Some(files) = state
@@ -495,7 +508,8 @@ async fn hub_handler(State(mock): State<Mock>, request: Request<Body>) -> Respon
                 return hub_error(
                     StatusCode::UNAUTHORIZED,
                     "GatedRepo",
-                    "Access to dataset is restricted.",
+                    repo.gate_message
+                        .unwrap_or("Access to dataset is restricted."),
                 );
             }
             let path = rest.join("/");
@@ -605,6 +619,18 @@ async fn cdn_handler(State(mock): State<Mock>, request: Request<Body>) -> Respon
             .expect("a well-formed response");
     }
     let full = ranged(&bytes, range.as_deref(), &[]);
+    // A header is read as the first `MAX_HEADER_BYTES`; a cut-off read resumes further on.
+    if let (Some(range), Some(fault)) = (&range, state.faults.header_reads) {
+        let whole = *range == format!("bytes=0-{}", super::MAX_HEADER_BYTES - 1);
+        let resumed = !range.starts_with("bytes=0-");
+        match fault {
+            HeaderFault::Refused if whole => {
+                return response(StatusCode::SERVICE_UNAVAILABLE, &[], "busy");
+            }
+            HeaderFault::CutOff if whole || resumed => return cut_off(full),
+            _ => {}
+        }
+    }
     if state.faults.truncated > 0 {
         state.faults.truncated -= 1;
         return cut_off(full);
@@ -955,6 +981,280 @@ async fn a_single_file_and_a_glob_select_their_files() {
         &query(&ctx, "SELECT * FROM train ORDER BY id").await,
         &rows(0..20),
     );
+}
+
+/// Files at every depth, some under Hive-style folders and with names a glob could misread.
+const GLOB_TREE: [&str; 12] = [
+    "data/.hid.parquet",
+    "data/[z].parquet",
+    "data/a.parquet",
+    "data/ab.parquet",
+    "data/b.parquet",
+    "data/k=v.parquet",
+    "data/lang=en/x.parquet",
+    "data/lang=fr/part=1/y.parquet",
+    "data/lang=fr/x.parquet",
+    "data/old/c.parquet",
+    "data/old/deep/d.parquet",
+    "top.parquet",
+];
+
+/// The files of [`GLOB_TREE`] each glob selects, as `DuckDB` 2.0.1's `glob()` and
+/// `HfFileSystem`'s matcher (`fsspec`) both list them over the same tree.
+const GLOBS: [(&str, &[&str]); 11] = [
+    ("*.parquet", &["top.parquet"]),
+    (
+        "data/*.parquet",
+        &[
+            "data/.hid.parquet",
+            "data/[z].parquet",
+            "data/a.parquet",
+            "data/ab.parquet",
+            "data/b.parquet",
+            "data/k=v.parquet",
+        ],
+    ),
+    ("data/?.parquet", &["data/a.parquet", "data/b.parquet"]),
+    ("data/[!a].parquet", &["data/b.parquet"]),
+    (
+        "data/*/*.parquet",
+        &[
+            "data/lang=en/x.parquet",
+            "data/lang=fr/x.parquet",
+            "data/old/c.parquet",
+        ],
+    ),
+    ("**/*.parquet", &GLOB_TREE),
+    (
+        "data/lang=*/x.parquet",
+        &["data/lang=en/x.parquet", "data/lang=fr/x.parquet"],
+    ),
+    (
+        "data/lang=*/**/*.parquet",
+        &[
+            "data/lang=en/x.parquet",
+            "data/lang=fr/part=1/y.parquet",
+            "data/lang=fr/x.parquet",
+        ],
+    ),
+    ("data/*=*.parquet", &["data/k=v.parquet"]),
+    (
+        "data/*/x.parquet",
+        &["data/lang=en/x.parquet", "data/lang=fr/x.parquet"],
+    ),
+    ("d*/a.parquet", &["data/a.parquet"]),
+];
+
+/// `path` as the one-row file that names itself.
+fn named_file(path: &str) -> File {
+    parquet(
+        &RecordBatch::try_from_iter([(
+            "src",
+            Arc::new(arrow::array::StringArray::from(vec![path])) as arrow::array::ArrayRef,
+        )])
+        .expect("one column"),
+    )
+}
+
+/// The values of the one text column of `sql`'s answer.
+async fn names(ctx: &SessionContext, sql: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for batch in query(ctx, sql).await {
+        let column =
+            arrow::compute::cast(batch.column(0), &arrow::datatypes::DataType::Utf8).expect("text");
+        let column = column
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .expect("cast to Utf8");
+        names.extend(column.iter().map(|name| name.unwrap_or("NULL").to_string()));
+    }
+    names
+}
+
+/// A glob reads exactly the files `DuckDB` and `HfFileSystem` read for it, since the docs say
+/// a path copied from either works unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_glob_selects_the_files_duckdb_and_hf_file_system_select() {
+    let mock = Mock::start().await;
+    mock.commit(
+        "o/globs",
+        C1,
+        GLOB_TREE
+            .iter()
+            .map(|path| (*path, named_file(path)))
+            .collect(),
+    );
+    mock.branch("o/globs", "main", C1);
+    let connector = connector(&mock, None, &[]);
+    // A glob over folders reads what naming each folder would.
+    let folders: (&str, &[&str]) = (
+        "data/lang=*/",
+        &[
+            "data/lang=en/x.parquet",
+            "data/lang=fr/part=1/y.parquet",
+            "data/lang=fr/x.parquet",
+        ],
+    );
+    for (glob, expected) in GLOBS.into_iter().chain([folders]) {
+        let dataset = DatasetSpec::new(
+            format!("hf://datasets/o/globs/{glob}"),
+            TableReference::bare("t"),
+        );
+        let ctx = session();
+        ctx.register_table(
+            "t",
+            connector
+                .table(&dataset, &unbounded_pool())
+                .await
+                .unwrap_or_else(|e| panic!("{glob} registers: {e}")),
+        )
+        .expect("registered");
+        assert_eq!(
+            names(&ctx, "SELECT src FROM t ORDER BY src").await,
+            expected,
+            "{glob}"
+        );
+    }
+}
+
+/// A `_location` predicate reads a named file without listing, so it applies the glob itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_location_predicate_reads_only_files_the_glob_selects() {
+    let mock = Mock::start().await;
+    mock.commit(
+        "o/located",
+        C1,
+        vec![
+            ("data/a.parquet", named_file("data/a.parquet")),
+            ("data/old/c.parquet", named_file("data/old/c.parquet")),
+        ],
+    );
+    mock.branch("o/located", "main", C1);
+    let connector = connector(&mock, None, &[]);
+    let located = async |path: &str| {
+        let mut dataset = DatasetSpec::new(
+            format!("hf://datasets/o/located/{path}"),
+            TableReference::bare("t"),
+        );
+        dataset
+            .metadata
+            .insert("_location".to_string(), "enabled".to_string());
+        let ctx = session();
+        ctx.register_table(
+            "t",
+            connector
+                .table(&dataset, &unbounded_pool())
+                .await
+                .expect("registers"),
+        )
+        .expect("registered");
+        ctx
+    };
+    let all = located("data/").await;
+    let locations = names(&all, "SELECT _location FROM t ORDER BY src").await;
+    assert_eq!(locations.len(), 2);
+
+    let globbed = located("data/*.parquet").await;
+    for (location, expected) in locations.iter().zip([vec!["data/a.parquet"], vec![]]) {
+        assert_eq!(
+            names(
+                &globbed,
+                &format!("SELECT src FROM t WHERE _location = '{location}'")
+            )
+            .await,
+            expected,
+            "{location}"
+        );
+    }
+}
+
+/// A glob that selects no file fails registration and says how to reach files in subfolders.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_glob_that_selects_nothing_fails_registration() {
+    let mock = Mock::start().await;
+    mock.commit(
+        "o/nomatch",
+        C1,
+        vec![("cola/train.parquet", named_file("cola/train.parquet"))],
+    );
+    mock.branch("o/nomatch", "main", C1);
+    let connector = connector(&mock, None, &[]);
+    let mut messages = Vec::new();
+    for glob in ["*.parquet", "**/test-*.parquet"] {
+        let dataset = DatasetSpec::new(
+            format!("hf://datasets/o/nomatch/{glob}"),
+            TableReference::bare("t"),
+        );
+        messages.push(
+            connector
+                .table(&dataset, &unbounded_pool())
+                .await
+                .expect_err("the glob selects no file")
+                .to_string(),
+        );
+    }
+    assert!(
+        messages[0].contains(&format!("No data files match '*.parquet' in dataset 'o/nomatch' at commit {C1}. Check the path in `from`. '*' matches within one folder; to read subfolders too, use '**/*.parquet'.")),
+        "{}",
+        messages[0]
+    );
+    assert!(
+        messages[1].contains("No data files match '**/test-*.parquet'")
+            && !messages[1].contains("subfolders"),
+        "{}",
+        messages[1]
+    );
+}
+
+/// Registers a CSV dataset while its header cannot be read, then once it can.
+async fn register_through_header_fault(repo: &str, fault: HeaderFault) {
+    let mock = Mock::start().await;
+    // Longer than the halves a cut-off download delivers over every attempt.
+    let long_name = "n".repeat(4_000);
+    let file = File {
+        bytes: Bytes::from(format!("id,{long_name}\n1,a\n")),
+        lfs: true,
+    };
+    mock.commit(repo, C1, vec![("t.csv", file)]);
+    mock.branch(repo, "main", C1);
+    mock.0.lock().faults.header_reads = Some(fault);
+    let connector = connector(&mock, None, &[]);
+    let dataset = DatasetSpec::new(
+        format!("hf://datasets/{repo}/t.csv"),
+        TableReference::bare("t"),
+    );
+    let error = connector
+        .table(&dataset, &unbounded_pool())
+        .await
+        .expect_err("the header cannot be read");
+    assert!(
+        matches!(error, DataConnectorError::UnableToConnectInternal { .. }) && error.is_retriable(),
+        "{error:?}"
+    );
+
+    mock.0.lock().faults.header_reads = None;
+    let ctx = session();
+    ctx.register_table(
+        "t",
+        connector
+            .table(&dataset, &unbounded_pool())
+            .await
+            .expect("registers once the header can be read"),
+    )
+    .expect("registered");
+    assert_eq!(names(&ctx, "SELECT id FROM t").await, ["1"]);
+}
+
+/// An outage while a CSV header is checked says nothing about the file's columns, so it is
+/// retried like any other outage, not reported as an invalid configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_header_read_is_retried() {
+    register_through_header_fault("o/refused", HeaderFault::Refused).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_read_that_breaks_off_is_retried() {
+    register_through_header_fault("o/brokenoff", HeaderFault::CutOff).await;
 }
 
 /// A glob infers its schema from a file it selects, not from any file in its folder.
@@ -1563,6 +1863,41 @@ async fn access_errors_name_where_the_token_came_from() {
             "Insufficient permissions to access the dataset t (hf). Hugging Face dataset 'o/gated' is gated: accept its access conditions at {gated_url} with the account the token from `HF_TOKEN` belongs to. See: {DOCS}"
         )
     );
+    for (answer, expected) in [
+        (
+            "Your request to access dataset o/gated is awaiting a review from the repo authors.",
+            format!(
+                "its authors have not yet reviewed the access request of the account the token from `HF_TOKEN` belongs to: check the request at {gated_url}"
+            ),
+        ),
+        (
+            "Your request to access dataset o/gated has been rejected by the repo's authors.",
+            format!(
+                "its authors rejected the access request of the account the token from `HF_TOKEN` belongs to: use a token of an account with access to {gated_url}"
+            ),
+        ),
+    ] {
+        gated
+            .0
+            .lock()
+            .repos
+            .get_mut("o/gated")
+            .expect("the repo")
+            .gate_message = Some(answer);
+        assert_eq!(
+            error(&gated, env(), TokenScope::Any).await,
+            format!(
+                "Insufficient permissions to access the dataset t (hf). Hugging Face dataset 'o/gated' is gated, and {expected}. See: {DOCS}"
+            )
+        );
+    }
+    gated
+        .0
+        .lock()
+        .repos
+        .get_mut("o/gated")
+        .expect("the repo")
+        .gate_message = None;
     assert_eq!(
         error(&gated, None, TokenScope::Spicepod).await,
         format!(

@@ -395,13 +395,10 @@ impl S3VectorsTable {
                     .map(|c| {
                         let f = c.field();
                         Field::new(f.name().clone(), f.data_type().clone(), f.is_nullable())
-                            .with_metadata(
-                                [(
-                                    "filterable".to_string(),
-                                    (matches!(c, MetadataColumn::Filterable(_))).to_string(),
-                                )]
-                                .into(),
-                            )
+                            .with_metadata([(
+                                "filterable".to_string(),
+                                (matches!(c, MetadataColumn::Filterable(_))).to_string(),
+                            )])
                             .into()
                     })
                     .collect(),

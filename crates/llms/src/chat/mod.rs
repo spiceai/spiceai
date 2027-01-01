@@ -21,8 +21,6 @@ use std::path::Path;
 #[cfg(any(feature = "local_llm", test))]
 use std::path::PathBuf;
 #[cfg(feature = "local_llm")]
-use std::str::FromStr;
-#[cfg(feature = "local_llm")]
 use std::sync::Arc;
 
 // Only `message_to_mistral` below still names these, and it is `local_llm`-gated: every
@@ -38,11 +36,17 @@ use async_openai::types::chat::{
 };
 
 #[cfg(feature = "local_llm")]
+mod earlier_reasoning;
+#[cfg(feature = "local_llm")]
 pub mod engine;
+#[cfg(feature = "local_llm")]
+mod ggml;
 #[cfg(feature = "local_llm")]
 pub mod gguf_files;
 #[cfg(feature = "local_llm")]
 mod gguf_header;
+#[cfg(feature = "local_llm")]
+pub use gguf_header::local_kv_bytes_per_token;
 #[cfg(feature = "local_llm")]
 pub mod hf_files;
 #[cfg(feature = "local_llm")]
@@ -51,9 +55,13 @@ pub mod nsql;
 #[cfg(feature = "local_llm")]
 mod template_content;
 #[cfg(feature = "local_llm")]
-pub use crate::chat::distributed::{DistributedBackend, DistributedConfig};
+pub use crate::chat::distributed::{
+    DistributedBackend, DistributedConfig, OnLostRank, ensure_insecure_allowed,
+};
 #[cfg(feature = "local_llm")]
 use crate::chat::distributed::{configure_ring_distributed, ensure_distributed_build};
+#[cfg(feature = "local_llm")]
+pub use crate::chat::earlier_reasoning::EarlierReasoning;
 #[cfg(feature = "local_llm")]
 pub use crate::chat::template_content::ContentSupport;
 #[cfg(feature = "local_llm")]
@@ -277,6 +285,7 @@ pub fn message_to_mistral(
         ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
             content,
             name,
+            reasoning_content,
             tool_calls,
             ..
         }) => {
@@ -302,6 +311,13 @@ pub fn message_to_mistral(
             let mut map = IndexMap::from([role("assistant"), (String::from("content"), content)]);
             if let Some(name) = name {
                 map.insert("name".to_string(), text(name));
+            }
+            // As llama-server, only reasoning with text reaches the template.
+            if let Some(reasoning) = reasoning_content.as_deref().filter(|r| !r.is_empty()) {
+                map.insert(
+                    earlier_reasoning::REASONING_CONTENT.to_string(),
+                    text(reasoning),
+                );
             }
             if let Some(tool_calls) = tool_calls {
                 let tool_call_results: Vec<IndexMap<String, Value>> = tool_calls
@@ -342,6 +358,71 @@ pub fn message_to_mistral(
     })
 }
 
+/// A model's chat template: one, or named ones from a `tokenizer_config.json`.
+#[cfg(feature = "local_llm")]
+pub type ChatTemplates = either::Either<String, Vec<std::collections::HashMap<String, String>>>;
+
+/// The template a request renders with, chosen as mistral.rs chooses
+/// (`apply_chat_template_to`): of named templates, `tool_use` for a request with tools and
+/// `default` for one without. A request with tools fails where no template is named
+/// `tool_use`.
+///
+/// # Errors
+///
+/// When `with_tools` and no template is named `tool_use`, or no template is named
+/// `default` or `tool_use`.
+#[cfg(feature = "local_llm")]
+pub fn chosen_template(
+    template: &ChatTemplates,
+    with_tools: bool,
+) -> std::result::Result<&str, String> {
+    let named = match template {
+        either::Either::Left(one) => return Ok(one),
+        either::Either::Right(named) => named,
+    };
+    let has_tool_use = named.iter().any(|entry| {
+        entry.get("name").is_some_and(|name| name == "tool_use") || entry.contains_key("tool_use")
+    });
+    if with_tools && !has_tool_use {
+        return Err(
+            "Tools were provided but this chat template does not handle tool usage".to_string(),
+        );
+    }
+    let mut found = None;
+    for entry in named {
+        if let Some(name) = entry.get("name") {
+            found = entry.get("template");
+            if (name == "tool_use" && with_tools) || (name == "default" && !with_tools) {
+                break;
+            }
+        } else if with_tools && entry.contains_key("tool_use") {
+            found = entry.get("tool_use");
+            break;
+        } else if !with_tools && entry.contains_key("default") {
+            found = entry.get("default");
+            break;
+        }
+    }
+    found.map(String::as_str).ok_or_else(|| {
+        "its `chat_template` list holds no template named `default` or `tool_use`".to_string()
+    })
+}
+
+/// Removes the reasoning a client sent back on earlier assistant turns
+/// (`reasoning_content`) from `messages`. Only a local model's chat template reads it, and not
+/// every remote provider accepts it, so a remote provider gets the messages without it.
+pub(crate) fn drop_earlier_reasoning(
+    messages: &mut [async_openai::types::chat::ChatCompletionRequestMessage],
+) {
+    for message in messages {
+        if let async_openai::types::chat::ChatCompletionRequestMessage::Assistant(assistant) =
+            message
+        {
+            assistant.reasoning_content = None;
+        }
+    }
+}
+
 /// A message's content sent as an array of text parts: the parts, or empty text when there are
 /// none, as llama-server takes an empty array.
 #[cfg(feature = "local_llm")]
@@ -363,7 +444,7 @@ use crate::hf::HubParams;
 /// the cache's snapshot directory: it never downloads anything itself.
 /// `model_type` is the type of model, if needed to be explicit. Often this can
 ///    be inferred from the `.model_type` key in a HF's `config.json`, or from the GGUF metadata.
-/// `files` are the model's `files`, as the Spicepod lists them: GGUF files within the repo,
+/// `files` are the model's `files`, as the Spicepod lists them: a GGML file, GGUF files within the repo,
 ///    or a quantization by name (`UD-Q4_K_XL`), resolved against the repo
 ///    ([`gguf_files::resolve`]); with none, the quantization llama.cpp's `-hf` loads (`Q4_K_M`,
 ///    else `Q8_0`, else the first), or the largest that fits when the memory the engine reports
@@ -423,6 +504,7 @@ pub async fn create_hf_model(
     let hf_files::Downloaded {
         dir,
         gguf,
+        ggml,
         chosen_from_cache,
     } = hf_files::download_model(model_id, files, budget, hub, reasoning.model_name)
         .await
@@ -458,11 +540,27 @@ pub async fn create_hf_model(
             configuration: chosen.offline,
         });
     }
+    if let Some(files) = ggml {
+        return load_local(
+            &[files.weights],
+            files.config.as_deref(),
+            files.tokenizer.as_deref(),
+            files.template.as_deref(),
+            files.generation_config.as_deref(),
+            distributed,
+            LocalModelOptions {
+                chat_template_literal,
+                reasoning,
+                ..LocalModelOptions::default()
+            },
+        )
+        .await;
+    }
     // Configure multi-node distributed (ring) inference before loading: the
     // loader reads `RING_CONFIG` from the environment while building the
     // pipeline. The returned guard keeps the temp file alive for the model.
     let ring_config = if let Some(cfg) = distributed {
-        Some(configure_ring_distributed(&cfg)?)
+        Some(configure_ring_distributed(&cfg, reasoning.model_name)?)
     } else {
         // Defensive: clear any `RING_CONFIG` left set by a prior distributed
         // load in this process, so this single-node load can't accidentally
@@ -488,6 +586,10 @@ pub async fn create_hf_model(
 /// and so a caller cannot transpose two of the several optional arguments and still
 /// type-check. Multi-node topology is deliberately not here: it is a side effect applied
 /// before the loader runs, not something the loader reads.
+/// The tokens of context llama.cpp gives a model whose `context_length` is not set, and that a
+/// cluster's scheduler sizes the model's KV cache for when it places the model.
+pub const DEFAULT_CONTEXT_LENGTH: u32 = 8192;
+
 #[cfg(feature = "local_llm")]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalModelOptions<'a> {
@@ -532,34 +634,95 @@ pub async fn create_local_model(
     distributed: Option<DistributedConfig>,
     options: LocalModelOptions<'_>,
 ) -> Result<Arc<dyn Chat>> {
+    let weights = model_weights.iter().map(PathBuf::from).collect::<Vec<_>>();
+    load_local(
+        &weights,
+        config.map(Path::new),
+        tokenizer.map(Path::new),
+        tokenizer_config.map(Path::new),
+        generation_config.map(Path::new),
+        distributed,
+        options,
+    )
+    .await
+}
+
+#[cfg(feature = "local_llm")]
+async fn load_local(
+    weights: &[PathBuf],
+    config: Option<&Path>,
+    tokenizer: Option<&Path>,
+    tokenizer_config: Option<&Path>,
+    generation_config: Option<&Path>,
+    distributed: Option<DistributedConfig>,
+    options: LocalModelOptions<'_>,
+) -> Result<Arc<dyn Chat>> {
+    // llama.cpp understands the original SentencePiece scores, including positional
+    // tie breaks. Use it for embedded vocabularies. Explicit tokenizer and generation
+    // files need the mistral.rs loader, as do models running on its ring.
+    if let [file] = weights
+        && spicepod::component::model::is_ggml(file)
+        && tokenizer.is_none()
+        && generation_config.is_none()
+        && distributed.is_none()
+        && let Some(engine) = engine::engine_for(&[file.with_extension("gguf")])
+    {
+        let path = file.clone();
+        let config = config.map(Path::to_owned);
+        let template_file = tokenizer_config.map(Path::to_owned);
+        let literal = options.chat_template_literal.map(str::to_owned);
+        let native = tokio::task::spawn_blocking(move || {
+            let template = ggml::template(&path, template_file.as_deref(), literal.as_deref())?;
+            // A tokenizer config can override special tokens. llama.cpp only
+            // reads the template from JSON, so let mistral.rs handle those.
+            if matches!(template, ggml::Template::TokenizerConfig(_)) {
+                return Ok(None);
+            }
+            ggml::repack(&path, config.as_deref(), None, false).map(|model| Some((model, template)))
+        })
+        .await
+        .boxed()
+        .context(FailedToLoadModelSnafu)??;
+        if let Some((model, template)) = native {
+            let options = LocalModelOptions {
+                chat_template_file: template.file(tokenizer_config),
+                context_length: Some(options.context_length.unwrap_or(model.context as usize)),
+                ..options
+            };
+            return (engine.load)(&[model.weights.path().to_owned()], options).await;
+        }
+    }
+
     // A model goes to a registered engine that serves its weights; a distributed one only when
     // that engine splits models of its architecture, and to mistral.rs's ring otherwise.
-    let weights = model_weights.iter().map(PathBuf::from).collect::<Vec<_>>();
-    let engine = match engine::engine_for(&weights) {
+    let engine = match engine::engine_for(weights) {
         Some(engine) => Some(engine),
         None if distributed.as_ref().is_some_and(|cfg| cfg.node_rank > 0) => {
-            engine::engine_without_weights(&weights).await
+            engine::engine_without_weights(weights).await
         }
         None => None,
     };
     if let Some(engine) = engine
-        && (distributed.is_none() || engine.splits_weights(&weights).await)
+        && (distributed.is_none() || engine.splits_weights(weights).await)
     {
         if distributed.is_some() {
             ensure_distributed_build()?;
         }
         let options = LocalModelOptions {
-            chat_template_file: tokenizer_config.map(Path::new),
+            chat_template_file: tokenizer_config,
             distributed: distributed.as_ref(),
             ..options
         };
-        return (engine.load)(&weights, options).await;
+        return (engine.load)(weights, options).await;
     }
     // Configure multi-node distributed (ring) inference before loading: the
     // loader reads `RING_CONFIG` from the environment while building the
     // pipeline. The returned guard keeps the temp file alive for the model.
     let ring_config = if let Some(cfg) = distributed {
-        Some(configure_ring_distributed(&cfg)?)
+        Some(configure_ring_distributed(
+            &cfg,
+            options.reasoning.model_name,
+        )?)
     } else {
         // Defensive: clear any `RING_CONFIG` left set by a prior distributed
         // load in this process, so this single-node load can't accidentally
@@ -569,17 +732,11 @@ pub async fn create_local_model(
         None
     };
     mistral::MistralLlama::from(
-        model_weights
-            .iter()
-            .map(|p| PathBuf::from_str(p))
-            .collect::<Result<Vec<_>, _>>()
-            .boxed()
-            .map_err(|e| Error::FailedToLoadModel { source: e })?
-            .as_slice(),
-        config.map(Path::new),
-        tokenizer.map(Path::new),
-        tokenizer_config.map(Path::new),
-        generation_config.map(Path::new),
+        weights,
+        config,
+        tokenizer,
+        tokenizer_config,
+        generation_config,
         options,
         ring_config,
     )
@@ -666,6 +823,20 @@ mod tests {
             Error::UnsafePickleWeight { extension, .. } => assert_eq!(extension, "pt"),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_remote_provider_gets_no_earlier_reasoning() {
+        let mut messages: Vec<async_openai::types::chat::ChatCompletionRequestMessage> =
+            serde_json::from_value(serde_json::json!([
+                { "role": "user", "content": "Hi" },
+                { "role": "assistant", "content": "Hello.", "reasoning_content": "Greet back." },
+            ]))
+            .expect("messages");
+        drop_earlier_reasoning(&mut messages);
+        let sent = serde_json::to_string(&messages).expect("serializes");
+        assert!(!sent.contains("reasoning_content"), "{sent}");
+        assert!(sent.contains("Hello."), "{sent}");
     }
 
     #[test]

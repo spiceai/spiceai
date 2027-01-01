@@ -1,0 +1,54 @@
+{
+  "sidecar-flight-explain": [
+    {
+      "run": "sidecar-flight-explain",
+      "who": "default",
+      "key": "explain: SELECT count(*) AS n FROM customers WHERE id IN (SELECT customer_id FROM orders)",
+      "kind": "error",
+      "signature": "Spice rejected the EXPLAIN: Query execution failed. No field named customers.id.",
+      "group": "sidecar"
+    },
+    {
+      "run": "sidecar-flight-explain",
+      "who": "default",
+      "key": "explain: SELECT count(*) AS n FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)",
+      "kind": "error",
+      "signature": "Spice rejected the EXPLAIN: Query execution failed. No field named customers.id.",
+      "group": "sidecar"
+    },
+    {
+      "run": "sidecar-flight-explain",
+      "who": "default",
+      "key": "explain: SELECT r.manager, count(*) AS n FROM customers c JOIN regions r ON c.region = r.name GROUP BY r.manager",
+      "kind": "error",
+      "signature": "Spice rejected the EXPLAIN: Query execution failed. No field named c.region.",
+      "group": "sidecar"
+    },
+    {
+      "run": "sidecar-flight-explain",
+      "who": "default",
+      "key": "explain: SELECT c.region, count(*) AS n FROM orders o JOIN customers_k2 c ON o.customer_id = c.id GROUP BY c.region",
+      "kind": "error",
+      "signature": "Spice rejected the EXPLAIN: Query execution failed. Schema contains duplicate unqualified field name plan_type: Schema contains duplicate unqualified field name plan_type",
+      "group": "sidecar"
+    }
+  ],
+  "sidecar-write-to-cluster": [
+    {
+      "run": "sidecar-write-to-cluster",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO notes VALUES (3, 'from the sidecar'), (4, NULL)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: External error: Unable to publish data to Flight endpoint: Failed to publish data to flight endpoint. The system is not in a state required for the operation's execution. Cannot write data to table `spice.public.notes` on the scheduler. Ensure the table",
+      "group": "sidecar"
+    },
+    {
+      "run": "sidecar-write-to-cluster",
+      "who": "default",
+      "key": "source-query: {\"src\":\"SELECT id, body FROM notes ORDER BY id\"} #2",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"1\"), Some(\"first\")], [Some(\"2\"), Some(\"to the scheduler\")]], expected [[Some(\"1\"), Some(\"first\")], [Some(\"2\"), Some(\"to the scheduler\")], [Some(\"3\"), Some(\"from the sidecar\")], [Some(\"4\"), None]]",
+      "group": "sidecar"
+    }
+  ]
+}

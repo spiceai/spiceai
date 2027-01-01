@@ -27,36 +27,240 @@ limitations under the License.
 //! Inline and memory-tier rows get persisted runs when a checkpoint writes
 //! their Vortex files.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray};
+use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
+use tantivy::tokenizer::{TextAnalyzer, TokenStream};
 
 use crate::provider::uncommitted_files::UncommittedFiles;
-use cayenne_text_search::{EncodedRun, FullTextColumn};
+pub use cayenne_text_search::analyzer::Analyzer;
+use cayenne_text_search::query::{RunHeaderCache, TextSearchConfig};
+use cayenne_text_search::{EncodedRun, FileBuilder, FullTextColumn};
 use object_store::path::Path;
 
 use crate::metadata::IndexRunRecord;
 
 type EmitToken<'a> = dyn FnMut(&str, u64) -> Result<(), String> + 'a;
-type Analyzer = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
-
-struct AnalyzedToken {
-    term: String,
-    position: u64,
-}
+type AnalyzeTerms = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
 
 /// Full-text indexing for one physical column, supplied by the table's caller.
 pub struct FullTextWrite {
     column: String,
     analyzer_id: String,
-    analyze: Arc<Analyzer>,
+    local_analyzer: Option<Analyzer>,
+    analyze: Arc<AnalyzeTerms>,
+    search: NativeTextSearchConfig,
 }
 
+/// A nonzero `usize` known at compile time.
+const fn nonzero(value: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(value) {
+        Some(value) => value,
+        None => panic!("value must be nonzero"),
+    }
+}
+
+/// Full-text index state shared by every table on one [`CayenneContext`](crate::CayenneContext).
+#[derive(Debug)]
+pub(crate) struct FullTextIndexState {
+    run_headers: RunHeaderCache,
+}
+
+impl FullTextIndexState {
+    pub(crate) fn new(config: FullTextIndexConfig) -> Self {
+        Self {
+            run_headers: RunHeaderCache::with_budgets(
+                config.run_index_cache_bytes,
+                config.dictionary_block_cache_bytes,
+            ),
+        }
+    }
+
+    /// Decoded run indexes and dictionary blocks kept between native searches.
+    pub(crate) fn run_headers(&self) -> &RunHeaderCache {
+        &self.run_headers
+    }
+}
+
+const DEFAULT_RUN_INDEX_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(256 << 20) {
+    Some(bytes) => bytes,
+    None => panic!("the default run index cache size is nonzero"),
+};
+
+const DEFAULT_DICTIONARY_BLOCK_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(768 << 20) {
+    Some(bytes) => bytes,
+    None => panic!("the default dictionary block cache size is nonzero"),
+};
+
+/// Sizes of the full-text index state that a [`CayenneContext`](crate::CayenneContext) holds.
+/// Each size is of the decoded data in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullTextIndexConfig {
+    /// Bytes of decoded run indexes (files and dictionary index) kept between searches.
+    pub run_index_cache_bytes: NonZeroU64,
+    /// Bytes of decoded dictionary blocks kept between searches.
+    pub dictionary_block_cache_bytes: NonZeroU64,
+}
+
+impl Default for FullTextIndexConfig {
+    fn default() -> Self {
+        Self {
+            run_index_cache_bytes: DEFAULT_RUN_INDEX_CACHE_BYTES,
+            dictionary_block_cache_bytes: DEFAULT_DICTIONARY_BLOCK_CACHE_BYTES,
+        }
+    }
+}
+
+/// Tuning for the native full-text index: how runs upload, and how `text_search` and
+/// `text_match` read them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeTextSearchConfig {
+    /// Tuning passed to the run reader.
+    pub text_search: TextSearchConfig,
+    /// Data files read at the same time, each on its own task, when matching rows are
+    /// filtered and read back.
+    pub hydrate_concurrency: NonZeroUsize,
+    /// Rows per output batch when no data file is read.
+    pub output_batch_rows: NonZeroUsize,
+    /// Data files whose column statistics a `text_match` loads at the same time, to skip
+    /// files whose statistics fail the query's filters.
+    pub file_statistics_concurrency: NonZeroUsize,
+    /// When and how a run uploads in parts.
+    pub multipart: MultipartUpload,
+    /// Data-file rows per run that a publication stages. Bounds the memory one run takes to
+    /// encode, and lets the runs of a large write encode in parallel. A file is never split.
+    pub run_target_rows: NonZeroUsize,
+    /// Runs a publication encodes and uploads at the same time, at most the available
+    /// parallelism.
+    pub run_max_parallel: NonZeroUsize,
+}
+
+impl Default for NativeTextSearchConfig {
+    fn default() -> Self {
+        Self {
+            text_search: TextSearchConfig::default(),
+            hydrate_concurrency: nonzero(8),
+            output_batch_rows: nonzero(8192),
+            file_statistics_concurrency: nonzero(16),
+            multipart: MultipartUpload::default(),
+            run_target_rows: nonzero(1_000_000),
+            run_max_parallel: nonzero(8),
+        }
+    }
+}
+
+/// Multipart upload sizes for index runs. A part is never larger than the threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultipartUpload {
+    threshold_bytes: NonZeroUsize,
+    part_bytes: NonZeroUsize,
+}
+
+/// A multipart part size that is larger than its threshold.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display(
+    "Multipart part size {part_bytes} bytes is larger than the multipart threshold {threshold_bytes} bytes"
+))]
+pub struct PartLargerThanThreshold {
+    part_bytes: usize,
+    threshold_bytes: usize,
+}
+
+impl MultipartUpload {
+    /// Runs larger than `threshold_bytes` upload in parts of `part_bytes`.
+    ///
+    /// # Errors
+    /// Returns an error if `part_bytes` is larger than `threshold_bytes`.
+    pub fn new(
+        threshold_bytes: NonZeroUsize,
+        part_bytes: NonZeroUsize,
+    ) -> Result<Self, PartLargerThanThreshold> {
+        if part_bytes > threshold_bytes {
+            return Err(PartLargerThanThreshold {
+                part_bytes: part_bytes.get(),
+                threshold_bytes: threshold_bytes.get(),
+            });
+        }
+        Ok(Self {
+            threshold_bytes,
+            part_bytes,
+        })
+    }
+
+    /// Runs larger than this upload in parts.
+    #[must_use]
+    pub fn threshold_bytes(self) -> NonZeroUsize {
+        self.threshold_bytes
+    }
+
+    /// Part size of a multipart run upload.
+    #[must_use]
+    pub fn part_bytes(self) -> NonZeroUsize {
+        self.part_bytes
+    }
+}
+
+impl Default for MultipartUpload {
+    fn default() -> Self {
+        Self {
+            threshold_bytes: nonzero(64 << 20),
+            part_bytes: nonzero(32 << 20),
+        }
+    }
+}
+
+const STANDARD_ANALYZER_ID: &str = "tantivy-simple-lowercase-v1";
+
 impl FullTextWrite {
+    /// Index text with the shared default analyzer.
+    #[must_use]
+    pub fn for_local_search(column: String) -> Self {
+        Self::for_local_search_with_analyzer(column, Analyzer::default())
+    }
+
+    /// Index text with a built-in analyzer and store its identity with the runs.
+    #[must_use]
+    pub fn for_local_search_with_analyzer(column: String, analyzer: Analyzer) -> Self {
+        thread_local! {
+            // Keep each analyzer's token buffers on the thread that indexes the rows.
+            static ENGLISH: RefCell<TextAnalyzer> = RefCell::new(Analyzer::English.build());
+            static STANDARD: RefCell<TextAnalyzer> = RefCell::new(Analyzer::Standard.build());
+            static ASCII: RefCell<TextAnalyzer> = RefCell::new(Analyzer::Ascii.build());
+        }
+        let local = match analyzer {
+            Analyzer::English => &ENGLISH,
+            Analyzer::Standard => &STANDARD,
+            Analyzer::Ascii => &ASCII,
+        };
+        // Standard must keep its stored identity so existing runs still match.
+        let analyzer_id = if analyzer == Analyzer::Standard {
+            STANDARD_ANALYZER_ID
+        } else {
+            analyzer.name()
+        };
+        let mut config = Self::new(column, analyzer_id.to_owned(), move |text, emit| {
+            local.with_borrow_mut(|analyzer| {
+                let mut tokens = analyzer.token_stream(text);
+                while tokens.advance() {
+                    let token = tokens.token();
+                    emit(&token.text, token.position as u64)?;
+                }
+                Ok(())
+            })
+        });
+        config.local_analyzer = Some(analyzer);
+        config
+    }
+
     /// Describe the indexed column and the analyzer used for every row.
     ///
     /// An analyzer emits each normalized term and its row-relative position.
@@ -68,9 +272,26 @@ impl FullTextWrite {
     ) -> Self {
         Self {
             column,
+            local_analyzer: (analyzer_id == STANDARD_ANALYZER_ID).then_some(Analyzer::Standard),
             analyzer_id,
             analyze: Arc::new(analyze),
+            search: NativeTextSearchConfig::default(),
         }
+    }
+
+    /// Replace the default tuning of index uploads and native searches.
+    #[must_use]
+    pub fn with_search_config(mut self, search: NativeTextSearchConfig) -> Self {
+        self.search = search;
+        self
+    }
+
+    pub(crate) fn search_config(&self) -> NativeTextSearchConfig {
+        self.search
+    }
+
+    pub(crate) fn local_analyzer(&self) -> Option<Analyzer> {
+        self.local_analyzer
     }
 
     pub(crate) fn validate(
@@ -104,11 +325,14 @@ impl FullTextWrite {
         }
     }
 
+    /// `early` is where a large file's run goes as soon as the file is staged, when its
+    /// final key is its name; `None` keeps every file's rows until the publication.
     pub(crate) fn observer(
         self: &Arc<Self>,
         snapshot: String,
         files: Arc<UncommittedFiles>,
         pool: &Arc<dyn MemoryPool>,
+        early: Option<EarlyRuns>,
     ) -> Arc<WriteObserver> {
         Arc::new(WriteObserver {
             config: Arc::clone(self),
@@ -116,6 +340,8 @@ impl FullTextWrite {
             files,
             pool: Arc::clone(pool),
             pending: Mutex::default(),
+            staged: Mutex::default(),
+            early,
         })
     }
 }
@@ -140,28 +366,170 @@ pub(crate) fn validate_storage(
     Ok(())
 }
 
-pub(crate) type Observed = Result<Arc<ObservedFile>, String>;
+/// Why written files got no full-text run. Kept apart from other failures, a refused
+/// reservation still reads as running out of memory where the write or compaction reports it.
+#[derive(Debug, Clone)]
+pub(crate) enum FullTextError {
+    /// The memory pool refused a reservation.
+    OutOfMemory(String),
+    Failed(String),
+}
 
+impl FullTextError {
+    /// The error of a reservation the memory pool did not grant.
+    fn from_reservation(error: &DataFusionError) -> Self {
+        match error.find_root() {
+            DataFusionError::ResourcesExhausted(message) => Self::OutOfMemory(message.clone()),
+            error => Self::Failed(error.to_string()),
+        }
+    }
+
+    /// The same failure with `context` before its message.
+    fn context(self, context: &str) -> Self {
+        match self {
+            Self::OutOfMemory(message) => Self::OutOfMemory(format!("{context}: {message}")),
+            Self::Failed(message) => Self::Failed(format!("{context}: {message}")),
+        }
+    }
+
+    /// The failure as an error of the table named `table`.
+    pub(crate) fn into_table_error(self, table: &str) -> crate::provider::Error {
+        match self {
+            Self::OutOfMemory(message) => crate::provider::Error::DataFusion {
+                source: DataFusionError::ResourcesExhausted(format!(
+                    "Index the text of table '{table}': {message}"
+                )),
+            },
+            Self::Failed(message) => crate::provider::Error::Internal {
+                table: table.to_owned(),
+                message,
+            },
+        }
+    }
+
+    /// Keep a refused memory reservation distinct from other query failures.
+    pub(crate) fn into_datafusion_error(self) -> DataFusionError {
+        match self {
+            Self::OutOfMemory(message) => DataFusionError::ResourcesExhausted(message),
+            Self::Failed(message) => DataFusionError::Execution(message),
+        }
+    }
+}
+
+impl From<String> for FullTextError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+pub(crate) type Observed = Result<Arc<ObservedFile>, FullTextError>;
+
+/// One file being written: its analysis so far, or the error that stopped it.
+type PendingSlot = Arc<Mutex<Result<PendingFile, FullTextError>>>;
+
+/// A file being written: its rows so far, analyzed as they are written. No raw column
+/// values are kept until the publication encodes its runs.
 struct PendingFile {
-    rows: u64,
-    arrays: Vec<ArrayRef>,
+    builder: FileBuilder,
     memory: MemoryReservation,
 }
 
 impl PendingFile {
     fn new(pool: &Arc<dyn MemoryPool>) -> Self {
         Self {
-            rows: 0,
-            arrays: Vec::new(),
+            builder: FileBuilder::default(),
             memory: MemoryConsumer::new("CayenneFullTextWrite").register(pool),
+        }
+    }
+
+    /// Analyze `column`'s rows into the builder, and size the reservation to the builder.
+    fn analyze(&mut self, config: &FullTextWrite, column: &ArrayRef) -> Result<(), FullTextError> {
+        for row in 0..column.len() {
+            let text = string_at(column, row)?;
+            if !text.is_empty() {
+                let builder = &mut self.builder;
+                (config.analyze)(text, &mut |term, position| {
+                    builder
+                        .add_token(term, position)
+                        .map_err(|error| error.to_string())
+                })?;
+            }
+            self.builder
+                .end_row(text.len() as u64)
+                .map_err(|error| error.to_string())?;
+        }
+        self.memory
+            .try_resize(self.builder.approx_bytes())
+            .map_err(|error| FullTextError::from_reservation(&error))
+    }
+}
+
+/// Where a write uploads a large file's run as soon as the file is staged, so a large write
+/// holds the analyzed rows of only the files being written and encoded, not of every file
+/// until it publishes. Only for files whose final key is their name (a flat table), so the
+/// run names the file as the publication would.
+#[derive(Clone)]
+pub(crate) struct EarlyRuns {
+    pub(crate) store: Arc<dyn object_store::ObjectStore>,
+    /// The table's directory: runs go under it, as the publication puts them.
+    pub(crate) prefix: Path,
+    pub(crate) table_id: String,
+    pub(crate) runtime: tokio::runtime::Handle,
+}
+
+/// The outcome of a file's early run upload. It can be awaited more than once, so a retried
+/// publication gets the same record without uploading again.
+pub(crate) type RunUpload = Shared<BoxFuture<'static, Result<IndexRunRecord, FullTextError>>>;
+
+/// A written file, as the publication finds it.
+pub(crate) struct ObservedFile {
+    rows: u64,
+    content: ObservedContent,
+}
+
+/// What the publication encodes or awaits for a written file.
+pub(crate) enum ObservedContent {
+    /// The analyzed rows, for the publication to put in a run with other small files. They
+    /// are only read, so a retried publication encodes them again.
+    Rows {
+        builder: FileBuilder,
+        _memory: MemoryReservation,
+    },
+    /// The file's own run, encoded and uploaded under the file's name (see [`EarlyRuns`]).
+    /// The analyzed rows are dropped once encoded.
+    Run {
+        key: String,
+        upload: RunUpload,
+        abort: tokio::task::AbortHandle,
+    },
+}
+
+impl Drop for ObservedFile {
+    fn drop(&mut self) {
+        // A write that does not publish leaves its early runs unnamed: stop any still running.
+        if let ObservedContent::Run { abort, .. } = &self.content {
+            abort.abort();
         }
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ObservedFile {
-    arrays: Vec<ArrayRef>,
-    _memory: MemoryReservation,
+impl fmt::Debug for ObservedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservedFile")
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ObservedFile {
+    /// Physical rows captured for the file.
+    pub(crate) fn row_count(&self) -> usize {
+        usize::try_from(self.rows).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn content(&self) -> &ObservedContent {
+        &self.content
+    }
 }
 
 pub(crate) struct WriteObserver {
@@ -169,7 +537,12 @@ pub(crate) struct WriteObserver {
     snapshot: String,
     files: Arc<UncommittedFiles>,
     pool: Arc<dyn MemoryPool>,
-    pending: Mutex<HashMap<String, Result<PendingFile, String>>>,
+    /// Files being written. Each has its own lock, so files written in parallel are analyzed
+    /// in parallel.
+    pending: Mutex<HashMap<String, PendingSlot>>,
+    /// Files staged and not yet reported written, with what was captured for them.
+    staged: Mutex<HashMap<String, Observed>>,
+    early: Option<EarlyRuns>,
 }
 
 impl fmt::Debug for WriteObserver {
@@ -185,34 +558,31 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
         let Some(name) = path.filename() else {
             return;
         };
-        let mut pending = self.pending.lock();
-        let capture = pending
-            .entry(name.to_owned())
-            .or_insert_with(|| Ok(PendingFile::new(&self.pool)));
-        let Ok(file) = capture else {
+        let entry = Arc::clone(
+            self.pending
+                .lock()
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(Ok(PendingFile::new(&self.pool))))),
+        );
+        let mut capture = entry.lock();
+        let Ok(file) = capture.as_mut() else {
             return;
         };
-        if file.rows != first {
-            *capture = Err(format!("Invalid physical row offset for '{name}'"));
+        if file.builder.row_count() != first {
+            *capture = Err(format!("Invalid physical row offset for '{name}'").into());
             return;
         }
         let Some(column) = batch.column_by_name(&self.config.column) else {
             *capture = Err(format!(
                 "Missing full-text column '{}' in '{name}'",
                 self.config.column
-            ));
+            )
+            .into());
             return;
         };
-        if let Err(error) = file.memory.try_grow(column.get_array_memory_size()) {
-            *capture = Err(error.to_string());
-            return;
+        if let Err(error) = file.analyze(&self.config, column) {
+            *capture = Err(error.context(&format!("Analyze full-text rows of '{name}'")));
         }
-        let Some(rows) = file.rows.checked_add(batch.num_rows() as u64) else {
-            *capture = Err(format!("Physical row count overflow for '{name}'"));
-            return;
-        };
-        file.rows = rows;
-        file.arrays.push(Arc::clone(column));
     }
 
     fn file_written(
@@ -222,108 +592,173 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
         footer: &vortex::file::Footer,
         _partition: Option<&[datafusion::scalar::ScalarValue]>,
         _digest: Option<u128>,
+        _e_tag: Option<&str>,
     ) {
         let Some(name) = path.filename() else {
             return;
         };
-        let captured = self
-            .pending
-            .lock()
-            .remove(name)
-            .unwrap_or_else(|| Ok(PendingFile::new(&self.pool)));
-        let captured = captured.and_then(|file| {
-            if file.rows != footer.row_count() {
-                return Err(format!(
-                    "Captured {} full-text rows for '{name}', expected {}",
-                    file.rows,
-                    footer.row_count()
-                ));
-            }
-            Ok(Arc::new(ObservedFile {
-                arrays: file.arrays,
-                _memory: file.memory,
-            }))
-        });
+        let staged = self.staged.lock().remove(name);
+        let captured = match staged {
+            Some(captured) => captured,
+            None => self.observe(name, footer),
+        };
         self.files.note_full_text(&self.snapshot, name, captured);
+    }
+
+    /// Finish the file's rows as soon as it is staged, so a large write starts its early
+    /// runs (and frees their rows) file by file, not when the write returns.
+    fn file_staged(&self, path: &Path, footer: &vortex::file::Footer) {
+        let Some(name) = path.filename() else {
+            return;
+        };
+        let captured = self.observe(name, footer);
+        self.staged.lock().insert(name.to_owned(), captured);
     }
 }
 
+impl WriteObserver {
+    /// The rows captured for the closed file `name`, checked against its footer. A file with
+    /// at least `run_target_rows` rows starts its early run when the write has
+    /// [`EarlyRuns`]: the publication would put it in a run alone, or with a few small files.
+    fn observe(&self, name: &str, footer: &vortex::file::Footer) -> Observed {
+        let entry = self.pending.lock().remove(name);
+        let captured = match entry {
+            Some(entry) => std::mem::replace(&mut *entry.lock(), Err(String::new().into())),
+            None => Ok(PendingFile::new(&self.pool)),
+        };
+        let file = captured?;
+        let rows = file.builder.row_count();
+        if rows != footer.row_count() {
+            return Err(format!(
+                "Captured {rows} full-text rows for '{name}', expected {}",
+                footer.row_count()
+            )
+            .into());
+        }
+        let min_rows = self.config.search.run_target_rows.get() as u64;
+        let content = match &self.early {
+            Some(early) if rows >= min_rows => early.spawn(&self.config, name, file, &self.pool),
+            _ => ObservedContent::Rows {
+                builder: file.builder,
+                _memory: file.memory,
+            },
+        };
+        Ok(Arc::new(ObservedFile { rows, content }))
+    }
+}
+
+impl EarlyRuns {
+    /// Encode (on rayon) and upload `file`'s run under its final key `name`. The task holds
+    /// the file's analyzed rows and their reservation only until they are encoded.
+    fn spawn(
+        &self,
+        config: &Arc<FullTextWrite>,
+        name: &str,
+        file: PendingFile,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> ObservedContent {
+        let early = self.clone();
+        let config = Arc::clone(config);
+        let pool = Arc::clone(pool);
+        let key = name.to_owned();
+        let name = key.clone();
+        let task = self.runtime.spawn(async move {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            rayon::spawn(move || {
+                let PendingFile { builder, memory } = file;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    encode_builders([(name.as_str(), &builder)], &pool)
+                }))
+                .unwrap_or_else(|_| {
+                    Err("Full-text index encoding task panicked".to_owned().into())
+                });
+                drop(builder);
+                drop(memory);
+                let _ = send.send(result);
+            });
+            let (run, run_memory) = receive.await.map_err(|error| {
+                format!("Full-text index encoding task did not finish: {error}")
+            })??;
+            let record = index_run_record(&early.table_id, &config.column(), &run);
+            let path = object_path(&early.prefix, &record);
+            upload(&early.store, &path, run.bytes, config.search.multipart)
+                .await
+                .map_err(|error| format!("Failed to write a full-text run: {error}"))?;
+            drop(run_memory);
+            Ok::<_, FullTextError>(record)
+        });
+        let abort = task.abort_handle();
+        let upload: BoxFuture<'static, Result<IndexRunRecord, FullTextError>> =
+            Box::pin(async move {
+                task.await
+                    .map_err(|error| format!("Full-text index run task did not finish: {error}"))?
+            });
+        ObservedContent::Run {
+            key,
+            upload: upload.shared(),
+            abort,
+        }
+    }
+}
+
+/// Encode the analyzed rows of `files`, under their final keys, into one run. Every file must
+/// still hold its rows ([`ObservedContent::Rows`]). The rows are only read, so a retried
+/// publication can encode them again.
 pub(crate) fn encode_observed(
-    config: &FullTextWrite,
     files: &[(String, Arc<ObservedFile>)],
     pool: &Arc<dyn MemoryPool>,
-) -> Result<(EncodedRun, MemoryReservation), String> {
-    use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
+    let builders = files
+        .iter()
+        .map(|(name, file)| match &file.content {
+            ObservedContent::Rows { builder, .. } => Ok((name.as_str(), builder)),
+            ObservedContent::Run { .. } => Err(format!(
+                "Full-text rows of '{name}' are in their own run already"
+            )),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    encode_builders(builders, pool)
+}
 
-    let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
-    let mut analyzed = Vec::with_capacity(files.len());
-    for (_, file) in files {
-        let mut rows = Vec::new();
-        for array in &file.arrays {
-            for row in 0..array.len() {
-                let text = string_at(array, row)?;
-                // Account for the row, borrowed codec inputs, and index output.
-                memory.try_grow(256).map_err(|error| error.to_string())?;
-                let mut tokens = Vec::new();
-                if !text.is_empty() {
-                    (config.analyze)(text, &mut |term, position| {
-                        // Reserve before retaining a token. Include the codec's
-                        // dictionary entry, listing, positions and output.
-                        let retained =
-                            term.len()
-                                .checked_mul(2)
-                                .and_then(|n| n.checked_add(256))
-                                .ok_or_else(|| "Full-text run allocation overflow".to_owned())?;
-                        memory
-                            .try_grow(retained)
-                            .map_err(|error| error.to_string())?;
-                        tokens.push(AnalyzedToken {
-                            term: term.to_owned(),
-                            position,
-                        });
-                        Ok(())
-                    })?;
-                }
-                rows.push((text.len() as u64, tokens));
-            }
-        }
-        analyzed.push(rows);
+/// Analyze and encode unpublished batches with the writer's analyzer
+/// and memory accounting. The run belongs only to the querying snapshot.
+pub(crate) fn encode_held(
+    config: &FullTextWrite,
+    batches: &std::collections::BTreeMap<Path, RecordBatch>,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
+    let mut inputs = Vec::with_capacity(batches.len());
+    for (name, batch) in batches {
+        let column = batch
+            .column_by_name(&config.column)
+            .ok_or_else(|| format!("The export has no '{}' column", config.column))?;
+        let mut file = PendingFile::new(pool);
+        file.analyze(config, column)?;
+        inputs.push((name.as_ref(), file));
     }
-    let tokens: Vec<_> = analyzed
-        .iter()
-        .map(|rows| {
-            rows.iter()
-                .map(|(_, terms)| {
-                    terms
-                        .iter()
-                        .map(|token| Token {
-                            term: &token.term,
-                            position: token.position,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let rows: Vec<_> = analyzed
-        .iter()
-        .zip(&tokens)
-        .map(|(rows, tokens)| {
-            rows.iter()
-                .zip(tokens)
-                .map(|((byte_len, _), tokens)| IndexedRow {
-                    byte_len: *byte_len,
-                    tokens,
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let inputs: Vec<_> = files
-        .iter()
-        .zip(&rows)
-        .map(|((name, _), rows)| IndexedFile { name, rows })
-        .collect();
-    let run = encode_run(&inputs).map_err(|error| error.to_string())?;
+    encode_builders(
+        inputs.iter().map(|(name, file)| (*name, &file.builder)),
+        pool,
+    )
+}
+
+/// Encode analyzed rows, each under its file's final key, into one run.
+fn encode_builders<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a FileBuilder)> + Clone,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
+    let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
+    // The encoded run is about the size of its builders.
+    memory
+        .try_grow(
+            files
+                .clone()
+                .into_iter()
+                .map(|(_, builder)| builder.approx_bytes())
+                .sum(),
+        )
+        .map_err(|error| FullTextError::from_reservation(&error))?;
+    let run = cayenne_text_search::encode_files(files).map_err(|error| error.to_string())?;
     Ok((run, memory))
 }
 
@@ -348,10 +783,23 @@ pub(crate) async fn upload(
     store: &Arc<dyn object_store::ObjectStore>,
     path: &Path,
     bytes: Vec<u8>,
+    multipart: MultipartUpload,
 ) -> object_store::Result<()> {
-    use object_store::{ObjectStoreExt, PutMode, PutOptions};
+    use object_store::{ObjectStoreExt, PutMode, PutOptions, WriteMultipart};
 
     let bytes = bytes::Bytes::from(bytes);
+    if bytes.len() > multipart.threshold_bytes().get() {
+        // A run's name is the hash of its bytes, so writing over an existing object writes
+        // the same bytes: a large run needs no create-only condition, which multipart
+        // uploads do not support.
+        let mut upload = WriteMultipart::new_with_chunk_size(
+            store.put_multipart(path).await?,
+            multipart.part_bytes().get(),
+        );
+        upload.put(bytes);
+        upload.finish().await?;
+        return Ok(());
+    }
     match store
         .put_opts(
             path,
@@ -407,6 +855,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multipart_part_cannot_exceed_threshold() {
+        let default = MultipartUpload::default();
+        assert!(default.part_bytes() <= default.threshold_bytes());
+        assert_eq!(
+            MultipartUpload::new(nonzero(10), nonzero(10)).ok(),
+            Some(MultipartUpload {
+                threshold_bytes: nonzero(10),
+                part_bytes: nonzero(10),
+            })
+        );
+        assert!(matches!(
+            MultipartUpload::new(nonzero(10), nonzero(11)),
+            Err(PartLargerThanThreshold {
+                part_bytes: 11,
+                threshold_bytes: 10,
+            })
+        ));
+    }
+
+    #[test]
     fn metastore_record_names_the_encoded_run() {
         let column = FullTextColumn {
             name: "body",
@@ -430,12 +898,68 @@ mod tests {
                 index_key: key.clone(),
                 run_name: run_name.clone(),
                 row_count: 1,
-                size_bytes: 72,
+                size_bytes: u64::try_from(run.bytes.len()).expect("a run's length fits in u64"),
             }
         );
         assert_eq!(
             object_path(&Path::from("table-id"), &record).as_ref(),
             format!("table-id/_fts_index/{key}/{run_name}"),
         );
+    }
+
+    fn analyzed(config: &FullTextWrite, pool: &Arc<dyn MemoryPool>, rows: &[&str]) -> PendingFile {
+        let mut file = PendingFile::new(pool);
+        let column: ArrayRef = Arc::new(StringArray::from(rows.to_vec()));
+        file.analyze(config, &column).expect("analyze rows");
+        file
+    }
+
+    /// A file's early run is the run the publication builds for that file alone, uploaded
+    /// where the publication puts it, and it releases the file's memory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_early_run_is_the_publication_run_of_its_file() {
+        use object_store::ObjectStoreExt as _;
+
+        let config = Arc::new(FullTextWrite::for_local_search("body".to_owned()));
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let rows = ["red fox", "", "blue fox jumps"];
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let early = EarlyRuns {
+            store: Arc::clone(&store),
+            prefix: Path::from("table-id"),
+            table_id: "table-id".to_owned(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let ObservedContent::Run { key, upload, .. } = early.spawn(
+            &config,
+            "w_1.vortex",
+            analyzed(&config, &pool, &rows),
+            &pool,
+        ) else {
+            panic!("an early run");
+        };
+        assert_eq!(key, "w_1.vortex");
+        let record = upload.clone().await.expect("early run uploads");
+        // A retried publication awaits the same upload again.
+        assert_eq!(upload.await.expect("the same upload"), record);
+
+        let file = analyzed(&config, &pool, &rows);
+        let (run, run_memory) =
+            encode_builders([("w_1.vortex", &file.builder)], &pool).expect("encode the run");
+        assert_eq!(record, index_run_record("table-id", &config.column(), &run));
+        let uploaded = store
+            .get(&object_path(&Path::from("table-id"), &record))
+            .await
+            .expect("early run is uploaded")
+            .bytes()
+            .await
+            .expect("read early run");
+        assert_eq!(uploaded.as_ref(), run.bytes.as_slice());
+        // The early task released the file's reservation and its run's.
+        drop(run_memory);
+        drop(file);
+        assert_eq!(pool.reserved(), 0);
     }
 }

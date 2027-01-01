@@ -36,7 +36,7 @@ use tokio::sync::{RwLock, mpsc};
 use super::{
     ApplyContext, CdcConfig, RefreshTask, SourceDurabilityObserver, StreamErrorType,
     flush_pending_source_commits, fold_committers, format_datafusion_error, handle_stream_error,
-    join_pending_commit,
+    is_unrecoverable_dynamodb_stream_error, join_pending_commit,
 };
 use crate::accelerated::refresh::Refresh;
 use crate::accelerated::refresh_completion::{RefreshCompletion, RefreshRequestId};
@@ -246,6 +246,9 @@ impl RefreshTask {
         let mut metadata_flush_count = 0_u64;
         let mut reload_requests = self.reload_requests.lock().take();
         let mut reloads: Vec<RefreshRequestId> = Vec::new();
+        // Set when the loop stops because the change sink could not store a
+        // change, so the dataset is reloaded from what its storage committed.
+        let mut change_not_stored = false;
         // Bound source metadata as well as storage admission. Unaccepted
         // envelopes are one held envelope, or one group built ahead while the
         // sink applies, which takes no more than this limit leaves room for.
@@ -323,6 +326,7 @@ impl RefreshTask {
                     );
                 }
                 if let Some(message) = flush_error {
+                    change_not_stored = true;
                     self.set_refresh_status(
                         sql.as_deref(),
                         status::ComponentStatus::error_with_message(message),
@@ -473,6 +477,7 @@ impl RefreshTask {
                     let permit = match admission {
                         Some(Ok(permit)) => permit,
                         Some(Err(error)) => {
+                            change_not_stored = true;
                             self.source_error(&context, &error).await;
                             break;
                         }
@@ -515,14 +520,20 @@ impl RefreshTask {
                             });
                             Ok(true)
                         }
-                        Err(error) => Err(error),
+                        Err(error) => {
+                            change_not_stored = true;
+                            Err(error)
+                        }
                     }
                 }
                 Event::Published(Ok(())) => {
                     self.consume_published(&mut context, &mut pending, &mut group)
                         .await
                 }
-                Event::Published(Err(error)) => Err(error),
+                Event::Published(Err(error)) => {
+                    change_not_stored = true;
+                    Err(error)
+                }
                 Event::Reload(Some(id)) => {
                     reloads.push(id);
                     Ok(true)
@@ -635,6 +646,20 @@ impl RefreshTask {
         if source_ended && !self.runtime_status.is_shutdown() {
             tracing::warn!("Changes stream ended for dataset {dataset_name}");
         }
+        // Nothing restarts this stream. A dataset whose storage can reload it
+        // from what committed resumes the stream from there; elsewhere it
+        // stays stopped until spiced restarts.
+        if change_not_stored
+            && !self.runtime_status.is_shutdown()
+            && crate::accelerated::write::dual_write::cayenne_reload_after_failed_change(
+                &self.accelerator,
+            )
+            .await
+        {
+            tracing::debug!(
+                "Dataset '{dataset_name}' reloads from what its location committed, after a change it could not store stopped its changes stream"
+            );
+        }
         Ok(())
     }
 
@@ -674,6 +699,20 @@ impl RefreshTask {
                 context.dataset_name,
                 reason.trim_end_matches('.')
             )));
+        }
+        // `DynamoDB` Streams advances its in-memory shard iterator when
+        // `GetRecords` returns. A conversion failure is a connector error;
+        // continuing would apply a later (even empty) batch and persist a
+        // checkpoint past the failed record. Stop, as for `StreamError::Index`.
+        // Other connectors keep the existing continue-on-error path.
+        if is_unrecoverable_dynamodb_stream_error(error) {
+            handle_stream_error(error, context.dataset_name);
+            self.set_refresh_status(
+                context.refresh_sql,
+                status::ComponentStatus::error_with_message(format_datafusion_error(error)),
+            )
+            .await;
+            return Ok(false);
         }
         if handle_stream_error(error, context.dataset_name) != StreamErrorType::Transient {
             self.set_refresh_status(

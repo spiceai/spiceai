@@ -662,9 +662,11 @@ fn manifest_row(table_id: &str, snapshot_id: &str, file: &str) -> cayenne::metad
         min_sequence: 0,
         max_sequence: 0,
         digest: None,
+        e_tag: None,
         recorded_statistics: None,
         partition_values: None,
         sketch_pending: false,
+        layout: None,
     }
 }
 
@@ -719,7 +721,7 @@ async fn commits_into_the_current_snapshot_conflict_once_it_is_replaced(
 
     let second = uuid::Uuid::now_v7().to_string();
     catalog
-        .set_current_snapshot(table_id, &first, &second, None)
+        .set_current_snapshot(table_id, &first, &second, None, None)
         .await
         .expect("another writer replaces the snapshot");
 

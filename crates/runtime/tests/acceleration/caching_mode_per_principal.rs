@@ -143,7 +143,7 @@ fn make_caching_dataset(base_url: &str, cayenne_path: &str) -> Dataset {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         refresh_mode: Some(RefreshMode::Caching),
         params: get_params(&Mode::File, Some(cayenne_path.to_string()), "cayenne"),
         ..Acceleration::default()

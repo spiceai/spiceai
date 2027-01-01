@@ -69,6 +69,8 @@ ALLOWED: dict[str, str] = {
     "DelayedNativeTableProvider": "test double",
     "CountingAccelerator": "test double",
     "GatedSource": "test double",
+    "PausedWrite": "test double",
+    "RefusesLike": "test double",
 }
 
 STRUCT = re.compile(r"(?:pub(?:\([^)]*\))? )?struct (\w+)\s*\{([^}]*)\}")

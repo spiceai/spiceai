@@ -9,6 +9,7 @@ version.workspace = true
 autotests = false
 
 [dependencies]
+tantivy.workspace = true
 blake3 = { workspace = true }
 object_store_occ = { path = "../object_store_occ" }
 prost.workspace = true
@@ -50,6 +51,7 @@ datafusion-pruning = { workspace = true }
 datafusion-table-providers = { workspace = true }
 futures = { workspace = true }
 hash-index = { path = "../hash-index" }
+ingest-wal = { path = "../ingest-wal" }
 key-index = { path = "../key-index" }
 range-rescale = { path = "../range-rescale" }
 im = "15.1"
@@ -77,12 +79,13 @@ write-retry = { workspace = true }
 url = { workspace = true }
 util = { path = "../util", features = ["datafusion"] }
 uuid = { workspace = true, features = ["v7"] }
+# The footer decoder must use the FlatBuffers version of Vortex's generated bindings.
 flatbuffers = { workspace = true }
 # `files` exposes `vortex::file::WriteStrategyBuilder` for the delta-encoding
 # write-strategy overrides (provider/delta_encoding.rs). The feature is already
 # enabled transitively by vortex-datafusion; naming it here keeps cayenne
 # building if that ever changes.
-vortex = { workspace = true, features = ["files"] }
+vortex = { workspace = true, features = ["files", "tokio"] }
 # `vortex-btrblocks` exposes the BtrBlocks compressor builder and the concrete
 # compression-scheme types (provider/delta_encoding.rs maps encoding levels to
 # scheme subsets). It is pulled transitively by vortex but with no features, so
@@ -128,6 +131,8 @@ result-correctness-duckdb = []
 result-correctness-chdb = ["dep:chdb-rust"]
 
 [dev-dependencies]
+# The `Scheme` estimate types, for a test scheme that counts encoding searches.
+vortex-compressor = { workspace = true }
 # Steps the model's transactions traces for the object-native catalog's replay.
 cayenne-metastore-model = { path = "../cayenne-metastore-model" }
 object_store_sim = { path = "../object_store_sim" }
@@ -606,3 +611,7 @@ path = "tests/isolated.rs"
 name = "result_correctness_vs_chdb_test"
 path = "tests/result_correctness_vs_chdb_test.rs"
 required-features = ["result-correctness-chdb"]
+
+[[bench]]
+name = "indexed_upsert"
+harness = false

@@ -1,17 +1,23 @@
 name: embeddings-filter-limit
-duration: 5s
+duration: 8s
 description: >
   A dataset with column embeddings sends the embedding model only the rows it
   keeps: a `refresh_sql` filter that Parquet applies only in part, a
   `refresh_sql` LIMIT, and an append refresh on a time column each filter or
   limit the rows before they are embedded, so no row the acceleration drops is
-  sent, and an append refresh that adds 10 rows sends 10.
+  sent, and an append refresh that adds 10 rows sends 10. Embeddings also have
+  bounded inputs: `POST /v1/embeddings` refuses a request with more than 2048
+  inputs with 400 before any model runs, and answers one with 2048. `embed()`
+  over a constant list returns one vector per text, and refuses a list of more
+  than 2048 texts before it embeds any. `embed()` over a column sends the
+  model at most 8192 texts per call.
 
 sources:
   lake: { kind: files }
   ref: { kind: postgres }
   # An OpenAI-compatible embeddings endpoint that writes each input it gets,
-  # after the request path, one per line, to /tmp/inputs.
+  # after the request path, one per line, to /tmp/inputs, and each request's
+  # path and number of inputs to /tmp/sizes.
   emb:
     kind: docker
     image: docker.io/library/python:3.12-slim
@@ -36,6 +42,8 @@ sources:
                 with open("/tmp/inputs", "a") as log:
                     for text in inputs:
                         log.write(f"{self.path} {text}\n")
+                with open("/tmp/sizes", "a") as sizes:
+                    sizes.write(f"{self.path} {len(inputs)}\n")
                 data = [
                     {"object": "embedding", "index": i, "embedding": [float(len(text)), 1.0]}
                     for i, text in enumerate(inputs)
@@ -65,6 +73,8 @@ spicepod:
     - { from: 'openai:filtered', name: emb_filtered, params: { endpoint: 'http://127.0.0.1:${sources.emb.port.8000}/${sources.emb.namespace}/filtered/v1', openai_api_key: test } }
     - { from: 'openai:limited', name: emb_limited, params: { endpoint: 'http://127.0.0.1:${sources.emb.port.8000}/${sources.emb.namespace}/limited/v1', openai_api_key: test } }
     - { from: 'openai:appended', name: emb_appended, params: { endpoint: 'http://127.0.0.1:${sources.emb.port.8000}/${sources.emb.namespace}/appended/v1', openai_api_key: test } }
+    # For the input limits: `/v1/embeddings` and `embed()`.
+    - { from: 'openai:text-embedding-3-small', name: emb_limits, params: { endpoint: 'http://127.0.0.1:${sources.emb.port.8000}/${sources.emb.namespace}/limits/v1', openai_api_key: test } }
   datasets:
     # The embedded column is the filtered one, so a dropped row sends `OPEN`.
     - from: 'file://${sources.lake.path}/tickets/'
@@ -95,6 +105,10 @@ spicepod:
       columns:
         - name: state
           embeddings: [{ from: emb_appended }]
+    # Not embedded at load: `embed()` embeds its column at query time.
+    - from: 'file://${sources.lake.path}/texts/'
+      name: texts
+      params: { file_format: parquet }
 
 steps:
   - generate:
@@ -120,6 +134,16 @@ steps:
           - { name: ts, timestamp: ['2024-01-01', '2024-12-31'] }
           - { name: state, choice: [OPEN, CLOSED] }
     mirror: ref
+  - generate:
+      lake:
+        table: texts
+        rows: 20000
+        seed: 3
+        files: 1
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: t, text: [3, 12] }
   - start: {}
 
   # Filtered: every kept row is embedded, and no dropped one.
@@ -163,3 +187,65 @@ steps:
     eventually: 30s
   - source-query: { emb: "grep -cE '^/${sources.emb.namespace}/appended/v1/embeddings (OPEN|CLOSED)$' /tmp/inputs || true" }
     expect: { rows: [['1010']] }
+
+  # --- Input limits --------------------------------------------------------------------------
+  # /tmp/sizes has one line per request `emb_limits` gets; the check it makes when it loads
+  # sends one input.
+
+  # The long input lists, built by SQL so that the script does not spell them out: 2049 and
+  # 2048 JSON strings, and 2049 SQL string literals, each `a`.
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: >-
+        SELECT repeat('"a",', 2048) || '"a"' AS json_2049,
+        repeat('"a",', 2047) || '"a"' AS json_2048,
+        repeat('''a'',', 2048) || '''a''' AS sql_2049
+    expect: { status: 200 }
+    capture: { json_2049: /0/json_2049, json_2048: /0/json_2048, sql_2049: /0/sql_2049 }
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "emb_limits", "input": ["ready"]}'
+    expect: { status: 200 }
+
+  # More than 2048 inputs: refused before the model runs. 2048: answered.
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model":"emb_limits","input":[${captured.json_2049}]}'
+    expect:
+      status: 400
+      body-contains: '`input` has 2049 items, and a request may embed at most 2048'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model":"emb_limits","input":[${captured.json_2048}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /data, length: 2048 }
+  # The load check, the one-input request above, and the 2048 inputs: no 2049.
+  - source-query: { emb: "grep '^/${sources.emb.namespace}/limits/v1/embeddings ' /tmp/sizes | cut -d' ' -f2" }
+    expect: { rows: [['1'], ['1'], ['2048']] }
+
+  # `embed()` over a constant list: one vector per text.
+  - query: SELECT array_length(embed(make_array('a', 'bb', 'ccc'), 'emb_limits')) AS n
+    expect: { rows: [['3']] }
+  # A constant list of more than 2048 texts is refused before any is embedded.
+  - query: SELECT embed(make_array(${captured.sql_2049}), 'emb_limits')
+    expect-error: 'the list has 2049 items, and one call may embed at most 2048'
+  - source-query: { emb: "grep '^/${sources.emb.namespace}/limits/v1/embeddings ' /tmp/sizes | cut -d' ' -f2" }
+    expect: { rows: [['1'], ['1'], ['2048'], ['3']] }
+
+  # `embed()` over a column: every row gets a vector, in calls of at most 8192 texts.
+  - query: SELECT count(embed(t, 'emb_limits')) AS n FROM texts
+    expect: { rows: [['20000']] }
+  - source-query: { emb: "grep '^/${sources.emb.namespace}/limits/v1/embeddings ' /tmp/sizes | awk '$2 > 8192' | wc -l | tr -d ' '" }
+    expect: { rows: [['0']] }
+  - source-query: { emb: "grep '^/${sources.emb.namespace}/limits/v1/embeddings ' /tmp/sizes | awk '{ n += $2 } END { print n }'" }
+    expect: { rows: [['22053']] }

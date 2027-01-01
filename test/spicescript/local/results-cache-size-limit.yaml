@@ -1,0 +1,141 @@
+name: results-cache-size-limit
+duration: 15s
+tags: [long]
+description: >
+  With `max_size: 64KiB`, the SQL results cache stores a small answer, never
+  stores one over the limit (it is a miss each time, whole and correct), and
+  evicts to stay within it: after thirty other answers of about 6 KB each the
+  first small one is a miss again, the newest is a hit, and the eviction
+  counter for size rose. Disabled (`enabled: false`) there is no cache status.
+
+variants:
+  enabled: {}
+  disabled: { spicepod: { runtime: { caching: { sql_results: { enabled: false } } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: results-cache-size-limit
+  runtime:
+    caching:
+      sql_results: { enabled: true, item_ttl: 10m, max_size: 64KiB }
+
+steps:
+  - start: {}
+  # A small answer is cached.
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 30) WHERE value > 0" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 30) WHERE value > 0" }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 30) WHERE value > 0" }
+    expect: { status: 200, lacks-headers: [results-cache-status] }
+    only: disabled
+  # One over the limit is never cached, and is whole.
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 3000) WHERE value > 0" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, json: [{ pointer: '', type: array, length: 3000 }] }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 3000) WHERE value > 0" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, json: [{ pointer: '', type: array, length: 3000 }] }
+    only: enabled
+  # Thirty answers of about 6 KB each.
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 1" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 2" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 3" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 4" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 5" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 6" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 7" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 8" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 9" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 10" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 11" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 12" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 13" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 14" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 15" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 16" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 17" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 18" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 19" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 20" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 21" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 22" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 23" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 24" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 25" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 26" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 27" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 28" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 29" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 30" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 150) WHERE value > 30" }
+    expect: { status: 200, headers: { results-cache-status: HIT } }
+    only: enabled
+  # The first small answer was evicted, and the counter says so.
+  - http: { method: POST, path: /v1/sql, body: "SELECT value AS id, md5(value::text) AS h FROM generate_series(1, 30) WHERE value > 0" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    only: enabled
+  - wait-metric: { name: results_cache_evictions, labels: { reason: size }, above: 0, timeout: 20s }
+    only: enabled

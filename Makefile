@@ -16,6 +16,11 @@ build-cli-dev:
 build-spiced:
 	make -C bin/spiced
 
+# A spiced that records its Tokio runtimes, in target/dial9. See docs/dev/profiling_with_dial9.md
+.PHONY: build-spiced-dial9
+build-spiced-dial9:
+	make -C bin/spiced dial9
+
 .PHONY: build-spiced-dev
 build-spiced-dev:
 	cargo build --locked -p spiced
@@ -163,11 +168,14 @@ endif
 # out: spiced's enrollment client does not trust the test's HTTPS mock, on Linux
 # or macOS, because nothing gives it the test's certificate authority.
 #
-# `llms`'s `anthropic_stream_errors` and `list_models_errors` modules are
+# `llms`'s `bedrock_nova_reasoning`, `anthropic_stream_errors`, and
+# `list_models_errors` modules are
 # selected for the same reason: each stands a local one-shot HTTP server up on an
 # ephemeral port and drives a provider adapter against it, so they exercise the
-# real client's error mapping with no credentials and no external service, as
-# do `model2vec_hf_cache`, `safetensors_hf_cache` and `gguf_hf_cache` against a local Hugging Face cache. They are modules
+# real client's error mapping with no credentials and no external service.
+# `embeddinggemma2`, `ggml` and `local_model_files` load local checkpoints.
+# `ggml`, `model2vec_hf_cache`, `safetensors_hf_cache` and `gguf_hf_cache`
+# use a local Hugging Face cache. They are modules
 # of `llms`'s `integration` binary; its `llms` module calls the live provider
 # APIs and needs a `.env`, so it stays in the nightly gate.
 #
@@ -244,11 +252,15 @@ print-rust-gate-features:
 # `accelerator-cayenne`'s `integration` binary opens Cayenne accelerations through
 # the accelerator registry on temp dirs: stored data files, partitioning, lookup
 # indexes, snapshot restore and source acknowledgement. It needs no service.
+# `ingest-wal`'s `integration` binary checks recovery against real files, including
+# missing and foreign segments. It needs no service.
 # `cloud-connect-crypto`'s `integration` binary holds the sealed-secret wire
 # contract's checks: the committed conformance vectors, the X-Wing draft's own
 # vectors, and the heap-residue probes that fail if a private key is freed
 # unwiped. Each runs in milliseconds and needs no service.
-NEXTEST_FILTER := kind(=lib) + kind(=proc-macro) + kind(=bin) + (package(=runtime) & binary(=rate_control)) + (package(=runtime) & binary(=cayenne_runtime_tuning)) + (package(=cayenne) & kind(=test)) + (package(=runtime-acceleration) & binary(=optional_snapshot_files)) + (package(=vortex-datafusion) & kind(=test)) + (package(=runtime-cloud-connect) & kind(=test)) + (package(=spice) & binary(=cli_integration)) + (package(=spice) & binary(=connect_service_cli)) + binary(=metrics) + (package(=testoperator) & (test(=commands::tests::benchmark_dispatches_validate_results_against_an_oracle) | test(=commands::tests::nextest_filter_selects_the_oracle_dispatch_guard_by_its_rustc_name))) + (package(=runtime-udfs-api) & binary(=json_semantics)) + (package(=connector-adbc) & binary(=adbc_cancellation)) + (binary_id(=llms::integration) & test(/^(anthropic_stream_errors|list_models_errors|model2vec_hf_cache|safetensors_hf_cache|gguf_hf_cache)::/)) + (binary_id(=llms-llamacpp::integration) & test(/^load_errors::/)) + binary_id(=llama-cpp::integration) + binary_id(=duckdb-oracle::integration) + (binary_id(=spiced::integration) - test(/^cloud_connect_bootstrap::/)) + (package(=runtime) & binary(=results_cache_growth)) + (package(=runtime-http) & binary(=chat_tool_use)) + (package(=runtime-datafusion) & binary(=is_distinct_from_precedence)) + binary_id(=accelerator-cayenne::integration) + (package(=data_components) & binary(=avro_decode_allocation)) + binary_id(=cloud-connect-crypto::integration)
+# `named_options_are_never_confused` plans and runs the SQL decision functions with named
+# arguments against a mock model, so it needs no service.
+NEXTEST_FILTER := kind(=lib) + kind(=proc-macro) + kind(=bin) + (package(=runtime) & binary(=rate_control)) + (package(=runtime) & binary(=cayenne_runtime_tuning)) + (package(=cayenne) & kind(=test)) + (package(=ingest-wal) & kind(=test)) + (package(=runtime-acceleration) & binary(=optional_snapshot_files)) + (package(=vortex-datafusion) & kind(=test)) + (package(=runtime-cloud-connect) & kind(=test)) + (package(=spice) & binary(=cli_integration)) + (package(=spice) & binary(=connect_service_cli)) + binary(=metrics) + (package(=testoperator) & (test(=commands::tests::benchmark_dispatches_validate_results_against_an_oracle) | test(=commands::tests::nextest_filter_selects_the_oracle_dispatch_guard_by_its_rustc_name))) + (package(=runtime-udfs-api) & binary(=json_semantics)) + (package(=connector-adbc) & binary(=adbc_cancellation)) + (binary_id(=llms::integration) & test(/^(bedrock_nova_reasoning|anthropic_stream_errors|list_models_errors|embeddinggemma2|model2vec_hf_cache|safetensors_hf_cache|ggml|gguf_hf_cache|local_model_files)::/)) + (binary_id(=llms-llamacpp::integration) & test(/^(ggml|load_errors)::/)) + binary_id(=llama-cpp::integration) + binary_id(=duckdb-oracle::integration) + (binary_id(=spiced::integration) - test(/^cloud_connect_bootstrap::/)) + (package(=runtime) & binary(=results_cache_growth)) + (package(=runtime-http) & binary(=chat_tool_use)) + (package(=runtime-datafusion) & (binary(=is_distinct_from_precedence) | binary(=quoted_identifier_escaping) | binary(=string_literal_escaping) | binary(=unary_minus_spacing))) + binary_id(=accelerator-cayenne::integration) + (package(=data_components) & binary(=avro_decode_allocation)) + binary_id(=cloud-connect-crypto::integration) + (package(=runtime-decide) & binary(=decisions) & test(=named_options_are_never_confused))
 # Tests that run after merge, in `trunk_tests.yml` (`make nextest-post-merge`),
 # and not in the gate that sign-off and the merge queue run. Each is slow, and
 # none has caught a defect in the gate:

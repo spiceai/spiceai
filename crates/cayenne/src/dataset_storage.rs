@@ -39,8 +39,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use object_store::{
@@ -55,9 +55,10 @@ use crate::CAYENNE_DOCS_URL as CAYENNE_DOCS;
 pub const DATASET_STORE_SCHEME: &str = "cayenne";
 
 const STORE_NAME: &str = "cayenne";
+const FILE_CHANGED: &str = "it changed after Spice wrote it";
 
-/// Deletes are passed to the inner store in batches of at most this many paths.
-pub(crate) const DELETE_BATCH: usize = 1_000;
+/// Keys per `DeleteObjects` request: small enough that a slow S3-compatible store answers within the client timeout.
+pub const DELETE_BATCH: usize = 250;
 
 /// Which of a dataset's files a [`DataFileError`] is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,8 +136,13 @@ pub fn unreadable_file_message(
     location: &str,
     cause: &str,
 ) -> String {
+    let recovery = if cause == FILE_CHANGED {
+        "Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check."
+    } else {
+        "To reload the dataset from its source, start it once with `acceleration.mode: file_create`."
+    };
     format!(
-        "Failed to query dataset '{dataset}' (cayenne): {} '{object}' in '{location}' is unreadable ({cause}), so {}. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: {CAYENNE_DOCS}",
+        "Failed to query dataset '{dataset}' (cayenne): {} '{object}' in '{location}' is unreadable ({cause}), so {}. {recovery} See: {CAYENNE_DOCS}",
         kind.noun(),
         kind.consequence(),
     )
@@ -216,6 +222,14 @@ pub fn query_outlived_files_message(dataset: &str, retention: std::time::Duratio
     )
 }
 
+/// The message of [`QueryReadError::SnapshotNotKept`].
+#[must_use]
+pub fn snapshot_not_kept_message(dataset: &str) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): this instance's view of the dataset names data its storage no longer keeps, so the query stopped rather than return incomplete results. Rerun the query; if it fails again, restart this instance to reload the dataset."
+    )
+}
+
 /// Why a query of a dataset in the object-native location stopped before it
 /// read the dataset's state or files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +252,14 @@ pub enum QueryReadError {
         /// How long files stay in storage after a commit removes them.
         retention: std::time::Duration,
     },
+    /// The scan was to read a snapshot the dataset's state no longer keeps
+    /// (see [`snapshot_not_kept_message`]).
+    SnapshotNotKept {
+        /// The dataset queried.
+        dataset: String,
+        /// The snapshot the scan was to read.
+        snapshot_id: String,
+    },
 }
 
 impl Display for QueryReadError {
@@ -250,6 +272,9 @@ impl Display for QueryReadError {
             } => f.write_str(&location_unreachable_message(dataset, location, cause)),
             Self::OutlivedFiles { dataset, retention } => {
                 f.write_str(&query_outlived_files_message(dataset, *retention))
+            }
+            Self::SnapshotNotKept { dataset, .. } => {
+                f.write_str(&snapshot_not_kept_message(dataset))
             }
         }
     }
@@ -352,7 +377,7 @@ impl DatasetStorage {
         let removals = removals_at(format!("{recorded_authority}/{prefix}"));
         let scoped: Arc<dyn ObjectStore> = Arc::new(DatasetScopedStore {
             inner: store,
-            prefix: prefix.clone(),
+            prefix: Arc::from(prefix.as_ref()),
             authority: recorded_authority.clone(),
             dataset: Arc::clone(&dataset),
             table_path: Arc::clone(&table_path),
@@ -430,7 +455,7 @@ impl DatasetStorage {
         DataFileError::Missing {
             dataset: self.dataset.to_string(),
             kind,
-            object: relative_object(&self.prefix, location),
+            object: relative_object(self.prefix.as_ref(), location.as_ref()),
             location: self.table_path.to_string(),
         }
     }
@@ -471,6 +496,22 @@ impl DatasetStorage {
         self.local_root.is_some()
     }
 
+    /// The dataset's folder on this host, for a dataset in an object-native
+    /// location that is a local directory: the directory its data path and
+    /// its log are in. `None` for a location in a bucket or in memory, and
+    /// for a data path outside the location.
+    #[must_use]
+    pub fn local_dataset_folder(&self) -> Option<std::path::PathBuf> {
+        if !self.in_location {
+            return None;
+        }
+        let recorded = url::Url::parse(&self.table_path).ok()?;
+        if recorded.scheme() != "file" {
+            return None;
+        }
+        Some(recorded.to_file_path().ok()?.parent()?.to_path_buf())
+    }
+
     /// The URL the store is registered under: `cayenne://<id>/`.
     #[must_use]
     pub fn url(&self) -> &url::Url {
@@ -483,7 +524,13 @@ impl DatasetStorage {
     /// datasets outside the location (S3 Express).
     #[must_use]
     pub(crate) fn uploads_small_files_in_one_put(&self) -> bool {
-        self.in_location && !self.recorded_authority.starts_with("file:")
+        self.in_location && self.is_remote()
+    }
+
+    /// Whether the dataset's files are read over a network.
+    #[must_use]
+    pub(crate) fn is_remote(&self) -> bool {
+        !self.recorded_authority.starts_with("file:")
     }
 
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`): which
@@ -567,9 +614,7 @@ pub fn url_of_object_key(root: &url::Url, key: &Path) -> Option<url::Url> {
 
 /// `location` relative to the dataset's `prefix`, as a user finds it under the
 /// dataset's data path.
-fn relative_object(prefix: &Path, location: &Path) -> String {
-    let location = location.as_ref();
-    let prefix = prefix.as_ref();
+fn relative_object(prefix: &str, location: &str) -> String {
     if prefix.is_empty() {
         return location.to_string();
     }
@@ -594,10 +639,9 @@ pub(crate) struct BatchedDelete {
     pub first_error: Option<ObjectStoreError>,
 }
 
-/// Delete `paths` through `store`'s `delete_stream`, which an S3 store sends as
-/// `DeleteObjects` requests of up to [`DELETE_BATCH`] keys each, instead of one
-/// request per object. Every path is attempted; a failure of one does not stop
-/// the others.
+/// Delete `paths` through `store`'s `delete_stream`. The dataset store sends at
+/// most [`DELETE_BATCH`] keys per request. Other stores set their own limits.
+/// Every path is attempted even if one fails.
 pub(crate) async fn delete_in_batches(
     store: &Arc<dyn ObjectStore>,
     paths: Vec<Path>,
@@ -902,18 +946,47 @@ impl MultipartUpload for CreateOnlyUpload {
 }
 
 /// Whether an instance that does not write the dataset may create the object
-/// at `location`: a data file outside a staging directory, which a writer's
+/// at `location`: a data file outside a staging directory, or a full-text run
+/// over such files (`_fts_index/<index key>/<hash>.fts`), which a writer's
 /// commit can name. Nothing else, a deletion vector included, is written
 /// except by the writer.
 fn creatable_without_writing(location: &Path) -> bool {
     DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data)
+        || is_full_text_run(location.as_ref())
+}
+
+fn is_full_text_run(location: &str) -> bool {
+    let mut segments = location.rsplit('/');
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(name), Some(index_key), Some(dir)) => {
+            dir == "_fts_index"
+                && crate::full_text_index::owns_index_key(index_key)
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "fts")
+        }
+        _ => false,
+    }
+}
+
+/// A write refused by the storage of a dataset in a replicated copy.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display("Dataset '{dataset}' cannot write files to this read replica."))]
+pub struct ReadReplicaWriteError {
+    dataset: Arc<str>,
 }
 
 /// The refusal of a data write on an instance that does not write `dataset`.
 fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: STORE_NAME,
-        source: writes.refusal_during_write(dataset).into(),
+        source: if writes.is_read_only() {
+            Box::new(ReadReplicaWriteError {
+                dataset: Arc::from(dataset),
+            })
+        } else {
+            writes.refusal_during_write(dataset).into()
+        },
     }
 }
 
@@ -998,18 +1071,16 @@ pub(crate) fn note_unscoped_removal() -> DataRemoval {
 #[derive(Debug)]
 struct DatasetScopedStore {
     inner: Arc<dyn ObjectStore>,
-    prefix: Path,
+    prefix: Arc<str>,
     /// `scheme://host` of the recorded table path, for error messages.
     authority: String,
     /// The dataset's name and recorded data path, for the error that names a
     /// committed file the store cannot serve.
     dataset: Arc<str>,
     table_path: Arc<str>,
-    /// Closed while another instance writes the dataset: then this store
-    /// replaces, copies, renames and deletes nothing, and creates only new
-    /// data files ([`creatable_without_writing`]), each with a PUT that fails
-    /// if the object exists, for the writer to commit. A request already sent
-    /// when it closes is not recalled.
+    /// A same-location standby can create new data files only, with PUTs
+    /// that fail if the object exists. A replicated copy refuses all writes.
+    /// A request already sent when a writer's gate closes is not recalled.
     writes: crate::catalog::DataWriteGate,
     /// The multipart uploads begun through this store and not finished.
     open_uploads: Arc<OpenUploads>,
@@ -1018,14 +1089,17 @@ struct DatasetScopedStore {
 }
 
 impl DatasetScopedStore {
-    /// The options a PUT of `location` goes with: `opts` while this instance
-    /// writes the dataset; otherwise `opts` made create-only, for a new data
-    /// file only ([`creatable_without_writing`]).
+    /// The writer uses `opts`. A same-location standby can use create-only
+    /// options for a new data file ([`creatable_without_writing`]). A copy
+    /// refuses every PUT.
     fn put_options(
         &self,
         location: &Path,
         opts: PutOptions,
     ) -> Result<PutOptions, ObjectStoreError> {
+        if self.writes.is_read_only() {
+            return Err(replica_write(&self.writes, &self.dataset));
+        }
         if self.writes.allows() {
             return Ok(opts);
         }
@@ -1049,10 +1123,23 @@ impl DatasetScopedStore {
         }
     }
 
+    fn changed(object: String, dataset: &str, location: &str) -> ObjectStoreError {
+        ObjectStoreError::Generic {
+            store: STORE_NAME,
+            source: Box::new(DataFileError::Unreadable {
+                dataset: dataset.to_owned(),
+                kind: DataFileKind::Data,
+                object,
+                location: location.to_owned(),
+                cause: FILE_CHANGED.to_owned(),
+            }),
+        }
+    }
+
     /// A failed read of `location` as the dataset sees it: a committed file that is
     /// not in the store keeps its `NotFound` kind, so callers that probe for a file
     /// still recognize it, and carries [`DataFileError::Missing`] as its source; a
-    /// committed file shorter than the read needs is [`DataFileError::Unreadable`].
+    /// changed or truncated data file is [`DataFileError::Unreadable`].
     /// Anything else, including every other file, is returned as it was.
     async fn read_failed(
         &self,
@@ -1063,7 +1150,7 @@ impl DatasetScopedStore {
         let Some(kind) = DataFileKind::of(location.as_ref()) else {
             return error;
         };
-        let object = relative_object(&self.prefix, location);
+        let object = relative_object(self.prefix.as_ref(), location.as_ref());
         match error {
             ObjectStoreError::NotFound { path, .. } => ObjectStoreError::NotFound {
                 path,
@@ -1074,6 +1161,9 @@ impl DatasetScopedStore {
                     location: self.table_path.to_string(),
                 }),
             },
+            ObjectStoreError::Precondition { .. } if kind == DataFileKind::Data => {
+                Self::changed(object, &self.dataset, &self.table_path)
+            }
             error => {
                 // A read past the end of the object: it is shorter than the file
                 // its commit recorded, so no retry can read it.
@@ -1097,7 +1187,7 @@ impl DatasetScopedStore {
             source: Box::new(DataFileError::Unreadable {
                 dataset: self.dataset.to_string(),
                 kind,
-                object: relative_object(&self.prefix, location),
+                object: relative_object(self.prefix.as_ref(), location.as_ref()),
                 location: self.table_path.to_string(),
                 cause: format!(
                     "it has {size} bytes, fewer than the {needed} the read needs, so it was truncated"
@@ -1158,7 +1248,7 @@ impl ObjectStore for DatasetScopedStore {
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
         self.check(location)?;
-        if !self.writes.allows() {
+        if self.writes.is_read_only() || !self.writes.allows() {
             let PutMultipartOptions {
                 tags,
                 attributes,
@@ -1204,7 +1294,9 @@ impl ObjectStore for DatasetScopedStore {
             Some(object_store::GetRange::Offset(start)) => Some(start.saturating_add(1)),
             _ => None,
         };
-        let result = match self.inner.get_opts(location, options).await {
+        let pinned = options.if_match.is_some()
+            && DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data);
+        let mut result = match self.inner.get_opts(location, options).await {
             Ok(result) => result,
             Err(error) => return Err(self.read_failed(location, needed_until, error).await),
         };
@@ -1214,6 +1306,23 @@ impl ObjectStore for DatasetScopedStore {
             && DataFileKind::of(location.as_ref()).is_some()
         {
             return Err(self.truncated(location, result.meta.size, needed));
+        }
+        // The warm tier can issue another conditional GET after yielding the first chunk.
+        if pinned && let object_store::GetResultPayload::Stream(stream) = result.payload {
+            let dataset = Arc::clone(&self.dataset);
+            let table = Arc::clone(&self.table_path);
+            let prefix = Arc::clone(&self.prefix);
+            result.payload = object_store::GetResultPayload::Stream(
+                stream
+                    .map_err(move |error| match error {
+                        ObjectStoreError::Precondition { path, .. } => {
+                            let object = relative_object(&prefix, &path);
+                            Self::changed(object, &dataset, &table)
+                        }
+                        other => other,
+                    })
+                    .boxed(),
+            );
         }
         Ok(result)
     }
@@ -1257,7 +1366,7 @@ impl ObjectStore for DatasetScopedStore {
         &self,
         locations: BoxStream<'static, Result<Path, ObjectStoreError>>,
     ) -> BoxStream<'static, Result<Path, ObjectStoreError>> {
-        let prefix = self.prefix.clone();
+        let prefix = Arc::clone(&self.prefix);
         let authority = self.authority.clone();
         let inner = Arc::clone(&self.inner);
         let writes = self.writes.clone();
@@ -1368,6 +1477,25 @@ mod tests {
     use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
 
+    #[test]
+    fn a_standby_creates_data_files_and_full_text_runs_only() {
+        let hash = "ab".repeat(32);
+        for (location, creatable) in [
+            ("d/data/t/a.vortex".to_string(), true),
+            (format!("d/data/t/_fts_index/fts-v1-k/{hash}.fts"), true),
+            (format!("d/data/t/_fts_index/other/{hash}.fts"), false),
+            (format!("d/data/t/{hash}.fts"), false),
+            ("d/data/t/_fts_index/fts-v1-k/a.arrow".to_string(), false),
+            ("d/data/t/deletions/a.arrow".to_string(), false),
+        ] {
+            assert_eq!(
+                creatable_without_writing(&Path::from(location.as_str())),
+                creatable,
+                "{location}"
+            );
+        }
+    }
+
     fn storage(table_path: &str, store: &Arc<dyn ObjectStore>) -> DatasetStorage {
         DatasetStorage::new(
             "orders",
@@ -1419,6 +1547,16 @@ mod tests {
             "Failed to query dataset 'orders' (cayenne): data file 't/s/a.vortex' in 's3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data' is unreadable (it has 10 bytes, fewer than the 20 the read needs, so it was truncated), so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
         assert_eq!(
+            unreadable_file_message(
+                "orders",
+                DataFileKind::Data,
+                "t/s/a.vortex",
+                location,
+                FILE_CHANGED
+            ),
+            "Failed to query dataset 'orders' (cayenne): data file 't/s/a.vortex' in 's3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data' is unreadable (it changed after Spice wrote it), so the query fails rather than return partial results. Reload with `acceleration.mode: file_create`. A reload loses rows held only in the acceleration. If you restored in place and verified the files, use `cayenne_integrity_checksums: false` to skip this check. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        assert_eq!(
             missing_file_message(
                 "orders",
                 DataFileKind::Deletion,
@@ -1463,6 +1601,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_changed_between_warm_tier_chunks_keeps_the_recovery_message() {
+        let dir = tempfile::tempdir().expect("cache directory");
+        let cache = object_store_cache::NodeCache::open(object_store_cache::NodeCacheConfig {
+            volume: Arc::new(object_store_cache::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..object_store_cache::NodeCacheConfig::new(dir.path(), 64 << 20)
+        })
+        .await
+        .expect("open the cache");
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cached = cache.wrap("s3://bucket/", Arc::clone(&inner), Arc::new(|_| true));
+        let storage = storage("s3://bucket/p/a", &cached);
+        let file = Path::from("p/a/t/s/x.vortex");
+        let size = 9 << 20;
+        let tag = inner
+            .put(&file, vec![1; size].into())
+            .await
+            .expect("write")
+            .e_tag
+            .expect("ETag");
+        // The first chunk has landed. The stream requests the rest when polled.
+        let result = storage
+            .store()
+            .get_opts(&file, GetOptions::new().with_if_match(Some(tag)))
+            .await
+            .expect("first chunk");
+        inner
+            .put(&file, vec![2; size].into())
+            .await
+            .expect("replace");
+        let error = result.bytes().await.expect_err("second chunk must fail");
+        let ObjectStoreError::Generic { source, .. } = error else {
+            panic!("expected an unreadable data file, got {error}");
+        };
+        assert_eq!(
+            source.to_string(),
+            unreadable_file_message(
+                "orders",
+                DataFileKind::Data,
+                "t/s/x.vortex",
+                "s3://bucket/p/a",
+                FILE_CHANGED,
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn a_missing_committed_file_keeps_not_found_and_names_itself() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let storage = storage("s3://bucket/p/a", &inner);
@@ -1491,6 +1678,61 @@ mod tests {
         assert!(
             !staged.to_string().contains("Failed to query dataset"),
             "a staging file keeps the store's own error: {staged}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::read_replica(true)]
+    #[tokio::test]
+    async fn a_vortex_scan_reports_the_missing_file_message(#[case] read_replica: bool) {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::collect;
+        use datafusion_datasource::file_groups::FileGroup;
+        use vortex::VortexSessionDefault;
+
+        let writes = if read_replica {
+            crate::catalog::DataWriteGate::closed().with_read_only(true)
+        } else {
+            crate::catalog::DataWriteGate::open()
+        };
+        let storage = DatasetStorage::new(
+            "append_rows",
+            "s3://shared/copy",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            Arc::new(InMemory::new()),
+            writes,
+        )
+        .expect("dataset storage");
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(storage.url(), Arc::clone(storage.store()));
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("OrderId", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let source = Arc::new(vortex_datafusion::VortexSource::new(
+            schema.into(),
+            vortex::session::VortexSession::default(),
+        ));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse(storage.url().as_str()).expect("store URL"),
+            source,
+        )
+        .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+            "copy/t/s/missing.vortex".to_string(),
+            100,
+        )]))
+        .build();
+        let error = collect(DataSourceExec::from_data_source(config), ctx.task_ctx())
+            .await
+            .expect_err("the file named by the scan is missing");
+
+        assert_eq!(
+            error.strip_backtrace(),
+            "Execution error: Failed to open Vortex file Object at location copy/t/s/missing.vortex not found: Failed to query dataset 'append_rows' (cayenne): data file 't/s/missing.vortex' is missing from 's3://shared/copy', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         );
     }
 

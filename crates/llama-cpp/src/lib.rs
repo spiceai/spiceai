@@ -39,6 +39,8 @@ mod mtp;
 pub mod rpc;
 mod sampler;
 mod special;
+#[doc(hidden)]
+pub mod testing;
 
 use std::sync::OnceLock;
 

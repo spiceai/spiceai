@@ -86,6 +86,15 @@ pub(super) struct StateSlot {
     /// is recorded and before its lease is returned.
     #[cfg(test)]
     pub(super) in_commit_return: Mutex<Option<SlotHook>>,
+    /// Awaited by a group commit's task right after it returned the state, so
+    /// a test can hold the task there while another commit starts.
+    #[cfg(test)]
+    pub(super) after_commit_return: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    /// Awaited by [`super::Domain::snapshot_listing`] after it read a
+    /// snapshot's files from a state, before it stamps them, so a test can
+    /// land a commit there.
+    #[cfg(test)]
+    pub(super) after_listing_read: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 #[cfg(test)]
 pub(super) type SlotHook = Box<dyn FnOnce(&StateSlot) + Send>;
@@ -107,7 +116,9 @@ impl StateSlot {
     /// and waits until the commit in flight returns it.
     pub(super) async fn take(self: &Arc<Self>) -> StateLease<'_> {
         let buffers_only = !self.immediate && crate::catalog::commits_deferred();
-        self.take_as(false, buffers_only).await
+        let mut lease = self.take_as(false, buffers_only).await;
+        lease.enter_held_view().await;
+        lease
     }
 
     /// The state for the transaction holding the reservation, which commits.
@@ -130,7 +141,8 @@ impl StateSlot {
     /// Mark the head writer lent to a commit in flight until the returned
     /// guard drops, even by a panic or a cancelled task: a writer whose
     /// lending never ended would keep every caller but the group flush
-    /// waiting for good.
+    /// waiting for good. The commit drops it while it holds the state again:
+    /// the flag does not tell one commit's lending from the next one's.
     pub(super) fn lend(self: &Arc<Self>) -> Lending {
         self.begin_lending();
         Lending(Arc::clone(self))
@@ -269,7 +281,7 @@ impl StateSlot {
             self.published_buffered
                 .store(Some(Arc::clone(&inner.reader)));
         }
-        if matches!(inner.head, Head::Replica(_)) {
+        if matches!(inner.head, Head::Replica(_) | Head::ReplicatedCopy) {
             self.replica
                 .store(true, std::sync::atomic::Ordering::Release);
             #[cfg(test)]
@@ -361,6 +373,7 @@ impl Drop for StateLease<'_> {
         // A commit that did not finish, including one whose caller was cancelled,
         // leaves the log stopped; a background task brings it back.
         if let Some(inner) = self.inner.as_mut() {
+            inner.leave_held_view();
             self.slot.publish(inner);
             if inner.needs_recovery()
                 && let Ok(runtime) = tokio::runtime::Handle::try_current()
@@ -462,6 +475,9 @@ mod tests {
             between_role_and_state: Mutex::new(None),
             after_writer_gate_open: Mutex::new(None),
             in_commit_return: Mutex::new(None),
+            after_commit_return: Mutex::new(None),
+            #[cfg(test)]
+            after_listing_read: Mutex::new(None),
         };
         let published = Arc::clone(&resolved);
         *slot.before_load.lock() = Some(Box::new(move |slot: &StateSlot| {

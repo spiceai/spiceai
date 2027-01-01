@@ -33,7 +33,13 @@ limitations under the License.
 //! failed: a publication that runs on in a task of its own, so that a
 //! cancelled caller cannot stop it halfway, holds a permit of its own until
 //! it ends, and the commit of changes a deferred scope buffered runs under
-//! the permit of the write that buffered them. Before it reads any of the
+//! the permit of the write that buffered them. A staged batch is admitted
+//! when it is sent for its commit, before it is checked or queued, and the
+//! round that commits it holds its permit until the batch is answered
+//! ([`super::table::CayenneTableProvider::commit_staged_files`]): its
+//! commit reaches the shared catalog itself, past this instance's
+//! [`FencedCatalog`], so the permit is what makes a replacement wait for it
+//! or refuse it. Before it reads any of the
 //! table's state, a replacement closes the admission of every instance opened
 //! over the same pins before it and waits until each has no admitted write
 //! left ([`HandOver::take_over`]), then waits for the catalog to finish any
@@ -65,10 +71,17 @@ limitations under the License.
 //! after the replacement loaded the table's state either. A commit of changes
 //! a deferred scope buffered is not refused: the shared catalog applied them
 //! to the state the replacement loaded when it buffered them.
+//!
+//! A query or another dataset can still hold a replaced instance. In an
+//! object-native location it then follows the dataset head as a replica does
+//! ([`WriteAdmission::is_replaced`]), so it serves what the replacement commits.
+//! Until the replacement has opened or changes the dataset, the replaced
+//! instance answers from the state it loaded, which is still the committed one:
+//! if the open fails because the store does, its queries need not.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -99,10 +112,20 @@ pub(crate) struct WriteAdmission {
     /// replaced instance starts no more maintenance.
     maintenance_closed: Arc<AtomicBool>,
     maintenance_close: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Set once a take-over has waited for this instance's writes to end and its
+    /// replacement has opened or is about to change the table, and never cleared:
+    /// only a replacement changes the table from then on.
+    replaced: tokio::sync::watch::Sender<bool>,
+    /// The instances this one takes over from, until they are marked
+    /// [`Self::replaced`].
+    predecessors: ParkingMutex<Vec<Weak<WriteAdmission>>>,
     /// Test-only: told when [`Self::drained`] waits for a write still running
     /// ([`HandOver::on_wait_for_writes`]).
     #[cfg(test)]
     on_wait: ParkingMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Test-only: the snapshot whose manifest [`FencedCatalog`] fails to read.
+    #[cfg(test)]
+    pub(crate) test_unreadable_snapshot: ParkingMutex<Option<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -114,6 +137,8 @@ struct AdmissionState {
     writes: usize,
     /// Catalog changes [`FencedCatalog`] let through that have not returned.
     changes: usize,
+    /// Moves when a write that is not nested in another begins or ends.
+    turnover: u64,
 }
 
 impl AdmissionState {
@@ -132,8 +157,12 @@ impl WriteAdmission {
             idle: tokio::sync::Notify::new(),
             maintenance_closed,
             maintenance_close,
+            replaced: tokio::sync::watch::channel(false).0,
+            predecessors: ParkingMutex::default(),
             #[cfg(test)]
             on_wait: ParkingMutex::new(None),
+            #[cfg(test)]
+            test_unreadable_snapshot: ParkingMutex::new(None),
         })
     }
 
@@ -159,8 +188,12 @@ impl WriteAdmission {
             });
         }
         state.writes += 1;
+        state.turnover += u64::from(!nested);
+        drop(state);
+        self.mark_replaced();
         Ok(WritePermit {
             admission: Arc::clone(self),
+            nested,
         })
     }
 
@@ -169,6 +202,14 @@ impl WriteAdmission {
     /// while a write it admitted still runs, which the take-over waits for.
     /// Once a closed admission has no write left, it lets no change through.
     fn enter_change(self: &Arc<Self>) -> Option<ChangeGuard> {
+        let change = self.enter_change_that_keeps_rows()?;
+        self.mark_replaced();
+        Some(change)
+    }
+
+    /// [`Self::enter_change`], for a change that leaves the rows of the table as
+    /// they are, so an instance this one takes over from may still serve them.
+    fn enter_change_that_keeps_rows(self: &Arc<Self>) -> Option<ChangeGuard> {
         let mut state = self.state.lock();
         if state.closed && state.writes == 0 {
             return None;
@@ -179,9 +220,10 @@ impl WriteAdmission {
         })
     }
 
-    fn end_write(&self) {
+    fn end_write(&self, nested: bool) {
         let mut state = self.state.lock();
         state.writes -= 1;
+        state.turnover += u64::from(!nested);
         if state.closed && state.drained() {
             self.idle.notify_waiters();
         }
@@ -200,9 +242,44 @@ impl WriteAdmission {
         self.state.lock().writes
     }
 
+    /// Unchanged for as long as no write, other than one nested in a running
+    /// one, begins or ends.
+    pub(crate) fn turnover(&self) -> u64 {
+        self.state.lock().turnover
+    }
+
     /// Whether a replacement has taken the table over from this instance.
     pub(crate) fn is_closed(&self) -> bool {
         self.state.lock().closed
+    }
+
+    /// Whether every write of this instance has ended, so that it never writes
+    /// the table again, and its replacement has opened or may have changed it.
+    pub(crate) fn is_replaced(&self) -> bool {
+        *self.replaced.borrow()
+    }
+
+    /// Mark the instances this one takes over from as replaced. Called before
+    /// this instance changes anything, and once it has opened.
+    pub(crate) fn mark_replaced(&self) {
+        // Held until each is marked, so a change beside this one waits for that.
+        let mut predecessors = self.predecessors.lock();
+        for admission in predecessors.drain(..) {
+            if let Some(admission) = admission.upgrade() {
+                admission.replaced.send_replace(true);
+            }
+        }
+    }
+
+    /// How many wait in [`Self::watch_replaced`].
+    #[cfg(test)]
+    pub(crate) fn replaced_watchers(&self) -> usize {
+        self.replaced.receiver_count()
+    }
+
+    /// Told when [`Self::is_replaced`] becomes true.
+    pub(crate) fn watch_replaced(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.replaced.subscribe()
     }
 
     /// Refuse every write from now on. Returns whether this call closed it,
@@ -250,6 +327,8 @@ impl WriteAdmission {
 #[must_use = "a write is admitted only while its permit is held"]
 pub struct WritePermit {
     admission: Arc<WriteAdmission>,
+    /// Whether it was admitted within another write of the same admission.
+    nested: bool,
 }
 
 tokio::task_local! {
@@ -286,7 +365,7 @@ impl WritePermit {
 
 impl Drop for WritePermit {
     fn drop(&mut self) {
-        self.admission.end_write();
+        self.admission.end_write(self.nested);
     }
 }
 
@@ -359,6 +438,8 @@ impl HandOver {
 #[must_use = "the next open over the same pins waits only while this is held"]
 pub(crate) struct Opening {
     _turn: tokio::sync::OwnedMutexGuard<()>,
+    /// The admission of the instance that opens.
+    next: Arc<WriteAdmission>,
     /// Whether the take-over stopped any instance opened over the pins
     /// before this one.
     replaced: bool,
@@ -369,6 +450,11 @@ impl Opening {
     /// this one, whose changes the open lets settle before it reads the table.
     pub(crate) fn replaced_any(&self) -> bool {
         self.replaced
+    }
+
+    /// The open succeeded: the instances it took over from follow it from now on.
+    pub(crate) fn completed(self) {
+        self.next.mark_replaced();
     }
 }
 
@@ -411,11 +497,21 @@ impl HandOver {
         for admission in &replaced {
             admission.close_maintenance();
         }
+        {
+            // One whose open failed leaves those it took over from to `next`.
+            let mut predecessors = next.predecessors.lock();
+            for admission in &replaced {
+                predecessors.append(&mut admission.predecessors.lock());
+                predecessors.push(Arc::downgrade(admission));
+            }
+            predecessors.retain(|admission| admission.strong_count() > 0);
+        }
         self.admissions
             .lock()
             .retain(|admission| !replaced.iter().any(|done| Arc::ptr_eq(done, admission)));
         Opening {
             _turn: turn,
+            next: Arc::clone(next),
             replaced: !replaced.is_empty(),
         }
     }
@@ -488,6 +584,7 @@ impl FencedCatalog {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl MetadataCatalog for FencedCatalog {
     fn as_any(&self) -> &dyn std::any::Any {
         self.inner.as_any()
@@ -519,8 +616,34 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.commit_pending_for(table_id).await
     }
 
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        self.inner
+            .commit_pending_for_joining(table_id, join_for)
+            .await
+    }
+
     async fn settle_changes(&self) -> CatalogResult<()> {
         self.inner.settle_changes().await
+    }
+
+    async fn table_change_revision(&self, table_id: &str) -> Option<u64> {
+        self.inner.table_change_revision(table_id).await
+    }
+
+    // A held change has not been applied anywhere, so unlike a flush it is
+    // fenced: refused after a take-over, nothing of it reaches the log.
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        base: u64,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool> {
+        let _change = self.admit_change()?;
+        self.inner.commit_held(table_id, base, actions).await
     }
 
     fn commits_source_positions(&self) -> bool {
@@ -571,8 +694,17 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.list_table_names().await
     }
 
+    // For a table the catalog holds, which a reload creates again, this stores at
+    // most its settings, a wider schema and its definition. The caller marks the
+    // instances it takes over from when the catalog holds none
+    // ([`WriteAdmission::mark_replaced`]).
     async fn create_table(&self, options: CreateTableOptions) -> CatalogResult<String> {
-        let _change = self.admit_change()?;
+        let _change = self
+            .admission
+            .enter_change_that_keeps_rows()
+            .ok_or_else(|| CatalogError::TableReloaded {
+                table_name: self.table_name.to_string(),
+            })?;
         self.inner.create_table(options).await
     }
 
@@ -602,10 +734,17 @@ impl MetadataCatalog for FencedCatalog {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
-            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id, read_files)
+            .set_current_snapshot(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                read_files,
+                manifest,
+            )
             .await
     }
 
@@ -683,6 +822,18 @@ impl MetadataCatalog for FencedCatalog {
         let _change = self.admit_change()?;
         self.inner
             .remove_delete_files(table_id, delete_file_ids)
+            .await
+    }
+
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        let _change = self.admit_change()?;
+        self.inner
+            .replace_key_delete_files(table_id, replaced_ids, replacement)
             .await
     }
 
@@ -821,14 +972,30 @@ impl MetadataCatalog for FencedCatalog {
             .await
     }
 
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        let _change = self.admit_change()?;
+        self.inner
+            .commit_replace_files(table_id, snapshot_id, inputs, applied_deletes, outputs)
+            .await
+    }
+
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<crate::catalog::StatisticsCommit<'_>>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
@@ -836,9 +1003,11 @@ impl MetadataCatalog for FencedCatalog {
                 table_id,
                 replaced_snapshot_id,
                 new_snapshot_id,
-                cutoff,
+                clear,
                 protected_snapshot_ids_to_clear,
                 read_files,
+                manifest,
+                table_statistics,
             )
             .await
     }
@@ -849,7 +1018,7 @@ impl MetadataCatalog for FencedCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
         let _change = self.admit_change()?;
         self.inner
@@ -858,7 +1027,7 @@ impl MetadataCatalog for FencedCatalog {
                 old_snapshot_ids,
                 new_snapshot_id,
                 new_sequence_number,
-                files,
+                manifest,
             )
             .await
     }
@@ -869,7 +1038,7 @@ impl MetadataCatalog for FencedCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
@@ -894,6 +1063,14 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.get_partitions(table_id).await
     }
 
+    async fn stage_table_statistics(
+        &self,
+        stats: &TableStatistics,
+    ) -> CatalogResult<crate::catalog::StagedTableStatistics> {
+        let _change = self.admit_change()?;
+        self.inner.stage_table_statistics(stats).await
+    }
+
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner.upsert_table_statistics(stats).await
@@ -905,6 +1082,10 @@ impl MetadataCatalog for FencedCatalog {
 
     async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
         self.inner.unsketched_files(table_id).await
+    }
+
+    async fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        self.inner.row_count_misses_rows(table_id).await
     }
 
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
@@ -957,29 +1138,29 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.upsert_snapshot_files(files).await
     }
 
-    async fn append_with_full_text_run(
+    async fn append_with_index_runs(
         &self,
         snapshot_id: &str,
-        files: &[SnapshotFile],
-        run: &IndexRunRecord,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
         requires_current: bool,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
-            .append_with_full_text_run(snapshot_id, files, run, requires_current)
+            .append_with_index_runs(snapshot_id, table_id, manifest, requires_current)
             .await
     }
 
-    async fn publish_protected_with_full_text_run(
+    async fn publish_protected_with_index_runs(
         &self,
         snapshot_id: &str,
         sequence: i64,
-        files: &[SnapshotFile],
-        run: &IndexRunRecord,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
-            .publish_protected_with_full_text_run(snapshot_id, sequence, files, run)
+            .publish_protected_with_index_runs(snapshot_id, sequence, table_id, manifest)
             .await
     }
 
@@ -1012,6 +1193,12 @@ impl MetadataCatalog for FencedCatalog {
         table_id: &str,
         snapshot_id: &str,
     ) -> CatalogResult<Vec<SnapshotFile>> {
+        #[cfg(test)]
+        if self.admission.test_unreadable_snapshot.lock().as_deref() == Some(snapshot_id) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!("injected: cannot read the manifest of snapshot {snapshot_id}"),
+            });
+        }
         self.inner.get_snapshot_files(table_id, snapshot_id).await
     }
 
@@ -1514,6 +1701,55 @@ mod tests {
              it waits, no change is let through once the write ended, the first instance's \
              maintenance is then closed and woken, the second instance writes)"
         );
+    }
+
+    /// Until the replacement changes the table or has opened, the instance it
+    /// took over from is handed over but not replaced.
+    #[tokio::test]
+    async fn an_instance_is_replaced_once_the_next_changes_the_table_or_has_opened() {
+        type Act = fn(&Arc<WriteAdmission>, Opening);
+        let acts: [(&str, Act); 3] = [
+            ("a write", |next, _opening| {
+                drop(next.admit("t").expect("the next instance writes"));
+            }),
+            ("a change", |next, _opening| {
+                drop(next.enter_change().expect("the next instance changes"));
+            }),
+            ("the open", |_, opening| opening.completed()),
+        ];
+        for (what, act) in acts {
+            let hand_over = HandOver::default();
+            let (first, second) = (admission(), admission());
+            drop(hand_over.take_over(&first).await);
+            assert!(!first.is_closed(), "{what}: before");
+            let opening = hand_over.take_over(&second).await;
+            assert!(first.is_closed(), "{what}: taken over");
+            drop(second.enter_change_that_keeps_rows().expect("a change"));
+            assert!(!first.is_replaced(), "{what}: taken over");
+            act(&second, opening);
+            assert!(first.is_replaced(), "{what}: after");
+            assert!(!second.is_replaced(), "{what}: the next");
+        }
+    }
+
+    /// Opens that fail before they change anything replace no instance, and the
+    /// one that succeeds replaces the instance the first of them took over from.
+    #[tokio::test]
+    async fn the_open_that_succeeds_replaces_what_failed_ones_took_over() {
+        let hand_over = HandOver::default();
+        let first = admission();
+        drop(hand_over.take_over(&first).await);
+        for _ in 0..3 {
+            let failed = admission();
+            drop(hand_over.take_over(&failed).await);
+            assert!(!first.is_replaced(), "after a failed open");
+            // The instance, and at most the failed open before this one.
+            assert!(failed.predecessors.lock().len() <= 2);
+        }
+        let last = admission();
+        hand_over.take_over(&last).await.completed();
+        assert!(first.is_replaced());
+        assert!(!last.is_replaced());
     }
 
     /// A catalog change let in beside the last write keeps the take-over

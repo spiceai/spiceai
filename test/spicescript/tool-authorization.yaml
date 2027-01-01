@@ -501,7 +501,7 @@ steps:
             - name: reminder
               cron: '*/2 * * * * *'
               params: { prompt: Remember the alert state. }
-              load_balance: { routing: [{ from: m }] }
+              model: m
   - source-exec: { api: reset }
   - source-exec:
       api:

@@ -21,8 +21,8 @@ use crate::token_providers::databricks::{
     model_error,
 };
 use bytes::Bytes;
-use cache::CacheProvider;
 use cache::result::embeddings::CachedEmbeddingResult;
+use cache::{CacheProvider, ScopedCache};
 #[cfg(feature = "models")]
 use itertools::Itertools;
 use llms::HealthCheck;
@@ -79,19 +79,7 @@ pub async fn try_to_embedding(
     token_provider_registry: Arc<TokenProviderRegistry>,
     embeddings_cache: Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>>,
 ) -> Result<Arc<dyn Embed>, EmbedError> {
-    let string_params: HashMap<String, String> = component
-        .params
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                },
-            )
-        })
-        .collect();
+    let string_params = crate::model::provider_params(&component.params);
 
     let model_id = component.get_model_id();
     let prefix = component
@@ -102,6 +90,12 @@ pub async fn try_to_embedding(
     let params = get_params_with_secrets(Arc::clone(&secrets), &string_params).await;
     let secret_sources = secret_sources_from_templates(&string_params);
     let component_name = format!("embedding {}", component.name);
+    // The models key their entries by the provider's model ID and the input, which two embeddings
+    // with different `params` can share, so each gets a share of the cache of its own.
+    let embeddings_cache = embeddings_cache.map(|cache| {
+        Arc::new(ScopedCache::new(cache))
+            as Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>
+    });
 
     match prefix {
         EmbeddingPrefix::Azure => {
@@ -740,32 +734,35 @@ async fn file(
     params: &embedding_params::file::FileEmbeddingParams,
     embeddings_cache: Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>>,
 ) -> Result<Arc<dyn Embed>, EmbedError> {
-    let weights_path = model_id
+    let weights = model_id
         .map(ToString::to_string)
-        .or(component.find_any_file_path(ModelFileType::Weights))
-        .ok_or(EmbedError::FailedToInstantiateEmbeddingModel {
-            source: "No 'weights_path' parameter provided".into(),
-        })?
-        .clone();
-    let config_path = component
-        .find_any_file_path(ModelFileType::Config)
-        .ok_or(EmbedError::FailedToInstantiateEmbeddingModel {
-            source: "No 'config_path' parameter provided".into(),
-        })?
-        .clone();
-    let tokenizer_path = component
-        .find_any_file_path(ModelFileType::Tokenizer)
-        .ok_or(EmbedError::FailedToInstantiateEmbeddingModel {
-            source: "No 'tokenizer_path' parameter provided".into(),
-        })?
-        .clone();
+        .or_else(|| component.find_any_file_path(ModelFileType::Weights))
+        .unwrap_or_default();
+    if !matches!(
+        Path::new(&weights)
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("model.safetensors" | "pytorch_model.bin")
+    ) {
+        return Err(EmbedError::UnsupportedLocalWeights { weights });
+    }
+    let listed = |file_type, file| {
+        component.find_any_file_path(file_type).ok_or_else(|| {
+            EmbedError::LocalModelFileNotProvided {
+                weights: weights.clone(),
+                file,
+            }
+        })
+    };
+    let config_path = listed(ModelFileType::Config, "config.json")?;
+    let tokenizer_path = listed(ModelFileType::Tokenizer, "tokenizer.json")?;
     let pooling = params
         .pooling
         .map(|p| embedding_params::Pooling::as_str(p).to_string());
     let truncation = params.truncate.unwrap_or_default().direction();
     Ok(Arc::new(
         TeiEmbed::from_local(
-            Path::new(&weights_path),
+            Path::new(&weights),
             Path::new(&config_path),
             Path::new(&tokenizer_path),
             pooling,

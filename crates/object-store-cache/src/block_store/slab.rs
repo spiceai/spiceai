@@ -119,12 +119,15 @@ use snafu::{OptionExt, ResultExt, ensure};
 
 use super::codec::{self, HEADER_LEN, entry_len};
 use super::objects::Objects;
+use super::read_pool::ReadPool;
 use super::{
     BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, Parts, PartsError, Reclaimed,
     StoreCounters, StoredMeta, Stream,
 };
 use crate::Result;
-use crate::error::{BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu, OtherVersionSnafu};
+use crate::error::{
+    BlockTooLargeSnafu, IoSnafu, JoinSnafu, NoSlabIdSnafu, OtherVersionSnafu, ReadThreadSnafu,
+};
 use crate::util::{not_found_ok, owner_dir, owner_open, remove_if_exists, sync_dir, to_usize};
 
 /// Write streams, each with its own active slab.
@@ -205,14 +208,14 @@ fn soft_open_file_limit() -> Option<u64> {
 }
 const IDX_MAGIC: [u8; 4] = *b"OSCI";
 const IDX_VERSION: u16 = 5;
-/// Most blocking tasks one `get_parts` call spreads its independent reads
+/// Most reader-thread jobs one `get_parts` call spreads its independent reads
 /// over.
 const READ_TASKS: usize = 16;
-/// Blocking reads in flight at most, across every call. A stalled disk then
-/// holds at most this many of Tokio's blocking threads (512 by default); a
-/// call waits for a free slot, within its caller's deadline, and four calls
-/// still read at full fan-out.
-pub const READ_SLOTS: usize = 4 * READ_TASKS;
+/// Jobs waiting for a reader thread at most, per thread; a call that finds
+/// the queue full waits for room within its caller's deadline.
+const READ_QUEUE_PER_THREAD: usize = 16;
+/// The reader threads' name.
+const READ_THREAD_NAME: &str = "warm-tier-read";
 /// Digest, offset, data length, object ordinal.
 const IDX_ENTRY: usize = 16 + 8 + 4 + 4;
 /// Offset and its CRC32C.
@@ -521,8 +524,12 @@ pub struct SlabStore {
     /// Entries [`BlockStore::remove_objects`] looked at.
     #[cfg(test)]
     removal_visits: AtomicU64,
-    /// One permit per blocking read in flight ([`READ_SLOTS`]).
-    read_slots: Arc<tokio::sync::Semaphore>,
+    /// The threads that run reads, so the blocking reads in flight at most
+    /// across every call: a stalled disk holds at most this many threads, and
+    /// a call waits for one within its caller's deadline. Sized from the CPU
+    /// budget, because a read of a cached block is CPU work, and more
+    /// runnable threads than cores stall reads behind the scheduler.
+    reads: ReadPool,
     #[cfg(feature = "test-util")]
     put_hook: Mutex<SlabPutHook>,
     #[cfg(feature = "test-util")]
@@ -534,7 +541,7 @@ pub struct SlabStore {
     least_recently_read: std::sync::atomic::AtomicBool,
 }
 
-/// Runs on the blocking thread before each blocking read of a `get_parts`
+/// Runs on the reader thread before each blocking read of a `get_parts`
 /// call: integration tests stall the disk with it.
 #[cfg(feature = "test-util")]
 #[derive(Clone)]
@@ -1202,10 +1209,20 @@ impl SlabStore {
         }
         // Building the maps of a full cache of small entries takes seconds of
         // CPU, and settling the slabs writes files, so it runs on a blocking
-        // thread like the loads.
-        tokio::task::spawn_blocking(move || Arc::new(Self::assemble(root, layout, &ids, loaded)))
-            .await
-            .context(JoinSnafu)
+        // thread like the loads, as does starting the reader threads.
+        tokio::task::spawn_blocking(move || {
+            // Resolving the budget the first time reads `/proc` and cgroup
+            // files.
+            let threads = cpu_budget::cpu_budget().warm_tier_reader_threads();
+            let reads = ReadPool::new(threads, threads * READ_QUEUE_PER_THREAD, READ_THREAD_NAME)
+                .context(IoSnafu {
+                action: "start reader threads for",
+                path: root.clone(),
+            })?;
+            Ok(Arc::new(Self::assemble(root, layout, &ids, loaded, reads)))
+        })
+        .await
+        .context(JoinSnafu)?
     }
 
     /// The store [`Self::open_with_layout`] builds from the slabs `loaded` of
@@ -1213,7 +1230,13 @@ impl SlabStore {
     /// table. Entries that cannot be trusted are tombstoned first, and only
     /// then are the `.idx` of scanned slabs written, so a crash in between
     /// scans them again rather than listing those entries from an `.idx`.
-    fn assemble(root: PathBuf, layout: Layout, ids: &[u32], mut loaded: Vec<Loaded>) -> Self {
+    fn assemble(
+        root: PathBuf,
+        layout: Layout,
+        ids: &[u32],
+        mut loaded: Vec<Loaded>,
+        reads: ReadPool,
+    ) -> Self {
         loaded.sort_unstable_by_key(|slab| slab.id);
         let mut quarantined = (ids.len() - loaded.len()) as u64;
         let rescanned = loaded.iter().filter(|slab| slab.scanned).count() as u64;
@@ -1411,7 +1434,7 @@ impl SlabStore {
             unindexed_cause: unindexed.first().map(ToString::to_string),
             #[cfg(test)]
             removal_visits: AtomicU64::new(0),
-            read_slots: Arc::new(tokio::sync::Semaphore::new(READ_SLOTS)),
+            reads,
             #[cfg(feature = "test-util")]
             put_hook: Mutex::new(SlabPutHook::default()),
             #[cfg(feature = "test-util")]
@@ -1447,6 +1470,14 @@ impl SlabStore {
         if let Some(hook) = hook {
             hooks.push((root, hook));
         }
+    }
+
+    /// The threads that run this store's reads: the blocking reads in flight
+    /// at most.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn reader_threads(&self) -> usize {
+        self.reads.threads()
     }
 
     /// Installs a hook run before each blocking read.
@@ -2105,58 +2136,49 @@ impl SlabStore {
         self.tombstone(by_slab).await
     }
 
-    /// Runs `runs` on at most [`READ_TASKS`] blocking tasks at once: it waits
-    /// for one read slot, then takes as many more as are free, each task
-    /// reading its share of the runs in turn and holding its slot until its
-    /// reads end, even after the call was dropped. A run that fails, or whose
-    /// task panicked, fails alone. The caller bounds the wait for a slot.
+    /// Runs `runs` as at most [`READ_TASKS`] jobs on the reader threads,
+    /// each job reading its share of the runs in turn. A job whose call was
+    /// dropped before it started is skipped, and one dropped mid-job stops
+    /// before its next run. A run that fails, or whose job panicked, fails
+    /// alone. The caller bounds the wait for a thread.
     async fn read_runs(&self, runs: Vec<Vec<PartPlan>>) -> Vec<RunRead> {
         if runs.is_empty() {
             return Vec::new();
         }
-        let Ok(first) = Arc::clone(&self.read_slots).acquire_owned().await else {
-            // The semaphore is never closed.
-            return Vec::new();
-        };
-        let mut slots: Vec<tokio::sync::OwnedSemaphorePermit> = std::iter::once(first)
-            .chain(
-                (1..runs.len().min(READ_TASKS))
-                    .map_while(|_| Arc::clone(&self.read_slots).try_acquire_owned().ok()),
-            )
-            .collect();
-        let per_task = runs.len().div_ceil(slots.len());
-        let mut tasks = Vec::with_capacity(slots.len());
+        let per_task = runs.len().div_ceil(runs.len().min(READ_TASKS));
+        let mut tasks = Vec::with_capacity(runs.len().div_ceil(per_task));
         let mut runs = runs.into_iter().peekable();
         while runs.peek().is_some() {
             let share: Vec<Vec<PartPlan>> = runs.by_ref().take(per_task).collect();
             let fds = Arc::clone(&self.fds);
             let root = self.root.clone();
             let parts: usize = share.iter().map(Vec::len).sum();
-            let slot = slots.pop();
             #[cfg(feature = "test-util")]
             let hook = self.read_hook.lock().clone();
-            let task = tokio::task::spawn_blocking(move || {
-                let _slot = slot;
+            let job = self.reads.run(move |cancelled| {
                 #[cfg(feature = "test-util")]
                 if let Some(hook) = hook {
                     (hook.0)();
                 }
-                share
-                    .into_iter()
-                    .map(|run| read_one_run(&fds, &root, run))
-                    .collect::<Vec<RunRead>>()
+                let mut reads = Vec::with_capacity(share.len());
+                for run in share {
+                    if cancelled() {
+                        break;
+                    }
+                    reads.push(read_one_run(&fds, &root, run));
+                }
+                reads
             });
-            tasks.push(async move { (parts, task.await) });
+            tasks.push(async move { (parts, job.await) });
         }
-        drop(slots);
         let mut out = Vec::new();
-        for (parts, joined) in futures::future::join_all(tasks).await {
-            match joined {
+        for (parts, answered) in futures::future::join_all(tasks).await {
+            match answered {
                 Ok(reads) => out.extend(reads),
-                Err(source) => out.push(RunRead {
+                Err(_) => out.push(RunRead {
                     plans: Vec::new(),
                     parts,
-                    read: Err(crate::Error::Join { source }),
+                    read: ReadThreadSnafu.fail(),
                 }),
             }
         }

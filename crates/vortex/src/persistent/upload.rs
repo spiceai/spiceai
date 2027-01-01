@@ -5,7 +5,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -117,8 +116,6 @@ pub(super) struct StagedObjectWrite {
     /// Where a staged small file's bytes are counted, and how many it holds.
     budget: StagingBudget,
     reserved: usize,
-    /// Compressed bytes accepted by [`VortexWrite::write_all`] so far.
-    bytes_written: Option<Arc<AtomicU64>>,
 }
 
 impl StagedObjectWrite {
@@ -144,7 +141,6 @@ impl StagedObjectWrite {
             hash: StreamingHash128::new(),
             budget: StagingBudget::default(),
             reserved: 0,
-            bytes_written: None,
         })
     }
 
@@ -152,12 +148,6 @@ impl StagedObjectWrite {
     /// with the other files of the same write.
     pub(super) fn with_staging_budget(mut self, budget: StagingBudget) -> Self {
         self.budget = budget;
-        self
-    }
-
-    /// Reports accepted output bytes into `bytes_written` as Vortex writes segments.
-    pub(super) fn with_bytes_written(mut self, bytes_written: Arc<AtomicU64>) -> Self {
-        self.bytes_written = Some(bytes_written);
         self
     }
 
@@ -173,7 +163,7 @@ impl StagedObjectWrite {
     ///
     /// The multipart handle stays in the writer until the complete succeeds, so
     /// a failed complete is aborted here and a cancelled one by [`Drop`].
-    pub(super) async fn publish(mut self) -> io::Result<()> {
+    pub(super) async fn publish(mut self) -> io::Result<Option<String>> {
         if !self.staged {
             return Err(io::Error::other(format!(
                 "the upload of '{}' was published before it was staged",
@@ -182,14 +172,15 @@ impl StagedObjectWrite {
         }
         match std::mem::replace(&mut self.state, UploadState::Finished) {
             UploadState::Buffering(bytes) => {
-                self.store
+                let result = self
+                    .store
                     .put_opts(
                         &self.location,
                         PutPayload::from(bytes),
                         PutOptions::default(),
                     )
                     .await?;
-                Ok(())
+                Ok(result.e_tag)
             }
             UploadState::Multipart(mut parts) => parts.complete().await,
             UploadState::Finished => Err(finished(&self.location)),
@@ -243,9 +234,6 @@ impl VortexWrite for StagedObjectWrite {
             }
             UploadState::Multipart(parts) => parts.write(buffer.as_slice()).await?,
             UploadState::Finished => return Err(finished(&self.location)),
-        }
-        if let Some(counter) = &self.bytes_written {
-            counter.fetch_add(buffer.as_slice().len() as u64, Ordering::Relaxed);
         }
         Ok(buffer)
     }
@@ -363,14 +351,14 @@ impl PartUploads {
 
     /// Completes the upload. The handle is kept until the complete succeeds,
     /// so a failed or cancelled complete still aborts the upload.
-    async fn complete(&mut self) -> io::Result<()> {
+    async fn complete(&mut self) -> io::Result<Option<String>> {
         let Some(upload) = self.upload.as_mut() else {
             return Err(finished(&self.location));
         };
         match upload.complete().await {
-            Ok(_) => {
+            Ok(result) => {
                 self.upload = None;
-                Ok(())
+                Ok(result.e_tag)
             }
             Err(e) => Err(self.abort(e.into()).await),
         }
@@ -713,7 +701,7 @@ mod tests {
             VortexWrite::flush(&mut writer).await?;
         }
         VortexWrite::shutdown(&mut writer).await?;
-        writer.publish().await
+        writer.publish().await.map(drop)
     }
 
     async fn stored(store: &RecordingStore) -> Option<Vec<u8>> {

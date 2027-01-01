@@ -1079,6 +1079,7 @@ fn chat_errors_become_response_errors_of_their_kind() {
         ),
         (api(Some("authentication_error"), None), "server_error", "m"),
         (api(Some("overloaded_error"), None), "server_error", "m"),
+        (api(Some("service_unavailable"), None), "server_error", "m"),
         (
             OpenAIError::InvalidArgument("bad".to_string()),
             "server_error",

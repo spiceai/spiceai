@@ -115,7 +115,7 @@ limitations under the License.
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, IntervalUnit, Schema, SchemaRef};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, NullEquality, extensions_options};
 use datafusion::config::{ConfigExtension, ConfigOptions};
 use datafusion::error::{DataFusionError, Result};
@@ -130,14 +130,20 @@ use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoi
 use datafusion::physical_plan::limit::LocalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::tree_node::PlanContext;
+use datafusion::physical_plan::union::InterleaveExec;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, StatisticsArgs,
+    ChildrenPropertiesMode, Distribution, ExecutionPlan, ReplaceChildrenOptions, StatisticsArgs,
     StatisticsContext,
 };
 use datafusion_common::JoinSide;
 use datafusion_common::stats::Precision;
+use datafusion_datasource::file::FileSource;
+use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{Column, UnKnownColumn};
 use datafusion_physical_plan::repartition::RepartitionExec;
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 use runtime_datafusion::extension::bytes_processed::BytesProcessedExec;
@@ -146,6 +152,7 @@ use runtime_datafusion::join_accumulator::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use vortex_datafusion::VortexSource;
 
 use crate::maintained_aggregate::{
     MaintainedAggregateExec, MaintainedAggregateRegistry, PredicateConjuncts,
@@ -268,6 +275,270 @@ impl std::fmt::Debug for CayenneFileAggregateCacheRewriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CayenneFileAggregateCacheRewriter").finish()
     }
+}
+
+/// Has a top-K (`ORDER BY ... LIMIT`) read a Cayenne scan's files best first: the
+/// newest first for `ORDER BY ts DESC`. The top-K's dynamic filter then skips the
+/// files whose statistics cannot beat the rows it already holds.
+///
+/// The scan is found by the filter it holds, which names the sort column as the
+/// scan's table does, so projections and unions may stand between the two. See
+/// [`VortexSource::with_file_read_order`].
+///
+/// A small top-K also keeps one heap instead of one for each partition. Its filter
+/// drops nothing until a heap is full, and when matches are rare no one partition
+/// may read enough of them to fill its own.
+#[derive(Default)]
+pub struct CayenneTopKFileOrder;
+
+/// The largest `LIMIT` whose top-K keeps one heap. A larger one would put more
+/// rows through a single thread before its filter starts to drop them.
+const ONE_HEAP_MAX_FETCH: usize = 1024;
+
+impl CayenneTopKFileOrder {
+    /// Create a new `CayenneTopKFileOrder` optimizer rule.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl std::fmt::Debug for CayenneTopKFileOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CayenneTopKFileOrder").finish()
+    }
+}
+
+impl PhysicalOptimizerRule for CayenneTopKFileOrder {
+    fn name(&self) -> &'static str {
+        "CayenneTopKFileOrder"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        plan.transform_down(|node| {
+            if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
+                let Some(sort) = top_k_of_each_partition(merge.input()) else {
+                    return Ok(Transformed::no(node));
+                };
+                let one_heap = with_one_heap(merge.input())?;
+                // The merge may also sort by a column that is constant in each
+                // partition. The partitions' rows are then not comparable by what the
+                // top-K sorts by, so neither one heap nor one file order fits them all.
+                if !one_heap
+                    .equivalence_properties()
+                    .ordering_satisfy(merge.expr().clone())?
+                {
+                    return Ok(Transformed::no(node));
+                }
+                // Each partition's top-K returns up to its limit, so one may stand in for
+                // them only where the merge keeps no more. Over an input with an order each
+                // may stop early, which one over the coalesced partitions could not.
+                let fits = sort
+                    .fetch()
+                    .is_some_and(|fetch| fetch <= ONE_HEAP_MAX_FETCH)
+                    && sort.fetch() == merge.fetch()
+                    && sort.input().output_ordering().is_none();
+                if fits {
+                    return with_child(node, one_heap).map(Transformed::yes);
+                }
+                let input = files_best_first(merge.input(), sort)?;
+                return with_child_if_changed(node, input);
+            }
+            let Some(sort) = node.downcast_ref::<SortExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            // Partitions that each keep a top-K share its filter, which is right only
+            // for the merge above, and that merge answers for them.
+            if node.output_partitioning().partition_count() > 1 {
+                return Ok(Transformed::no(node));
+            }
+            let input = files_best_first(sort.input(), sort)?;
+            with_child_if_changed(node, input)
+        })
+        .data()
+    }
+}
+
+fn with_child(
+    plan: Arc<dyn ExecutionPlan>,
+    child: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.replace_children(
+        vec![child],
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )
+}
+
+fn with_child_if_changed(
+    plan: Arc<dyn ExecutionPlan>,
+    child: Transformed<Arc<dyn ExecutionPlan>>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if child.transformed {
+        with_child(plan, child.data).map(Transformed::yes)
+    } else {
+        Ok(Transformed::no(plan))
+    }
+}
+
+/// `plan` with every scan that holds the filter of the top-K `sort` reading its files
+/// best first.
+fn files_best_first(
+    plan: &Arc<dyn ExecutionPlan>,
+    sort: &SortExec,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(filter) = top_k_filter(sort) else {
+        return Ok(Transformed::no(Arc::clone(plan)));
+    };
+    let descending = sort.expr().first().options.descending;
+    Arc::clone(plan).transform_up(|scan| {
+        Ok(match with_files_best_first(&scan, filter, descending) {
+            Some(ordered) => Transformed::yes(ordered),
+            None => Transformed::no(scan),
+        })
+    })
+}
+
+/// Whether a comparison orders the values of a type as a sort does. For floats it does
+/// not, because -0.0 and 0.0 are equal to it, nor for a null inside a list.
+fn compares_as_it_sorts(data_type: &DataType) -> bool {
+    data_type.is_integer()
+        || data_type.is_decimal()
+        || data_type.is_temporal()
+        || data_type.is_string()
+}
+
+/// The id of the dynamic filter a top-K produces. `None` for a full sort, and for one
+/// whose filter may compare rows unlike the sort does: the rows it drops would then
+/// depend on the order they arrive in.
+fn top_k_filter(sort: &SortExec) -> Option<u64> {
+    let schema = sort.input().schema();
+    let types = sort.expr().iter().map(|by| by.expr.data_type(&schema));
+    let types = types.collect::<Result<Vec<_>>>().ok()?;
+    let produced = sort.dynamic_expressions_produced();
+    let filter = produced.first()?.expression_id()?;
+    let alike = types.iter().all(compares_as_it_sorts)
+        && scans_compare_columns_of(sort.input(), filter, &types).ok()?;
+    alike.then_some(filter)
+}
+
+/// Whether each scan in `plan` that holds the top-K filter `filter` compares columns of
+/// its table that have the `types` the top-K sorts by. A scan that has to cast a column
+/// may round the value it compares the column with, and skip a file that holds a result.
+fn scans_compare_columns_of(
+    plan: &Arc<dyn ExecutionPlan>,
+    filter: u64,
+    types: &[DataType],
+) -> Result<bool> {
+    let mut alike = true;
+    plan.apply(|scan| {
+        if !scan.children().is_empty() {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        let table = vortex_scan(scan).map(|(_, source)| source.table_schema().table_schema());
+        scan.apply_expressions(&mut |root| {
+            root.apply(|expr| {
+                if expr.expression_id() != Some(filter) {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+                let compared = expr.children().into_iter().map(|child| {
+                    let column = child.downcast_ref::<Column>()?;
+                    Some(table?.fields().get(column.index())?.data_type())
+                });
+                alike &= compared.eq(types.iter().map(Some));
+                Ok(TreeNodeRecursion::Jump)
+            })
+        })?;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(alike)
+}
+
+/// The top-K that `plan` runs in each of its partitions, when a Cayenne scan holds its
+/// filter. Only nodes that return every row of their one input may stand above it.
+fn top_k_of_each_partition(plan: &Arc<dyn ExecutionPlan>) -> Option<&SortExec> {
+    if plan.is::<CayenneAccelerationExec>()
+        || plan.is::<SchemaCastScanExec>()
+        || plan.is::<ProjectionExec>()
+    {
+        let [child] = plan.children()[..] else {
+            return None;
+        };
+        return top_k_of_each_partition(child);
+    }
+    let sort = plan.downcast_ref::<SortExec>()?;
+    let filter = top_k_filter(sort)?;
+    let held = sort
+        .input()
+        .exists(|scan| Ok(filter_column(scan, filter).is_some()));
+    (sort.preserve_partitioning() && held.ok()?).then_some(sort)
+}
+
+/// `plan` with its [`top_k_of_each_partition`] keeping one heap over all of them.
+fn with_one_heap(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let Some(sort) = plan.downcast_ref::<SortExec>() else {
+        return with_child(Arc::clone(plan), with_one_heap(plan.children()[0])?);
+    };
+    // Both steps keep the filter that the scans hold.
+    let input = Arc::new(CoalescePartitionsExec::new(Arc::clone(sort.input())));
+    let sort = sort.clone().with_preserve_partitioning(false);
+    with_child(Arc::new(sort), input)
+}
+
+fn vortex_scan(scan: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, &VortexSource)> {
+    let config = scan
+        .downcast_ref::<DataSourceExec>()?
+        .data_source()
+        .downcast_ref::<FileScanConfig>()?;
+    let source = config.file_source().downcast_ref::<VortexSource>()?;
+    Some((config, source))
+}
+
+/// The table column that the top-K filter `filter` compares first, or `None` when
+/// `scan` is not a Vortex scan holding that filter on a column of its table.
+fn filter_column(scan: &Arc<dyn ExecutionPlan>, filter: u64) -> Option<usize> {
+    let (_, source) = vortex_scan(scan)?;
+    let mut column = None;
+    source
+        .apply_expressions(&mut |root| {
+            root.apply(|expr| {
+                if expr.expression_id() != Some(filter) {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+                // The filter's first child is the top-K's first sort column.
+                column = expr
+                    .children()
+                    .first()
+                    .and_then(|child| child.downcast_ref::<Column>())
+                    .map(Column::index);
+                Ok(TreeNodeRecursion::Stop)
+            })
+        })
+        .ok()?;
+    column
+}
+
+/// `scan` reading its files best first for the top-K whose dynamic filter is
+/// `filter`, or `None` when it is not a Vortex scan holding that filter on a
+/// column of its table.
+fn with_files_best_first(
+    scan: &Arc<dyn ExecutionPlan>,
+    filter: u64,
+    descending: bool,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let column = filter_column(scan, filter)?;
+    let (config, source) = vortex_scan(scan)?;
+    let mut config = config.clone();
+    config.file_source = Arc::new(source.clone().with_file_read_order(column, descending));
+    let exec = scan.downcast_ref::<DataSourceExec>()?.clone();
+    Some(Arc::new(exec.with_data_source(Arc::new(config))))
 }
 
 impl PhysicalOptimizerRule for CayenneFileAggregateCacheRewriter {
@@ -396,21 +667,50 @@ impl PhysicalOptimizerRule for CayenneAntiJoinSortMergeRewriter {
         // the plan, so count them once up front (the original plan's join count
         // is the concurrency pressure we are budgeting against).
         let hash_join_count = count_hash_joins(&plan);
-        plan.transform_down(|node| {
-            let Some(hash_join) = node.downcast_ref::<HashJoinExec>() else {
-                return Ok(Transformed::no(node));
-            };
-
-            let Some(sort_merge_join) =
-                try_rewrite_oversized_join(hash_join, config, hash_join_count)?
-            else {
-                return Ok(Transformed::no(node));
-            };
-
-            Ok(Transformed::yes(sort_merge_join))
-        })
-        .data()
+        // Each node's data says whether a plan above it relies on its partitioning.
+        PlanContext::<bool>::new_default(plan)
+            .transform_down(|mut node| {
+                let rewritten = match node.plan.downcast_ref::<HashJoinExec>() {
+                    Some(hash_join) => {
+                        try_rewrite_oversized_join(hash_join, config, hash_join_count, node.data)?
+                    }
+                    None => None,
+                };
+                let transformed = rewritten.is_some();
+                if let Some(plan) = rewritten {
+                    let partitioning_used = node.data;
+                    node = PlanContext::new_default(plan);
+                    node.data = partitioning_used;
+                }
+                let used = child_partitioning_used(node.plan.as_ref(), node.data);
+                for (child, used) in node.children.iter_mut().zip(used) {
+                    child.data = used;
+                }
+                Ok(Transformed::new_transformed(node, transformed))
+            })
+            .data()
+            .map(|root| root.plan)
     }
+}
+
+/// For each child of `plan`, whether `plan` or a node above it relies on how that
+/// child partitions its rows. `used` is the answer for `plan` itself.
+fn child_partitioning_used(plan: &dyn ExecutionPlan, used: bool) -> Vec<bool> {
+    let replaces_partitioning = plan.is::<RepartitionExec>()
+        || plan.is::<CoalescePartitionsExec>()
+        || plan.is::<SortPreservingMergeExec>();
+    // `InterleaveExec` needs equally partitioned inputs but declares no distribution.
+    let inherited = plan.is::<InterleaveExec>() || (used && !replaces_partitioning);
+    plan.input_distribution_requirements()
+        .per_child_distributions()
+        .map(|distribution| {
+            inherited
+                || !matches!(
+                    distribution,
+                    Distribution::UnspecifiedDistribution | Distribution::SinglePartition
+                )
+        })
+        .collect()
 }
 
 impl PhysicalOptimizerRule for CayenneDynamicFilterSharing {
@@ -650,10 +950,12 @@ impl PhysicalOptimizerRule for CayenneStatsAggregateRewriter {
             };
 
             // Soundness guard #1: whole-file statistics describe the unfiltered
-            // file. A scan carrying a pushed-down predicate (or dynamic join
+            // file. A scan evaluating a pushed-down predicate (or dynamic join
             // filter) returns a row subset whose aggregate the footer cannot
-            // answer, so decline and leave the real scan+aggregate in place.
-            if scan.has_pushed_filter() {
+            // answer, so decline and leave the real scan+aggregate in place. A
+            // scan restricted only by conjuncts its listed files prove reads
+            // every row of those files, and its statistics are theirs.
+            if scan.has_row_filter() {
                 return Ok(Transformed::no(node));
             }
 
@@ -711,6 +1013,23 @@ fn stats_aggregate_source_for_aggregate(
 fn cayenne_scan_input(plan: &Arc<dyn ExecutionPlan>) -> Option<&CayenneAccelerationExec> {
     if let Some(cayenne_scan) = plan.downcast_ref::<CayenneAccelerationExec>() {
         return Some(cayenne_scan);
+    }
+
+    // A projection that selects columns under their own names, as planning
+    // leaves to trim the scan's output, changes no value. The fold reads the
+    // statistics of the aggregate's input through it.
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let selects_own_columns = projection.expr().iter().all(|projected| {
+            projected
+                .expr
+                .downcast_ref::<Column>()
+                .is_some_and(|column| column.name() == projected.alias)
+        });
+        return if selects_own_columns {
+            cayenne_scan_input(projection.input())
+        } else {
+            None
+        };
     }
 
     if !plan.is::<RepartitionExec>()
@@ -850,6 +1169,7 @@ fn try_rewrite_oversized_join(
     hash_join: &HashJoinExec,
     config: &ConfigOptions,
     hash_join_count: usize,
+    partitioning_used: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>, DataFusionError> {
     // `SortMergeJoinExec` supports these join types with spillable, explicitly
     // sorted inputs. Inner and outer joins are included here (unlike the legacy
@@ -938,7 +1258,7 @@ fn try_rewrite_oversized_join(
             // buffer (a coalesced sort-merge of this shape changed LIMIT 100
             // at SF-1).
             if join_reads_materialized_cte(hash_join) {
-                return rewrite_partitioned_hash_join_to_collect_left(hash_join);
+                return rewrite_partitioned_hash_join_to_collect_left(hash_join, partitioning_used);
             }
             // `__test_reference` Q78: same `ss LEFT JOIN ws LEFT JOIN cs` over
             // file scans, no CTE. CollectLeft of that aggregate build is one
@@ -1366,8 +1686,13 @@ fn plan_contains_cte_scan(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// `CteScanExec` is one partition. A `Partitioned` hash join of two of them
 /// hash-repartitions that single buffer onto N build sides. Collect the
 /// build side to one partition instead.
+///
+/// `CollectLeft` emits the build rows of a left, semi or anti join from whichever
+/// probe partition ends last, so its output is no longer partitioned on the join
+/// keys. When `partitioning_used`, the output is repartitioned as it was before.
 fn rewrite_partitioned_hash_join_to_collect_left(
     hash_join: &HashJoinExec,
+    partitioning_used: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>, DataFusionError> {
     if *hash_join.partition_mode() != PartitionMode::Partitioned {
         return Ok(None);
@@ -1395,7 +1720,24 @@ fn rewrite_partitioned_hash_join_to_collect_left(
     .builder()
     .with_fetch(hash_join.fetch())
     .build()?;
-    Ok(Some(Arc::new(join)))
+    let join: Arc<dyn ExecutionPlan> = Arc::new(join);
+    let partitioning = hash_join.properties().output_partitioning();
+    match partitioning {
+        // A key the join projects away is an `UnKnownColumn`, which satisfies no
+        // requirement and cannot be hashed.
+        Partitioning::Hash(keys, n)
+            if partitioning_used
+                && *n > 1
+                && join.output_partitioning() != partitioning
+                && !keys.iter().any(|key| key.is::<UnKnownColumn>()) =>
+        {
+            Ok(Some(Arc::new(RepartitionExec::try_new(
+                join,
+                partitioning.clone(),
+            )?)))
+        }
+        _ => Ok(Some(join)),
+    }
 }
 
 /// Unknown-size self-join of one CTE (TPC-DS `year_total` Q4/Q11/Q74):
@@ -2374,6 +2716,7 @@ mod tests {
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
     use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -2382,7 +2725,7 @@ mod tests {
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
-    use datafusion::physical_plan::union::UnionExec;
+    use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
     use datafusion_common::stats::Precision;
     use datafusion_common::{ColumnStatistics, ScalarValue};
@@ -5543,6 +5886,99 @@ mod tests {
             Some(7),
             "the rewritten join must keep the LIMIT folded into its fetch"
         );
+    }
+
+    /// The rewrite runs after the distribution requirements are enforced, so every
+    /// plan above the join must still find its input partitioned as it needs, and
+    /// a join whose partitioning nothing uses must not pay for a repartition.
+    #[test]
+    fn the_collect_left_rewrite_keeps_the_partitioning_a_parent_needs() {
+        let left_schema = channel_schema("ss_item_sk", "ss_qty");
+        let right_schema = channel_schema("ws_item_sk", "ws_qty");
+        let item_schema = channel_schema("i_item_sk", "i_qty");
+        let config =
+            config_with_cayenne_optimizer(None, Some(0.125), Some(107 * 1024 * 1024 * 1024));
+
+        for join_type in [JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti] {
+            // The projection moves the join key to another column index.
+            let cte_join = || -> Arc<dyn ExecutionPlan> {
+                Arc::new(
+                    hash_join_with_join_type(
+                        hash_repartition(
+                            crate::cte_materialization::test_cte_scan_exec(
+                                "ss",
+                                Arc::clone(&left_schema),
+                            ),
+                            "ss_item_sk",
+                            4,
+                        ),
+                        hash_repartition(
+                            crate::cte_materialization::test_cte_scan_exec(
+                                "ws",
+                                Arc::clone(&right_schema),
+                            ),
+                            "ws_item_sk",
+                            4,
+                        ),
+                        "ss_item_sk",
+                        "ws_item_sk",
+                        join_type,
+                        NullEquality::NullEqualsNothing,
+                    )
+                    .with_projection(Some(vec![1, 0]))
+                    .expect("the join projection should be valid"),
+                )
+            };
+            let join_with_item = |left: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
+                Arc::new(hash_join_with_join_type(
+                    left,
+                    hash_repartition(
+                        cayenne_file_exec(&item_schema, "item.vortex", None),
+                        "i_item_sk",
+                        4,
+                    ),
+                    "ss_item_sk",
+                    "i_item_sk",
+                    JoinType::Inner,
+                    NullEquality::NullEqualsNothing,
+                ))
+            };
+            let interleaved: Arc<dyn ExecutionPlan> = Arc::new(
+                InterleaveExec::try_new(vec![cte_join(), cte_join()])
+                    .expect("equally partitioned joins should interleave"),
+            );
+
+            for (parent, added_repartitions) in [
+                (join_with_item(cte_join()), 1),
+                (interleaved, 2),
+                (
+                    join_with_item(hash_repartition(cte_join(), "ss_item_sk", 4)),
+                    0,
+                ),
+            ] {
+                check_plan_tree_sanity(&parent, &config.optimizer)
+                    .expect("precondition: the plan should be valid before the rewrite");
+                let display =
+                    |plan: &dyn ExecutionPlan| displayable(plan).indent(false).to_string();
+                let before = display(parent.as_ref());
+
+                let optimized = optimize_anti_join_sort_merge_with_config(parent, &config);
+
+                let after = display(optimized.as_ref());
+                assert!(
+                    after.contains(&format!("mode=CollectLeft, join_type={join_type}")),
+                    "precondition: the {join_type} join must be rewritten to CollectLeft: {after}"
+                );
+                if let Err(error) = check_plan_tree_sanity(&optimized, &config.optimizer) {
+                    panic!("the {join_type} rewrite must keep the plan valid: {error}\n{after}");
+                }
+                assert_eq!(
+                    after.matches("RepartitionExec").count(),
+                    before.matches("RepartitionExec").count() + added_repartitions,
+                    "only a join whose partitioning is used must be repartitioned: {after}"
+                );
+            }
+        }
     }
 
     /// The sort-merge rewrite has no `fetch` to carry the folded `LIMIT` in, so

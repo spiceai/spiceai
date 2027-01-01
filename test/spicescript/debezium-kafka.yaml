@@ -1,5 +1,5 @@
 name: debezium-kafka
-duration: 223s
+duration: 230s
 tags: [long]
 description: >
   Debezium Server reading PostgreSQL publishes its change events to Kafka
@@ -8,7 +8,16 @@ description: >
   Cayenne acceleration answers as PostgreSQL does, before and after spiced
   restarts. A dataset that declares its columns `timestamptz`, `timestamp` and
   `Timestamp(Microsecond)` loads Debezium's string and integer timestamps into
-  those types, converting each integer from the unit of its Debezium type.
+  those types, converting each integer from the unit of its Debezium type. A
+  `float8` or `real` that is NaN, Infinity or -Infinity, which Debezium sends
+  as a string, is stored as that float from the snapshot, an insert and an
+  update, and a row that holds one is deleted and moved to another key, under
+  `REPLICA IDENTITY FULL` and under the default replica identity. When the
+  source widens a column and makes it part of the primary key while spiced
+  runs with the table's earlier schema, a delete whose `before` image that
+  schema cannot read is skipped and does not remove the row the earlier key
+  names, whether the message key is the source's primary key or a custom one
+  (`message.key.columns`).
 
 sources:
   src: { kind: postgres }
@@ -76,6 +85,45 @@ spicepod:
         - { name: at_ms, type: timestamp }
         - { name: at_ms_us, type: "Timestamp(Microsecond)" }
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    # Floats that are not finite. Debezium sends each as the string "NaN",
+    # "Infinity" or "-Infinity". Under `REPLICA IDENTITY FULL` a delete's and
+    # an update's `before` carries those strings too; under the default
+    # replica identity a delete's `before` carries the key, a NULL for each
+    # nullable column and 0.0 for the required `r8`.
+    - from: debezium:${sources.src.namespace}.public.nf_full
+      name: nf_full
+      params:
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: plaintext
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: debezium:${sources.src.namespace}.public.nf_default
+      name: nf_default
+      params:
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: plaintext
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    # Two tables whose source changes its primary key while spiced is running.
+    # The connector keys the messages of `ck` by the table's primary key, and
+    # those of `ckc` by `id` whatever the primary key is.
+    - from: debezium:${sources.src.namespace}.public.ck
+      name: ck
+      params:
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: plaintext
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes }
+    - from: debezium:${sources.src.namespace}.public.ckc
+      name: ckc
+      params:
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: plaintext
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes }
+    # `nf_full` read whole by the PostgreSQL connector, through a view of that
+    # name: what a full refresh stores is a second reference for what the
+    # change stream stored.
+    - from: postgres:public.nf_full_refreshed
+      name: nf_full_refreshed
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
 
 defaults:
   expect: { oracle: src }
@@ -96,6 +144,22 @@ steps:
           (3, '1969-12-31 23:59:59.999999+00', '1969-12-31 23:59:59.999999', '1969-12-31 23:59:59.999', '1969-12-31 23:59:59.999'),
           (4, '2026-06-01 12:00:00+05:30', '1900-01-01 00:00:00.5', '2200-01-01 00:00:00', '2200-01-01 00:00:00'),
           (5, NULL, NULL, NULL, NULL);
+        CREATE TABLE nf_full (id bigint PRIMARY KEY, f8 float8, f4 real, r8 float8 NOT NULL, v text);
+        ALTER TABLE nf_full REPLICA IDENTITY FULL;
+        CREATE TABLE nf_default (id bigint PRIMARY KEY, f8 float8, f4 real, r8 float8 NOT NULL, v text);
+        INSERT INTO nf_full VALUES
+          (1, 'NaN', 'NaN', 'NaN', 'snapshot'),
+          (2, 'Infinity', '-Infinity', 'Infinity', 'snapshot'),
+          (3, 1.5, 2.5, 0.25, 'snapshot'),
+          (4, NULL, NULL, -0.5, 'snapshot');
+        INSERT INTO nf_default SELECT * FROM nf_full;
+        CREATE VIEW nf_full_refreshed AS SELECT * FROM nf_full;
+        CREATE TABLE ck (id int PRIMARY KEY, version smallint NOT NULL);
+        ALTER TABLE ck REPLICA IDENTITY FULL;
+        INSERT INTO ck VALUES (7, 1), (8, 2);
+        CREATE TABLE ckc (id int PRIMARY KEY, version smallint NOT NULL);
+        ALTER TABLE ckc REPLICA IDENTITY FULL;
+        INSERT INTO ckc VALUES (7, 1), (8, 2);
   # Debezium first, so the topic and its schema exist when spiced starts.
   - source-exec:
       dbz: >-
@@ -114,7 +178,8 @@ steps:
         DEBEZIUM_SOURCE_DATABASE_PASSWORD=${sources.src.params.pg_pass}
         DEBEZIUM_SOURCE_DATABASE_DBNAME=${sources.src.params.pg_db}
         DEBEZIUM_SOURCE_TOPIC_PREFIX=${sources.src.namespace}
-        DEBEZIUM_SOURCE_TABLE_INCLUDE_LIST=public.t,public.e,public.tz
+        DEBEZIUM_SOURCE_TABLE_INCLUDE_LIST=public.t,public.e,public.tz,public.nf_full,public.nf_default,public.ck,public.ckc
+        DEBEZIUM_SOURCE_MESSAGE_KEY_COLUMNS=public.ckc:id
         DEBEZIUM_SOURCE_PLUGIN_NAME=pgoutput
         DEBEZIUM_SOURCE_SLOT_NAME=dbz_${sources.src.namespace}
         DEBEZIUM_SOURCE_PUBLICATION_NAME=dbz_${sources.src.namespace}
@@ -123,8 +188,8 @@ steps:
         QUARKUS_HTTP_PORT=${instance.port}
         QUARKUS_LOG_FILE_ENABLE=false
         nohup /debezium/run.sh > /proc/1/fd/1 2>&1 < /dev/null &
-  - source-query: { kafka: "rpk topic list | awk '{ print $1 }' | grep -cxE '${sources.src.namespace}[.]public[.](t|tz)'" }
-    expect: { rows: [['2']] }
+  - source-query: { kafka: "rpk topic list | awk '{ print $1 }' | grep -cxE '${sources.src.namespace}[.]public[.](t|tz|nf_full|nf_default|ck|ckc)'" }
+    expect: { rows: [['6']] }
     eventually: 60s
   # The snapshot of the empty table `e` publishes nothing, so its topic exists
   # with no messages.
@@ -137,6 +202,74 @@ steps:
     expect-empty: true
   - query: SELECT * FROM tz
     eventually: 60s
+
+  - query: SELECT id, CAST(version AS INT) AS version FROM ck
+    eventually: 60s
+  - query: SELECT id, CAST(version AS INT) AS version FROM ckc
+    eventually: 60s
+
+  # Floats that are not finite, one statement at a time, each followed by what
+  # PostgreSQL holds. The snapshot's rows first.
+  - query: SELECT * FROM nf_full
+    eventually: 60s
+  - query: SELECT * FROM nf_default
+    eventually: 60s
+  # An insert of NaN, Infinity and -Infinity.
+  - source-exec:
+      src: |
+        INSERT INTO nf_full VALUES (5, 'NaN', 'Infinity', '-Infinity', 'inserted'), (6, '-Infinity', 'NaN', 2, 'inserted'), (7, 0.5, 0.25, 'NaN', 'inserted');
+        INSERT INTO nf_default VALUES (5, 'NaN', 'Infinity', '-Infinity', 'inserted'), (6, '-Infinity', 'NaN', 2, 'inserted'), (7, 0.5, 0.25, 'NaN', 'inserted');
+  - query: SELECT * FROM nf_full
+    eventually: 60s
+  - query: SELECT * FROM nf_default
+    eventually: 60s
+  # An update from finite values to ones that are not finite.
+  - source-exec:
+      src: |
+        UPDATE nf_full SET f8 = '-Infinity', f4 = 'NaN', r8 = 'Infinity', v = 'updated' WHERE id = 3;
+        UPDATE nf_default SET f8 = '-Infinity', f4 = 'NaN', r8 = 'Infinity', v = 'updated' WHERE id = 3;
+  - query: SELECT * FROM nf_full
+    eventually: 60s
+  - query: SELECT * FROM nf_default
+    eventually: 60s
+  # An update of a row that holds them to finite values and to NULL: under
+  # `REPLICA IDENTITY FULL` its `before` carries the strings.
+  - source-exec:
+      src: |
+        UPDATE nf_full SET f8 = 7.25, f4 = NULL, r8 = 2, v = 'updated' WHERE id = 1;
+        UPDATE nf_default SET f8 = 7.25, f4 = NULL, r8 = 2, v = 'updated' WHERE id = 1;
+  - query: SELECT * FROM nf_full
+    eventually: 60s
+  - query: SELECT * FROM nf_default
+    eventually: 60s
+  # A delete of a row that holds them.
+  - source-exec:
+      src: |
+        DELETE FROM nf_full WHERE id = 2;
+        DELETE FROM nf_default WHERE id = 2;
+  - query: SELECT * FROM nf_full
+    eventually: 60s
+  - query: SELECT * FROM nf_default
+    eventually: 60s
+  # A row that holds them moves to another key, which Debezium sends as a
+  # delete of the old key and a create of the new one.
+  - source-exec:
+      src: |
+        UPDATE nf_full SET id = 50 WHERE id = 5;
+        UPDATE nf_default SET id = 50 WHERE id = 5;
+  - query: SELECT * FROM nf_full
+    eventually: 60s
+  - query: SELECT * FROM nf_default
+    eventually: 60s
+  # A full refresh of the same table stores the rows the change stream did.
+  - refresh: nf_full_refreshed
+  - query: SELECT * FROM nf_full_refreshed
+  # The stored values answer a filter and an aggregate as PostgreSQL's do. NaN
+  # is greater than every other value, Infinity included, and equal to itself.
+  - query: SELECT id FROM nf_full WHERE f8 > 100
+  - query: SELECT id FROM nf_default WHERE f4 > 100
+  - query: SELECT id FROM nf_full WHERE r8 = 'NaN'::float8
+  - query: SELECT count(*) AS n, count(f8) AS f8s, min(f8) AS lo, max(f8) AS hi, max(f4) AS hi4, min(r8) AS lo8 FROM nf_default
 
   - source-exec:
       src: |
@@ -163,8 +296,16 @@ steps:
   - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM t
     expect: { rows: [['0']] }
 
-  # spiced restarts and resumes from its committed offsets.
+  # spiced restarts and resumes from its committed offsets. Before anything
+  # else is written, it answers with the floats that are not finite as
+  # PostgreSQL does: the rows, a filter and an aggregate.
   - restart: {}
+  - query: SELECT * FROM nf_full
+    eventually: 60s
+  - query: SELECT * FROM nf_default
+    eventually: 60s
+  - query: SELECT id FROM nf_full WHERE r8 = 'NaN'::float8
+  - query: SELECT count(*) AS n, count(f8) AS f8s, min(f8) AS lo, max(f8) AS hi, max(f4) AS hi4, min(r8) AS lo8 FROM nf_default
   - source-exec:
       src: |
         UPDATE t SET v = 'after restart' WHERE id <= 20;
@@ -188,3 +329,39 @@ steps:
     expect: { rows: [['1']] }
   - start: { patch: { datasets: { t: { params: { batch_max_size: '1' } } } } }
   - query: SELECT * FROM t
+
+  # The source widens `version` to an integer and makes it part of the primary
+  # key while spiced runs with the table's earlier schema, where `version` is a
+  # `smallint` and the key is `id`. It then inserts and deletes the row
+  # (7, 40000). spiced cannot read 40000 into its `smallint`, so it skips the
+  # insert. It must skip the delete too: a delete is read like any other event,
+  # and by `id` alone this one names the row (7, 1), which PostgreSQL still
+  # holds. The message key of `ck` is then `{id, version}`; that of `ckc` stays
+  # `{id}`, the dataset's own key, and says nothing of the change. The update
+  # of row 8 comes last, so once it shows, the earlier events were read.
+  - source-exec:
+      src: |
+        ALTER TABLE ck ALTER COLUMN version TYPE integer;
+        ALTER TABLE ck DROP CONSTRAINT ck_pkey, ADD PRIMARY KEY (id, version);
+        INSERT INTO ck VALUES (7, 40000);
+        DELETE FROM ck WHERE version = 40000;
+        UPDATE ck SET version = 3 WHERE id = 8;
+        ALTER TABLE ckc ALTER COLUMN version TYPE integer;
+        ALTER TABLE ckc DROP CONSTRAINT ckc_pkey, ADD PRIMARY KEY (id, version);
+        INSERT INTO ckc VALUES (7, 40000);
+        DELETE FROM ckc WHERE version = 40000;
+        UPDATE ckc SET version = 3 WHERE id = 8;
+  - query: SELECT id, CAST(version AS INT) AS version FROM ck
+    eventually: 60s
+  - query: SELECT id, CAST(version AS INT) AS version FROM ckc
+    eventually: 60s
+  # The two tables differ only in the key of their messages, so the delete of
+  # (7, 40000) must be on each topic under the key this case is about.
+  - source-query: { kafka: "timeout 10 rpk topic consume ${sources.src.namespace}.public.ck -X brokers=127.0.0.1:9093 -o start -n 8 -f '%k KEY-OF %v\\n' | grep -c '{\"id\":7,\"version\":40000}}* KEY-OF .*\"before\":{\"id\":7,\"version\":40000}.*\"op\":\"d\"'" }
+    expect: { rows: [['1']] }
+  - source-query: { kafka: "timeout 10 rpk topic consume ${sources.src.namespace}.public.ckc -X brokers=127.0.0.1:9093 -o start -n 6 -f '%k KEY-OF %v\\n' | grep -c '{\"id\":7}}* KEY-OF .*\"before\":{\"id\":7,\"version\":40000}.*\"op\":\"d\"'" }
+    expect: { rows: [['1']] }
+  - query: SELECT id, CAST(version AS INT) AS version FROM ck
+    consistently: 3s
+  - query: SELECT id, CAST(version AS INT) AS version FROM ckc
+    consistently: 3s

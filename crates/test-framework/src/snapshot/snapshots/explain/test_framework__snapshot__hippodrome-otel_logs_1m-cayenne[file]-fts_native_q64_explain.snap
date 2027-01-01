@@ -1,0 +1,21 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q64"
+---
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                         |
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Sort: minute ASC NULLS LAST                                                                                                                                                  |
+|               |   Projection: date_trunc(Utf8("minute"),otel_logs.Timestamp) AS minute, count(Int64(1)) AS cnt                                                                               |
+|               |     Aggregate: groupBy=[[date_trunc(Utf8("minute"), otel_logs.Timestamp)]], aggr=[[count(Int64(1))]]                                                                         |
+|               |       TableScan: otel_logs projection=[Timestamp]                                                                                                                            |
+| physical_plan | SortPreservingMergeExec: [minute@0 ASC NULLS LAST]                                                                                                                           |
+|               |   ProjectionExec: expr=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 as minute, count(Int64(1))@1 as cnt]                                                                |
+|               |     SortExec: expr=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 ASC NULLS LAST], preserve_partitioning=[true]                                                           |
+|               |       AggregateExec: mode=FinalPartitioned, gby=[date_trunc(Utf8("minute"),otel_logs.Timestamp)@0 as date_trunc(Utf8("minute"),otel_logs.Timestamp)], aggr=[count(Int64(1))] |
+|               |         RepartitionExec: partitioning=Hash([date_trunc(Utf8("minute"),otel_logs.Timestamp)@0], 32), input_partitions=32                                                      |
+|               |           AggregateExec: mode=Partial, gby=[date_trunc(minute, Timestamp@0) as date_trunc(Utf8("minute"),otel_logs.Timestamp)], aggr=[count(Int64(1))]                       |
+|               |             BytesProcessedExec                                                                                                                                               |
+|               |               DataSourceExec: partitions=32, partition_sizes=[<redacted>]                                                                                                    |
+|               |                                                                                                                                                                              |
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

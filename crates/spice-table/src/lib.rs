@@ -121,6 +121,33 @@ pub trait Index: Debug + Send + Sync + 'static {
     /// Columns that are required for the index to be computed.
     fn required_columns(&self) -> Vec<String>;
 
+    /// Primary-key column names this index addresses its entries by, when known
+    /// separately from [`Index::required_columns`] (which also includes indexed
+    /// content columns).
+    ///
+    /// Used by direct DML index synchronization (`UPDATE`, `INSERT` with
+    /// conflict drops) to re-read committed rows by key after the base table
+    /// write completes. `None` falls back to the table's primary-key constraint
+    /// or a full index replay when no key is known.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap.
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Returns `true` when this index maintains an external store (such as a
+    /// Tantivy full-text index) that must be synchronized after direct SQL DML
+    /// (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) commits to the base table.
+    ///
+    /// Co-located / native indexes whose data lives inside the accelerator
+    /// table itself return `false` (the default) so direct DML and explicit
+    /// transactions are unaffected.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap.
+    fn requires_external_sync(&self) -> bool {
+        false
+    }
+
     /// (Re)index a batch of rows: if the index data lives in the batch itself (e.g. a vector
     /// `*_embedding` column) modify the batch to include the computed column, and write the rows
     /// into any store the index keeps of its own.

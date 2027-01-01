@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Downloads the PDFium build that Spice's document parser loads to read PDF
+# files, checks it against the pinned SHA-256, and unpacks it into a directory.
+#
+# .oss-scanner/Dockerfile runs this before it compiles anything, with
+# PDFIUM_LIB_PATH and PDFIUM_INCLUDE_PATH set to the `lib` and `include`
+# directories it creates. The build script of the crate that binds PDFium uses
+# the copy those variables name; without them it downloads the same archive
+# itself and checks nothing. `spiced` then loads the library from that `lib`
+# directory, so PDF files parse during an audit, which has no network.
+#
+# The release and the SHA-256 are read from crates/document_parse/src/pdfium.rs,
+# the pins `spiced` uses when it downloads PDFium itself, so the image always
+# holds the build that a released `spiced` loads.
+#
+# Usage: install-pdfium DIRECTORY
+#
+# Pure stdlib; no third-party deps.
+
+import hashlib
+import http.client
+import io
+import pathlib
+import platform
+import re
+import sys
+import tarfile
+import time
+import urllib.parse
+import urllib.request
+
+PINS = pathlib.Path(__file__).resolve().parent.parent / "crates/document_parse/src/pdfium.rs"
+
+# Machine (`uname -m`) to the release asset for it.
+ASSETS = {"x86_64": "pdfium-linux-x64", "aarch64": "pdfium-linux-arm64"}
+
+# Files the build script and the runtime loader need from the archive.
+REQUIRED = ("lib/libpdfium.so", "include/fpdfview.h")
+
+DOWNLOAD_ATTEMPTS = 5
+
+
+def pinned(source: str, pattern: str, what: str) -> str:
+    match = re.search(pattern, source)
+    if match is None:
+        sys.exit(f"error: could not read {what} from {PINS}")
+    return match.group(1)
+
+
+def download(url: str) -> bytes:
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read()
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == DOWNLOAD_ATTEMPTS:
+                sys.exit(f"error: could not download {url}: {error}")
+            time.sleep(2 * attempt)
+    raise AssertionError("unreachable")
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: install-pdfium DIRECTORY", file=sys.stderr)
+        return 2
+    destination = pathlib.Path(sys.argv[1])
+    # Unpacking over an older copy could leave files of two releases side by side.
+    if destination.exists():
+        sys.exit(f"error: {destination} already exists")
+
+    asset = ASSETS.get(platform.machine())
+    if asset is None:
+        sys.exit(f"error: no PDFium build is known for {platform.machine()}")
+
+    source = PINS.read_text()
+    tag = pinned(source, r'const PDFIUM_RELEASE_TAG: &str\s*=\s*"([^"]+)";', "the PDFium release")
+    base = pinned(source, r'const PDFIUM_RELEASE_URL: &str\s*=\s*"(https://[^"]+)";', "the PDFium release URL")
+    sha256 = pinned(source, rf'"{re.escape(asset)}",\s*"([0-9a-f]{{64}})"', f"the SHA-256 of {asset}")
+
+    url = f"{base}/{urllib.parse.quote(tag, safe='')}/{asset}.tgz"
+    archive = download(url)
+    actual = hashlib.sha256(archive).hexdigest()
+    if actual != sha256:
+        sys.exit(f"error: {url} has SHA-256 {actual}, and {PINS} pins {sha256}")
+
+    destination.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        tar.extractall(destination, filter="data")
+    for path in REQUIRED:
+        if not (destination / path).is_file():
+            sys.exit(f"error: {url} has no {path}")
+
+    print(f"PDFium {tag} ({asset}, SHA-256 {sha256}) is in {destination}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

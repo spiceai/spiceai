@@ -175,6 +175,9 @@ struct ObjectNativeLocation {
     /// The store's unfinished multipart uploads, as the runtime gives them to
     /// the catalog: `None` for an in-memory store.
     uploads: Option<Arc<dyn object_store_occ::UnfinishedUploads>>,
+    /// The tuning the catalog opens with: [`harness_native_config`], unless a
+    /// test changes it ([`TestFixture::object_native_configured`]).
+    config: NativeCatalogConfig,
 }
 
 impl ObjectNativeLocation {
@@ -191,6 +194,7 @@ impl ObjectNativeLocation {
             state_prefix,
             root_url: format!("s3://{bucket}"),
             uploads: None,
+            config: harness_native_config(),
         }
     }
 
@@ -216,6 +220,7 @@ impl ObjectNativeLocation {
             state_prefix,
             root_url: "file://".to_string(),
             uploads: Some(uploads),
+            config: harness_native_config(),
         })
     }
 
@@ -230,7 +235,7 @@ impl ObjectNativeLocation {
             Arc::clone(&self.store),
             self.catalog_prefix(),
             &format!("{}/cayenne/v1", self.state_url),
-            harness_native_config(),
+            self.config,
         )
         .await?;
         Ok(match &self.uploads {
@@ -440,7 +445,7 @@ impl FixtureDataStore {
         Ok(ObjectNativeLocation::new(store, &bucket, &root).with_uploads(uploads))
     }
 
-    /// The `base_path` for `CreateTableOptions` of a new table `table_name`: the
+    /// A `base_path` for `CreateTableOptions` of a new table `table_name`: the
     /// local data directory, or in an object store a new dataset folder in the
     /// location, `<datasets>/<folder>/data`, as the runtime places a new dataset.
     pub fn base_path(&self, table_name: &str) -> String {
@@ -824,7 +829,19 @@ pub async fn reclaim_delayed_deletes(fixture: &TestFixture, table: &CayenneTable
 /// object-native metastore requires.
 pub const LOCATION_CATALOG: &str = "state/cayenne/v1/catalog";
 
-/// The data path of a new dataset `name` in `catalog`'s object-native location.
+/// The object key of `table`'s data path, whose URL starts with `root`. The
+/// catalog picks the folder a new dataset is created in, not its caller.
+#[must_use]
+pub fn data_prefix_in(root: &str, table: &CayenneTableProvider) -> String {
+    let path = table.table_path_str();
+    path.strip_prefix(root)
+        .and_then(|key| key.strip_prefix('/'))
+        .unwrap_or_else(|| panic!("table path '{path}' is not under '{root}'"))
+        .to_string()
+}
+
+/// A data path to create a new dataset `name` with in `catalog`'s object-native
+/// location.
 #[must_use]
 pub fn location_data_url(catalog: &ObjectNativeCatalog, name: &str) -> String {
     format!(
@@ -940,6 +957,45 @@ impl TestFixture {
         location.uploads = location.uploads.map(wrap_uploads);
         let fixture = Self::build(temp_dir, BackendType::ObjectNative, Some(location)).await?;
         Ok((fixture, raw))
+    }
+
+    /// An object-native fixture in the store `CAYENNE_TEST_DATA_STORE` names,
+    /// whose catalog opens, and reopens, with the harness's tuning as `configure`
+    /// changes it (a shorter `dropped_grace`, say). Returns the fixture and the
+    /// location's store, for reading its objects outside Cayenne.
+    pub async fn object_native_configured(
+        configure: impl FnOnce(&mut NativeCatalogConfig),
+    ) -> Result<(Self, Arc<dyn object_store::ObjectStore>), Box<dyn std::error::Error>> {
+        let temp_dir = Arc::new(TempDir::new()?);
+        let mut location = FixtureDataStore::location_from_env(temp_dir.path())?;
+        configure(&mut location.config);
+        let store = Arc::clone(&location.store);
+        let fixture = Self::build(temp_dir, BackendType::ObjectNative, Some(location)).await?;
+        Ok((fixture, store))
+    }
+
+    /// The folder of dataset `dataset`'s log in an object-native fixture's
+    /// location store, as the catalog's registry names it: `None` on the SQLite
+    /// backend, or for a dataset the registry does not name.
+    /// # Errors
+    /// The catalog's registry could not be read.
+    pub async fn object_native_dataset_folder(
+        &self,
+        dataset: &str,
+    ) -> Result<Option<object_store::path::Path>, Box<dyn std::error::Error>> {
+        let Some(location) = OBJECT_NATIVE_LOCATIONS
+            .lock()
+            .get(self.db_path().to_string_lossy().as_ref())
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        Ok(cayenne::metastore::object_native::dataset_log_at(
+            Arc::clone(&location.store),
+            &location.catalog_prefix(),
+            dataset,
+        )
+        .await?)
     }
 
     async fn build(
@@ -1359,9 +1415,11 @@ pub fn one_file(table_id: &str, snapshot: &str) -> [cayenne::metadata::SnapshotF
         min_sequence: 0,
         max_sequence: 0,
         digest: None,
+        e_tag: None,
         recorded_statistics: None,
         partition_values: None,
         sketch_pending: false,
+        layout: None,
     }]
 }
 

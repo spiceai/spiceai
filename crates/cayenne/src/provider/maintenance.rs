@@ -126,6 +126,26 @@ fn protected_snapshot_age(
     }
 }
 
+/// Can a bake that would otherwise have fewer than two inputs include its
+/// recent snapshots? An active stream keeps its tail, even if the oldest
+/// snapshot alone would already have triggered post-write maintenance.
+pub(super) fn bake_tail_has_settled(
+    warning_keys: &ParkingMutex<BoundedFifoSet>,
+    protected: &HashMap<String, i64>,
+    keep_recent: usize,
+    trigger_age: Option<Duration>,
+    now: SystemTime,
+) -> bool {
+    let Some(age) = trigger_age else {
+        return false;
+    };
+    // Only inspect the small set the normal count gate would turn away.
+    (2..keep_recent + 2).contains(&protected.len())
+        && protected.keys().all(|id| {
+            protected_snapshot_age(warning_keys, id, now).is_some_and(|elapsed| elapsed >= age)
+        })
+}
+
 fn oldest_protected_snapshot_age(
     warning_keys: &ParkingMutex<BoundedFifoSet>,
     protected_snapshots: &HashMap<String, i64>,
@@ -283,6 +303,11 @@ pub(crate) enum RetentionPass {
     /// retention itself (see `checkpoint_mem_tier_inner`), so waiting for it costs one
     /// checkpoint of latency and no polling.
     DeferredUntilCheckpoint,
+    /// Deferred behind writes that the dataset's ingest log acknowledged and the table has
+    /// not committed: the pass applies to the rows acknowledged before it, so it runs once
+    /// they are in the table. Not re-armed: the commit that adds them requests retention
+    /// itself, and a pass before it would find the same writes waiting.
+    DeferredUntilCommitted,
 }
 
 /// Spacing between background retention passes after consecutive failures.
@@ -507,6 +532,7 @@ impl PostWriteMaintenance {
             .fetch_add(1, Ordering::AcqRel);
         OutstandingLiveRowsDelta {
             outstanding: Some(Arc::clone(&self.outstanding_live_rows_deltas)),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -551,6 +577,7 @@ pub(crate) struct OutstandingLiveRowsDelta {
     /// `None` once the reservation has been handed to the maintenance queue,
     /// which is what stops the drop from releasing a delta that is still owed.
     outstanding: Option<Arc<AtomicU64>>,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl OutstandingLiveRowsDelta {

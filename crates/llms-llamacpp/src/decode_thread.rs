@@ -37,7 +37,9 @@ const UNLOAD_WAIT: Duration = Duration::from_secs(30);
 
 /// What a decode thread takes from its queue, in order.
 pub(crate) enum Work {
-    Decode(Box<Job>),
+    /// A request's choices, sent together so that the thread never starts the first before the
+    /// others are queued.
+    Decode(Vec<Job>),
     /// Wakes a thread that waits for work to find that it is stopping. The queue stays open as
     /// long as anything holds the model, so its closing does not.
     Stop,
@@ -222,10 +224,9 @@ impl DecodeThread {
         (Self(Thread::new(model, work, State::Freed)), queue)
     }
 
-    /// Queues `job`, and returns whether the thread still takes jobs.
-    pub(crate) fn decode(&self, job: Job) -> bool {
-        !self.0.stopping.load(Ordering::Relaxed)
-            && self.0.work.send(Work::Decode(Box::new(job))).is_ok()
+    /// Queues `jobs`, a request's choices, and returns whether the thread still takes jobs.
+    pub(crate) fn decode(&self, jobs: Vec<Job>) -> bool {
+        !self.0.stopping.load(Ordering::Relaxed) && self.0.work.send(Work::Decode(jobs)).is_ok()
     }
 
     /// Set when the thread is stopping, which ends its requests.

@@ -39,6 +39,7 @@ limitations under the License.
 //! periodically invokes the runner. The task is `Semaphore`-gated so a fleet of
 //! tables can't overwhelm the writer pool.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -469,6 +470,24 @@ impl CompactionTiers {
     pub(crate) const fn tiny_max_bytes(&self) -> u64 {
         self.small_max_bytes / 16
     }
+
+    /// The bytes one pass merges at most, in the Mid tier ([`mid_merge_len`])
+    /// and past the picker's candidate on an append-only table
+    /// ([`extend_candidate_to_bytes`]): four target files, 1 GiB at the default
+    /// 256 MiB target file size.
+    ///
+    /// What a pass costs grows with the bytes it rewrites: the time it holds
+    /// the table's one compaction pass, during which no other file of the
+    /// table merges, and the memory of what it builds for its output (a
+    /// secondary index holds an entry for every row it writes). A tier's file
+    /// count does not bound either: a busy table whose Small tier qualifies
+    /// again by the end of every pass reaches its Mid tier with many files in
+    /// it. Four target files still let a pass take hundreds of small files, so
+    /// a bulk load's backlog drains in few passes.
+    #[must_use]
+    pub(crate) const fn merge_bytes(&self) -> u64 {
+        self.target_file_size.saturating_mul(4)
+    }
 }
 
 /// Past [`CompactionTiers::tiny_max_bytes`], a file joins a Small-tier merge
@@ -553,6 +572,26 @@ fn small_merge_window<'a, P>(
     (window.len() >= 2).then(|| &files[window])
 }
 
+/// How many of `files`, Mid-tier files sorted smallest first, one merge takes:
+/// as many as hold at most [`CompactionTiers::merge_bytes`], and two at least,
+/// so a tier that qualifies always merges.
+///
+/// The files a pick leaves stay in the tier, which the next pass picks from
+/// again while it qualifies, so a backlog still drains: in passes of a bounded
+/// size, between which the Small tier's files can merge.
+fn mid_merge_len<P>(files: &[FileEntry<P>], tiers: &CompactionTiers) -> usize {
+    let budget = tiers.merge_bytes();
+    let mut total = 0_u64;
+    let within = files
+        .iter()
+        .take_while(|entry| {
+            total = total.saturating_add(entry.size_bytes);
+            total <= budget
+        })
+        .count();
+    within.max(2).min(files.len())
+}
+
 /// The files of one key a small-file pass can merge into fewer: in each tier,
 /// those one merge takes ([`key_merge_files`]). A table with no partition key
 /// is one key. A file of no tier, or alone in its tier, never merges, and a
@@ -610,8 +649,9 @@ pub(crate) struct CompactionPickerConfig {
     pub trigger_files: usize,
     /// Maximum number of file paths retained in the candidate for tracing and
     /// selection. When the candidate is a proper subset of the current snapshot
-    /// (key-delete, no protected snapshots, no sort columns) — or any candidate of
-    /// an append-only table (no primary key, no position deletes) —
+    /// (key-delete, no inferred sort columns, and no protected snapshots unless the
+    /// table commits compactions in place) — or any candidate of an append-only
+    /// table (no primary key, no position deletes) —
     /// `compact_current_snapshot_small_files` rewrites only those paths and
     /// hard-links the rest; otherwise the runner falls back to a full-snapshot
     /// rewrite.
@@ -649,6 +689,302 @@ impl CompactionPickerConfig {
             max_files_per_pick: max_files_per_pick.max(2),
             max_merge_files: usize::MAX,
             tiers: CompactionTiers::from_target_file_size_bytes(target_file_size_bytes),
+        }
+    }
+}
+
+/// How many merge groups a pick of `files` files holding `total` bytes splits
+/// into: at most `max_groups`, and few enough that each could hold two files and
+/// `min_group_bytes`.
+fn merge_group_count(files: usize, total: u128, max_groups: usize, min_group_bytes: u64) -> usize {
+    let by_bytes = if min_group_bytes == 0 {
+        usize::MAX
+    } else {
+        usize::try_from(total / u128::from(min_group_bytes)).unwrap_or(usize::MAX)
+    };
+    max_groups.min(files / 2).min(by_bytes).max(1)
+}
+
+/// Splits a pass's picked files, `sizes` in pick order, into the merge groups it
+/// encodes side by side: contiguous ranges that together cover every index once.
+///
+/// At most `max_groups` groups, each at least two files (a group of one merges
+/// nothing) and at least `min_group_bytes` (a smaller group's output would land
+/// in the tier it merged and qualify again). Group boundaries fall where the
+/// running total first reaches each equal share of the bytes, so groups hold
+/// about the same bytes; a cut that would leave the groups after it fewer than
+/// two files or `min_group_bytes` each is not made, so there may be fewer
+/// groups. One range covering every file is the pass as a single merge.
+#[must_use]
+pub(crate) fn merge_group_ranges(
+    sizes: &[u64],
+    max_groups: usize,
+    min_group_bytes: u64,
+) -> Vec<std::ops::Range<usize>> {
+    let total: u128 = sizes.iter().map(|size| u128::from(*size)).sum();
+    let groups = merge_group_count(sizes.len(), total, max_groups, min_group_bytes);
+    if groups == 1 {
+        return std::iter::once(0..sizes.len()).collect();
+    }
+    let mut ranges = Vec::with_capacity(groups);
+    let floor = u128::from(min_group_bytes);
+    let mut start = 0;
+    let mut running: u128 = 0;
+    let mut group_bytes: u128 = 0;
+    for (index, size) in sizes.iter().enumerate() {
+        running += u128::from(*size);
+        group_bytes += u128::from(*size);
+        let cut = ranges.len() + 1;
+        if cut == groups {
+            break;
+        }
+        // The share of the bytes the groups so far should hold, and room for
+        // two files and the floor's bytes in each group still to come.
+        let share = total * cut as u128 / groups as u128;
+        let files_left = sizes.len() - (index + 1);
+        let groups_left = groups - cut;
+        if index + 1 - start >= 2
+            && group_bytes >= floor
+            && running >= share
+            && files_left >= 2 * groups_left
+            && total - running >= floor * groups_left as u128
+        {
+            ranges.push(start..index + 1);
+            start = index + 1;
+            group_bytes = 0;
+        }
+    }
+    ranges.push(start..sizes.len());
+    ranges
+}
+
+/// Splits a partitioned table's picked files, `sizes` in pick order and `keys`
+/// their partition keys, into the merge groups it encodes side by side: sets of
+/// indices that together cover every index once, each in pick order. A file
+/// whose key is `None` may hold rows of any key, so a pick that holds one is
+/// one group.
+///
+/// Its write gives each key in a group its own file, so a key whose files fell
+/// in two groups would keep a file from each. So a key goes to one group
+/// whole, and the groups hold about the same bytes. Only a key that holds more
+/// than one group's share of the bytes is cut, into about as many parts as it
+/// has shares, each at least two files and `min_group_bytes`, as
+/// [`merge_group_ranges`] cuts a pick, so the key ends with that many files
+/// instead of the many it had. At most `max_groups` groups; one group covering
+/// every file is the pass as a single merge. A group of whole keys may hold
+/// less than `min_group_bytes`: each key's output is its own file, as large as
+/// that key's input, however the keys are grouped.
+#[must_use]
+pub(crate) fn partitioned_merge_groups<K: Eq + std::hash::Hash>(
+    keys: &[Option<K>],
+    sizes: &[u64],
+    max_groups: usize,
+    min_group_bytes: u64,
+) -> Vec<Vec<usize>> {
+    debug_assert_eq!(keys.len(), sizes.len());
+    let whole = || std::iter::once((0..sizes.len()).collect()).collect();
+    let total: u128 = sizes.iter().map(|size| u128::from(*size)).sum();
+    let groups = merge_group_count(sizes.len(), total, max_groups, min_group_bytes);
+    if groups <= 1 || keys.len() != sizes.len() || keys.iter().any(Option::is_none) {
+        return whole();
+    }
+    let share = total.div_ceil(groups as u128).max(1);
+    // Each key's files, in pick order, keys in the order the pick first names them.
+    let mut key_files: Vec<Vec<usize>> = Vec::new();
+    let mut slot_of: std::collections::HashMap<&Option<K>, usize> =
+        std::collections::HashMap::with_capacity(keys.len());
+    for (index, key) in keys.iter().enumerate() {
+        let slot = *slot_of.entry(key).or_insert_with(|| {
+            key_files.push(Vec::new());
+            key_files.len() - 1
+        });
+        key_files[slot].push(index);
+    }
+    let bytes_of =
+        |files: &[usize]| -> u128 { files.iter().map(|index| u128::from(sizes[*index])).sum() };
+    // The units the groups are packed from: whole keys, and the parts of a key
+    // larger than a share.
+    let mut units: Vec<(u128, Vec<usize>)> = Vec::with_capacity(key_files.len());
+    for files in key_files {
+        let bytes = bytes_of(&files);
+        if bytes > share {
+            let parts = usize::try_from(bytes.div_ceil(share)).unwrap_or(usize::MAX);
+            let file_sizes: Vec<u64> = files.iter().map(|index| sizes[*index]).collect();
+            for range in merge_group_ranges(&file_sizes, parts, min_group_bytes) {
+                let part = files[range].to_vec();
+                units.push((bytes_of(&part), part));
+            }
+        } else {
+            units.push((bytes, files));
+        }
+    }
+    // Largest unit first, each into the group holding the fewest bytes so far.
+    // Ties keep pick order, so the split is the same for the same pick.
+    units.sort_by(|(a_bytes, a), (b_bytes, b)| b_bytes.cmp(a_bytes).then(a[0].cmp(&b[0])));
+    let mut packed: Vec<(u128, Vec<usize>)> = vec![(0, Vec::new()); groups];
+    for (bytes, files) in units {
+        if let Some((group_bytes, group)) = packed
+            .iter_mut()
+            .min_by(|(a, a_files), (b, b_files)| a.cmp(b).then(a_files.len().cmp(&b_files.len())))
+        {
+            *group_bytes += bytes;
+            group.extend(files);
+        }
+    }
+    let mut packed: Vec<Vec<usize>> = packed
+        .into_iter()
+        .map(|(_, mut group)| {
+            group.sort_unstable();
+            group
+        })
+        .filter(|group| !group.is_empty())
+        .collect();
+    packed.sort_unstable_by_key(|group| group[0]);
+    if packed.len() <= 1 {
+        return whole();
+    }
+    packed
+}
+
+/// The shortest pause [`CompactionBackoff`] holds a pass for after it runs out of
+/// memory, before the spread.
+pub(crate) const COMPACTION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// The longest pause [`CompactionBackoff`] holds a pass for.
+pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// Pauses one of a table's compaction passes after it runs out of memory: its
+/// small-file pass or its seq-prefix bake, each with a pause of its own (the caller
+/// records only those failures and commits; any `Err` it is given pauses). A pass
+/// that fails again each time it runs (a rewrite the memory pool cannot hold) would
+/// otherwise run after every write. A paused small-file pass spends no file credit,
+/// so the first trigger after the pause runs it. A pass that commits ends the pause
+/// and the run of failures; one that declines (a write in flight, the compaction
+/// lock held) keeps them.
+///
+/// The first failure in a row pauses the pass for as long as it ran, and at least
+/// [`COMPACTION_FAILURE_BACKOFF_MIN`]: a failure the pass would not meet again a
+/// moment later, such as a sort that lost memory to queries, retries soon. Each
+/// failure in a row doubles the pause, up to [`COMPACTION_FAILURE_BACKOFF_MAX`], and
+/// a pass is never paused for less than it ran, so a pass that holds writers off
+/// while it fails leaves them as long to catch up. A failure in a pass that started
+/// more than [`COMPACTION_FAILURE_BACKOFF_MAX`] after the last pause ended starts a
+/// new run. Each pause is spread by up to a fifth either way
+/// ([`failure_pause_spread_permille`]), so tables that fail together do not retry
+/// together.
+#[derive(Debug, Default)]
+pub(crate) struct CompactionBackoff {
+    pause: Mutex<Option<FailurePause>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FailurePause {
+    /// When the pause ends.
+    until: Instant,
+    /// How long it is, spread.
+    length: Duration,
+    /// How long it is before the spread, which the next failure in a row doubles.
+    base: Duration,
+}
+
+/// A spread for one failure pause, in thousandths of the pause: from 800 to 1200.
+/// Drawn from the standard library's per-process random hash keys, which each
+/// new hasher state advances, so it needs no random number crate.
+fn failure_pause_spread_permille() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    let [low, high, ..] = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        .to_le_bytes();
+    800 + u32::from(u16::from_le_bytes([low, high]) % 401)
+}
+
+impl CompactionBackoff {
+    /// While paused: how long the pause lasts, and how much of it is left.
+    pub(crate) fn current_pause(&self) -> Option<(Duration, Duration)> {
+        let now = Instant::now();
+        self.pause
+            .lock()
+            .and_then(|pause| (now < pause.until).then(|| (pause.length, pause.until - now)))
+    }
+
+    /// [`Self::current_pause`], if a failure recorded at or after `since`
+    /// started it.
+    pub(crate) fn pause_started_since(&self, since: Instant) -> Option<(Duration, Duration)> {
+        let now = Instant::now();
+        self.pause.lock().and_then(|pause| {
+            let started = pause.until.checked_sub(pause.length)?;
+            (now < pause.until && started >= since).then(|| (pause.length, pause.until - now))
+        })
+    }
+
+    /// Record the outcome of a pass that ran from `started` until now: `Ok(true)`
+    /// when it committed.
+    pub(crate) fn record<E>(&self, outcome: &Result<bool, E>, started: Instant) {
+        self.record_at(
+            outcome,
+            started,
+            Instant::now(),
+            failure_pause_spread_permille(),
+        );
+    }
+
+    /// [`Self::record`] for a pass that ended at `now`, spreading a pause by
+    /// `spread_permille` thousandths. Its quiet spell is measured from when it
+    /// started, so a pass that ran past the longest pause still counts as the next
+    /// failure in a row.
+    fn record_at<E>(
+        &self,
+        outcome: &Result<bool, E>,
+        started: Instant,
+        now: Instant,
+        spread_permille: u32,
+    ) {
+        let mut pause = self.pause.lock();
+        match outcome {
+            Ok(true) => *pause = None,
+            Ok(false) => {}
+            Err(_) => {
+                let ran = now.saturating_duration_since(started);
+                let base = match *pause {
+                    Some(last) if started <= last.until + COMPACTION_FAILURE_BACKOFF_MAX => {
+                        last.base.saturating_mul(2)
+                    }
+                    _ => COMPACTION_FAILURE_BACKOFF_MIN,
+                }
+                .max(ran)
+                .min(COMPACTION_FAILURE_BACKOFF_MAX);
+                let length = (base.saturating_mul(spread_permille) / 1000)
+                    .max(ran)
+                    .min(COMPACTION_FAILURE_BACKOFF_MAX);
+                *pause = Some(FailurePause {
+                    until: now + length,
+                    length,
+                    base,
+                });
+            }
+        }
+    }
+
+    /// How long the current or last pause was before its spread.
+    #[cfg(test)]
+    pub(crate) fn last_pause(&self) -> Option<Duration> {
+        self.pause.lock().map(|pause| pause.base)
+    }
+
+    /// End the current pause now, keeping its length for the next failure.
+    #[cfg(test)]
+    pub(crate) fn end_pause(&self) {
+        if let Some(pause) = self.pause.lock().as_mut() {
+            pause.until = Instant::now();
+        }
+    }
+
+    /// Hold the current pause for an hour from now, so a test's later steps meet
+    /// it however long they take.
+    #[cfg(test)]
+    pub(crate) fn hold_pause(&self) {
+        if let Some(pause) = self.pause.lock().as_mut() {
+            pause.until = Instant::now() + Duration::from_secs(3_600);
         }
     }
 }
@@ -744,15 +1080,17 @@ fn pick_from_bucket<P: Clone>(
         Tier::Small => small_merge_window(bucket, cfg.pick_files(), &cfg.tiers)?,
         Tier::Mid => {
             // We only need the K smallest entries — `select_nth_unstable_by_key`
-            // runs in O(N) expected time vs O(N log N) for a full sort, and the
-            // candidate downstream consumers (path collection + byte sum) don't
-            // depend on ordering within the picked set. See `compaction_picker`
-            // bench.
+            // runs in O(N) expected time vs O(N log N) for a full sort. See the
+            // `compaction_picker` bench. Those K are then sorted, so the pick is
+            // the smallest of them that one merge takes ([`mid_merge_len`]).
             let max_pick = cfg.pick_files().min(bucket.len());
             if max_pick < bucket.len() {
                 let _ = bucket.select_nth_unstable_by_key(max_pick, |entry| entry.size_bytes);
             }
-            &bucket[..max_pick]
+            let smallest = &mut bucket[..max_pick];
+            smallest.sort_unstable_by_key(|entry| entry.size_bytes);
+            let len = mid_merge_len(smallest, &cfg.tiers);
+            &bucket[..len]
         }
     };
     let picked_bytes: u64 = picked.iter().map(|entry| entry.size_bytes).sum();
@@ -905,6 +1243,113 @@ pub(crate) fn pick_append_only_candidates<P: Clone>(
             total_bytes: picked.iter().map(|entry| entry.size_bytes).sum(),
         })
     })
+}
+
+/// The Mid-tier files that merges wrote back with the rows and bytes they read.
+///
+/// The writer cuts a merge's rows, in their order, into files near the target
+/// size. A file whose rows come before its neighbours' and fill one such cut
+/// comes back as it was read, and where that cut is below the Mid tier's bound,
+/// every Mid merge would take it again for nothing. So after the first such
+/// merge the file sits out one pick, and after each further one in a row twice
+/// as many as before. Then it is offered again, since it may merge with files
+/// written meanwhile. The wait needs no upper limit: it is at most one pick longer
+/// than all the file's waits before it together, and scans read the file as ever.
+///
+/// Held in memory only: a process that opens the table merges such a file once
+/// more.
+#[derive(Debug, Default)]
+pub(crate) struct ReturnedFiles {
+    /// By file name. A file whose wait is over stays, for the length of its next.
+    files: HashMap<String, ReturnedFile>,
+    /// The Mid files listed for the last pick that took Mid files or counted
+    /// toward the waits.
+    listed: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReturnedFile {
+    /// How many merges in a row wrote the file back.
+    merges: u32,
+    /// How many picks it still sits out.
+    picks_left: u64,
+}
+
+impl ReturnedFiles {
+    /// Forget every file not in `mid`, the names of the snapshot's Mid files: one
+    /// merged or removed, and one a change of the target size moved to another tier.
+    pub(crate) fn retain(&mut self, mid: &HashSet<&str>) {
+        self.files.retain(|name, _| mid.contains(name.as_str()));
+    }
+
+    /// Forget the file `name`, so the next pick is offered it. Returns whether it
+    /// sat out picks.
+    pub(crate) fn forget(&mut self, name: &str) -> bool {
+        self.files
+            .remove(name)
+            .is_some_and(|file| file.picks_left > 0)
+    }
+
+    /// Whether the file sits out this pick.
+    #[must_use]
+    pub(crate) fn sits_out(&self, name: &str) -> bool {
+        self.files.get(name).is_some_and(|file| file.picks_left > 0)
+    }
+
+    /// Whether any file sits out this pick.
+    #[must_use]
+    pub(crate) fn any_sits_out(&self) -> bool {
+        self.files.values().any(|file| file.picks_left > 0)
+    }
+
+    /// Count a pick from a snapshot whose Mid files are `mid` toward the waits,
+    /// when it took Mid files (`took_mid`) or found nothing to merge though a Mid
+    /// file was written since the last pick that counted. Any other pick would
+    /// find the same files again, and a table without writes would go on merging
+    /// them. Returns whether a file's wait ended, so the next pick can differ.
+    pub(crate) fn count_pick(&mut self, mid: &HashSet<&str>, took_mid: bool) -> bool {
+        let written_since = || {
+            mid.iter()
+                .any(|name| !self.listed.contains(*name) && !self.files.contains_key(*name))
+        };
+        if !took_mid && (self.files.is_empty() || !written_since()) {
+            return false;
+        }
+        self.listed = mid.iter().map(|name| (*name).to_string()).collect();
+        let mut ended = false;
+        for file in self.files.values_mut().filter(|file| file.picks_left > 0) {
+            file.picks_left -= 1;
+            ended |= file.picks_left == 0;
+        }
+        ended
+    }
+
+    /// Record a committed merge of Mid files, whose pick
+    /// [`count_pick`](Self::count_pick) counted: each of `written`, the Mid files
+    /// it wrote, with the rows and bytes of one of `read` is that file written
+    /// back. Both are `(name, (rows, bytes))`.
+    pub(crate) fn record_merge<'a>(
+        &mut self,
+        read: impl IntoIterator<Item = (&'a str, (u64, i64))>,
+        written: impl IntoIterator<Item = (&'a str, (u64, i64))>,
+    ) {
+        let mut unmatched: HashMap<(u64, i64), Vec<u32>> = HashMap::new();
+        for (name, shape) in read {
+            let merges = self.files.remove(name).map_or(0, |file| file.merges);
+            unmatched.entry(shape).or_default().push(merges);
+        }
+        for (name, shape) in written {
+            if let Some(merges) = unmatched.get_mut(&shape).and_then(Vec::pop) {
+                self.files.insert(
+                    name.to_string(),
+                    ReturnedFile {
+                        merges: merges.saturating_add(1),
+                        picks_left: 1 << merges.min(63),
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// How far [`extend_candidate_to_bytes`] extends a candidate.
@@ -2315,6 +2760,71 @@ mod tests {
         assert_eq!(candidate.total_bytes, expected_bytes);
     }
 
+    /// A busy table reaches its Mid tier with many files in it. One pass takes
+    /// the smallest of them that hold at most four target files of bytes, not
+    /// a full pick of files: 100..=108 MiB hold 936 MiB, and the 109 MiB file
+    /// would take the pass past 1 GiB.
+    #[test]
+    fn a_mid_pick_holds_at_most_four_target_files_of_bytes() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = default_cfg();
+        // Largest first, so the pick is by size and not by position.
+        let sizes: Vec<u64> = (100..=124).rev().map(|mib| mib * MIB).collect();
+        let candidate = pick_candidates(entries(&sizes), &cfg).expect("the Mid tier qualifies");
+        let mut picked = candidate.paths.clone();
+        picked.sort_unstable();
+        let expected: Vec<String> = (16..=24).map(|i| format!("file_{i:04}.vortex")).collect();
+        assert_eq!(
+            (candidate.tier, picked, candidate.total_bytes),
+            (Tier::Mid, expected, 936 * MIB)
+        );
+    }
+
+    /// Files that fill the budget to the byte are all taken, and the next is not.
+    #[test]
+    fn a_mid_pick_fills_its_byte_budget_exactly() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = default_cfg();
+        let candidate =
+            pick_candidates(entries(&[64 * MIB; 20]), &cfg).expect("the Mid tier qualifies");
+        assert_eq!(
+            (candidate.tier, candidate.paths.len(), candidate.total_bytes),
+            (Tier::Mid, 16, 1024 * MIB)
+        );
+    }
+
+    /// A pick still merges when two files alone are past the budget, which a
+    /// target under a file's size makes possible: a tier that qualifies merges.
+    #[test]
+    fn a_mid_pick_takes_two_files_whatever_the_budget() {
+        let tiers = CompactionTiers {
+            small_max_bytes: 10,
+            mid_max_bytes: 100,
+            target_file_size: 20,
+        };
+        let cfg = CompactionPickerConfig {
+            trigger_files: 2,
+            max_files_per_pick: 32,
+            max_merge_files: usize::MAX,
+            tiers,
+        };
+        let candidate =
+            pick_candidates(entries(&[90, 70, 60]), &cfg).expect("the Mid tier qualifies");
+        let mut picked = candidate.paths.clone();
+        picked.sort_unstable();
+        assert_eq!(
+            (candidate.tier, picked, candidate.total_bytes),
+            (
+                Tier::Mid,
+                vec![
+                    "file_0001.vortex".to_string(),
+                    "file_0002.vortex".to_string()
+                ],
+                130
+            )
+        );
+    }
+
     #[test]
     fn picker_promotes_to_mid_tier_when_small_tier_drained() {
         let cfg = default_cfg();
@@ -2323,6 +2833,198 @@ mod tests {
         let files = entries(&[64 * 1024 * 1024; 8]);
         let candidate = pick_candidates(files.iter().cloned(), &cfg).expect("expected a candidate");
         assert_eq!(candidate.tier, Tier::Mid);
+    }
+
+    /// Failures in a row double the pause, and a pass that declines between them
+    /// keeps it. A pass that commits ends it, and so does a quiet spell: a failure
+    /// long after the last pause ended starts at the shortest pause again.
+    #[test]
+    fn the_failure_pause_doubles_until_a_pass_commits_or_failures_stop() {
+        let backoff = CompactionBackoff::default();
+        backoff.record(&Err::<bool, ()>(()), Instant::now());
+        backoff.end_pause();
+        backoff.record(&Ok::<bool, ()>(false), Instant::now());
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a pass that declines keeps the pause"
+        );
+        backoff.record(&Err::<bool, ()>(()), Instant::now());
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+            "a failure in a row doubles it"
+        );
+        backoff.record(&Ok::<bool, ()>(true), Instant::now());
+        assert_eq!(backoff.last_pause(), None, "a pass that commits ends it");
+        assert_eq!(backoff.current_pause(), None);
+
+        // The window runs for the longest pause from when the last pause ended,
+        // to when the next failing pass started.
+        let second = Duration::from_secs(1);
+        let minute = Duration::from_secs(60);
+        let start = Instant::now();
+        backoff.record_at(&Err::<bool, ()>(()), start, start, 1000);
+        let ended = start + COMPACTION_FAILURE_BACKOFF_MIN;
+        let inside = ended + COMPACTION_FAILURE_BACKOFF_MAX.saturating_sub(second);
+        backoff.record_at(&Err::<bool, ()>(()), inside, inside, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+            "a failure just inside the window doubles the pause"
+        );
+        let ended = inside + COMPACTION_FAILURE_BACKOFF_MIN * 2;
+        let late = ended + COMPACTION_FAILURE_BACKOFF_MAX + second;
+        backoff.record_at(&Err::<bool, ()>(()), late, late, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a failure past the window starts over"
+        );
+
+        // A pass that starts as the pause ends and fails long after is the next
+        // failure in a row, and pauses for as long as it ran.
+        let ended = late + COMPACTION_FAILURE_BACKOFF_MIN;
+        let failed = ended + COMPACTION_FAILURE_BACKOFF_MAX + minute;
+        backoff.record_at(&Err::<bool, ()>(()), ended, failed, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MAX),
+            "a pass that ran past the longest pause pauses for the longest"
+        );
+        backoff.record_at(&Ok::<bool, ()>(true), failed, failed, 1000);
+        let started = failed + minute;
+        let failed = started + 3 * minute;
+        backoff.record_at(&Err::<bool, ()>(()), started, failed, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(3 * minute),
+            "a first failure that ran three minutes pauses three minutes"
+        );
+        // A pass that starts just inside the window and fails just past it, sooner
+        // than the doubled pause, is the next failure in a row: the window runs to
+        // when it started.
+        backoff.record_at(&Ok::<bool, ()>(true), failed, failed, 1000);
+        let start = failed + minute;
+        backoff.record_at(&Err::<bool, ()>(()), start, start, 1000);
+        let ended = start + COMPACTION_FAILURE_BACKOFF_MIN;
+        let half_second = Duration::from_millis(500);
+        let started = ended + COMPACTION_FAILURE_BACKOFF_MAX.saturating_sub(half_second);
+        let failed = started + second;
+        backoff.record_at(&Err::<bool, ()>(()), started, failed, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(2 * second),
+            "a pass that started inside the window doubles the pause, though it failed past it"
+        );
+
+        // A first failure pauses for as long as its pass ran, and each failure in a
+        // row doubles that, as a commit ends the run.
+        backoff.record_at(&Ok::<bool, ()>(true), failed, failed, 1000);
+        let started = failed + minute;
+        let ran = Duration::from_millis(1_800);
+        backoff.record_at(&Err::<bool, ()>(()), started, started + ran, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(ran),
+            "a first failure pauses as long as it ran"
+        );
+        let started = started + 2 * ran;
+        backoff.record_at(&Err::<bool, ()>(()), started, started + ran, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(2 * ran),
+            "the next failure in a row doubles it"
+        );
+        backoff.record_at(&Ok::<bool, ()>(true), started + ran, started + ran, 1000);
+        let started = started + 2 * ran;
+        backoff.record_at(&Err::<bool, ()>(()), started, started + ran, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(ran),
+            "a commit ends the run, so the next failure starts it again"
+        );
+    }
+
+    /// Each pause is spread by up to a fifth either way, so tables that fail together
+    /// retry apart, and never past the longest pause. The next failure in a row
+    /// doubles the pause before its spread.
+    #[test]
+    fn a_failure_pause_is_spread_by_up_to_a_fifth() {
+        let lengths: Vec<Duration> = (0..64)
+            .map(|_| {
+                let backoff = CompactionBackoff::default();
+                backoff.record(&Err::<bool, ()>(()), Instant::now());
+                assert_eq!(backoff.last_pause(), Some(COMPACTION_FAILURE_BACKOFF_MIN));
+                backoff
+                    .current_pause()
+                    .map(|(length, _)| length)
+                    .expect("the failure pauses the pass")
+            })
+            .collect();
+        let shortest = COMPACTION_FAILURE_BACKOFF_MIN * 4 / 5;
+        let longest = COMPACTION_FAILURE_BACKOFF_MIN * 6 / 5;
+        assert!(
+            lengths
+                .iter()
+                .all(|length| (shortest..=longest).contains(length)),
+            "{lengths:?}"
+        );
+        assert!(
+            lengths.iter().any(|length| *length != lengths[0]),
+            "the pauses differ: {lengths:?}"
+        );
+
+        let backoff = CompactionBackoff::default();
+        let now = Instant::now();
+        backoff.record_at(&Err::<bool, ()>(()), now, now, 1200);
+        assert_eq!(
+            backoff.current_pause().map(|(length, _)| length),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 6 / 5)
+        );
+        let started = now + COMPACTION_FAILURE_BACKOFF_MIN * 2;
+        backoff.record_at(&Err::<bool, ()>(()), started, started, 1200);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+            "the next failure doubles the length before the spread"
+        );
+        let started = started + COMPACTION_FAILURE_BACKOFF_MAX;
+        backoff.record_at(
+            &Err::<bool, ()>(()),
+            started,
+            started + COMPACTION_FAILURE_BACKOFF_MAX,
+            1200,
+        );
+        assert_eq!(
+            backoff.pause.lock().map(|pause| pause.length),
+            Some(COMPACTION_FAILURE_BACKOFF_MAX),
+            "the spread never takes a pause past the longest"
+        );
+    }
+
+    /// A pause is attributed to a pass only when a failure since that pass began
+    /// started it.
+    #[test]
+    fn a_pause_belongs_to_the_failure_that_started_it() {
+        let backoff = CompactionBackoff::default();
+        let started = Instant::now();
+        backoff.record_at(&Err::<bool, ()>(()), started, started, 1000);
+        let before = started
+            .checked_sub(Duration::from_secs(1))
+            .expect("an earlier instant");
+        assert_eq!(
+            backoff
+                .pause_started_since(before)
+                .map(|(length, _)| length),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a pass that began before the failure started the pause"
+        );
+        assert_eq!(
+            backoff.pause_started_since(started + Duration::from_millis(1)),
+            None,
+            "a pass that began after the failure did not"
+        );
     }
 
     #[test]
@@ -2815,5 +3517,320 @@ mod tests {
             "a compactor dropped unpolled with its runtime reads as stopped and tells \
              its runner once"
         );
+    }
+
+    /// The groups a pass splits its pick into tile the pick in order, hold two
+    /// files or more each, and stay within the group cap and the bytes floor.
+    #[test]
+    #[expect(
+        clippy::single_range_in_vec_init,
+        reason = "a case's expected groups are ranges, and a pass that stays one merge has one"
+    )]
+    fn merge_groups_tile_the_pick_within_the_caps() {
+        /// The file sizes, group cap and bytes floor, and the groups expected.
+        type Case<'a> = (&'a [u64], usize, u64, &'a [std::ops::Range<usize>]);
+        let cases: &[Case] = &[
+            (&[], 3, 10, &[0..0]),
+            (&[5], 3, 1, &[0..1]),
+            (&[5, 5, 5], 3, 1, &[0..3]),
+            (&[5, 5, 5, 5], 1, 1, &[0..4]),
+            (&[5, 5, 5, 5], 2, 1, &[0..2, 2..4]),
+            (&[5, 5, 5, 5, 5, 5], 3, 1, &[0..2, 2..4, 4..6]),
+            // The bytes floor allows two groups of 15 bytes, not three.
+            (&[5, 5, 5, 5, 5, 5], 3, 15, &[0..3, 3..6]),
+            // A floor above the pick's bytes keeps one merge.
+            (&[5, 5, 5, 5], 4, 100, &[0..4]),
+            // One large file fills the first share; the rest share the second.
+            (&[40, 1, 1, 1, 1, 1], 2, 1, &[0..2, 2..6]),
+            // The same pick under a floor of 20 has 45 bytes, two groups' worth on
+            // average, but no cut leaves both groups 20 bytes, so it stays one merge.
+            (&[40, 1, 1, 1, 1, 1], 2, 20, &[0..6]),
+            // A floor of 10 cuts at the first share, 14 bytes, which leaves the
+            // second group 11.
+            (&[1, 1, 1, 1, 10, 10, 1], 2, 10, &[0..5, 5..7]),
+            // A floor of zero leaves the group cap and file counts to decide.
+            (&[1, 1, 1, 1, 1], 4, 0, &[0..2, 2..5]),
+        ];
+        for (sizes, max_groups, floor, expected) in cases {
+            assert_eq!(
+                merge_group_ranges(sizes, *max_groups, *floor),
+                expected.to_vec(),
+                "sizes {sizes:?}, at most {max_groups} groups, floor {floor}"
+            );
+        }
+    }
+
+    /// Over seeded random picks, every split tiles the pick exactly once, in
+    /// order, with at least two files a group, at most the cap, and at most as
+    /// many groups as the floor allows.
+    #[test]
+    fn merge_groups_seeded_sweep_keeps_every_file_once() {
+        let seed: u64 = 0x5eed_2026_1220;
+        eprintln!("merge_groups_seeded_sweep_keeps_every_file_once seed {seed:#x}");
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        for _ in 0..20_000 {
+            let len = usize::try_from(next() % 300).expect("small");
+            let sizes: Vec<u64> = (0..len).map(|_| 1 + next() % 8_000_000).collect();
+            let max_groups = usize::try_from(1 + next() % 5).expect("small");
+            let floor = next() % 400_000_000;
+            let ranges = merge_group_ranges(&sizes, max_groups, floor);
+            let mut covered = 0;
+            for range in &ranges {
+                assert_eq!(range.start, covered, "ranges are contiguous: {ranges:?}");
+                covered = range.end;
+            }
+            assert_eq!(covered, sizes.len(), "ranges cover the pick: {ranges:?}");
+            assert!(
+                ranges.len() <= max_groups.max(1),
+                "{ranges:?} over cap {max_groups}"
+            );
+            if ranges.len() > 1 {
+                let total: u64 = sizes.iter().sum();
+                assert!(
+                    ranges.iter().all(|range| range.len() >= 2),
+                    "a group of one file: {ranges:?}"
+                );
+                assert!(
+                    ranges
+                        .iter()
+                        .all(|range| sizes[range.clone()].iter().sum::<u64>() >= floor),
+                    "a group under floor {floor} of {total} bytes: {ranges:?}"
+                );
+            }
+        }
+    }
+
+    /// A partitioned pick is split by key: each key goes to one group whole, and
+    /// only a key over a group's share of the bytes is cut, into parts of two
+    /// files or more. Expected groups are worked by hand from that rule.
+    #[test]
+    fn partitioned_merge_groups_keep_each_key_whole_unless_it_outgrows_a_share() {
+        /// Keys ('?' for none recorded) and sizes in pick order, group cap and bytes
+        /// floor, groups expected.
+        type Case<'a> = (&'a [char], &'a [u64], usize, u64, &'a [&'a [usize]]);
+        let cases: &[Case] = &[
+            // Pick order interleaves the keys; the groups do not.
+            (
+                &['a', 'b', 'a', 'b'],
+                &[5, 5, 5, 5],
+                2,
+                0,
+                &[&[0, 2], &[1, 3]],
+            ),
+            // Key a, 30 of 35 bytes, is over a share (12) and cut into three parts;
+            // key b joins the first group.
+            (
+                &['a', 'a', 'a', 'a', 'a', 'a', 'b'],
+                &[5, 5, 5, 5, 5, 5, 5],
+                3,
+                0,
+                &[&[0, 1, 6], &[2, 3], &[4, 5]],
+            ),
+            // The floor allows one group of 15 bytes, not two.
+            (
+                &['a', 'a', 'b', 'b'],
+                &[5, 5, 5, 5],
+                2,
+                15,
+                &[&[0, 1, 2, 3]],
+            ),
+            // One group asked for.
+            (&['a', 'b', 'a', 'b'], &[5, 5, 5, 5], 1, 0, &[&[0, 1, 2, 3]]),
+            // Two keys of very different sizes: the large one is cut, the small
+            // one rides with a part.
+            (
+                &['a', 'b', 'a', 'a', 'a'],
+                &[10, 1, 10, 10, 10],
+                2,
+                0,
+                &[&[0, 1, 2], &[3, 4]],
+            ),
+            (&[], &[], 3, 0, &[&[]]),
+            // A file with no recorded key ('?') may hold rows of any key, so the
+            // pass that would split as the first case stays one merge.
+            (&['a', 'b', 'a', '?'], &[5, 5, 5, 5], 2, 0, &[&[0, 1, 2, 3]]),
+        ];
+        for (keys, sizes, max_groups, floor, expected) in cases {
+            let expected: Vec<Vec<usize>> = expected.iter().map(|group| group.to_vec()).collect();
+            let keys: Vec<Option<char>> = keys
+                .iter()
+                .map(|key| (*key != '?').then_some(*key))
+                .collect();
+            assert_eq!(
+                partitioned_merge_groups(&keys, sizes, *max_groups, *floor),
+                expected,
+                "keys {keys:?}, sizes {sizes:?}, at most {max_groups} groups, floor {floor}"
+            );
+        }
+    }
+
+    /// Over seeded random picks, the groups cover every file once, in pick order
+    /// within each group, stay within the cap, and never split a key that holds
+    /// no more than its share of the groups the pick allows; a key that is split
+    /// has two files or more, and the floor's bytes, in each group it is in.
+    #[test]
+    fn partitioned_merge_groups_cover_the_pick_and_split_only_large_keys() {
+        let seed: u64 = 0x5EED_17780;
+        eprintln!("seed {seed:#x}");
+        let mut state = seed;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        for case in 0..5_000 {
+            let files = usize::try_from(next(40)).expect("file count");
+            let key_count = next(6) + 1;
+            let keys: Vec<Option<u64>> = (0..files).map(|_| Some(next(key_count))).collect();
+            let sizes: Vec<u64> = (0..files).map(|_| next(100) + 1).collect();
+            let max_groups = usize::try_from(next(5) + 1).expect("cap");
+            let floor = if next(2) == 0 { 0 } else { next(200) };
+            let groups = partitioned_merge_groups(&keys, &sizes, max_groups, floor);
+            let context = format!(
+                "case {case}: keys {keys:?}, sizes {sizes:?}, cap {max_groups}, floor {floor}: {groups:?}"
+            );
+            assert!(groups.len() <= max_groups, "{context}");
+            let mut covered: Vec<usize> = groups.iter().flatten().copied().collect();
+            assert!(groups.iter().all(|group| group.is_sorted()), "{context}");
+            covered.sort_unstable();
+            assert_eq!(covered, (0..files).collect::<Vec<_>>(), "{context}");
+            if groups.len() < 2 {
+                continue;
+            }
+            let total: u64 = sizes.iter().sum();
+            for key in 0..key_count {
+                let holding: Vec<&Vec<usize>> = groups
+                    .iter()
+                    .filter(|group| group.iter().any(|index| keys[*index] == Some(key)))
+                    .collect();
+                if holding.len() < 2 {
+                    continue;
+                }
+                let key_bytes: u64 = (0..files)
+                    .filter(|index| keys[*index] == Some(key))
+                    .map(|index| sizes[index])
+                    .sum();
+                // A key is cut only past its share of the groups the pick allows.
+                let allowed = merge_group_count(files, u128::from(total), max_groups, floor);
+                assert!(
+                    u128::from(key_bytes) > u128::from(total).div_ceil(allowed as u128),
+                    "key {key} of {key_bytes} bytes was split: {context}"
+                );
+                for group in holding {
+                    let part: Vec<usize> = group
+                        .iter()
+                        .copied()
+                        .filter(|index| keys[*index] == Some(key))
+                        .collect();
+                    assert!(part.len() >= 2, "key {key} part {part:?}: {context}");
+                    assert!(
+                        part.iter().map(|index| sizes[*index]).sum::<u64>() >= floor,
+                        "key {key} part {part:?} under the floor: {context}"
+                    );
+                }
+            }
+        }
+    }
+
+    const MIB: i64 = 1024 * 1024;
+
+    fn mid(names: &[&'static str]) -> HashSet<&'static str> {
+        names.iter().copied().collect()
+    }
+
+    /// A file merges keep writing back sits out 1, 2 and then 4 picks, and is
+    /// offered to the pick after each wait. A merge that changes it ends the
+    /// count: written back again later, it sits out one pick.
+    #[test]
+    fn a_file_written_back_sits_out_twice_as_many_picks_each_time() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        let mut name = "w0";
+        for (next, picks) in [("w1", 1), ("w2", 2), ("w3", 4)] {
+            returned.record_merge([("a", (9, MIB)), (name, shape)], [(next, shape)]);
+            for left in (0..picks).rev() {
+                assert!(
+                    returned.sits_out(next),
+                    "{next} with {left} picks after this one"
+                );
+                assert_eq!(returned.count_pick(&mid(&[next, "b"]), true), left == 0);
+            }
+            assert!(
+                !returned.sits_out(next),
+                "{next} is offered after {picks} picks"
+            );
+            name = next;
+        }
+        returned.record_merge([("w3", shape)], [("changed", (281, 125 * MIB))]);
+        assert!(
+            !returned.any_sits_out(),
+            "a changed output is not a file written back"
+        );
+        returned.record_merge([("changed", shape)], [("w4", shape)]);
+        assert!(
+            returned.count_pick(&mid(&["w4"]), true),
+            "one pick, as the first time"
+        );
+    }
+
+    /// Each output stands for one input: two outputs with one input's rows and
+    /// bytes are not both that file.
+    #[test]
+    fn an_output_is_matched_to_one_input() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        returned.record_merge(
+            [("a", shape), ("b", (300, 70 * MIB))],
+            [("x", shape), ("y", shape), ("z", (300, 71 * MIB))],
+        );
+        let waiting = ["x", "y", "z"].map(|name| returned.sits_out(name));
+        assert_eq!(waiting, [true, false, false]);
+    }
+
+    /// A pick that finds nothing counts toward the waits only once for each time
+    /// Mid files were written, so a table without writes stops merging, and one
+    /// with writes offers the file again even if nothing else ever merges.
+    #[test]
+    fn only_new_files_end_a_wait_when_nothing_merges() {
+        let shape = (281, 124 * MIB);
+        let mut returned = ReturnedFiles::default();
+        assert!(!returned.count_pick(&mid(&["w", "b"]), true));
+        returned.record_merge([("w", shape)], [("w1", shape)]);
+        returned.record_merge([("w1", shape)], [("w2", shape)]);
+        for _ in 0..8 {
+            assert!(!returned.count_pick(&mid(&["w2", "b"]), false));
+        }
+        assert!(returned.sits_out("w2"), "no file was written since");
+        assert!(!returned.count_pick(&mid(&["w2", "b", "c"]), false));
+        assert!(!returned.count_pick(&mid(&["w2", "b", "c"]), false));
+        assert!(returned.sits_out("w2"), "one new file counts for one pick");
+        assert!(returned.count_pick(&mid(&["w2", "b", "c", "d"]), false));
+        assert!(!returned.sits_out("w2"));
+    }
+
+    /// Files the snapshot no longer holds as Mid files leave no entry behind.
+    #[test]
+    fn files_that_are_gone_are_forgotten() {
+        let names: Vec<String> = (0..1000).map(|i| format!("f{i}")).collect();
+        let files = || {
+            names
+                .iter()
+                .enumerate()
+                .map(|(rows, name)| (name.as_str(), (rows as u64, 100 * MIB)))
+        };
+        let mut returned = ReturnedFiles::default();
+        returned.record_merge(files(), files());
+        assert_eq!(returned.files.len(), 1000);
+        returned.retain(&mid(&["f7"]));
+        assert_eq!(returned.files.keys().collect::<Vec<_>>(), ["f7"]);
+        assert!(returned.forget("f7"));
+        assert!(returned.files.is_empty());
     }
 }

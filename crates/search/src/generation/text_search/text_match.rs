@@ -51,6 +51,7 @@ use tantivy::{
     tokenizer::TokenizerManager,
 };
 
+use crate::index::native_text::NativeTextIndex;
 use crate::provider::base_table_scan;
 
 use super::{
@@ -85,7 +86,7 @@ impl Display for TextMatchQuery {
 pub struct TextMatchScan<'a> {
     pub query: &'a TextMatchQuery,
     /// Indexes into [`TextMatchBackend::schema`].
-    pub projection: Option<&'a Vec<usize>>,
+    pub projection: Option<&'a [usize]>,
     /// Unqualified filters that [`TextMatchBackend::supports_filters_pushdown`] accepted.
     pub filters: &'a [Expr],
     pub limit: Option<usize>,
@@ -107,9 +108,11 @@ pub trait TextMatchBackend: Debug + Send + Sync {
     /// query fails before any data is read.
     fn validate_query(&self, query: &TextMatchQuery) -> DataFusionResult<()>;
 
-    /// How the backend applies each filter. See [`TableProvider::supports_filters_pushdown`].
+    /// How the backend applies each filter to the rows that match `query`. See
+    /// [`TableProvider::supports_filters_pushdown`].
     fn supports_filters_pushdown(
         &self,
+        query: &TextMatchQuery,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>>;
 
@@ -164,13 +167,13 @@ impl TableProvider for TextMatchProvider {
         &self,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        self.backend.supports_filters_pushdown(filters)
+        self.backend.supports_filters_pushdown(&self.query, filters)
     }
 
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -236,6 +239,7 @@ impl TextMatchBackend for TantivyTextMatchBackend {
     /// Every filter is applied exactly: the plan filters the table before the join.
     fn supports_filters_pushdown(
         &self,
+        _query: &TextMatchQuery,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
         Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
@@ -323,6 +327,59 @@ impl TextMatchBackend for TantivyTextMatchBackend {
             Some(limit) => Arc::new(CoalescePartitionsExec::new(join).with_fetch(Some(limit))),
             None => join,
         })
+    }
+}
+
+/// Reads `text_match` hits from an index that the table's accelerator stores and reads itself
+/// (a [`NativeTextIndex`]), such as Cayenne's index runs. The accelerator returns the matching
+/// rows directly, so there is no join back to the table.
+#[derive(Debug)]
+pub struct NativeTextMatchBackend {
+    index: NativeTextIndex,
+    schema: SchemaRef,
+}
+
+impl NativeTextMatchBackend {
+    /// `schema` is the schema of the table that `index` indexes.
+    #[must_use]
+    pub fn new(index: NativeTextIndex, schema: SchemaRef) -> Self {
+        Self { index, schema }
+    }
+}
+
+#[async_trait]
+impl TextMatchBackend for NativeTextMatchBackend {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn validate_query(&self, query: &TextMatchQuery) -> DataFusionResult<()> {
+        self.index.matches(query.as_str()).map(|_| ())
+    }
+
+    /// The accelerator decides: it reports `Exact` for the filters it evaluates on the
+    /// matching rows, and `DataFusion` applies the others above the scan. With every filter
+    /// exact, `DataFusion` pushes a `LIMIT` into the scan, so the accelerator can stop reading
+    /// rows once enough of them pass the filters.
+    fn supports_filters_pushdown(
+        &self,
+        query: &TextMatchQuery,
+        filters: &[&Expr],
+    ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
+        self.index
+            .matches(query.as_str())?
+            .supports_filters_pushdown(filters)
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        request: TextMatchScan<'_>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let provider = self.index.matches(request.query.as_str())?;
+        provider
+            .scan(state, request.projection, request.filters, request.limit)
+            .await
     }
 }
 

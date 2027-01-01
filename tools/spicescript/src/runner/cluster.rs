@@ -88,8 +88,6 @@ pub(super) fn check_bridged_sources<'a>(
     Ok(())
 }
 
-/// Starts every executor of the instance that is not running, and waits for
-/// the scheduler to report all the running ones ready to take work.
 /// Starts the instance's executors and waits for them: until they are ready
 /// to take work, or, with `joined_only` (a `start` that does not wait for
 /// readiness), until they have registered with the scheduler, since an
@@ -103,21 +101,64 @@ pub(super) async fn start_executors(
         return Ok(());
     }
     let active = instance.active_executors;
-    for (index, executor) in instance.executors.iter_mut().enumerate().take(active) {
-        if !executor.is_running() {
-            if let Some(name) = executor.container_name() {
-                // The combination reserved this room before it took its
-                // `--jobs` slots; this waits only if something outside the
-                // run took it meanwhile, or for a restart.
-                crate::keyquota::wait_for_room(1, &format!("executor container {name}")).await?;
-            }
-            executor.start(&instance.spicepod_yaml)?;
-            executor.wait_health(timeout).await?;
+    let starting: Vec<usize> = instance
+        .executors
+        .iter_mut()
+        .enumerate()
+        .take(active)
+        .filter_map(|(index, executor)| (!executor.is_running()).then_some(index))
+        .collect();
+    let containers: Vec<String> = starting
+        .iter()
+        .filter_map(|&index| {
+            instance.executors[index]
+                .container_name()
+                .map(str::to_owned)
+        })
+        .collect();
+    if !containers.is_empty() {
+        // The combination reserved this room before it took its `--jobs`
+        // slots; this waits only if something outside the run took it
+        // meanwhile, or for a restart.
+        crate::keyquota::wait_for_room(
+            containers.len() as u64,
+            &format!("executor containers {}", containers.join(", ")),
+        )
+        .await?;
+    }
+    // Every executor starts before any is waited on, so they register with
+    // the scheduler together: it places partitions only on executors that
+    // have registered, and moves none to one that registers later.
+    for &index in &starting {
+        let executor = &mut instance.executors[index];
+        executor.set_executor_data_retention(&instance.spicepod_yaml);
+        executor.start(&instance.spicepod_yaml)?;
+    }
+    let healthy = futures::future::join_all(
+        instance
+            .executors
+            .iter_mut()
+            .enumerate()
+            .filter(|(index, _)| starting.contains(index))
+            .map(|(index, executor)| async move { (index, executor.wait_health(timeout).await) }),
+    )
+    .await;
+    let mut first_error = None;
+    for (index, result) in healthy {
+        match result {
             // Healthy, so its container is running and holds its own key.
-            if let Some(key_room) = &mut instance.key_room {
-                key_room.executor_started(index);
+            Ok(()) => {
+                if let Some(key_room) = &mut instance.key_room {
+                    key_room.executor_started(index);
+                }
+            }
+            Err(err) => {
+                first_error.get_or_insert(err);
             }
         }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
     }
     let mut running = 0;
     for executor in &mut instance.executors {

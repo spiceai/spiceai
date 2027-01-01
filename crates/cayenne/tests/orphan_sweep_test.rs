@@ -292,7 +292,6 @@ impl Rig {
                 new_dataset_folder(name)
             )
         });
-        let data_prefix = data_url.trim_start_matches("s3://bucket/").to_string();
         let ctx = SessionContext::new();
         let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
         let builder = crate::common::table_builder_on_store(
@@ -329,6 +328,8 @@ impl Rig {
                 .expect("create the table")
         };
         let table = Arc::new(table);
+        let data_url = table.table_path_str().to_string();
+        let data_prefix = crate::common::data_prefix_in("s3://bucket", &table);
         table.set_orphan_age_floor(FLOOR);
         ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
             .expect("register");
@@ -627,7 +628,7 @@ async fn a_write_in_flight_keeps_its_uploaded_files_whatever_their_age() {
     rig.faults.arm(
         Op::Cas,
         move |path: &Path| path == &dataset_head,
-        Fault::Hold,
+        Fault::Stall,
     );
     let writer = {
         let placed = Arc::clone(&placed);
@@ -692,14 +693,27 @@ async fn a_reader_that_opened_before_a_sweep_finishes_with_its_rows() {
     if let Some(batch) = stream.next().await {
         rows += batch.expect("first batch").num_rows();
     }
-    let before = placed
-        .native
-        .get_table("orders")
-        .await
-        .expect("table")
-        .current_snapshot_id;
+    // The snapshot the reader reads and its files. A compaction retires them:
+    // it replaces the snapshot or, on this table with no primary key,
+    // commits in place, keeping the snapshot and taking files out of it.
+    let current = || async {
+        let table = placed.native.get_table("orders").await.expect("table");
+        let files: BTreeSet<String> = placed
+            .native
+            .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+            .await
+            .expect("the snapshot's files")
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect();
+        (table.current_snapshot_id, files)
+    };
+    let (before, read) = current().await;
+    let retired = |(snapshot, files): &(String, BTreeSet<String>)| {
+        *snapshot != before || !read.is_subset(files)
+    };
     // The background pass may have compacted already; more appends give the
-    // explicit pass small files to replace the reader's snapshot with.
+    // explicit pass small files to replace the reader's files with.
     for i in 5..8 {
         placed
             .insert(i * 1000 + 1, (i + 1) * 1000)
@@ -717,27 +731,16 @@ async fn a_reader_that_opened_before_a_sweep_finishes_with_its_rows() {
             .drain_in_flight_maintenance()
             .await
             .expect("drain");
-        if placed
-            .native
-            .get_table("orders")
-            .await
-            .expect("table")
-            .current_snapshot_id
-            != before
-        {
+        if retired(&current().await) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_ne!(
-        placed
-            .native
-            .get_table("orders")
-            .await
-            .expect("table")
-            .current_snapshot_id,
-        before,
-        "a compaction replaced the snapshot the reader reads"
+    let after = current().await;
+    assert!(
+        retired(&after),
+        "a compaction retired the snapshot or files the reader reads (reader: {before} {read:?}; \
+         now: {after:?})"
     );
     placed.table.sweep_retired_snapshot_dirs_now().await;
     let swept = sweep_and_reclaim(&placed.table).await;
@@ -928,7 +931,7 @@ async fn an_orphan_of_a_table_that_is_not_written_again_is_reclaimed_at_open() {
 }
 
 /// What the orphan sweep retires is deleted in batched requests: 1001 orphans
-/// go in two `DeleteObjects` requests, not one request each.
+/// go in `DELETE_BATCH`-sized `DeleteObjects` requests, not one request each.
 #[tokio::test]
 async fn the_orphan_sweep_deletes_in_batched_requests() {
     const ORPHANS: usize = 1001;
@@ -964,7 +967,12 @@ async fn the_orphan_sweep_deletes_in_batched_requests() {
             .len(),
             placed.count().await.expect("count"),
         ),
-        (ORPHANS, ORPHANS.div_ceil(1000), 0, (1000, 1000)),
+        (
+            ORPHANS,
+            ORPHANS.div_ceil(cayenne::dataset_storage::DELETE_BATCH),
+            0,
+            (1000, 1000)
+        ),
         "orphans retired, delete requests, orphans left, rows"
     );
 }
@@ -1166,6 +1174,40 @@ async fn a_flat_orphan_is_reclaimed_after_the_floor_and_live_and_retired_keys_ar
     lost.sort();
     assert_eq!(lost, Vec::<&String>::new(), "live keys are kept");
     assert_eq!(placed.count().await.expect("count"), (3200, 3200));
+}
+
+/// An orphan sweep run now waits for a deletion in progress, such as a
+/// retired-file sweep still deleting, and then runs, instead of skipping its
+/// pass the way a scheduled sweep does.
+#[tokio::test]
+async fn an_orphan_sweep_run_now_waits_for_a_deletion_in_progress() {
+    let rig = Rig::new();
+    let placed = rig.place(rig.catalog().await, "orders", None).await;
+    placed.insert(1, 1000).await.expect("append");
+    let dir = table_dir(&placed).await;
+    let orphan = format!("{dir}/{}_00000.vortex", uuid::Uuid::now_v7().simple());
+    plant(&rig, &orphan).await;
+    tokio::time::sleep(FLOOR + Duration::from_millis(200)).await;
+    // A commit after the floor, so the store's clock dates the orphan older.
+    placed.insert(1001, 1100).await.expect("append");
+
+    let hold = placed.table.hold_file_deletions().await;
+    let mut sweep = std::pin::pin!(placed.table.sweep_orphan_files_now());
+    let while_held = tokio::time::timeout(Duration::from_secs(1), &mut sweep).await;
+    assert!(
+        while_held.is_err(),
+        "the sweep waits while deletions are held: {while_held:?}"
+    );
+    drop(hold);
+    let swept = tokio::time::timeout(Duration::from_secs(15), sweep)
+        .await
+        .expect("the sweep runs once the deletions are released")
+        .expect("sweep");
+    assert_eq!(
+        (swept.skipped, swept.retired),
+        (None, vec![orphan[dir.len() + 1..].to_string()]),
+        "the sweep runs once the deletions are released, and retires the orphan"
+    );
 }
 
 /// The sweep reads the store's clock from the dataset's head and writes

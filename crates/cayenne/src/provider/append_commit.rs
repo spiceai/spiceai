@@ -49,8 +49,7 @@ pub(super) struct PreparedResolvedAppend {
     /// Holds the mem-tier checkpoint off until publication has acted on what
     /// validation decided about where each replaced row lives
     /// ([`CayenneTableProvider::lock_mem_tier_checkpoint_for_durable_write`]).
-    /// `None` for a transaction's staged upsert, which does not take it.
-    pub _checkpoint_guard: Option<OwnedMutexGuard<()>>,
+    pub _checkpoint_guard: OwnedMutexGuard<()>,
     pub snapshot_id: String,
     pub rows: u64,
     pub stats: Arc<ColumnStatsAccumulator>,
@@ -129,6 +128,14 @@ impl PreparedResolvedAppend {
             .table
             .prehash_new_snapshot_digests(&self.snapshot_id)
             .await;
+        let lookup_runs = self
+            .table
+            .stage_lookup_runs(
+                &self.snapshot_id,
+                &self.table.uncommitted_files().files(&self.snapshot_id),
+            )
+            .await
+            .map_err(Failure::discard)?;
         let lock_start = Instant::now();
         let _visibility = self.table.visibility_lock_arc().lock_owned().await;
         let _fence = self.table.lock_listing_fence_write_owned().await;
@@ -164,7 +171,7 @@ impl PreparedResolvedAppend {
             .await
             .map_err(Failure::discard)?;
         let reserved_delta = self.table.reserve_live_rows_delta();
-        let full_text_run = self
+        let full_text_runs = self
             .table
             .stage_full_text_run(
                 &self.snapshot_id,
@@ -182,8 +189,14 @@ impl PreparedResolvedAppend {
         if let Some(inlined_id) = held_tombstone.as_deref() {
             self.table.hold_tombstone_until_publish(inlined_id);
         }
-        if let Err(failure) =
-            commit_metadata(catalog, &mut prepared, &manifest, full_text_run.as_ref()).await
+        if let Err(failure) = commit_metadata(
+            catalog,
+            &mut prepared,
+            &manifest,
+            &full_text_runs,
+            &lookup_runs,
+        )
+        .await
         {
             if !failure.keep_files
                 && let Some(inlined_id) = held_tombstone.as_deref()
@@ -209,14 +222,14 @@ impl PreparedResolvedAppend {
             delta,
             published_delta,
         );
-        if retention || self.into_empty_table {
+        if self.into_empty_table {
             self.table.clear_cached_pk_keyset();
             if let Some(filter) = self.first_load_pk_bloom.take() {
                 filter.install(&self.table);
             }
         } else {
             self.table
-                .record_file_pk_keys(&self.validated_keys, sequence);
+                .record_written_file_pk_keys(&self.validated_keys, sequence);
         }
         record_cayenne_write_phase(self.table.table_name(), "publish_cas", cas_start);
         record_cayenne_write_phase(self.table.table_name(), "publish", publish_start);
@@ -240,7 +253,8 @@ async fn commit_metadata(
     catalog: &dyn MetadataCatalog,
     prepared: &mut PreparedOnConflictDeletionPublish,
     files: &[crate::metadata::SnapshotFile],
-    full_text_run: Option<&crate::metadata::IndexRunRecord>,
+    full_text_runs: &[crate::metadata::IndexRunRecord],
+    lookup_runs: &[crate::metadata::IndexRunRecord],
 ) -> std::result::Result<(), Failure> {
     for attempt in 1..=DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS {
         let publications: Vec<_> = prepared
@@ -248,7 +262,8 @@ async fn commit_metadata(
             .into_iter()
             .map(|mut publication| {
                 publication.files = files;
-                publication.full_text_run = full_text_run;
+                publication.full_text_runs = full_text_runs;
+                publication.lookup_runs = lookup_runs;
                 publication
             })
             .collect();

@@ -153,6 +153,11 @@ impl Model {
         Ok(Self { raw })
     }
 
+    /// Takes ownership of a model llama.cpp created, which `Drop` frees.
+    pub(crate) fn from_raw(raw: NonNull<sys::llama_model>) -> Self {
+        Self { raw }
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut sys::llama_model {
         self.raw.as_ptr()
     }

@@ -14,11 +14,44 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+#![expect(
+    clippy::expect_used,
+    reason = "fixture helpers report the operation that failed"
+)]
+
+use cayenne_text_search::analyzer::Analyzer;
 use cayenne_text_search::{
     FullTextColumn, Header, IndexedFile, IndexedRow, Token, encode_run, object_path,
 };
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer, TokenStream};
+
+#[test]
+fn analyzers_produce_the_expected_terms() {
+    let hash = "0123456789abcdef".repeat(4);
+    let text = format!("ORDERS café 東京 K9 İD {hash}");
+    let terms = |mut analyzer: TextAnalyzer| {
+        let mut terms = Vec::new();
+        analyzer.token_stream(&text).process(&mut |token| {
+            terms.push(token.text.clone());
+        });
+        terms
+    };
+
+    let english = tantivy::tokenizer::TokenizerManager::default()
+        .get("en_stem")
+        .expect("Tantivy provides the English stemmer");
+    assert_eq!(terms(Analyzer::English.build()), terms(english));
+    assert_eq!(
+        terms(Analyzer::Standard.build()),
+        ["orders", "café", "東京", "k9", "i\u{307}d", &hash]
+    );
+    // Searchbench splits lowercase text on `[^a-z0-9]+` with DuckDB's Unicode lowercase.
+    assert_eq!(
+        terms(Analyzer::Ascii.build()),
+        ["orders", "caf", "k9", "id", &hash]
+    );
+}
 
 #[tokio::test]
 async fn analyzed_run_can_be_read_by_object_store_range() {
@@ -74,26 +107,25 @@ async fn analyzed_run_can_be_read_by_object_store_range() {
     assert_eq!(header.terms[0].term, "café");
     let list = &header.terms[0].listings[0];
     assert_eq!(list.file_id, 0);
-    let listing = store
-        .get_range(&path, list.bytes.clone())
+    // ROWS: one posting, row 0, frequency 2 (stored as 1).
+    let rows = store
+        .get_range(&path, list.rows_bytes.clone())
         .await
-        .expect("read posting");
-    assert_eq!(
-        &listing[..16],
-        &[0_u64.to_le_bytes(), 2_u64.to_le_bytes()].concat()
-    );
-    assert_eq!(&listing[16..], &header.positions.start.to_le_bytes());
+        .expect("read rows");
+    assert_eq!(rows.as_ref(), &[1, 0, 1]);
+    // POSITIONS: 0, then 1 as the gap 1 - 0 - 1.
     let positions = store
-        .get_range(&path, header.positions)
+        .get_range(&path, list.positions_bytes.clone())
         .await
         .expect("read positions");
-    assert_eq!(
-        positions.as_ref(),
-        &[0_u64.to_le_bytes(), 1_u64.to_le_bytes()].concat()
-    );
+    assert_eq!(positions.as_ref(), &[0, 0]);
+    assert_eq!(header.positions_bytes, list.positions_bytes);
     let lengths = store
-        .get_range(&path, header.files[0].row_lengths.clone())
+        .get_range(&path, header.files[0].row_lengths_bytes.clone())
         .await
         .expect("read row lengths");
     assert_eq!(lengths.as_ref(), &11_u64.to_le_bytes());
 }
+
+#[path = "integration/query.rs"]
+mod query;

@@ -1108,7 +1108,13 @@ async fn compact_current_after_seed_then_more_preserves_all_rows(
         wait_until_current_snapshot_compacts(&table, &fixture, "two_phase_compact", files_before)
             .await?
     {
-        assert_ne!(snap_after, snap_before);
+        // A table in the state location compacts in place and keeps its
+        // snapshot; elsewhere the compaction publishes a new one.
+        assert_eq!(
+            snap_after == snap_before,
+            table.commits_in_state_location(),
+            "the snapshot is kept exactly when the table commits in place"
+        );
         assert!(
             files_after < files_before,
             "explicit phase-B compact must reduce file count ({files_before} → {files_after})"
@@ -1323,7 +1329,9 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
 /// if any (a partition key, so each file holds one key), sorted on `id`, with `vortex_config`, whose memory pool gives one merge
 /// room for `runs` sorted runs (half the pool over 8 MiB a run). The pool holds 1 MiB more,
 /// so the few bytes other consumers keep reserved (a delete's state) leave a
-/// merge its `runs` instead of one fewer.
+/// merge its `runs` instead of one fewer. The returned context plans `runs`
+/// partitions rather than one a core, so how many scan streams share the pool
+/// does not depend on the host.
 async fn sorted_table_with_room_for_runs(
     fixture: &common::TestFixture,
     name: &str,
@@ -1375,7 +1383,7 @@ async fn sorted_table_with_room_for_runs(
     );
     let table_id = fixture.catalog.get_table(name).await?.table_id;
     let ctx = SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new(),
+        datafusion::prelude::SessionConfig::new().with_target_partitions(runs),
         Arc::clone(&runtime_env),
     );
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
@@ -2524,7 +2532,11 @@ async fn full_rewrite_reduces_small_file_fanout(
         panic!("small-file compaction should fire");
     };
 
-    assert_ne!(post_snap, pre_snapshot, "compact must advance the snapshot");
+    assert_eq!(
+        post_snap == pre_snapshot,
+        table.commits_in_state_location(),
+        "compaction keeps the snapshot exactly when the table commits in place"
+    );
     assert!(
         post_count < seeded_appends,
         "compaction must strictly reduce fan-out (seeded={seeded_appends}, post={post_count})"

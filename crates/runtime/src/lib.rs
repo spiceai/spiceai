@@ -127,6 +127,7 @@ mod metrics_server;
 pub mod model;
 pub mod opentelemetry;
 pub mod opentelemetry_logs;
+pub mod opentelemetry_profiles;
 pub mod opentelemetry_store;
 pub mod opentelemetry_traces;
 pub mod otlp_datasets;
@@ -252,6 +253,10 @@ pub enum Error {
     UnableToInitializeEmbeddingModel {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// An embeddings route that the Spicepod sets up wrong. Each problem says what to change.
+    #[snafu(display("{problems}"))]
+    InvalidEmbeddingRoute { problems: String },
 
     #[snafu(display("Failed to initialize LLM tool: {source}"))]
     UnableToInitializeLlmTool {
@@ -525,6 +530,18 @@ pub enum Error {
         reason: String,
     },
 
+    #[snafu(display("{}", status::dataset_waiting_for_arrival_message(&dataset.to_string(), configured_address)))]
+    ReplicaTableNotArrived {
+        dataset: TableReference,
+        configured_address: String,
+    },
+
+    #[snafu(display("Failed to load dataset '{dataset}' (cayenne): {source}"))]
+    StoredReplicaTable {
+        dataset: TableReference,
+        source: data_accelerator_api::StoredReplicaTableError,
+    },
+
     #[snafu(display(
         "Failed to load catalog '{catalog}': {source}. It is retried automatically; if it persists, report this bug: https://github.com/spiceai/spiceai/issues"
     ))]
@@ -667,10 +684,8 @@ pub enum Error {
         name: String,
     },
 
-    #[snafu(display(
-        "Failed to infer the worker type for the worker '{name}'. Ensure the worker has a valid configuration, and try again. For details, visit: https://spiceai.org/docs/components/workers"
-    ))]
-    FailedToInferWorkerType { name: String },
+    #[snafu(display("{message}"))]
+    InvalidWorker { message: String },
 
     #[snafu(display(
         "Dataset {dataset_name}: acceleration is required for full text search. Ensure the dataset has an acceleration configuration, and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#acceleration"
@@ -713,8 +728,11 @@ pub enum Error {
 const CLUSTER_EXECUTOR: &str = "cluster_executor";
 const CLUSTER_INTERNAL_SERVER: &str = "cluster_internal_server";
 const PUBLISHER_SERVER: &str = "publisher_server";
+const MERGES_FOR_WRITERS: &str = "merges_for_writers";
 const CLUSTER_SCHEDULER_REGISTRY: &str = "cluster_scheduler_registry";
 const CLUSTER_PARTITION_ASSIGNMENT_TASK: &str = "cluster_partition_assignment_task";
+#[cfg(feature = "models")]
+const CLUSTER_MODEL_PLACER: &str = "cluster_model_placer";
 const HTTP_SERVER: &str = "http_server";
 const METRICS_SERVER: &str = "metrics_server";
 const FLIGHT_SERVER: &str = "flight_server";
@@ -863,14 +881,19 @@ pub struct Runtime {
     /// (`file_format: snapshot`), which building those datasets needs.
     snapshot_sources: Arc<component::dataset::snapshot_source::SnapshotSourceRegistry>,
 
-    /// The startup check of `runtime.state.location`, when it is set.
-    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
+    /// The startup check of `runtime.state.location`, when it is set. A cluster
+    /// executor starts without its Spicepod and installs the check when the
+    /// scheduler's Spicepod arrives, so it is set at most once after build.
+    state_location_check: state_location::SharedCheck,
 
     /// Whether `runtime.params.cayenne_vnext` is `enabled`: shared
     /// accelerations then keep their state in `runtime.state.location`, and
     /// an instance that does not write such a dataset stages its writes for
-    /// the instance that does.
-    cayenne_vnext: bool,
+    /// the instance that does. A cluster executor learns it with the
+    /// scheduler's Spicepod.
+    cayenne_vnext: Arc<std::sync::atomic::AtomicBool>,
+    /// The `runtime.zero_data_retention` this process started with. A reload does not change it.
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 }
 
 impl Debug for Runtime {
@@ -969,6 +992,12 @@ impl Runtime {
         self.llm_runtime_stores.completion_llms()
     }
 
+    /// Each chat model without its runtime tools, by name: what a route sends requests to.
+    #[must_use]
+    pub fn chat_models_without_tools(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
+        self.llm_runtime_stores.chat_models_without_tools()
+    }
+
     #[must_use]
     pub fn evaluate_models(&self) -> Arc<RwLock<crate::model::EvaluateModelStore>> {
         self.llm_runtime_stores.evaluate_models()
@@ -1008,7 +1037,7 @@ impl Runtime {
         );
         let through_chat = match &own {
             Err(Refusal::Unsupported(found)) => found.has(Capability::Chat),
-            // A worker router serves chat completions without a capability entry of its own.
+            // A chat model may have no capability entry.
             Err(Refusal::NotFound) => true,
             Ok(_) | Err(Refusal::Unavailable) => false,
         };
@@ -1022,7 +1051,7 @@ impl Runtime {
     }
 
     /// The models `/v1/responses` serves: those [`Self::responses_model`] answers for, of the
-    /// models and the worker routers that serve chat completions.
+    /// models and routes that serve chat completions.
     pub async fn responses_supported_model_names(&self) -> HashSet<String> {
         let names: HashSet<String> = {
             let capabilities = self.llm_runtime_stores.capabilities();
@@ -1090,17 +1119,37 @@ impl Runtime {
         Arc::clone(&self.accelerator_engine_registry)
     }
 
+    /// Records whether `runtime.params.cayenne_vnext` is `enabled`, from the
+    /// Spicepod a cluster executor receives from its scheduler.
+    pub(crate) fn set_cayenne_vnext(&self, enabled: bool) {
+        self.cayenne_vnext
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether `runtime.params.cayenne_vnext` is `enabled`, so file
+    /// accelerations keep their state in the object-native metastore.
+    pub(crate) fn cayenne_vnext(&self) -> bool {
+        self.cayenne_vnext
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Whether this instance serves `PublisherService` on its internal port,
     /// so other instances can send it staged batches of the datasets it
     /// writes. Only with `runtime.params.cayenne_vnext: enabled`, then see
     /// [`staged_ingest::serves_publisher`]: only an instance that shares
     /// state through `runtime.state.location` is sent batches. Staging and
     /// committing its own batches does not depend on it.
+    /// The `runtime.zero_data_retention` this process started with.
+    #[must_use]
+    pub fn zero_data_retention(&self) -> spicepod::component::runtime::ZeroDataRetention {
+        self.zero_data_retention
+    }
+
     pub(crate) fn serves_publisher(&self) -> bool {
-        self.cayenne_vnext
+        self.cayenne_vnext()
             && staged_ingest::serves_publisher(
                 &self.df.cluster_config,
-                self.state_location_check.is_some(),
+                self.state_location_check.get().is_some(),
             )
     }
 
@@ -1108,12 +1157,12 @@ impl Runtime {
     /// when it serves `PublisherService` ([`Self::serves_publisher`]).
     #[must_use]
     pub fn publisher_endpoint(&self) -> Option<String> {
-        if !self.cayenne_vnext {
+        if !self.cayenne_vnext() {
             return None;
         }
         staged_ingest::internal_endpoint(
             &self.df.cluster_config,
-            self.state_location_check.is_some(),
+            self.state_location_check.get().is_some(),
         )
     }
 
@@ -1121,7 +1170,7 @@ impl Runtime {
     pub(crate) fn state_location_check(
         &self,
     ) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
-        self.state_location_check.as_ref()
+        self.state_location_check.get()
     }
 
     /// The engines of the snapshot sources this runtime has resolved.
@@ -1146,6 +1195,16 @@ impl Runtime {
         Arc::clone(&self.schedulers)
     }
 
+    /// Wakes the model placer of a scheduler, to place the app's models again.
+    pub(crate) fn wake_model_placer(&self) {
+        if let Some(DistributedNode::Scheduler {
+            executor_registry, ..
+        }) = self.distributed.as_ref()
+        {
+            executor_registry.wake_model_placer();
+        }
+    }
+
     #[must_use]
     pub fn scheduler_peers(&self) -> Option<Arc<RwLock<SchedulerPeers>>> {
         match self.distributed.as_ref() {
@@ -1163,6 +1222,91 @@ impl Runtime {
             }) => Some(Arc::clone(partition_assignments)),
             _ => None,
         }
+    }
+
+    /// Where the scheduler placed `model` on this executor, if it did. `None` on a process
+    /// that is no cluster executor.
+    #[must_use]
+    pub fn model_placement(
+        &self,
+        model: &str,
+    ) -> Option<crate::cluster::model_placement::ModelPlacement> {
+        self.model_placements()?.get(model)
+    }
+
+    /// The models the scheduler placed on this executor. `None` on a process that is no cluster
+    /// executor.
+    fn model_placements(&self) -> Option<&crate::cluster::model_placement::ModelPlacements> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Executor {
+                model_placements, ..
+            }) => Some(model_placements),
+            _ => None,
+        }
+    }
+
+    /// The models the scheduler placed on this executor, shared with the Flight server that
+    /// serves the scheduler's forwarded requests. `None` on a process that is no cluster
+    /// executor.
+    #[cfg(feature = "models")]
+    pub(crate) fn model_placements_handle(
+        &self,
+    ) -> Option<Arc<crate::cluster::model_placement::ModelPlacements>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Executor {
+                model_placements, ..
+            }) => Some(Arc::clone(model_placements)),
+            _ => None,
+        }
+    }
+
+    /// The executors connected to this scheduler. `None` on a process that is no cluster
+    /// scheduler.
+    pub(crate) fn scheduler_executor_registry(
+        &self,
+    ) -> Option<Arc<runtime_cluster::ExecutorRegistry>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler {
+                executor_registry, ..
+            }) => Some(Arc::clone(executor_registry)),
+            _ => None,
+        }
+    }
+
+    /// Whether this node forwards each request for `model` in place of loading its weights: a
+    /// scheduler to the executor that holds it as rank 0, and an executor to the scheduler.
+    #[must_use]
+    pub(crate) fn forwards_model(&self, model: &str) -> bool {
+        self.llm_runtime_stores.forwarded().read().contains(model)
+    }
+
+    /// On a cluster scheduler, the placement of each model it forwards to the executors: each
+    /// rank, with the executor that reports holding it and its state. Empty on any other node.
+    #[must_use]
+    pub fn forwarded_model_placements(
+        &self,
+    ) -> HashMap<String, runtime_api_types::v1::ModelPlacement> {
+        #[cfg(feature = "models")]
+        if let Some(registry) = self.scheduler_executor_registry() {
+            let forwarded = self.llm_runtime_stores.forwarded().read().clone();
+            return forwarded
+                .into_iter()
+                .filter_map(|model| {
+                    let group = registry.model_group(&model)?;
+                    let ranks = group
+                        .ranks
+                        .iter()
+                        .map(|rank| runtime_api_types::v1::ModelRank {
+                            rank: u64::try_from(rank.rank).unwrap_or(u64::MAX),
+                            executor: rank.executor.clone(),
+                            status: rank.state().as_str().to_string(),
+                        })
+                        .collect();
+                    Some((model, runtime_api_types::v1::ModelPlacement { ranks }))
+                })
+                .collect();
+        }
+        HashMap::new()
     }
 
     /// Returns the executor outbound broadcaster used to send
@@ -1437,6 +1581,16 @@ impl Runtime {
             return Ok(());
         }
 
+        // On a copy the executors share, this executor already serves every
+        // partition: the assignment only routes reads here, so nothing loads.
+        if let Some((declared, is_view)) =
+            self.datafusion().executors_shared_table(&table_ref).await
+        {
+            let instance = self.datafusion().capture_table_instance(&table_ref).await;
+            self.acknowledge_shared_partitions(&table, declared, is_view, instance, assignments);
+            return Ok(());
+        }
+
         // This path runs only in executor partitioned mode, so the table is
         // always partition-scoped: wrap in `Some`. An empty result here means no
         // partition is assigned to this executor, which resolves to a `false`
@@ -1555,6 +1709,61 @@ impl Runtime {
         }
 
         Ok(())
+    }
+
+    /// Reports to the schedulers that this executor serves the partitions of
+    /// `table` it is assigned, once the dataset or view (`is_view`) declared
+    /// as `declared`, a copy the cluster's executors share, is ready: from then
+    /// on it serves any partition of the copy, so the report needs no load of
+    /// its own. Nothing is reported when the table is no longer `instance` by
+    /// then: a table that replaced it reports its own load.
+    fn acknowledge_shared_partitions(
+        &self,
+        table: &ResolvedTableReference,
+        declared: TableReference,
+        is_view: bool,
+        instance: crate::datafusion::TableInstance,
+        assignments: &PartitionAssignments,
+    ) {
+        let Some(broadcaster) = self.executor_outbound_broadcaster() else {
+            return;
+        };
+        let table_name = table.to_string();
+        let partition_expr_bytes: Vec<Vec<u8>> = assignments
+            .get(table)
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name));
+        // Dropping the guard ends the load, including when the dataset never
+        // becomes ready before shutdown.
+        let load = broadcaster.start_load(&table_name);
+        let status = Arc::clone(&self.status);
+        let df = self.datafusion();
+        tokio::spawn(async move {
+            let ready = if is_view {
+                status.wait_for_view_ready(&declared).await
+            } else {
+                status.wait_for_dataset_ready(&declared).await
+            };
+            if ready == runtime_status::WaitOutcome::ShuttingDown {
+                return;
+            }
+            if !df.table_instance_is_current(&instance).await {
+                tracing::debug!(
+                    "{table_name} was removed or rebuilt before it was ready; not broadcasting PartitionsLoaded."
+                );
+                return;
+            }
+            let sent = broadcaster
+                .broadcast_partitions_loaded(
+                    table_name.clone(),
+                    partition_expr_bytes,
+                    load.load_sequence(),
+                )
+                .await;
+            tracing::debug!(
+                "Broadcast PartitionsLoaded for {table_name}, whose copy the executors share, to {sent} scheduler(s)"
+            );
+            drop(load);
+        });
     }
 
     /// Periodically drives moka housekeeping so invalidation predicates and
@@ -2078,6 +2287,22 @@ impl Runtime {
                 Box::pin(std::future::ready(Ok(())))
             };
 
+        // Merge files for the instances that write the datasets this one
+        // replicates, over the same channel.
+        let merges_future: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> =
+            if self.serves_publisher() {
+                let df = Arc::clone(&self.df);
+                Box::pin(
+                    self.start_runtime_task(MERGES_FOR_WRITERS, None, async move {
+                        staged_ingest::merges::merge_for_writers(df).await;
+                        Ok(())
+                    })
+                    .await,
+                )
+            } else {
+                Box::pin(std::future::ready(Ok(())))
+            };
+
         // Start Http server
         let http_api = self.http_api.clone().context(HttpApiNotConfiguredSnafu)?;
         let http_shutdown = CancellationToken::new();
@@ -2178,6 +2403,7 @@ impl Runtime {
             pods_watcher_future,
             cache_maintenance_future,
             publisher_future,
+            merges_future,
             shutdown_signal_future,
             self.state_location_refusal()
         ) {
@@ -2188,11 +2414,27 @@ impl Runtime {
 
     /// Fails when the startup check refuses `runtime.state.location`, which
     /// stops startup. Otherwise resolves once the check passes, or at shutdown.
+    ///
+    /// A cluster executor installs its check only once the scheduler's Spicepod
+    /// arrives, so it waits for one until shutdown.
     async fn state_location_refusal(&self) -> Result<()> {
-        let Some(check) = &self.state_location_check else {
-            return Ok(());
-        };
         let shutdown = self.status.shutdown_token();
+        let awaits_check = matches!(
+            self.df.cluster_config.effective_role(),
+            Some(config::ClusterRole::Executor)
+        );
+        let check = loop {
+            if let Some(check) = self.state_location_check.get() {
+                break check;
+            }
+            if !awaits_check {
+                return Ok(());
+            }
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                () = shutdown.cancelled() => return Ok(()),
+            }
+        };
         tokio::select! {
             refused = check.finished() => match refused {
                 Some(reason) => StateLocationRefusedSnafu { reason: reason.to_string() }.fail(),
@@ -2374,6 +2616,10 @@ impl Runtime {
 
         Arc::clone(&self).set_components_initializing().await;
 
+        // Before any catalog or dataset loads: catalog loads can retry
+        // indefinitely, and the state location's log line waits for this.
+        self.declare_location_state().await;
+
         Arc::clone(&self).start_extensions().await;
 
         // Installed before anything can write: the forwarders resolve a table's
@@ -2389,9 +2635,12 @@ impl Runtime {
         let task_history = tokio::spawn({
             let self_clone = Arc::clone(&self);
             async move {
-                if let Err(err) = self_clone.init_task_history().await {
+                if let Err(err) = Arc::clone(&self_clone).init_task_history().await {
                     tracing::warn!("Creating internal task history table: {err}");
                 }
+                // The table has no status before it is built, so readiness cannot wait for it by
+                // its status. Without the table (disabled, or it failed) the runtime still serves.
+                self_clone.status.release_ready_for_components();
             }
         });
 
@@ -2631,8 +2880,34 @@ impl Runtime {
             );
         }
 
+        // No export arrives now. The exports acknowledged at a dataset's ingest log are
+        // committed before its acceleration closes, so a clean stop leaves the log empty;
+        // what is not committed when the wait ends is replayed at the next start.
+        let uncommitted = otlp_staging::commit_ingest_logs(
+            &self.df,
+            tokio::time::Instant::now() + shutdown_timeout.saturating_sub(start_time.elapsed()),
+        )
+        .await;
+        if !uncommitted.is_empty() {
+            tracing::debug!(
+                "Shutdown waited {shutdown_timeout:?} for the ingest logs of {uncommitted:?} to be committed; the next start replays them"
+            );
+        }
+
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
+
+        // The change streams have ended and their last writes have landed, so no source
+        // has more to acknowledge.
+        let unclosed = data_components::cdc::close_ended_sources(
+            shutdown_timeout
+                .saturating_sub(start_time.elapsed())
+                .min(CLOSE_SOURCES_TIMEOUT),
+        )
+        .await;
+        if unclosed > 0 {
+            tracing::debug!("Shutdown gave up closing {unclosed} change source(s)");
+        }
 
         if let Some(engine) = &self.df.accelerator_engine {
             let in_flight = engine.in_flight_tasks();
@@ -2814,6 +3089,10 @@ pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
         tracing::error!("{}", refused.message());
     }
 }
+
+/// How long shutdown waits for change sources to let go of what the next instance
+/// waits for. A broker that answers takes milliseconds.
+const CLOSE_SOURCES_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hands writing of shared accelerations to other instances (`hand_over`),
 /// giving it only what remains of `shutdown_timeout` since `start`. Returns how

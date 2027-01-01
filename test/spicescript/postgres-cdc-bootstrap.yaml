@@ -1,5 +1,5 @@
 name: postgres-cdc-bootstrap
-duration: 262s
+duration: 337s
 description: >
   A PostgreSQL CDC initial snapshot loads an empty file-mode Cayenne
   acceleration (refresh_mode: changes) as one bulk append while the source
@@ -96,7 +96,10 @@ steps:
           DELETE FROM solo WHERE id IN (SELECT (${round}::bigint * 15485863 + g * 32452843) % 1000000 + 1 FROM generate_series(0, 4) g);
           COMMIT;
 
-  - start: {}
+  # Creating the replication slot and copying the snapshot can take minutes
+  # when several instances start together, so the starts that wait for
+  # readiness and the two waits for the snapshot have long limits.
+  - start: { ready-timeout: 600s }
     when: { kill: none }
 
   # Kill spiced once big's snapshot append has started and before it finishes.
@@ -104,26 +107,26 @@ steps:
     when: { kill: mid-snapshot }
   - assert-log:
       contains: ['Starting CDC snapshot bulk append dataset=big']
-    eventually: 120s
+    eventually: 300s
     when: { kill: mid-snapshot }
   - assert-log:
       lacks: ['Finished CDC snapshot bulk append dataset=big']
     when: { kill: mid-snapshot }
-  - restart: { kill: KILL }
+  - restart: { kill: KILL, ready-timeout: 600s }
     when: { kill: mid-snapshot }
 
   - start: { ready: false }
     when: { kill: mid-snapshot-quiet }
   - assert-log:
       contains: ['Starting CDC snapshot bulk append dataset=big']
-    eventually: 120s
+    eventually: 300s
     when: { kill: mid-snapshot-quiet }
   - stop-background: { id: writes, allow: deadlock detected }
     when: { kill: mid-snapshot-quiet }
   - assert-log:
       lacks: ['Finished CDC snapshot bulk append dataset=big']
     when: { kill: mid-snapshot-quiet }
-  - restart: { kill: KILL }
+  - restart: { kill: KILL, ready-timeout: 600s }
     when: { kill: mid-snapshot-quiet }
 
   # The writes keep running until every dataset is ready, then stop; each
@@ -197,7 +200,7 @@ steps:
     when: { kill: mid-snapshot-quiet }
 
   # The same after a clean restart, which resumes: no new snapshot or rebuild.
-  - restart: {}
+  - restart: { ready-timeout: 600s }
   - wait-ready: { timeout: 120s }
   - query: SELECT id, k, v, seq, pad FROM big
     oracle-sql: SELECT id, k, v, seq, pad FROM big

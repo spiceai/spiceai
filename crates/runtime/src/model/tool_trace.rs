@@ -175,6 +175,9 @@ pub(crate) struct PendingTurn {
 /// conversation's latest assistant message.
 pub(crate) struct ToolTraceStore {
     traces: Cache<ToolTraceKey, ToolTrace>,
+    /// Whether a finished turn is kept. Under zero retention it is not: the steps hold tool
+    /// arguments and results, which are request content.
+    keeps_turns: bool,
 }
 
 impl Default for ToolTraceStore {
@@ -187,11 +190,20 @@ impl Default for ToolTraceStore {
                 // is the only signal worth keeping.
                 .eviction_policy(EvictionPolicy::lru())
                 .build(),
+            keeps_turns: true,
         }
     }
 }
 
 impl ToolTraceStore {
+    /// A store that keeps no turn, so a later turn restores no step.
+    pub(crate) fn keeping_nothing() -> Self {
+        Self {
+            keeps_turns: false,
+            ..Self::default()
+        }
+    }
+
     /// Restores the hidden steps of earlier turns into `messages`, the messages a client sent.
     ///
     /// The conversation is looked up at its last assistant message: the one Spice returned on
@@ -259,6 +271,9 @@ impl ToolTraceStore {
         hidden: Vec<ChatCompletionRequestMessage>,
         returned: &ChatCompletionRequestMessage,
     ) {
+        if !self.keeps_turns {
+            return;
+        }
         let PendingTurn {
             mut digest,
             client_message_count,
@@ -358,6 +373,7 @@ fn assistant_message(
         refusal: None,
         name: None,
         audio: None,
+        reasoning_content: None,
         tool_calls,
         function_call: None,
     })
@@ -535,6 +551,8 @@ fn encode_message(e: &mut impl Encoder, message: &ChatCompletionRequestMessage) 
             }
         }
         ChatCompletionRequestMessage::Assistant(m) => {
+            // `reasoning_content` is left out: a client may send it back or not, and the
+            // returned message a turn's steps are stored under carries none.
             e.tag(tag::ASSISTANT);
             encode_optional(e, m.name.as_deref());
             match &m.content {
@@ -742,6 +760,19 @@ mod tests {
         }
     }
 
+    /// A client that sends back the reasoning of the answer Spice returned continues the
+    /// conversation stored under that answer.
+    #[test]
+    fn an_answer_sent_back_with_its_reasoning_encodes_as_without() {
+        let with_reasoning = message(json!({
+            "role": "assistant", "content": "D", "reasoning_content": "The user asks for D.",
+        }));
+        assert_eq!(
+            anonymous_key(&[user("A"), with_reasoning]),
+            anonymous_key(&[user("A"), assistant("D")])
+        );
+    }
+
     #[test]
     fn different_conversations_get_different_keys() {
         let conversations = [
@@ -889,6 +920,34 @@ mod tests {
         assert_eq!(
             messages,
             [&turn_3[..1], steps.as_slice(), &turn_3[1..]].concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_that_keeps_nothing_restores_no_step() {
+        let store = ToolTraceStore::keeping_nothing();
+        let scope = CallerScope::Anonymous;
+        let (_, turn) = store.begin_turn(&scope, vec![user("A")]).await;
+        store
+            .finish_turn(
+                turn,
+                vec![
+                    assistant_calling("call_0", "sql", "{}"),
+                    tool("call_0", "B"),
+                ],
+                &assistant("D"),
+            )
+            .await;
+
+        let turn_2 = vec![user("A"), assistant("D"), user("E")];
+        let (messages, _turn) = store.begin_turn(&scope, turn_2.clone()).await;
+        assert_eq!(messages, turn_2, "no tool step may be kept");
+        assert!(
+            store
+                .traces
+                .get(&anonymous_key(&[user("A"), assistant("D")]))
+                .await
+                .is_none()
         );
     }
 

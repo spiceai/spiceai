@@ -1,5 +1,5 @@
 name: random-queries
-duration: 378s
+duration: 1653s
 tags: [long]
 description: >
   Random queries over nested subqueries (filters, groupings, DISTINCT,

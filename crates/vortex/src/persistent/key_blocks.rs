@@ -35,8 +35,8 @@ use object_store::path::Path;
 use twox_hash::XxHash3_64;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
-use vortex::array::expr::col;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
+use vortex::expr::col;
 use vortex::layout::LayoutReader;
 use vortex::session::VortexSession;
 
@@ -132,6 +132,16 @@ static KEY_BLOCKS: LazyLock<BlocksCache> = LazyLock::new(|| {
         .build_with_hasher(BuildHasherDefault::default())
 });
 
+#[cfg(test)]
+thread_local! {
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_builds() -> usize {
+    BUILDS.with(|builds| builds.replace(0))
+}
+
 /// Whether a column of this type can be indexed: an integer type whose every value
 /// fits in an `i64`.
 pub(crate) fn is_indexable(data_type: &DataType) -> bool {
@@ -180,6 +190,8 @@ pub(crate) async fn key_blocks(
     }
     KEY_BLOCKS
         .get_with(BlocksKey::new(store, meta, column), async {
+            #[cfg(test)]
+            BUILDS.with(|builds| builds.set(builds.get() + 1));
             match build(reader.as_ref(), session, column).await {
                 Ok(blocks) => Some(Arc::new(blocks)),
                 Err(error) => {
@@ -238,11 +250,7 @@ async fn build(
             .await
             .map_err(vortex_error)?;
         let mut ctx = session.create_execution_ctx();
-        let arrow_session = ctx.session().clone();
-        let values = arrow_session
-            .arrow()
-            .execute_arrow(values, None, &mut ctx)
-            .map_err(vortex_error)?;
+        let values = values.execute_arrow(None, &mut ctx).map_err(vortex_error)?;
         let values = compute::cast(&values, &DataType::Int64)?;
         let values = values
             .as_primitive_opt::<Int64Type>()

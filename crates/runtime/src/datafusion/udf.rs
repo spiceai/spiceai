@@ -164,6 +164,7 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
                 runtime.model_rate_controllers(),
                 runtime.status(),
             )
+            .with_zero_data_retention(runtime.zero_data_retention().is_enabled())
             .into_async_udf()
             .into_scalar_udf(),
         );
@@ -996,6 +997,36 @@ mod tests {
         assert_eq!(effective_user_function_volatility(&function), "volatile");
     }
 
+    /// A table function that declares no volatility counts as volatile, and `ANY`
+    /// and `ALL` refuse a subquery over it. Only `rerank` is volatile: a model
+    /// scores its rows.
+    #[tokio::test]
+    async fn only_rerank_is_a_volatile_table_function() {
+        let runtime = crate::Runtime::builder().build().await;
+        let state = runtime.datafusion().ctx.state();
+        let functions = state.table_functions();
+        for name in [
+            TEXT_SEARCH_UDTF_NAME,
+            VECTOR_SEARCH_UDTF_NAME,
+            RRF_UDF_NAME,
+            RERANK_UDTF_NAME,
+            EXECUTOR_TABLE_UDTF_NAME,
+            FLATTEN_JSON_UDTF_NAME,
+            FLATTEN_JSON_PROPERTIES_UDTF_NAME,
+            JSON_TREE_UDTF_NAME,
+        ] {
+            assert!(functions.contains_key(name), "{name} is not registered");
+        }
+        let volatile: Vec<&str> = functions
+            .iter()
+            .filter(|(_, function)| {
+                function.function().volatility() == DataFusionVolatility::Volatile
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(volatile, [RERANK_UDTF_NAME]);
+    }
+
     #[tokio::test]
     async fn resolve_function_params_expands_string_secret_refs() {
         use spicepod::component::secret::Secret;
@@ -1170,6 +1201,7 @@ mod tests {
             "array_has",      // canonical name
             "array_contains", // alias the planner actually puts in the plan (the reported bug)
             "list_has",       // another array_has alias
+            "array_eq_any",   // `x = ANY(array)`, which compares with a DataFusion array
             "make_array",     // PostgreSQL uses `ARRAY[...]` syntax
             "array_concat",   // PostgreSQL spells it `array_cat`
             "array_cat",      // ...and that DataFusion spelling is only an alias here
@@ -1783,6 +1815,40 @@ body: \"{body}\"
                 (status, value)
             })
             .await
+    }
+
+    /// The SQL results cache keeps a result only when every function in the plan is `Immutable`.
+    /// So no function that calls a model may be `Immutable`, or a prompt and its completion could
+    /// be kept in the cache, which `runtime.zero_data_retention: enabled` does not allow.
+    #[tokio::test]
+    async fn no_function_that_calls_a_model_is_immutable() {
+        let runtime = crate::Runtime::builder().build().await;
+        register_udfs(&runtime).await;
+        let state = runtime.df.ctx.state();
+        let model_functions: Vec<_> = state
+            .scalar_functions()
+            .values()
+            .filter(|function| runtime_udfs_api::calls_local_models(function))
+            .collect();
+        let names: Vec<&str> = model_functions.iter().map(|f| f.name()).collect();
+        #[cfg_attr(not(feature = "models"), expect(unused_mut))]
+        let mut expected = vec!["ai_classify", "rerank"];
+        #[cfg(feature = "models")]
+        expected.extend([AI_UDF_NAME, EMBED_UDF_NAME]);
+        for expected in expected {
+            assert!(
+                names.contains(&expected),
+                "{expected} not registered: {names:?}"
+            );
+        }
+        for function in model_functions {
+            assert_ne!(
+                function.signature().volatility,
+                datafusion::logical_expr::Volatility::Immutable,
+                "{} calls a model, so its results must not be cached",
+                function.name()
+            );
+        }
     }
 
     /// A cached result is keyed by its query, not by the definitions of the

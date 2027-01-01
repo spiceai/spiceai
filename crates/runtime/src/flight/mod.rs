@@ -25,6 +25,7 @@ use crate::dataupdate::DataUpdateBroadcaster;
 use crate::egress::EgressAccount;
 use crate::opentelemetry::create_metrics_service;
 use crate::opentelemetry_logs::create_logs_service;
+use crate::opentelemetry_profiles::create_profiles_service;
 use crate::opentelemetry_traces::create_traces_service;
 use app::{App, spicepod::component::runtime::FlightIpcCompression};
 use arrow::array::RecordBatch;
@@ -1093,10 +1094,17 @@ pub(crate) fn handle_datafusion_error(e: &DataFusionError) -> Status {
                             "Acceleration not ready; loading initial data for {dataset_name}"
                         ))
                     }
-                    SpiceExternalError::PartitionsUnavailable { message } => {
+                    SpiceExternalError::PartitionsUnavailable { message }
+                    | SpiceExternalError::IngestLogUnreadable { message } => {
                         Status::unavailable(message)
                     }
+                    SpiceExternalError::SchemaChangedDuringPlanning { .. } => {
+                        Status::unavailable(e.to_string())
+                    }
                 }
+            } else if e.is::<crate::datafusion::error::ScanSchemaChanged>() {
+                // A retry plans the query against the new schema.
+                Status::unavailable(e.to_string())
             } else if let Some(err) = e.downcast_ref::<FlightClientError>() {
                 match err {
                     FlightClientError::ConnectionReset { source } => {
@@ -1299,7 +1307,7 @@ pub async fn start(
         .layer(BasicAuthLayer::new(session_aware_auth))
         .into_inner();
 
-    // Create the OpenTelemetry MetricsService, LogsService and TraceService. Pass a weak
+    // Create the OpenTelemetry MetricsService, LogsService, TraceService and ProfilesService. Pass a weak
     // runtime handle so ingest finds the datasets that store each signal, and can evolve an
     // accelerated metric table's schema in place when new dimensions arrive.
     let query_engine: Arc<dyn runtime_query_engine::query_engine::QueryEngine> = rt.datafusion();
@@ -1307,6 +1315,8 @@ pub async fn start(
         create_logs_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
     let otel_traces_service =
         create_traces_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
+    let otel_profiles_service =
+        create_profiles_service(Arc::clone(&query_engine), Some(Arc::downgrade(&rt)));
     let otel_service = create_metrics_service(query_engine, Some(Arc::downgrade(&rt)));
 
     // Shared job executor slot (cluster scheduler only). The scheduler fills it after this
@@ -1340,7 +1350,8 @@ pub async fn start(
         .add_service(spice_flight_service)
         .add_service(otel_service)
         .add_service(otel_logs_service)
-        .add_service(otel_traces_service);
+        .add_service(otel_traces_service)
+        .add_service(otel_profiles_service);
 
     let serve_result = if let Some(ref tls_config) = tls_config {
         // TLS path: bind a TCP listener ourselves, run tokio-rustls per
@@ -2372,6 +2383,36 @@ mod tests {
             (status.code(), status.message()),
             (tonic::Code::Unavailable, message)
         );
+    }
+
+    /// A table that changed schema while the query was planned is `Unavailable`,
+    /// which clients retry, not `InvalidArgument` (#17494).
+    #[test]
+    fn a_schema_change_during_planning_is_unavailable() {
+        let status = handle_datafusion_error(&DataFusionError::External(
+            SpiceExternalError::schema_changed_during_planning("t".to_string()),
+        ));
+        assert_eq!(
+            (status.code(), status.message()),
+            (
+                tonic::Code::Unavailable,
+                "Table 't' changed schema while planning the query, so no result rows were returned. Retry the query to read the table with its new schema."
+            )
+        );
+        let status = handle_datafusion_error(&DataFusionError::External(Box::new(
+            crate::datafusion::error::ScanSchemaChanged {
+                table: "t".to_string(),
+                column: "v".to_string(),
+                old_type: DataType::Int32,
+                new_type: DataType::Int64,
+                old_nullable: true,
+                new_nullable: true,
+                planned: Arc::new(Schema::empty()),
+                captured: Arc::new(Schema::empty()),
+                origin: None,
+            },
+        )));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
     }
 
     /// Only an Arrow failure on the values the query computes is the client's; one

@@ -327,7 +327,7 @@ fn dataset_with(
         dataset.acceleration = Some(Acceleration {
             enabled: true,
             engine: Some("cayenne".to_string()),
-            mode: spicepod::acceleration::Mode::Memory,
+            mode: Some(spicepod::acceleration::Mode::Memory),
             ..Acceleration::default()
         });
     }
@@ -370,7 +370,9 @@ fn cases() -> Vec<Case> {
         p("pk = 'u1' AND sk >= 'k2' AND sk < 'k4'"),
         p("pk = 'u1' AND sk > 'k1' AND sk < 'k4'"),
         p("pk = 'u1' AND sk BETWEEN 'k2' AND 'k3'"),
-        p("pk = 'u1' AND sk BETWEEN 'k3' AND 'k2'"),
+        Case::nothing(
+            "SELECT * FROM {t} WHERE pk = 'u1' AND sk BETWEEN 'k3' AND 'k2' ORDER BY pk, sk",
+        ),
         p("pk = 'u3' AND sk LIKE 'ORDER#%'"),
         p("pk = 'u3' AND starts_with(sk, 'ORDER#')"),
         p("pk = 'u1' AND sk = other"),

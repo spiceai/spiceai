@@ -49,6 +49,12 @@ runs unchanged on a local directory.
   bucket. It is for development, testing and getting started: its state
   survives a process crash or kill, with no promise for an OS crash, a power
   loss or the loss of the disk.
+- **Local OpenTelemetry ingest.** A local writer can acknowledge append-only
+  telemetry once its local ingest log has synced and the rows are readable.
+  It commits those rows and their source position together. On restart it
+  replays the suffix beyond that position before reporting ready. The
+  [ingest log protocol](object-native-metastore-technical.md#local-ingest-log)
+  describes recovery and the feature check for older readers.
 - **The data moves too.** Today a file-mode dataset keeps its Vortex and
   deletion files on the instance's disk, or in S3 Express where configured.
   Here every file a commit references is in the destination before the
@@ -161,6 +167,13 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   ("add these files", "replace these files with their compaction"). Data files
   and bulk content, such as file manifests and the primary-key (PK) index, are
   immutable objects that actions reference.
+- **Lookup indexes follow the data commit.** An append or rewrite that builds a
+  lookup-index run uploads its file before committing and records the run with
+  the files it indexes. The first reader of that version can load the run as
+  it follows the head. The model checks that registered run objects exist and
+  the files covered by a data commit's run are live in that record (model:
+  `index-runs`, `index-runs-register-before-files-live`). Read-back
+  builds and runtime merges register their runs separately.
 - **Acknowledgement points.** Writers buffer changes and commit only when
   something must be acknowledged: a CDC source position every ~2 s, a SQL
   `COMMIT`, or a freshness bound. Remote writes scale with acknowledgements,
@@ -235,8 +248,8 @@ is a syntactic lint in CI: it fails when a cited run does not exist, or when a
 paragraph claims model checking in one of the few phrases it recognizes and
 cites no run. It cannot tell that an uncited sentence rests on the
 model, so review still has to. The
-merge queue runs the quick set of runs when the model changes, and the trunk
-tests run them all. A change to the protocol updates this design and the model
+trunk tests run every run twice a day; the merge queue runs none, so dispatch
+`cayenne_object_native.yml` on a branch that changes the model. A change to the protocol updates this design and the model
 together.
 
 ## Scopes
@@ -320,6 +333,11 @@ promotion run on any node.
 operational limit, and it needs much less than many writers do. Maintenance records only rewrite files and draw no
 new sequence numbers (decision L4), so with one ingest writer they need no
 key footprints and no answer to decision C6 (model: `remote-maintenance*`).
+
+**Built:** the writer hands merges of protected snapshots to other instances and
+commits what they return in its next commit, so those merges leave its CPU and
+I/O without racing its commits.
+*Details:* [Merges the writer hands out](object-native-metastore-technical.md#merges-the-writer-hands-out).
 
 **Delivers:**
 
@@ -429,6 +447,15 @@ would cost a dataset about 20 head writes per second; a 2 s cadence costs 0.5,
 and 60 s one a minute. The single writer keeps today's local visibility:
 buffered writes are queryable on the writing node once applied.
 
+Local file-backed OpenTelemetry exports have a separate durability
+boundary. The dataset syncs each export to its ingest log before
+acknowledgement and keeps it until the table publishes its files and
+checkpoint together. An export larger than a log record instead waits
+for a single staged commit. A reader on the same directory combines that checkpoint with the
+remaining records, including while the writer is down. This requires no
+external checkpoint service and provides no protection against loss of
+the directory. See the [ingest protocol](object-native-metastore-technical.md#local-ingest-log).
+
 - *Option: publish at commit.* No read sees an uncommitted value, at the cost
   of up to one commit interval plus the CAS of freshness on the ingesting node
   (about 2 s plus 30–100 ms on S3 Standard). Independent of decision C6.
@@ -534,7 +561,13 @@ scoped by snapshot (`AddFiles`, `RemoveFiles`, `AddDeleteFiles`,
 `SetCurrentSnapshot`), which is enough for one writer. Maintenance beside the writer
 needs file-level actions, such as replacing a compaction's input files with its
 outputs, guarded by the inputs being live, so that compaction can run beside
-other writers and conflict only with commits that touch its inputs.
+other writers and conflict only with commits that touch its inputs. A
+compaction commits this way: `ReplaceFiles` swaps its inputs for its outputs in
+the current snapshot, appends commute with it, and it does not restate the
+table's other files. It holds a table's writers for the commit alone, and on a
+table with a primary key, whose deletes name keys rather than files, it holds
+neither writers nor scans through its commit.
+*Details:* [Compaction in place](object-native-metastore-technical.md#compaction-in-place).
 
 ## Data files
 
@@ -549,7 +582,8 @@ the file is its commit, and a keyed write, such as an upsert or a CDC burst,
 commits its files, the deletes that hide the rows it replaces, and its source
 position in that one record. A crash leaves the whole write or none of it, so
 recovery has nothing to finish. A retry after an unknown outcome writes new
-keys, so no key is written twice. A compaction names the files it carries
+keys, so no key is written twice. A compaction names only its inputs and
+outputs, and a record that makes a new snapshot names the files it carries
 unchanged, so snapshots share files. Delta Lake, Iceberg, Hudi, Lance, DuckLake
 and SlateDB all write data files this way.
 *Details:* [Writing at final keys](object-native-metastore-technical.md#writing-at-final-keys).
@@ -558,7 +592,7 @@ and SlateDB all write data files this way.
   makes each compaction copy every file it does not rewrite, about one copy per
   file in the table, and the copies run one request at a time (a 128 MB copy
   measured P99 2.2 s on S3 Standard). Copied files lose their caches, and
-  position deletes do not survive a copy. None of Iceberg, Delta Lake,
+  each copy's position deletes must be pointed at it. None of Iceberg, Delta Lake,
   DuckLake, Lance, Hudi or Paimon keeps a folder per version.
 - *Alternative: keep staging and copying.* Correct, but each staged file adds a
   write-ahead file, a copy, two deletes and about eight sequential round trips,
@@ -625,7 +659,9 @@ the one less tested, and the interface itself adds no measurable cost.
 **D4. The table path in the metastore is the placement record, stored
 relative to the location.** A dataset in the location records
 `datasets/<folder>/data`, which is resolved against `runtime.state.location`
-when it opens, so a copied or restored location stays self-contained. A data
+when it opens, so a copied or restored location stays self-contained. A restore
+in place can change file ETags. After checking the restored files, use
+`cayenne_integrity_checksums: false` to read them without the ETag check. A data
 path outside the location is recorded as given and keeps working where it is;
 it is never moved. Every table entry already holds its path, and a second field
 could disagree with it.
@@ -731,6 +767,10 @@ deleted object or a query within the retention fails.
   are not deleted until it stays up for T. A durable removal time is deferred.
 - *Every instance polls its heads,* so a query on any instance, the writer's or
   another's, reads its files for at least T − max(S, G).
+- *A retired file leaves an instance's caches before its delete,* once every
+  scan that listed its files from a state before the commit that retired it
+  has ended, whatever snapshot the scan reads: a compaction committed in place
+  retires files from a snapshot that stays current. Deletion at T is unchanged.
 - *Orphans* follow decision D2, not T_O.
 - *Why about an hour.* Delta Lake keeps removed files for 7 days and Iceberg
   keeps snapshots for 5 days by default, because both serve time travel. Here
@@ -778,7 +818,12 @@ deferred until a concrete use case justifies its semantics and surface.
 **C5. Distributed execution writes by source partition, not table partition.**
 A distributed query commits once with every successful task's output;
 distributed ingest gives each executor source partitions, as an independent
-writer.
+writer. The intended form of that writer is a stager: each source partition
+lands in one stager at a time, which stages its batches for the dataset's one
+publisher, and the publisher commits batches together only once it has verified
+their key independence (disjoint key footprints, or disjoint partition keys
+when the primary key determines the partition key). Not built.
+*Details:* [Partitioned datasets](object-native-metastore-technical.md#partitioned-datasets).
 
 **C6. Open: how a writer that loses a race keeps `seq` order.** Its buffered
 `seq`s are below the winner's, and decision L4's per-table rule must hold.
@@ -850,14 +895,19 @@ the drop landed in [#16917](https://github.com/spiceai/spiceai/pull/16917).
 
 ## Multi-region
 
-Not in any scope above. Replicating data, and the state one way, works with a
-single writer (decision G1). These rules keep the rest possible:
+Replicating data, and the state one way, works with a single writer
+(decision G1).
 
-- **Write in one region, read in others.** Regional read-only replicas are a
-  separate Enhancement. Writers, the lease and GC use the source. Regional
-  readers wait for replication by default: a reader adopts a head only once
-  every object it newly references is in its replica, so no query reads across
-  regions.
+- **Write in one region, read in others.** An instance whose configured state
+  location differs from the address recorded in the format file serves as a
+  read replica. Writers, the lease and GC use the source. The replica serves
+  the copy as the objects arrive and the source's deletes reclaim it through
+  replication. The replica waits for one version at a time: the newest commit
+  it has read, served once its whole state is present.
+  A query is protected from source deletion for the writer's retention minus
+  the copy's lag, if positive. An older head version shown last can hide
+  unread final commits until the writer commits again. See the
+  [technical design](object-native-metastore-technical.md#future-multi-region).
 - **Writers in several regions** over disjoint keys use one bucket; overlapping
   keys need key ownership; no commit is atomic across regions.
 

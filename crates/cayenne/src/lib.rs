@@ -119,6 +119,7 @@ pub fn is_clusterable_type(data_type: &arrow_schema::DataType) -> bool {
 pub mod optimizer_rules;
 pub(crate) mod partition_creator;
 pub mod partition_naming;
+pub mod proven_conjuncts;
 pub mod provider;
 pub(crate) mod resource_starvation;
 /// Probe and build accounting for a table's secondary indexes (the
@@ -181,15 +182,16 @@ pub use provider::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
 };
 pub use provider::{
-    AutoKeyDeletesReason, AutoKeyTableKind, CayenneCdcWrite, CayenneContext, CayenneStagedAppend,
-    CayenneStagedUpsert, CayenneTableProvider, CayenneTableProviderBuilder, CayenneTransaction,
-    DeletionModeChoice, EncodeBudgetSnapshot, FileDeletionHold, LastSmallFileCompactPath,
-    LookupIndexSnapshotHold, PARTITIONED_WAL_DIR, PartitionedWal, PartitionedWalEntry,
+    AutoKeyDeletesReason, AutoKeyTableKind, BeforeBatch, CayenneCdcWrite, CayenneContext,
+    CayenneStagedAppend, CayenneStagedUpsert, CayenneTableProvider, CayenneTableProviderBuilder,
+    CayenneTransaction, DeletionModeChoice, EncodeBudgetSnapshot, FileDeletionHold, HandedOutMerge,
+    LastSmallFileCompactPath, LookupIndexSnapshotHold, MergeCommitOutcome, MergedSnapshot,
+    PARTITIONED_WAL_DIR, PartitionedWal, PartitionedWalEntry, PartlyVisibleBatch,
     PreparedOverwrite, PreparedStagedAppend, PreparedTxnCommit, QueryObservations, ScanViewReuse,
     SlotAdvancer, SnapshotDirPins, TableStorage, TimeRetentionFilterBuilder, TransactionCommit,
     TransactionWriteToken, TxnTable, WritePermit, auto_keeps_small_tables_compacted,
     auto_key_deletes_reason, begin_compaction_shutdown, cap_global_encode_concurrency,
-    check_staged_test_settings, clear_global_mem_tier_pool_account, compaction_budget,
+    check_staged_test_settings, clear_global_mem_tier_pool_account, commit_lags, compaction_budget,
     compaction_budget_permits, deregister_query_observations, drain_compaction_tasks,
     encode_budget_snapshot, global_mem_tier_pool_account_bytes, global_mem_tier_total,
     global_mem_tier_used, global_pk_keyset_total, global_pk_keyset_used, global_qph,

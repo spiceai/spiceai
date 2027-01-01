@@ -19,6 +19,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+mod gemma2;
 pub mod tei;
 // `pub(crate)` (not private) so the reranker's candle loader
 // (`crate::rerank::tei`) can reuse these artifact/config helpers instead of

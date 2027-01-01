@@ -22,12 +22,14 @@ limitations under the License.
 //! scan/update plumbing. The provider drives these from its insert/delete path.
 
 use super::delete::CayenneDeletionSink;
+use super::inlined_cache::InlineStoredDelta;
 use super::pk_index::{
     CachedPkIndex, CheckedOutShardedPkIndex, PendingPkExistence, PkCheckoutGuard, PkDigestSet,
     PkExistenceRef,
 };
 use super::pk_validation::null_primary_key_message;
 use super::table::DeletionRequestSource;
+use super::table::indexed_upsert::PreparedIndexedBatch;
 use crate::metadata::InlinedData;
 
 use arrow::record_batch::RecordBatch;
@@ -46,6 +48,7 @@ use parking_lot::Mutex as ParkingMutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -56,11 +59,25 @@ use super::table::{
     record_cayenne_write_phase,
 };
 
+/// Counts of a table's staged inline tombstones.
+#[derive(Default)]
+pub(crate) struct StagedInlineTombstones {
+    /// Those not yet published.
+    pub(crate) pending: AtomicU64,
+    /// Those of `pending` that no write will publish: each one's upsert ended
+    /// after its commit and before its publish. Opening the table again, or a
+    /// recovery in this process, publishes them.
+    pub(crate) abandoned: AtomicU64,
+}
+
 /// Prepared deletion metadata and process-local visibility state for a staged upsert.
 pub struct PreparedOnConflictDeletionPublish {
     pub(crate) durable_payload: Option<PreparedOnConflictDurablePayload>,
     pub(crate) cleanup_armed: bool,
     pub(crate) pending_inline_tombstone_owned: bool,
+    /// The counts that hold this value's inline tombstone as pending, from its
+    /// staging until the publish or a rollback, which lower them.
+    pub(crate) counted_in: Option<Arc<StagedInlineTombstones>>,
     pub(crate) table: CayenneTableProvider,
     pub(crate) publish_as_protected_snapshot: bool,
     pub(crate) target_snapshot_id: String,
@@ -142,7 +159,9 @@ impl PreparedOnConflictDeletionPublish {
                 pending_durable_flips: &payload.pending_durable_flips,
                 dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                 files: &[],
-                full_text_run: None,
+                joins_current_snapshot: false,
+                full_text_runs: &[],
+                lookup_runs: &[],
             })
     }
 
@@ -180,19 +199,20 @@ impl PreparedOnConflictDeletionPublish {
     /// deleting staged vectors would be unsafe, but counters and deferred flips
     /// owned by this process must still be restored before the value is dropped.
     pub fn retain_files_for_wal_recovery(&mut self) {
-        if let Some(payload) = self.durable_payload.as_mut() {
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut payload.pending_durable_flips,
-            );
-        } else {
-            let mut no_pending_flips = Vec::new();
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut no_pending_flips,
-            );
-        }
+        self.roll_back_bookkeeping();
         self.cleanup_armed = false;
+    }
+
+    fn roll_back_bookkeeping(&mut self) {
+        if std::mem::take(&mut self.pending_inline_tombstone_owned)
+            && let Some(counts) = self.counted_in.take()
+        {
+            self.table.release_pending_inline_tombstone(&counts);
+        }
+        if let Some(payload) = self.durable_payload.as_mut() {
+            self.table
+                .restore_aborted_tombstone_flips(&mut payload.pending_durable_flips);
+        }
     }
 
     /// Disarm abort cleanup when recovery proves that an ambiguously completed
@@ -220,20 +240,14 @@ impl PreparedOnConflictDeletionPublish {
 
 impl Drop for PreparedOnConflictDeletionPublish {
     fn drop(&mut self) {
+        if self.cleanup_armed {
+            self.roll_back_bookkeeping();
+        }
+        if let Some(counts) = self.counted_in.take() {
+            counts.abandoned.fetch_add(1, Ordering::Release);
+        }
         if !self.cleanup_armed {
             return;
-        }
-        if let Some(payload) = self.durable_payload.as_mut() {
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut payload.pending_durable_flips,
-            );
-        } else {
-            let mut no_pending_flips = Vec::new();
-            self.table.restore_aborted_inline_tombstone_bookkeeping(
-                &mut self.pending_inline_tombstone_owned,
-                &mut no_pending_flips,
-            );
         }
         let paths = self.cleanup_paths();
         if paths.is_empty() {
@@ -424,6 +438,23 @@ impl InlinedDataRewrite {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.updated_data.is_empty() && self.deleted_inlined_ids.is_empty()
+    }
+
+    /// How the rewrite moves the stored entries: the entries it deletes, and
+    /// the payload bytes of the entries it stores less those of every entry
+    /// it replaces. The bytes can grow: a replaced entry may be stored
+    /// compressed ([`crate::inline_payload`]), and the rows kept of it are
+    /// stored as a raw stream.
+    #[must_use]
+    pub(crate) fn stored_delta(&self) -> InlineStoredDelta {
+        let stored = |entries: &mut dyn Iterator<Item = usize>| {
+            entries.fold(0_i64, |sum, bytes| {
+                sum.saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX))
+            })
+        };
+        let replaced = stored(&mut self.replaced.iter().map(|entry| entry.data_ipc.len()));
+        let kept = stored(&mut self.updated_data.iter().map(|entry| entry.data_ipc.len()));
+        InlineStoredDelta::rewritten(self.deleted_inlined_ids.len(), replaced, kept)
     }
 }
 
@@ -677,6 +708,7 @@ async fn apply_mem_tier_delete(
     table: &CayenneTableProvider,
     filters: &[Expr],
 ) -> crate::provider::Result<u64> {
+    super::finish_when_dropped::commit_may_start();
     if is_delete_all(filters) {
         table.purge_mem_tier_all().await
     } else {
@@ -775,6 +807,15 @@ impl DeletionSink for InlineAwareDeletionSink {
         };
 
         if !inline_rewrite.is_empty() || prepared_file_delete.is_some() {
+            match &prepared_file_delete {
+                Some(prepared) if inline_rewrite.is_empty() => {
+                    self.table.note_tombstoned_keys(prepared)?;
+                }
+                // The keys of rewritten inline rows are not known.
+                _ => {
+                    self.table.left_keys().note_unknown();
+                }
+            }
             let delete_files = prepared_file_delete
                 .as_ref()
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
@@ -782,12 +823,17 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .as_ref()
                 .map_or_default(|prepared| prepared.removed_data_files().clone());
             // Held from before the commit through the publish when the delete takes
-            // data files out of the snapshot (see `lock_delete_publish`).
-            let removal_fences = if removed_files.is_empty() {
-                None
-            } else {
-                Some(self.table.lock_delete_publish().await)
-            };
+            // data files out of the snapshot (see `lock_delete_publish`). Inside a
+            // scope whose owner commits the record, the call below only adds the
+            // removal to that record; the owner takes the fences before its commit
+            // and runs this delete's publish under them (`removable_manifest`).
+            let removal_fences =
+                if removed_files.is_empty() || crate::catalog::commit_left_to_scope_owner() {
+                    None
+                } else {
+                    Some(self.table.lock_delete_publish().await)
+                };
+            super::finish_when_dropped::commit_may_start();
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
@@ -800,6 +846,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     Some(self.table.publication_outcome_flag()),
                 );
             }
+            crate::provider::update_exec::hold_update_for_test("before_delete_commit").await;
             let commit = self
                 .table
                 .metadata_catalog()
@@ -837,8 +884,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     if let Some(prepared) = &mut prepared_file_delete {
                         prepared.catalog_commit_returned_error();
                     }
-                    self.table
-                        .release_replaced_inlined_entries(&awaiting_publish);
+                    awaiting_publish.release();
                     return Err(error);
                 }
             };
@@ -890,8 +936,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                         self.table.hide_inline_rows_of_key_delete(removal);
                     }
                 }
-                self.table
-                    .release_replaced_inlined_entries(&awaiting_publish);
+                awaiting_publish.release();
                 if !inline_rewrite.is_empty() {
                     self.table.publish_inlined_rewrite(&inline_rewrite);
                 }
@@ -927,13 +972,9 @@ impl DeletionSink for InlineAwareDeletionSink {
             // the clear and avoid the O(live-rows) `load_existing_pk_index` rebuild
             // the next insert batch would pay. `DoNothing` tables need exactness
             // (a stale entry would wrongly drop a new row) and keep the full clear.
-            if self.table.upsert_bloom_eligible() {
-                // Upsert stale-superset keyset: retained deleted keys keep their
-                // pre-delete per-key OCC stamps — degrade to the per-table
-                // fallback until rebuild (see the twin site in
-                // `PkKeysetInvalidatingDeletionSink::delete_from`).
-                self.table.mark_pk_keyset_occ_degraded();
-            } else {
+            // A transaction does not need it either: it learns of the delete from
+            // `LeftKeys`.
+            if !self.table.upsert_bloom_eligible() {
                 self.table.clear_cached_pk_keyset();
             }
         }
@@ -959,6 +1000,8 @@ pub(crate) struct BatchValidationResult {
     /// Count of reinsert-over-tombstone resurrections among the keys above; see
     /// [`OnConflictDeletions::reinserted_over_tombstone`].
     pub(crate) reinserted_over_tombstone: usize,
+    /// See [`OnConflictDeletions::superseded_in_both_lists`].
+    pub(crate) superseded_in_both_lists: usize,
 }
 
 pub(crate) struct PreparedInsertStream {
@@ -1111,9 +1154,21 @@ pub(crate) struct OnConflictDeletions {
     /// live-row delta. Counted ONCE per resurrected key even though the key is
     /// pushed to both a file and an inline list. See `apply_on_conflict_to_batch`.
     pub(crate) reinserted_over_tombstone: usize,
+    /// How many keys are in both a file and an inline list above for the one row
+    /// they replace ([`super::pk_index::RowLocation::FileOrInlined`]).
+    pub(crate) superseded_in_both_lists: usize,
 }
 
 impl OnConflictDeletions {
+    /// Whether the write supersedes no row, so applying these changes nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.delete_specs.is_empty()
+            && self.deleted_pk_i64.is_empty()
+            && self.deleted_row_keys.is_empty()
+            && self.deleted_inlined_pk_i64.is_empty()
+            && self.deleted_inlined_row_keys.is_empty()
+    }
+
     /// Total number of existing rows superseded (deleted) by this upsert across
     /// all strategies, each superseded row counted exactly ONCE. Used to net the
     /// live row count: an upsert that replaces N existing rows adds
@@ -1145,7 +1200,8 @@ impl OnConflictDeletions {
             (self.deleted_pk_i64.len() + self.deleted_row_keys.len()).saturating_sub(reinserts);
         let inline_key_deletes = (self.deleted_inlined_pk_i64.len()
             + self.deleted_inlined_row_keys.len())
-        .saturating_sub(reinserts);
+        .saturating_sub(reinserts)
+        .saturating_sub(self.superseded_in_both_lists);
         file_key_deletes + position_deletes.saturating_sub(file_key_deletes) + inline_key_deletes
     }
 }
@@ -1374,6 +1430,18 @@ impl PkDeletionSnapshot {
         }
     }
 
+    /// Whether it may hold a delete above `after` and at or below `through`:
+    /// `false` only when it holds none.
+    pub(crate) fn holds_delete_between(&self, after: i64, through: i64) -> bool {
+        match self {
+            Self::PositionBased => false,
+            Self::Int64Pk { tombstones } => tombstones.holds_delete_between(after, through),
+            Self::RowConverterBased { tombstones } => {
+                tombstones.holds_delete_between(after, through)
+            }
+        }
+    }
+
     /// The highest delete sequence reflected in THIS coherent snapshot.
     ///
     /// Because every deletion update builds an extended index followed by a single
@@ -1417,7 +1485,7 @@ pub(crate) fn pk_deletion_snapshot_for_strategy(
 
 pub(crate) struct ProtectedSnapshotScan<'a> {
     pub(crate) state: &'a dyn Session,
-    pub(crate) projection: Option<&'a Vec<usize>>,
+    pub(crate) projection: Option<&'a [usize]>,
     pub(crate) filters: &'a [Expr],
     pub(crate) limit: Option<usize>,
     pub(crate) pk_indices_in_projection: &'a [usize],
@@ -1439,6 +1507,8 @@ pub(crate) struct ProtectedSnapshotScan<'a> {
     pub(crate) json_keys: &'a [crate::json_shred::JsonKeyColumn],
     /// The query's predicate cache view, shared with its main branch.
     pub(crate) predicate_scan: Option<&'a Arc<super::predicate_cache::PredicateCacheScan>>,
+    /// The order each protected snapshot's files are read in.
+    pub(crate) sorted_ordering: super::sorted_runs::SortedScanOrdering,
 }
 
 pub(crate) struct PreparedProtectedSnapshotUpdate {
@@ -1509,15 +1579,23 @@ pub(crate) struct OnConflictContext<'a> {
     pub(crate) repeats_resolved_after_write: bool,
 }
 
+pub(crate) enum ValidationIndex {
+    Cached(CachedPkIndex),
+    Indexed(Arc<super::table::indexed_upsert::IndexedUpsertValidation>),
+}
+
 pub(crate) struct OnConflictValidationStream {
     pub(crate) table: CayenneTableProvider,
     pub(crate) inner: SendableRecordBatchStream,
     schema: SchemaRef,
     pub(crate) pk_indices: Vec<usize>,
-    pub(crate) converter: RowConverter,
+    pub(crate) converter: Arc<RowConverter>,
     pub(crate) on_conflict: OnConflict,
     pub(crate) upsert_options: UpsertOptions,
-    existing_keys: Option<CachedPkIndex>,
+    existing_keys: Option<ValidationIndex>,
+    pending_probe: Option<
+        futures::future::BoxFuture<'static, datafusion_common::Result<PreparedIndexedBatch>>,
+    >,
     pub(crate) incoming_keys: HashSet<u128, PrehashedBuildHasher>,
     pub(crate) kept_keys: PkDigestSet,
     pub(crate) delete_specs: HashMap<Arc<str>, Vec<u64>>,
@@ -1526,6 +1604,7 @@ pub(crate) struct OnConflictValidationStream {
     pub(crate) deleted_inlined_pk_i64: Vec<i64>,
     pub(crate) deleted_inlined_row_keys: Vec<Box<[u8]>>,
     reinserted_over_tombstone: usize,
+    superseded_in_both_lists: usize,
     post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
     /// The checkout window `existing_keys` was taken under, held for the whole
     /// (lazily consumed) stream and closed by the restore that stores the keyset
@@ -1542,6 +1621,9 @@ pub(crate) struct OnConflictValidationStream {
     pk_checkout: Option<PkCheckoutGuard>,
     /// See [`OnConflictContext::repeats_resolved_after_write`].
     repeats_resolved_after_write: bool,
+    /// The table's Bloom filter, checked out with `pk_checkout` and set aside while
+    /// the primary-key index answers. It answers if the index stops.
+    unused_bloom: Option<CachedPkIndex>,
     finalized: bool,
 }
 
@@ -1555,7 +1637,7 @@ impl OnConflictValidationStream {
         inner: SendableRecordBatchStream,
         pk_indices: Vec<usize>,
         converter: RowConverter,
-        existing_keys: CachedPkIndex,
+        existing_keys: ValidationIndex,
         on_conflict: OnConflict,
         post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
         pk_checkout: Option<PkCheckoutGuard>,
@@ -1567,9 +1649,10 @@ impl OnConflictValidationStream {
             inner,
             schema,
             pk_indices,
-            converter,
+            converter: Arc::new(converter),
             on_conflict,
             upsert_options,
+            pending_probe: None,
             existing_keys: Some(existing_keys),
             incoming_keys: HashSet::with_capacity_and_hasher(1024, PrehashedBuildHasher),
             kept_keys: PkDigestSet::with_capacity(1024),
@@ -1579,9 +1662,11 @@ impl OnConflictValidationStream {
             deleted_inlined_pk_i64: Vec::new(),
             deleted_inlined_row_keys: Vec::new(),
             reinserted_over_tombstone: 0,
+            superseded_in_both_lists: 0,
             post_validation,
             pk_checkout,
             repeats_resolved_after_write: false,
+            unused_bloom: None,
             finalized: false,
         }
     }
@@ -1593,9 +1678,17 @@ impl OnConflictValidationStream {
         self
     }
 
+    /// Keep the table's checked-out Bloom filter for when the primary-key index
+    /// stops answering.
+    pub(crate) fn with_unused_bloom(mut self, bloom: Option<CachedPkIndex>) -> Self {
+        self.unused_bloom = bloom;
+        self
+    }
+
     fn process_batch(
         &mut self,
         batch: RecordBatch,
+        prepared: Option<&CachedPkIndex>,
     ) -> datafusion_common::Result<Option<RecordBatch>> {
         if batch.num_rows() == 0 {
             return Ok(None);
@@ -1607,8 +1700,16 @@ impl OnConflictValidationStream {
                 self.table.table_name()
             ))
         })?;
-        let existing = match existing_index {
-            CachedPkIndex::Exact(keyset) => PkExistenceRef::Exact(keyset),
+        let keys = match (prepared, existing_index) {
+            (Some(keys), _) | (None, ValidationIndex::Cached(keys)) => keys,
+            (None, ValidationIndex::Indexed(_)) => {
+                return Err(datafusion_common::internal_datafusion_err!(
+                    "Indexed validation batch was not prepared"
+                ));
+            }
+        };
+        let existing = match keys {
+            CachedPkIndex::Exact(keys) => PkExistenceRef::Exact(keys),
             CachedPkIndex::Bloom(bloom) => PkExistenceRef::Bloom(bloom),
         };
 
@@ -1618,8 +1719,9 @@ impl OnConflictValidationStream {
         let pending = if self.pk_checkout.is_some() {
             self.table.pending_pk_existence()
         } else {
-            // Off-lock staging validates against a private keyset it just built —
-            // it holds no checkout, so the log is another writer's business.
+            // Off-lock staging validates against the index or a private keyset it
+            // just built — it holds no checkout, so the log is another writer's
+            // business.
             None
         };
 
@@ -1652,6 +1754,7 @@ impl OnConflictValidationStream {
             deleted_inlined_pk_i64,
             deleted_inlined_row_keys,
             reinserted_over_tombstone,
+            superseded_in_both_lists,
         } = validation_result.map_err(datafusion_common::DataFusionError::from)?;
 
         for (file_path, rows) in batch_delete_specs {
@@ -1664,6 +1767,7 @@ impl OnConflictValidationStream {
         self.deleted_inlined_row_keys
             .extend(deleted_inlined_row_keys);
         self.reinserted_over_tombstone += reinserted_over_tombstone;
+        self.superseded_in_both_lists += superseded_in_both_lists;
 
         self.incoming_keys.extend(kept_keys.digests());
         self.kept_keys.absorb(kept_keys);
@@ -1679,13 +1783,33 @@ impl OnConflictValidationStream {
         Ok(filtered_batch)
     }
 
-    fn store_existing_keyset(&mut self) {
+    /// Restores what was checked out of the shared cache. `succeeded` is whether the
+    /// write's rows were all validated.
+    fn store_existing_keyset(&mut self, succeeded: bool) {
         let existing_keys = self.existing_keys.take();
+        let unused_bloom = self.unused_bloom.take();
         // Off-lock staging validates against a private keyset and must never publish
         // it to the shared cache (see `pk_checkout`). With no window there is nothing
         // to restore into and nothing to close — drop the keyset instead.
-        if let (Some(existing_keys), Some(checkout)) = (existing_keys, self.pk_checkout.take()) {
-            self.table.store_cached_pk_index(existing_keys, checkout);
+        let Some(checkout) = self.pk_checkout.take() else {
+            return;
+        };
+        let restored = match existing_keys {
+            Some(ValidationIndex::Cached(existing_keys)) => Some(existing_keys),
+            // The index answered for every row, so the filter only repeats it, and
+            // holds memory that indexes and other tables' keysets can use. While
+            // memory is short the index may not answer the next write, and
+            // rebuilding the filter reads the whole table, so it is kept.
+            Some(ValidationIndex::Indexed(_))
+                if succeeded && !self.table.lookup_index_refused_memory() =>
+            {
+                None
+            }
+            _ => unused_bloom,
+        };
+        // With nothing to restore, dropping the checkout closes its window.
+        if let Some(restored) = restored {
+            self.table.store_cached_pk_index(restored, checkout);
         }
     }
 
@@ -1694,7 +1818,7 @@ impl OnConflictValidationStream {
             return;
         }
 
-        self.store_existing_keyset();
+        self.store_existing_keyset(true);
         let post_validation = PostValidationState {
             on_conflict_deletions: OnConflictDeletions {
                 delete_specs: std::mem::take(&mut self.delete_specs),
@@ -1703,6 +1827,7 @@ impl OnConflictValidationStream {
                 deleted_inlined_pk_i64: std::mem::take(&mut self.deleted_inlined_pk_i64),
                 deleted_inlined_row_keys: std::mem::take(&mut self.deleted_inlined_row_keys),
                 reinserted_over_tombstone: self.reinserted_over_tombstone,
+                superseded_in_both_lists: self.superseded_in_both_lists,
             },
             validated_keys: std::mem::take(&mut self.kept_keys),
         };
@@ -1715,7 +1840,7 @@ impl OnConflictValidationStream {
             return;
         }
 
-        self.store_existing_keyset();
+        self.store_existing_keyset(false);
         self.finalized = true;
     }
 }
@@ -1732,24 +1857,62 @@ impl futures::Stream for OnConflictValidationStream {
         }
 
         loop {
-            match this.inner.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    this.finish_success();
-                    return Poll::Ready(None);
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    this.finish_after_error();
-                    return Poll::Ready(Some(Err(err)));
-                }
-                Poll::Ready(Some(Ok(batch))) => match this.process_batch(batch) {
-                    Ok(Some(filtered_batch)) => return Poll::Ready(Some(Ok(filtered_batch))),
-                    Ok(None) => {}
-                    Err(err) => {
-                        this.finish_after_error();
-                        return Poll::Ready(Some(Err(err)));
+            let processed = if let Some(probe) = this.pending_probe.as_mut() {
+                let result = match probe.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => result,
+                };
+                this.pending_probe = None;
+                match result {
+                    Ok(PreparedIndexedBatch::Indexed {
+                        batch,
+                        keys,
+                        reservation: _reservation,
+                    }) => this.process_batch(batch, Some(&keys)),
+                    // Resource pressure chooses the ordinary validator for the
+                    // rest of this stream.
+                    Ok(PreparedIndexedBatch::Declined { batch, rebuilt }) => {
+                        this.existing_keys = rebuilt
+                            .or_else(|| this.unused_bloom.take())
+                            .map(ValidationIndex::Cached);
+                        this.process_batch(batch, None)
                     }
-                },
+                    Err(error) => Err(error),
+                }
+            } else {
+                match this.inner.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        this.finish_success();
+                        return Poll::Ready(None);
+                    }
+                    Poll::Ready(Some(Err(error))) => Err(error),
+                    Poll::Ready(Some(Ok(batch))) => {
+                        if batch.num_rows() != 0
+                            && let Some(ValidationIndex::Indexed(index)) = &this.existing_keys
+                        {
+                            let index = Arc::clone(index);
+                            let converter = Arc::clone(&this.converter);
+                            let table = this.table.clone_for_write_operations();
+                            let rebuild = this.unused_bloom.is_none();
+                            this.pending_probe = Some(Box::pin(async move {
+                                table
+                                    .prepare_indexed_upsert_batch(index, batch, converter, rebuild)
+                                    .await
+                            }));
+                            continue;
+                        }
+                        this.process_batch(batch, None)
+                    }
+                }
+            };
+            match processed {
+                Ok(Some(batch)) => return Poll::Ready(Some(Ok(batch))),
+                Ok(None) => {}
+                Err(error) => {
+                    this.finish_after_error();
+                    return Poll::Ready(Some(Err(error)));
+                }
             }
         }
     }

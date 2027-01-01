@@ -76,6 +76,9 @@ pub trait AccelerationSource: Send + Sync {
     /// Returns the application associated with this source
     fn app(&self) -> Arc<app::App>;
 
+    /// The runtime's check of its configured shared state location.
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>>;
+
     /// Returns the secrets store associated with this source
     fn secrets(&self) -> Arc<RwLock<Secrets>>;
 
@@ -143,6 +146,26 @@ pub trait AccelerationSource: Send + Sync {
     /// Returns the time column name if configured, None otherwise.
     /// Views always return None as they don't support time-based append mode.
     fn time_column(&self) -> Option<&str>;
+
+    /// The column whose full-text index an accelerator that keeps one beside
+    /// its data (Cayenne in the object-native location) should maintain, or
+    /// `None` when this source asks for no such index: no full-text column,
+    /// several, or an external search engine named for it. The runtime builds
+    /// no other index for a source that answers `Some` and is served that way,
+    /// so the answer must come from the same spec the runtime decides from
+    /// (`runtime_component::column::native_full_text_column`).
+    ///
+    /// Deliberately has NO default implementation: a source that silently
+    /// answered `None` would leave its full-text column with no index at all.
+    fn native_full_text_column(&self) -> Option<&str>;
+
+    /// The divisor that turns nanoseconds into the unit of a numeric
+    /// `time_column` (`1_000_000_000` for seconds, `1_000_000` for milliseconds,
+    /// `1` for nanoseconds). `None` when the column does not hold unix-epoch numbers.
+    ///
+    /// Deliberately has NO default implementation: a source that silently
+    /// answered `None` would have time-based retention refuse its epoch column.
+    fn unix_timestamp_scale(&self) -> Option<u128>;
 
     /// Returns a reference to `Any` for downcasting
     fn as_any(&self) -> &dyn std::any::Any;

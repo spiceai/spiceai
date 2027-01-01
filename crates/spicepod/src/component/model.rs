@@ -19,6 +19,7 @@ use std::{collections::HashMap, fmt::Display, path::Path, sync::LazyLock};
 
 use crate::metric::Metrics;
 
+use super::route::ModelRoute;
 use super::{Nameable, WithDependsOn};
 #[cfg(feature = "schemars")]
 use schemars::JsonSchema;
@@ -29,6 +30,8 @@ use serde_json::Value;
 #[cfg_attr(feature = "schemars", derive(JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Model {
+    /// Where the model comes from, such as `openai:gpt-5-mini`. Set this or `route`, not both.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub from: String,
     pub name: String,
 
@@ -54,6 +57,11 @@ pub struct Model {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
+
+    /// Makes the model a route over other models of the Spicepod. Set this or `from`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(with = "ModelRoute"))]
+    pub route: Option<ModelRoute>,
 }
 
 impl Nameable for Model {
@@ -74,6 +82,7 @@ impl WithDependsOn<Model> for Model {
             datasets: self.datasets.clone(),
             depends_on: depends_on.to_vec(),
             metrics: self.metrics.clone(),
+            route: self.route.clone(),
         }
     }
 }
@@ -295,6 +304,7 @@ impl Model {
             datasets: Vec::default(),
             depends_on: Vec::default(),
             metrics: None,
+            route: None,
         }
     }
 
@@ -325,16 +335,26 @@ impl Model {
             .collect()
     }
 
-    /// The `files` entries a GGUF repository resolves: `.gguf` files, and names of a
+    /// Weight selectors in a Hugging Face repository: a single `.ggml`, `.gguf` files or names of a
     /// quantization or its folder (`Q4_K_M`, `UD-Q2_K_XL/`, `model.v1`), typed `weights` or
     /// untyped. Weights of another format and the model's other files are not among them.
     /// Read from `files` as written: they name files of the repository, not of this machine, so
     /// a local directory of the same name expands nothing.
     #[must_use]
-    pub fn gguf_selectors(&self) -> Vec<String> {
+    pub fn hf_weight_selectors(&self) -> Vec<String> {
+        let ggml = self.files.iter().any(|file| {
+            file.file_type() == Some(ModelFileType::Weights) && is_ggml(Path::new(&file.path))
+        });
         self.files
             .iter()
-            .filter(|f| f.is_gguf_selector())
+            // Keep other named weights beside GGML so the loader can reject ambiguous input.
+            .filter(|f| {
+                if ggml && f.r#type.is_none() && Path::new(&f.path).ends_with("chat_template.jinja")
+                {
+                    return false;
+                }
+                f.is_gguf_selector() || (ggml && f.file_type() == Some(ModelFileType::Weights))
+            })
             .map(|f| f.path.clone())
             .collect()
     }
@@ -440,7 +460,7 @@ impl ModelFile {
         }
     }
 
-    /// Whether [`Model::gguf_selectors`] keeps this entry: typed `weights` or untyped, and not
+    /// Whether this entry can name a GGUF file or quantization: typed `weights` or untyped, and not
     /// weights of another format by its extension.
     #[must_use]
     pub fn is_gguf_selector(&self) -> bool {
@@ -518,6 +538,13 @@ fn is_other_weights_format(path: &str) -> bool {
     })
 }
 
+/// A legacy GGML checkpoint, by its file extension.
+#[must_use]
+pub fn is_ggml(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ggml"))
+}
+
 /// Returns true if the file is an LLM model file. Possible false negatives, but attempts to be positively certain (i.e. avoid false positives).
 pub(crate) fn is_llm_file(p: &Path) -> bool {
     let Some(filename) = p.file_name().map(|f| f.to_string_lossy().to_string()) else {
@@ -529,7 +556,7 @@ pub(crate) fn is_llm_file(p: &Path) -> bool {
 
     // `extension == "safetensors" || filename == "pytorch_model.bin"` also true for embeddings.
     extension == "gguf"
-        || extension == "ggml"
+        || is_ggml(p)
         || extension == "safetensors"
         || filename == "pytorch_model.bin"
 }
@@ -589,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn gguf_selectors_are_gguf_files_and_quantization_names() {
+    fn hf_weight_selectors_are_gguf_files_and_quantization_names() {
         let mut model = Model::new("huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF", "qwen");
         model.files = vec![
             file("Q4_K_M", Some(ModelFileType::Weights)),
@@ -608,7 +635,7 @@ mod tests {
             file("chat.json", Some(ModelFileType::TokenizerConfig)),
         ];
         assert_eq!(
-            model.gguf_selectors(),
+            model.hf_weight_selectors(),
             [
                 "Q4_K_M",
                 "model.v1",
@@ -629,7 +656,7 @@ mod tests {
         );
         let mut model = Model::new("huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF", "qwen");
         model.files = vec![file("src", Some(ModelFileType::Weights))];
-        assert_eq!(model.gguf_selectors(), ["src"]);
+        assert_eq!(model.hf_weight_selectors(), ["src"]);
     }
 
     #[test]

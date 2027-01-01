@@ -89,6 +89,10 @@ forbid = [
 # their tests; a normal edge from either would put it back on their build path.
 cayenne = ["accelerator-cayenne", "cayenne-flightsql", "warm-tier-bench", "otlp-logs-bench"]
 
+# The Tokio profiler stays in the binary, behind its `dial9` feature. Library crates
+# reach it through `runtime_async::install_runtime_build_hook`.
+dial9 = ["spiced"]
+
 # clickhouse-rs now lives only in connector-clickhouse (provider + pool + block
 # decoder all moved out of data_components / db_connection_pool / arrow_sql_gen).
 clickhouse-rs = ["connector-clickhouse"]
@@ -271,6 +275,7 @@ event_stream = "foundation"
 flight_client = "foundation"
 google-genai = "foundation"
 hash-index = "foundation"
+ingest-wal = "foundation"
 http-body-limit = "foundation"
 http-egress = "foundation"
 http-retry = "foundation"
@@ -284,6 +289,7 @@ object_store_sim = "foundation"
 object_store_spawn = "foundation"
 otel-arrow = "foundation"
 otlp-logs-decode = "foundation"
+otlp-profiles = "foundation"
 duckdb-oracle = "foundation"
 podswatcher = "foundation"
 repl = "foundation"
@@ -359,6 +365,8 @@ util = "foundation"
 redact = "foundation"
 vortex-datafusion = "foundation"
 yaml = "foundation"
+# The image digests the test harnesses pin; depends on nothing in the workspace.
+container-images = "foundation"
 
 # --- shared-utility: composable libraries the runtime is built from (default
 # tier, but listed here for clarity / auditability). Everything else defaults to

@@ -476,7 +476,7 @@ impl RetentionPredicate for CacheEvictionPredicate {
 /// per-entry `<= ranked_newest` guard in [`entry_predicate`].
 fn fetched_at_at_most(refreshed_at: Option<&TimestampFilterConvert>, t: i64) -> Option<Expr> {
     let converter = refreshed_at?;
-    Some(converter.convert(u128::try_from(t).ok()?, Operator::LtEq))
+    Some(converter.convert(i128::from(u64::try_from(t).ok()?), Operator::LtEq))
 }
 
 /// `from <= _fetched_at <= to`, built for the column's stored type.
@@ -492,8 +492,8 @@ fn fetched_at_between(
     let converter = refreshed_at?;
     Some(
         converter
-            .convert(u128::try_from(from).ok()?, Operator::GtEq)
-            .and(converter.convert(u128::try_from(to).ok()?, Operator::LtEq)),
+            .convert(i128::from(u64::try_from(from).ok()?), Operator::GtEq)
+            .and(converter.convert(i128::from(u64::try_from(to).ok()?), Operator::LtEq)),
     )
 }
 
@@ -2389,6 +2389,7 @@ mod tests {
             accelerator,
             federated,
             expr,
+            false,
             &Handle::current(),
         )
         .await
@@ -2495,6 +2496,7 @@ mod tests {
             &accelerator,
             &federated,
             expr,
+            false,
             &Handle::current(),
         )
         .await

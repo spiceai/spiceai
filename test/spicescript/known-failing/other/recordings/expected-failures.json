@@ -1,4 +1,122 @@
 {
+  "adbc-insert-column-defaults": [
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO duck_required (id) VALUES (1)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: External error: Internal: Failed to append: NOT NULL constraint failed: required.n (sqlstate: 00000, vendor_code: -2147483648)",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO lite_required (id) VALUES (1)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: External error: Internal: failed to execute: NOT NULL constraint failed: required.n",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "query: SELECT * FROM duck_defaults ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"name\", row_number: 1, expected: \"\\\"dflt\\\"\", actual: \"None\" }",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "query: SELECT * FROM lite_defaults ORDER BY id",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"name\", row_number: 1, expected: \"\\\"dflt\\\"\", actual: \"None\" }",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"duck\":\"SELECT * FROM defaults ORDER BY id\"} #2",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"1\"), None, None], [Some(\"2\"), None, None], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]], expected [[Some(\"1\"), Some(\"dflt\"), Some(\"7\")], [Some(\"2\"), None, Some(\"7\")], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"lite\":\"SELECT * FROM defaults ORDER BY id\"} #2",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"1\"), None, None], [Some(\"2\"), None, None], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]], expected [[Some(\"1\"), Some(\"dflt\"), Some(\"7\")], [Some(\"2\"), None, Some(\"7\")], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"duck\":\"SELECT * FROM required ORDER BY id\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"10\"), Some(\"7\")]], expected [[Some(\"1\"), Some(\"7\")], [Some(\"10\"), Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "adbc-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"lite\":\"SELECT * FROM required ORDER BY id\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"10\"), Some(\"7\")]], expected [[Some(\"1\"), Some(\"7\")], [Some(\"10\"), Some(\"7\")]]",
+      "group": "other"
+    }
+  ],
+  "bedrock-titan-g1": [
+    {
+      "run": "bedrock-titan-g1",
+      "who": "mock",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"g1\\\", \\\"input\\\": \\\"hello\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "body matches /2.0/ at '2.0'",
+      "group": "other"
+    },
+    {
+      "run": "bedrock-titan-g1",
+      "who": "mock",
+      "key": "source-query: {\"api\":\"count /model/amazon.titan-embed-text-v2%3A0/invoke\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"2\")]], expected [[Some(\"0\")]]",
+      "group": "other"
+    }
+  ],
+  "embeddings-added-to-acceleration": [
+    {
+      "run": "embeddings-added-to-acceleration",
+      "who": "default",
+      "key": "query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM in_memory",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. No field named body_embedding.",
+      "group": "other"
+    },
+    {
+      "run": "embeddings-added-to-acceleration",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"datasets\\\": [\\\"in_memory\\\"], \\\"text\\\": \\\"testing\\\", \\\"limit\\\": 2}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/search\"}",
+      "kind": "error",
+      "signature": "status 500, expected 200; body is not JSON (expected value at line 1 column 1): Search failed during the search pipeline: Error occurred retrieving candidate search results: An internal error occurred during search: Query execution failed: External error: Failed to execute query:",
+      "group": "other"
+    },
+    {
+      "run": "embeddings-added-to-acceleration",
+      "who": "default",
+      "key": "query: SELECT id, array_element(body_embedding, 1) AS e0, array_element(body_embedding, 2) AS e1 FROM on_disk",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"e0\", row_number: 1, expected: \"\\\"1\\\"\", actual: \"None\" }",
+      "group": "other"
+    },
+    {
+      "run": "embeddings-added-to-acceleration",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"datasets\\\": [\\\"on_disk\\\"], \\\"text\\\": \\\"testing\\\", \\\"limit\\\": 2}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/search\"}",
+      "kind": "other",
+      "signature": "json '/results': length 0, expected 1 (1 of 1 values fail); json '/results/0/primary_key/id' reached nothing; the body was:",
+      "group": "other"
+    }
+  ],
   "localpod-follow": [
     {
       "run": "localpod-follow",
@@ -107,6 +225,58 @@
       "group": "other"
     }
   ],
+  "localpod-refused-edit-parent-edit": [
+    {
+      "run": "localpod-refused-edit-parent-edit[refused=invalid]",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM reader #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"4\\\"\", actual: \"\\\"10\\\"\" }",
+      "group": "other"
+    }
+  ],
+  "model2vec-embedding-usage": [
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion\\\", \\\"input\\\": \\\"hello world\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 2, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 2, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    },
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion\\\", \\\"input\\\": \\\"hello world\\\", \\\"encoding_format\\\": \\\"base64\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 2, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 2, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    },
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion\\\", \\\"input\\\": [\\\"The food was delicious\\\", \\\"and the waiter...\\\"]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 10, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 10, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    },
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion\\\", \\\"input\\\": \\\"Unbelievably tokenizable café\\\"}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 9, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 9, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    },
+    {
+      "run": "model2vec-embedding-usage",
+      "who": "default",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"potion_short\\\", \\\"input\\\": [\\\"The food was delicious\\\", \\\"hello world\\\"]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/embeddings\"}",
+      "kind": "other",
+      "signature": "json '/usage/prompt_tokens': expected 5, got 0 (1 of 1 values fail); json '/usage/total_tokens': expected 5, got 0 (1 of 1 values fail); the body was:",
+      "group": "other"
+    }
+  ],
   "on-zero-results-partial": [
     {
       "run": "on-zero-results-partial[action=use_source,contents=partial]",
@@ -157,6 +327,64 @@
       "group": "other"
     }
   ],
+  "postgres-insert-column-defaults": [
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO defaults (id) VALUES (1)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: Failed to insert into dataset 'defaults' (postgres): the INSERT gives no value for column 'name', and the source sets a default for it that Spice does not apply. Give 'name' a value in the INSERT. See: htt",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO defaults (id, name) VALUES (2, NULL)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: Failed to insert into dataset 'defaults' (postgres): the INSERT gives no value for column 'n', and the source sets a default for it that Spice does not apply. Give 'n' a value in the INSERT. See: https://s",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO required (id) VALUES (1)",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: Failed to insert into dataset 'required' (postgres): the INSERT gives no value for column 'n', and the source sets a default for it that Spice does not apply. Give 'n' a value in the INSERT. See: https://s",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "spice-exec: INSERT INTO serials (v) VALUES ('second')",
+      "kind": "error",
+      "signature": "Spice rejected the statement: 400 Bad Request: Failed to execute query: Error during planning: Failed to insert into dataset 'serials' (postgres): the INSERT gives no value for column 'id', and the source sets a default for it that Spice does not apply. Give 'id' a value in the INSERT. See: https://",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"src\":\"SELECT id, name, n FROM defaults ORDER BY id\"} #2",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]], expected [[Some(\"1\"), Some(\"dflt\"), Some(\"7\")], [Some(\"2\"), None, Some(\"7\")], [Some(\"10\"), Some(\"dflt\"), Some(\"7\")], [Some(\"11\"), None, Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"src\":\"SELECT id, n FROM required ORDER BY id\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"10\"), Some(\"7\")]], expected [[Some(\"1\"), Some(\"7\")], [Some(\"10\"), Some(\"7\")]]",
+      "group": "other"
+    },
+    {
+      "run": "postgres-insert-column-defaults",
+      "who": "default",
+      "key": "source-query: {\"src\":\"SELECT id, v FROM serials ORDER BY id\"}",
+      "kind": "other",
+      "signature": "the source answered [[Some(\"1\"), Some(\"first\")]], expected [[Some(\"1\"), Some(\"first\")], [Some(\"2\"), Some(\"second\")]]",
+      "group": "other"
+    }
+  ],
   "reload-edit-while-source-down": [
     {
       "run": "reload-edit-while-source-down[change=mode]",
@@ -198,6 +426,32 @@
       "key": "assert-log: {\"lacks\":[\"Unable to unload dataset victim\"]}",
       "kind": "other",
       "signature": "1 log problem in <path>",
+      "group": "other"
+    }
+  ],
+  "search-exists-subquery": [
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
+      "group": "other"
+    },
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT id FROM text_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
+      "group": "other"
+    },
+    {
+      "run": "search-exists-subquery",
+      "who": "default",
+      "key": "query: SELECT count(*) AS n FROM vector_search(docs, 'fox') WHERE EXISTS (SELECT 1 FROM other_t)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\": code: 'Internal error', message: \"task <n> panicked with message \\\"primitive array\\\"\"",
       "group": "other"
     }
   ]

@@ -73,7 +73,7 @@ async fn iceberg_integration_test_cayenne_acceleration() -> Result<(), anyhow::E
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 params: get_params(
                     &Mode::File,
                     Some(acceleration_dir.path().to_string_lossy().into_owned()),
@@ -110,7 +110,7 @@ async fn iceberg_integration_test_cayenne_acceleration_restart() -> Result<(), a
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 params: get_params(
                     &Mode::File,
                     Some(acceleration_dir.path().to_string_lossy().into_owned()),

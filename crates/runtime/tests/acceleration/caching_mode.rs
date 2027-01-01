@@ -173,7 +173,7 @@ async fn test_caching_mode_filter_propagation() -> Result<(), anyhow::Error> {
             ));
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()
@@ -306,7 +306,7 @@ async fn test_caching_mode_multi_filter_limitation() -> Result<(), anyhow::Error
             ));
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()
@@ -522,7 +522,7 @@ async fn test_caching_mode_multi_filter_ideal() -> Result<(), anyhow::Error> {
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::File,
+                mode: Some(Mode::File),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()
@@ -1304,7 +1304,7 @@ async fn test_caching_mode_background_refresh_on_miss() -> Result<(), anyhow::Er
             ));
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("2s".to_string()), // Short interval for testing
                 ..Acceleration::default()
@@ -1456,7 +1456,7 @@ async fn test_caching_mode_background_refresh_on_stale() -> Result<(), anyhow::E
             ));
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("1s".to_string()), // Short TTL for testing staleness
                 ..Acceleration::default()
@@ -1649,7 +1649,7 @@ async fn test_caching_mode_interval_refresh_with_retention() -> Result<(), anyho
             ));
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("2s".to_string()), // Check every 2 seconds
                 retention_period: Some("5s".to_string()),       // Keep data for 5 seconds
@@ -1809,7 +1809,7 @@ async fn test_localpod_caching_synchronization() -> Result<(), anyhow::Error> {
             parent_dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory, // Using memory mode for test simplicity
+                mode: Some(Mode::Memory), // Using memory mode for test simplicity
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()
@@ -1820,7 +1820,7 @@ async fn test_localpod_caching_synchronization() -> Result<(), anyhow::Error> {
             localpod_dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()
@@ -1959,7 +1959,7 @@ async fn test_localpod_caching_initialization_from_existing_parent_data()
             parent_dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()
@@ -2040,7 +2040,7 @@ async fn test_localpod_caching_initialization_from_existing_parent_data()
             localpod_dataset.acceleration = Some(Acceleration {
                 enabled: true,
                 engine: Some("cayenne".to_string()),
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()
@@ -2173,7 +2173,7 @@ async fn test_caching_mode_query_specific_columns() -> Result<(), anyhow::Error>
             ));
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("300s".to_string()), // Long TTL to ensure no expiry during test
                 ..Acceleration::default()
@@ -2304,7 +2304,7 @@ async fn test_caching_mode_query_param_order() -> Result<(), anyhow::Error> {
             ));
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()
@@ -2402,7 +2402,7 @@ async fn test_caching_mode_http_404_responses_cached() -> Result<(), anyhow::Err
             ));
             dataset.acceleration = Some(Acceleration {
                 enabled: true,
-                mode: Mode::Memory,
+                mode: Some(Mode::Memory),
                 refresh_mode: Some(RefreshMode::Caching),
                 refresh_check_interval: Some("30s".to_string()),
                 ..Acceleration::default()

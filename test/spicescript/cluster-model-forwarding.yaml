@@ -1,0 +1,91 @@
+name: cluster-model-forwarding
+duration: 120s
+tags: [long]
+description: >
+  In a cluster whose executor has no GPU, the scheduler places a local GGUF
+  chat model on the executor's CPU and never loads its weights. The executor
+  loads the model once it is placed there. A chat request to the scheduler's
+  HTTP API, streamed or not, is forwarded to the executor, which answers it.
+  So are a request to the Responses API and the SQL ai() function on the
+  scheduler, which answer through the model's chat completions.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-model-forwarding
+  models:
+    - from: huggingface:huggingface.co/unsloth/Qwen3-0.6B-GGUF:50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      name: qwen3
+      params:
+        openai_reasoning_effort: none
+        openai_temperature: 0
+
+defaults:
+  cluster: { executors: 1 }
+
+steps:
+  # The scheduler is ready once the executor reports the model loaded.
+  - start: { ready-timeout: 600s }
+  - assert-log:
+      contains:
+        - "INFO .*Placed model 'qwen3' on executor '[^']+', to run on its CPU: the cluster's executors have no GPU\\."
+        - "INFO .*Model \\[qwen3\\] forwards its requests to the executor that the scheduler places it on\\."
+      lacks:
+        - "Loading model \\[qwen3\\]"
+        - "Model \\[qwen3\\] deployed, ready for inferencing"
+  - assert-log:
+      executor: 0
+      contains:
+        - "INFO .*Model \\[qwen3\\] deployed, ready for inferencing"
+  - http: { path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/id, equals: qwen3 }
+        - { pointer: /data/0/status, equals: Ready }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "temperature": 0, "reasoning_effort": "none", "max_tokens": 16, "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: '144' }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "stream": true, "temperature": 0, "reasoning_effort": "none", "max_tokens": 16, "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}]}'
+    expect:
+      status: 200
+      body-matches: '"content":"1'
+      body-lacks: '"error"'
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "temperature": 0, "max_output_tokens": 16, "input": "What is 12 times 12? Reply with only the number."}'
+    expect:
+      status: 200
+      body-matches: '144'
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "stream": true, "temperature": 0, "max_output_tokens": 16, "input": "What is 12 times 12? Reply with only the number."}'
+    expect:
+      status: 200
+      body-matches: 'response.completed'
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: "SELECT ai('What is 12 times 12? Reply with only the number.', 'qwen3') AS answer"
+    expect:
+      status: 200
+      body-matches: '144'
+  # The scheduler sent each request to the executor and ran none itself.
+  - assert-log:
+      lacks:
+        - "Model \\[qwen3\\] deployed, ready for inferencing"

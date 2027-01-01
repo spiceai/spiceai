@@ -16,7 +16,9 @@ limitations under the License.
 
 use crate::cluster::LocalCluster;
 use crate::corpus;
-use crate::generator::{LogBatchGenerator, PreBuiltBatchRing, hex_encode, single_probe_request};
+use crate::generator::{
+    LogBatchGenerator, PreBuiltBatchRing, hex_encode, now_unix_nanos, single_probe_request,
+};
 use crate::metrics::{
     CorrectnessMetrics, ExportSample, FreshnessMetrics, IngestMetrics, LatencySummary,
     NodeCorrectness, QueryMetric,
@@ -223,12 +225,10 @@ async fn run_export_writer(
     while !stop.load(Ordering::Relaxed) {
         let slot = next_slot.fetch_add(1, Ordering::Relaxed);
         let batch = ring.get(slot);
+        let payload = batch.payload_at(now_unix_nanos());
         let t0 = Instant::now();
-        let sent = tokio::time::timeout(
-            export_timeout,
-            send_pre_encoded_export(&mut grpc, batch.payload.clone()),
-        )
-        .await;
+        let sent =
+            tokio::time::timeout(export_timeout, send_pre_encoded_export(&mut grpc, payload)).await;
         let sample = ExportSample {
             sent_at_secs: t0.duration_since(start).as_secs_f64(),
             latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -426,7 +426,7 @@ pub async fn run_workload(
                 cfg.batch_size,
                 cfg.services,
                 &cfg.needle_token,
-            )),
+            )?),
             "svc-07".to_string(),
             cfg.needle_token.clone(),
             "error".to_string(),
@@ -972,7 +972,7 @@ mod tests {
                 .serve_with_incoming(incoming),
         );
 
-        let ring = Arc::new(PreBuiltBatchRing::build(7, 2, 10, 2, "NEEDLE"));
+        let ring = Arc::new(PreBuiltBatchRing::build(7, 2, 10, 2, "NEEDLE").expect("ring"));
         let rows_per_batch = ring.get(0).rows;
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(ExportCounters::default());

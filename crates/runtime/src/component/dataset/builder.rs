@@ -70,7 +70,11 @@ pub struct DatasetBuilder {
 impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
     type Error = crate::Error;
 
-    fn try_from(dataset: spicepod_dataset::Dataset) -> std::result::Result<Self, Self::Error> {
+    fn try_from(mut dataset: spicepod_dataset::Dataset) -> std::result::Result<Self, Self::Error> {
+        // An app's datasets arrive with this done; one built from a Spicepod dataset alone
+        // gets the same mode here, before its acceleration is read.
+        dataset.fill_unset_acceleration_mode();
+
         // Honoured here; the deprecation is reported by the load path
         // (`init::dataset::warn_about_acceleration_block`), not from this conversion, which
         // read-only callers run too.

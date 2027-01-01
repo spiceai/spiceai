@@ -28,7 +28,8 @@ use std::time::Duration;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use runtime_state_location::{
-    CheckError, StateFeature, StateLocationCheck, build_object_store, check_location,
+    CheckError, StateFeature, StateLocationCheck, StateLocationRole, build_object_store,
+    check_location,
 };
 use spicepod::component::runtime::RuntimeState;
 use tokio::sync::OnceCell;
@@ -40,6 +41,30 @@ use crate::status::{ComponentStatus, RuntimeStatus};
 
 /// The status key readiness waits on until the check passes.
 pub(crate) const STATUS_KEY: &str = "state_location:runtime.state";
+
+/// The startup check the runtime and its `DataFusion` share. It is set when the
+/// runtime is built from a Spicepod with `runtime.state`, or, on a cluster
+/// executor, when the scheduler's Spicepod arrives with one.
+pub(crate) type SharedCheck = Arc<std::sync::OnceLock<Arc<StateLocationCheck>>>;
+
+/// Whether the executors of a cluster with `state` share their accelerations
+/// through it: only on an object store, which every node reaches as one store.
+/// A `file://` location names a path on each node's own filesystem, which need
+/// not be one disk, so each executor keeps its own copy.
+pub(crate) fn executors_share_location(state: &RuntimeState) -> bool {
+    url::Url::parse(&state.location).is_ok_and(|location| location.scheme() != "file")
+}
+
+/// Installs and starts the check of `state` on a cluster executor, which is built
+/// without a Spicepod and learns `runtime.state` from the scheduler. Datasets
+/// that keep state in the location wait for the check before opening it. Does
+/// nothing when this runtime already has a check.
+pub(crate) fn install_executor_check(rt: &Runtime, state: &RuntimeState) {
+    let check = StateLocationCheck::new(&state.location);
+    if rt.state_location_check.set(Arc::clone(&check)).is_ok() {
+        spawn_check(rt, state.clone(), check);
+    }
+}
 
 /// Spawns the startup check of `state` on `rt`.
 pub(crate) fn spawn_check(rt: &Runtime, state: RuntimeState, check: Arc<StateLocationCheck>) {
@@ -85,16 +110,34 @@ async fn run_check<F, Fut>(
     mut attempt: F,
 ) where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<(), CheckError>>,
+    Fut: Future<Output = Result<StateLocationRole, CheckError>>,
 {
     status.update_component_status(STATUS_KEY, ComponentStatus::Initializing);
     let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
     loop {
         let err = match attempt().await {
-            Ok(()) => {
-                tracing::info!("{}", passed_message(check));
+            Ok(role) => {
+                let replica = match &role {
+                    StateLocationRole::Writer => None,
+                    StateLocationRole::ReadReplica { recorded_address } => {
+                        Some(replica_message(check.location(), recorded_address))
+                    }
+                };
                 status.update_component_status(STATUS_KEY, ComponentStatus::Ready);
-                check.pass();
+                check.pass(role);
+                if let Some(message) = replica {
+                    tracing::info!("{message}");
+                } else {
+                    // A dataset records its state only once it opens the
+                    // location, after the check passes, so the line waits for
+                    // the runtime to declare what its datasets keep there.
+                    tokio::select! {
+                        () = check.wait_declared() => {
+                            tracing::info!("{}", passed_message(check.location(), &check.features()));
+                        }
+                        () = shutdown.cancelled() => {}
+                    }
+                }
                 return;
             }
             Err(err) => err,
@@ -108,6 +151,7 @@ async fn run_check<F, Fut>(
             .next_duration()
             .unwrap_or_else(|| Duration::from_secs(300));
         tracing::warn!("{}", retry_message(check, &err, delay));
+        check.retrying(err);
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
             () = shutdown.cancelled() => return,
@@ -115,16 +159,49 @@ async fn run_check<F, Fut>(
     }
 }
 
-fn passed_message(check: &StateLocationCheck) -> String {
-    let location = check.location();
-    match feature_list(&check.features()) {
-        Some(features) => format!(
-            "Shared state location '{location}' enforces conditional writes and holds state for {features}."
+/// The passed check's line: whether accelerated datasets keep their state in
+/// the location, and which other features do.
+fn passed_message(location: &str, features: &[StateFeature]) -> String {
+    let cayenne = features.iter().any(|feature| {
+        matches!(
+            feature,
+            StateFeature::CayenneMetastore | StateFeature::CayenneData
+        )
+    });
+    let others: Vec<_> = features
+        .iter()
+        .copied()
+        .filter(|feature| {
+            !matches!(
+                feature,
+                StateFeature::CayenneMetastore
+                    | StateFeature::CayenneData
+                    | StateFeature::StartupCheck
+            )
+        })
+        .collect();
+    let datasets = if cayenne {
+        "Cayenne keeps the state of accelerated datasets in it"
+    } else {
+        "No accelerated dataset keeps state in it"
+    };
+    match feature_list(&others) {
+        Some(others) => format!(
+            "Shared state location '{location}' enforces conditional writes and holds state for {others}. {datasets}."
         ),
-        None => format!(
+        None if !cayenne => format!(
             "Shared state location '{location}' enforces conditional writes. No enabled feature keeps state in it."
         ),
+        None => {
+            format!("Shared state location '{location}' enforces conditional writes. {datasets}.")
+        }
     }
+}
+
+fn replica_message(configured: &str, recorded: &str) -> String {
+    format!(
+        "State location '{configured}' is a copy of '{recorded}', so this instance is a read replica: it serves the accelerated datasets stored there as they arrive, and does not write to the location."
+    )
 }
 
 fn retry_message(check: &StateLocationCheck, err: &CheckError, delay: Duration) -> String {
@@ -214,6 +291,7 @@ mod tests {
         let check = StateLocationCheck::new(LOCATION);
         let guarded = check.guard(StateFeature::Scheduler, Arc::new(InMemory::new()));
         check.record_feature(StateFeature::Snapshots);
+        check.declare([StateFeature::CayenneMetastore, StateFeature::CayenneData]);
         let status = status();
         let attempts = AtomicUsize::new(0);
 
@@ -274,7 +352,7 @@ mod tests {
         assert_eq!(infos.len(), 1, "one INFO line: {logged:#?}");
         assert!(
             infos[0].ends_with(
-                "Shared state location 's3://my-bucket/spice/' enforces conditional writes and holds state for the cluster scheduler and acceleration snapshots."
+                "Shared state location 's3://my-bucket/spice/' enforces conditional writes and holds state for the cluster scheduler and acceleration snapshots. Cayenne keeps the state of accelerated datasets in it."
             ),
             "{}",
             infos[0]
@@ -317,19 +395,132 @@ mod tests {
             .expect_err("a refused location takes no writes");
     }
 
-    #[test]
-    fn passed_message_without_features() {
-        let check = StateLocationCheck::new(LOCATION);
+    #[tokio::test]
+    async fn spawned_replica_check_is_ready_and_logs_the_startup_message_once() {
+        const COPY: &str = "s3://replicated-bucket/spice";
+        const ORIGINAL: &str = "s3://us-bucket/spice";
+        const MESSAGE: &str = "State location 's3://replicated-bucket/spice' is a copy of 's3://us-bucket/spice', so this instance is a read replica: it serves the accelerated datasets stored there as they arrive, and does not write to the location.";
+        assert_eq!(replica_message(COPY, ORIGINAL), MESSAGE);
+
+        let (sink, _logs) = capture_logs();
+        let dir = tempfile::tempdir().expect("replicated location");
+        let metadata_dir = dir.path().join("_spice");
+        std::fs::create_dir(&metadata_dir).expect("create replicated metadata directory");
+        let format_path = metadata_dir.join("format.json");
+        let format = r#"{"format-version":1,"location":"s3://us-bucket/spice"}"#;
+        std::fs::write(&format_path, format).expect("seed the replicated format file");
+
+        let rt = crate::builder::RuntimeBuilder::new().build().await;
+        let state = RuntimeState {
+            location: format!("file://{}", dir.path().display()),
+            params: None,
+        };
+        let check = StateLocationCheck::new(&state.location);
+        let message = replica_message(&state.location, ORIGINAL);
+        spawn_check(&rt, state, Arc::clone(&check));
+
         assert_eq!(
-            passed_message(&check),
-            "Shared state location 's3://my-bucket/spice/' enforces conditional writes. No enabled feature keeps state in it."
+            tokio::time::timeout(Duration::from_secs(5), check.wait_for_role())
+                .await
+                .expect("replica check finishes"),
+            Ok(StateLocationRole::ReadReplica {
+                recorded_address: ORIGINAL.into()
+            })
         );
-        check.record_feature(StateFeature::RateControl);
-        check.record_feature(StateFeature::Scheduler);
-        check.record_feature(StateFeature::ResultsCacheWarmup);
+        assert_eq!(component_status(&rt.status()), Some(ComponentStatus::Ready));
         assert_eq!(
-            passed_message(&check),
-            "Shared state location 's3://my-bucket/spice/' enforces conditional writes and holds state for the cluster scheduler, source rate control and SQL results cache warmup."
+            std::fs::read_to_string(&format_path).expect("read replica format file"),
+            format
+        );
+        let logged = lines(&sink);
+        let replica_logs: Vec<_> = logged
+            .iter()
+            .filter(|line| line.ends_with(&message))
+            .collect();
+        assert_eq!(replica_logs.len(), 1, "{logged:#?}");
+        assert!(replica_logs[0].contains(" INFO "), "{logged:#?}");
+    }
+
+    #[test]
+    fn passed_message_says_whether_cayenne_keeps_state_in_the_location() {
+        use StateFeature::{
+            CayenneData, CayenneMetastore, RateControl, ResultsCacheWarmup, Scheduler, Snapshots,
+            StartupCheck,
+        };
+        let cases: [(&[StateFeature], &str); 5] = [
+            (
+                &[],
+                "Shared state location 's3://my-bucket/spice/' enforces conditional writes. No enabled feature keeps state in it.",
+            ),
+            (
+                &[StartupCheck],
+                "Shared state location 's3://my-bucket/spice/' enforces conditional writes. No enabled feature keeps state in it.",
+            ),
+            (
+                &[Scheduler, RateControl, ResultsCacheWarmup],
+                "Shared state location 's3://my-bucket/spice/' enforces conditional writes and holds state for the cluster scheduler, source rate control and SQL results cache warmup. No accelerated dataset keeps state in it.",
+            ),
+            (
+                &[CayenneMetastore, CayenneData],
+                "Shared state location 's3://my-bucket/spice/' enforces conditional writes. Cayenne keeps the state of accelerated datasets in it.",
+            ),
+            (
+                &[Snapshots, CayenneMetastore],
+                "Shared state location 's3://my-bucket/spice/' enforces conditional writes and holds state for acceleration snapshots. Cayenne keeps the state of accelerated datasets in it.",
+            ),
+        ];
+        for (features, expected) in cases {
+            assert_eq!(passed_message(LOCATION, features), expected, "{features:?}");
+        }
+    }
+
+    /// A dataset records its state only once it opens the location, which it
+    /// does after the check passes: the passed line waits for the runtime's
+    /// declaration so that it names what the datasets keep there.
+    #[tokio::test(start_paused = true)]
+    async fn the_passed_line_waits_for_the_declared_features() {
+        let (sink, _logs) = capture_logs();
+        let store = Arc::new(InMemory::new());
+        let check = StateLocationCheck::new(LOCATION);
+        let status = status();
+        let task = tokio::spawn({
+            let (check, status) = (Arc::clone(&check), Arc::clone(&status));
+            async move {
+                run_check(&check, &status, &CancellationToken::new(), || {
+                    let store = Arc::clone(&store);
+                    async move {
+                        check_location(store.as_ref(), &Path::from("spice/_spice"), LOCATION).await
+                    }
+                })
+                .await;
+            }
+        });
+
+        assert_eq!(check.wait_for_role().await, Ok(StateLocationRole::Writer));
+        assert!(status.is_ready(), "the check passes before the declaration");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let infos = |sink: &parking_lot::Mutex<Vec<u8>>| -> Vec<String> {
+            lines(sink)
+                .into_iter()
+                .filter(|line| line.contains(" INFO "))
+                .collect()
+        };
+        assert_eq!(
+            infos(&sink),
+            Vec::<String>::new(),
+            "no line before the declaration"
+        );
+
+        check.declare([StateFeature::CayenneMetastore, StateFeature::CayenneData]);
+        task.await.expect("the check reports once declared");
+        let logged = infos(&sink);
+        assert_eq!(logged.len(), 1, "{logged:#?}");
+        assert!(
+            logged[0].ends_with(
+                "Shared state location 's3://my-bucket/spice/' enforces conditional writes. Cayenne keeps the state of accelerated datasets in it."
+            ),
+            "{}",
+            logged[0]
         );
     }
 
@@ -341,15 +532,19 @@ mod tests {
             params: None,
         };
         let rt = crate::builder::RuntimeBuilder::new().build().await;
-        let check = StateLocationCheck::new(&state.location);
+        let location = state.location.clone();
+        let check = StateLocationCheck::new(&location);
         spawn_check(&rt, state, Arc::clone(&check));
 
-        assert_eq!(check.finished().await, None);
+        assert_eq!(check.wait_for_role().await, Ok(StateLocationRole::Writer));
         let format = std::fs::read_to_string(dir.path().join("_spice/format.json"))
             .expect("format.json is created");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&format).expect("JSON"),
-            serde_json::json!({ "format-version": runtime_state_location::FORMAT_VERSION })
+            serde_json::json!({
+                "format-version": runtime_state_location::FORMAT_VERSION,
+                "location": location,
+            })
         );
         assert_eq!(component_status(&rt.status()), Some(ComponentStatus::Ready));
     }

@@ -37,7 +37,8 @@ SPICED_FILENAME=spiced
 : "${VARIANT:=""}"
 
 # CUDA version: "80", "86", "87", "89", "90"
-# Only used when VARIANT is "cuda"
+# Only used when VARIANT is "cuda". Open source releases no longer publish CUDA
+# builds, so this installs only from an earlier release that has one.
 : "${CUDA_VERSION:=""}"
 
 # Retry configuration
@@ -505,6 +506,10 @@ downloadFile() {
 
     if ! downloadWithRetry "$DOWNLOAD_URL" "$ARTIFACT_TMP_FILE"; then
         echo "Failed to download $DOWNLOAD_URL after $MAX_RETRIES attempts"
+        if [ "$VARIANT" == "cuda" ]; then
+            echo "Open source releases no longer publish CUDA builds. Build one from source with" \
+                "'CUDA_COMPUTE_CAP=${CUDA_VERSION} make install-cuda', or use Spice Cloud or Spice.ai Enterprise."
+        fi
         exit 1
     fi
     

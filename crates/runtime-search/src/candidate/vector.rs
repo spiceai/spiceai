@@ -391,7 +391,13 @@ static AGG_SCORE_COLUMN_NAME: &str = "_agg_score";
 
 #[async_trait::async_trait]
 impl CandidateGeneration for ChunkedNonIndexVectorGeneration {
-    fn search(&self, query: String) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+    /// Scores every chunk of the table, so it never returns fewer than `limit` candidates; the
+    /// caller's sort applies `limit`.
+    fn search(
+        &self,
+        query: String,
+        _limit: Option<usize>,
+    ) -> Result<Arc<dyn TableProvider>, DataFusionError> {
         match &self.mode {
             VectorScanMode::ChunkedScalar => self.search_chunked_scalar(query),
             VectorScanMode::ListMulti { .. } => self.search_list_multi(query),

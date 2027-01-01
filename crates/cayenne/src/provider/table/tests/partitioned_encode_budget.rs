@@ -149,6 +149,7 @@ impl VortexWriteObserver for OpenFiles {
         _footer: &vortex::file::Footer,
         partition: Option<&[datafusion::scalar::ScalarValue]>,
         _digest: Option<u128>,
+        _e_tag: Option<&str>,
     ) {
         assert!(
             partition.is_some(),
@@ -372,6 +373,20 @@ async fn a_partitioned_write_keeps_open_only_the_files_its_encode_permits_pay_fo
     assert_eq!(
         peak, sized,
         "a serial rewrite of a partitioned table encodes {sized} keys at once"
+    );
+
+    // A refresh's append takes no permits however long its source sends, so it
+    // encodes one key at a time.
+    let peak = peak_open_files(&provider, "refresh_append", WritePolicy::REFRESH_APPEND).await;
+    assert_eq!(peak, 1, "a refresh's append encodes one key at once");
+    assert_eq!(
+        unpack_write_shape(
+            provider
+                .last_write_shape
+                .load(std::sync::atomic::Ordering::Relaxed)
+        ),
+        (1, WriteShapeDecision::SerialRequired),
+        "the write shape names the one encoder, not the {sized} the table asks for"
     );
 
     // With the process-wide budget installed at fewer permits than that, the

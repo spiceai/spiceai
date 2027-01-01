@@ -21,11 +21,14 @@ limitations under the License.
 //! [`Limits::read_timeout`] to start its answer and then to send each next part of it, so a
 //! stream runs for as long as data keeps arriving. A response is read whole, up to
 //! [`Limits::max_response_bytes`] once decoded, unless it is the successful answer to a request
-//! that asked for a stream; then each of its server-sent events is held to that size instead.
+//! that asked for a stream; then each of its server-sent events is held to that size instead,
+//! and a stream the endpoint closes before its answer is whole ends with an error
+//! ([`AnswerProgress`]).
 //!
 //! A request is sent again only when the endpoint never received it, as [`http_retry`]
 //! describes.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -40,6 +43,7 @@ use futures::{Stream, StreamExt};
 use http_body_limit::Limit;
 use reqwest::{Response, ResponseBuilderExt};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use snafu::prelude::*;
 
 /// How long a model endpoint may take to accept a connection.
@@ -52,6 +56,10 @@ const READ_TIMEOUT: Duration = Duration::from_mins(10);
 /// The most of a model response held in memory: a non-streamed body once decoded, or one
 /// server-sent event of a stream.
 const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// The most choices of one streamed answer that are followed to their finish reason, so an endpoint
+/// cannot grow that record without end. `OpenAI` accepts at most 128 choices in a request.
+const MAX_FOLLOWED_CHOICES: usize = 1024;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -130,34 +138,43 @@ impl tower::Service<HttpRequestFactory> for BoundedService {
         let max_bytes = self.max_response_bytes;
         Box::pin(async move {
             let request = request.build().await?;
-            let streamed = asks_for_stream(&request);
+            let asked = AskedStream::of(&request);
             let response = client
                 .execute(request)
                 .await
                 .map_err(OpenAIError::Reqwest)?;
-            if streamed && response.status().is_success() {
-                Ok(limit_events(response, max_bytes))
-            } else {
-                read_whole(response, max_bytes).await
+            match asked {
+                Some(asked) if response.status().is_success() => {
+                    Ok(limit_events(response, max_bytes, asked))
+                }
+                _ => read_whole(response, max_bytes).await,
             }
         })
     }
 }
 
-/// Whether `request` asks for a streamed answer, which a Chat Completions, Responses or Messages
+/// The streamed answer a request asks for, which a Chat Completions, Responses or Messages
 /// request does with `"stream": true` in its JSON body. The server chooses the content type it
 /// answers with, so only the request decides whether a response is read as a stream.
-fn asks_for_stream(request: &reqwest::Request) -> bool {
-    #[derive(Deserialize)]
-    struct Body {
-        stream: Option<bool>,
+#[derive(Clone, Copy, Debug)]
+struct AskedStream {
+    /// How many choices the answer has: a Chat Completions request's `n`, or 1.
+    choices: usize,
+}
+
+impl AskedStream {
+    /// `None` when `request` does not ask for a stream.
+    fn of(request: &reqwest::Request) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Body {
+            stream: Option<bool>,
+            n: Option<usize>,
+        }
+        let body: Body = serde_json::from_slice(request.body()?.as_bytes()?).ok()?;
+        (body.stream == Some(true)).then(|| Self {
+            choices: body.n.unwrap_or(1),
+        })
     }
-    request
-        .body()
-        .and_then(reqwest::Body::as_bytes)
-        .and_then(|body| serde_json::from_slice::<Body>(body).ok())
-        .and_then(|body| body.stream)
-        == Some(true)
 }
 
 /// `response` with its body read whole, up to `max_bytes` once decoded.
@@ -176,7 +193,7 @@ async fn read_whole(response: Response, max_bytes: usize) -> Result<Response, Op
 /// `eventsource-stream` parses its whole buffer again for each chunk it receives, so a line that
 /// arrives in many chunks would cost time quadratic in its length. Passed whole lines, it parses
 /// each line once.
-fn limit_events(response: Response, max_event_bytes: usize) -> Response {
+fn limit_events(response: Response, max_event_bytes: usize, asked: AskedStream) -> Response {
     // The builder carries only the URL, which cannot fail to set.
     let (mut parts, ()) = http::Response::builder()
         .url(response.url().clone())
@@ -192,6 +209,7 @@ fn limit_events(response: Response, max_event_bytes: usize) -> Response {
     let body = event_lines(
         Box::pin(response.bytes_stream()),
         EventLines::new(max_event_bytes),
+        AnswerProgress::new(asked),
         endpoint.to_string(),
     );
     Response::from(http::Response::from_parts(
@@ -200,10 +218,12 @@ fn limit_events(response: Response, max_event_bytes: usize) -> Response {
     ))
 }
 
-/// `chunks` split by `lines`, ending with an error at the first event past its cap.
+/// `chunks` split by `lines`, ending with an error at the first event past its cap, or when the
+/// endpoint closes the stream before its answer is whole.
 fn event_lines<S>(
     chunks: Pin<Box<S>>,
     lines: EventLines,
+    progress: AnswerProgress,
     endpoint: String,
 ) -> impl Stream<Item = Result<Bytes, BoxError>> + Send + 'static
 where
@@ -213,13 +233,17 @@ where
         chunks: Pin<Box<S>>,
         /// `None` once the stream has ended.
         lines: Option<EventLines>,
+        progress: AnswerProgress,
         /// An error to return after the lines returned with it.
         refused: Option<EventTooLarge>,
         endpoint: String,
     }
 
     impl<S> State<S> {
-        fn refuse(mut self, error: EventTooLarge) -> (Result<Bytes, BoxError>, Self) {
+        fn refuse<E>(mut self, error: E) -> (Result<Bytes, BoxError>, Self)
+        where
+            E: std::error::Error + Send + Sync + 'static,
+        {
             // The reader of the body reports only that it failed, so say why here.
             tracing::warn!(
                 "Failed to read a streamed answer from the model endpoint '{}', so the answer was \
@@ -234,6 +258,7 @@ where
     let state = State {
         chunks,
         lines: Some(lines),
+        progress,
         refused: None,
         endpoint,
     };
@@ -248,6 +273,7 @@ where
                     let (complete, refused) = lines.push(&chunk);
                     state.refused = refused;
                     if let Some(complete) = complete {
+                        state.progress.read_lines(&complete);
                         return Some((Ok(complete), state));
                     }
                     if let Some(error) = state.refused.take() {
@@ -259,7 +285,17 @@ where
                     return Some((Err(error.into()), state));
                 }
                 None => {
-                    let rest = state.lines.take()?.finish()?;
+                    let rest = state.lines.take()?.finish();
+                    if let Some(rest) = &rest {
+                        state.progress.read_line(rest);
+                    }
+                    if !state.progress.is_whole() {
+                        return Some(state.refuse(EndedEarly));
+                    }
+                    // The stream's reader holds an event back until it sees whether an LF follows
+                    // its last CR, so finish that line ending.
+                    let rest = rest
+                        .or_else(|| state.progress.after_cr.then(|| Bytes::from_static(b"\n")))?;
                     return Some((Ok(rest), state));
                 }
             }
@@ -271,6 +307,142 @@ where
 #[snafu(display("one server-sent event is larger than {limit} bytes"))]
 struct EventTooLarge {
     limit: usize,
+}
+
+#[derive(Debug, Snafu)]
+#[snafu(display(
+    "the endpoint closed the stream before the answer was complete. Send the request again, and \
+     if this repeats, check the endpoint's logs"
+))]
+struct EndedEarly;
+
+/// Follows a streamed answer to tell whether the endpoint finished it, since an endpoint that
+/// stops part-way, such as one that restarts behind a gateway, can close the response as cleanly
+/// as one that is done.
+///
+/// An answer is whole once the endpoint sent any of these:
+/// - `[DONE]`, which ends a Chat Completions stream;
+/// - a finish reason for each choice asked for, for the compatible servers that omit `[DONE]`;
+/// - the last event of a Responses or Messages stream;
+/// - an error, or an event that is not the JSON expected here. The stream's reader reports
+///   those itself, so the stream already fails.
+#[derive(Debug)]
+struct AnswerProgress {
+    asked: AskedStream,
+    /// The data of the event being received, its lines joined by LF.
+    data: Vec<u8>,
+    /// Whether the event being received is a `keepalive`, which the stream's reader skips.
+    keepalive: bool,
+    /// Whether the last line read ended with a CR, which an LF next to it joins.
+    after_cr: bool,
+    /// Whether an event that ends any answer has arrived.
+    ended: bool,
+    /// Whether each choice has sent its finish reason. A choice can send more after it, such as
+    /// content filter results. Holds at most [`MAX_FOLLOWED_CHOICES`].
+    finished: BTreeMap<u32, bool>,
+}
+
+impl AnswerProgress {
+    fn new(asked: AskedStream) -> Self {
+        Self {
+            asked,
+            data: Vec::new(),
+            keepalive: false,
+            after_cr: false,
+            ended: false,
+            finished: BTreeMap::new(),
+        }
+    }
+
+    /// Reads whole lines, as [`EventLines::push`] returns them.
+    fn read_lines(&mut self, mut lines: &[u8]) {
+        if std::mem::take(&mut self.after_cr) {
+            lines = lines.strip_prefix(b"\n").unwrap_or(lines);
+        }
+        while !self.ended
+            && let Some(end) = lines.iter().position(|byte| matches!(byte, b'\r' | b'\n'))
+        {
+            self.read_line(&lines[..end]);
+            let ending = lines[end];
+            lines = &lines[end + 1..];
+            if ending == b'\r' {
+                self.after_cr = lines.is_empty();
+                lines = lines.strip_prefix(b"\n").unwrap_or(lines);
+            }
+        }
+    }
+
+    /// Reads one line, without its ending. An empty line ends an event.
+    fn read_line(&mut self, line: &[u8]) {
+        if line.is_empty() {
+            let data = std::mem::take(&mut self.data);
+            let keepalive = std::mem::take(&mut self.keepalive);
+            if !data.is_empty() && !keepalive {
+                self.read_event(&data);
+            }
+            return;
+        }
+        if let Some(name) = line.strip_prefix(b"event:") {
+            self.keepalive = name.strip_prefix(b" ").unwrap_or(name) == b"keepalive";
+            return;
+        }
+        let Some(value) = line.strip_prefix(b"data:") else {
+            return;
+        };
+        let value = value.strip_prefix(b" ").unwrap_or(value);
+        if value == b"[DONE]" {
+            self.ended = true;
+            return;
+        }
+        if !self.data.is_empty() {
+            self.data.push(b'\n');
+        }
+        self.data.extend_from_slice(value);
+    }
+
+    fn read_event(&mut self, data: &[u8]) {
+        #[derive(Deserialize)]
+        struct Event {
+            r#type: Option<String>,
+            error: Option<IgnoredAny>,
+            choices: Option<Vec<Choice>>,
+        }
+        #[derive(Deserialize)]
+        struct Choice {
+            #[serde(default)]
+            index: u32,
+            finish_reason: Option<IgnoredAny>,
+        }
+
+        let Ok(event) = serde_json::from_slice::<Event>(data) else {
+            self.ended = true;
+            return;
+        };
+        self.ended |= event.error.is_some()
+            || matches!(
+                event.r#type.as_deref(),
+                Some(
+                    "response.completed"
+                        | "response.incomplete"
+                        | "response.failed"
+                        | "message_stop"
+                        | "error"
+                )
+            );
+        for choice in event.choices.into_iter().flatten() {
+            if self.finished.len() < MAX_FOLLOWED_CHOICES
+                || self.finished.contains_key(&choice.index)
+            {
+                *self.finished.entry(choice.index).or_default() |= choice.finish_reason.is_some();
+            }
+        }
+    }
+
+    fn is_whole(&self) -> bool {
+        self.ended
+            || (self.finished.len() >= self.asked.choices.clamp(1, MAX_FOLLOWED_CHOICES)
+                && self.finished.values().all(|done| *done))
+    }
 }
 
 /// Splits a server-sent event stream after its last complete line, and counts the bytes of the
@@ -651,6 +823,192 @@ mod tests {
                 assert_eq!(error.limit, counted - 1);
             }
         }
+    }
+
+    /// The items a client reads from a stream of `body`: each chunk's text, or the error.
+    async fn read_stream(body: String) -> Vec<Result<String, String>> {
+        read_answer(chat_request(true), body).await
+    }
+
+    async fn read_answer(
+        request: CreateChatCompletionRequest,
+        body: String,
+    ) -> Vec<Result<String, String>> {
+        let server =
+            serve(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")).await;
+        chat_client(server.uri(), Limits::default())
+            .chat()
+            .create_stream(request)
+            .await
+            .expect("the stream opens")
+            .map(|item| {
+                item.map(|chunk| {
+                    chunk
+                        .choices
+                        .iter()
+                        .filter_map(|choice| choice.delta.content.clone())
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+            })
+            .collect()
+            .await
+    }
+
+    /// A chunk of `choices`, each its index, text and finish reason.
+    fn choices(choices: &[(u32, &str, Option<&str>)]) -> String {
+        let mut chunk = chunk("");
+        chunk["choices"] = choices
+            .iter()
+            .map(|(index, text, finish_reason)| {
+                json!({"index": index, "delta": {"content": text}, "finish_reason": finish_reason})
+            })
+            .collect();
+        event(&chunk.to_string(), "\n")
+    }
+
+    #[rstest]
+    #[case::between_events(choices(&[(0, "a", None)]))]
+    #[case::inside_an_event(choices(&[(0, "a", None)]) + "data: {\"id\":\"chatcmpl-1\",\"obj")]
+    #[case::before_the_blank_line_of_the_last_event(
+        choices(&[(0, "a", None)]) + choices(&[(0, "b", Some("stop"))]).trim_end()
+    )]
+    #[case::one_choice_of_two_unfinished(
+        choices(&[(0, "a", None), (1, "", None)]) + &choices(&[(0, "", Some("stop"))])
+    )]
+    #[tokio::test]
+    async fn a_stream_closed_before_its_answer_is_whole_ends_with_an_error(#[case] body: String) {
+        let items = read_stream(body).await;
+        assert_eq!(items[0], Ok("a".to_string()));
+        assert_eq!(
+            items.last(),
+            Some(&Err(
+                "stream failed: EventStream error: Transport error: error decoding response body"
+                    .to_string()
+            )),
+            "{items:?}"
+        );
+        assert_eq!(items.iter().filter(|item| item.is_err()).count(), 1);
+    }
+
+    #[rstest]
+    #[case::done_without_a_finish_reason(choices(&[(0, "a", None)]) + "data: [DONE]\n\n")]
+    #[case::done_without_a_line_ending(choices(&[(0, "a", None)]) + "data: [DONE]")]
+    #[case::a_finish_reason_without_done(choices(&[(0, "a", Some("stop"))]))]
+    #[case::content_after_the_finish_reason(
+        choices(&[(0, "a", Some("stop"))]) + &choices(&[(0, "", None)])
+    )]
+    #[tokio::test]
+    async fn a_stream_that_ends_its_answer_has_no_error(#[case] body: String) {
+        let items = read_stream(body).await;
+        assert_eq!(items[0], Ok("a".to_string()));
+        assert!(items.iter().all(Result::is_ok), "{items:?}");
+    }
+
+    /// Whether an answer is whole does not depend on the line endings, on how its bytes were
+    /// split, or on how many `data:` lines an event uses.
+    #[test]
+    fn an_answer_is_followed_however_its_stream_is_split() {
+        let unfinished = serde_json::to_string_pretty(&chunk("a")).expect("JSON");
+        let finished = unfinished.replace("null", "\"stop\"");
+        assert_ne!(unfinished, finished);
+        for (events, whole) in [
+            (vec![unfinished.as_str()], false),
+            (vec![&unfinished, &finished], true),
+            (
+                vec![r#"{"type":"response.output_text.delta","delta":"a"}"#],
+                false,
+            ),
+            (vec![r#"{"type":"response.completed"}"#], true),
+            (vec![r#"{"type":"response.incomplete"}"#], true),
+            (vec![r#"{"type":"response.failed"}"#], true),
+            (vec![r#"{"type":"content_block_delta","index":0}"#], false),
+            (vec![r#"{"type":"message_stop"}"#], true),
+            (vec![r#"{"error":{"message":"overloaded"}}"#], true),
+            (vec![], false),
+        ] {
+            for ending in ["\n", "\r\n", "\r"] {
+                let stream: String = events.iter().map(|data| event(data, ending)).collect();
+                for size in [1, 2, 3, stream.len().max(1)] {
+                    let mut lines = EventLines::new(4096);
+                    let mut progress = AnswerProgress::new(AskedStream { choices: 1 });
+                    for chunk in stream.as_bytes().chunks(size) {
+                        if let (Some(complete), _) = lines.push(&Bytes::copy_from_slice(chunk)) {
+                            progress.read_lines(&complete);
+                        }
+                    }
+                    assert_eq!(
+                        progress.is_whole(),
+                        whole,
+                        "{events:?} with {ending:?} in chunks of {size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keepalive_event_does_not_end_an_answer() {
+        let keepalive = "event: keepalive\ndata: ping\n\n";
+        let cut = format!("{keepalive}{}{keepalive}", choices(&[(0, "a", None)]));
+        let items = read_stream(cut).await;
+        assert_eq!(items[0], Ok("a".to_string()));
+        assert!(items[1].is_err() && items.len() == 2, "{items:?}");
+    }
+
+    /// The stream's reader waits for the byte after a CR, so an event whose last CR ends the body
+    /// would be dropped with its text.
+    #[rstest]
+    #[case::between_cr_and_lf("\r\n", 1)]
+    #[case::cr_line_endings("\r", 0)]
+    #[tokio::test]
+    async fn an_answer_that_ends_with_a_cr_is_read_whole(
+        #[case] ending: &str,
+        #[case] cut_bytes: usize,
+    ) {
+        let first = event(&chunk("a").to_string(), ending);
+        let last = event(&chunk("b").to_string().replace("null", "\"stop\""), ending);
+        let mut body = first + &last;
+        body.truncate(body.len() - cut_bytes);
+        assert!(body.ends_with('\r'));
+        assert_eq!(
+            read_stream(body).await,
+            [Ok("a".to_string()), Ok("b".to_string())]
+        );
+    }
+
+    /// A stream without `[DONE]` is whole only once every choice the request asked for finished.
+    #[rstest]
+    #[case::one_of_two(choices(&[(0, "a", Some("stop"))]), false)]
+    #[case::both(
+        choices(&[(0, "a", Some("stop"))]) + &choices(&[(1, "b", Some("stop"))]),
+        true
+    )]
+    #[case::one_of_two_and_done(
+        choices(&[(0, "a", Some("stop"))]) + "data: [DONE]\n\n",
+        true
+    )]
+    #[tokio::test]
+    async fn each_requested_choice_has_to_finish(#[case] body: String, #[case] whole: bool) {
+        let mut request = chat_request(true);
+        request.n = Some(2);
+        let items = read_answer(request, body).await;
+        assert_eq!(items[0], Ok("a".to_string()));
+        assert_eq!(items.iter().all(Result::is_ok), whole, "{items:?}");
+    }
+
+    #[test]
+    fn the_choices_followed_are_bounded() {
+        let mut progress = AnswerProgress::new(AskedStream { choices: 1 });
+        for index in 0..2 * MAX_FOLLOWED_CHOICES {
+            progress.read_event(
+                json!({"choices": [{"index": index, "finish_reason": null}]})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+        assert_eq!(progress.finished.len(), MAX_FOLLOWED_CHOICES);
+        assert!(!progress.is_whole());
     }
 
     #[test]

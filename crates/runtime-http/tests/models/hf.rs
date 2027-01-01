@@ -25,7 +25,7 @@ use runtime::{Runtime, auth::EndpointAuth};
 use spicepod::component::caching::CacheConfig;
 use spicepod::component::{embeddings::Embeddings, model::Model};
 
-use crate::models::embedding::run_beta_functionality_criteria_test;
+use crate::models::embedding::{bert_uncased_token_ids, run_beta_functionality_criteria_test};
 use crate::{
     init_tracing,
     models::{
@@ -144,6 +144,7 @@ mod nsql {
                             "model": "hf_model",
                             "sample_data_enabled": false,
                         }),
+                        expected_response: None,
                     },
                     // HTTP error: 500 Internal Server Error - model pipeline unexpectedly closed
                     // TestCase {
@@ -161,6 +162,7 @@ mod nsql {
                             "model": "model_not_in_spice",
                             "sample_data_enabled": false,
                         }),
+                        expected_response: None,
                     },
                     TestCase {
                         name: "hf_invalid_dataset_name",
@@ -170,6 +172,7 @@ mod nsql {
                             "datasets": ["dataset_not_in_spice"],
                             "sample_data_enabled": false,
                         }),
+                        expected_response: None,
                     },
                 ];
 
@@ -328,6 +331,7 @@ async fn hf_embeddings_beta_requirements() -> Result<(), anyhow::Error> {
             run_beta_functionality_criteria_test(
                 get_huggingface_embeddings("sentence-transformers/all-MiniLM-L6-v2", "hf_minilm"),
                 Duration::from_mins(2),
+                Some(bert_uncased_token_ids()),
             )
             .await
         })

@@ -28,7 +28,11 @@
 //! The protocol: a file is gone, as a writer judges it, once no manifest, live
 //! set or retired set names it and its own process does not hold it as an
 //! upload. A run file is written, then registered by a commit that accepts
-//! it only while none of its data files is gone and its name is not retired. A run no longer wanted is unregistered and its file kept, since
+//! it only while none of its data files is gone and its name is not retired. A
+//! write can include registration in the commit that makes the run's
+//! data files live. The data commit requires ownership of the uploads or a
+//! manifest for the covered files and an uploaded run. Background
+//! merges and read-back builds use a registration of their own. A run no longer wanted is unregistered and its file kept, since
 //! the same run may be built again. A run file is retired, by a commit that
 //! also unregisters it, only once one of its data files is gone: no run over
 //! that set can be built again, so the name is never registered again. The
@@ -48,7 +52,8 @@
 //! `manifest-not-readable` counts a file named only by a not-yet-live
 //! snapshot's manifest as gone; `in-flight-unseen` counts a file its own
 //! process holds as an upload as gone, as a provider that does not share the
-//! record of the provider it replaced would.
+//! record of the provider it replaced would; `register-before-files-live`
+//! registers the data commit's run without making the data files live.
 use stateright::{Model, Property};
 
 /// Data files.
@@ -92,6 +97,7 @@ enum Rule {
     PersistForgotten,
     ManifestNotReadable,
     InFlightUnseen,
+    RegisterBeforeFilesLive,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +163,8 @@ pub(crate) struct State {
     late_build: bool,
     /// A run was built over a file named only by a not-yet-live manifest.
     built_over_manifested: bool,
+    /// The run attached to the most recent step, when it committed indexed data.
+    last_indexed_data_commit: Option<Name>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +173,7 @@ pub(crate) enum Action {
     DataManifest(usize),
     DataDiscard(usize),
     DataPublish(usize),
+    DataCommitWithRun(usize),
     DataAbandon(usize),
     DataRetire(usize),
     DataForget(usize),
@@ -192,6 +201,8 @@ impl Protocol {
             Rule::ManifestNotReadable
         } else if mode.contains("in-flight-unseen") {
             Rule::InFlightUnseen
+        } else if mode.contains("register-before-files-live") {
+            Rule::RegisterBeforeFilesLive
         } else {
             Rule::Protocol
         };
@@ -223,9 +234,10 @@ impl Protocol {
     fn may_register(&self, s: &State, w: usize, name: Name) -> bool {
         let retired = s.retired & bit(name) != 0;
         match self.rule {
-            Rule::Protocol | Rule::ManifestNotReadable | Rule::InFlightUnseen => {
-                !retired && !self.any_gone(s, w, name)
-            }
+            Rule::Protocol
+            | Rule::ManifestNotReadable
+            | Rule::InFlightUnseen
+            | Rule::RegisterBeforeFilesLive => !retired && !self.any_gone(s, w, name),
             Rule::SkipRetired | Rule::PersistForgotten => !retired,
             Rule::DeleteWhileLive => true,
         }
@@ -237,7 +249,8 @@ impl Protocol {
             Rule::Protocol
             | Rule::PersistForgotten
             | Rule::ManifestNotReadable
-            | Rule::InFlightUnseen => self.any_gone(s, w, name),
+            | Rule::InFlightUnseen
+            | Rule::RegisterBeforeFilesLive => self.any_gone(s, w, name),
             Rule::DeleteWhileLive | Rule::SkipRetired => true,
         }
     }
@@ -281,6 +294,7 @@ impl Model for Protocol {
             late_delete: false,
             late_build: false,
             built_over_manifested: false,
+            last_indexed_data_commit: None,
         }]
     }
     fn actions(&self, s: &State, a: &mut Vec<Action>) {
@@ -311,6 +325,7 @@ impl Model for Protocol {
             a.extend([
                 Action::Put(w),
                 Action::Register(w),
+                Action::DataCommitWithRun(w),
                 Action::Takeover(w),
                 Action::Crash(w),
             ]);
@@ -324,10 +339,28 @@ impl Model for Protocol {
             return None;
         }
         let mut next = s.clone();
+        next.last_indexed_data_commit = None;
         match action {
             Action::DataWrite(w, f) => next.data[f] = Data::Uploaded(w),
             Action::DataManifest(f) => next.data[f] = Data::Manifested,
             Action::DataPublish(f) => next.data[f] = Data::Live,
+            Action::DataCommitWithRun(w) => {
+                let name = s.writers[w].put?;
+                if Self::holds_lease(s, w) {
+                    if self.rule != Rule::RegisterBeforeFilesLive {
+                        for (f, data) in next.data.iter_mut().enumerate() {
+                            if covers(name, f) {
+                                *data = Data::Live;
+                            }
+                        }
+                    }
+                    next.last_indexed_data_commit = Some(name);
+                    next.registered |= bit(name);
+                    next.writers[w].put = None;
+                } else {
+                    Self::refuse(&mut next, w);
+                }
+            }
             Action::DataRetire(f) => next.data[f] = Data::Retired,
             Action::DataDiscard(f) | Action::DataAbandon(f) | Action::DataForget(f) => {
                 next.data[f] = Data::Gone;
@@ -424,6 +457,7 @@ impl Model for Protocol {
             }
             Action::DataDiscard(f) => format!("the write of data file d{f} is discarded"),
             Action::DataPublish(f) => format!("the snapshot naming d{f} goes live"),
+            Action::DataCommitWithRun(w) => format!("writer {w} commits the indexed data"),
             Action::DataAbandon(f) => format!("the snapshot naming d{f} is abandoned"),
             Action::DataRetire(f) => format!("a commit retires data file d{f}"),
             Action::DataForget(f) => format!("data file d{f} is deleted and forgotten"),
@@ -455,6 +489,14 @@ impl Model for Protocol {
             Property::always("registered run's file exists", |_, s: &State| {
                 s.registered & !s.store == 0
             }),
+            Property::always("a data commit's run covers live files", |_, s: &State| {
+                s.last_indexed_data_commit.is_none_or(|name| {
+                    s.data
+                        .iter()
+                        .enumerate()
+                        .all(|(file, data)| !covers(name, file) || *data == Data::Live)
+                })
+            }),
             Property::sometimes("run file deleted and forgotten", |_, s: &State| s.reclaimed),
             Property::sometimes(
                 "delete lands after its name was forgotten",
@@ -466,6 +508,10 @@ impl Model for Protocol {
         ];
         if self.rule == Rule::Protocol {
             properties.extend([
+                Property::sometimes("data goes live with its uploaded run", |_, s: &State| {
+                    s.last_indexed_data_commit
+                        .is_some_and(|name| s.registered & bit(name) != 0)
+                }),
                 Property::sometimes(
                     "run registered again under its name and file",
                     |_, s: &State| s.reused,
@@ -498,6 +544,13 @@ impl Protocol {
             Action::DataPublish(f) | Action::DataAbandon(f) => {
                 holder && s.data[f] == Data::Manifested
             }
+            Action::DataCommitWithRun(w) => writer(w).put.is_some_and(|name| {
+                (0..DATA).all(|f| {
+                    !covers(name, f)
+                        || s.data[f] == Data::Uploaded(w)
+                        || s.data[f] == Data::Manifested
+                })
+            }),
             Action::DataRetire(f) => holder && s.data[f] == Data::Live,
             Action::DataForget(f) => holder && s.data[f] == Data::Retired,
             Action::BuildStart(w, name) => {

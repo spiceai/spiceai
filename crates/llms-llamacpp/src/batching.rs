@@ -413,7 +413,7 @@ fn run<'m, S: Shared<'m>>(
         let idle = slots.iter().all(|slot| slot.running.is_none());
         if idle && waiting.is_empty() && preempted.is_empty() {
             match queue.recv() {
-                Ok(Work::Decode(job)) => waiting.push_back(*job),
+                Ok(Work::Decode(jobs)) => waiting.extend(jobs),
                 Ok(Work::Stop) | Err(_) => return,
             }
         }
@@ -452,11 +452,11 @@ type Arrivals<'a> = &'a mut dyn FnMut(&mut VecDeque<Job>);
 
 /// Moves up to `limit` requests that have arrived into `waiting`, without waiting for any.
 fn receive(queue: &std_mpsc::Receiver<Work>, waiting: &mut VecDeque<Job>, limit: usize) {
-    let arrived = queue.try_iter().take(limit);
-    waiting.extend(arrived.filter_map(|work| match work {
-        Work::Decode(job) => Some(*job),
-        Work::Stop => None,
-    }));
+    for work in queue.try_iter().take(limit) {
+        if let Work::Decode(jobs) = work {
+            waiting.extend(jobs);
+        }
+    }
 }
 
 /// Resumes the preempted requests, then starts the waiting ones, each in order, as there are

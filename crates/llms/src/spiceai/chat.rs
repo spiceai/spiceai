@@ -17,7 +17,7 @@ limitations under the License.
 //! Chat completions against a Spice endpoint.
 
 use crate::config::HostedModelConfig;
-use crate::openai::{Openai, new_openai_client_with_config};
+use crate::openai::{Openai, new_openai_client_with_config, spice_with_client};
 
 /// The Spice.ai Cloud Platform AI gateway.
 pub const DEFAULT_ENDPOINT: &str = "https://data.spiceai.io";
@@ -53,7 +53,26 @@ pub fn is_cloud_platform(endpoint: Option<&str>) -> bool {
 }
 
 /// Creates a chat client for a model served by the Spice.ai Cloud Platform, or by another Spice
-/// runtime.
+/// runtime. An error the endpoint answers with keeps its HTTP status and message, in every shape
+/// [`crate::error_body::read_refusal`] lists.
+#[must_use]
+pub fn new_spiceai_chat_client(
+    model: String,
+    endpoint: Option<&str>,
+    api_key: Option<&str>,
+) -> Openai<HostedModelConfig> {
+    let config = HostedModelConfig::from_url(&api_base(endpoint)).with_api_key(api_key);
+    spice_with_client(
+        model,
+        crate::error_body::client(config, crate::error_body::read_refusal),
+    )
+}
+
+/// Creates an embeddings client for a model served by the Spice.ai Cloud Platform, or by another
+/// Spice runtime. Chat uses [`new_spiceai_chat_client`].
+///
+/// The embeddings retry policy retries a refusal that `async-openai` cannot read, and not one
+/// with an error code it does not list, so this client leaves error bodies to `async-openai`.
 ///
 /// `api_key` is optional: the Spice.ai Cloud Platform requires one, but a Spice runtime reached
 /// over a trusted network may not have authentication enabled.
@@ -130,8 +149,7 @@ mod tests {
     #[tokio::test]
     async fn a_hosted_model_request_carries_one_content_type() {
         let (api_base, rx) = capture_one_request();
-        let client =
-            new_spiceai_client("m".to_string(), Some(&api_base), None).expect("the client builds");
+        let client = new_spiceai_chat_client("m".to_string(), Some(&api_base), None);
         // The reply is not a chat completion, so this fails; the request it sent first is
         // what the assertion reads.
         let _ = tokio::time::timeout(Duration::from_secs(20), client.health()).await;

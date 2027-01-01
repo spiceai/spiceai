@@ -1,0 +1,299 @@
+name: cayenne-native-fts-dml
+duration: 90s
+description: >
+  A Cayenne dataset that takes writes (`access: read_write`), with full-text
+  search on one column, in an object-native local state location, loaded from
+  a CSV file and then written to directly (`write_mode: acceleration`). Every
+  write path keeps `text_search` equal to DuckDB applying the same writes: a
+  Flight DoPut, SQL INSERTs, an INSERT of a key the table holds (which replaces its
+  row), UPDATE, DELETE, a transaction that also writes another dataset, a
+  DELETE of
+  every row followed by new rows, and many small writes that compaction
+  merges.
+  The rows each query matches and their BM25 scores stay equal after a
+  restart and after SIGKILL. One variant writes each write as a data file;
+  the other keeps small writes inline in the dataset's log and checkpoints
+  them to files every few rows. Both give the same answers.
+
+sources:
+  src: { kind: files }
+  state: { kind: files }
+  duck: { kind: duckdb }
+
+variants:
+  # Every write a data file; compaction merges them every 500 ms. Deletes
+  # are row positions in each file.
+  files:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    datasets:
+      docs:
+        acceleration:
+          params:
+            cayenne_deletion_mode: position
+            cayenne_inline_max_rows: '0'
+            cayenne_compaction_background_interval_ms: '500'
+            cayenne_compaction_trigger_files: '4'
+  # Writes stay inline in the log until four rows wait there, then a
+  # checkpoint writes them to a data file.
+  inline:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    datasets:
+      docs:
+        acceleration:
+          params:
+            cayenne_inline_flush_max_rows: '4'
+  # The same, with deletes recorded as key tombstones, which search
+  # resolves to rows of each file.
+  key-deletes:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    datasets:
+      docs:
+        acceleration:
+          params:
+            cayenne_deletion_mode: key
+            cayenne_inline_max_rows: '0'
+            cayenne_compaction_background_interval_ms: '500'
+            cayenne_compaction_trigger_files: '4'
+  # No primary key: an INSERT of a key the table holds adds a second row.
+  keyless:
+    env: { SPICED_LOG: 'info,cayenne::native_fts=debug' }
+    datasets:
+      docs:
+        acceleration: { primary_key: null, params: { cayenne_inline_max_rows: '0' } }
+        columns: [{ name: Body, full_text_search: { enabled: true } }]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-native-fts-dml
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      params: { file_format: csv }
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        write_mode: acceleration
+        primary_key: DocId
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+    # A second dataset, written in the same transaction as `docs`.
+    - from: file:${sources.src.path}/tags.csv
+      name: tags
+      params: { file_format: csv }
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        write_mode: acceleration
+        primary_key: TagId
+
+defaults:
+  # Each variant answers to its own oracle; the keyless one keeps more rows.
+  compare-variants: false
+  expect: { oracle: duck }
+
+steps:
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          1,apple pie
+          2,banana bread
+          3,apple tart with apple sauce
+          4,Green APPLE
+          5,pear tart
+          6,
+          7,tart apple tart
+        tags.csv: |
+          TagId,DocId
+          1,1
+  # The oracle holds the same rows, written with the same statements, in a
+  # table keyed as the dataset is.
+  - source-exec:
+      duck: CREATE TABLE docs ("DocId" BIGINT PRIMARY KEY, "Body" VARCHAR);
+    except: keyless
+  - source-exec:
+      duck: CREATE TABLE docs ("DocId" BIGINT, "Body" VARCHAR);
+    only: keyless
+  - source-exec:
+      duck: |
+        INSERT INTO docs SELECT * FROM read_csv('${sources.src.path}/docs.csv', header = true, columns = {'DocId': 'BIGINT', 'Body': 'VARCHAR'});
+        CREATE MACRO toks(s) AS list_filter(regexp_split_to_array(lower(s), '[^\p{L}\p{N}]+'), lambda x: x <> '');
+        CREATE MACRO has(s, t) AS coalesce(list_contains(toks(s), t), false);
+        CREATE MACRO phrase(s, p) AS coalesce((' ' || array_to_string(toks(s), ' ') || ' ') LIKE ('% ' || p || ' %'), false);
+        -- Tantivy 0.26 rounds a field length down to one of these steps (`FIELD_NORMS_TABLE`).
+        CREATE MACRO qlen(x) AS list_max(list_filter([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,44,46,48,50,52,54,56,60,64,68,72,76,80,84,88,96,104,112,120,128,136,144,152,168,184,200,216,232,248,264,280,312,344,376,408,440,472,504,536,600,664,728,792,856,920,984], lambda v: v <= x));
+        CREATE MACRO bm25(t) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl, coalesce(len(list_filter(toks("Body"), lambda x: x = t)), 0)::DOUBLE AS f FROM docs),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl, (count(*) FILTER (WHERE f > 0))::DOUBLE AS df FROM d)
+          SELECT id, ln(1 + (s.n - s.df + 0.5) / (s.df + 0.5)) * f * 2.2 / (f + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f > 0;
+  - start: {}
+
+  - query: SELECT "DocId", "Body" FROM docs ORDER BY "DocId"
+  # A Flight DoPut.
+  - flight-put:
+      dataset: docs
+      columns: [{ DocId: Int64 }, { Body: Utf8 }]
+      rows: [[9, version 2 of the apple], [10, Café au lait]]
+  - source-exec:
+      duck: INSERT INTO docs VALUES (9, 'version 2 of the apple'), (10, 'Café au lait');
+  - query: SELECT "DocId", "Body" FROM docs ORDER BY "DocId"
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+
+  # SQL INSERT of new keys.
+  - spice-exec: INSERT INTO docs VALUES (8, 'apple-pie recipe'), (15, 'PIE apple'), (16, 'apple tart tatin')
+  - source-exec:
+      duck: INSERT INTO docs VALUES (8, 'apple-pie recipe'), (15, 'PIE apple'), (16, 'apple tart tatin');
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+
+  # An INSERT of a key the table holds replaces that key's row: its old text
+  # no longer matches, its new text does. Without a key it adds a row.
+  - spice-exec: INSERT INTO docs VALUES (1, 'plum jam'), (2, 'apple bread')
+  - source-exec:
+      duck: INSERT OR REPLACE INTO docs VALUES (1, 'plum jam'), (2, 'apple bread');
+    except: keyless
+  - source-exec:
+      duck: INSERT INTO docs VALUES (1, 'plum jam'), (2, 'apple bread');
+    only: keyless
+  - query: SELECT count(*) FROM docs WHERE "DocId" IN (1, 2)
+    expect: { rows: [['2']] }
+    except: keyless
+  - query: SELECT count(*) FROM docs WHERE "DocId" IN (1, 2)
+    expect: { rows: [['4']] }
+    only: keyless
+  - query: SELECT "DocId", "Body" FROM text_search(docs, 'pie OR jam OR bread') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId", "Body" FROM docs WHERE has("Body", 'pie') OR has("Body", 'jam') OR has("Body", 'bread') ORDER BY "DocId"
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+
+  # UPDATE moves a row out of one term and into another; DELETE removes rows.
+  - spice-exec: UPDATE docs SET "Body" = 'green pear' WHERE "DocId" = 4
+  - spice-exec: DELETE FROM docs WHERE "DocId" IN (3, 15)
+  - source-exec:
+      duck: |
+        UPDATE docs SET "Body" = 'green pear' WHERE "DocId" = 4;
+        DELETE FROM docs WHERE "DocId" IN (3, 15);
+  - query: SELECT "DocId" FROM text_search(docs, 'sauce')
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'sauce')
+    expect-empty: true
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+
+  # A transaction writes both datasets, or neither. (A transaction takes one
+  # INSERT or UPDATE per table.)
+  - spice-exec: "BEGIN; INSERT INTO docs VALUES (11, 'apple strudel'); INSERT INTO tags VALUES (2, 11); COMMIT;"
+  - query: SELECT "TagId", "DocId" FROM tags ORDER BY "TagId"
+    expect: { rows: [['1', '1'], ['2', '11']] }
+  - spice-exec: UPDATE docs SET "Body" = 'pear and apple' WHERE "DocId" = 5
+  - spice-exec: DELETE FROM docs WHERE "DocId" = 2
+  - source-exec:
+      duck: |
+        INSERT INTO docs VALUES (11, 'apple strudel');
+        DELETE FROM docs WHERE "DocId" = 2;
+        UPDATE docs SET "Body" = 'pear and apple' WHERE "DocId" = 5;
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+
+  # The same answers from the state location after a restart, and after
+  # SIGKILL (inline rows replay from the log).
+  - restart: {}
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+  - spice-exec: INSERT INTO docs VALUES (13, 'tart'), (14, 'apple')
+  - source-exec:
+      duck: INSERT INTO docs VALUES (13, 'tart'), (14, 'apple');
+  - kill-spiced: {}
+  - start: {}
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+
+  # Thirty small writes: inline checkpoints in one variant, small files that
+  # compaction merges in the other.
+  - spice-exec: "INSERT INTO docs VALUES (100 + ${i}, 'apple tart number ' || CAST(${i} AS VARCHAR))"
+    times: 30
+  - source-exec:
+      duck: INSERT INTO docs SELECT 100 + i, 'apple tart number ' || CAST(i AS VARCHAR) FROM range(1, 31) t(i);
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: docs, outcome: committed }
+      above: 0
+      timeout: 120s
+    only: files
+  - corpus: corpus/cayenne-native-fts-matches.sql
+  - corpus: corpus/cayenne-native-fts-scores.sql
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'number')
+    oracle-sql: SELECT id, score FROM bm25('number')
+  - query: SELECT "DocId" FROM text_search(docs, '"tart number 17"')
+    oracle-sql: SELECT "DocId" FROM docs WHERE phrase("Body", 'tart number 17')
+
+  # Searches while writes and compaction commit. Five rows hold `quartz` and
+  # are never written again; every search, run alongside a writer that adds
+  # and deletes other rows, must find exactly those five, each once.
+  - spice-exec: INSERT INTO docs VALUES (900, 'quartz one'), (901, 'quartz two'), (902, 'quartz three'), (903, 'quartz four'), (904, 'quartz five')
+  - source-exec:
+      duck: INSERT INTO docs VALUES (900, 'quartz one'), (901, 'quartz two'), (902, 'quartz three'), (903, 'quartz four'), (904, 'quartz five');
+  - background:
+      id: searcher
+      query: SELECT count(*) AS n, count(DISTINCT "DocId") AS keys, min("DocId") AS lo, max("DocId") AS hi FROM text_search(docs, 'quartz')
+      expect: { n: '5', keys: '5', lo: '900', hi: '904' }
+      every: 20ms
+  - background:
+      id: writer
+      query: INSERT INTO docs VALUES (1000 + ${round}, 'churn apple row')
+      every: 20ms
+  - background:
+      id: deleter
+      query: DELETE FROM docs WHERE "DocId" < 1000 + ${round} - 10 AND "DocId" >= 1000
+      every: 50ms
+  # Long enough for 150 inserts and their deletes, and compaction in the
+  # variants that run it.
+  - query: SELECT max("DocId") > 1150 FROM docs
+    expect: { rows: [['true']] }
+    eventually: 60s
+  - stop-background: writer
+  - stop-background: deleter
+  - stop-background: searcher
+  - spice-exec: DELETE FROM docs WHERE "DocId" >= 1000
+  - query: SELECT "DocId" FROM text_search(docs, 'quartz OR churn') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'quartz') OR has("Body", 'churn') ORDER BY "DocId"
+  - corpus: corpus/cayenne-native-fts-scores.sql
+
+  # Every row deleted, then new rows.
+  # (A filtered delete: a table without a key takes no unfiltered DELETE.)
+  - spice-exec: DELETE FROM docs WHERE "DocId" >= 0
+  - query: SELECT "DocId" FROM text_search(docs, 'apple')
+    oracle-sql: SELECT "DocId" FROM docs WHERE false
+    expect-empty: true
+  - spice-exec: INSERT INTO docs VALUES (200, 'fresh apple'), (201, 'old tart')
+  - source-exec:
+      duck: |
+        DELETE FROM docs;
+        INSERT INTO docs VALUES (200, 'fresh apple'), (201, 'old tart');
+  - query: SELECT "DocId", "Body" FROM docs ORDER BY "DocId"
+  - query: SELECT "DocId", "Body" FROM text_search(docs, 'apple OR tart OR pie') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId", "Body" FROM docs WHERE has("Body", 'apple') OR has("Body", 'tart') OR has("Body", 'pie') ORDER BY "DocId"
+  - query: SELECT "DocId" FROM text_search(docs, 'pie OR sauce OR number')
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'pie') OR has("Body", 'sauce') OR has("Body", 'number')
+    expect-empty: true
+  - restart: {}
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple OR tart')
+    oracle-sql: SELECT id, sum(score) FROM (SELECT * FROM bm25('apple') UNION ALL SELECT * FROM bm25('tart')) GROUP BY id
+
+  # The native index answered, not a fallback.
+  - assert-log:
+      count: { 'Executed native Cayenne full-text search dataset="docs"': '>=150' }

@@ -558,6 +558,69 @@ async fn test_cold_compaction_merges_generations_impl(
     Ok(())
 }
 
+test_with_backends!(test_a_query_after_a_datalake_merge_does_not_read_the_files_it_merged_impl);
+
+/// The files a datalake merge replaces are deleted once the GC grace has
+/// passed. A query that follows the merge with no write in between must read
+/// the merged files.
+async fn test_a_query_after_a_datalake_merge_does_not_read_the_files_it_merged_impl(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    const GRACE_MS: u64 = 100;
+    let cold_dir = fixture.temp_dir.path().join("cold");
+    std::fs::create_dir_all(&cold_dir)?;
+    let mut options = table_options(&fixture, &cold_dir);
+    options.vortex_config.cold_tier_gc_interval_ms = GRACE_MS;
+    let catalog: Arc<dyn MetadataCatalog> =
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    let ctx = SessionContext::new();
+    let table =
+        Arc::new(CayenneTableProvider::create_table(catalog, options, ctx.runtime_env()).await?);
+    ctx.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+
+    let mut oracle: BTreeMap<i64, i64> = BTreeMap::new();
+    for generation in 0..4_i64 {
+        let rows: Vec<(i64, i64)> = (generation * 100..generation * 100 + 100)
+            .map(|id| (id, id * 2))
+            .collect();
+        upsert(&table, &mut oracle, &rows).await?;
+        flush_warm(&table).await;
+        assert!(
+            table.promote_warm_to_cold().await?,
+            "promotion {generation} fires"
+        );
+    }
+    table.drain_in_flight_maintenance().await?;
+    let merged_away = manifest(&fixture.catalog, &table).await?;
+    assert_matches_oracle(&ctx, &oracle, &[5, 305], "before the merge").await?;
+
+    assert!(table.compact_cold_tier().await?, "four generations merge");
+    assert_matches_oracle(&ctx, &oracle, &[5, 305], "after the merge").await?;
+
+    // Mark the replaced files, let them age past the grace, delete them.
+    table.run_cold_tier_gc_tick().await;
+    tokio::time::sleep(std::time::Duration::from_millis(GRACE_MS * 2)).await;
+    table.run_cold_tier_gc_tick().await;
+    for file in &merged_away {
+        let path = url::Url::parse(&file.file_url)?
+            .to_file_path()
+            .map_err(|()| "a file URL")?;
+        assert!(
+            !path.exists(),
+            "precondition: {} is deleted",
+            path.display()
+        );
+    }
+    assert_matches_oracle(
+        &ctx,
+        &oracle,
+        &[5, 305],
+        "after the merged files are deleted",
+    )
+    .await?;
+    Ok(())
+}
+
 /// Open `TABLE` from a fresh metastore connection, registered in a new context.
 async fn reopen(
     fixture: &common::TestFixture,
@@ -1329,6 +1392,42 @@ async fn test_composite_key_promotion_keeps_only_tombstones_that_hide_datalake_r
     Ok(())
 }
 
+/// Records the data file `file_path` in the current snapshot of `table_id`, so
+/// a position-based deletion vector can name it: a delete names a live file, as
+/// one the engine plans does, and the catalog refuses a position delete of a
+/// file no live snapshot holds. A promotion retires the file, and a retired
+/// file never becomes live again, so each step records a file of its own.
+async fn record_contracts_warm_file(
+    catalog: &Arc<dyn MetadataCatalog>,
+    table_id: &str,
+    table_name: &str,
+    file_path: &str,
+) -> TestResult<()> {
+    let snapshot_id = catalog.get_table(table_name).await?.current_snapshot_id;
+    catalog
+        .upsert_current_snapshot_files(
+            table_id,
+            &snapshot_id,
+            &[cayenne::metadata::SnapshotFile {
+                table_id: table_id.to_string(),
+                snapshot_id: snapshot_id.clone(),
+                file_path: file_path.to_string(),
+                row_count: 10,
+                file_size_bytes: 100,
+                min_sequence: 0,
+                max_sequence: 0,
+                digest: None,
+                e_tag: None,
+                recorded_statistics: None,
+                partition_values: None,
+                sketch_pending: false,
+                layout: None,
+            }],
+        )
+        .await?;
+    Ok(())
+}
+
 /// A key-based (`source: None`) or position-based deletion vector of
 /// `table_id` at `sequence_number`.
 fn deletion_vector(
@@ -1426,6 +1525,13 @@ async fn datalake_catalog_contracts(
     // A promotion keeping the tombstones above 10: only the key-based vector
     // above the cutoff and the insert record above it survive, in the commit
     // that registers the manifest. The position-based vector goes regardless.
+    record_contracts_warm_file(
+        &catalog,
+        &table_id,
+        "datalake_contracts_t",
+        "/tmp/contracts_warm.vortex",
+    )
+    .await?;
     for (path, sequence, source) in [
         ("/tmp/contracts_k5.arrow", 5, None),
         ("/tmp/contracts_k10.arrow", 10, None),
@@ -1476,12 +1582,19 @@ async fn datalake_catalog_contracts(
 
     // The merge's tombstone clear removes key-based vectors and insert records
     // at or below its cutoff and leaves every position-based vector.
+    record_contracts_warm_file(
+        &catalog,
+        &table_id,
+        "datalake_contracts_t",
+        "/tmp/contracts_warm_2.vortex",
+    )
+    .await?;
     catalog
         .add_delete_file(deletion_vector(
             &table_id,
             "/tmp/contracts_p9.arrow",
             9,
-            Some("/tmp/contracts_warm.vortex"),
+            Some("/tmp/contracts_warm_2.vortex"),
         ))
         .await?;
     catalog

@@ -54,13 +54,16 @@ use snafu::{Snafu, ensure};
 
 use crate::data_files::DataFiles;
 use crate::proto::{
-    Action, ColdEntry, DvEntry, FileEntry, InlineDeletes, InlineDeletesEncoding, ObjRef,
-    PartitionField, Record, Select, action::Kind,
+    Action, ColdEntry, DELETION_OBJECT_FORMAT, DvEntry, FileEntry, INLINE_DELETION_FORMAT,
+    InlineDeletes, InlineDeletesEncoding, ObjRef, PartitionField, Record, ReplaceFiles, Select,
+    action::Kind,
 };
 
 /// Why a record could not be applied: a guard failed or an action referred to
 /// state that does not exist. Every writer, reader and recovery path applies
-/// the same records, so this is a corruption of the log, never a skip.
+/// the same records, so this is a corruption of the log, never a skip. The
+/// exception is [`ApplyError::Lost`], which a writer meets only while it
+/// builds a new record.
 #[derive(Debug, Snafu, PartialEq, Eq)]
 pub enum ApplyError {
     #[snafu(display("action {action} names table {table_id}, which does not exist"))]
@@ -76,6 +79,32 @@ pub enum ApplyError {
     },
     #[snafu(display("an action has no kind"))]
     EmptyAction,
+    /// A new record built from an earlier state lost to a record applied
+    /// since: a compaction's inputs or their deletes changed, or a delete
+    /// names a data file a compaction retired. The writer builds it again from
+    /// the state it now holds. A committed record never meets this: the
+    /// writer applied it to the state it commits on.
+    #[snafu(display("action {action} on table {table_id} lost a race: {guard}"))]
+    Lost {
+        action: &'static str,
+        table_id: String,
+        guard: String,
+    },
+    #[snafu(display("action {action} on table {table_id} has an unknown selection {select}"))]
+    UnknownSelect {
+        action: &'static str,
+        table_id: String,
+        select: i32,
+    },
+    #[snafu(display(
+        "action {action} on table {table_id} adds deletion vector {path} in the unknown format '{format}'"
+    ))]
+    UnknownDeletionFormat {
+        action: &'static str,
+        table_id: String,
+        path: String,
+        format: String,
+    },
 }
 
 pub type Result<T, E = ApplyError> = std::result::Result<T, E>;
@@ -162,9 +191,13 @@ pub struct TableState {
     /// record and not after it. A file a record carries stays live and is never
     /// retired. A sweep deletes a retired file only after that record, then
     /// forgets it (`ForgetRetired`), and no record may make a retired key live
-    /// again. A retired data file keeps its entry until it is forgotten, so a
-    /// scan that captured it before the record still reads it.
-    pub retired: SharedSet<String>,
+    /// again. A retired data file keeps its entry while a kept replaced
+    /// snapshot names it, so a scan that captured it before the record still
+    /// reads it; forgetting a retired file also forgets the replaced snapshots
+    /// that name it, which can take the entries of other files still retired,
+    /// so each key keeps the size in bytes it was retired at: the sweep that
+    /// deletes it counts that size, whatever entries are left.
+    pub retired: SharedMap<String, u64>,
     /// Keys of the data files whose rows are in no published NDV sketch: what
     /// a writer that opens the table sketches again, since the sketches merged
     /// for them in memory went with the process that wrote them. A new file's
@@ -189,6 +222,157 @@ pub struct TableState {
 #[must_use]
 pub fn file_key(path: &str) -> String {
     path.to_string()
+}
+
+/// A recorded size in bytes; 0 for a negative one.
+fn bytes(size: i64) -> u64 {
+    u64::try_from(size).unwrap_or(0)
+}
+
+/// A table's live keys before a record applies.
+enum LiveBefore {
+    /// Every live key, for a record that can change which data files or
+    /// deletion vectors are live.
+    Keys(BTreeSet<String>),
+    /// Only the blob keys, each with its reference's length, for a record that
+    /// changes only blob references (a statistics record), and the data files
+    /// as they were, which size a key that also names one.
+    Blobs(BTreeMap<String, u64>, LiveData),
+    /// The table as it was, for a record that changes which files are live by
+    /// [`Kind::ReplaceFiles`] alone: what became live and what left is looked
+    /// up, so the table's files are not read, only its deletion vectors and
+    /// blobs.
+    Replaced(Box<BeforeReplace>),
+}
+
+/// How much of a table's live set a record can change, from least to most.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LiveChange {
+    /// Only blob references.
+    Blobs,
+    /// Data files and deletion vectors, by [`Kind::ReplaceFiles`] alone: the
+    /// live snapshots stay as they are.
+    Replaced,
+    /// Any live key.
+    Any,
+}
+
+/// A table before a record whose live files only [`Kind::ReplaceFiles`]
+/// changes. The copies share their structure with the table.
+struct BeforeReplace {
+    /// [`TableState::sizing_copy`], which holds all that
+    /// [`TableState::live_keys`] reads too.
+    table: TableState,
+    unsketched: SharedSet<String>,
+}
+
+/// What such a record changed in the live set of its table.
+struct ReplacedKeys {
+    /// The keys live after the record and not before it.
+    entered: BTreeSet<String>,
+    /// The keys live before the record and not after it.
+    left: BTreeSet<String>,
+    /// The paths of the file entries the record took away, in any snapshot.
+    removed: Vec<Arc<str>>,
+}
+
+impl ReplacedKeys {
+    /// Reads the file entries that differ between the two states, which hold
+    /// the same live snapshots, and the keys of all deletion vectors and blobs.
+    /// Each changed name is looked up in both: a file entry of another live
+    /// snapshot, a deletion vector or a blob can name it too.
+    fn between(before: &TableState, after: &TableState) -> Self {
+        debug_assert_eq!(before.live_snapshots(), after.live_snapshots());
+        let live: Vec<Arc<str>> = after.live_snapshots().into_iter().map(Arc::from).collect();
+        let objects_before = before.object_keys();
+        let objects_after = after.object_keys();
+        let mut changed: BTreeSet<&str> = objects_before
+            .symmetric_difference(&objects_after)
+            .map(String::as_str)
+            .collect();
+        let mut removed = Vec::new();
+        for item in before.files.as_map().diff(after.files.as_map()) {
+            match item {
+                imbl::ordmap::DiffItem::Add((_, path), _) => {
+                    changed.insert(path);
+                }
+                imbl::ordmap::DiffItem::Remove((_, path), _) => {
+                    changed.insert(path);
+                    removed.push(Arc::clone(path));
+                }
+                imbl::ordmap::DiffItem::Update { .. } => {}
+            }
+        }
+        let is_live = |table: &TableState, objects: &BTreeSet<String>, name: &str| {
+            objects.contains(name) || {
+                let path: Arc<str> = Arc::from(name);
+                live.iter().any(|snapshot| {
+                    table
+                        .files
+                        .contains_key(&(Arc::clone(snapshot), Arc::clone(&path)))
+                })
+            }
+        };
+        let (mut entered, mut left) = (BTreeSet::new(), BTreeSet::new());
+        for name in changed {
+            match (
+                is_live(before, &objects_before, name),
+                is_live(after, &objects_after, name),
+            ) {
+                (false, true) => entered.insert(name.to_string()),
+                (true, false) => left.insert(name.to_string()),
+                _ => false,
+            };
+        }
+        Self {
+            entered,
+            left,
+            removed,
+        }
+    }
+}
+
+/// A table's live data files as they were before a record applies: each map
+/// shares its structure, so the copy costs nothing per file.
+struct LiveData {
+    current_snapshot_id: String,
+    groups: SharedMap<String, i64>,
+    files: DataFiles,
+}
+
+impl LiveData {
+    fn of(table: &TableState) -> Self {
+        Self {
+            current_snapshot_id: table.current_snapshot_id.clone(),
+            groups: table.groups.clone(),
+            files: table.files.clone(),
+        }
+    }
+
+    /// The size in bytes of the live data file at `path`, as its entry in the
+    /// first live snapshot that holds it records it.
+    fn size(&self, path: &str) -> Option<u64> {
+        let mut live: BTreeSet<&str> = self.groups.keys().map(String::as_str).collect();
+        live.insert(self.current_snapshot_id.as_str());
+        let path: Arc<str> = Arc::from(path);
+        live.into_iter().find_map(|snapshot| {
+            self.files
+                .get(&(Arc::from(snapshot), Arc::clone(&path)))
+                .map(|entry| bytes(entry.size))
+        })
+    }
+}
+
+/// Below one key per this many files, [`TableState::live_key_sizes`] looks
+/// each key up instead of passing over a snapshot's files.
+const LOOKUPS_PER_PASS: usize = 16;
+
+/// The last segment of a data file's path or location: data file names are
+/// unique within a table, while a deletion vector may name its source by a
+/// store location the manifest spells otherwise.
+#[must_use]
+pub fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 /// A deletion vector's table-relative key when its path lies under the table.
@@ -239,18 +423,36 @@ impl TableState {
     /// ([`Self::blob_keys`]).
     #[must_use]
     pub fn live_keys(&self) -> BTreeSet<String> {
-        let live = self.live_snapshots();
-        self.files
-            .keys()
-            .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
-            .map(|(_, path)| Self::file_key(path))
-            .chain(
-                self.delete_files
-                    .values()
-                    // An inline vector has no object to read or retire.
-                    .filter(|dv| dv.inline.is_none())
-                    .map(|dv| self.delete_file_key(dv)),
-            )
+        self.live_data_keys()
+            .map(Self::file_key)
+            .chain(self.object_keys())
+            .collect()
+    }
+
+    /// Refuses a record that made a retired key live: `live` holds the keys
+    /// live after it that can be one.
+    fn refuse_retired(
+        &self,
+        action: &'static str,
+        table_id: &str,
+        live: &BTreeSet<String>,
+    ) -> Result<()> {
+        match live.iter().find(|key| self.retired.contains_key(*key)) {
+            None => Ok(()),
+            Some(key) => GuardSnafu {
+                action,
+                table_id,
+                guard: format!("retired file {key} is not made live again"),
+            }
+            .fail(),
+        }
+    }
+
+    /// The live keys that are no data files: those of the deletion vectors
+    /// stored as objects and of the blobs.
+    fn object_keys(&self) -> BTreeSet<String> {
+        self.object_delete_files()
+            .map(|dv| self.delete_file_key(dv))
             .chain(self.blob_keys().map(str::to_string))
             .collect()
     }
@@ -262,6 +464,137 @@ impl TableState {
     /// that drops a reference
     /// retires its key, as it retires a data file it takes out of the live set.
     pub fn blob_keys(&self) -> impl Iterator<Item = &str> {
+        self.blob_refs().filter_map(ObjRef::key)
+    }
+
+    fn blob_refs(&self) -> impl Iterator<Item = &ObjRef> {
+        self.table_blobs().chain(
+            self.cold
+                .values()
+                .flat_map(|file| file.stats.iter().chain(&file.bloom)),
+        )
+    }
+
+    /// The size in bytes of each of `keys`, in ascending order, that
+    /// [`Self::live_keys`] names, as its data file entry in the first live
+    /// snapshot that holds it, deletion vector or blob reference records it; 0
+    /// for one it does not name. The sizes are in the order of `keys`. A few
+    /// keys are looked up in each live snapshot; many are found in one pass
+    /// over each snapshot's files. Deletion vectors and blobs are read only for
+    /// a key that is no live data file.
+    #[must_use]
+    pub fn live_key_sizes(&self, keys: &[&String]) -> Vec<u64> {
+        debug_assert!(keys.is_sorted(), "keys must be in ascending order");
+        let mut sizes = vec![0; keys.len()];
+        let mut others: Vec<usize> = (0..keys.len()).collect();
+        for snapshot in self.live_snapshots() {
+            if others.is_empty() {
+                break;
+            }
+            let snapshot: Arc<str> = Arc::from(snapshot);
+            let mut not_found = Vec::new();
+            if others.len().saturating_mul(LOOKUPS_PER_PASS) < self.files.len() {
+                for i in others {
+                    match self
+                        .files
+                        .get(&(Arc::clone(&snapshot), Arc::from(keys[i].as_str())))
+                    {
+                        Some(entry) => sizes[i] = bytes(entry.size),
+                        None => not_found.push(i),
+                    }
+                }
+            } else {
+                let mut files = self
+                    .files
+                    .range((Arc::clone(&snapshot), Arc::from(""))..)
+                    .take_while(|((of, _), _)| *of == snapshot)
+                    .peekable();
+                for i in others {
+                    let key = keys[i].as_str();
+                    while files
+                        .next_if(|((_, path), _)| path.as_ref() < key)
+                        .is_some()
+                    {}
+                    match files.peek() {
+                        Some(((_, path), entry)) if path.as_ref() == key => {
+                            sizes[i] = bytes(entry.size);
+                        }
+                        _ => not_found.push(i),
+                    }
+                }
+            }
+            others = not_found;
+        }
+        if others.is_empty() {
+            return sizes;
+        }
+        let mut objects: BTreeMap<String, u64> = self
+            .object_delete_files()
+            .map(|dv| (self.delete_file_key(dv), bytes(dv.size)))
+            .collect();
+        for blob in self.blob_refs() {
+            if let Some(key) = blob.key() {
+                objects.insert(key.to_string(), blob.len);
+            }
+        }
+        for i in others {
+            sizes[i] = objects.get(keys[i].as_str()).copied().unwrap_or(0);
+        }
+        sizes
+    }
+
+    /// A copy of what [`Self::live_key_sizes`] and [`Self::live_keys`] read, and
+    /// nothing else: each map shares its structure, so the copy costs nothing
+    /// per file. Every field is named, so a new one is copied here if one of
+    /// them reads it.
+    fn sizing_copy(&self) -> Self {
+        let Self {
+            path,
+            path_is_relative,
+            current_snapshot_id,
+            groups,
+            files,
+            delete_files,
+            schema,
+            stats,
+            pk_index,
+            cold,
+            name: _,
+            primary_key_json: _,
+            on_conflict_json: _,
+            partition_column: _,
+            vortex_config_json: _,
+            seq: _,
+            index_runs: _,
+            inlined_data: _,
+            inlined_deletes: _,
+            insert_records: _,
+            pending_write_back: _,
+            partitions: _,
+            partition_spec: _,
+            retired: _,
+            unsketched: _,
+            replaced: _,
+            snapshot_departures: _,
+        } = self;
+        Self {
+            path: path.clone(),
+            path_is_relative: *path_is_relative,
+            current_snapshot_id: current_snapshot_id.clone(),
+            groups: groups.clone(),
+            files: files.clone(),
+            delete_files: delete_files.clone(),
+            schema: schema.clone(),
+            stats: stats.clone(),
+            pk_index: pk_index.clone(),
+            cold: cold.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The schema, table statistics, NDV sketches and PK index, including
+    /// references carried inline or stored by digest.
+    pub fn table_blobs(&self) -> impl Iterator<Item = &ObjRef> {
         self.schema
             .iter()
             .chain(
@@ -270,24 +603,32 @@ impl TableState {
                     .flat_map(|s| std::iter::once(&s.blob).chain(&s.ndv)),
             )
             .chain(self.pk_index.iter().map(|(_, index)| index))
-            .chain(
-                self.cold
-                    .values()
-                    .flat_map(|file| file.stats.iter().chain(&file.bloom)),
-            )
-            .filter_map(ObjRef::key)
+    }
+
+    /// Deletion vectors with an object to read or retire.
+    pub fn object_delete_files(&self) -> impl Iterator<Item = &DvEntry> {
+        self.delete_files.values().filter(|dv| dv.inline.is_none())
+    }
+
+    /// The paths of the data files of the live snapshots.
+    pub fn live_data_keys(&self) -> impl Iterator<Item = &str> {
+        self.live_file_entries().map(|((_, path), _)| path.as_ref())
     }
 
     /// The live data files by path, with the snapshot that holds each. This is
     /// the design's live-file collection.
     #[must_use]
     pub fn live_files(&self) -> BTreeMap<&str, (&str, &FileEntry)> {
+        self.live_file_entries()
+            .map(|((snapshot, path), entry)| (path.as_ref(), (snapshot.as_ref(), &**entry)))
+            .collect()
+    }
+
+    fn live_file_entries(&self) -> impl Iterator<Item = (&FileKey, &Arc<FileEntry>)> {
         let live = self.live_snapshots();
         self.files
             .iter()
-            .filter(|((snapshot, _), _)| live.contains(snapshot.as_ref()))
-            .map(|((snapshot, path), entry)| (path.as_ref(), (snapshot.as_ref(), &**entry)))
-            .collect()
+            .filter(move |((snapshot, _), _)| live.contains(snapshot.as_ref()))
     }
 }
 
@@ -351,8 +692,14 @@ pub fn add_delete_files_action(table_id: &str, files: Vec<DvEntry>, inline: bool
     })
 }
 
-fn select(value: i32) -> Select {
-    Select::try_from(value).unwrap_or(Select::Listed)
+/// The recorded [`Select`] value `select` of `action`. One this build does not
+/// know is refused: read as another, it would remove other rows than recorded.
+fn known_select(action: &'static str, table_id: &str, select: i32) -> Result<Select> {
+    Select::try_from(select).map_err(|_| ApplyError::UnknownSelect {
+        action,
+        table_id: table_id.to_string(),
+        select,
+    })
 }
 
 fn selects(select_kind: Select, ids: &[String], id: &str) -> bool {
@@ -396,9 +743,145 @@ impl DatasetState {
         Ok(state)
     }
 
+    /// [`Self::applied`] for a record this writer builds now: besides the
+    /// guards every reader runs, a deletion vector it adds must name a data
+    /// file the result holds live. A position delete is planned against the
+    /// files a scan listed; a compaction committed in place since then
+    /// retired the file it names, and its rows are in the compaction's
+    /// outputs, so the delete must be planned again. The check runs only
+    /// here, never on replay: a record already in the log, or a checkpoint
+    /// that keeps a vector whose file has gone, applies as before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplyError`] when the record is refused, and
+    /// [`ApplyError::Lost`] when a deletion vector names no live data file.
+    pub fn applied_written(&self, actions: &mut [Action], carry: bool) -> Result<Self> {
+        let state = self.applied(actions, carry)?;
+        state.check_written_deletes(actions)?;
+        // A `Prepare`'s actions apply at its `Resolve`, which must then commit,
+        // so they are checked now: the tables they change stay reserved until
+        // then, so what holds now holds there.
+        for action in actions.iter() {
+            let Some(Kind::Prepare(prepare)) = &action.kind else {
+                continue;
+            };
+            // `applied` already refused a `Prepare` whose record does not
+            // decode; refuse it here too rather than skip its check.
+            let record =
+                Record::decode(prepare.actions.as_slice()).map_err(|error| ApplyError::Guard {
+                    action: "Prepare",
+                    table_id: prepare.txn.clone(),
+                    guard: format!("prepared actions decode: {error}"),
+                })?;
+            // The check reads only the vectors a record adds.
+            if !record.actions.iter().any(|action| {
+                matches!(
+                    action.kind,
+                    Some(Kind::AddDeleteFiles(_) | Kind::AddInlineDeleteFiles(_))
+                )
+            }) {
+                continue;
+            }
+            // Built as `prepare` builds its own, so both apply the same steps.
+            let mut scratch = DatasetState::default();
+            for table_id in &prepare.footprint {
+                if let Some(table) = state.tables.get(table_id) {
+                    scratch.tables.insert(table_id.clone(), table.clone());
+                    if state.unknown.contains(table_id) {
+                        scratch.unknown.insert(table_id.clone());
+                    }
+                }
+            }
+            scratch.apply_actions(&record.actions)?;
+            scratch.check_written_deletes(&record.actions)?;
+        }
+        Ok(state)
+    }
+
+    /// The check [`Self::applied_written`] adds, on the state `actions` left.
+    fn check_written_deletes(&self, actions: &[Action]) -> Result<()> {
+        let mut live_names: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for action in actions {
+            let Some(Kind::AddDeleteFiles(added) | Kind::AddInlineDeleteFiles(added)) =
+                &action.kind
+            else {
+                continue;
+            };
+            let Some(table) = self.tables.get(&added.table_id) else {
+                continue;
+            };
+            let live = table.live_snapshots();
+            for dv in &added.files {
+                let Some(source) = dv.source.as_deref() else {
+                    continue;
+                };
+                // A later action of the record removed it. Vectors are kept by
+                // their id, so the lookup by id decides it unless the record
+                // stored this one under another key.
+                let kept = table
+                    .delete_files
+                    .get(&dv.id)
+                    .is_some_and(|kept| kept.path == dv.path)
+                    || table.delete_files.values().any(|kept| kept.path == dv.path);
+                if !kept {
+                    continue;
+                }
+                // A source is usually a live snapshot's file under a suffix of its
+                // path; only one that is not costs a pass over the table's files,
+                // which then compares file names alone.
+                let mut suffixes = std::iter::once(source)
+                    .chain(source.match_indices('/').map(|(at, _)| &source[at + 1..]));
+                if suffixes.any(|suffix| {
+                    let path: Arc<str> = Arc::from(suffix);
+                    live.iter().any(|snapshot| {
+                        table
+                            .files
+                            .contains_key(&(Arc::from(*snapshot), Arc::clone(&path)))
+                    })
+                }) {
+                    continue;
+                }
+                let names = live_names
+                    .entry(added.table_id.as_str())
+                    .or_insert_with(|| {
+                        table
+                            .files
+                            .keys()
+                            .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
+                            .map(|(_, path)| file_name(path))
+                            .collect()
+                    });
+                if !names.contains(file_name(source)) {
+                    return LostSnafu {
+                        action: action.name(),
+                        table_id: added.table_id.clone(),
+                        guard: format!(
+                            "the data file {} that deletion vector {} deletes from is no longer live: a compaction replaced it",
+                            file_name(source),
+                            dv.path
+                        ),
+                    }
+                    .fail();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::carry_files`], returning the state `actions`, as they are left,
     /// make applied as one record, when restating built it.
     fn carry_files_applied(&self, actions: &mut [Action]) -> Option<Self> {
+        // Only an `AddFiles` is restated. A record without one is applied
+        // once, by the caller, instead of copied and applied here to find
+        // nothing to restate: a record that adds inline rows carries their
+        // payload, which each apply hashes and copies.
+        if !actions
+            .iter()
+            .any(|action| matches!(action.kind, Some(Kind::AddFiles(_))))
+        {
+            return None;
+        }
         let mut restated = actions.to_vec();
         let mut working = self.clone();
         let mut tables = BTreeSet::new();
@@ -552,8 +1035,20 @@ impl DatasetState {
     /// again is refused.
     fn apply_actions(&mut self, actions: &[Action]) -> Result<()> {
         let before = self.live_keys_before(actions);
+        // What the sizes of the data files and deletion vectors the record
+        // retires are read from, as it was.
+        let sized_before: BTreeMap<String, TableState> = before
+            .iter()
+            .filter(|(_, (_, live))| matches!(live, LiveBefore::Keys(_)))
+            .filter_map(|(id, _)| {
+                self.tables
+                    .get(id)
+                    .map(|table| (id.clone(), table.sizing_copy()))
+            })
+            .collect();
         let resolved = self.resolved_actions(actions);
         let sketches = SketchChanges::of(actions.iter().chain(&resolved));
+        self.refuse_forgetting_changed_snapshots(actions, &resolved)?;
         let restored = self.restore_changed_rows(actions, &resolved)?;
         let snapshots_before = self.snapshots_before(actions, &resolved);
         let mut rest = actions;
@@ -569,18 +1064,20 @@ impl DatasetState {
                     })
                     .count();
                 if run > 0 {
-                    let keys = std::iter::once(action)
+                    let files = std::iter::once(action)
                         .chain(&after[..run])
                         .filter_map(|a| match &a.kind {
-                            Some(Kind::RetireFiles(k)) => Some(k.keys.iter().cloned()),
+                            Some(Kind::RetireFiles(k)) => Some(k.files.iter().cloned()),
                             _ => None,
                         })
                         .flatten()
                         .collect();
-                    self.apply_action(&Action::new(Kind::RetireFiles(crate::proto::FileKeys {
-                        table_id: first.table_id.clone(),
-                        keys,
-                    })))?;
+                    self.apply_action(&Action::new(Kind::RetireFiles(
+                        crate::proto::RetiredFiles {
+                            table_id: first.table_id.clone(),
+                            files,
+                        },
+                    )))?;
                     rest = &after[run..];
                     continue;
                 }
@@ -614,33 +1111,56 @@ impl DatasetState {
                     })?;
             }
         }
-        for (table_id, (action, files_change, live_before)) in before {
+        for (table_id, (action, live_before)) in before {
             if self.unknown.contains(&table_id) {
                 continue;
             }
             let Some(table) = self.tables.get_mut(&table_id) else {
                 continue;
             };
-            let live_after = if files_change {
-                table.live_keys()
-            } else {
-                table.blob_keys().map(str::to_string).collect()
-            };
-            if let Some(key) = live_after.iter().find(|key| table.retired.contains(*key)) {
-                return GuardSnafu {
-                    action,
-                    table_id,
-                    guard: format!("retired file {key} is not made live again"),
+            match live_before {
+                LiveBefore::Keys(live_before) => {
+                    let live_after = table.live_keys();
+                    table.refuse_retired(action, &table_id, &live_after)?;
+                    sketches.apply(&table_id, table, &live_before, &live_after);
+                    let left: Vec<&String> = live_before.difference(&live_after).collect();
+                    if !left.is_empty() {
+                        let sizes = sized_before.get(&table_id).map_or_else(
+                            || vec![0; left.len()],
+                            |before| before.live_key_sizes(&left),
+                        );
+                        for (key, size) in left.into_iter().zip(sizes) {
+                            table.retired.insert(key.clone(), size);
+                        }
+                    }
                 }
-                .fail();
+                LiveBefore::Replaced(before) => {
+                    let keys = ReplacedKeys::between(&before.table, table);
+                    // Only a key it made live can be: a key is retired once it
+                    // is live nowhere. A statistics record does not look for a
+                    // file with the name of the blob it retires, but blobs and
+                    // files are never named alike.
+                    table.refuse_retired(action, &table_id, &keys.entered)?;
+                    sketches.apply_replaced(&table_id, table, &before.unsketched, &keys);
+                    let sizes = before
+                        .table
+                        .live_key_sizes(&keys.left.iter().collect::<Vec<_>>());
+                    for (key, size) in keys.left.into_iter().zip(sizes) {
+                        table.retired.insert(key, size);
+                    }
+                }
+                LiveBefore::Blobs(blobs, data) => {
+                    let live_after = table.blob_keys().map(str::to_string).collect();
+                    table.refuse_retired(action, &table_id, &live_after)?;
+                    sketches.apply_sketched(&table_id, table);
+                    for (key, len) in blobs {
+                        if !live_after.contains(&key) {
+                            let size = data.size(&key).unwrap_or(len);
+                            table.retired.insert(key, size);
+                        }
+                    }
+                }
             }
-            if files_change {
-                sketches.apply(&table_id, table, &live_before, &live_after);
-            } else {
-                sketches.apply_sketched(&table_id, table);
-            }
-            let left: BTreeSet<String> = live_before.difference(&live_after).cloned().collect();
-            table.retired.extend(left);
         }
         Ok(())
     }
@@ -649,13 +1169,14 @@ impl DatasetState {
     /// take a file out of the live set of, or bring a whole snapshot into it,
     /// with the first such action's name. The actions of a `Resolve` that
     /// commits count as the record's own. A table whose actions change only
-    /// its blob references (a statistics record) has only its blob keys
-    /// listed, and `false` beside them: its data files and deletion vectors
-    /// keep their liveness, so the record need not list every file.
-    fn live_keys_before(
-        &self,
-        actions: &[Action],
-    ) -> BTreeMap<String, (&'static str, bool, BTreeSet<String>)> {
+    /// its blob references (a statistics record) has [`LiveBefore::Blobs`]: its
+    /// blob keys and its data files as they were, since its data files and
+    /// deletion vectors keep their liveness and the record need not list every
+    /// key. One whose live files only `ReplaceFiles` changes has
+    /// [`LiveBefore::Replaced`], unless the record also creates, drops or
+    /// states retired files of it, or prepares or resolves a transaction. Any
+    /// other table has [`LiveBefore::Keys`].
+    fn live_keys_before(&self, actions: &[Action]) -> BTreeMap<String, (&'static str, LiveBefore)> {
         let mut resolved = Vec::new();
         for action in actions {
             if let Some(Kind::Resolve(a)) = &action.kind
@@ -666,9 +1187,12 @@ impl DatasetState {
                 resolved.extend(inner.actions);
             }
         }
-        // Per table: the first action that changes its live set, and whether
-        // any changes which data files or deletion vectors are live.
-        let mut changed: BTreeMap<&str, (&'static str, bool)> = BTreeMap::new();
+        // Per table: the first action that changes its live set, and how much
+        // of it the record can change.
+        let mut changed: BTreeMap<&str, (&'static str, LiveChange)> = BTreeMap::new();
+        // Tables whose live keys the record can change beside `ReplaceFiles`.
+        let mut others: BTreeSet<&str> = BTreeSet::new();
+        let mut transaction = false;
         for action in actions.iter().chain(&resolved) {
             let changes_files = matches!(
                 action.kind,
@@ -679,6 +1203,7 @@ impl DatasetState {
                         | Kind::RemoveFiles(_)
                 )
             ) || matches!(&action.kind, Some(Kind::RemoveDeleteFiles(a)) if a.select != Select::Listed as i32 || !a.ids.is_empty());
+            let replaces_files = matches!(action.kind, Some(Kind::ReplaceFiles(_)));
             // Each replaces or drops a blob reference.
             let changes_blobs = matches!(
                 action.kind,
@@ -693,21 +1218,58 @@ impl DatasetState {
                         | Kind::ClearColdStats(_)
                 )
             );
-            if let (true, Some(table_id)) = (changes_files || changes_blobs, action.table_id()) {
-                changed.entry(table_id).or_insert((action.name(), false)).1 |= changes_files;
+            let change = if changes_files {
+                Some(LiveChange::Any)
+            } else if replaces_files {
+                Some(LiveChange::Replaced)
+            } else {
+                changes_blobs.then_some(LiveChange::Blobs)
+            };
+            if let (Some(change), Some(table_id)) = (change, action.table_id()) {
+                let most = &mut changed.entry(table_id).or_insert((action.name(), change)).1;
+                *most = change.max(*most);
+            }
+            match &action.kind {
+                Some(Kind::CreateTable(_) | Kind::DropTable(_) | Kind::RetireFiles(_)) => {
+                    others.extend(action.table_id());
+                }
+                Some(Kind::Prepare(_) | Kind::Resolve(_)) => transaction = true,
+                _ => {}
             }
         }
         changed
             .into_iter()
-            .map(|(table_id, (action, files_change))| {
-                let keys = self.tables.get(table_id).map_or_default(|table| {
-                    if files_change {
-                        table.live_keys()
-                    } else {
-                        table.blob_keys().map(str::to_string).collect()
-                    }
-                });
-                (table_id.to_string(), (action, files_change, keys))
+            .map(|(table_id, (action, change))| {
+                let table = self.tables.get(table_id);
+                let live = if change == LiveChange::Replaced
+                    && !transaction
+                    && !others.contains(table_id)
+                    && let Some(table) = table
+                {
+                    LiveBefore::Replaced(Box::new(BeforeReplace {
+                        table: table.sizing_copy(),
+                        unsketched: table.unsketched.clone(),
+                    }))
+                } else if change > LiveChange::Blobs {
+                    LiveBefore::Keys(table.map_or_default(TableState::live_keys))
+                } else {
+                    let blobs = table.map_or_default(|table| {
+                        table
+                            .blob_refs()
+                            .filter_map(|blob| blob.key().map(|key| (key.to_string(), blob.len)))
+                            .collect()
+                    });
+                    let data = table.map_or_else(
+                        || LiveData {
+                            current_snapshot_id: String::new(),
+                            groups: SharedMap::default(),
+                            files: DataFiles::default(),
+                        },
+                        LiveData::of,
+                    );
+                    LiveBefore::Blobs(blobs, data)
+                };
+                (table_id.to_string(), (action, live))
             })
             .collect()
     }
@@ -727,19 +1289,104 @@ impl DatasetState {
         resolved
     }
 
-    /// Restores, as rows, the manifest of every kept replaced snapshot one of
-    /// `actions` adds files to or removes listed files of, and of every one a
-    /// removal of all snapshots' files but some excludes while it resolves
-    /// through a removed one, before any of them apply: the record then changes
-    /// the manifest the snapshot resolves to, or keeps it. Returns them by
-    /// table.
-    fn restore_changed_rows(
-        &mut self,
+    /// Refuses a record that forgets a retired file of a kept snapshot it also
+    /// changes or makes live, or of one resolving through such a file: the
+    /// forget drops that snapshot, so the record would keep it without the
+    /// file, or make it live with no manifest. Taken on the state before the
+    /// record, so the snapshots the record restores as rows count too.
+    fn refuse_forgetting_changed_snapshots(
+        &self,
         actions: &[Action],
         resolved: &[Action],
-    ) -> Result<BTreeMap<String, BTreeMap<Arc<str>, u64>>> {
-        // By table: the first action that asks for a restore, and the
-        // snapshots to restore.
+    ) -> Result<()> {
+        let mut forgets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut retires: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for action in actions.iter().chain(resolved) {
+            match &action.kind {
+                Some(Kind::ForgetRetired(a)) => forgets
+                    .entry(a.table_id.as_str())
+                    .or_default()
+                    .extend(a.keys.iter().map(String::as_str)),
+                Some(Kind::RetireFiles(a)) => retires
+                    .entry(a.table_id.as_str())
+                    .or_default()
+                    .extend(a.files.iter().map(|f| f.key.as_str())),
+                _ => {}
+            }
+        }
+        if forgets.is_empty() {
+            return Ok(());
+        }
+        let mut changed = self.replaced_to_restore(actions, resolved);
+        for action in actions.iter().chain(resolved) {
+            let (table_id, snapshot) = match &action.kind {
+                Some(Kind::SetGroup(a)) => (&a.table_id, &a.snapshot_id),
+                Some(Kind::SetCurrentSnapshot(a)) => (&a.table_id, &a.snapshot_id),
+                Some(Kind::SetSnapshotDelta(a)) => (&a.table_id, &a.snapshot_id),
+                _ => continue,
+            };
+            changed
+                .entry(table_id.clone())
+                .or_insert_with(|| (action.name(), BTreeSet::new()))
+                .1
+                .insert(Arc::from(snapshot.as_str()));
+        }
+        for (table_id, keys) in forgets {
+            let (Some(table), Some((_, changed))) =
+                (self.tables.get(table_id), changed.get(table_id))
+            else {
+                continue;
+            };
+            let retired_here = retires.get(table_id);
+            let keys: BTreeSet<&str> = keys
+                .into_iter()
+                .filter(|key| {
+                    table.retired.contains_key(*key)
+                        || retired_here.is_some_and(|r| r.contains(key))
+                })
+                .collect();
+            let dropped = table.forgotten_with(&keys);
+            // A delta the record sets is not in the state yet: it names a key
+            // itself, or resolves through a snapshot the forget drops.
+            let set_delta = actions
+                .iter()
+                .chain(resolved)
+                .find_map(|action| match &action.kind {
+                    Some(Kind::SetSnapshotDelta(d))
+                        if d.table_id == table_id
+                            && (dropped.contains(d.successor.as_str())
+                                || d.own.iter().any(|e| keys.contains(e.path.as_str()))) =>
+                    {
+                        Some(d.snapshot_id.as_str())
+                    }
+                    _ => None,
+                });
+            if let Some(snapshot) = set_delta.or_else(|| {
+                changed
+                    .iter()
+                    .find(|s| dropped.contains(*s))
+                    .map(AsRef::as_ref)
+            }) {
+                return GuardSnafu {
+                    action: "ForgetRetired",
+                    table_id: table_id.to_string(),
+                    guard: format!(
+                        "snapshot {snapshot}, which the record changes, names no file it forgets"
+                    ),
+                }
+                .fail();
+            }
+        }
+        Ok(())
+    }
+
+    /// By table, the first action asking for a restore and the kept replaced
+    /// snapshots [`Self::restore_changed_rows`] restores.
+    fn replaced_to_restore<'a>(
+        &self,
+        actions: &'a [Action],
+        resolved: &'a [Action],
+    ) -> BTreeMap<String, (&'static str, BTreeSet<Arc<str>>)> {
         let mut wanted: BTreeMap<String, (&'static str, BTreeSet<Arc<str>>)> = BTreeMap::new();
         for action in actions.iter().chain(resolved) {
             let (table_id, snapshots): (&str, Vec<Arc<str>>) = match &action.kind {
@@ -747,14 +1394,14 @@ impl DatasetState {
                 Some(Kind::AddFilesFrom(d)) => {
                     (&d.table_id, vec![Arc::from(d.snapshot_id.as_str())])
                 }
-                Some(Kind::RemoveFiles(a)) if select(a.select) == Select::Listed => (
+                Some(Kind::RemoveFiles(a)) if a.select == Select::Listed as i32 => (
                     &a.table_id,
                     a.snapshot_ids
                         .iter()
                         .map(|s| Arc::from(s.as_str()))
                         .collect(),
                 ),
-                Some(Kind::RemoveFiles(a)) if select(a.select) == Select::AllExcept => {
+                Some(Kind::RemoveFiles(a)) if a.select == Select::AllExcept as i32 => {
                     let Some(table) = self.tables.get(&a.table_id) else {
                         continue;
                     };
@@ -774,6 +1421,21 @@ impl DatasetState {
                 .1
                 .extend(snapshots);
         }
+        wanted
+    }
+
+    /// Restores, as rows, the manifest of every kept replaced snapshot one of
+    /// `actions` adds files to or removes listed files of, and of every one a
+    /// removal of all snapshots' files but some excludes while it resolves
+    /// through a removed one, before any of them apply: the record then changes
+    /// the manifest the snapshot resolves to, or keeps it. Returns them by
+    /// table.
+    fn restore_changed_rows(
+        &mut self,
+        actions: &[Action],
+        resolved: &[Action],
+    ) -> Result<BTreeMap<String, BTreeMap<Arc<str>, u64>>> {
+        let wanted = self.replaced_to_restore(actions, resolved);
         let mut restored = BTreeMap::new();
         for (table_id, (action, snapshots)) in wanted {
             let Some(table) = self.tables.get_mut(&table_id) else {
@@ -832,6 +1494,7 @@ impl DatasetState {
                         | Kind::AddFiles(_)
                         | Kind::AddFilesFrom(_)
                         | Kind::RemoveFiles(_)
+                        | Kind::ReplaceFiles(_)
                 )
             );
             if let (true, Some(table_id)) = (changes_snapshots, action.table_id())
@@ -848,6 +1511,133 @@ impl DatasetState {
             }
         }
         before
+    }
+
+    /// [`Kind::ReplaceFiles`]: checks every guard first, then takes the inputs
+    /// and the applied deletion vectors out of the current snapshot and adds
+    /// the outputs as `AddFiles` would. The record's live-set step retires
+    /// what left.
+    fn apply_replace_files(&mut self, name: &'static str, a: &ReplaceFiles) -> Result<()> {
+        let guard = |guard: String| ApplyError::Guard {
+            action: name,
+            table_id: a.table_id.clone(),
+            guard,
+        };
+        // What another record changed since the compaction read the table.
+        let lost = |guard: String| ApplyError::Lost {
+            action: name,
+            table_id: a.table_id.clone(),
+            guard,
+        };
+        let table = self.table(name, &a.table_id)?;
+        if table.current_snapshot_id != a.snapshot_id {
+            return Err(lost(format!(
+                "snapshot {} is no longer current: {} is",
+                a.snapshot_id, table.current_snapshot_id
+            )));
+        }
+        if a.inputs.is_empty() {
+            return Err(guard("the replace names an input".to_string()));
+        }
+        let snapshot: Arc<str> = Arc::from(a.snapshot_id.as_str());
+        let mut input_names = BTreeSet::new();
+        for input in &a.inputs {
+            if !input_names.insert(file_name(input)) {
+                return Err(guard(format!("input {input} is named once")));
+            }
+        }
+        if let Some(output) = a
+            .outputs
+            .iter()
+            .find(|output| input_names.contains(file_name(&output.path)))
+        {
+            return Err(guard(format!("output {} is not an input", output.path)));
+        }
+        for input in &a.inputs {
+            let key: FileKey = (Arc::clone(&snapshot), Arc::from(input.as_str()));
+            if !table.files.contains_key(&key) {
+                return Err(lost(format!(
+                    "input {input} is no longer a file of snapshot {}",
+                    a.snapshot_id
+                )));
+            }
+        }
+        // No protected snapshot names an input: the applied vectors retire
+        // table-wide, so such a snapshot would lose its deletes. Only the
+        // protected snapshots' own files are read, so a table with none pays
+        // nothing here; a table with a primary key may compact in place beside
+        // some, and pays for the files they hold.
+        let protected_input = table
+            .groups
+            .keys()
+            .filter(|group| group.as_str() != a.snapshot_id)
+            .find_map(|group| {
+                let owner: Arc<str> = Arc::from(group.as_str());
+                table
+                    .files
+                    .range((Arc::clone(&owner), Arc::from(""))..)
+                    .take_while(|((file_owner, _), _)| *file_owner == owner)
+                    .find(|((_, path), _)| input_names.contains(file_name(path)))
+                    .map(|((_, path), _)| (Arc::clone(&owner), Arc::clone(path)))
+            });
+        if let Some((protected, path)) = protected_input {
+            return Err(lost(format!(
+                "protected snapshot {protected} now names input {path}"
+            )));
+        }
+        // The deletion vectors on the inputs are exactly the ones the outputs
+        // apply: one added after the compaction read its inputs names rows
+        // the outputs still hold.
+        let on_inputs: BTreeSet<&str> = table
+            .delete_files
+            .values()
+            .filter(|dv| {
+                dv.source
+                    .as_deref()
+                    .is_some_and(|source| input_names.contains(file_name(source)))
+            })
+            .map(|dv| dv.id.as_str())
+            .collect();
+        let applied: BTreeSet<&str> = a.applied_deletes.iter().map(String::as_str).collect();
+        if on_inputs != applied {
+            let unapplied = on_inputs.difference(&applied).next();
+            let gone = applied.difference(&on_inputs).next();
+            return Err(lost(match (unapplied, gone) {
+                (Some(id), _) => {
+                    format!(
+                        "deletion vector {id} was added to an input after the compaction read it"
+                    )
+                }
+                (None, Some(id)) => {
+                    format!("applied deletion vector {id} is no longer on an input")
+                }
+                (None, None) => "the inputs' deletion vectors changed".to_string(),
+            }));
+        }
+        for input in &a.inputs {
+            table
+                .files
+                .remove(&(Arc::clone(&snapshot), Arc::from(input.as_str())));
+        }
+        for id in &a.applied_deletes {
+            table.delete_files.remove(id);
+        }
+        self.apply_action(&Action::new(Kind::AddFiles(crate::proto::AddFiles {
+            table_id: a.table_id.clone(),
+            snapshot_id: a.snapshot_id.clone(),
+            files: a.outputs.clone(),
+            upsert: false,
+        })))
+        .map_err(|error| match error {
+            ApplyError::Guard {
+                table_id, guard, ..
+            } => ApplyError::Guard {
+                action: name,
+                table_id,
+                guard,
+            },
+            other => other,
+        })
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per action")]
@@ -981,7 +1771,7 @@ impl DatasetState {
                     if live {
                         let file_key = TableState::file_key(&key.1);
                         ensure!(
-                            !table.retired.contains(&file_key),
+                            !table.retired.contains_key(&file_key),
                             GuardSnafu {
                                 action: name,
                                 table_id: a.table_id.clone(),
@@ -1031,13 +1821,14 @@ impl DatasetState {
                     upsert: false,
                 })))?;
             }
+            Kind::ReplaceFiles(a) => self.apply_replace_files(name, a)?,
             // Keep the table guard. File statistics come from the file entry or its footer.
             Kind::RetiredSetFileStats(a) | Kind::RetiredRemoveFileStats(a) => {
                 self.table(name, &a.table_id)?;
             }
             Kind::RemoveFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table
                     .files
                     .retain(|(snapshot, _), _| !selects(kind, &a.snapshot_ids, snapshot));
@@ -1073,7 +1864,7 @@ impl DatasetState {
                         }
                     );
                 }
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table
                     .groups
                     .retain(|snapshot, _| !selects(kind, &a.snapshot_ids, snapshot));
@@ -1101,6 +1892,20 @@ impl DatasetState {
                                     "an object"
                                 }
                             ),
+                        }
+                    );
+                    let known_format = if inline {
+                        INLINE_DELETION_FORMAT
+                    } else {
+                        DELETION_OBJECT_FORMAT
+                    };
+                    ensure!(
+                        file.format == known_format,
+                        UnknownDeletionFormatSnafu {
+                            action: name,
+                            table_id: a.table_id.clone(),
+                            path: file.path.clone(),
+                            format: file.format.clone(),
                         }
                     );
                     // Unique by path: an identical re-add is a no-op that keeps
@@ -1135,7 +1940,7 @@ impl DatasetState {
                     );
                     let key = table.delete_file_key(file);
                     ensure!(
-                        file.inline.is_some() || !table.retired.contains(&key),
+                        file.inline.is_some() || !table.retired.contains_key(&key),
                         GuardSnafu {
                             action: name,
                             table_id: a.table_id.clone(),
@@ -1147,7 +1952,7 @@ impl DatasetState {
             }
             Kind::RemoveDeleteFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table.delete_files.retain(|id, dv| {
                     let chosen =
                         selects(kind, &a.ids, id) && a.seq_le.is_none_or(|seq_le| dv.seq <= seq_le);
@@ -1250,7 +2055,7 @@ impl DatasetState {
             }
             Kind::RemoveInlinedData(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table
                     .inlined_data
                     .retain(|id, _| !selects(kind, &a.ids, id));
@@ -1281,7 +2086,7 @@ impl DatasetState {
             }
             Kind::SetInlinedDeletesPublished(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 let chosen: Vec<String> = table
                     .inlined_deletes
                     .keys()
@@ -1296,7 +2101,7 @@ impl DatasetState {
             }
             Kind::RemoveInlinedDeletes(a) => {
                 let table = self.table(name, &a.table_id)?;
-                let kind = select(a.select);
+                let kind = known_select(name, &a.table_id, a.select)?;
                 table
                     .inlined_deletes
                     .retain(|id, _| !selects(kind, &a.ids, id));
@@ -1367,17 +2172,19 @@ impl DatasetState {
             Kind::RetireFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
                 let live = table.live_keys();
-                for key in &a.keys {
+                for file in &a.files {
                     ensure!(
-                        !live.contains(key),
+                        !live.contains(&file.key),
                         GuardSnafu {
                             action: name,
                             table_id: a.table_id.clone(),
-                            guard: format!("file {key} is not live"),
+                            guard: format!("file {} is not live", file.key),
                         }
                     );
                 }
-                table.retired.extend(a.keys.iter().cloned());
+                for file in &a.files {
+                    table.retired.insert(file.key.clone(), file.size);
+                }
             }
             Kind::ForgetRetired(a) => {
                 let table = self.table(name, &a.table_id)?;
@@ -1400,7 +2207,12 @@ impl DatasetState {
                     table
                         .files
                         .retain(|(snapshot, path), _| !gone(snapshot, path));
-                    table.forget_in_deltas(&forgotten);
+                    table.forget_naming(&forgotten);
+                    for key in forgotten {
+                        if table.files.first_snapshot_with(key).is_none() {
+                            table.unsketched.remove(key);
+                        }
+                    }
                 }
             }
             Kind::SetSnapshotDelta(a) => {
@@ -1431,7 +2243,7 @@ impl DatasetState {
             Kind::ForgetSnapshots(a) => {
                 let table = self.table(name, &a.table_id)?;
                 ensure!(
-                    select(a.select) == Select::Listed,
+                    known_select(name, &a.table_id, a.select)? == Select::Listed,
                     GuardSnafu {
                         action: name,
                         table_id: a.table_id.clone(),
@@ -1614,6 +2426,47 @@ impl<'a> SketchChanges<'a> {
             for key in sketched {
                 table.unsketched.remove(*key);
             }
+        }
+    }
+
+    /// [`Self::apply`] for a record that changed the live set as `keys` says,
+    /// by `ReplaceFiles` alone: only a key it added to the unsketched files or
+    /// whose entry it took away is checked for having none, as `before` is the
+    /// set it started from. A key without an entry before the record stays
+    /// until a record [`Self::apply`] settles.
+    fn apply_replaced(
+        &self,
+        table_id: &str,
+        table: &mut TableState,
+        before: &SharedSet<String>,
+        keys: &ReplacedKeys,
+    ) {
+        if keys.left.iter().any(|key| table.unsketched.contains(key)) {
+            // One that is no data file's goes again below.
+            for key in &keys.entered {
+                table.unsketched.insert(key.clone());
+            }
+        }
+        for key in &keys.left {
+            table.unsketched.remove(key);
+        }
+        self.apply_sketched(table_id, table);
+        let added = before
+            .diff(&table.unsketched)
+            .filter_map(|item| match item {
+                imbl::ordset::DiffItem::Add(key) => Some(key.as_str()),
+                imbl::ordset::DiffItem::Remove(_) => None,
+            });
+        let absent: Vec<String> = keys
+            .removed
+            .iter()
+            .map(AsRef::as_ref)
+            .chain(added)
+            .filter(|key| table.files.first_snapshot_with(key).is_none())
+            .map(str::to_string)
+            .collect();
+        for key in absent {
+            table.unsketched.remove(&key);
         }
     }
 
@@ -1867,7 +2720,7 @@ mod tests {
     fn retired<'a>(state: &'a DatasetState, table_id: &str) -> Vec<&'a str> {
         state.tables[table_id]
             .retired
-            .iter()
+            .keys()
             .map(String::as_str)
             .collect()
     }
@@ -1978,6 +2831,7 @@ mod tests {
             files: vec![DvEntry {
                 id: id.into(),
                 path: format!("data/{snapshot}/deletions/{id}.arrow"),
+                format: DELETION_OBJECT_FORMAT.into(),
                 seq: 1,
                 ..DvEntry::default()
             }],
@@ -2002,6 +2856,10 @@ mod tests {
 
     fn refused_as(outcome: &Result<()>, expected: &str) -> bool {
         matches!(outcome, Err(ApplyError::Guard { guard, .. }) if guard == expected)
+    }
+
+    fn lost_as(outcome: &Result<()>, expected: &str) -> bool {
+        matches!(outcome, Err(ApplyError::Lost { guard, .. }) if guard == expected)
     }
 
     /// An inline row keeps the encoding its entry records, as a number: an
@@ -2233,6 +3091,22 @@ mod tests {
                 "blobs/stats1"
             ]
         );
+        // Each keeps the length its reference recorded: the bytes it named.
+        let sizes: Vec<(&str, u64)> = state.tables["t"]
+            .retired
+            .iter()
+            .map(|(key, size)| (key.as_str(), *size))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                ("blobs/bloom1", 6),
+                ("blobs/cstats1", 7),
+                ("blobs/pk1", 3),
+                ("blobs/schema1", 7),
+                ("blobs/stats1", 6)
+            ]
+        );
 
         // Clearing the statistics and the PK index retires what they held.
         state
@@ -2267,6 +3141,248 @@ mod tests {
             refused.to_string().contains("blobs/stats1"),
             "unexpected error: {refused}"
         );
+    }
+
+    /// A statistics record that drops a blob whose key also names a live data
+    /// file retires it at the size that file had before the record, even when
+    /// the record also rewrites the file's entry.
+    #[test]
+    fn a_blob_key_naming_a_data_file_retires_at_the_files_size_before_the_record() {
+        let file = |size: i64, upsert: bool| {
+            Action::new(Kind::AddFiles(AddFiles {
+                table_id: "t".into(),
+                snapshot_id: "s".into(),
+                files: vec![FileEntry {
+                    path: "blobs/k".into(),
+                    rows: 1,
+                    size,
+                    ..FileEntry::default()
+                }],
+                upsert,
+            }))
+        };
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![
+                    file(100, false),
+                    Action::new(Kind::SetTableStats(crate::proto::SetTableStats {
+                        table_id: "t".into(),
+                        blob: Some(ObjRef::named(&[7_u8; 300], "blobs/k".to_string())),
+                        num_rows: 1,
+                        ndv: None,
+                        exact: false,
+                        sketched: Vec::new(),
+                    })),
+                ],
+            })
+            .expect("seed");
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![
+                    Action::new(Kind::ClearTableStats(TableRef {
+                        table_id: "t".into(),
+                    })),
+                    file(200, true),
+                ],
+            })
+            .expect("clear the statistics and rewrite the file");
+        assert_eq!(state.tables["t"].retired.get("blobs/k"), Some(&100));
+    }
+
+    #[test]
+    fn keys_retired_from_several_live_snapshots_keep_each_ones_size() {
+        let sized = |snapshot: &str, files: &[(String, i64)]| {
+            Action::new(Kind::AddFiles(AddFiles {
+                table_id: "t".into(),
+                snapshot_id: snapshot.into(),
+                files: files
+                    .iter()
+                    .map(|(path, size)| FileEntry {
+                        path: path.clone(),
+                        rows: 1,
+                        size: *size,
+                        ..FileEntry::default()
+                    })
+                    .collect(),
+                upsert: false,
+            }))
+        };
+        let record = |actions: Vec<Action>| Record {
+            committed_unix_ms: 0,
+            actions,
+        };
+        // With 40 files that stay live, two retired keys are looked up; with
+        // none, they are found in a pass over each snapshot's files.
+        for fillers in [40_usize, 0] {
+            let filler: Vec<(String, i64)> =
+                (0..fillers).map(|n| (format!("f{n:03}"), 7)).collect();
+            let mut state = DatasetState::default();
+            state.apply(&one(create_at("t"))).expect("create");
+            state
+                .apply(&record(vec![
+                    sized("g", &[[("x".to_string(), 10)].as_slice(), &filler].concat()),
+                    set_group("t", "g"),
+                    sized("s", &[("y".to_string(), 20)]),
+                    set_current("t", "s"),
+                ]))
+                .expect("seed");
+            let files = state.tables["t"].files.len();
+            assert_eq!(
+                2 * LOOKUPS_PER_PASS < files,
+                fillers > 0,
+                "precondition: {files} files choose the intended path"
+            );
+            // `x` leaves with the protected snapshot and `y` with the current
+            // one; `y` is not in the first live snapshot walked.
+            state
+                .apply(&record(vec![
+                    sized("s3", &[filler.as_slice(), &[("z".to_string(), 1)]].concat()),
+                    set_current("t", "s3"),
+                    remove_groups("t", &["g"]),
+                ]))
+                .expect("retire x and y");
+            let retired: Vec<(&str, u64)> = state.tables["t"]
+                .retired
+                .iter()
+                .map(|(key, size)| (key.as_str(), *size))
+                .collect();
+            assert_eq!(retired, [("x", 10), ("y", 20)], "with {fillers} fillers");
+        }
+    }
+
+    /// Each key is retired at the size its data file entry, deletion vector or
+    /// blob reference recorded, and keeps it once every entry that named it is
+    /// gone, through a checkpoint too: the sweep counts that size when it
+    /// deletes the object. The expected sizes are the ones written below.
+    #[test]
+    fn a_retired_key_keeps_the_size_it_was_retired_at() {
+        let sized = |snapshot: &str, files: &[(&str, i64)]| {
+            Action::new(Kind::AddFiles(AddFiles {
+                table_id: "t".into(),
+                snapshot_id: snapshot.into(),
+                files: files
+                    .iter()
+                    .map(|(path, size)| FileEntry {
+                        path: (*path).into(),
+                        rows: 1,
+                        size: *size,
+                        ..FileEntry::default()
+                    })
+                    .collect(),
+                upsert: false,
+            }))
+        };
+        let table_stats = |name: &str| {
+            Action::new(Kind::SetTableStats(crate::proto::SetTableStats {
+                table_id: "t".into(),
+                blob: Some(ObjRef::named(&[7_u8; 300], format!("blobs/{name}"))),
+                num_rows: 1,
+                ndv: None,
+                exact: false,
+                sketched: Vec::new(),
+            }))
+        };
+        let record = |actions: Vec<Action>| Record {
+            committed_unix_ms: 0,
+            actions,
+        };
+        let retired_sizes = |state: &DatasetState| -> Vec<(String, u64)> {
+            state.tables["t"]
+                .retired
+                .iter()
+                .map(|(key, size)| (key.clone(), *size))
+                .collect()
+        };
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state
+            .apply(&record(vec![
+                sized("s", &[("a", 1_000), ("b", 70_000_000_000)]),
+                table_stats("first"),
+                Action::new(Kind::AddDeleteFiles(crate::proto::AddDeleteFiles {
+                    table_id: "t".into(),
+                    files: vec![DvEntry {
+                        id: "d1".into(),
+                        path: "data/s/deletions/d1.arrow".into(),
+                        format: DELETION_OBJECT_FORMAT.into(),
+                        seq: 1,
+                        size: 42,
+                        ..DvEntry::default()
+                    }],
+                })),
+            ]))
+            .expect("seed");
+        // `a` leaves with the old current snapshot, the deletion vector is
+        // removed and the statistics blob replaced; `b` stays live.
+        state
+            .apply(&record(vec![
+                sized("s2", &[("b", 70_000_000_000), ("c", 5)]),
+                set_current("t", "s2"),
+                remove_dvs("t", &["d1"]),
+                table_stats("second"),
+            ]))
+            .expect("replace");
+        assert_eq!(
+            retired_sizes(&state),
+            [
+                ("a".to_string(), 1_000),
+                ("blobs/first".to_string(), 300),
+                ("s/deletions/d1.arrow".to_string(), 42),
+            ]
+        );
+        state
+            .apply(&record(vec![
+                sized("s3", &[("c", 5)]),
+                set_current("t", "s3"),
+            ]))
+            .expect("retire b");
+        // Forgetting every replaced snapshot takes every entry naming a or b.
+        let replaced: Vec<String> = state.tables["t"]
+            .replaced
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            !replaced.is_empty(),
+            "precondition: replaced snapshots are kept"
+        );
+        state
+            .apply(&one(Action::new(Kind::ForgetSnapshots(
+                crate::proto::RemoveBySnapshot {
+                    table_id: "t".into(),
+                    select: crate::proto::Select::Listed as i32,
+                    snapshot_ids: replaced,
+                },
+            ))))
+            .expect("forget the replaced snapshots");
+        assert!(
+            state.tables["t"].replaced.is_empty()
+                && state.tables["t"]
+                    .files
+                    .keys()
+                    .all(|(_, path)| !matches!(path.as_ref(), "a" | "b")),
+            "precondition: no entry names a or b"
+        );
+        let expected = [
+            ("a".to_string(), 1_000),
+            ("b".to_string(), 70_000_000_000),
+            ("blobs/first".to_string(), 300),
+            ("s/deletions/d1.arrow".to_string(), 42),
+        ];
+        assert_eq!(retired_sizes(&state), expected);
+        let checkpoint = prost::Message::encode_to_vec(&crate::checkpoint::state_as_record(
+            &state.tables["t"],
+            "t",
+        ));
+        let mut rebuilt = DatasetState::default();
+        rebuilt
+            .apply(&<Record as prost::Message>::decode(checkpoint.as_slice()).expect("decodes"))
+            .expect("the checkpoint applies");
+        assert_eq!(retired_sizes(&rebuilt), expected, "through a checkpoint");
     }
 
     #[test]
@@ -2345,9 +3461,12 @@ mod tests {
 
         // A live file cannot be stated retired.
         let refused = state.apply(&one(Action::new(Kind::RetireFiles(
-            crate::proto::FileKeys {
+            crate::proto::RetiredFiles {
                 table_id: "t".into(),
-                keys: vec!["w".into()],
+                files: vec![crate::proto::RetiredFile {
+                    key: "w".into(),
+                    size: 1,
+                }],
             },
         ))));
         assert!(refused_as(&refused, "file w is not live"), "{refused:?}");
@@ -2578,6 +3697,33 @@ mod tests {
         assert_eq!(retired(&state, "t"), ["b.vortex"]);
     }
 
+    /// The writer checks a `Prepare` on the tables it reserves as `prepare`
+    /// does, so it accepts what every reader accepts: here a table whose
+    /// history a build could not convert, where the retired-file guard does
+    /// not apply.
+    #[test]
+    fn the_writer_accepts_a_prepare_on_an_unconverted_table_as_readers_do() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state.apply(&one(files("t", "s", &["a"]))).expect("append");
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![files("t", "s2", &["b"]), set_current("t", "s2")],
+            })
+            .expect("replace s");
+        state
+            .apply(&one(Action::new(Kind::Unconverted(Unconverted {
+                table_id: "t".into(),
+                method: "m".into(),
+            }))))
+            .expect("unconverted");
+        let record = || vec![prepare("x", &["t"], vec![files("t", "s2", &["a"])])];
+        let read = state.applied(&mut record(), false).map(|_| ());
+        let written = state.applied_written(&mut record(), false).map(|_| ());
+        assert_eq!((read, written), (Ok(()), Ok(())));
+    }
+
     /// No record makes a retired file live again: not moving the current
     /// snapshot back to the one that held it, not protecting that snapshot, not
     /// adding the file to a live snapshot, and not adding a removed deletion
@@ -2650,6 +3796,7 @@ mod tests {
             vec![DvEntry {
                 id: id.into(),
                 path: format!("inline:{id}"),
+                format: INLINE_DELETION_FORMAT.into(),
                 seq: 1,
                 count: 1,
                 inline: Some(InlineDeletes {
@@ -2747,12 +3894,12 @@ mod tests {
         assert_eq!(retired(&state, "t"), [] as [&str; 0]);
     }
 
-    /// `ForgetRetired` removes exactly its keys from the retired set, with the
-    /// entries that name them; another retired file keeps its entry in the
-    /// replaced snapshot's delta, and a live file keeps its row, even one whose
+    /// `ForgetRetired` removes exactly its keys from the retired set, and
+    /// forgets the replaced snapshot that names one of them, whose other
+    /// retired file stays retired; a live file keeps its row, even one whose
     /// key a forget lists.
     #[test]
-    fn forget_drops_rows_of_its_keys_only() {
+    fn forget_removes_its_keys_and_the_snapshots_naming_them() {
         let mut state = DatasetState::default();
         state.apply(&one(create_at("t"))).expect("create");
         state
@@ -2780,15 +3927,10 @@ mod tests {
             .map(|(snapshot, path)| (snapshot.as_ref(), path.as_ref()))
             .collect();
         assert_eq!(entries, [("s2", "c")]);
-        let replaced: Vec<&str> = table.replaced.keys().map(AsRef::as_ref).collect();
-        assert_eq!(replaced, ["s"]);
-        let kept: Vec<String> = table
-            .snapshot_manifest("s")
-            .expect("the replaced snapshot resolves")
-            .into_keys()
-            .map(|path| path.to_string())
-            .collect();
-        assert_eq!(kept, ["b"]);
+        // `s` named `a`: kept, it would resolve to `b` alone, a manifest it
+        // never had.
+        assert!(table.replaced.is_empty());
+        assert_eq!(table.snapshot_manifest("s"), None);
 
         // A checkpoint carries the retired set, and the forget after it too.
         let mut rebuilt = DatasetState::default();
@@ -3100,5 +4242,798 @@ mod tests {
             refused > 5_000 && accepted > 5_000,
             "refused {refused}, accepted {accepted}"
         );
+    }
+
+    fn replace(snapshot: &str, inputs: &[&str], outputs: &[&str], applied: &[&str]) -> Action {
+        Action::new(Kind::ReplaceFiles(ReplaceFiles {
+            table_id: "t".into(),
+            snapshot_id: snapshot.into(),
+            inputs: inputs.iter().map(ToString::to_string).collect(),
+            outputs: outputs
+                .iter()
+                .map(|path| FileEntry {
+                    path: (*path).into(),
+                    rows: 2,
+                    ..FileEntry::default()
+                })
+                .collect(),
+            applied_deletes: applied.iter().map(ToString::to_string).collect(),
+        }))
+    }
+
+    /// A position delete of data file `source`, named by a store location as
+    /// the engine names it.
+    fn position_dv(id: &str, source: &str) -> Action {
+        Action::new(Kind::AddDeleteFiles(crate::proto::AddDeleteFiles {
+            table_id: "t".into(),
+            files: vec![DvEntry {
+                id: id.into(),
+                path: format!("data/deletions/{id}.arrow"),
+                format: DELETION_OBJECT_FORMAT.into(),
+                source: Some(format!("store/data/{source}")),
+                seq: 1,
+                ..DvEntry::default()
+            }],
+        }))
+    }
+
+    fn manifest(state: &DatasetState, snapshot: &str) -> Vec<String> {
+        state.tables["t"]
+            .snapshot_manifest(snapshot)
+            .expect("resolves")
+            .keys()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// A table whose current snapshot `s` holds `a`, `b` and `c`, with a
+    /// position delete on `a`.
+    fn replace_fixture() -> DatasetState {
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state
+            .apply(&one(files("t", "s", &["a", "b", "c"])))
+            .expect("files");
+        state.apply(&one(position_dv("d1", "a"))).expect("dv");
+        state
+    }
+
+    /// The inputs leave the current snapshot and retire with the deletion
+    /// vector the outputs apply; the snapshot id stays, and so does every
+    /// other file, including one added after the compaction read its inputs.
+    #[test]
+    fn a_replace_swaps_its_inputs_for_its_outputs_in_the_current_snapshot() {
+        let mut state = replace_fixture();
+        state
+            .apply(&one(files("t", "s", &["late"])))
+            .expect("an append after the capture");
+        state
+            .apply(&one(replace("s", &["a", "b"], &["m"], &["d1"])))
+            .expect("replace");
+        assert_eq!(state.tables["t"].current_snapshot_id, "s");
+        assert_eq!(manifest(&state, "s"), ["c", "late", "m"]);
+        assert_eq!(retired(&state, "t"), ["a", "b", "deletions/d1.arrow"]);
+        assert!(state.tables["t"].delete_files.is_empty());
+        let mut rebuilt = DatasetState::default();
+        rebuilt
+            .apply(&crate::checkpoint::state_as_root(&state))
+            .expect("root");
+        assert_eq!(rebuilt, state, "a checkpoint holds the replaced state");
+    }
+
+    /// Each guard refuses the whole record and leaves the state as it was.
+    #[test]
+    fn a_replace_is_refused_unless_every_guard_holds() {
+        // (case, records before, the replace, guard, lost a race)
+        let cases: [(&str, Vec<Action>, Action, &str, bool); 9] = [
+            (
+                "stale snapshot",
+                vec![files("t", "s2", &["x"]), set_current("t", "s2")],
+                replace("s", &["a", "b"], &["m"], &["d1"]),
+                "snapshot s is no longer current: s2 is",
+                true,
+            ),
+            (
+                "input already replaced",
+                vec![replace("s", &["a", "b"], &["m"], &["d1"])],
+                replace("s", &["b", "c"], &["n"], &[]),
+                "input b is no longer a file of snapshot s",
+                true,
+            ),
+            (
+                "delete added after the capture",
+                vec![position_dv("d2", "b")],
+                replace("s", &["a", "b"], &["m"], &["d1"]),
+                "deletion vector d2 was added to an input after the compaction read it",
+                true,
+            ),
+            (
+                "applied delete replaced",
+                vec![remove_dvs("t", &["d1"]), position_dv("d3", "a")],
+                replace("s", &["a", "b"], &["m"], &["d1"]),
+                "deletion vector d3 was added to an input after the compaction read it",
+                true,
+            ),
+            (
+                "applied delete is not on an input",
+                vec![],
+                replace("s", &["b", "c"], &["m"], &["d1"]),
+                "applied deletion vector d1 is no longer on an input",
+                true,
+            ),
+            (
+                "a protected snapshot names an input",
+                vec![files("t", "p", &["a"]), set_group("t", "p")],
+                replace("s", &["a", "b"], &["m"], &["d1"]),
+                "protected snapshot p now names input a",
+                true,
+            ),
+            (
+                "output is an input",
+                vec![],
+                replace("s", &["a", "b"], &["a"], &["d1"]),
+                "output a is not an input",
+                false,
+            ),
+            (
+                "output already live",
+                vec![],
+                replace("s", &["a", "b"], &["c"], &["d1"]),
+                "file c of snapshot s is new",
+                false,
+            ),
+            (
+                "no input",
+                vec![],
+                replace("s", &[], &["m"], &[]),
+                "the replace names an input",
+                false,
+            ),
+        ];
+        for (case, before, action, guard, lost) in cases {
+            let mut state = replace_fixture();
+            if !before.is_empty() {
+                state
+                    .apply(&Record {
+                        committed_unix_ms: 0,
+                        actions: before,
+                    })
+                    .expect(case);
+            }
+            let unchanged = state.clone();
+            let outcome = state.apply(&one(action));
+            let refused = if lost {
+                lost_as(&outcome, guard)
+            } else {
+                refused_as(&outcome, guard)
+            };
+            assert!(refused, "{case}: {outcome:?}");
+            assert_eq!(state, unchanged, "{case}: a refused record changes nothing");
+        }
+    }
+
+    /// An output the table once held and retired does not come back.
+    #[test]
+    fn a_replace_does_not_make_a_retired_file_live_again() {
+        let mut state = replace_fixture();
+        state
+            .apply(&one(replace("s", &["a", "b"], &["m"], &["d1"])))
+            .expect("first");
+        let outcome = state.apply(&one(replace("s", &["c", "m"], &["a"], &[])));
+        assert!(
+            refused_as(&outcome, "retired file a is not made live again"),
+            "{outcome:?}"
+        );
+    }
+
+    fn written(state: &DatasetState, action: Action) -> Result<DatasetState> {
+        state.applied_written(&mut [action], false)
+    }
+
+    /// A position delete this writer builds names a live data file: one of a
+    /// compaction's inputs, retired since the delete was planned, is refused
+    /// as lost, in an object or inline. Readers replay it either way.
+    #[test]
+    fn a_new_delete_on_a_file_a_replace_retired_is_lost() {
+        let mut state = replace_fixture();
+        written(&state, position_dv("d2", "b")).expect("b is live");
+        state
+            .apply(&one(replace("s", &["a", "b"], &["m"], &["d1"])))
+            .expect("replace");
+        let in_object = written(&state, position_dv("d2", "b"));
+        assert!(
+            matches!(&in_object, Err(ApplyError::Lost { guard, .. })
+                if guard == "the data file b that deletion vector data/deletions/d2.arrow deletes from is no longer live: a compaction replaced it"),
+            "{in_object:?}"
+        );
+        let mut inline = position_dv("d3", "b");
+        if let Some(Kind::AddDeleteFiles(added)) = inline.kind.take() {
+            let mut added = added;
+            added.files[0].format = INLINE_DELETION_FORMAT.into();
+            added.files[0].inline = Some(crate::proto::InlineDeletes {
+                encoding: InlineDeletesEncoding::SortedPositions as i32,
+                payload: Vec::new(),
+            });
+            inline.kind = Some(Kind::AddInlineDeleteFiles(added));
+        }
+        let inline = written(&state, inline);
+        assert!(
+            matches!(
+                &inline,
+                Err(ApplyError::Lost {
+                    action: "AddInlineDeleteFiles",
+                    ..
+                })
+            ),
+            "{inline:?}"
+        );
+        written(&state, position_dv("d4", "m")).expect("the output is live");
+        // Replay does not check it.
+        let mut replayed = state.clone();
+        replayed
+            .apply(&one(position_dv("d2", "b")))
+            .expect("a committed record replays");
+    }
+
+    /// A name of one small pool that data files, deletion vectors and blobs
+    /// share, so one name is often held in several places.
+    fn pool_name(rng: &mut Lcg) -> String {
+        format!("f{}", rng.below(14))
+    }
+
+    fn pool_file(rng: &mut Lcg) -> FileEntry {
+        FileEntry {
+            path: pool_name(rng),
+            rows: 1,
+            size: i64::try_from(1 + rng.below(1_000)).unwrap_or_default(),
+            sketch_pending: rng.below(2) == 0,
+            ..FileEntry::default()
+        }
+    }
+
+    fn pool_blob(rng: &mut Lcg) -> ObjRef {
+        let bytes = vec![0; usize::try_from(rng.below(50)).unwrap_or_default()];
+        match rng.below(4) {
+            0 => ObjRef::of(&bytes),
+            _ => ObjRef::named(&bytes, pool_name(rng)),
+        }
+    }
+
+    /// A change to table `t`, whose snapshots are `s`, `p`, `q` and `n`.
+    fn table_change(rng: &mut Lcg) -> Action {
+        let table_id = String::from("t");
+        let snapshot_id = String::from(match rng.below(5) {
+            0 | 1 => "s",
+            2 => "p",
+            3 => "q",
+            _ => "n",
+        });
+        let listed = Select::Listed as i32;
+        Action::new(match rng.below(26) {
+            17 | 18 => Kind::SetCurrentSnapshot(crate::proto::SetCurrentSnapshot {
+                table_id,
+                snapshot_id,
+                ..Default::default()
+            }),
+            19 => Kind::RemoveFiles(crate::proto::RemoveBySnapshot {
+                table_id,
+                select: listed,
+                snapshot_ids: vec![snapshot_id],
+            }),
+            20 => Kind::MarkUnsketched(crate::proto::FileKeys {
+                table_id,
+                keys: vec![pool_name(rng)],
+            }),
+            21 => Kind::AddInlineDeleteFiles(crate::proto::AddDeleteFiles {
+                table_id,
+                files: vec![DvEntry {
+                    id: format!("d{}", rng.below(6)),
+                    path: format!("inline:{}", pool_name(rng)),
+                    format: INLINE_DELETION_FORMAT.into(),
+                    source: Some(format!("store/data/{}", pool_name(rng))),
+                    seq: 1,
+                    inline: Some(InlineDeletes {
+                        encoding: InlineDeletesEncoding::SortedPositions as i32,
+                        payload: vec![1],
+                    }),
+                    ..DvEntry::default()
+                }],
+            }),
+            22 => Kind::RemoveDeleteFiles(crate::proto::RemoveDeleteFiles {
+                table_id,
+                select: Select::All as i32,
+                ..Default::default()
+            }),
+            23 => Kind::SetSchema(crate::proto::SetSchema {
+                table_id,
+                schema: Some(pool_blob(rng)),
+            }),
+            24 => Kind::SetPkIndex(crate::proto::SetPkIndex {
+                table_id,
+                snapshot_id,
+                index: Some(pool_blob(rng)),
+            }),
+            25 => match rng.below(4) {
+                0 => Kind::ClearPkIndex(TableRef { table_id }),
+                1 => Kind::ClearColdFiles(TableRef { table_id }),
+                2 => Kind::ClearColdStats(TableRef { table_id }),
+                _ => Kind::ForgetSnapshots(crate::proto::RemoveBySnapshot {
+                    table_id,
+                    select: listed,
+                    snapshot_ids: vec![snapshot_id],
+                }),
+            },
+            0..=4 => Kind::AddFiles(AddFiles {
+                table_id,
+                snapshot_id,
+                files: (0..=rng.below(3)).map(|_| pool_file(rng)).collect(),
+                upsert: rng.below(3) == 0,
+            }),
+            5 => Kind::SetGroup(crate::proto::SetGroup {
+                table_id,
+                snapshot_id,
+                seq: 1,
+            }),
+            6 => Kind::RemoveGroups(crate::proto::RemoveGroups {
+                table_id,
+                select: listed,
+                snapshot_ids: vec![snapshot_id],
+                require_present: false,
+            }),
+            7 | 8 => {
+                let id = rng.below(6);
+                Kind::AddDeleteFiles(crate::proto::AddDeleteFiles {
+                    table_id,
+                    files: vec![DvEntry {
+                        id: format!("d{id}"),
+                        path: format!("data/{}", pool_name(rng)),
+                        format: DELETION_OBJECT_FORMAT.into(),
+                        source: Some(format!("store/data/{}", pool_name(rng))),
+                        size: i64::try_from(rng.below(100)).unwrap_or_default(),
+                        seq: 1,
+                        ..DvEntry::default()
+                    }],
+                })
+            }
+            9 => Kind::RemoveDeleteFiles(crate::proto::RemoveDeleteFiles {
+                table_id,
+                select: listed,
+                ids: vec![format!("d{}", rng.below(6))],
+                seq_le: None,
+            }),
+            10 | 11 => Kind::SetTableStats(crate::proto::SetTableStats {
+                table_id,
+                blob: Some(pool_blob(rng)),
+                num_rows: 1,
+                ndv: (rng.below(2) == 0).then(|| pool_blob(rng)),
+                exact: false,
+                sketched: (0..rng.below(3)).map(|_| pool_name(rng)).collect(),
+            }),
+            12 => Kind::ClearTableStats(TableRef { table_id }),
+            13 => Kind::AddColdFiles(crate::proto::AddColdFiles {
+                table_id,
+                files: vec![ColdEntry {
+                    url: format!("c{}", rng.below(2)),
+                    stats: Some(pool_blob(rng)),
+                    ..ColdEntry::default()
+                }],
+            }),
+            14 => Kind::RetireFiles(crate::proto::RetiredFiles {
+                table_id,
+                files: vec![crate::proto::RetiredFile {
+                    key: pool_name(rng),
+                    size: 7,
+                }],
+            }),
+            _ => Kind::ForgetRetired(crate::proto::FileKeys {
+                table_id,
+                keys: (0..4).map(|_| pool_name(rng)).collect(),
+            }),
+        })
+    }
+
+    /// A replace of some of the files `t`'s current snapshot holds in `state`,
+    /// which mostly applies the deletion vectors on them.
+    fn table_replace(rng: &mut Lcg, state: &DatasetState) -> Action {
+        let table = &state.tables["t"];
+        let mut held: Vec<String> = table
+            .files
+            .keys()
+            .filter(|(snapshot, _)| **snapshot == *table.current_snapshot_id)
+            .map(|(_, path)| path.to_string())
+            .collect();
+        let mut inputs = Vec::new();
+        for _ in 0..=rng.below(3) {
+            if !held.is_empty() {
+                let at = usize::try_from(rng.below(held.len() as u64)).unwrap_or_default();
+                inputs.push(held.swap_remove(at));
+            }
+        }
+        if rng.below(12) == 0 {
+            inputs.push(pool_name(rng));
+        }
+        let applied_deletes = table
+            .delete_files
+            .values()
+            .filter(|dv| {
+                let source = dv.source.as_deref().map(file_name);
+                source.is_some_and(|source| inputs.iter().any(|input| input == source))
+            })
+            .map(|dv| dv.id.clone())
+            .filter(|_| rng.below(20) != 0)
+            .collect();
+        Action::new(Kind::ReplaceFiles(ReplaceFiles {
+            table_id: "t".into(),
+            snapshot_id: table.current_snapshot_id.clone(),
+            inputs,
+            outputs: (0..rng.below(3)).map(|_| pool_file(rng)).collect(),
+            applied_deletes,
+        }))
+    }
+
+    /// Whether a key of `t` is both live and retired. Only a statistics record
+    /// leaves one: it retires the blob it replaces without looking for a file
+    /// of the same name, which no real blob, stored under `blobs/`, has.
+    fn a_live_key_is_retired(state: &DatasetState) -> bool {
+        let table = &state.tables["t"];
+        table
+            .live_keys()
+            .iter()
+            .any(|key| table.retired.contains_key(key))
+    }
+
+    /// The keys `t` counts as unsketched and no file entry names.
+    fn unsketched_without_a_file(state: &DatasetState) -> BTreeSet<String> {
+        let table = &state.tables["t"];
+        table
+            .unsketched
+            .iter()
+            .filter(|key| !table.files.keys().any(|(_, path)| **path == ***key))
+            .cloned()
+            .collect()
+    }
+
+    /// A record with a replace leaves the state, or the error, that comparing
+    /// every live key before it and after it leaves. The comparison is the
+    /// same record with a removal of no protected snapshot, which changes
+    /// nothing and settles the record that way. One difference is allowed: an
+    /// unsketched key without a file before the record can stay.
+    #[test]
+    fn a_replace_settles_its_table_as_comparing_every_live_key_does() {
+        let mut met: BTreeMap<&str, usize> = BTreeMap::new();
+        for seed in 0..400_u64 {
+            let mut rng = Lcg(seed);
+            let mut state = DatasetState::default();
+            for action in [create_at("t"), create_at("u"), files("u", "s", &["f1"])] {
+                state.apply(&one(action)).expect("create");
+            }
+            for step in 0..120 {
+                if rng.below(3) != 0 {
+                    let mut next = state.clone();
+                    if next.apply(&one(table_change(&mut rng))).is_ok()
+                        && !a_live_key_is_retired(&next)
+                    {
+                        state = next;
+                    }
+                    continue;
+                }
+                let mut actions: Vec<Action> =
+                    (0..rng.below(4)).map(|_| table_change(&mut rng)).collect();
+                let at = usize::try_from(rng.below(actions.len() as u64 + 1)).unwrap_or_default();
+                actions.insert(at, table_replace(&mut rng, &state));
+                let beside = rng.below(30);
+                let unprepared = state.clone();
+                match beside {
+                    0 => actions.extend([
+                        Action::new(Kind::DropTable(TableRef {
+                            table_id: "t".into(),
+                        })),
+                        create_at("t"),
+                        table_change(&mut rng),
+                    ]),
+                    1 => actions.extend([
+                        prepare(
+                            "x",
+                            &["t"],
+                            vec![set_group("t", "p"), set_current("t", "q")],
+                        ),
+                        resolve("x", &["t"], true),
+                    ]),
+                    2 => {
+                        let change = table_change(&mut rng);
+                        if state
+                            .apply(&one(prepare("y", &["t"], vec![change])))
+                            .is_ok()
+                        {
+                            actions.insert(0, resolve("y", &["t"], true));
+                        }
+                    }
+                    3 => actions.extend([
+                        Action::new(Kind::DropTable(TableRef {
+                            table_id: "u".into(),
+                        })),
+                        create_at("u"),
+                        files("u", "s", &["f1"]),
+                    ]),
+                    _ => {}
+                }
+                let record = Record {
+                    committed_unix_ms: 0,
+                    actions,
+                };
+                let mut compared = record.clone();
+                compared.actions.push(Action::new(Kind::RemoveGroups(
+                    crate::proto::RemoveGroups {
+                        table_id: "t".into(),
+                        select: Select::Listed as i32,
+                        snapshot_ids: Vec::new(),
+                        require_present: false,
+                    },
+                )));
+                let before = state.clone();
+                let mut want = state.clone();
+                let expected = want.apply(&compared);
+                let got = state.apply(&record);
+                assert_eq!(got, expected, "seed {seed} step {step}: {record:?}");
+                let mut count = |case: &'static str, now: bool| {
+                    *met.entry(case).or_default() += usize::from(now);
+                };
+                let left_over = unsketched_without_a_file(&state);
+                if got.is_ok() {
+                    assert!(
+                        left_over.is_subset(&unsketched_without_a_file(&before)),
+                        "seed {seed} step {step}: {left_over:?}: {record:?}"
+                    );
+                    if let Some(table) = want.tables.get_mut("t") {
+                        table.unsketched.extend(left_over.iter().cloned());
+                    }
+                }
+                assert_eq!(state, want, "seed {seed} step {step}: {record:?}");
+
+                count("accepted", got.is_ok());
+                count("left over", got.is_ok() && !left_over.is_empty());
+                count(
+                    "made a retired key live",
+                    matches!(&got, Err(ApplyError::Guard { guard, .. })
+                        if guard.ends_with("is not made live again")),
+                );
+                let (was, is) = (&before.tables["t"], &state.tables["t"]);
+                let live = is.live_keys();
+                let replace = record
+                    .actions
+                    .iter()
+                    .find_map(|action| match &action.kind {
+                        Some(Kind::ReplaceFiles(replace)) => Some(replace),
+                        _ => None,
+                    })
+                    .expect("the record has a replace");
+                count("table dropped", got.is_ok() && beside == 0);
+                count(
+                    "transaction prepared and resolved",
+                    got.is_ok() && beside == 1,
+                );
+                count("transaction resolved", got.is_ok() && beside == 2);
+                count("other table dropped", got.is_ok() && beside == 3);
+                count(
+                    "beside kept replaced snapshots",
+                    got.is_ok() && !was.replaced.is_empty(),
+                );
+                count(
+                    "an input is still live",
+                    got.is_ok() && replace.inputs.iter().any(|input| live.contains(input)),
+                );
+                count(
+                    "a key that is no input is retired",
+                    got.is_ok()
+                        && is.retired.keys().any(|key| {
+                            !was.retired.contains_key(key) && !replace.inputs.contains(key)
+                        }),
+                );
+                count(
+                    "a file became unsketched",
+                    got.is_ok()
+                        && is
+                            .unsketched
+                            .iter()
+                            .any(|key| !was.unsketched.contains(key)),
+                );
+                if got.is_err() {
+                    // Else a transaction left prepared refuses all that follows.
+                    state = unprepared;
+                }
+            }
+        }
+        eprintln!("{met:?}");
+        assert!(
+            met.len() == 11 && met.values().all(|times| *times >= 25),
+            "every case occurs often: {met:?}"
+        );
+    }
+
+    /// Table statistics in the blobs `blobs/<blob>` and `blobs/<ndv>`.
+    fn statistics(blob: &str, ndv: &str) -> Action {
+        let named = |name: &str| ObjRef::named(name.as_bytes(), format!("blobs/{name}"));
+        Action::new(Kind::SetTableStats(crate::proto::SetTableStats {
+            table_id: "t".into(),
+            blob: Some(named(blob)),
+            num_rows: 1,
+            ndv: Some(named(ndv)),
+            exact: false,
+            sketched: Vec::new(),
+        }))
+    }
+
+    /// A record with a replace that references retired blobs again is refused
+    /// and names the first of them, by key.
+    #[test]
+    fn a_replace_beside_retired_blobs_names_the_first_of_them() {
+        let mut state = DatasetState::default();
+        for action in [
+            create_at("t"),
+            files("t", "s", &["a", "b"]),
+            statistics("2", "1"),
+            statistics("4", "3"),
+        ] {
+            state.apply(&one(action)).expect("history");
+        }
+        assert_eq!(retired(&state, "t"), ["blobs/1", "blobs/2"]);
+        let refused = state.apply(&Record {
+            committed_unix_ms: 0,
+            actions: vec![replace("s", &["a"], &["m"], &[]), statistics("2", "1")],
+        });
+        assert!(
+            matches!(&refused, Err(ApplyError::Guard { action: "ReplaceFiles", guard, .. })
+                if guard == "retired file blobs/1 is not made live again"),
+            "{refused:?}"
+        );
+    }
+
+    /// A file no snapshot made live is unsketched until it is forgotten, by a
+    /// record of its own or by one that also replaces files.
+    #[test]
+    fn a_forgotten_file_is_not_unsketched() {
+        let mut state = DatasetState::default();
+        for action in [
+            create_at("t"),
+            files("t", "s", &["a", "b", "c"]),
+            new_files("t", "n", &["x"]),
+            Action::new(Kind::RetireFiles(crate::proto::RetiredFiles {
+                table_id: "t".into(),
+                files: vec![crate::proto::RetiredFile {
+                    key: "x".into(),
+                    size: 1,
+                }],
+            })),
+        ] {
+            state.apply(&one(action)).expect("history");
+        }
+        assert_eq!(unsketched(&state, "t"), ["x"]);
+        let mut joined = state.clone();
+        state.apply(&one(forget("t", &["x"]))).expect("forget");
+        assert_eq!(unsketched(&state, "t"), [] as [&str; 0]);
+        let merge = replace("s", &["a", "b"], &["m"], &[]);
+        state.apply(&one(merge.clone())).expect("merge");
+        joined
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![forget("t", &["x"]), merge],
+            })
+            .expect("both in one record");
+        assert_eq!(joined, state);
+    }
+
+    /// A live file stays unsketched when a retired key of its name is forgotten.
+    #[test]
+    fn a_live_file_is_unsketched_after_a_blob_of_its_name_is_forgotten() {
+        let mut state = DatasetState::default();
+        for action in [
+            create_at("t"),
+            statistics("1", "3"),
+            new_files("t", "s", &["blobs/1"]),
+            statistics("2", "3"),
+        ] {
+            state.apply(&one(action)).expect("history");
+        }
+        assert_eq!(retired(&state, "t"), ["blobs/1"]);
+        state
+            .apply(&one(forget("t", &["blobs/1"])))
+            .expect("forget");
+        assert_eq!(retired(&state, "t"), [] as [&str; 0]);
+        assert_eq!(unsketched(&state, "t"), ["blobs/1"]);
+        assert!(state.tables["t"].live_keys().contains("blobs/1"));
+    }
+
+    /// A new file added to a replaced snapshot is live nowhere. Its name stays
+    /// unsketched over a later replace, but not over one in the same record.
+    /// Both leave the same files, and the next record that compares every live
+    /// key the same unsketched ones.
+    #[test]
+    fn a_new_file_of_a_replaced_snapshot_changes_no_file() {
+        let mut state = DatasetState::default();
+        for action in [
+            create_at("t"),
+            files("t", "s", &["a", "b"]),
+            files("t", "s2", &["a", "b"]),
+            set_current("t", "s2"),
+        ] {
+            state.apply(&one(action)).expect("history");
+        }
+        let mut joined = state.clone();
+        let add = new_files("t", "s", &["y"]);
+        let merge = replace("s2", &["a", "b"], &["m"], &[]);
+        state.apply(&one(add.clone())).expect("add");
+        state.apply(&one(merge.clone())).expect("merge");
+        joined
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![add, merge],
+            })
+            .expect("both in one record");
+        assert_eq!(unsketched(&state, "t"), ["y"]);
+        assert_eq!(unsketched(&joined, "t"), [] as [&str; 0]);
+        for state in [&mut state, &mut joined] {
+            assert_eq!(retired(state, "t"), ["a", "b"]);
+            assert_eq!(
+                state.tables["t"].live_keys(),
+                BTreeSet::from(["m".to_string()])
+            );
+            state
+                .apply(&one(set_group("t", "p")))
+                .expect("protect a snapshot");
+            assert_eq!(unsketched(state, "t"), [] as [&str; 0]);
+        }
+        assert_eq!(state.tables["t"].files, joined.tables["t"].files);
+    }
+
+    /// An unsketched key without a file, which a checkpoint can state, stays
+    /// over a replace. It retires, keeps and forgets the same files as a table
+    /// without the key, and the next record that compares every live key drops
+    /// it. So a build that keeps the key and one that dropped it accept the
+    /// same records, and each other's checkpoints.
+    #[test]
+    fn an_unsketched_key_without_a_file_changes_no_file_and_does_not_last() {
+        let mark = Action::new(Kind::MarkUnsketched(crate::proto::FileKeys {
+            table_id: "t".into(),
+            keys: vec!["x".into()],
+        }));
+        let mut without = DatasetState::default();
+        for action in [create_at("t"), files("t", "s", &["a", "b", "c", "d"])] {
+            without.apply(&one(action)).expect("history");
+        }
+        let mut state = without.clone();
+        state.apply(&one(mark)).expect("mark");
+        let mut protected = state.clone();
+        for (record, left) in [
+            (one(replace("s", &["a", "b"], &["m"], &[])), true),
+            (one(forget("t", &["a"])), true),
+            // Its name used again: retired and forgotten like any other.
+            (one(files("t", "s", &["x"])), true),
+            (one(replace("s", &["c", "x"], &["o"], &[])), false),
+            (one(forget("t", &["x", "b"])), false),
+        ] {
+            state.apply(&record).expect("with the key");
+            without.apply(&record).expect("without it");
+            for state in [&state, &without] {
+                let mut read = DatasetState::default();
+                read.apply(&crate::state_as_root(state))
+                    .expect("read its checkpoint");
+                assert_eq!(&read, state, "{record:?}");
+            }
+            let (with, without) = (&state.tables["t"], &without.tables["t"]);
+            assert_eq!(with.unsketched.contains("x"), left, "{record:?}");
+            assert_eq!(with.files, without.files, "{record:?}");
+            assert_eq!(with.retired, without.retired, "{record:?}");
+            assert_eq!(with.live_keys(), without.live_keys(), "{record:?}");
+        }
+        assert_eq!(retired(&state, "t"), ["c"]);
+
+        protected
+            .apply(&one(replace("s", &["a"], &["m"], &[])))
+            .expect("merge");
+        assert_eq!(unsketched(&protected, "t"), ["x"], "a replace leaves it");
+        protected
+            .apply(&one(set_group("t", "p")))
+            .expect("protect a snapshot");
+        assert_eq!(unsketched(&protected, "t"), [] as [&str; 0]);
     }
 }

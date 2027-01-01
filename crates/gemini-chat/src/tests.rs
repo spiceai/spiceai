@@ -890,12 +890,15 @@ fn a_function_call_cut_off_by_the_token_limit_is_left_out() {
 #[test]
 fn chat_completion_errors_keep_their_kind() {
     let api_error = |code: &str| {
-        gemini_error(OpenAIError::ApiError(ApiError {
-            message: "m".to_string(),
-            r#type: None,
-            param: None,
-            code: Some(code.to_string()),
-        }))
+        gemini_error(
+            "gpt",
+            OpenAIError::ApiError(ApiError {
+                message: "m".to_string(),
+                r#type: None,
+                param: None,
+                code: Some(code.to_string()),
+            }),
+        )
     };
     let errors = [
         api_error("invalid_request_error"),
@@ -904,15 +907,22 @@ fn chat_completion_errors_keep_their_kind() {
         api_error("not_found_error"),
         api_error("rate_limit_exceeded"),
         api_error("insufficient_quota"),
+        api_error("service_unavailable"),
         api_error("server_is_on_fire"),
-        gemini_error(OpenAIError::InvalidArgument("bad".to_string())),
-        gemini_error(OpenAIError::StreamError(Box::new(
-            StreamError::EventStream("connection reset".to_string()),
-        ))),
-        gemini_error(OpenAIError::JSONDeserialize(
-            serde_json::from_str::<Value>("{").expect_err("invalid JSON"),
-            "{".to_string(),
-        )),
+        gemini_error("gpt", OpenAIError::InvalidArgument("bad".to_string())),
+        gemini_error(
+            "gpt",
+            OpenAIError::StreamError(Box::new(StreamError::EventStream(
+                "connection reset".to_string(),
+            ))),
+        ),
+        gemini_error(
+            "gpt",
+            OpenAIError::JSONDeserialize(
+                serde_json::from_str::<Value>("{").expect_err("invalid JSON"),
+                "{".to_string(),
+            ),
+        ),
     ];
     assert_eq!(
         errors.map(|error| (error.http_status(), error.status.as_str())),
@@ -923,11 +933,27 @@ fn chat_completion_errors_keep_their_kind() {
             (404, "NOT_FOUND"),
             (429, "RESOURCE_EXHAUSTED"),
             (429, "RESOURCE_EXHAUSTED"),
+            (503, "UNAVAILABLE"),
             (500, "INTERNAL"),
             (400, "INVALID_ARGUMENT"),
             (503, "UNAVAILABLE"),
             (500, "INTERNAL"),
         ]
+    );
+}
+
+#[test]
+fn an_unreadable_answer_is_not_quoted() {
+    let error = gemini_error(
+        "gpt",
+        OpenAIError::JSONDeserialize(
+            serde_json::from_str::<Value>("<html>").expect_err("invalid JSON"),
+            "<html>".to_string(),
+        ),
+    );
+    assert_eq!(
+        error.message,
+        "Failed to run model 'gpt': the model's endpoint sent a response that Spice could not read. Check that the endpoint is running and that Spice can reach it, then try again. See: https://spiceai.org/docs/components/models"
     );
 }
 

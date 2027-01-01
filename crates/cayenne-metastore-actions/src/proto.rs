@@ -25,6 +25,19 @@ limitations under the License.
 //!
 //! Protocol rules from the design: no map fields (sorted repeated entries), no
 //! floating point, and a field whose zero differs from "absent" is `optional`.
+//!
+//! From 2.5.0 on, whatever changes what the rows mean, or has to last, is a new
+//! action kind, [`Select`], encoding or [`DvEntry::format`] value, or head
+//! feature, never only a new field. A build refuses one of those it does not
+//! know (an [`InlineEncoding`] when it reads the rows). It drops an unknown field
+//! of the messages below without an error, and its next checkpoint (inside a
+//! [`Prepare`], the one after its [`Resolve`]) removes the field for good.
+//!
+//! A table's settings are JSON (`vortex_config_json`). A build keeps a setting
+//! that it does not know, but does not follow it, so one that an older build must
+//! not ignore takes a head feature. When it opens the table, it refuses an unknown
+//! value of a setting that it does know. It drops an unknown member inside such a
+//! setting, so a new setting is a member of its own.
 
 /// A reference to an immutable object: its BLAKE3 digest, its length, and its
 /// key under its table's directory, or the object's bytes themselves.
@@ -126,6 +139,37 @@ pub struct FileEntry {
     /// entry; a checkpoint states the unsketched set with `MarkUnsketched`.
     #[prost(bool, tag = "9")]
     pub sketch_pending: bool,
+    /// Writers that get no `ETag` leave the file unchecked, as do earlier builds.
+    #[prost(string, optional, tag = "10")]
+    pub e_tag: Option<String>,
+    /// The order the file's writer wrote its rows in, so compaction keeps it.
+    /// Advisory: a reader never relies on it for the order of a file's rows, so
+    /// a build that does not know the field may skip it. Absent when the writer
+    /// recorded none.
+    #[prost(message, optional, tag = "11")]
+    pub layout: Option<FileLayout>,
+}
+
+/// The order a compaction wrote a data file's rows in.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Message)]
+pub struct FileLayout {
+    /// The columns, in order of precedence for a sort.
+    #[prost(string, repeated, tag = "1")]
+    pub columns: Vec<String>,
+    #[prost(enumeration = "FileOrder", tag = "2")]
+    pub order: i32,
+}
+
+/// How a [`FileLayout`] orders rows by its columns. A reader treats a value it
+/// does not know as no layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum FileOrder {
+    Unspecified = 0,
+    /// Lexicographic by the columns.
+    Sort = 1,
+    /// Along the Hilbert curve over the columns.
+    Hilbert = 2,
 }
 
 /// The values of a data file's partition fields.
@@ -206,6 +250,11 @@ pub struct DictionaryColumn {
     pub max_values: u64,
 }
 
+/// The [`DvEntry::format`] of a deletion vector stored as an object: Arrow IPC.
+pub const DELETION_OBJECT_FORMAT: &str = "arrow_ipc";
+/// The [`DvEntry::format`] of a deletion vector carried in the record.
+pub const INLINE_DELETION_FORMAT: &str = "inline";
+
 /// One deletion vector (`cayenne_delete_file`).
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct DvEntry {
@@ -215,6 +264,8 @@ pub struct DvEntry {
     pub path: String,
     #[prost(bool, tag = "3")]
     pub relative: bool,
+    /// How the vector is stored: [`DELETION_OBJECT_FORMAT`] or, with `inline`,
+    /// [`INLINE_DELETION_FORMAT`]. A build refuses a record with any other value.
     #[prost(string, tag = "4")]
     pub format: String,
     #[prost(int64, tag = "5")]
@@ -414,14 +465,37 @@ pub struct RemoveBySnapshot {
 
 /// Data files and deletion vectors of one table, by key: the path relative to
 /// the table that [`crate::TableState::file_key`] and
-/// [`crate::TableState::delete_file_key`] give. Retired by `RetireFiles`,
-/// forgotten by `ForgetRetired` once deleted.
+/// [`crate::TableState::delete_file_key`] give. Retired by `RetireFiles`
+/// ([`RetiredFiles`]), forgotten by `ForgetRetired` once deleted.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct FileKeys {
     #[prost(string, tag = "1")]
     pub table_id: String,
     #[prost(string, repeated, tag = "2")]
     pub keys: Vec<String>,
+}
+
+/// Objects of one table whose deletion is pending, each with its size.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RetiredFiles {
+    #[prost(string, tag = "1")]
+    pub table_id: String,
+    #[prost(message, repeated, tag = "2")]
+    pub files: Vec<RetiredFile>,
+}
+
+/// A retired object: its key, as [`FileKeys`] gives it, and the bytes it takes
+/// in storage, so the sweep that deletes it can count them after every entry
+/// naming it is gone.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct RetiredFile {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    /// The size the data file's entry, the deletion vector or the blob
+    /// reference recorded, or the store's listing gave for an object no state
+    /// named. 0 when the writer that retired it did not know it.
+    #[prost(uint64, tag = "2")]
+    pub size: u64,
 }
 
 /// A replaced snapshot's manifest, kept as a delta from its successor: the
@@ -496,6 +570,33 @@ pub struct RemoveGroups {
     /// Guard: every listed group must exist.
     #[prost(bool, tag = "4")]
     pub require_present: bool,
+}
+
+/// A compaction committed in place: `inputs` leave the manifest of
+/// `snapshot_id`, the current snapshot, and `outputs` join it, with the
+/// position deletes in `applied_deletes` (the deletion vectors the outputs
+/// already apply) retired with the inputs. No other file's entry changes, so
+/// files added to the snapshot while the compaction ran stay as they are.
+///
+/// Guards: `snapshot_id` is the table's current snapshot; every input is in
+/// its manifest; `applied_deletes` are exactly the deletion vectors whose
+/// source data file is an input, matched by file name; each output is a new
+/// file, as for `AddFiles`, and none is an input. A build that does not know
+/// this action refuses the record rather than miss the files it retires.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ReplaceFiles {
+    #[prost(string, tag = "1")]
+    pub table_id: String,
+    #[prost(string, tag = "2")]
+    pub snapshot_id: String,
+    /// Paths of the files the compaction read, as the manifest names them.
+    #[prost(string, repeated, tag = "3")]
+    pub inputs: Vec<String>,
+    #[prost(message, repeated, tag = "4")]
+    pub outputs: Vec<FileEntry>,
+    /// Ids of the deletion vectors the outputs apply.
+    #[prost(string, repeated, tag = "5")]
+    pub applied_deletes: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -788,7 +889,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46, 47, 48"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 42, 43, 44, 45, 46, 47, 48, 49, 50"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -875,13 +976,16 @@ pub mod action {
         Prepare(super::Prepare),
         #[prost(message, tag = "38")]
         Resolve(super::Resolve),
-        // Tags 39 and 40 held retirement by snapshot in earlier builds; a
-        // record with them decodes with no kind and is refused.
-        /// Files whose deletion is pending. A record that takes a file out of
-        /// the live set retires it without this action; only a checkpoint
-        /// states the retired set with it.
-        #[prost(message, tag = "41")]
-        RetireFiles(super::FileKeys),
+        // Tags 39 and 40 held retirement by snapshot, and tag 41 retirement
+        // without sizes, in builds before 2.5.0; a record with them decodes
+        // with no kind and is refused.
+        /// Objects whose deletion is pending, with their sizes. A record that
+        /// takes a file out of the live set retires it without this action,
+        /// at the size its entry recorded; a checkpoint states the retired set
+        /// with it, and the orphan sweep and lookup-index runs retire objects
+        /// no live key names with it.
+        #[prost(message, tag = "50")]
+        RetireFiles(super::RetiredFiles),
         /// Retired files that are deleted: they leave the retired set, with
         /// every entry and statistics row that names them.
         #[prost(message, tag = "42")]
@@ -915,6 +1019,10 @@ pub mod action {
         /// only a checkpoint states the unsketched set with it.
         #[prost(message, tag = "48")]
         MarkUnsketched(super::FileKeys),
+        /// A compaction committed in place on the current snapshot
+        /// ([`super::ReplaceFiles`]).
+        #[prost(message, tag = "49")]
+        ReplaceFiles(super::ReplaceFiles),
     }
 }
 
@@ -953,6 +1061,7 @@ impl Action {
             Kind::SetCurrentSnapshot(a) => &a.table_id,
             Kind::AdvanceSeq(a) => &a.table_id,
             Kind::AddFiles(a) => &a.table_id,
+            Kind::ReplaceFiles(a) => &a.table_id,
             Kind::RemoveFiles(a) | Kind::ForgetSnapshots(a) => &a.table_id,
             Kind::SetGroup(a) => &a.table_id,
             Kind::RemoveGroups(a) => &a.table_id,
@@ -971,7 +1080,8 @@ impl Action {
             Kind::ClearInsertRecords(a) => &a.table_id,
             Kind::AddPartition(a) => &a.table_id,
             Kind::Unconverted(a) => &a.table_id,
-            Kind::RetireFiles(a) | Kind::ForgetRetired(a) | Kind::MarkUnsketched(a) => &a.table_id,
+            Kind::RetireFiles(a) => &a.table_id,
+            Kind::ForgetRetired(a) | Kind::MarkUnsketched(a) => &a.table_id,
             Kind::SetPartitionSpec(a) => &a.table_id,
             Kind::SetSnapshotDelta(a) | Kind::AddFilesFrom(a) => &a.table_id,
             Kind::AdvanceSourcePosition(_) | Kind::Prepare(_) | Kind::Resolve(_) => return None,
@@ -1031,6 +1141,7 @@ impl Action {
                 Kind::AddFilesFrom(_) => "AddFilesFrom",
                 Kind::AddInlineDeleteFiles(_) => "AddInlineDeleteFiles",
                 Kind::MarkUnsketched(_) => "MarkUnsketched",
+                Kind::ReplaceFiles(_) => "ReplaceFiles",
             },
         }
     }
@@ -1095,6 +1206,37 @@ mod tests {
                 None => assert!(!declared.contains(&tag), "tag {tag} decodes to no kind"),
             }
         }
+    }
+
+    #[test]
+    fn an_earlier_file_entry_has_no_expected_etag() {
+        #[derive(Clone, PartialEq, Message)]
+        struct EarlierFile {
+            #[prost(string, tag = "1")]
+            path: String,
+            #[prost(string, optional, tag = "6")]
+            digest: Option<String>,
+            #[prost(bool, tag = "9")]
+            sketch_pending: bool,
+        }
+        let earlier = EarlierFile {
+            path: "a.vortex".into(),
+            digest: Some("xxh3-128:abcd".into()),
+            sketch_pending: true,
+        };
+        let mut file =
+            super::FileEntry::decode(earlier.encode_to_vec().as_slice()).expect("earlier file");
+        assert_eq!(file.e_tag, None);
+        file.e_tag = Some("v1".into());
+        let bytes = file.encode_to_vec();
+        assert!(
+            bytes.ends_with(&[0x52, 2, b'v', b'1']),
+            "optional string tag 10"
+        );
+        assert_eq!(
+            EarlierFile::decode(bytes.as_slice()).expect("older reader"),
+            earlier
+        );
     }
 
     /// [`RecordedStats`] as a build that predates its dictionary columns reads it.

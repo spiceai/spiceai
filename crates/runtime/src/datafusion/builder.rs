@@ -25,6 +25,7 @@ use super::{
     SPICE_RUNTIME_SCHEMA,
 };
 use crate::accelerated::AcceleratedTable;
+use crate::accelerated::caching::subquery::RequestSubqueries;
 use crate::cluster::ExecutorRegistry;
 use crate::cluster::ResolvedClusterConfig;
 use crate::{
@@ -44,7 +45,7 @@ use datafusion::{
     catalog::{CatalogProvider, MemoryCatalogProvider},
     execution::{
         DiskManager, FunctionRegistry, SessionStateBuilder,
-        disk_manager::DiskManagerMode,
+        disk_manager::{DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerMode},
         object_store::ObjectStoreRegistry,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
@@ -175,17 +176,27 @@ pub use runtime_datafusion::analyzer_rule::AnalyzerRulesBuilder;
 pub use runtime_datafusion::session_config::{DEFAULT_DATAFUSION_CONFIG, get_df_default_config};
 
 /// `datafusion-spark` scalar functions the session does not register at all,
-/// matched on the function's name or any of its aliases. `hypot`, `monthname`,
-/// `quote` and `weekday` collide with no built-in, but `datafusion-spark` added
-/// them with `DataFusion` 55 and no release has shipped them: a new SQL
-/// function is new surface, not a side effect of a dependency upgrade.
+/// matched on the function's name or any of its aliases. These collide
+/// with no built-in, but `datafusion-spark` added them with `DataFusion` 55
+/// (`hypot`, `monthname`, `quote`, `weekday`) and 56 (the others), and no
+/// release has shipped them: a new SQL function is new surface, not a side
+/// effect of a dependency upgrade.
 /// Collisions with a function the session already holds are decided in
 /// [`SPARK_SCALAR_COLLISIONS`] instead.
 ///
 /// `the_built_session_registers_exactly_the_shipped_spark_functions` pins what
 /// is registered, so a function a later `datafusion-spark` adds has to be
 /// decided on rather than arriving silently.
-const SPARK_SCALAR_NOT_SHIPPED: &[&str] = &["hypot", "monthname", "quote", "weekday"];
+const SPARK_SCALAR_NOT_SHIPPED: &[&str] = &[
+    "equal_null",
+    "hypot",
+    "monthname",
+    "quote",
+    "stack",
+    "to_binary",
+    "try_to_binary",
+    "weekday",
+];
 
 /// Whether `udf`'s name or any alias is in [`SPARK_SCALAR_NOT_SHIPPED`].
 fn is_not_shipped(udf: &datafusion::logical_expr::ScalarUDF) -> bool {
@@ -404,12 +415,7 @@ impl DataFusionBuilder {
 
     #[must_use]
     pub fn spill_compression(mut self, spill_compression: Option<SpiceSpillCompression>) -> Self {
-        self.spill_compression = match spill_compression {
-            Some(SpiceSpillCompression::Zstd) => Some(SpillCompression::Zstd),
-            Some(SpiceSpillCompression::Lz4Frame) => Some(SpillCompression::Lz4Frame),
-            Some(SpiceSpillCompression::Uncompressed) => Some(SpillCompression::Uncompressed),
-            None => None,
-        };
+        self.spill_compression = spill_compression.map(spill_codec);
         self
     }
 
@@ -600,13 +606,37 @@ impl DataFusionBuilder {
         self
     }
 
+    /// Resolve the spill filesystem and create the working directory off the async executor.
+    pub(crate) async fn build_async(self) -> Result<DataFusion, Box<super::Error>> {
+        let directory = self.temp_directory.clone();
+        // Carry the startup subscriber to the blocking thread for the capacity warning.
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let manager = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                spill_disk_manager(directory.as_deref())
+            })
+        })
+        .await
+        .map_err(|error| super::Error::SpillDirectory {
+            path: spill_path(self.temp_directory.as_deref()),
+            source: datafusion::error::DataFusionError::from_join_error(error),
+        })??;
+        Ok(self.build_with_disk_manager(manager))
+    }
+
     /// Builds the `DataFusion` instance.
     ///
     /// # Panics
     ///
-    /// Panics if the `DataFusion` instance cannot be built due to errors in registering functions or schemas.
+    /// Panics if spill storage, functions or schemas cannot be initialized.
     #[must_use]
     pub fn build(self) -> DataFusion {
+        let manager = spill_disk_manager(self.temp_directory.as_deref())
+            .unwrap_or_else(|error| panic!("{error}"));
+        self.build_with_disk_manager(manager)
+    }
+
+    fn build_with_disk_manager(self, disk_manager: Arc<DiskManager>) -> DataFusion {
         let mut config = self.config;
         // Request a dedicated compaction memory budget when a fraction is
         // configured. The Runtime builder sets it only when dedicated thread pools
@@ -655,17 +685,15 @@ impl DataFusionBuilder {
             Arc::new(SpiceObjectStoreRegistry::new(self.io_runtime.clone()));
         let object_store_registry: Arc<dyn ObjectStoreRegistry> =
             Arc::clone(&spice_object_store_registry) as Arc<dyn ObjectStoreRegistry>;
-        // Build the dedicated compaction environment from the requested carved
-        // budget, sharing the query environment's object-store registry so
-        // compaction reads/writes the same stores while accounting memory
-        // against its own bounded pool.
+        // Both pools draw from the same spill budget, even during concurrent sorts.
+        let runtime_builder = RuntimeEnvBuilder {
+            disk_manager: Some(disk_manager),
+            object_store_registry,
+            ..RuntimeEnvBuilder::default()
+        };
         let (effective_memory_limit, compaction_runtime_env, compaction_memory_bytes) =
             match compaction_memory_bytes {
-                Some(bytes) => match build_compaction_runtime_env(
-                    bytes,
-                    Arc::clone(&object_store_registry),
-                    self.temp_directory.clone(),
-                ) {
+                Some(bytes) => match build_compaction_runtime_env(bytes, runtime_builder.clone()) {
                     Some(runtime_env) => (
                         effective_memory_limit.saturating_sub(bytes),
                         Some(runtime_env),
@@ -828,10 +856,9 @@ impl DataFusionBuilder {
 
         let datafusion_ref = super::iceberg_ddl::new_shared_datafusion_ref();
 
-        let query_runtime_env = runtime_env_with_effective_memory_limit_and_object_store_registry(
+        let query_runtime_env = build_query_runtime_env(
             effective_memory_limit,
-            self.temp_directory.clone(),
-            object_store_registry,
+            runtime_builder,
             self.cayenne_footer_cache_mb
                 .map(|size_mb| size_mb.saturating_mul(1024 * 1024)),
         );
@@ -1078,6 +1105,8 @@ impl DataFusionBuilder {
         if self.url_tables_enabled {
             let url_table_factory = Arc::new(SpiceUrlTableFactory::new());
             url_table_factory.with_registry(Arc::clone(&spice_object_store_registry));
+            url_table_factory
+                .with_parquet_format(data_connector_api::listing::listing_parquet_format);
             let current_catalog_list = Arc::clone(ctx.state().catalog_list());
             let dynamic_catalog_list = Arc::new(DynamicUrlCatalogList::new(
                 current_catalog_list,
@@ -1103,6 +1132,7 @@ impl DataFusionBuilder {
 
 
                 // Rules only for distributed query
+                ctx.add_analyzer_rule(Arc::new(RequestSubqueries));
                 // Accelerated tables
                 ctx.add_analyzer_rule(Arc::new(PartitionedTableScanRewrite::new(
                     Arc::new(AcceleratedPartitionProvider::from_registry(
@@ -1186,6 +1216,7 @@ impl DataFusionBuilder {
             ddl_enabled_catalogs,
             ddl_extension_store,
             datafusion_ref,
+            state_location_check: Arc::default(),
             caching,
             plans_generation: TokioRwLock::new(0),
             federated_templates: super::federated_template::FederatedTemplates::default(),
@@ -1232,6 +1263,7 @@ impl DataFusionBuilder {
             task_history_captured_output: self.output_preview == OutputPreview::Build,
             temp_directory: self.temp_directory.clone(),
             cpu_runtime: OnceLock::new(),
+            ingest_runtime: OnceLock::new(),
             interactive_runtime: OnceLock::new(),
             refresh_runtime: OnceLock::new(),
             cdc_apply_runtime: OnceLock::new(),
@@ -1270,6 +1302,13 @@ fn with_spice_logical_optimizers(
         .take()
         .map_or_else(|| Optimizer::new().rules, |optimizer| optimizer.rules);
 
+    // Prune constant branches before binding HTTP parameters, but bind
+    // before decorrelation turns the remaining subqueries into joins.
+    let before_decorrelation = optimizer_rules
+        .iter()
+        .position(|rule| rule.name() == "decorrelate_predicate_subquery")
+        .unwrap_or(0);
+    optimizer_rules.insert(before_decorrelation, Arc::new(RequestSubqueries));
     insert_regexp_match_null_check_rewrite(&mut optimizer_rules);
     if let Some(engine) = accelerator_engine {
         engine.install_logical_rules(
@@ -1654,19 +1693,59 @@ fn configure_hash_join_memory_limits(config: &mut SessionConfig, effective_memor
         .min(runtime_memory_limit_per_partition);
 }
 
-fn runtime_env_with_effective_memory_limit_and_object_store_registry(
+pub(crate) fn spill_codec(compression: SpiceSpillCompression) -> SpillCompression {
+    match compression {
+        SpiceSpillCompression::Zstd => SpillCompression::Zstd,
+        SpiceSpillCompression::Lz4Frame => SpillCompression::Lz4Frame,
+        SpiceSpillCompression::Uncompressed => SpillCompression::Uncompressed,
+    }
+}
+
+// Leave a fifth of the space available at startup for other writers, including
+// the dataset itself when it shares the volume. Never raise DataFusion's limit.
+fn spill_limit(available: u64) -> u64 {
+    DEFAULT_MAX_TEMP_DIRECTORY_SIZE.min(available - available.div_ceil(5))
+}
+
+fn spill_path(directory: Option<&str>) -> std::path::PathBuf {
+    directory.map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+}
+
+fn spill_disk_manager(directory: Option<&str>) -> Result<Arc<DiskManager>, Box<super::Error>> {
+    let path = spill_path(directory);
+    let mut builder = DiskManager::builder();
+    let space = path
+        .to_str()
+        .and_then(data_accelerator_api::storage::disk_space_bytes);
+    if let Some((available, _)) = space {
+        builder.set_max_temp_directory_size(spill_limit(available));
+    }
+    if directory.is_some() {
+        builder.set_mode(DiskManagerMode::Directories(vec![path.clone()]));
+    }
+    let unusable = |source| {
+        Box::new(super::Error::SpillDirectory {
+            path: path.clone(),
+            source,
+        })
+    };
+    let manager = Arc::new(builder.build().map_err(unusable)?);
+    if directory.is_some() {
+        // The manager creates its directory with the first file, so a path that
+        // cannot hold one would otherwise fail the first query that spills.
+        manager.create_tmp_file("startup check").map_err(unusable)?;
+    }
+    if space.is_none() {
+        tracing::warn!(path = %path.display(), "Could not determine available spill space, keeping the DataFusion default limit");
+    }
+    Ok(manager)
+}
+
+fn build_query_runtime_env(
     effective_memory_limit: u64,
-    temp_directory: Option<String>,
-    object_store_registry: Arc<dyn ObjectStoreRegistry>,
+    mut runtime_env_builder: RuntimeEnvBuilder,
     metadata_cache_limit_bytes: Option<usize>,
 ) -> Arc<RuntimeEnv> {
-    let disk_manager_builder = if let Some(directory) = temp_directory {
-        let mode = DiskManagerMode::Directories(vec![directory.into()]);
-        DiskManager::builder().with_mode(mode)
-    } else {
-        DiskManager::builder()
-    };
-
     let Some(topn) = NonZeroUsize::new(5) else {
         unreachable!("Memory pool TopN must be greater than 0");
     };
@@ -1682,10 +1761,7 @@ fn runtime_env_with_effective_memory_limit_and_object_store_registry(
     let memory_pool =
         super::query_memory_pool::tracked_query_memory_pool(effective_memory_bytes, topn);
 
-    let mut runtime_env_builder = RuntimeEnvBuilder::default()
-        .with_object_store_registry(object_store_registry)
-        .with_memory_pool(memory_pool)
-        .with_disk_manager_builder(disk_manager_builder);
+    runtime_env_builder = runtime_env_builder.with_memory_pool(memory_pool);
 
     if let Some(limit) = metadata_cache_limit_bytes {
         runtime_env_builder = runtime_env_builder.with_metadata_cache_limit(limit);
@@ -1725,16 +1801,8 @@ fn validate_compaction_memory_fraction(fraction: f64) -> Option<f64> {
 /// spillable consumers leaves the scan room and makes the sorters spill.
 fn build_compaction_runtime_env(
     compaction_memory_bytes: u64,
-    object_store_registry: Arc<dyn ObjectStoreRegistry>,
-    temp_directory: Option<String>,
+    runtime_env_builder: RuntimeEnvBuilder,
 ) -> Option<Arc<RuntimeEnv>> {
-    let disk_manager_builder = if let Some(directory) = temp_directory {
-        let mode = DiskManagerMode::Directories(vec![directory.into()]);
-        DiskManager::builder().with_mode(mode)
-    } else {
-        DiskManager::builder()
-    };
-
     let Some(topn) = NonZeroUsize::new(5) else {
         unreachable!("Memory pool TopN must be greater than 0");
     };
@@ -1746,14 +1814,10 @@ fn build_compaction_runtime_env(
 
     let memory_pool = super::query_memory_pool::tracked_query_memory_pool(compaction_bytes, topn);
 
-    let runtime_env_builder = RuntimeEnvBuilder::default()
-        // Share the query environment's object-store registry so the stores
-        // Cayenne registered there are visible to compaction.
-        .with_object_store_registry(object_store_registry)
+    match runtime_env_builder
         .with_memory_pool(memory_pool)
-        .with_disk_manager_builder(disk_manager_builder);
-
-    match runtime_env_builder.build_arc() {
+        .build_arc()
+    {
         Ok(runtime_env) => Some(runtime_env),
         Err(e) => {
             tracing::warn!(
@@ -1770,6 +1834,7 @@ pub(crate) fn default_extension_planners(
     accelerator_engine: Option<&Arc<dyn DataAccelerator>>,
 ) -> Vec<Arc<dyn ExtensionPlanner + Send + Sync>> {
     let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
+        Arc::new(RequestSubqueries),
         Arc::new(IndexTableScanExtensionPlanner::new()),
         Arc::new(FederatedPlanner::new()),
         Arc::new(CacheInvalidationExtensionPlanner::new()),
@@ -1859,6 +1924,9 @@ enum Keep {
 ///   value to truncate, so `date_trunc(<unit>, <date>)` stops planning, and a
 ///   federated filter comparing a timestamp against one is pushed down as a
 ///   pair `BigQuery` refuses (#13882).
+/// - `encode`: another function of the same name. The built-in writes bytes as
+///   `'hex'` or `'base64'` text and is the inverse of `decode`; Spark's turns a
+///   string into the bytes of a character set such as `'UTF-16'`.
 /// - `factorial`: Spark's signature is `Exact(Int32)`, so `factorial(5)` — an
 ///   `Int64` literal — does not plan at all (#14361).
 /// - `length` (also `character_length`, `char_length`, `len`) is **Spark's on
@@ -1892,6 +1960,7 @@ const SPARK_SCALAR_COLLISIONS: &[(&str, &[&str], Keep)] = &[
     ("concat_ws", &["concat_ws"], Keep::BuiltIn),
     ("date_part", &["date_part", "datepart"], Keep::BuiltIn),
     ("date_trunc", &["date_trunc"], Keep::BuiltIn),
+    ("encode", &["encode"], Keep::BuiltIn),
     ("factorial", &["factorial"], Keep::BuiltIn),
     ("floor", &["floor"], Keep::BuiltIn),
     (
@@ -2109,6 +2178,12 @@ mod tests {
         name.starts_with("cayenne_") && name != CAYENNE_JSON_KEY_REWRITE
     }
 
+    const CAYENNE_PROVEN_CONJUNCT_REMOVAL: &str = "CayenneProvenConjunctRemoval";
+
+    fn is_selectable_cayenne_physical_rule(name: &str) -> bool {
+        name.starts_with("Cayenne") && name != CAYENNE_PROVEN_CONJUNCT_REMOVAL
+    }
+
     use arrow::datatypes::{DataType, Field, Schema};
     use cayenne::logical_optimizer::PROPAGATED_FILTER_ALIAS_PREFIX;
     use cayenne::optimizer_rules::CayenneOptimizerConfig;
@@ -2128,9 +2203,8 @@ mod tests {
         CAYENNE_QUERY_MEMORY_FLOOR_PERCENT, CAYENNE_QUERY_MEMORY_PERCENT, CayenneOptimizerRules,
         DEFAULT_QUERY_MEMORY_PERCENT, DataFusionBuilder, Keep, MEM_TIER_CEILING_FRACTION,
         MEM_TIER_FLOAT_CEILING_FRACTION, MEM_TIER_FLOOR_FRACTION, MEM_TIER_HEADROOM_FRACTION,
-        build_compaction_runtime_env, configure_hash_join_memory_limits,
+        build_compaction_runtime_env, build_query_runtime_env, configure_hash_join_memory_limits,
         coordinated_mem_tier_budget, decide_spark_collision, effective_query_memory_limit,
-        runtime_env_with_effective_memory_limit_and_object_store_registry,
         validate_compaction_memory_fraction,
     };
     use super::{
@@ -2495,10 +2569,9 @@ mod tests {
         let object_store_registry: Arc<dyn ObjectStoreRegistry> = Arc::new(
             SpiceObjectStoreRegistry::new(tokio::runtime::Handle::current()),
         );
-        let runtime_env = runtime_env_with_effective_memory_limit_and_object_store_registry(
+        let runtime_env = build_query_runtime_env(
             1024 * 1024,
-            None,
-            object_store_registry,
+            super::RuntimeEnvBuilder::default().with_object_store_registry(object_store_registry),
             Some(8 * 1024 * 1024),
         );
 
@@ -2509,22 +2582,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_runtime_env_separate_pool_shared_object_store() {
-        let object_store_registry: Arc<dyn ObjectStoreRegistry> = Arc::new(
-            SpiceObjectStoreRegistry::new(tokio::runtime::Handle::current()),
+    async fn invalid_spill_directory_stops_startup_with_path_and_cause() {
+        let file = tempfile::NamedTempFile::new().expect("file in place of a directory");
+        let path = file.path().join("spill");
+        let mut app = app::AppBuilder::new("test").build();
+        app.runtime.query.get_or_insert_default().temp_directory = Some(path.display().to_string());
+        let Err(error) = crate::Runtime::builder().with_app(app).try_build().await else {
+            panic!("startup accepted an invalid spill directory");
+        };
+        let message = error.to_string();
+        let crate::datafusion::Error::SpillDirectory {
+            path: failed,
+            source,
+        } = *error
+        else {
+            panic!("unexpected startup error: {message}");
+        };
+        assert_eq!(failed, path);
+        assert!(matches!(
+            source,
+            datafusion::error::DataFusionError::IoError(_)
+        ));
+        assert!(
+            message.contains(&path.display().to_string()) && message.contains("IO error"),
+            "{message}"
         );
-        let query_env = runtime_env_with_effective_memory_limit_and_object_store_registry(
-            1024 * 1024 * 1024,
-            None,
-            object_store_registry,
-            None,
+    }
+
+    #[test]
+    fn spill_limit_leaves_headroom_and_never_raises_the_default() {
+        assert_eq!(super::spill_limit(0), 0);
+        assert_eq!(super::spill_limit(2 * 1024 * 1024 * 1024), 1_717_986_918);
+        assert_eq!(
+            super::spill_limit(u64::MAX),
+            super::DEFAULT_MAX_TEMP_DIRECTORY_SIZE
         );
-        let compaction_env = build_compaction_runtime_env(
-            256 * 1024 * 1024,
-            Arc::clone(&query_env.object_store_registry),
-            None,
+    }
+
+    #[tokio::test]
+    async fn compaction_runtime_env_separate_pool_shared_spill_and_object_store() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("spill volume");
+        let df = cayenne_datafusion_builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            tokio::runtime::Handle::current(),
         )
-        .expect("compaction RuntimeEnv should build");
+        .temp_directory(Some(dir.path().display().to_string()))
+        .compaction_memory_fraction(Some(0.25))
+        .build_async()
+        .await
+        .expect("valid spill directory");
+        let query_env = df.ctx.runtime_env();
+        let compaction_env = df.compaction_runtime_env().expect("compaction environment");
+        assert!(Arc::ptr_eq(
+            &query_env.disk_manager,
+            &compaction_env.disk_manager
+        ));
+        query_env
+            .disk_manager
+            .set_max_temp_directory_size(10)
+            .expect("small spill budget");
+        let query = query_env
+            .disk_manager
+            .create_tmp_file("query")
+            .expect("query spill");
+        assert!(query.path().expect("local file").starts_with(dir.path()));
+        query
+            .open_writer()
+            .expect("query writer")
+            .write_all(b"123456")
+            .expect("fits");
+        let compact = compaction_env
+            .disk_manager
+            .create_tmp_file("compaction")
+            .expect("compaction spill");
+        let mut writer = compact.open_writer().expect("compaction writer");
+        let error = writer
+            .write_all(b"12345")
+            .expect_err("combined spill exceeds budget");
+        assert!(error.to_string().contains("exceeded the allowable limit"));
+        assert_eq!(query_env.disk_manager.used_disk_space(), 6);
+        drop(query);
+        writer
+            .write_all(b"12345")
+            .expect("query released its budget");
 
         // The carved compaction pool is a DISTINCT pool, so compaction memory is
         // accounted and bounded separately and cannot starve queries.
@@ -2551,9 +2694,11 @@ mod tests {
             SpiceObjectStoreRegistry::new(tokio::runtime::Handle::current()),
         );
         let pool_size: usize = 64 * 1024 * 1024;
-        let compaction_env =
-            build_compaction_runtime_env(pool_size as u64, object_store_registry, None)
-                .expect("compaction RuntimeEnv should build");
+        let compaction_env = build_compaction_runtime_env(
+            pool_size as u64,
+            super::RuntimeEnvBuilder::default().with_object_store_registry(object_store_registry),
+        )
+        .expect("compaction RuntimeEnv should build");
         let pool = &compaction_env.memory_pool;
 
         // A sorted rewrite: two per-partition sorters grow until the pool refuses
@@ -4108,6 +4253,77 @@ mod tests {
         );
     }
 
+    /// The bounds in a Parquet footer leave `NaN` out, so a URL table must not answer
+    /// `max` from them, nor skip a row group or a file by them.
+    #[tokio::test]
+    async fn url_tables_keep_the_nan_rows_of_parquet_files() {
+        use arrow::array::{ArrayRef, Float64Array, RecordBatch};
+        use arrow::util::display::array_value_to_string;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use object_store::{ObjectStoreExt, memory::InMemory};
+        use runtime_object_store::ssrf::URL_TABLE_SCHEME_PREFIX;
+
+        let store = Arc::new(InMemory::new());
+        for (path, row_groups) in [
+            ("t/0.parquet", vec![vec![f64::NAN, 3.0], vec![2.0, 1.0]]),
+            ("t/1.parquet", vec![vec![4.0, 2.0]]),
+        ] {
+            let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None).expect("open a writer");
+            for row_group in row_groups {
+                let column: ArrayRef = Arc::new(Float64Array::from(row_group));
+                let batch =
+                    RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("build a batch");
+                writer.write(&batch).expect("write a row group");
+                writer.flush().expect("close the row group");
+            }
+            let bytes = writer.into_inner().expect("close the file");
+            store
+                .put(&object_store::path::Path::from(path), bytes.into())
+                .await
+                .expect("store the file");
+        }
+
+        let df = cayenne_datafusion_builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            tokio::runtime::Handle::current(),
+        )
+        .with_url_tables(true)
+        .build();
+        let url = url::Url::parse(&format!("{URL_TABLE_SCHEME_PREFIX}http://8.8.8.8"))
+            .expect("a valid URL");
+        df.ctx.register_object_store(&url, store);
+
+        for (query, right) in [
+            ("SELECT max(a) FROM 'http://8.8.8.8/t/'", "NaN"),
+            ("SELECT count(*) FROM 'http://8.8.8.8/t/' WHERE a > 5", "1"),
+            (
+                "SELECT a FROM 'http://8.8.8.8/t/' ORDER BY a DESC LIMIT 1",
+                "NaN",
+            ),
+        ] {
+            let batches = df
+                .ctx
+                .sql(query)
+                .await
+                .expect("plan the query")
+                .collect()
+                .await
+                .expect("run the query");
+            let rows: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        array_value_to_string(batch.column(0), row).expect("display a value")
+                    })
+                })
+                .collect();
+            assert_eq!(rows, [right], "{query}");
+        }
+    }
+
     #[test]
     fn test_cayenne_provider_predicate_detects_poly_accelerator_metadata() {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -4222,7 +4438,7 @@ mod tests {
             .physical_optimizers()
             .iter()
             .map(|r| r.name())
-            .filter(|name| name.starts_with("Cayenne"))
+            .filter(|name| is_selectable_cayenne_physical_rule(name))
             .collect();
 
         assert_eq!(
@@ -4237,6 +4453,7 @@ mod tests {
             physical_rule_names,
             vec![
                 "CayenneDynamicFilterSharing",
+                "CayenneTopKFileOrder",
                 "CayenneMaintainedAggregateRewriter",
                 "CayenneStatsAggregateRewriter",
                 "CayenneFileAggregateCacheRewriter",
@@ -4355,8 +4572,15 @@ mod tests {
             !state
                 .physical_optimizers()
                 .iter()
-                .any(|r| r.name().starts_with("Cayenne")),
+                .any(|r| is_selectable_cayenne_physical_rule(r.name())),
             "No Cayenne physical optimizer rules should be registered when rule selection is none"
+        );
+        assert!(
+            state
+                .physical_optimizers()
+                .iter()
+                .any(|r| r.name() == CAYENNE_PROVEN_CONJUNCT_REMOVAL),
+            "The Cayenne engine installs the proven conjunct removal whatever rules are selected"
         );
     }
 
@@ -4409,7 +4633,10 @@ mod tests {
 
         let (_, physical_rule_names) = built_datafusion_cayenne_rule_names(rules);
 
-        assert_eq!(physical_rule_names, vec!["CayenneDynamicFilterSharing"]);
+        assert_eq!(
+            physical_rule_names,
+            vec!["CayenneDynamicFilterSharing", "CayenneTopKFileOrder"]
+        );
     }
 
     #[test]
@@ -4460,7 +4687,7 @@ mod tests {
             (
                 dynamic_filter_sharing,
                 vec![],
-                vec!["CayenneDynamicFilterSharing"],
+                vec!["CayenneDynamicFilterSharing", "CayenneTopKFileOrder"],
             ),
             (
                 maintained_aggregate,
@@ -4987,10 +5214,12 @@ mod tests {
             .iter()
             .map(|r| r.name())
             .collect();
-        let sanity_check_position = rule_names
+        let built_in = super::PhysicalOptimizer::new();
+        let last_built_in = built_in.rules.last().expect("DataFusion has rules").name();
+        let last_built_in_position = rule_names
             .iter()
-            .position(|name| *name == "SanityCheckPlan")
-            .expect("DataFusion sanity check rule should be registered");
+            .rposition(|name| *name == last_built_in)
+            .expect("DataFusion's last physical rule should be registered");
         let cayenne_filter_sharing_position = rule_names
             .iter()
             .position(|name| *name == "CayenneDynamicFilterSharing")
@@ -5009,7 +5238,7 @@ mod tests {
             .expect("Cayenne join rewriter should be registered when exact_join_filter is on");
 
         assert!(
-            sanity_check_position < cayenne_filter_sharing_position,
+            last_built_in_position < cayenne_filter_sharing_position,
             "CayenneDynamicFilterSharing must run after DataFusion's built-in physical optimizer rules"
         );
         assert!(
@@ -5062,7 +5291,7 @@ mod tests {
             .physical_optimizers()
             .iter()
             .map(|rule| rule.name().to_string())
-            .filter(|rule_name| rule_name.starts_with("Cayenne"))
+            .filter(|rule_name| is_selectable_cayenne_physical_rule(rule_name))
             .collect();
 
         (logical_rule_names, physical_rule_names)
@@ -5178,7 +5407,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {

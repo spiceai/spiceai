@@ -29,16 +29,19 @@ mod domain;
 pub(crate) use domain::ReplicaCatalogView;
 mod domain_catalog;
 mod group_commit;
+mod late_arrival;
 mod publish;
 mod registry;
 mod slot;
 mod transactions;
 mod unit;
-pub(crate) use registry::under_dataset_data;
+#[cfg(test)]
+pub(crate) use registry::replayed_dataset_at;
 pub use registry::{
     CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
     new_dataset_folder,
 };
+pub(crate) use registry::{dataset_data_key, under_dataset_data};
 pub use unit::WriteUnits;
 
 /// A lookup-index run file to retire once a data file it covers is gone
@@ -53,12 +56,16 @@ pub struct IndexRunFile<'a> {
     pub files: &'a [String],
     /// The run file's key, relative to the table's directory.
     pub run_key: &'a str,
+    /// The run file's size in bytes, for its retirement record when the run
+    /// is not registered; 0 when the caller does not know it.
+    pub size: u64,
 }
 
 /// One head log: a serial writer and its last acknowledged state. The catalog
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
     inner: Arc<StateSlot>,
+    late_arrival_follower: Option<Box<late_arrival::LateArrivalFollower>>,
     opened: OpenSummary,
     /// The dataset folder this log is in; empty for the name registry.
     folder: String,
@@ -100,6 +107,10 @@ enum Head {
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
+    /// It reads a replicated copy of the head, in another location, and never
+    /// writes it. The late-arrival follower owns the reader and publishes its
+    /// completed versions.
+    ReplicatedCopy,
     /// It writes the log, and its head writer is lent to the commit in flight
     /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
     /// needs the writer runs until the commit returns it.
@@ -113,13 +124,21 @@ pub enum Access {
     /// Take each log over, fencing any previous writer.
     #[default]
     Writer,
-    /// Read each log without taking it over: write nothing to the location,
-    /// and follow the commits of the instance that writes it.
+    /// Follow each log's committed state without taking it over.
     Replica,
     /// A writer lease on each log decides: the instance holding it writes, the
     /// others follow as replicas, and one of them takes over once the holder's
     /// lease lapses or it hands the lease back.
     Leased(LeaseSettings),
+}
+
+/// A read-only copy of a different state location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicatedLocation {
+    /// The address recorded by the writer in the source location.
+    pub recorded_address: Arc<str>,
+    /// The configured address of this copy.
+    pub configured_address: Arc<str>,
 }
 
 /// The writer lease of [`Access::Leased`].
@@ -196,22 +215,35 @@ struct Unconfirmed {
     attempt: Option<object_store_occ::headlog::PreparedAttempt>,
 }
 
+/// Source of [`Inner::table_change_revision`] numbers: unique in this process,
+/// so a table's number never repeats across reads back or reopens.
+static NEXT_TABLE_CHANGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_table_change() -> u64 {
+    NEXT_TABLE_CHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Inner {
     /// Shared with the state published for reads until the next change, which
     /// copies it first if it is still shared: a copy shares the state's
     /// collections, so it costs what the change touches, not the state's size.
     reader: Arc<DatasetStateReader>,
     head: Head,
-    /// Rises each time the committed state changes: a commit, records
-    /// followed from the writer, or the state read again. A table reloads
-    /// what it caches from the catalog when the revision differs from the one
-    /// it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
+    /// The head features asked to be listed or not ([`Domain::set_head_feature`]): the writer
+    /// is told before each commit it sends, as it may be lent out when one is asked for.
+    head_features: Vec<(&'static str, bool)>,
+    /// Rises when a change is buffered, records are followed from the writer, or
+    /// the state is read again. The commit of a buffered change does not raise it
+    /// again, so equal revisions can be of different committed states. A table
+    /// reloads what it caches from the catalog when the revision differs from the
+    /// one it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
     revision: u64,
     /// For the latest revisions a replica reached by following the writer,
     /// oldest first: the revision, and when the writer prepared the oldest
     /// commit that revision added (Unix milliseconds on its clock). Bounded by
     /// [`FOLLOWED_REVISIONS_KEPT`].
     followed_revisions: std::collections::VecDeque<(u64, u64)>,
+    timed_followed_revision: Option<(u64, u64)>,
     /// A batch of followed records failed to apply, and the reader's cursor
     /// already covers it: the next follow reads the log again rather than
     /// resume from there.
@@ -263,6 +295,9 @@ struct Inner {
     pending: Vec<Pending>,
     /// The changes the commit in flight carries, while the head writer is lent to it.
     in_flight: Option<group_commit::InFlight>,
+    /// The buffered changes whose scope lets them join a commit another flush
+    /// begins, by id, and until when ([`group_commit::Flush::Joining`]).
+    joining: std::collections::BTreeMap<u64, tokio::time::Instant>,
     /// The committed state, while [`Self::reader`] holds changes that have not
     /// committed yet; `None` when it holds none. Reads that readers share are
     /// served from it, so no reader sees a change before its commit.
@@ -271,6 +306,17 @@ struct Inner {
     outcomes: group_commit::BufferOutcomes,
     /// Commit every change when it is made, even inside a deferred scope.
     immediate: bool,
+    /// For each table, a number drawn from [`NEXT_TABLE_CHANGE`] when a change
+    /// to its rows, files or deletes last applied here
+    /// ([`Inner::table_change_revision`]).
+    table_changes: std::collections::HashMap<String, u64>,
+    /// Drawn when the state was last read back, so a table with no change
+    /// since then gets a number no earlier state had.
+    table_changes_base: u64,
+    /// While a one-change scope's task holds the state, the state without the
+    /// scope's held change, which [`Self::reader`] serves the scope instead;
+    /// put back when the lease drops, by a cancelled or panicking holder too.
+    held_base: Option<Arc<DatasetStateReader>>,
     /// Deletes the log's objects below its floor, off the commit path: at
     /// most one collection runs at a time, started after a checkpoint.
     collector: Arc<tokio::sync::Mutex<Collector>>,
@@ -316,18 +362,6 @@ impl Pending {
 /// fills first.
 pub const CHECKPOINT_AFTER_BATCHES: usize = 8;
 
-/// How many of a checkpoint's pages upload at once to a local directory.
-///
-/// A local store makes each page durable with a flush of the device, which the
-/// device takes one at a time. Many at once only form a queue, and the next
-/// commit's own flushes wait behind all of it; two keep the upload moving
-/// while a commit waits behind at most those two. An object store takes pages
-/// in parallel ([`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`]). Measured
-/// on one local disk; a directory on a network file system gets the same two,
-/// which its upload outlasts well within the batches a commit lets it fall
-/// behind.
-pub const LOCAL_CHECKPOINT_PAGE_UPLOADS: usize = 2;
-
 /// Head-log tuning for a native catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeCatalogConfig {
@@ -339,9 +373,6 @@ pub struct NativeCatalogConfig {
     /// newest one; at most half of what the head can list
     /// (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
-    /// How many of a checkpoint's pages upload at once
-    /// ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a catalog on a local directory).
-    pub checkpoint_page_uploads: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,
     /// How long a log's batches, spilled records and checkpoints stay after a
@@ -363,8 +394,11 @@ pub struct NativeCatalogConfig {
     /// commit it before it aborts it instead, so its client gets an answer and
     /// its datasets accept other changes again.
     pub transaction_deadline: std::time::Duration,
-    /// How many times a commit whose outcome is not known is resolved and
-    /// retried before the log reopens in the background instead.
+    /// How many times a commit is retried: the upload of what its head names,
+    /// after which the change is reported as not saved and the log goes on
+    /// without it, and then the head write, whose outcome is not known once
+    /// its answer is lost, so it is resolved and retried before the log
+    /// reopens in the background instead.
     pub publish_attempts: u32,
     /// The first wait between those retries, and between background reopen
     /// attempts; each later wait doubles, up to 64 times this.
@@ -386,7 +420,6 @@ impl Default for NativeCatalogConfig {
             log: HeadLogConfig::default(),
             access: Access::Writer,
             checkpoint_after_batches: CHECKPOINT_AFTER_BATCHES,
-            checkpoint_page_uploads: object_store_occ::headlog::DEFAULT_PAGE_UPLOADS,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),
@@ -522,6 +555,15 @@ pub(crate) fn unknown_outcome_message(dataset: &str, cause: &str) -> String {
     )
 }
 
+/// What a writer whose change is known not to have committed is told, and
+/// what is logged.
+pub(crate) fn not_saved_message(dataset: &str, cause: &str) -> String {
+    format!(
+        "{} did not save this change, so queries do not show it: it could not be written to the state location. Check that the state location is reachable, then make the change again. Cause: {cause}",
+        subject(dataset)
+    )
+}
+
 /// Logged when the state refused a change: a bug that stops the log.
 pub(crate) fn refused_change_message(dataset: &str, cause: &str) -> String {
     format!(
@@ -646,6 +688,9 @@ pub(crate) fn replica_schema_unservable_message(dataset: &str, reason: &str) -> 
         "Failed to query dataset '{dataset}' (cayenne): its writer stored a schema this instance cannot widen to ({reason}), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
+
+#[cfg(test)]
+mod held_view_tests;
 
 #[cfg(test)]
 mod dropped_grace_tests {

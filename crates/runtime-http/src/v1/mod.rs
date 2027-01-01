@@ -15,6 +15,60 @@ limitations under the License.
 */
 
 pub mod catalogs;
+
+/// The refusal of a request that sets `store: true` under `runtime.zero_data_retention: enabled`.
+pub(crate) const ZERO_RETENTION_STORE_REFUSAL: &str = "The runtime refuses store: true, because runtime.zero_data_retention is enabled. Remove store, or set it to false.";
+
+/// Whether a request that sets `store` to `store` is refused under `zero_data_retention`.
+pub(crate) fn refuses_store(
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
+    store: Option<bool>,
+) -> bool {
+    zero_data_retention.is_enabled() && store == Some(true)
+}
+
+/// An error as the runtime log shows it: `[redacted]` under zero retention, where an error can
+/// quote a prompt, a model answer or generated SQL. The client still gets the whole error.
+pub(crate) fn loggable_error(
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
+    error: &impl std::fmt::Display,
+) -> String {
+    if zero_data_retention.is_enabled() {
+        "[redacted]".to_string()
+    } else {
+        error.to_string()
+    }
+}
+
+/// A model error as the runtime log shows it. Under zero retention the log keeps the kind of
+/// error, and the provider's error type and code, but never a message: a provider can quote the
+/// request in its message. The client still gets the whole error.
+pub(crate) fn loggable_model_error(
+    zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
+    error: &async_openai::error::OpenAIError,
+) -> String {
+    use async_openai::error::OpenAIError;
+    if !zero_data_retention.is_enabled() {
+        return error.to_string();
+    }
+    match error {
+        OpenAIError::ApiError(api) => format!(
+            "the provider returned an error (type: {}, code: {}); runtime.zero_data_retention is enabled, so the message is not logged",
+            api.r#type.as_deref().unwrap_or("none"),
+            api.code.as_deref().unwrap_or("none"),
+        ),
+        OpenAIError::Reqwest(e) => match e.status() {
+            Some(status) => format!("the request to the provider failed with HTTP {status}"),
+            None => "the request to the provider failed".to_string(),
+        },
+        OpenAIError::JSONDeserialize(..) => "the provider response did not parse".to_string(),
+        OpenAIError::StreamError(_) => "the response stream failed".to_string(),
+        _ => {
+            "the model request failed; runtime.zero_data_retention is enabled, so the message is not logged"
+                .to_string()
+        }
+    }
+}
 pub mod cdc;
 pub mod chat;
 pub mod datasets;
@@ -97,7 +151,9 @@ use futures::{Stream, StreamExt};
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
 use runtime::datafusion::request_context_extension::attach_results_cache_headers;
-use runtime_datafusion::error::is_partitions_unavailable;
+use runtime_datafusion::error::{
+    is_ingest_log_unreadable, is_partitions_unavailable, is_schema_changed_during_planning,
+};
 #[cfg(feature = "openapi")]
 use utoipa::{
     openapi::{
@@ -405,7 +461,8 @@ enum SqlErrorKind {
     /// is and answered with a retriable status.
     ResourcesExhausted,
     /// A cluster scheduler cannot yet reach executors that hold the data the
-    /// query reads; a retry can succeed.
+    /// query reads, or a table the query reads changed its schema while the
+    /// query was planned; a retry can succeed.
     Unavailable,
     /// The request set `Cache-Control: only-if-cached` and no cached result was
     /// servable, so the query was not run.
@@ -435,7 +492,9 @@ impl SqlErrorKind {
             QueryError::UnableToExecuteQuery { source }
             | QueryError::UnableToCreateMemoryStream { source }
             | QueryError::UnableToCollectResults { source }
-                if is_partitions_unavailable(source) =>
+                if is_partitions_unavailable(source)
+                    || is_ingest_log_unreadable(source)
+                    || is_schema_changed_during_planning(source) =>
             {
                 Self::Unavailable
             }
@@ -454,7 +513,10 @@ impl SqlErrorKind {
             Self::Timeout
         } else if ErrorCode::from(e) == ErrorCode::ResourcesExhausted {
             Self::ResourcesExhausted
-        } else if is_partitions_unavailable(e) {
+        } else if is_partitions_unavailable(e)
+            || is_ingest_log_unreadable(e)
+            || is_schema_changed_during_planning(e)
+        {
             Self::Unavailable
         } else {
             Self::General
@@ -1038,6 +1100,52 @@ fn write_vnd_json_tail(
 mod tests {
     use super::*;
     use arrow::array::{ArrayRef, Int64Array, StringArray};
+
+    #[test]
+    fn zero_retention_logs_no_error_text() {
+        use spicepod::component::runtime::ZeroDataRetention;
+        let error = "query failed near 'secret-value'";
+        assert_eq!(
+            loggable_error(ZeroDataRetention::Enabled, &error),
+            "[redacted]"
+        );
+        assert_eq!(loggable_error(ZeroDataRetention::Disabled, &error), error);
+    }
+
+    #[test]
+    fn zero_retention_logs_no_provider_message() {
+        use async_openai::error::{ApiError, OpenAIError, StreamError};
+        use spicepod::component::runtime::ZeroDataRetention;
+
+        let refusal = OpenAIError::ApiError(ApiError {
+            message: "Content not allowed: secret-prompt".to_string(),
+            r#type: Some("invalid_request_error".to_string()),
+            param: Some("messages".to_string()),
+            code: Some("content_filter".to_string()),
+        });
+        let zero = loggable_model_error(ZeroDataRetention::Enabled, &refusal);
+        assert!(!zero.contains("secret-prompt"), "{zero}");
+        assert!(zero.contains("invalid_request_error"), "{zero}");
+        assert!(zero.contains("content_filter"), "{zero}");
+        assert!(
+            loggable_model_error(ZeroDataRetention::Disabled, &refusal).contains("secret-prompt"),
+            "standard retention logs the whole error"
+        );
+
+        for error in [
+            OpenAIError::InvalidArgument("secret-prompt".to_string()),
+            OpenAIError::StreamError(Box::new(StreamError::EventStream(
+                "secret-prompt".to_string(),
+            ))),
+            OpenAIError::JSONDeserialize(
+                serde_json::from_str::<u8>("x").expect_err("not a number"),
+                "secret-prompt".to_string(),
+            ),
+        ] {
+            let logged = loggable_model_error(ZeroDataRetention::Enabled, &error);
+            assert!(!logged.contains("secret-prompt"), "{logged}");
+        }
+    }
     use arrow::datatypes::{DataType, Field, Schema};
     use cache::result::CacheStatus;
     use datafusion::scalar::ScalarValue;
@@ -1149,6 +1257,63 @@ mod tests {
             SqlErrorKind::of_datafusion_error(&streamed),
         );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A table that changed schema while the query was planned is answered 503 with
+    /// a hint to retry, not 400: the condition clears by itself (#17494).
+    #[test]
+    fn sql_error_response_answers_a_schema_change_during_planning_as_unavailable() {
+        use datafusion::error::DataFusionError;
+        let changed = || {
+            DataFusionError::External(
+                runtime_datafusion::error::SpiceExternalError::schema_changed_during_planning(
+                    "t".to_string(),
+                ),
+            )
+        };
+        let planning = QueryError::UnableToExecuteQuery { source: changed() };
+        let message = planning.to_string();
+        assert_eq!(
+            message,
+            "Failed to execute query: External error: Table 't' changed schema while planning the query, so no result rows were returned. Retry the query to read the table with its new schema."
+        );
+        let response = sql_error_response(message, SqlErrorKind::of_query_error(&planning));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let scan = DataFusionError::Context(
+            "scan".to_string(),
+            Box::new(DataFusionError::External(Box::new(
+                runtime_datafusion::error::ScanSchemaChanged {
+                    table: "t".to_string(),
+                    column: "v".to_string(),
+                    old_type: arrow::datatypes::DataType::Int32,
+                    new_type: arrow::datatypes::DataType::Int64,
+                    old_nullable: true,
+                    new_nullable: true,
+                    planned: Arc::new(arrow::datatypes::Schema::empty()),
+                    captured: Arc::new(arrow::datatypes::Schema::empty()),
+                    origin: None,
+                },
+            ))),
+        );
+        for streamed in [changed(), scan] {
+            let response = sql_error_response(
+                streamed.to_string(),
+                SqlErrorKind::of_datafusion_error(&streamed),
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{streamed}"
+            );
+        }
+
+        // Another planning error stays a client error.
+        let other = QueryError::UnableToExecuteQuery {
+            source: DataFusionError::Plan("Table 't' not found".to_string()),
+        };
+        let response = sql_error_response(other.to_string(), SqlErrorKind::of_query_error(&other));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     /// A compression bomb is data the runtime will not process (422), and a query over
@@ -1421,6 +1586,46 @@ mod tests {
             .await
             .expect("transaction response body should be readable");
         assert_eq!(body.as_ref(), br#"[{"value":42}]"#);
+    }
+
+    #[tokio::test]
+    async fn sort_spill_limit_returns_503() {
+        // A single sort must spill before the first response batch. Leave room for
+        // the merge reservation, but less than the 24 MB of input values.
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                tokio::runtime::Handle::current(),
+            )
+            .target_partitions(Some(1))
+            .memory_limit(Some(16 << 20))
+            .build(),
+        );
+        df.ctx
+            .runtime_env()
+            .disk_manager
+            .set_max_temp_directory_size(1)
+            .expect("one-byte spill budget");
+        let response = sql_to_http_response(
+            df,
+            Arc::from("SELECT SortKey FROM generate_series(1, 3000000) AS t(SortKey) ORDER BY SortKey DESC"),
+            None,
+            ResponseMimeType::Json,
+            false,
+        )
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 << 10)
+            .await
+            .expect("read SQL error");
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(
+            body,
+            "Resources exhausted: The shared spill limit of 1.0 B was reached. \
+             Process fewer rows per query or retry after other spills finish."
+        );
     }
 
     /// A query that runs out of memory while it executes, before any result is

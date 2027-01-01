@@ -30,9 +30,12 @@ use cayenne::MetadataCatalog;
 use cayenne::metadata::{CreateTableOptions, InlinedData, VortexConfig};
 use cayenne::metastore::object_native::{NativeCatalogConfig, ObjectNativeCatalog};
 use futures::TryStreamExt;
-use object_store::{ObjectStore, memory::InMemory, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
 use object_store_occ::headlog::HeadLogConfig;
-use object_store_sim::fault::FaultStore;
+use object_store_sim::{
+    Op,
+    fault::{Fault, FaultStore},
+};
 
 const ROUNDS: usize = 40;
 const COMMITS_PER_ROUND: usize = 16;
@@ -47,10 +50,17 @@ const SPILLED_BYTES: usize = 20 * 1024;
 const MAX_LISTED_BATCHES: usize = 16;
 
 fn config(retention: Duration) -> NativeCatalogConfig {
+    config_with(retention, HeadLogConfig::default().newest_payload_max_bytes)
+}
+
+/// `newest_payload_max_bytes` 0 writes a payload's object before the head that
+/// names it, as every log does for a payload above that bound.
+fn config_with(retention: Duration, newest_payload_max_bytes: usize) -> NativeCatalogConfig {
     NativeCatalogConfig {
         log: HeadLogConfig {
             batch_max_records: 4,
             max_listed_batches: MAX_LISTED_BATCHES,
+            newest_payload_max_bytes,
             ..HeadLogConfig::default()
         },
         checkpoint_after_batches: 1,
@@ -77,14 +87,18 @@ async fn log_objects(store: &Arc<dyn ObjectStore>) -> usize {
 /// log object count after each round and the store.
 async fn sustained(retention: Duration) -> (Vec<usize>, Arc<dyn ObjectStore>, String) {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-    let catalog = ObjectNativeCatalog::create_with_config(
-        Arc::clone(&store),
-        Path::from("catalog"),
-        config(retention),
-    )
-    .await
-    .expect("create the catalog");
+    sustained_over(&faults, config(retention)).await
+}
+
+async fn sustained_over(
+    faults: &Arc<FaultStore>,
+    config: NativeCatalogConfig,
+) -> (Vec<usize>, Arc<dyn ObjectStore>, String) {
+    let store: Arc<dyn ObjectStore> = Arc::clone(faults) as Arc<dyn ObjectStore>;
+    let catalog =
+        ObjectNativeCatalog::create_with_config(Arc::clone(&store), Path::from("catalog"), config)
+            .await
+            .expect("create the catalog");
     let table_id = catalog
         .create_table(CreateTableOptions {
             table_name: "orders".to_string(),
@@ -178,6 +192,157 @@ async fn sustained_commits_keep_log_objects_bounded_and_every_row() {
             .map(|row| row.sequence_number)
             .collect::<Vec<_>>(),
         (1..=total).collect::<Vec<_>>()
+    );
+    for row in &rows {
+        let size = if row.sequence_number % 4 == 0 {
+            SPILLED_BYTES
+        } else {
+            64
+        };
+        assert_eq!(row.data_ipc, payload(row.sequence_number, size));
+    }
+}
+
+/// The upload of a spilled payload before the head that names it lands, its
+/// response is lost, and the read that would find it fails too. The payload is
+/// uploaded again under another name, so nothing names the first object, and
+/// the collection removes it with the objects of its commit; the row is
+/// committed once.
+#[tokio::test]
+async fn a_payload_uploaded_twice_is_committed_once_and_both_objects_are_collected() {
+    let is_payload = |path: &Path| path.as_ref().contains("/records/");
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    faults.arm(Op::Create, is_payload, Fault::DropResponse);
+    faults.arm(Op::Get, is_payload, Fault::Fail);
+    let (_, store, table_id) = sustained_over(&faults, config_with(RETENTION, 0)).await;
+
+    let uploaded: Vec<Path> = faults
+        .log()
+        .into_iter()
+        .filter(|applied| {
+            applied.op == Op::Create && is_payload(&applied.path) && applied.result.is_ok()
+        })
+        .map(|applied| applied.path)
+        .take(2)
+        .collect();
+    let commits: Vec<&str> = uploaded
+        .iter()
+        .filter_map(|path| path.filename()?.split_once('-').map(|(commit, _)| commit))
+        .collect();
+    assert!(
+        commits.len() == 2 && commits[0] == commits[1],
+        "the first payload was uploaded twice for one commit: {uploaded:?}"
+    );
+    for path in &uploaded {
+        assert!(
+            matches!(
+                store.head(path).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "{path} is still in the store after its commit's objects were collected"
+        );
+    }
+
+    let reopened = ObjectNativeCatalog::open_with_config(
+        Arc::clone(&store),
+        Path::from("catalog"),
+        config(RETENTION),
+    )
+    .await
+    .expect("reopen");
+    let mut sequences: Vec<i64> = reopened
+        .get_inlined_data(&table_id)
+        .await
+        .expect("rows after reopen")
+        .iter()
+        .map(|row| row.sequence_number)
+        .collect();
+    sequences.sort_unstable();
+    let total = i64::try_from(ROUNDS * COMMITS_PER_ROUND).expect("small");
+    assert_eq!(
+        sequences,
+        (1..=total).collect::<Vec<_>>(),
+        "every row is committed once"
+    );
+}
+
+/// The write of a payload's object beside the head that commits its record
+/// lands, its response is lost, and the read that would find the object fails
+/// too. The head holds the payload, so the commit stands under its one name:
+/// the next commit finds the object there and uploads no second one, the
+/// collection removes it with the objects of its commit, and every row is
+/// committed once.
+#[tokio::test]
+async fn a_payload_object_whose_answer_is_lost_beside_its_head_is_found_by_the_next_commit() {
+    let is_payload = |path: &Path| path.as_ref().contains("/records/");
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    faults.arm(Op::Create, is_payload, Fault::DropResponse);
+    faults.arm(Op::Get, is_payload, Fault::Fail);
+    let (_, store, table_id) = sustained_over(&faults, config(RETENTION)).await;
+
+    let creates: Vec<_> = faults
+        .log()
+        .into_iter()
+        .filter(|applied| applied.op == Op::Create && is_payload(&applied.path))
+        .collect();
+    let first = creates
+        .first()
+        .expect("a payload object was created")
+        .path
+        .clone();
+    let of_first: Vec<bool> = creates
+        .iter()
+        .filter(|applied| applied.path == first)
+        .map(|applied| applied.result.is_ok())
+        .collect();
+    assert_eq!(
+        of_first,
+        [true, false],
+        "the write beside the head landed, and the next commit found the object: {creates:?}"
+    );
+    let commit = first
+        .filename()
+        .and_then(|name| name.split_once('-'))
+        .map(|(commit, _)| commit.to_string())
+        .expect("a payload object is named by its commit");
+    let of_commit: Vec<&Path> = creates
+        .iter()
+        .map(|applied| &applied.path)
+        .filter(|path| {
+            path.filename()
+                .is_some_and(|name| name.starts_with(&format!("{commit}-")))
+        })
+        .collect();
+    assert!(
+        of_commit.iter().all(|path| **path == first),
+        "the payload was uploaded under one name: {of_commit:?}"
+    );
+    assert!(
+        matches!(
+            store.head(&first).await,
+            Err(object_store::Error::NotFound { .. })
+        ),
+        "{first} is still in the store after its commit's objects were collected"
+    );
+
+    let reopened = ObjectNativeCatalog::open_with_config(
+        Arc::clone(&store),
+        Path::from("catalog"),
+        config(RETENTION),
+    )
+    .await
+    .expect("reopen");
+    let rows = reopened
+        .get_inlined_data(&table_id)
+        .await
+        .expect("rows after reopen");
+    let mut sequences: Vec<i64> = rows.iter().map(|row| row.sequence_number).collect();
+    sequences.sort_unstable();
+    let total = i64::try_from(ROUNDS * COMMITS_PER_ROUND).expect("small");
+    assert_eq!(
+        sequences,
+        (1..=total).collect::<Vec<_>>(),
+        "every row is committed once"
     );
     for row in &rows {
         let size = if row.sequence_number % 4 == 0 {

@@ -38,10 +38,13 @@ use flight_client::cookie::CookieStore;
 use runtime_datafusion::analyzer_rule::{PartitionProviders, TablePartitionProvider};
 use runtime_datafusion::error::SpiceExternalError;
 use runtime_proto::{
-    Ack, BytesArray, MetricsRequest, MetricsResponse, SchedulerControlMessage, UpdatePartitions,
+    Ack, BytesArray, GpuInventory, HeldModel, HeldModelState, HeldModels, MetricsRequest,
+    MetricsResponse, SchedulerControlMessage, UpdatePartitions,
 };
 use snafu::prelude::*;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc};
+
+use crate::placement::ExecutorHost;
 use tokio::time::Instant;
 
 use crate::cluster_state::now_ms;
@@ -463,6 +466,33 @@ impl ExecutorTableStatistics {
     }
 }
 
+/// What [`ExecutorRegistry::record_gpus`] did with an executor's report of its GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuReport {
+    /// The first report since the executor registered, or GPUs or a `ListGpus` request answered
+    /// other than those reported last.
+    Changed,
+    /// The report sent last, sent again on a new control stream.
+    Unchanged,
+    /// A process replaced under the executor's id reported them, so they are not recorded.
+    Refused,
+}
+
+/// The rank 0 of a model placed on the executors, as its executor reports it: the executor
+/// that serves the model's requests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankZero {
+    pub executor: String,
+    pub held: HeldModel,
+}
+
+/// The models an executor process reported holding, by the process that reported them.
+#[derive(Debug, Clone)]
+struct HeldReport {
+    process_id: String,
+    held: HeldModels,
+}
+
 /// Registry for tracking executor control stream connections.
 ///
 /// Schedulers use this registry to:
@@ -523,6 +553,19 @@ pub struct ExecutorRegistry {
     /// executors have reported loaded. Queries route by it.
     coverage: Arc<parking_lot::RwLock<HashMap<String, TableCoverage>>>,
 
+    /// Map of `executor_id` -> the GPUs its current process reported, with the
+    /// last `ListGpus` request it listed them for. Models that run on GPUs are
+    /// placed by them.
+    gpus: Arc<parking_lot::RwLock<HashMap<String, GpuInventory>>>,
+
+    /// Map of `executor_id` -> the models the scheduler placed on its current
+    /// process, with their load state, as it reported them last.
+    held_models: Arc<parking_lot::RwLock<HashMap<String, HeldReport>>>,
+
+    /// Woken when what models are placed by changes: an executor's GPUs, its
+    /// Flight endpoint, or its leaving.
+    model_placer_wakeups: Arc<Notify>,
+
     /// Append-only log of DDL SQL statements applied to the cluster.
     ddl_log: Arc<RwLock<DdlLog>>,
 
@@ -574,6 +617,9 @@ impl ExecutorRegistry {
             federated_partition_store,
             executor_statistics: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             coverage: Arc::default(),
+            gpus: Arc::default(),
+            held_models: Arc::default(),
+            model_placer_wakeups: Arc::default(),
             ddl_log: Arc::new(RwLock::new(DdlLog::default())),
             process_order,
             node_id,
@@ -633,6 +679,136 @@ impl ExecutorRegistry {
             .read()
             .get(&normalized_table_name(table))
             .is_some_and(|per_executor| !per_executor.is_empty())
+    }
+
+    /// Records the GPUs the process `process_id` of `executor_id` reported,
+    /// replacing any it reported before. A report from a process that another
+    /// one registered under the id has replaced is refused: it must not report
+    /// GPUs its successor holds.
+    #[must_use]
+    pub fn record_gpus(
+        &self,
+        executor_id: &str,
+        process_id: &str,
+        inventory: GpuInventory,
+    ) -> GpuReport {
+        let current = self.current_process(executor_id);
+        if !process_id.is_empty() && !current.is_empty() && current != process_id {
+            return GpuReport::Refused;
+        }
+        let mut reported = self.gpus.write();
+        if reported
+            .get(executor_id)
+            .is_some_and(|before| *before == inventory)
+        {
+            return GpuReport::Unchanged;
+        }
+        reported.insert(executor_id.to_string(), inventory);
+        drop(reported);
+        self.wake_model_placer();
+        GpuReport::Changed
+    }
+
+    /// The GPUs of each executor that reported them, with the last `ListGpus`
+    /// request it listed them for, by executor id.
+    #[must_use]
+    pub fn gpus_snapshot(&self) -> HashMap<String, GpuInventory> {
+        self.gpus.read().clone()
+    }
+
+    /// Records the models the process `process_id` of `executor_id` reported holding,
+    /// replacing those it reported before, unless the report is older than the last one the
+    /// process sent or a process replaced under the id sent it. Returns whether what the
+    /// executor holds changed.
+    #[must_use]
+    pub fn record_held_models(
+        &self,
+        executor_id: &str,
+        process_id: &str,
+        held: HeldModels,
+    ) -> bool {
+        let current = self.current_process(executor_id);
+        if !process_id.is_empty() && !current.is_empty() && current != process_id {
+            return false;
+        }
+        let mut reports = self.held_models.write();
+        if let Some(before) = reports.get_mut(executor_id)
+            && before.process_id == process_id
+        {
+            if before.held.version > held.version {
+                return false;
+            }
+            if before.held.models == held.models {
+                before.held.version = held.version;
+                return false;
+            }
+        }
+        reports.insert(
+            executor_id.to_string(),
+            HeldReport {
+                process_id: process_id.to_string(),
+                held,
+            },
+        );
+        drop(reports);
+        self.wake_model_placer();
+        true
+    }
+
+    /// The models each executor reported holding, by executor id.
+    #[must_use]
+    pub fn held_models_snapshot(&self) -> HashMap<String, Vec<HeldModel>> {
+        self.held_models
+            .read()
+            .iter()
+            .map(|(executor, report)| (executor.clone(), report.held.models.clone()))
+            .collect()
+    }
+
+    /// The executor that holds `model` as rank 0 of its newest placement, with what it
+    /// reports of it, or `None` when no executor reports holding it as rank 0.
+    #[must_use]
+    pub fn rank_zero(&self, model: &str) -> Option<RankZero> {
+        rank_zero_of(model, &self.held_models_snapshot())
+    }
+
+    /// The ranks of `model`'s newest placement, each with the executor that reports holding
+    /// it, or `None` when no executor reports holding the model as rank 0.
+    #[must_use]
+    pub fn model_group(&self, model: &str) -> Option<ModelGroup> {
+        group_of(model, &self.held_models_snapshot())
+    }
+
+    /// The host of each executor's Flight endpoint, without the port, and the
+    /// process that registered it, by executor id: where the ranks of a model
+    /// split across executors reach each other. An executor without an endpoint
+    /// yet has none.
+    #[must_use]
+    pub fn executor_hosts_snapshot(&self) -> HashMap<String, ExecutorHost> {
+        self.flight_sql_endpoints
+            .read()
+            .iter()
+            .map(|(executor, endpoint)| {
+                (
+                    executor.clone(),
+                    ExecutorHost {
+                        host: host_of(&endpoint.address),
+                        process_id: endpoint.process_id.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Wakes the scheduler's model placer, to place models again.
+    pub fn wake_model_placer(&self) {
+        self.model_placer_wakeups.notify_one();
+    }
+
+    /// What wakes the scheduler's model placer.
+    #[must_use]
+    pub fn model_placer_wakeups(&self) -> Arc<Notify> {
+        Arc::clone(&self.model_placer_wakeups)
     }
 
     /// Returns the scheduler's `node_id` if one was provided at construction.
@@ -764,6 +940,11 @@ impl ExecutorRegistry {
                 clients.remove(&executor_id);
                 endpoints.remove(&executor_id);
             }
+            drop((clients, processes, endpoints));
+            // The earlier run's GPUs and models went with it; the new process reports its own.
+            self.gpus.write().remove(&executor_id);
+            self.held_models.write().remove(&executor_id);
+            self.wake_model_placer();
         }
 
         Registered {
@@ -894,6 +1075,17 @@ impl ExecutorRegistry {
             .is_some_and(|seen| seen.connection == Some(connection))
     }
 
+    /// Whether a control stream is registered under `executor_id` from the node
+    /// whose certificate gives `identity` (`None` without cluster mTLS): a
+    /// request that names the executor comes from that executor.
+    #[must_use]
+    pub fn is_connected_as(&self, executor_id: &str, identity: Option<&PeerIdentity>) -> bool {
+        self.processes
+            .lock()
+            .get(executor_id)
+            .is_some_and(|seen| seen.connection.is_some() && seen.identity.as_ref() == identity)
+    }
+
     /// The identity `executor_id` is registered to, when a control stream is
     /// registered under it and its certificate gives an identity other than
     /// `identity`: a request naming the executor from another node.
@@ -964,6 +1156,9 @@ impl ExecutorRegistry {
             return true;
         }
         self.partitions.write().await.remove(executor_id);
+        self.gpus.write().remove(executor_id);
+        self.held_models.write().remove(executor_id);
+        self.wake_model_placer();
 
         // Drop the disconnected executor's reported statistics across all tables
         // so a departed executor's stale row counts don't linger in planning.
@@ -1042,6 +1237,8 @@ impl ExecutorRegistry {
             },
         );
         clients.insert(executor_id, client);
+        drop(clients);
+        self.wake_model_placer();
         true
     }
 
@@ -1365,6 +1562,7 @@ impl ExecutorRegistry {
         table: &TableReference,
         schema: &SchemaRef,
         discovered: bool,
+        shared: bool,
     ) -> DataFusionResult<PartitionProviders> {
         let (Ok(connections), Ok(flight_sql_clients)) = (
             self.connections.try_read(),
@@ -1394,6 +1592,7 @@ impl ExecutorRegistry {
                 coverage: coverage.get(&key),
                 current: &current,
                 discovered,
+                shared,
             };
             get_partitions_from_store(
                 &self.accelerations_partition_store,
@@ -1421,6 +1620,11 @@ struct LoadGate<'a> {
     /// Whether the table's partitions come from discovery, so a table without
     /// partition metadata has not been discovered yet.
     discovered: bool,
+    /// Whether the executors share the table's acceleration through one
+    /// location, so an executor whose current process reported the table
+    /// loaded serves any of its partitions, filtered to it, and holds no rows
+    /// only some executors may return.
+    shared: bool,
 }
 
 impl LoadGate<'_> {
@@ -1434,10 +1638,12 @@ impl LoadGate<'_> {
     /// so a query reads that complete set while the partitions added since
     /// load. A partition of that set that was removed or is no longer loaded
     /// means the rows it held may now be in a partition that has not loaded.
+    /// After discovery listed no partition, the executors may still hold rows
+    /// that any partition listed since can hold, so none is skipped.
     fn can_skip(&self, covered: &HashSet<PartitionKey>) -> bool {
         self.coverage
             .and_then(|coverage| coverage.last_complete.as_ref())
-            .is_some_and(|complete| complete.is_subset(covered))
+            .is_some_and(|complete| !complete.is_empty() && complete.is_subset(covered))
     }
 }
 
@@ -1450,6 +1656,175 @@ struct Routed {
 }
 
 /// A routing failure a later retry can overcome.
+/// The executor of `held` (models by executor) that holds `model` as rank 0 of the newest
+/// placement of it, ties going to the lowest executor id.
+#[must_use]
+pub fn rank_zero_of<S: std::hash::BuildHasher>(
+    model: &str,
+    held: &HashMap<String, Vec<HeldModel>, S>,
+) -> Option<RankZero> {
+    held.iter()
+        .filter_map(|(executor, models)| {
+            models
+                .iter()
+                .find(|m| m.model == model && m.rank == 0 && !m.ranks.is_empty())
+                .map(|m| (executor, m))
+        })
+        .max_by(|(a_executor, a), (b_executor, b)| {
+            a.sequence
+                .cmp(&b.sequence)
+                .then_with(|| b_executor.cmp(a_executor))
+        })
+        .map(|(executor, held)| RankZero {
+            executor: executor.clone(),
+            held: held.clone(),
+        })
+}
+
+/// What one rank of a model's placement does, as the executor that holds it reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RankState {
+    /// No executor reports holding the rank: its executor left, or has not taken the
+    /// placement yet.
+    Missing,
+    /// Its executor loads it, or waits to.
+    Initializing,
+    Ready,
+    /// The last attempt of its executor to load it failed.
+    Error,
+}
+
+impl RankState {
+    pub const ALL: [Self; 4] = [Self::Missing, Self::Initializing, Self::Ready, Self::Error];
+
+    /// The state's name in `/v1/models` and in the `status` label of the `model_ranks` metric.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Initializing => "initializing",
+            Self::Ready => "ready",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One rank of a model's placement: the host the placement gives it, and the executor that
+/// reports holding it, with what it reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRank {
+    pub rank: usize,
+    pub host: String,
+    pub executor: Option<String>,
+    pub held: Option<HeldModel>,
+}
+
+impl GroupRank {
+    #[must_use]
+    pub fn state(&self) -> RankState {
+        match self.held.as_ref().map(HeldModel::state) {
+            None => RankState::Missing,
+            Some(HeldModelState::Ready) => RankState::Ready,
+            Some(HeldModelState::Error) => RankState::Error,
+            Some(HeldModelState::Loading | HeldModelState::Unspecified) => RankState::Initializing,
+        }
+    }
+}
+
+/// The ranks of a model's newest placement, in rank order: the executors that serve it
+/// together. Rank 0 serves the model's requests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelGroup {
+    pub sequence: u64,
+    pub ranks: Vec<GroupRank>,
+}
+
+impl ModelGroup {
+    /// The rank that keeps the group from serving: the first that failed, else the first that
+    /// is not ready. `None` when every rank is ready.
+    #[must_use]
+    pub fn not_ready(&self) -> Option<&GroupRank> {
+        self.ranks
+            .iter()
+            .find(|rank| rank.state() == RankState::Error)
+            .or_else(|| {
+                self.ranks
+                    .iter()
+                    .find(|rank| rank.state() != RankState::Ready)
+            })
+    }
+
+    /// The executor that holds rank 0.
+    #[must_use]
+    pub fn rank_zero_executor(&self) -> Option<&str> {
+        self.ranks.first().and_then(|rank| rank.executor.as_deref())
+    }
+}
+
+/// The ranks of `model`'s newest placement, by what the executors report in `held`: rank 0 is
+/// the newest that [`rank_zero_of`] finds, and each other rank is the executor that reports
+/// holding that rank of the same placement (the lowest id, if several do). `None` when no
+/// executor reports holding the model as rank 0.
+#[must_use]
+pub fn group_of<S: std::hash::BuildHasher>(
+    model: &str,
+    held: &HashMap<String, Vec<HeldModel>, S>,
+) -> Option<ModelGroup> {
+    let RankZero {
+        executor: zero_executor,
+        held: zero,
+    } = rank_zero_of(model, held)?;
+    let ranks = zero
+        .ranks
+        .iter()
+        .enumerate()
+        .map(|(rank, host)| {
+            let holder = if rank == 0 {
+                Some((zero_executor.clone(), zero.clone()))
+            } else {
+                held.iter()
+                    .filter_map(|(executor, models)| {
+                        models
+                            .iter()
+                            .find(|m| {
+                                m.model == model
+                                    && m.sequence == zero.sequence
+                                    && usize::try_from(m.rank).ok() == Some(rank)
+                            })
+                            .map(|m| (executor, m))
+                    })
+                    .min_by(|(a, _), (b, _)| a.cmp(b))
+                    .map(|(executor, m)| (executor.clone(), m.clone()))
+            };
+            let (executor, held) = holder.unzip();
+            GroupRank {
+                rank,
+                host: host.clone(),
+                executor,
+                held,
+            }
+        })
+        .collect();
+    Some(ModelGroup {
+        sequence: zero.sequence,
+        ranks,
+    })
+}
+
+/// The host of `address` (`host:port`, or `[v6]:port`), without the port.
+fn host_of(address: &str) -> String {
+    match address.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
+            host.to_string()
+        }
+        Some((host, port)) if port.parse::<u16>().is_ok() && host.starts_with('[') => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+        _ => address.to_string(),
+    }
+}
+
 fn partitions_unavailable(message: String) -> DataFusionError {
     DataFusionError::External(SpiceExternalError::partitions_unavailable(message))
 }
@@ -1561,6 +1936,24 @@ fn stamp_executor_statistics(
     statistics
 }
 
+/// `statistics` of a whole table scaled to a scan of `read` of its `total`
+/// partitions, as if rows spread evenly across partitions: row and byte counts
+/// scaled and inexact, column statistics inexact (their bounds still hold).
+fn share_of_statistics(statistics: Statistics, read: usize, total: usize) -> Statistics {
+    if total == 0 || read >= total {
+        return statistics;
+    }
+    // In u128, so the product of two `usize` values cannot overflow.
+    let scale = |count: usize| {
+        let scaled = count as u128 * read as u128 / total as u128;
+        usize::try_from(scaled).unwrap_or(usize::MAX)
+    };
+    let mut statistics = statistics.to_inexact();
+    statistics.num_rows = statistics.num_rows.map(scale);
+    statistics.total_byte_size = statistics.total_byte_size.map(scale);
+    statistics
+}
+
 /// Returns an empty list only when the table's partition metadata lists no
 /// partitions, or, with a `gate`, none that a query can read yet.
 ///
@@ -1570,7 +1963,8 @@ fn stamp_executor_statistics(
 /// A partition no ready executor has loaded fails the query, unless it is newer
 /// than the last time the whole table was loaded: the query then reads that
 /// complete set, as a single node reads its last refresh while the next one
-/// loads.
+/// loads. A complete set with no partition (discovery listed none) lets no
+/// partition be skipped.
 ///
 /// # Errors
 ///
@@ -1640,6 +2034,44 @@ fn get_partitions_from_store(
     };
 
     if table_metadata.partitions.is_empty() {
+        // Executors sharing one copy can still hold rows after discovery lists
+        // no partition (the source was emptied before the copy refreshed), so
+        // one executor that loaded the table reads it whole.
+        if let Some(gate) = gate.filter(|gate| gate.shared) {
+            let Some((executor_id, (_, client))) = executors
+                .iter()
+                .filter(|(id, _)| gate.loaded(id).is_some())
+                .min_by_key(|(id, _)| id.as_str())
+            else {
+                if let Some(node_id) = node_id {
+                    metrics::record_query_planning_failure(
+                        node_id,
+                        metrics::PlanningFailure::NoExecutors,
+                    );
+                }
+                return Err(partitions_unavailable(format!(
+                    "Cannot query {table}: no ready executor has loaded it; retry the query"
+                )));
+            };
+            if let Some(node_id) = node_id {
+                metrics::record_query_executor_count(node_id, 1);
+            }
+            let statistics =
+                stamp_executor_statistics(executor_statistics, executor_id, table, schema);
+            return Ok(Routed {
+                providers: vec![(
+                    flight_sql_table_provider(
+                        executor_id,
+                        (*client).clone(),
+                        table,
+                        Arc::clone(schema),
+                        statistics,
+                    ),
+                    Vec::new(),
+                )],
+                complete: Some(HashSet::new()),
+            });
+        }
         tracing::debug!("No partitions required for table {table}");
         return Ok(Routed {
             providers: Vec::new(),
@@ -1666,6 +2098,9 @@ fn get_partitions_from_store(
                 return Some((executor_id.as_str(), None));
             };
             let loaded = gate.loaded(executor_id)?;
+            if gate.shared {
+                return Some((executor_id.as_str(), None));
+            }
             let holds_others = loaded.iter().any(|key| {
                 owners
                     .get(key)
@@ -1703,6 +2138,18 @@ fn get_partitions_from_store(
                 .entry(executor_id.clone())
                 .or_default()
                 .push(partition_meta.partition_value.clone());
+        }
+        // On a shared copy, a partition no assigned executor serves yet (its
+        // executor left, or has not reported) is read from every ready one.
+        if !served && gate.is_some_and(|gate| gate.shared) {
+            for executor_id in usable.keys() {
+                served = true;
+                holders.entry(key.clone()).or_default().push(*executor_id);
+                executor_partition_map
+                    .entry((*executor_id).to_string())
+                    .or_default()
+                    .push(partition_meta.partition_value.clone());
+            }
         }
         if served {
             covered.push(partition_meta.partition_value.clone());
@@ -1778,8 +2225,19 @@ fn get_partitions_from_store(
             // coordinator's planner can size joins. Project the reported per-column
             // stats onto the leaf's (possibly projected) schema by name, carrying
             // num_rows and per-column min/max.
-            let statistics =
+            let mut statistics =
                 stamp_executor_statistics(executor_statistics, executor_id, table, schema);
+            // On a shared copy each executor reports the whole table, and this scan
+            // reads only some of its partitions.
+            if gate.is_some_and(|gate| gate.shared) {
+                statistics = statistics.map(|statistics| {
+                    share_of_statistics(
+                        statistics,
+                        partition_values.len(),
+                        table_metadata.partitions.len(),
+                    )
+                });
+            }
             let provider = flight_sql_table_provider(
                 executor_id,
                 (*client).clone(),
@@ -1839,11 +2297,17 @@ impl TablePartitionProvider for FederatedPartitionProvider {
                 .is_none()
     }
 
+    /// Each executor reads its partitions from the source.
+    fn reads_unlisted_partitions(&self, _tbl: &TableScan) -> bool {
+        false
+    }
+
     fn get_partitions(
         &self,
-        table: &TableReference,
+        scan: &TableScan,
         schema: &SchemaRef,
     ) -> DataFusionResult<PartitionProviders> {
+        let table = &scan.table_name;
         let (Ok(connections), Ok(flight_sql_clients)) = (
             self.connections.try_read(),
             self.flight_sql_clients.try_read(),
@@ -1919,6 +2383,160 @@ mod tests {
         assert_eq!(executors, [] as [String; 0]);
     }
 
+    /// The models an executor holds are those its current process reported last: an older
+    /// report, one from a replaced process, or the same models again change nothing, and they
+    /// go when the executor unregisters or restarts. A model's rank 0 is the executor that holds
+    /// it as rank 0 of its newest placement.
+    #[tokio::test]
+    async fn an_executors_held_models_are_its_current_processs_newest_report() {
+        use runtime_proto::HeldModelState::{Loading, Ready};
+        let held = |version: u64, models: Vec<HeldModel>| HeldModels { version, models };
+        let holding = |rank: u32, sequence: u64, state: runtime_proto::HeldModelState| {
+            let mut model = HeldModel {
+                model: "qwen".to_string(),
+                sequence,
+                rank,
+                ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+                ..HeldModel::default()
+            };
+            model.set_state(state);
+            model
+        };
+        let registry = make_registry().await;
+        let (tx1, _rx1) = mpsc::channel(1);
+        registry
+            .register("exec-a".to_string(), "run-1", None, tx1)
+            .await;
+        assert!(registry.record_held_models(
+            "exec-a",
+            "run-1",
+            held(2, vec![holding(0, 5, Loading)])
+        ));
+        assert!(
+            !registry.record_held_models("exec-a", "run-1", held(1, vec![holding(0, 5, Ready)])),
+            "an older report, sent on another scheduler's stream"
+        );
+        assert!(
+            !registry.record_held_models("exec-a", "run-1", held(3, vec![holding(0, 5, Loading)])),
+            "the same models again, as a reconnected stream replays them"
+        );
+        assert!(registry.record_held_models(
+            "exec-a",
+            "run-1",
+            held(4, vec![holding(0, 5, Ready)])
+        ));
+        let rank_zero = registry.rank_zero("qwen").expect("rank 0");
+        assert_eq!(rank_zero.executor, "exec-a");
+        assert_eq!(rank_zero.held.state(), Ready);
+        assert_eq!(registry.rank_zero("glm"), None);
+
+        let (tx2, _rx2) = mpsc::channel(1);
+        let b = registry
+            .register("exec-b".to_string(), "run-1", None, tx2)
+            .await;
+        // b holds rank 1 of the same placement, and rank 0 of a newer one.
+        assert!(registry.record_held_models(
+            "exec-b",
+            "run-1",
+            held(1, vec![holding(1, 5, Ready)])
+        ));
+        assert_eq!(
+            registry.rank_zero("qwen").expect("rank 0").executor,
+            "exec-a"
+        );
+        assert!(registry.record_held_models(
+            "exec-b",
+            "run-1",
+            held(2, vec![holding(0, 6, Loading)])
+        ));
+        let newest = registry.rank_zero("qwen").expect("rank 0");
+        assert_eq!(
+            (newest.executor.as_str(), newest.held.state()),
+            ("exec-b", Loading)
+        );
+
+        let (tx3, _rx3) = mpsc::channel(1);
+        registry
+            .register("exec-a".to_string(), "run-2", None, tx3)
+            .await;
+        assert!(
+            !registry.held_models_snapshot().contains_key("exec-a"),
+            "the restarted process holds nothing yet"
+        );
+        assert!(
+            !registry.record_held_models("exec-a", "run-1", held(9, vec![holding(0, 5, Ready)])),
+            "the replaced process reports late"
+        );
+        assert!(!registry.held_models_snapshot().contains_key("exec-a"));
+        assert_eq!(
+            registry.rank_zero("qwen").expect("rank 0").executor,
+            "exec-b"
+        );
+        assert!(registry.unregister("exec-b", b.connection).await);
+        assert_eq!(registry.rank_zero("qwen"), None);
+        assert!(!registry.held_models_snapshot().contains_key("exec-b"));
+    }
+
+    /// An executor's GPUs are the ones its current process reported: a report
+    /// from a process its restart replaced is refused, and the GPUs go when the
+    /// executor unregisters.
+    #[tokio::test]
+    async fn an_executors_gpus_are_its_current_processs() {
+        let gpu = |description: &str| GpuInventory {
+            gpus: vec![runtime_proto::Gpu {
+                description: description.to_string(),
+                total_bytes: 80 << 30,
+                free_bytes: 79 << 30,
+            }],
+            listed_for: 0,
+        };
+        let registry = make_registry().await;
+        let (tx1, _rx1) = mpsc::channel(1);
+        registry
+            .register("exec-a".to_string(), "run-1", None, tx1)
+            .await;
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-1", gpu("H100 0")),
+            GpuReport::Changed
+        );
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-1", gpu("H100 0")),
+            GpuReport::Unchanged,
+            "the same GPUs again, as a reconnected stream replays them"
+        );
+
+        let (tx2, _rx2) = mpsc::channel(1);
+        let restart = registry
+            .register("exec-a".to_string(), "run-2", None, tx2)
+            .await;
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-2", gpu("H100 1")),
+            GpuReport::Changed
+        );
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-1", gpu("H100 0")),
+            GpuReport::Refused,
+            "the replaced process reports late"
+        );
+        assert_eq!(
+            registry.gpus_snapshot(),
+            HashMap::from([("exec-a".to_string(), gpu("H100 1"))])
+        );
+        let listed = GpuInventory {
+            listed_for: 7,
+            ..gpu("H100 1")
+        };
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-2", listed.clone()),
+            GpuReport::Changed,
+            "an answer to a newer request is news, though the GPUs are the same"
+        );
+        assert_eq!(registry.gpus_snapshot()["exec-a"], listed);
+
+        assert!(registry.unregister("exec-a", restart.connection).await);
+        assert!(registry.gpus_snapshot().is_empty());
+    }
+
     /// An executor id belongs to the node whose certificate registered it for as
     /// long as that registration lasts: another node's claim — even one from a
     /// newer process, which would otherwise read as a restart and replace it — is
@@ -1973,6 +2591,42 @@ mod tests {
             .register("exec-a".to_string(), "run-3", Some(intruder), tx4)
             .await;
         assert_eq!(takeover.registration, ExecutorRegistration::Restarted);
+    }
+
+    /// A request is from a connected executor only when its certificate is the one the
+    /// executor registered with, and only while that registration lasts.
+    #[tokio::test]
+    async fn a_request_is_from_an_executor_only_under_its_own_certificate() {
+        use crate::peer::test_support::identity;
+
+        let registry = make_registry().await;
+        let executor = identity("executor-a");
+        let other = identity("executor-b");
+        assert!(!registry.is_connected_as("exec-a", Some(&executor)));
+
+        let (tx, _rx) = mpsc::channel(1);
+        let registered = registry
+            .register("exec-a".to_string(), "run-1", Some(executor.clone()), tx)
+            .await;
+        assert!(registry.is_connected_as("exec-a", Some(&executor)));
+        assert!(!registry.is_connected_as("exec-a", Some(&other)));
+        assert!(
+            !registry.is_connected_as("exec-a", None),
+            "a node without a certificate is not the executor"
+        );
+        assert!(!registry.is_connected_as("exec-b", Some(&executor)));
+
+        assert!(registry.unregister("exec-a", registered.connection).await);
+        assert!(!registry.is_connected_as("exec-a", Some(&executor)));
+
+        let (tx, _rx) = mpsc::channel(1);
+        registry
+            .register("exec-c".to_string(), "run-1", None, tx)
+            .await;
+        assert!(
+            registry.is_connected_as("exec-c", None),
+            "without cluster mTLS no node is identified"
+        );
     }
 
     #[tokio::test]
@@ -2031,6 +2685,112 @@ mod tests {
     /// is not ready until the new process registers its own. An endpoint the new
     /// process registered before its control stream connected is kept. Broadcast
     /// joins reach executors at these endpoints, not at their identity.
+    #[test]
+    fn a_rank_is_reached_at_the_host_of_its_endpoint() {
+        assert_eq!(host_of("10.0.0.7:50051"), "10.0.0.7");
+        assert_eq!(host_of("executor-0.spiced:50051"), "executor-0.spiced");
+        assert_eq!(host_of("[fd00::7]:50051"), "fd00::7");
+        assert_eq!(host_of("10.0.0.7"), "10.0.0.7");
+    }
+
+    /// The placer wakes for each input it places models by: an executor's
+    /// GPUs, its Flight endpoint, and its leaving. A report sent again does not
+    /// wake it.
+    #[tokio::test]
+    async fn the_model_placer_wakes_when_what_it_places_by_changes() {
+        let woken = |wakeups: &Notify| {
+            let notified = wakeups.notified();
+            futures::pin_mut!(notified);
+            futures::FutureExt::now_or_never(notified).is_some()
+        };
+        let registry = make_registry().await;
+        let wakeups = registry.model_placer_wakeups();
+        let (tx, _rx) = mpsc::channel(1);
+        let registration = registry
+            .register("exec-a".to_string(), "run-1", None, tx)
+            .await;
+        assert!(!woken(&wakeups));
+
+        registry
+            .insert_flight_sql_client(
+                "exec-a".to_string(),
+                "10.0.0.7:50051".to_string(),
+                "run-1",
+                dummy_flight_sql_client(),
+            )
+            .await;
+        assert!(woken(&wakeups), "a Flight endpoint");
+        assert_eq!(
+            registry.executor_hosts_snapshot(),
+            HashMap::from([(
+                "exec-a".to_string(),
+                ExecutorHost {
+                    host: "10.0.0.7".to_string(),
+                    process_id: "run-1".to_string(),
+                }
+            )])
+        );
+
+        let _ = registry.record_gpus("exec-a", "run-1", GpuInventory::default());
+        assert!(woken(&wakeups), "the GPUs");
+        let _ = registry.record_gpus("exec-a", "run-1", GpuInventory::default());
+        assert!(!woken(&wakeups), "the same GPUs again");
+
+        assert!(registry.unregister("exec-a", registration.connection).await);
+        assert!(woken(&wakeups), "the executor leaves");
+        assert!(registry.executor_hosts_snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restart_drops_the_gpus_and_models_of_the_earlier_run() {
+        let woken = |wakeups: &Notify| {
+            let notified = wakeups.notified();
+            futures::pin_mut!(notified);
+            futures::FutureExt::now_or_never(notified).is_some()
+        };
+        let registry = make_registry().await;
+        let wakeups = registry.model_placer_wakeups();
+        let (tx1, _rx1) = mpsc::channel(1);
+        let (tx2, _rx2) = mpsc::channel(1);
+        registry
+            .register("exec-a".to_string(), "run-1", None, tx1)
+            .await;
+        let _ = registry.record_gpus(
+            "exec-a",
+            "run-1",
+            GpuInventory {
+                listed_for: 5,
+                ..GpuInventory::default()
+            },
+        );
+        assert!(registry.record_held_models(
+            "exec-a",
+            "run-1",
+            HeldModels {
+                version: 1,
+                models: vec![HeldModel {
+                    model: "qwen".to_string(),
+                    sequence: 5,
+                    ranks: vec!["10.0.0.1".to_string()],
+                    ..HeldModel::default()
+                }],
+            }
+        ));
+        let _ = woken(&wakeups);
+
+        let restart = registry
+            .register("exec-a".to_string(), "run-2", None, tx2)
+            .await;
+        assert_eq!(restart.registration, ExecutorRegistration::Restarted);
+        assert!(registry.gpus_snapshot().is_empty());
+        assert!(registry.held_models_snapshot().is_empty());
+        assert_eq!(registry.rank_zero("qwen"), None);
+        assert!(
+            woken(&wakeups),
+            "the placer places what the earlier run held again"
+        );
+    }
+
     #[tokio::test]
     async fn a_restart_drops_the_endpoint_of_the_earlier_run() {
         let registry = make_registry().await;
@@ -3043,7 +3803,7 @@ mod tests {
         let table = TableReference::bare("t");
 
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("the table has no partition metadata");
         assert!(
             runtime_datafusion::error::is_partitions_unavailable(&error),
@@ -3057,9 +3817,27 @@ mod tests {
         // An accelerated table whose partitions are not discovered, such as one
         // created by DDL, is read from one executor.
         let partitions = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), false)
+            .resolve_accelerated_partitions(&table, &id_schema(), false, false)
             .expect("a table that is not discovered resolves");
         assert_eq!(partitions.len(), 1);
+    }
+
+    /// A scan of `table` from a source with no rows.
+    fn scan_of(table: &TableReference) -> TableScan {
+        let source: Arc<dyn datafusion::catalog::TableProvider> =
+            Arc::new(datafusion::datasource::empty::EmptyTable::new(id_schema()));
+        let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(
+            table.clone(),
+            datafusion::datasource::provider_as_source(source),
+            None,
+        )
+        .expect("scan")
+        .build()
+        .expect("plan");
+        let datafusion::logical_expr::LogicalPlan::TableScan(scan) = plan else {
+            panic!("a table scan");
+        };
+        scan
     }
 
     /// Each executor of a federated table is read for the partitions it serves,
@@ -3090,7 +3868,7 @@ mod tests {
             .expect("assign");
 
         let mut served: Vec<Vec<String>> = FederatedPartitionProvider::from_registry(&registry)
-            .get_partitions(&table, &id_schema())
+            .get_partitions(&scan_of(&table), &id_schema())
             .expect("resolve")
             .into_iter()
             .map(|(_, values)| {
@@ -3216,7 +3994,7 @@ mod tests {
         let table = seed_assigned(&registry, &["executor-1", "executor-1"]).await;
 
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("no partition is loaded");
         assert!(
             error
@@ -3231,9 +4009,144 @@ mod tests {
             HashMap::from([("executor-1".to_string(), loaded("", &[0, 1]))]),
         );
         let partitions = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("every partition is loaded");
         assert_eq!(partitions.len(), 1);
+    }
+
+    /// When discovery lists no partition, executors sharing one copy may still
+    /// hold its rows, so one executor that loaded the table reads it whole;
+    /// executors that each hold only their partitions read nothing.
+    #[tokio::test]
+    async fn a_shared_copy_with_no_discovered_partition_is_read_whole() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        ready_executor(&registry, "executor-2", "").await;
+        let table = seed_assigned(&registry, &[]).await;
+
+        let error = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, true)
+            .expect_err("no executor has loaded the table");
+        assert!(
+            error
+                .to_string()
+                .contains("no ready executor has loaded it"),
+            "unexpected error: {error}"
+        );
+        assert!(runtime_datafusion::error::is_partitions_unavailable(&error));
+
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([("executor-2".to_string(), loaded("", &[]))]),
+        );
+        let partitions = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, true)
+            .expect("an executor loaded the table");
+        assert_eq!(partitions.len(), 1);
+        assert!(
+            partitions[0].1.is_empty(),
+            "the executor reads the whole table"
+        );
+
+        let partitions = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("no partition to read");
+        assert!(partitions.is_empty());
+    }
+
+    /// After discovery lists no partition and then lists partitions again, a
+    /// query fails until an executor serves them, rather than reading the empty
+    /// listing as the whole table.
+    #[tokio::test]
+    async fn partitions_listed_after_an_empty_discovery_are_not_skipped() {
+        for shared in [false, true] {
+            let registry = make_registry().await;
+            ready_executor(&registry, "executor-1", "").await;
+            let table = seed_assigned(&registry, &[]).await;
+            registry.set_loaded_partitions(
+                &table,
+                HashMap::from([("executor-1".to_string(), loaded("", &[]))]),
+            );
+            registry
+                .resolve_accelerated_partitions(&table, &id_schema(), true, shared)
+                .expect("the empty listing resolves");
+
+            let store = registry.accelerations_partition_store();
+            store
+                .apply_discovery(
+                    &table,
+                    &["bucket(2, id)".to_string()],
+                    &[bucket(0), bucket(1)],
+                    &[],
+                )
+                .await
+                .expect("discover partitions");
+            for partition in [bucket(0), bucket(1)] {
+                store
+                    .assign_partition(&table, &partition, "executor-1")
+                    .await
+                    .expect("assign partition");
+            }
+            registry.set_loaded_partitions(&table, HashMap::new());
+
+            let error = registry
+                .resolve_accelerated_partitions(&table, &id_schema(), true, shared)
+                .expect_err("no executor serves the listed partitions");
+            assert!(
+                error
+                    .to_string()
+                    .contains("no ready executor serves 2 of its 2 partitions"),
+                "shared={shared}: unexpected error: {error}"
+            );
+            assert!(runtime_datafusion::error::is_partitions_unavailable(&error));
+        }
+    }
+
+    /// A complete set read before discovery listed no partition is not one a
+    /// later partition may be skipped against: the rows it held may be there.
+    #[tokio::test]
+    async fn a_complete_set_from_before_an_empty_discovery_is_not_skipped_against() {
+        let registry = make_registry().await;
+        ready_executor(&registry, "executor-1", "").await;
+        let table = seed_assigned(&registry, &["executor-1"]).await;
+        registry.set_loaded_partitions(
+            &table,
+            HashMap::from([("executor-1".to_string(), loaded("", &[0]))]),
+        );
+        registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("the whole table is loaded");
+
+        let store = registry.accelerations_partition_store();
+        let expressions = ["bucket(2, id)".to_string()];
+        store
+            .apply_discovery(&table, &expressions, &[], &[bucket(0)])
+            .await
+            .expect("discover no partition");
+        registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect("the empty listing resolves");
+
+        store
+            .apply_discovery(&table, &expressions, &[bucket(0), bucket(1)], &[])
+            .await
+            .expect("discover partitions");
+        for partition in [bucket(0), bucket(1)] {
+            store
+                .assign_partition(&table, &partition, "executor-1")
+                .await
+                .expect("assign partition");
+        }
+        let error = registry
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
+            .expect_err("the new partition has not loaded");
+        assert!(
+            error
+                .to_string()
+                .contains("no ready executor serves 1 of its 2 partitions"),
+            "unexpected error: {error}"
+        );
+        assert!(runtime_datafusion::error::is_partitions_unavailable(&error));
     }
 
     /// Partitions an earlier process of the executor reported loaded do not
@@ -3249,7 +4162,7 @@ mod tests {
         );
 
         registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("the loaded partition belongs to an earlier process");
     }
 
@@ -3266,7 +4179,7 @@ mod tests {
             HashMap::from([("executor-1".to_string(), loaded("", &[0]))]),
         );
         registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("the whole table is loaded");
 
         let store = registry.accelerations_partition_store();
@@ -3279,7 +4192,7 @@ mod tests {
             .await
             .expect("assign partition");
         let partitions = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("the new partition is skipped until it loads");
         assert_eq!(partitions.len(), 1);
 
@@ -3288,7 +4201,7 @@ mod tests {
             HashMap::from([("executor-1".to_string(), loaded("", &[1]))]),
         );
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("a partition of the complete set is no longer loaded");
         assert!(
             error
@@ -3310,7 +4223,7 @@ mod tests {
             HashMap::from([("executor-1".to_string(), loaded("", &[0]))]),
         );
         registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("the whole table is loaded");
 
         let store = registry.accelerations_partition_store();
@@ -3328,7 +4241,7 @@ mod tests {
             .await
             .expect("assign partition");
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("the replacement has not loaded");
         assert!(
             error
@@ -3355,7 +4268,7 @@ mod tests {
         );
 
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("executor-1 also holds executor-2's partition");
         assert!(
             error
@@ -3392,7 +4305,7 @@ mod tests {
             .await;
 
         let error = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect_err("no partition has a ready executor");
         assert!(
             error
@@ -3413,7 +4326,7 @@ mod tests {
             .expect("seed partitions");
 
         let partitions = registry
-            .resolve_accelerated_partitions(&table, &id_schema(), true)
+            .resolve_accelerated_partitions(&table, &id_schema(), true, false)
             .expect("a table with no partitions resolves");
         assert!(partitions.is_empty());
     }
@@ -3601,5 +4514,102 @@ mod tests {
             "got {err:?}"
         );
         assert!(!err.is_retryable());
+    }
+
+    /// A shared copy's whole-table statistics, scaled to the partitions a scan reads.
+    #[test]
+    fn a_scan_of_some_partitions_gets_their_share_of_the_statistics() {
+        let whole = Statistics {
+            num_rows: Precision::Exact(1_000),
+            total_byte_size: Precision::Exact(8_000),
+            column_statistics: vec![],
+        };
+        let half = super::share_of_statistics(whole.clone(), 2, 4);
+        assert_eq!(half.num_rows, Precision::Inexact(500));
+        assert_eq!(half.total_byte_size, Precision::Inexact(4_000));
+        assert_eq!(super::share_of_statistics(whole.clone(), 4, 4), whole);
+        assert_eq!(super::share_of_statistics(whole.clone(), 1, 0), whole);
+
+        // A count whose product with the share overflows `usize` still scales.
+        let huge = Statistics {
+            num_rows: Precision::Exact(usize::MAX),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![],
+        };
+        assert_eq!(
+            super::share_of_statistics(huge, 3, 4).num_rows,
+            Precision::Inexact(usize::MAX / 4 * 3 + (usize::MAX % 4) * 3 / 4)
+        );
+    }
+
+    /// A model's group is ready only when the executor of each rank of its newest placement
+    /// reports that rank ready. A rank whose executor left, or reports another placement, is
+    /// missing, and a failed rank is named before one that loads.
+    #[test]
+    fn a_models_group_is_ready_only_when_each_rank_of_its_placement_is() {
+        use runtime_proto::HeldModelState::{Error, Loading, Ready};
+        let holding = |rank: u32, sequence: u64, state: HeldModelState| {
+            let mut model = HeldModel {
+                model: "glm".to_string(),
+                sequence,
+                rank,
+                ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+                error: if state == Error {
+                    "out of memory".to_string()
+                } else {
+                    String::new()
+                },
+                ..HeldModel::default()
+            };
+            model.set_state(state);
+            model
+        };
+        let states = |group: &ModelGroup| -> Vec<(Option<String>, RankState)> {
+            group
+                .ranks
+                .iter()
+                .map(|rank| (rank.executor.clone(), rank.state()))
+                .collect()
+        };
+        let mut held = HashMap::from([
+            ("exec-a".to_string(), vec![holding(0, 5, Ready)]),
+            ("exec-b".to_string(), vec![holding(1, 5, Ready)]),
+        ]);
+        let group = group_of("glm", &held).expect("a group");
+        assert_eq!(
+            states(&group),
+            [
+                (Some("exec-a".to_string()), RankState::Ready),
+                (Some("exec-b".to_string()), RankState::Ready)
+            ]
+        );
+        assert_eq!(group.not_ready(), None);
+        assert_eq!(group.rank_zero_executor(), Some("exec-a"));
+        assert_eq!(group.ranks[1].host, "10.0.0.2");
+
+        // b left: rank 0 still reports ready, and the group is not
+        held.remove("exec-b");
+        let group = group_of("glm", &held).expect("a group");
+        assert_eq!(
+            group.not_ready().map(|rank| (rank.rank, rank.state())),
+            Some((1, RankState::Missing))
+        );
+
+        // b reports rank 1 of a newer placement, which is not this group's
+        held.insert("exec-b".to_string(), vec![holding(1, 6, Ready)]);
+        let group = group_of("glm", &held).expect("a group");
+        assert_eq!(group.ranks[1].state(), RankState::Missing);
+
+        // a failed rank is named before one that loads
+        held.insert("exec-a".to_string(), vec![holding(0, 5, Loading)]);
+        held.insert("exec-b".to_string(), vec![holding(1, 5, Error)]);
+        let group = group_of("glm", &held).expect("a group");
+        let blocked = group.not_ready().expect("a rank not ready");
+        assert_eq!(
+            (blocked.rank, blocked.state(), blocked.executor.as_deref()),
+            (1, RankState::Error, Some("exec-b"))
+        );
+
+        assert_eq!(group_of("qwen", &held), None);
     }
 }

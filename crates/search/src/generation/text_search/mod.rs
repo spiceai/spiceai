@@ -73,6 +73,7 @@ pub mod index;
 mod negative_query;
 pub mod query;
 pub mod text_match;
+mod tie_break;
 mod util;
 
 #[derive(Debug, Snafu)]
@@ -449,7 +450,7 @@ impl FullTextSearchFieldIndex {
         filters: &[Box<dyn Query>],
         limit: usize,
     ) -> Result<Vec<(Score, DocAddress)>> {
-        let text_query = parse_user_query(&self.query_parser(), literal)?;
+        let text_query = parse_user_query(&self.query_parser(), &self.index_schema, literal)?;
 
         // `Must`-combine each pushed-down SQL filter with the full-text clause so the top-K is
         // computed over the filtered document set (the filter is applied inside the index, not
@@ -458,7 +459,10 @@ impl FullTextSearchFieldIndex {
             text_query
         } else {
             let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(filters.len() + 1);
-            clauses.push((Occur::Must, text_query));
+            clauses.push((
+                Occur::Must,
+                negative_query::keep_range_score(text_query, &self.index_schema),
+            ));
             for f in filters {
                 clauses.push((
                     Occur::Must,
@@ -473,9 +477,33 @@ impl FullTextSearchFieldIndex {
             return Ok(Vec::new());
         }
 
-        searcher
-            .search(&q, &TopDocs::with_limit(limit).order_by_score())
-            .context(TextSearchSnafu)
+        // One hit past `limit` shows whether documents tie at the cutoff.
+        let probe = top_docs_limit(limit.saturating_add(1), searcher.num_docs());
+        let hits = searcher
+            .search(&q, &TopDocs::with_limit(probe).order_by_score())
+            .context(TextSearchSnafu)?;
+
+        // `TopDocs` breaks score ties by `DocAddress`, which differs between index builds of the
+        // same data; re-draw the cutoff by primary key so a search returns the same rows on every
+        // start. See `tie_break`.
+        tie_break::rank_hits(
+            searcher,
+            q.as_ref(),
+            &self.primary_key_fields(),
+            hits,
+            limit,
+        )
+        .context(TextSearchSnafu)
+    }
+
+    /// The index fields that hold the primary key, in primary-key order. Primary-key columns are
+    /// always stored (see `index::FullTextDatabaseIndex`); a column missing from the index is
+    /// skipped.
+    fn primary_key_fields(&self) -> Vec<tantivy::schema::Field> {
+        self.primary_key
+            .iter()
+            .filter_map(|pk| self.index_schema.get_field(pk).ok())
+            .collect()
     }
 
     /// Resolve a slice of scored hits' stored document contents into JSON. Kept separate from
@@ -542,20 +570,24 @@ fn top_docs_limit(requested: usize, num_docs: u64) -> usize {
 ///
 /// The parsed query is rewritten so `AND NOT` and a leading `NOT` match documents; see
 /// [`negative_query`].
-fn parse_user_query(parser: &QueryParser, literal: &str) -> Result<Box<dyn Query>> {
+fn parse_user_query(
+    parser: &QueryParser,
+    schema: &tantivy::schema::Schema,
+    literal: &str,
+) -> Result<Box<dyn Query>> {
     match parser.parse_query(literal) {
-        Ok(parsed) => Ok(negative_query::rewrite_negative_clauses(parsed)),
+        Ok(parsed) => Ok(negative_query::rewrite_negative_clauses(parsed, schema)),
         // Tantivy rejects a query of only excluding terms (`NOT x`, `-x`). Its
         // lenient parser already inserts `AllQuery`; the rewrite below turns that
         // into `Must(AllQuery)` plus the `MustNot` clauses (every document except
         // `x`). Other parse failures still fall back to a bag-of-words OR.
         Err(QueryParserError::AllButQueryForbidden) => {
             let (parsed, _) = parser.parse_query_lenient(literal);
-            Ok(negative_query::rewrite_negative_clauses(parsed))
+            Ok(negative_query::rewrite_negative_clauses(parsed, schema))
         }
         Err(_) => parser
             .build_query_from_user_input_ast(parse_query_literal(literal))
-            .map(negative_query::rewrite_negative_clauses)
+            .map(|parsed| negative_query::rewrite_negative_clauses(parsed, schema))
             .context(InvalidTextSearchQuerySnafu {
                 query: literal.to_string(),
             }),
@@ -568,12 +600,16 @@ fn parse_user_query(parser: &QueryParser, literal: &str) -> Result<Box<dyn Query
 /// boolean predicate, and a bag-of-words fallback would silently match a different set of rows.
 /// A query of only excluding terms (`-x`, `NOT x`) and `AND NOT` are handled as in
 /// [`parse_user_query`].
-fn parse_match_query(parser: &QueryParser, literal: &str) -> Result<Box<dyn Query>> {
+fn parse_match_query(
+    parser: &QueryParser,
+    schema: &tantivy::schema::Schema,
+    literal: &str,
+) -> Result<Box<dyn Query>> {
     match parser.parse_query(literal) {
-        Ok(parsed) => Ok(negative_query::rewrite_negative_clauses(parsed)),
+        Ok(parsed) => Ok(negative_query::rewrite_negative_clauses(parsed, schema)),
         Err(QueryParserError::AllButQueryForbidden) => {
             let (parsed, _) = parser.parse_query_lenient(literal);
-            Ok(negative_query::rewrite_negative_clauses(parsed))
+            Ok(negative_query::rewrite_negative_clauses(parsed, schema))
         }
         Err(source) => Err(Error::InvalidTextSearchQueryError {
             source,
@@ -596,7 +632,7 @@ pub(crate) fn parse_text_match(
         tokenizers.clone(),
     );
     parser.allow_regexes();
-    parse_match_query(&parser, literal)
+    parse_match_query(&parser, schema, literal)
 }
 
 /// Unscored, unlimited matching for the `text_match` SQL predicate.
@@ -1080,11 +1116,15 @@ pub struct FullTextSearchCandidate {
 
 #[async_trait]
 impl CandidateGeneration for FullTextSearchCandidate {
-    fn search(&self, query: String) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+    fn search(
+        &self,
+        query: String,
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn TableProvider>, DataFusionError> {
         Ok(Arc::new(FullTextSearchQuery {
             index: Arc::clone(&self.inner),
             query,
-            pre_limit: None,
+            pre_limit: limit,
         }))
     }
 
@@ -1199,10 +1239,142 @@ pub(crate) mod tests {
         schema::{Schema, TEXT},
     };
 
-    fn text_parser() -> QueryParser {
+    /// An in-memory index over (`id`, `content`) with one segment per entry of `segments`, each
+    /// holding the given ids in that order. Every id below 100 gets the same `content`, so those
+    /// documents tie on score; id 100 repeats the term and outranks them.
+    fn tied_index(segments: &[&[i64]]) -> super::FullTextSearchFieldIndex {
+        let mut builder = Schema::builder();
+        let id = builder.add_i64_field("id", tantivy::schema::STORED | tantivy::schema::INDEXED);
+        let content = builder.add_text_field("content", TEXT);
+        let index = Index::create_in_ram(builder.build());
+        let mut writer: tantivy::IndexWriter = index
+            .writer_with_num_threads(1, 15_000_000)
+            .expect("index writer");
+        writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+        for segment in segments {
+            for &doc_id in *segment {
+                let text = if doc_id == 100 {
+                    "notornis notornis pearls"
+                } else {
+                    "notornis pearls quickly"
+                };
+                writer
+                    .add_document(tantivy::doc!(id => doc_id, content => text))
+                    .expect("add document");
+            }
+            writer.commit().expect("commit segment");
+        }
+        let reader = index.reader().expect("index reader");
+        reader.reload().expect("reload reader");
+        super::FullTextSearchFieldIndex::try_new(
+            reader,
+            "content".to_string(),
+            vec!["id".to_string()],
+        )
+        .expect("full-text index")
+    }
+
+    fn top_ids(fts: &super::FullTextSearchFieldIndex, limit: usize) -> Vec<i64> {
+        let searcher = fts.reader.searcher();
+        let id = fts.index_schema.get_field("id").expect("id field");
+        fts.search_top_docs(&searcher, "notornis", &[], limit)
+            .expect("search")
+            .into_iter()
+            .map(|(_, address)| {
+                let doc: tantivy::TantivyDocument = searcher.doc(address).expect("stored doc");
+                match tantivy::schema::OwnedValue::from(doc.get_first(id).expect("stored id")) {
+                    tantivy::schema::OwnedValue::I64(id) => id,
+                    other => panic!("expected an i64 id, got {other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    /// A conjunction inside an `OR` adds neither rows nor score to documents that hold only one of
+    /// its terms: <https://github.com/quickwit-oss/tantivy/issues/3086>.
+    #[test]
+    fn a_nested_conjunction_does_not_match_or_score_a_partial_match() {
+        for (last, expected) in [
+            ("driver left pad", vec![0, 6000]),
+            ("driver left other", vec![0, 6000, 6001]),
+        ] {
+            let mut builder = Schema::builder();
+            let content = builder.add_text_field("content", TEXT);
+            let index = Index::create_in_ram(builder.build());
+            let mut writer: tantivy::IndexWriter = index
+                .writer_with_num_threads(1, 15_000_000)
+                .expect("index writer");
+            for id in 0..=6001 {
+                let text = match id {
+                    0 | 6000 => "driver other pad",
+                    1..=3 => "right pad pad",
+                    5000 => "left right pad",
+                    6001 => last,
+                    _ => "pad pad pad",
+                };
+                writer
+                    .add_document(tantivy::doc!(content => text))
+                    .expect("add document");
+            }
+            writer.commit().expect("commit segment");
+            let searcher = index.reader().expect("index reader").searcher();
+            assert_eq!(searcher.segment_readers().len(), 1);
+
+            let parser = QueryParser::for_index(&index, vec![content]);
+            let query = parse_user_query(
+                &parser,
+                searcher.schema(),
+                "driver AND ((left AND right) OR other)",
+            )
+            .expect("query parses");
+            let mut hits = searcher
+                .search(
+                    &query,
+                    &tantivy::collector::TopDocs::with_limit(10).order_by_score(),
+                )
+                .expect("search");
+            hits.sort_by_key(|(_, address)| address.doc_id);
+
+            let ids: Vec<_> = hits.iter().map(|(_, address)| address.doc_id).collect();
+            assert_eq!(ids, expected, "last document {last:?}");
+            assert!(
+                hits.windows(2)
+                    .all(|pair| pair[0].0.total_cmp(&pair[1].0).is_eq()),
+                "equal documents score alike: {hits:?}"
+            );
+        }
+    }
+
+    /// Documents tied on score at the `limit` cutoff are chosen by primary key, not by where the
+    /// index happened to write them. Tantivy alone breaks ties by `DocAddress`, which made
+    /// `text_search(supplier, 'notornis', s_comment, 5)` return a different set of rows on each
+    /// fresh start (8 rows tied for 4 slots).
+    #[test]
+    fn test_ties_at_the_limit_are_broken_by_primary_key() {
+        let layouts: [&[&[i64]]; 4] = [
+            &[&[100, 8, 7, 6, 5, 4, 3, 2, 1]],
+            &[&[100, 1, 2, 3, 4, 5, 6, 7, 8]],
+            &[&[8, 7, 6, 5], &[100], &[4, 3, 2, 1]],
+            &[&[5, 1], &[7, 3, 100], &[8, 2], &[6, 4]],
+        ];
+        for layout in layouts {
+            let fts = tied_index(layout);
+            assert_eq!(top_ids(&fts, 1), vec![100], "layout {layout:?}");
+            assert_eq!(top_ids(&fts, 5), vec![100, 1, 2, 3, 4], "layout {layout:?}");
+            // Fewer matches than `limit`: every hit, ties ordered by primary key.
+            assert_eq!(
+                top_ids(&fts, 20),
+                vec![100, 1, 2, 3, 4, 5, 6, 7, 8],
+                "layout {layout:?}"
+            );
+        }
+    }
+
+    fn text_parser() -> (QueryParser, Schema) {
         let mut builder = Schema::builder();
         let text = builder.add_text_field("text", TEXT);
-        QueryParser::for_index(&Index::create_in_ram(builder.build()), vec![text])
+        let index = Index::create_in_ram(builder.build());
+        (QueryParser::for_index(&index, vec![text]), index.schema())
     }
 
     /// A `*` that Tantivy's grammar read as an exists query with no field panicked inside the
@@ -1210,7 +1382,7 @@ pub(crate) mod tests {
     /// the vendored `tantivy-query-grammar` fix.
     #[test]
     fn test_fieldless_star_does_not_panic() {
-        let parser = text_parser();
+        let (parser, schema) = text_parser();
         let mut queries = vec![
             "- *".to_string(),
             "+ *".to_string(),
@@ -1231,7 +1403,7 @@ pub(crate) mod tests {
             }
         }
         for q in &queries {
-            parse_user_query(&parser, q).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+            parse_user_query(&parser, &schema, q).unwrap_or_else(|e| panic!("{q:?}: {e}"));
         }
     }
 
@@ -1239,12 +1411,12 @@ pub(crate) mod tests {
     /// plus whitespace the grammar's rules disagree on, parses without a panic.
     #[test]
     fn test_short_queries_never_panic() {
-        let parser = text_parser();
+        let (parser, schema) = text_parser();
         let alphabet: Vec<char> = "a* ()\"[]:^'{}\\+-/\u{a0}".chars().collect();
         let mut digits = Vec::new();
         loop {
             let q: String = digits.iter().map(|&d| alphabet[d]).collect();
-            parse_user_query(&parser, &q).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+            parse_user_query(&parser, &schema, &q).unwrap_or_else(|e| panic!("{q:?}: {e}"));
             // Advance `digits` as an odometer over `alphabet`, growing to four characters.
             let mut pos = digits.len();
             loop {
@@ -1278,9 +1450,9 @@ pub(crate) mod tests {
     /// A query nested deeper than the grammar accepts is searched as its words.
     #[test]
     fn test_deeply_nested_query_falls_back_to_words() {
-        let parser = text_parser();
+        let (parser, schema) = text_parser();
         let q = format!("{}a{}", "(".repeat(32), ")".repeat(32));
-        parse_user_query(&parser, &q).unwrap_or_else(|e| panic!("{q:?}: {e}"));
+        parse_user_query(&parser, &schema, &q).unwrap_or_else(|e| panic!("{q:?}: {e}"));
     }
 
     #[test]

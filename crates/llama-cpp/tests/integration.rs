@@ -24,4 +24,6 @@ limitations under the License.
 
 mod gguf_corruption;
 mod grammar;
+mod rpc_server;
 mod special;
+mod split;

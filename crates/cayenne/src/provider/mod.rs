@@ -93,12 +93,16 @@ pub(crate) mod file_aggregate_cache;
 pub(crate) mod file_aggregate_exec;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
+mod finish_when_dropped;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
 pub(crate) mod hand_over;
+pub(crate) mod held_rows;
 pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
+pub(crate) mod key_vector_spans;
+pub(crate) mod left_keys;
 pub(crate) mod lookup_index;
 pub(crate) mod maintenance;
 pub(crate) mod maintenance_metrics;
@@ -128,6 +132,7 @@ pub(crate) mod runtime_restricted_scan;
 pub(crate) mod scan;
 pub(crate) mod scan_cache_store;
 pub(crate) mod scan_file_statistics;
+pub(crate) mod selective_branch;
 #[cfg(test)]
 mod seq_shift_bench;
 pub(crate) mod sink;
@@ -164,6 +169,7 @@ pub use compaction::{
 };
 pub use context::CayenneContext;
 pub use hand_over::WritePermit;
+pub use held_rows::{HeldRows, INGEST_LOG_CHECKPOINT, TableHeldRows};
 pub use inline_flush::{InlineFlushHold, InlineFlushStep};
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
@@ -187,17 +193,19 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
+pub use staged_files::merged_snapshot::{HandedOutMerge, MergedSnapshot};
 pub use staged_files::{
-    StagedBatch, StagedBatchId, StagedCommit, StagedFile,
+    StageAs, StagedBatch, StagedBatchId, StagedCheckpoint, StagedCommit, StagedFile, StagedRows,
+    StagedRowsBound, StagedTextRun, StagedTextRunFile,
     check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
-    CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
-    IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath, LookupIndexSnapshotHold,
-    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
-    sort_fits_one_merge,
+    BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
+    FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
+    LookupIndexSnapshotHold, MergeCommitOutcome, PartlyVisibleBatch, PreparedAppendSnapshotPublish,
+    ScanViewReuse, SnapshotDirPins, TextQueryHold, commit_lags, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -349,6 +357,17 @@ pub enum Error {
     #[snafu(display("Table '{table}' may be in an inconsistent state: {message}"))]
     IncompleteWrite { table: String, message: String },
 
+    /// An UPDATE whose change committed, after which making it visible on
+    /// this instance failed. The table refuses work until it is reloaded from
+    /// its catalog, and the statement must not run again.
+    #[snafu(display(
+        "Failed to show the committed UPDATE of dataset '{table}' to queries: {source}. The UPDATE committed, so do not run it again. The dataset reloads before it serves queries again. Report this at https://github.com/spiceai/spiceai/issues"
+    ))]
+    UpdateCommittedUnpublished {
+        table: String,
+        source: tokio::task::JoinError,
+    },
+
     /// A transaction across datasets whose outcome Spice could not learn: it
     /// committed on all of them or on none. The message names the datasets,
     /// what each refuses until Spice learns the outcome, and the cause.
@@ -361,6 +380,11 @@ pub enum Error {
         "Failed to stage an append for dataset '{table}': {reason}, so its appends commit where they are written"
     ))]
     StagedAppendUnsupported { table: String, reason: &'static str },
+
+    /// A batch that cannot be staged carrying its rows, which its caller
+    /// asked for; nothing was staged.
+    #[snafu(display("Failed to stage a batch of dataset '{table}' carrying its rows: {reason}"))]
+    StagedRowsUnsupported { table: String, reason: &'static str },
 
     /// A staged batch that is incomplete or does not match its declaration;
     /// none of its rows were added.
@@ -384,6 +408,13 @@ pub enum Error {
         rows: u64,
         reason: String,
     },
+
+    /// A merge that one instance runs for the dataset's writer failed, or what
+    /// they sent each other of it cannot be read.
+    #[snafu(display(
+        "Failed to merge files of dataset '{table}' on an instance that does not write it: {reason}"
+    ))]
+    HandedOutMerge { table: String, reason: String },
 
     /// Bytes that are not a staged batch this build can read.
     #[snafu(display(
@@ -423,6 +454,13 @@ pub enum Error {
     #[snafu(display("Unsupported operation: {operation}"))]
     Unsupported { operation: &'static str },
 
+    /// A transaction write to a dataset without a primary key that is in the
+    /// `SQLite` metastore while its data files go through an object store.
+    #[snafu(display(
+        "Failed to run the transaction on dataset '{dataset}' (cayenne): with `runtime.params.cayenne_vnext` enabled, this dataset stays in the SQLite metastore, and there a transaction can write to it only if it has a primary key. Set `acceleration.primary_key`, or run the INSERT without a transaction. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    TransactionNeedsPrimaryKey { dataset: String },
+
     /// A transaction lost an optimistic-concurrency race: the
     /// target table was committed to between this transaction's start and its
     /// commit. Retryable at the newest committed state.
@@ -441,6 +479,21 @@ pub enum Error {
 impl From<CatalogError> for Error {
     fn from(source: CatalogError) -> Self {
         Error::Catalog { source }
+    }
+}
+
+impl Error {
+    /// Whether this is `DataFusion` running out of memory, under whatever context
+    /// wraps it.
+    pub(crate) fn is_resources_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::DataFusion { source }
+                if matches!(
+                    source.find_root(),
+                    datafusion_common::DataFusionError::ResourcesExhausted(_)
+                )
+        )
     }
 }
 

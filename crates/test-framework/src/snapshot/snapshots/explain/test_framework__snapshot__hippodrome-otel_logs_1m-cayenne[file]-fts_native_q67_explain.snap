@@ -1,0 +1,21 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q67"
+---
++---------------+------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                               |
++---------------+------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Sort: cnt DESC NULLS FIRST, fetch=20                                                                                               |
+|               |   Projection: otel_logs.SeverityText, otel_logs.ScopeName, count(Int64(1)) AS cnt                                                  |
+|               |     Aggregate: groupBy=[[otel_logs.SeverityText, otel_logs.ScopeName]], aggr=[[count(Int64(1))]]                                   |
+|               |       TableScan: otel_logs projection=[SeverityText, ScopeName]                                                                    |
+| physical_plan | SortPreservingMergeExec: [cnt@2 DESC], fetch=20                                                                                    |
+|               |   ProjectionExec: expr=[SeverityText@0 as SeverityText, ScopeName@1 as ScopeName, count(Int64(1))@2 as cnt]                        |
+|               |     SortExec: TopK(fetch=20), expr=[count(Int64(1))@2 DESC], preserve_partitioning=[true]                                          |
+|               |       AggregateExec: mode=FinalPartitioned, gby=[SeverityText@0 as SeverityText, ScopeName@1 as ScopeName], aggr=[count(Int64(1))] |
+|               |         RepartitionExec: partitioning=Hash([SeverityText@0, ScopeName@1], 32), input_partitions=32                                 |
+|               |           AggregateExec: mode=Partial, gby=[SeverityText@0 as SeverityText, ScopeName@1 as ScopeName], aggr=[count(Int64(1))]      |
+|               |             BytesProcessedExec                                                                                                     |
+|               |               DataSourceExec: partitions=32, partition_sizes=[<redacted>]                                                          |
+|               |                                                                                                                                    |
++---------------+------------------------------------------------------------------------------------------------------------------------------------+

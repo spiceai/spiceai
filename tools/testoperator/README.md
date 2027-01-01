@@ -46,15 +46,13 @@ rm -f /tmp/s3.env  # so the wait below can't pick up an earlier store's endpoint
 testoperator object-store --latency s3-standard --env-file /tmp/s3.env &  # the S3 arm's store
 store=$!; until [ -s /tmp/s3.env ]; do kill -0 $store || break; sleep 1; done  # written once the bucket is ready
 htap() { testoperator run htap -s spiced -p "test/spicepods/chbench/accelerated/$1.yaml" \
-  --source-type postgres --query-set chbench --scale-factor 1 --rate 9250 --duration 600 \
+  --source-type postgres --query-set chbench --scale-factor 1 --rate 10000 --duration 600 \
   --ready-wait 600 --metrics-dump "$1-metrics.json" --summary-out "$1-summary.md"; }
 source /tmp/s3.env && export GITHUB_RUN_ID=local GITHUB_RUN_ATTEMPT=1
 htap 'postgres-cayenne[file]-adaptive'          # flag off (SQLite metastore)
 htap 'postgres-cayenne[file]-adaptive-vnext'    # flag on, state in .spice/data
 htap 'postgres-cayenne[file]-adaptive-object-native-s3' # flag on, state behind the proxy
 ```
-
-The flag-off pod's datalake tier reads the same `S3_*` variables and fails its CDC datasets' startup without them; at SF1 it moves no data there.
 
 Each run prints tpmC, QPH, each query's latency percentiles, replication lag and freshness, and its gates, and writes them to `--summary-out`; `--metrics-dump` keeps the series, including `spiced`'s `/metrics`.
 
@@ -483,6 +481,8 @@ testoperator run cold-start \
 The spicepods in `test/spicepods/cold_start/` read a synthetic Delta Lake table that `test/scripts/cold_start_delta_fixture.py` generates; `.github/workflows/testoperator_run_cold_start.yml` seeds it in MinIO and runs every spicepod nightly.
 
 ### Scheduled Runs
+
+CH-benCHmark HTAP runs target 10,000 source transactions per second at every scale factor. The achieved rate depends on the source and workload. The manual HTAP workflow uses the same default. Set `rate` to override it.
 
 `testoperator dispatch <dir> --workflow <workflow>` dispatches one GitHub Actions run per test in the configs under `dir`; `.github/workflows/testoperator_dispatch.yml` runs it on a schedule over the configs in `dispatch/`. A config runs daily unless it sets `schedule: weekly`, which the configs whose source is a hosted service (Databricks, Snowflake, Oracle Cloud, BigQuery, Athena, Glue, DynamoDB, Azure Blob Storage, Spice Cloud) do, as do the source-to-accelerator checks described below. The daily run passes `--schedule daily` and the weekly run `--schedule weekly`; without `--schedule`, as in a manual dispatch, every config except the `schedule: manual` ones is dispatched. A `schedule: manual` config, such as the Glue configs, whose every query reads S3 over the internet, runs only when a dispatch passes `--schedule manual`.
 

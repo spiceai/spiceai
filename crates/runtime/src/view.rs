@@ -165,7 +165,7 @@ struct RegisteredTables {
     default_catalog: String,
     default_schema: String,
     /// The addresses of the tables the plan's table function scans read. Such
-    /// a scan carries the function's bare name, which a table can share, so it
+    /// a scan is named like the call, `f(1, 2)`, which a table can be too, so it
     /// never follows a replacement. The plan holds each of these tables, so no
     /// address is reused.
     function_scans: HashSet<usize>,
@@ -178,8 +178,8 @@ fn address(table: &Arc<dyn TableProvider>) -> usize {
 
 impl RegisteredTables {
     /// The tables registered in `session`'s catalogs. A scan in `plan` is a
-    /// table function's when its bare name is a table function's and it does
-    /// not read the table registered under that name.
+    /// table function's when its bare name is a call of a table function and it
+    /// does not read the table registered under that name.
     fn of(session: &SessionState, plan: &LogicalPlan) -> Self {
         use datafusion::common::tree_node::TreeNodeRecursion;
         let options = session.config_options();
@@ -198,7 +198,8 @@ impl RegisteredTables {
         let _ = plan.apply_with_subqueries(|node| {
             if let LogicalPlan::TableScan(scan) = node
                 && matches!(scan.table_name, TableReference::Bare { .. })
-                && functions.contains(&scan.table_name.table().to_lowercase())
+                && let Some((function, _)) = scan.table_name.table().split_once('(')
+                && functions.contains(&function.to_lowercase())
                 && let Ok(table) = source_as_provider(&scan.source)
                 && tables
                     .registered(&scan.table_name)
@@ -289,7 +290,8 @@ fn resolve_scans_again(plan: &LogicalPlan, tables: &RegisteredTables) -> Result<
                         .with_projection(projection)
                         .with_filters(scan.filters)
                         .with_fetch(scan.fetch)
-                        .with_statistics_requests(scan.statistics_requests)
+                        .with_skip(scan.skip)
+                        .with_statistics_requests(*scan.statistics_requests)
                         .build()?,
                 )))
             }
@@ -332,7 +334,7 @@ impl TableProvider for SchemaFollowingView {
     async fn scan(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -407,8 +409,9 @@ pub(crate) async fn prepare_view(
         }
     }
 
-    // Configure full-text search
-    if view.has_full_text_column() {
+    // Configure full-text search. Cayenne's native index needs no wrapper: the
+    // acceleration writes and reads it, as for a dataset.
+    if view.has_full_text_column() && !view.uses_native_full_text(view.runtime.cayenne_vnext()) {
         tbl_provider =
             add_full_text_search_to_table(&tbl_provider, &view.columns, &view.name, false)?
                 as Arc<dyn TableProvider>;
@@ -723,14 +726,19 @@ mod tests {
     async fn a_table_function_scan_never_reads_the_table_sharing_its_name() {
         let ctx = context();
         ctx.register_udtf("items", Arc::new(Ids));
-        ctx.register_table("items", items(&[1])).expect("register");
-        register_view(&ctx, "item_view", "SELECT id FROM LATERAL items()").await;
+        for table in ["items", "items()"] {
+            ctx.register_table(TableReference::bare(table), items(&[1]))
+                .expect("register");
+        }
+        for call in ["LATERAL items()", "items()"] {
+            register_view(&ctx, "item_view", &format!("SELECT id FROM {call}")).await;
 
-        assert_eq!(
-            view_rows(&ctx).await,
-            3,
-            "the view reads the function's rows"
-        );
+            assert_eq!(
+                view_rows(&ctx).await,
+                3,
+                "the view reads the function's rows: {call}"
+            );
+        }
     }
 
     #[tokio::test]

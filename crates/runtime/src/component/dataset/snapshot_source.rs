@@ -277,11 +277,12 @@ impl SnapshotSource {
                 ),
             );
         }
-        if matches!(acceleration.mode, Mode::FileCreate | Mode::FileUpdate) {
+        let mode = acceleration.mode();
+        if matches!(mode, Mode::FileCreate | Mode::FileUpdate) {
             return conflict(
                 "mode",
                 "so its acceleration is a local copy of the current snapshot",
-                format!("Remove `acceleration.mode: {}`", acceleration.mode),
+                format!("Remove `acceleration.mode: {mode}`"),
             );
         }
         if matches!(
@@ -667,7 +668,7 @@ mod tests {
             ),
             (
                 spicepod_acceleration::Acceleration {
-                    mode: Mode::FileCreate,
+                    mode: Some(Mode::FileCreate),
                     ..Default::default()
                 },
                 "Remove `acceleration.mode: file_create`",
@@ -714,7 +715,7 @@ mod tests {
         let mut consistent = snapshot_dataset();
         consistent.acceleration = Some(spicepod_acceleration::Acceleration {
             refresh_mode: Some(RefreshMode::Snapshot),
-            mode: Mode::File,
+            mode: Some(Mode::File),
             snapshots: SnapshotBehavior::BootstrapOnly,
             ..Default::default()
         });

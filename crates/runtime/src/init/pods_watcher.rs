@@ -58,6 +58,9 @@ fn start_time_only_changes(
         // Cayenne resolves the tuning mode when a dataset or catalog is loaded, so a change
         // reaches only components that are recreated, exactly as a `params` change does.
         adaptive_tuning,
+        // The process keeps the mode it started with, so a reload can neither weaken
+        // zero retention nor claim it before a restart.
+        zero_data_retention,
         task_history,
         auth,
         cors,
@@ -111,6 +114,11 @@ fn start_time_only_changes(
             "runtime.adaptive_tuning",
             ProcessAndRecreatedComponents,
             *adaptive_tuning != current.adaptive_tuning,
+        ),
+        (
+            "runtime.zero_data_retention",
+            Process,
+            *zero_data_retention != current.zero_data_retention,
         ),
         (
             "runtime.task_history",
@@ -246,6 +254,19 @@ fn reload_secrets_warning(current: &App, new: &App) -> Option<&'static str> {
     )
 }
 
+/// Why a reload must not apply, if it must not: a process that started with zero data retention enabled keeps
+/// it, and the new Spicepod's components were not checked against it.
+fn reload_data_retention_refusal(
+    process: spicepod::component::runtime::ZeroDataRetention,
+    new: spicepod::component::runtime::ZeroDataRetention,
+) -> Option<String> {
+    (process.is_enabled() && !new.is_enabled()).then(|| {
+        format!(
+            "The Spicepod was not reloaded: it sets runtime.zero_data_retention: {new}, but this process started with zero data retention enabled. Set runtime.zero_data_retention: enabled, or restart the runtime to change the mode."
+        )
+    })
+}
+
 fn warn_on_start_time_only_changes(current: &SpicepodRuntime, new: &SpicepodRuntime) {
     for (section, scope) in start_time_only_changes(current, new) {
         match scope {
@@ -329,9 +350,18 @@ impl Runtime {
         current_app: Option<&Arc<App>>,
         new_app: Arc<App>,
     ) -> bool {
+        let change = self.dataset_loads.begin_change();
         let mut models_to_reload = None;
         if let Some(current_app) = current_app {
             if *current_app == new_app {
+                return false;
+            }
+
+            if let Some(message) = reload_data_retention_refusal(
+                self.zero_data_retention(),
+                new_app.runtime.zero_data_retention,
+            ) {
+                tracing::error!("{message}");
                 return false;
             }
 
@@ -378,7 +408,12 @@ impl Runtime {
             }
         }
 
-        *self.app.write().await = Some(Arc::clone(&new_app));
+        {
+            // Readers of the new app must see the matching refusal decisions.
+            let mut installed = self.app.write().await;
+            *installed = Some(Arc::clone(&new_app));
+            change.installed();
+        }
         self.search_primary_keys.update(Arc::clone(&self.app)).await;
 
         // After the swap: `auto` and `all` resolve against the installed app's `tools:`.
@@ -419,6 +454,27 @@ fn changed_function_tools(current_app: &App, new_app: &App) -> HashSet<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_zero_retention_process_refuses_a_reload_that_drops_it() {
+        use spicepod::component::runtime::ZeroDataRetention::{Disabled, Enabled};
+        assert_eq!(
+            super::reload_data_retention_refusal(Enabled, Disabled).as_deref(),
+            Some(
+                "The Spicepod was not reloaded: it sets runtime.zero_data_retention: disabled, but this process started with zero data retention enabled. Set runtime.zero_data_retention: enabled, or restart the runtime to change the mode."
+            )
+        );
+        assert_eq!(super::reload_data_retention_refusal(Enabled, Enabled), None);
+        assert_eq!(
+            super::reload_data_retention_refusal(Disabled, Disabled),
+            None
+        );
+        assert_eq!(
+            super::reload_data_retention_refusal(Disabled, Enabled),
+            None,
+            "the start-time warning covers a change towards zero"
+        );
+    }
+
     use std::collections::HashMap;
     use std::io::Write;
 

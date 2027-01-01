@@ -5,13 +5,17 @@
 mod access_plan;
 mod cache;
 mod conjunct_evaluator;
+#[cfg(test)]
+mod decimal_round_trip;
 mod write_observer;
 pub use cache::CachedVortexMetadata;
 pub use cache::synthetic_object_meta;
+pub use conjunct_evaluator::{CachedTerm, KnownRows, RecordRows};
 mod deferred_projection;
 mod encode_lease;
 mod format;
 mod key_blocks;
+mod live_filter;
 pub mod metrics;
 mod opener;
 mod proven_true;
@@ -43,6 +47,7 @@ pub use format::file_with_footer_bounds_for_pruning;
 pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
 pub use proven_true::CONJUNCTS_PROVEN_TRUE_METRIC;
+pub use reader::open_object_meta;
 pub use segment_cache::{
     cached_segment_count, install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics, segment_cache_hit_bytes,
@@ -67,7 +72,9 @@ mod tests {
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinArray;
     use vortex::array::validity::Validity;
+    use vortex::arrow::ExecuteArrowExt;
     use vortex::buffer::buffer;
+    use vortex::expr::ArrayExprExt;
     use vortex::file::WriteOptionsSessionExt;
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
@@ -141,6 +148,7 @@ mod tests {
         use datafusion::arrow::array::Int32Array;
         use datafusion::arrow::array::RecordBatch;
         use datafusion::arrow::array::builder::MapBuilder;
+        use datafusion::arrow::array::builder::MapFieldNames;
         use datafusion::arrow::array::builder::StringBuilder;
         use datafusion::arrow::datatypes::DataType;
         use datafusion::arrow::datatypes::Field;
@@ -171,7 +179,12 @@ mod tests {
             Field::new("headers", map_type.clone(), true),
         ]));
 
-        let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        let names = MapFieldNames {
+            entry: "entries".to_string(),
+            key: "keys".to_string(),
+            value: "values".to_string(),
+        };
+        let mut builder = MapBuilder::new(Some(names), StringBuilder::new(), StringBuilder::new());
         builder.keys().append_value("content-type");
         builder.values().append_value("application/json");
         builder.keys().append_value("etag");
@@ -861,21 +874,7 @@ mod tests {
         Ok(total)
     }
 
-    /// Vortex has to be able to cast a `vortex.date` column to `vortex.timestamp`.
-    ///
-    /// Vortex stores a `Date32` column as the `vortex.date` extension type, and a
-    /// pushed-down `CAST(date_col AS TIMESTAMP)` is evaluated by Vortex rather than
-    /// by `DataFusion`. Upstream Vortex refuses that cast; the kernel that performs
-    /// it lives in the `spiceai/vortex` fork (fork PR #28), and a re-cut that drops
-    /// it takes no build with it — the plan still pushes the filter down and the
-    /// scan then fails on a cast Vortex no longer knows how to do.
-    ///
-    /// This asserts the kernel directly rather than through a SQL filter, because the
-    /// two are not the same question: the kernel converts the rows of a chunk, and a
-    /// scan casts a file's `max` statistic — a scalar — through the same expression
-    /// to decide whether to read the chunk at all.
-    /// [`a_pushed_down_date_to_timestamp_cast_returns_the_matching_rows`] covers that
-    /// second path.
+    /// Check the date conversion on rows separately from the scan filter and its statistics.
     #[test]
     fn test_date_to_timestamp_extension_cast() -> anyhow::Result<()> {
         use std::sync::Arc;
@@ -883,9 +882,9 @@ mod tests {
         use datafusion::arrow::array::{Array as _, ArrayRef, AsArray as _, Date32Array};
         use datafusion::arrow::datatypes::{DataType, Field, TimeUnit, TimestampMillisecondType};
         use vortex::array::VortexSessionExecute;
-        use vortex::array::builtins::ArrayBuiltins;
         use vortex::arrow::ArrowSessionExt;
         use vortex::dtype::Nullability;
+        use vortex::expr::root;
 
         let session = VortexSession::default();
 
@@ -898,7 +897,10 @@ mod tests {
         let target = session
             .arrow()
             .from_arrow_datatype(&millis, Nullability::Nullable)?;
-        let cast = source.cast(target.clone())?;
+        let cast = source.apply(&crate::convert::exprs::date_at_midnight(
+            root(),
+            vortex::extension::datetime::TimeUnit::Milliseconds,
+        ))?;
         assert_eq!(
             cast.dtype(),
             &target,
@@ -908,8 +910,7 @@ mod tests {
         // Read the values back rather than stopping at the type: a cast that lands
         // on `vortex.timestamp` and puts the wrong instants in it is the failure
         // this guard is for, and it would pass a type-and-length assertion.
-        let arrow = session.arrow().execute_arrow(
-            cast,
+        let arrow = cast.execute_arrow(
             Some(&Field::new("event_ts", millis, true)),
             &mut session.create_execution_ctx(),
         )?;
@@ -930,15 +931,11 @@ mod tests {
         Ok(())
     }
 
-    /// Assert that `sql`'s `CAST(event_date AS TIMESTAMP)` is evaluated inside the Vortex
-    /// scan.
-    ///
-    /// Both date-cast guards below assert a row count, and `DataFusion` returns the same
-    /// count when it evaluates the filter itself in a `FilterExec` above the scan. Without
-    /// this, a pushdown that stopped happening would leave them green and guarding nothing.
-    async fn assert_cast_pushes_into_the_scan(
+    /// Row counts alone cannot distinguish a pushed cast from one evaluated above the scan.
+    async fn assert_date_cast_plan(
         ctx: &TestSessionContext,
         sql: &str,
+        expected: &str,
     ) -> anyhow::Result<()> {
         let plan = ctx
             .session
@@ -949,25 +946,13 @@ mod tests {
             .indent(true)
             .to_string();
         assert!(
-            plan_display.contains("predicate: CAST(event_date"),
-            "the cast has to push into the Vortex scan, got plan:\n{plan_display}"
+            plan_display.contains(expected),
+            "expected {expected}, got plan:\n{plan_display}"
         );
         Ok(())
     }
 
-    /// A pushed-down `CAST(date_col AS TIMESTAMP)` has to return the matching rows.
-    ///
-    /// The filter goes into the Vortex scan whole, and the scan uses it twice: it
-    /// falsifies `cast(col as timestamp) > lit` into `cast(max(col) as timestamp) <= lit`
-    /// and casts the file's `max` **statistic** to decide whether to read the file, then
-    /// casts the column's rows to filter the ones it read. The first of those is a scalar
-    /// cast, which `Extension`'s array kernel does not cover, and it failed the scan
-    /// outright: `No CastReduce to cast constant array from vortex.date[days](i32?) to
-    /// vortex.timestamp[ns](i64?)` ([#13624](https://github.com/spiceai/spiceai/issues/13624)).
-    ///
-    /// The literal carries a time of day so `unwrap_cast_in_comparison` cannot rewrite the
-    /// comparison back to a bare `DATE` and drop the cast — without that the filter never
-    /// reaches Vortex as a cast at all, and the test guards nothing.
+    /// A midday bound prevents the optimizer from stripping the cast from the comparison.
     #[tokio::test]
     async fn a_pushed_down_date_to_timestamp_cast_returns_the_matching_rows() -> anyhow::Result<()>
     {
@@ -995,7 +980,7 @@ mod tests {
         let sql = "SELECT count(*) FROM events \
                    WHERE CAST(event_date AS TIMESTAMP) > TIMESTAMP '2024-01-15 12:00:00'";
 
-        assert_cast_pushes_into_the_scan(&ctx, sql).await?;
+        assert_date_cast_plan(&ctx, sql, "predicate: CAST(event_date").await?;
         assert_eq!(
             scalar_count(&ctx, sql).await?,
             1,
@@ -1005,21 +990,10 @@ mod tests {
         Ok(())
     }
 
-    /// The same filter over a `Date64` column has to return the same row.
-    ///
-    /// `Date64` is stored as `vortex.date[ms]`, which shares its `i64` storage with
-    /// `vortex.timestamp[ns]`. A scalar cast that re-labelled the storage value instead of
-    /// converting it therefore did not fail here — it returned the millisecond count as a
-    /// nanosecond one, an instant 10^6 too small, so the falsifier concluded the file held
-    /// no matching row and the scan skipped it. The query returned zero rows and no error,
-    /// which is why this is a separate guard from the `Date32` one above and asserts a row
-    /// count rather than that the query succeeds.
-    ///
-    /// The file is written directly because `CREATE EXTERNAL TABLE … DATE` is `Date32`;
-    /// `Date64` has no SQL spelling to declare a column with.
+    /// Date64 has no SQL spelling. Write milliseconds directly and check DataFusion evaluates
+    /// the row filter even when both file bounds are whole days.
     #[tokio::test]
-    async fn a_pushed_down_date64_to_timestamp_cast_does_not_prune_the_matching_file()
-    -> anyhow::Result<()> {
+    async fn a_date64_to_timestamp_cast_does_not_prune_the_matching_file() -> anyhow::Result<()> {
         use std::sync::Arc;
 
         use datafusion::arrow::array::{ArrayRef, Date64Array};
@@ -1052,13 +1026,88 @@ mod tests {
         let sql = "SELECT count(*) FROM '/date64.vortex' \
                    WHERE CAST(event_date AS TIMESTAMP) > TIMESTAMP '2024-01-15 12:00:00'";
 
-        assert_cast_pushes_into_the_scan(&ctx, sql).await?;
+        assert_date_cast_plan(&ctx, sql, "FilterExec: CAST(event_date").await?;
         assert_eq!(
             scalar_count(&ctx, sql).await?,
             1,
             "2024-03-01 matches, so the file cannot be pruned"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn date64_keeps_subday_milliseconds_between_whole_day_extrema() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Date64Array};
+        use datafusion::arrow::compute::{cast, concat};
+        use datafusion::arrow::datatypes::{DataType, TimeUnit};
+        use std::sync::Arc;
+        use vortex::arrow::ArrowSessionExt;
+
+        let ctx = TestSessionContext::new(true);
+        let session = VortexSession::default();
+        let dates = Arc::new(Date64Array::from(vec![
+            Some(0),
+            Some(43_200_001),
+            Some(86_400_000),
+            None,
+        ])) as ArrayRef;
+        let expected = cast(&dates, &DataType::Timestamp(TimeUnit::Nanosecond, None))?;
+        let events = StructArray::try_new(
+            ["EventDate"].into(),
+            vec![session.arrow().from_arrow_array(dates, true)?],
+            4,
+            Validity::NonNullable,
+        )?;
+        let mut writer = ObjectStoreWrite::new(ctx.store.clone(), &"subday.vortex".into()).await?;
+        session
+            .write_options()
+            .write(&mut writer, events.into_array().to_array_stream())
+            .await?;
+        writer.shutdown().await?;
+        let rows = ctx
+            .session
+            .sql(r#"SELECT CAST("EventDate" AS TIMESTAMP) FROM '/subday.vortex'"#)
+            .await?
+            .collect()
+            .await?;
+        let actual = concat(
+            &rows
+                .iter()
+                .map(|rb| rb.column(0).as_ref())
+                .collect::<Vec<_>>(),
+        )?;
+        assert_eq!(&actual, &expected);
+        assert_eq!(scalar_count(&ctx, r#"SELECT count(*) FROM '/subday.vortex' WHERE CAST("EventDate" AS TIMESTAMP) > TIMESTAMP '1970-01-01 12:00:00'"#).await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn date_cast_checks_overflow_only_on_selected_rows() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::new(true);
+        ctx.session
+            .sql("CREATE EXTERNAL TABLE events (d DATE) STORED AS vortex LOCATION '/dates/'")
+            .await?;
+        ctx.session
+            .sql("INSERT INTO events VALUES (DATE '2300-01-01'), (DATE '1970-01-02')")
+            .await?
+            .collect()
+            .await?;
+        let sql = "SELECT count(*) FROM events WHERE CASE WHEN d < DATE '2100-01-01' THEN CAST(d AS TIMESTAMP) ELSE TIMESTAMP '1970-01-01' END > TIMESTAMP '1970-01-01 12:00:00'";
+        assert_eq!(scalar_count(&ctx, sql).await?, 1);
+        let err = scalar_count(
+            &ctx,
+            "SELECT count(*) FROM events WHERE CAST(d AS TIMESTAMP) > TIMESTAMP '1970-01-01 12:00:00'",
+        )
+        .await
+        .expect_err("the date exceeds the nanosecond range");
+        // The file pruner can encounter the overflow before the row kernel does.
+        let message = err.to_string();
+        assert!(
+            message.contains("Arithmetic overflow: Overflow happened on: 120530 * 86400000000000")
+                || message.contains("The timestamp in ns is out of the i64 range."),
+            "{message}"
+        );
         Ok(())
     }
 
@@ -1922,7 +1971,6 @@ mod tests {
         use datafusion::arrow::datatypes::{DataType, Field};
         use vortex::array::arrays::{DictArray, PrimitiveArray};
         use vortex::array::{AnyCanonical, ArrayRef, Canonical, VortexSessionExecute};
-        use vortex::arrow::ArrowSessionExt;
         use vortex::compressor::BtrBlocksCompressor;
         use vortex::dtype::{DType, Nullability};
         use vortex::layout::arrays::shared::{Shared, SharedArrayExt, SharedArraySlotsExt};
@@ -1961,9 +2009,7 @@ mod tests {
         );
 
         // Arrow conversion to `Utf8View` must leave `Shared` unmaterialized.
-        let arrow = session
-            .arrow()
-            .execute_arrow(sparse_dict.clone(), None, &mut ctx)?;
+        let arrow = sparse_dict.clone().execute_arrow(None, &mut ctx)?;
         let arrow_strings = arrow
             .as_any()
             .downcast_ref::<StringViewArray>()
@@ -1990,9 +2036,7 @@ mod tests {
         // Arrow conversion to `Utf8` (via `Dict::append_to_builder`, matching `VortexOpener`)
         // must also leave `Shared` unmaterialized.
         let utf8_field = Field::new("body", DataType::Utf8, true);
-        let arrow_utf8 = session
-            .arrow()
-            .execute_arrow(sparse_dict, Some(&utf8_field), &mut ctx)?;
+        let arrow_utf8 = sparse_dict.execute_arrow(Some(&utf8_field), &mut ctx)?;
         let utf8_strings = arrow_utf8
             .as_any()
             .downcast_ref::<StringArray>()
@@ -2024,6 +2068,112 @@ mod tests {
             !ArrayRef::ptr_eq(shared.current_array_ref(), shared.source()),
             "dense Dict execution must populate Shared cache"
         );
+        Ok(())
+    }
+
+    /// `LIKE` over an `OnPair` string column runs on the compressed codes. Without the kernel the
+    /// answers stay right and every value is decompressed first, so the registration is checked.
+    #[test]
+    fn like_on_onpair_strings_has_a_kernel_and_exact_results() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{Array as _, BooleanArray};
+        use vortex::array::VortexSessionExecute;
+        use vortex::array::optimizer::kernels::ArrayKernelsExt;
+        use vortex::compressor::{BtrBlocksCompressorBuilder, CompressionSessionExt};
+        use vortex::dtype::{DType, Nullability};
+        use vortex::expr::{like, lit, not_like, root};
+        use vortex::functions::like::Like;
+        use vortex::scalar_fn::ScalarFnVTable;
+
+        const YES: Option<bool> = Some(true);
+        const NO: Option<bool> = Some(false);
+        const REPEATS: usize = 40;
+
+        // Each row with its answers to: the exact literal, 'level=error%', '%timeout%' and
+        // NOT LIKE '%timeout%'.
+        const EXACT: &str = "level=error service=api msg=upstream timeout";
+        let rows: [(Option<&str>, [Option<bool>; 4]); 9] = [
+            (Some(EXACT), [YES, YES, YES, NO]),
+            (
+                Some("level=error service=api msg=upstream timeout after 30s"),
+                [NO, YES, YES, NO],
+            ),
+            (
+                Some("level=error service=db msg=connection refused"),
+                [NO, YES, NO, YES],
+            ),
+            (None, [None, None, None, None]),
+            (
+                Some("level=info service=api msg=request done"),
+                [NO, NO, NO, YES],
+            ),
+            (Some(""), [NO, NO, NO, YES]),
+            (
+                Some("timeout service=api level=error msg=retry"),
+                [NO, NO, YES, NO],
+            ),
+            (
+                Some("level=warn service=api msg=Timeout or time out"),
+                [NO, NO, NO, YES],
+            ),
+            (Some("level=erro"), [NO, NO, NO, YES]),
+        ];
+
+        // The default session is the one the scans use.
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let raw = VarBinArray::from_iter(
+            std::iter::repeat_n(rows.iter().map(|(value, _)| *value), REPEATS).flatten(),
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+
+        // Only the `OnPair` scheme, so the choice does not depend on how others compress the rows.
+        let onpair_scheme = session
+            .compression()
+            .schemes()
+            .iter()
+            .copied()
+            .find(|scheme| scheme.scheme_name() == "vortex.string.onpair")
+            .ok_or_else(|| anyhow::anyhow!("the session registers no OnPair scheme"))?;
+        let compressed = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(onpair_scheme)
+            .build()
+            .compress(&raw, &mut ctx)?;
+        assert_eq!(compressed.encoding_id().as_ref(), "vortex.onpair");
+
+        assert!(
+            session
+                .kernels()
+                .has_execute_parent(Like.id(), compressed.encoding_id()),
+            "no LIKE kernel is registered for OnPair, so LIKE decompresses every value"
+        );
+
+        let predicates = [
+            like(root(), lit(EXACT)),
+            like(root(), lit("level=error%")),
+            like(root(), lit("%timeout%")),
+            not_like(root(), lit("%timeout%")),
+        ];
+        for (column, predicate) in predicates.iter().enumerate() {
+            let result = compressed
+                .clone()
+                .apply(predicate)?
+                .execute_arrow(None, &mut ctx)?;
+            let result = result
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| anyhow::anyhow!("LIKE executes to BooleanArray"))?;
+            let expected: Vec<Option<bool>> =
+                std::iter::repeat_n(rows.iter().map(|(_, answers)| answers[column]), REPEATS)
+                    .flatten()
+                    .collect();
+            assert_eq!(
+                result.iter().collect::<Vec<_>>(),
+                expected,
+                "wrong rows for {predicate}"
+            );
+        }
+
         Ok(())
     }
 }

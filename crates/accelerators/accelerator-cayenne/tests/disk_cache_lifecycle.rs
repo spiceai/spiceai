@@ -57,12 +57,15 @@ async fn create_object_native_table(root: &std::path::Path, table: &str) -> Arc<
             .collect(),
         )
         .build();
+    let check = runtime_state_location::StateLocationCheck::new(&location);
+    check.pass(runtime_state_location::StateLocationRole::Writer);
     app.runtime.state = Some(RuntimeState {
         location,
         params: None,
     });
     let source = TestAccelerationSource::new(table)
         .with_app(Arc::new(app))
+        .with_state_location_check(check)
         .with_acceleration(Acceleration {
             enabled: true,
             engine: Engine::Cayenne,

@@ -218,6 +218,9 @@ pub(crate) async fn handle(
         metrics::track_flight_request_value("do_put", Some(Value::from(Arc::clone(&path_label))))
             .await;
 
+    datafusion
+        .refuse_read_replica_write(&path)
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
     if !datafusion.is_writable(&path) && !datafusion.is_path_catalog_writable(&path) {
         return Err(Status::invalid_argument(format!(
             "Path doesn't exist or is not writable: {path}",
@@ -848,9 +851,8 @@ mod tests {
     /// schema message: the batch itself, with a real IPC header. Building the messages by hand
     /// would let the test agree with the code about a header layout neither shares with a client.
     fn encoded_messages(batch: &RecordBatch) -> Vec<FlightData> {
-        let mut messages =
-            arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch.clone()])
-                .expect("encoding a batch as flight data");
+        let mut messages = arrow_flight::utils::batches_to_flight_data(&batch.schema(), [batch])
+            .expect("encoding a batch as flight data");
         // The leading message declares the schema and carries no rows.
         messages.remove(0);
         messages
@@ -1257,7 +1259,7 @@ mod tests {
 
     /// The schema message and the data message a client would put on the wire for `batch`.
     fn flight_messages(batch: &RecordBatch) -> Vec<FlightData> {
-        arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), vec![batch.clone()])
+        arrow_flight::utils::batches_to_flight_data(batch.schema().as_ref(), [batch])
             .expect("encoding the batch")
     }
 

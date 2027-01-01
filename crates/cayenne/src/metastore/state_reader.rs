@@ -32,9 +32,35 @@ use crate::{
         VortexConfig,
     },
 };
-use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto};
+use cayenne_metastore_actions::{
+    DatasetState, ObjRef, TableState, proto,
+    state::{Inlined, SharedMap},
+};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
+
+/// The inline entries one state holds for a table: the payload digest of each,
+/// by id. An append leaves the held ones as they are; a rewrite keeps an entry's
+/// id and changes its digest.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineEntryDigests(HashMap<String, Vec<u8>>);
+
+impl InlineEntryDigests {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn contains(&self, inlined_id: &str) -> bool {
+        self.0.contains_key(inlined_id)
+    }
+
+    /// Whether both states hold the entry with the same payload.
+    pub(crate) fn both_hold(&self, other: &Self, inlined_id: &str) -> bool {
+        self.0
+            .get(inlined_id)
+            .is_some_and(|digest| other.0.get(inlined_id) == Some(digest))
+    }
+}
 
 /// Metadata reads over one replayed [`DatasetState`].
 /// Data files remain in the locations recorded by the writer.
@@ -47,6 +73,48 @@ pub(crate) struct DatasetStateReader {
     /// The URL of the folder the catalog's `datasets/` folder is in: a data path
     /// under it is recorded relative to it, so a copied location keeps working.
     pub(crate) anchor: Option<Arc<str>>,
+    /// The key of the catalog's `datasets/` folder in `store`, for a reader of a
+    /// catalog's log: whether a table's data is in a dataset folder there decides
+    /// where its new blobs go ([`blob_dir`]). `None` for a reader of no catalog's
+    /// log, which names no new blob.
+    pub(crate) datasets: Option<Path>,
+    /// The number of the log commit that carried the last record this state
+    /// holds. A state at a later commit of the same log holds every record one
+    /// at an earlier commit holds, so a file a record retired is in no listing
+    /// read from a state at that record's commit or later. A writer's state
+    /// with changes not committed yet keeps the number of the state it was
+    /// built on. `0` for a state built from no commit.
+    pub(crate) commit: u64,
+    /// For each table, the commit at which its retired set last changed
+    /// ([`Self::retired_changed_at`]).
+    retired_changed: SharedMap<String, u64>,
+}
+
+/// Record `commit` in `changed` for each table of `after` whose retired set is
+/// not the one it had in `before`. Sets are compared by identity, which a
+/// record leaves alone unless it changes the set, so an equal set rebuilt
+/// counts as changed: that only records a later commit.
+pub(crate) fn note_retired_changes(
+    changed: &mut SharedMap<String, u64>,
+    before: &DatasetState,
+    after: &DatasetState,
+    commit: u64,
+) {
+    for (table_id, table) in &after.tables {
+        // Identity, not equality: O(1). `before` is a clone taken before the
+        // record applied, sharing its sets with `after`, so a record that
+        // changes a set copies it and the identity differs. A false negative
+        // (an equal set rebuilt, reading as changed) records a later commit,
+        // which only delays a release; a false positive (a changed set reading
+        // as the same) would release early, and cannot happen this way.
+        let same = before
+            .tables
+            .get(table_id)
+            .is_some_and(|earlier| earlier.retired.ptr_eq(&table.retired));
+        if !same {
+            changed.insert(table_id.clone(), commit);
+        }
+    }
 }
 
 /// `path` as the state records it: relative to `anchor` when it is a dataset
@@ -71,10 +139,11 @@ pub(crate) fn resolved_path(anchor: Option<&str>, path: &str, relative: bool) ->
     }
 }
 
-/// The key of table `table_id`'s directory in the location's store, where its
-/// data files and blobs are: `<data path>/<table_id>`, for a data path (as the
-/// state records it, relative to `anchor` when `relative`) that is a URL in the
-/// store. `None` for a plain local path, which is not in the store.
+/// The key of table `table_id`'s directory, `<data path>/<table_id>`, for a data
+/// path (as the state records it, relative to `anchor` when `relative`) that is
+/// a URL: the key of that URL's path, where the table's named blobs are in the
+/// log's store. `None` for a plain local path. A new blob is named there only
+/// when the data path is in the location ([`blob_dir`]).
 pub(crate) fn table_dir(
     anchor: Option<&str>,
     path: &str,
@@ -86,6 +155,32 @@ pub(crate) fn table_dir(
         return None;
     }
     let data = crate::dataset_storage::object_key_of_url(&url::Url::parse(&path).ok()?).ok()?;
+    Some(crate::object_child(&data, table_id))
+}
+
+/// The key of the directory a new blob of table `table_id` is stored under, in
+/// the log's store: [`table_dir`] when the table's data path is a dataset
+/// folder's data in the location whose dataset folders are under `datasets`
+/// ([`ObjectNativeCatalog::holds_data_at`](crate::metastore::object_native::ObjectNativeCatalog::holds_data_at)). The blob
+/// is then one of the table's files there, which a record retires and the
+/// sweeps reclaim as they do its data files, and which goes with the folder
+/// when the dataset is dropped. `None` for any other data path, even a URL: its
+/// key may name a path in another bucket or directory, outside every dataset
+/// folder and, in a local location's store, from the filesystem root. Such a
+/// table's blobs go by digest under its log's `objects/blobs/`.
+pub(crate) fn blob_dir(
+    anchor: Option<&str>,
+    datasets: &Path,
+    path: &str,
+    relative: bool,
+    table_id: &str,
+) -> Option<Path> {
+    let (path, relative) = resolved_path(anchor, path, relative);
+    if relative || !crate::is_object_store_path(&path) {
+        return None;
+    }
+    let url = url::Url::parse(&path).ok()?;
+    let data = crate::metastore::object_native::dataset_data_key(anchor, datasets, &url)?;
     Some(crate::object_child(&data, table_id))
 }
 
@@ -110,13 +205,76 @@ impl DatasetStateReader {
             store,
             prefix,
             anchor: None,
+            datasets: None,
+            commit: 0,
+            retired_changed: SharedMap::new(),
         }
+    }
+
+    /// This reader as the state the log holds at commit `commit`.
+    pub(crate) fn at_commit(mut self, commit: u64) -> Self {
+        self.commit = commit;
+        self
     }
 
     /// This reader with relative data paths resolved against `anchor`.
     pub(crate) fn with_anchor(mut self, anchor: Option<Arc<str>>) -> Self {
         self.anchor = anchor;
         self
+    }
+
+    /// This reader of a log of the catalog whose dataset folders are under
+    /// `datasets` in the store.
+    pub(crate) fn with_datasets(mut self, datasets: Path) -> Self {
+        self.datasets = Some(datasets);
+        self
+    }
+
+    /// A reader over `state` of the same log as this one. It keeps this
+    /// reader's [`Self::commit`] (a state that `state` holds every record of),
+    /// unless the caller sets the commit `state` is at ([`Self::at_commit`]).
+    pub(crate) fn with_state(&self, state: DatasetState) -> Self {
+        Self {
+            state,
+            empty: TableState::default(),
+            store: Arc::clone(&self.store),
+            prefix: self.prefix.clone(),
+            anchor: self.anchor.clone(),
+            datasets: self.datasets.clone(),
+            commit: self.commit,
+            retired_changed: self.retired_changed.clone(),
+        }
+    }
+
+    /// This reader with `changed` as the commit at which each table's retired
+    /// set last changed ([`note_retired_changes`]).
+    pub(crate) fn with_retired_changes(mut self, changed: SharedMap<String, u64>) -> Self {
+        self.retired_changed = changed;
+        self
+    }
+
+    /// The commit at which table `table_id`'s retired set last changed, as far
+    /// as the records this state was built from show, and [`Self::commit`]
+    /// where they do not. A listing of a snapshot live in a state at that
+    /// commit or later names no file the set holds, however many commits of
+    /// other tables, or of other changes to this one, came since.
+    pub(crate) fn retired_changed_at(&self, table_id: &str) -> u64 {
+        self.retired_changed
+            .get(table_id)
+            .copied()
+            .unwrap_or(self.commit)
+    }
+
+    /// Take `other`'s record of when each table's retired set last changed,
+    /// for a state that holds the same records.
+    pub(crate) fn copy_retired_changes(&mut self, other: &Self) {
+        self.retired_changed = other.retired_changed.clone();
+    }
+
+    /// Record `commit` as when the retired set of each table that differs
+    /// between `before` and this state changed ([`note_retired_changes`]).
+    pub(crate) fn note_retired_changes(&mut self, before: &DatasetState, commit: u64) {
+        note_retired_changes(&mut self.retired_changed, before, &self.state, commit);
     }
 
     fn table(&self, id: &str) -> CatalogResult<&TableState> {
@@ -132,49 +290,78 @@ impl DatasetStateReader {
         self.state.tables.get(id).unwrap_or(&self.empty)
     }
 
-    /// The key of table `table_id`'s directory in the store ([`table_dir`]).
-    pub(crate) fn table_dir(&self, table_id: &str) -> Option<Path> {
+    /// Whether `snapshot_id` is one a scan of table `table_id` reads in this
+    /// state, its current snapshot or a protected one
+    /// ([`TableState::live_snapshots`]), rather than one a commit replaced,
+    /// whose manifest is kept, retired files and all, for the scans already
+    /// reading it.
+    pub(crate) fn is_live_snapshot(&self, table_id: &str, snapshot_id: &str) -> bool {
+        let table = self.rows(table_id);
+        table.current_snapshot_id == snapshot_id || table.groups.contains_key(snapshot_id)
+    }
+
+    /// The key of the directory a new blob of table `table_id` is stored under
+    /// ([`blob_dir`]).
+    pub(crate) fn blob_dir(&self, table_id: &str) -> Option<Path> {
         let table = self.state.tables.get(table_id)?;
-        table_dir(
+        blob_dir(
             self.anchor.as_deref(),
+            self.datasets.as_ref()?,
             &table.path,
             table.path_is_relative,
             table_id,
         )
     }
 
+    /// The object key for a blob of this table state, if it needs a store read.
+    pub(crate) fn blob_path(
+        &self,
+        table_id: &str,
+        table: &TableState,
+        reference: &ObjRef,
+    ) -> CatalogResult<Option<Path>> {
+        // Clearing cold statistics records the digest of the empty byte string.
+        if reference.inline.is_some() || (reference.key().is_none() && reference.holds(&[])) {
+            return Ok(None);
+        }
+        if let Some(key) = reference.key() {
+            let dir = table_dir(
+                self.anchor.as_deref(),
+                &table.path,
+                table.path_is_relative,
+                table_id,
+            )
+            .ok_or_else(|| {
+                invalid(format!(
+                    "metastore blob {key} of table {table_id} has no table directory in the store"
+                ))
+            })?;
+            return Ok(Some(crate::object_child(&dir, key)));
+        }
+        let digest =
+            blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
+                .to_hex();
+        Ok(Some(
+            self.prefix
+                .clone()
+                .join("objects")
+                .join("blobs")
+                .join(digest.as_str()),
+        ))
+    }
+
     /// The bytes of table `table_id`'s blob `reference`: the ones it carries,
     /// under the table's directory when the reference is named, by its digest
     /// under the log's `objects/blobs/` otherwise.
     async fn blob(&self, table_id: &str, reference: &ObjRef) -> CatalogResult<Vec<u8>> {
-        if let Some(bytes) = &reference.inline {
+        let Some(path) = self.blob_path(table_id, self.rows(table_id), reference)? else {
+            let bytes = reference.inline.as_deref().unwrap_or_default();
             if !reference.holds(bytes) {
                 return Err(invalid(format!(
                     "metastore blob carried in the record of table {table_id} failed integrity validation"
                 )));
             }
-            return Ok(bytes.clone());
-        }
-        // Clearing cold statistics records the digest of the empty byte string.
-        if reference.key().is_none() && reference.holds(&[]) {
-            return Ok(Vec::new());
-        }
-        let path = if let Some(key) = reference.key() {
-            let dir = self.table_dir(table_id).ok_or_else(|| {
-                invalid(format!(
-                    "metastore blob {key} of table {table_id} has no table directory in the store"
-                ))
-            })?;
-            crate::object_child(&dir, key)
-        } else {
-            let digest =
-                blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
-                    .to_hex();
-            self.prefix
-                .clone()
-                .join("objects")
-                .join("blobs")
-                .join(digest.as_str())
+            return Ok(bytes.to_vec());
         };
         let bytes = self
             .store
@@ -409,6 +596,31 @@ impl DatasetStateReader {
             .cloned()
             .collect()
     }
+    /// See [`crate::catalog::MetadataCatalog::row_count_misses_rows`].
+    pub(crate) fn row_count_misses_rows(&self, table_id: &str) -> CatalogResult<bool> {
+        let t = self.rows(table_id);
+        let (claimed, exact) = t
+            .stats
+            .as_ref()
+            .map_or((0, true), |stats| (stats.num_rows, stats.exact));
+        // The entries still list the rows a deletion hides, and the count
+        // leaves them out.
+        if !exact || !t.delete_files.is_empty() || !t.inlined_deletes.is_empty() {
+            return Ok(false);
+        }
+        let live = t.live_snapshots();
+        let files = t
+            .files
+            .iter()
+            .filter(|((snapshot, _), _)| live.contains(snapshot.as_ref()))
+            .map(|(_, file)| file.rows)
+            .chain(t.cold.values().map(|file| file.rows));
+        let mut unknown = false;
+        // A file recorded with 0 rows is one whose count is unknown.
+        let files = files.inspect(|rows| unknown |= *rows <= 0);
+        let held = sum(files.chain(t.inlined_data.values().map(|entry| entry.count)))?;
+        Ok(held > claimed || (held < claimed && !unknown))
+    }
     /// Every snapshot's files: the rows of live and staged snapshots, and
     /// each replaced snapshot the state keeps, resolved through its delta.
     pub(crate) fn get_all_snapshot_files(&self, table_id: &str) -> Vec<SnapshotFile> {
@@ -434,9 +646,19 @@ impl DatasetStateReader {
         table_id: &str,
         snapshot_id: &str,
     ) -> Vec<SnapshotFile> {
+        self.snapshot_files_if_kept(table_id, snapshot_id)
+            .unwrap_or_default()
+    }
+    /// [`Self::get_snapshot_files`], `None` for a snapshot the state does not
+    /// keep (never written, or forgotten).
+    pub(crate) fn snapshot_files_if_kept(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+    ) -> Option<Vec<SnapshotFile>> {
         self.rows(table_id)
             .snapshot_manifest(snapshot_id)
-            .map_or_default(|manifest| {
+            .map(|manifest| {
                 manifest
                     .values()
                     .map(|f| snapshot_file(table_id, snapshot_id, f))
@@ -499,16 +721,33 @@ impl DatasetStateReader {
             .rows(table_id)
             .inlined_data
             .iter()
-            .map(|(id, r)| InlinedData {
-                inlined_id: id.clone(),
-                table_id: table_id.to_string(),
-                partition_key: r.partition_key.clone(),
-                data_ipc: r.raw_payload.to_vec(),
-                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
-                record_count: r.count,
-                sequence_number: r.seq,
-                created_at: r.created_at.clone(),
-            })
+            .map(|(id, r)| inlined_entry(table_id, id, r))
+            .collect();
+        rows.sort_by_key(|r| r.sequence_number);
+        rows
+    }
+    pub(crate) fn inline_entry_digests(&self, table_id: &str) -> InlineEntryDigests {
+        InlineEntryDigests(
+            self.rows(table_id)
+                .inlined_data
+                .iter()
+                .map(|(id, r)| (id.clone(), r.payload.digest.clone()))
+                .collect(),
+        )
+    }
+    /// The table's inline entries that `held` does not have with the same
+    /// payload, in sequence order. Copies the payloads of those only.
+    pub(crate) fn inlined_data_not_in(
+        &self,
+        table_id: &str,
+        held: &InlineEntryDigests,
+    ) -> Vec<InlinedData> {
+        let mut rows: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
+            .iter()
+            .filter(|(id, r)| held.0.get(*id) != Some(&r.payload.digest))
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect();
         rows.sort_by_key(|r| r.sequence_number);
         rows
@@ -535,16 +774,7 @@ impl DatasetStateReader {
         );
         page.into_iter()
             .filter(|(_, r)| end.is_some_and(|end| r.seq <= end))
-            .map(|(id, r)| InlinedData {
-                inlined_id: id.clone(),
-                table_id: table_id.to_string(),
-                partition_key: r.partition_key.clone(),
-                data_ipc: r.raw_payload.to_vec(),
-                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
-                record_count: r.count,
-                sequence_number: r.seq,
-                created_at: r.created_at.clone(),
-            })
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect()
     }
     pub(crate) fn get_inlined_data_for_partition(
@@ -653,14 +883,22 @@ impl DatasetStateReader {
         s.reachable_manifest_rows = add(s.current_files, s.protected_files)?;
         Ok(s)
     }
+    /// [`crate::catalog::MetadataCatalog::get_inlined_data_above_sequence`]:
+    /// copies the payloads of the entries above `after_sequence` only.
     pub(crate) fn get_inlined_data_above_sequence(
         &self,
         table_id: &str,
         after_sequence: i64,
     ) -> Vec<InlinedData> {
-        self.get_inlined_data(table_id)
-            .into_iter()
-            .filter(|r| r.sequence_number > after_sequence)
+        let mut rows: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
+            .iter()
+            .filter(|(_, r)| r.seq > after_sequence)
+            .collect();
+        rows.sort_by_key(|(_, r)| r.seq);
+        rows.into_iter()
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect()
     }
 }
@@ -676,6 +914,20 @@ fn sum(values: impl IntoIterator<Item = i64>) -> CatalogResult<i64> {
     values.into_iter().try_fold(0, add)
 }
 
+/// One inline entry as the catalog trait returns it, with a copy of its payload.
+fn inlined_entry(table_id: &str, id: &str, r: &Inlined) -> InlinedData {
+    InlinedData {
+        inlined_id: id.to_string(),
+        table_id: table_id.to_string(),
+        partition_key: r.partition_key.clone(),
+        data_ipc: r.raw_payload.to_vec(),
+        encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
+        record_count: r.count,
+        sequence_number: r.seq,
+        created_at: r.created_at.clone(),
+    }
+}
+
 /// One manifest row as the catalog trait returns it.
 fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> SnapshotFile {
     SnapshotFile {
@@ -687,6 +939,7 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
         min_sequence: f.min_seq,
         max_sequence: f.max_seq,
         digest: f.digest.clone(),
+        e_tag: f.e_tag.clone(),
         recorded_statistics: f.stats.as_ref().map(|recorded| RecordedFileStatistics {
             rows: f.rows,
             blob: recorded.blob.clone(),
@@ -703,6 +956,17 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
             }),
         }),
         partition_values: f.partition.as_ref().map(|p| p.values.clone()),
+        layout: f.layout.as_ref().and_then(|layout| {
+            let order = match layout.order() {
+                proto::FileOrder::Unspecified => return None,
+                proto::FileOrder::Sort => crate::metadata::FileOrder::Sort,
+                proto::FileOrder::Hilbert => crate::metadata::FileOrder::Hilbert,
+            };
+            Some(crate::metadata::FileLayout {
+                columns: layout.columns.clone(),
+                order,
+            })
+        }),
         sketch_pending: false,
     }
 }

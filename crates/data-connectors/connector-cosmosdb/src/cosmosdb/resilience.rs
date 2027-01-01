@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use azure_core::error::ErrorKind;
 use azure_core::http::headers::{HeaderName, Headers, X_MS_RETRY_AFTER_MS};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Default upper bound on in-flight Cosmos DB requests per account endpoint.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
@@ -123,6 +123,38 @@ impl Default for CosmosResilienceConfig {
     }
 }
 
+/// A place among the account's concurrent requests, given back when dropped.
+///
+/// Hold one only while a request, or its retries, is under way. A scan that kept
+/// its slot while a consumer was yet to read its rows could hold the slot that
+/// the same consumer waits on, as when a join reads one table before another.
+pub struct RequestSlot {
+    _permit: Option<OwnedSemaphorePermit>,
+    _inflight: InflightGuard,
+}
+
+impl CosmosResilienceConfig {
+    /// Wait for a [`RequestSlot`].
+    ///
+    /// # Errors
+    /// Returns [`ResilienceError::Disabled`] if the semaphore is closed.
+    pub async fn request_slot(&self) -> Result<RequestSlot, ResilienceError> {
+        let permit = match &self.semaphore {
+            Some(s) => Some(
+                Arc::<Semaphore>::clone(s)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ResilienceError::Disabled)?,
+            ),
+            None => None,
+        };
+        Ok(RequestSlot {
+            _permit: permit,
+            _inflight: InflightGuard::enter(Arc::<AtomicU64>::clone(&self.inflight)),
+        })
+    }
+}
+
 /// Result returned by [`run_with_resilience`].
 #[derive(Debug)]
 pub enum ResilienceError {
@@ -156,6 +188,55 @@ impl std::error::Error for ResilienceError {
 #[must_use]
 pub fn is_permanent_error(err: &azure_core::Error) -> bool {
     matches!(err.http_status().map(u16::from), Some(401 | 403 | 404))
+}
+
+/// Whether sending the same request again may succeed: the account throttled it,
+/// the service failed to serve it, or the connection broke. A malformed query
+/// or a response that does not parse fails the same way every time.
+#[must_use]
+pub fn is_transient_error(err: &azure_core::Error) -> bool {
+    match err.http_status().map(u16::from) {
+        // 410 is a replica that moved, and 449 is Cosmos DB's "Retry With".
+        Some(status) => matches!(status, 408 | 410 | 429 | 449 | 500..=599),
+        None => matches!(err.kind(), ErrorKind::Io),
+    }
+}
+
+/// Decide what follows a failed request that was already retried `attempt`
+/// times: `Some(delay)` to send it again after `delay`, `None` to surface the
+/// error. A permanent error also latches the account as disabled when
+/// [`CosmosResilienceConfig::disable_on_permanent_error`] is set.
+#[must_use]
+pub fn retry_delay(
+    config: &CosmosResilienceConfig,
+    endpoint: &str,
+    attempt: u32,
+    err: &azure_core::Error,
+) -> Option<Duration> {
+    if is_permanent_error(err) {
+        if config.disable_on_permanent_error {
+            config.disabled.store(true, Ordering::Release);
+            tracing::error!(
+                endpoint = %endpoint,
+                "Permanent error from Azure Cosmos DB; disabling connector. {err}"
+            );
+        }
+        return None;
+    }
+    if attempt >= config.max_retries || !is_transient_error(err) {
+        return None;
+    }
+
+    let backoff = backoff_delay(config.backoff, attempt);
+    let delay = retry_after_from_error(err).map_or(backoff, |after| after.max(backoff));
+    tracing::warn!(
+        endpoint = %endpoint,
+        attempt = attempt + 1,
+        max_retries = config.max_retries,
+        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+        "Transient error from Azure Cosmos DB, retrying. {err}"
+    );
+    Some(delay)
 }
 
 /// Extract a `Retry-After` delay from an error's raw HTTP response headers,
@@ -214,8 +295,7 @@ pub fn backoff_delay(method: BackoffMethod, attempt: u32) -> Duration {
 ///
 /// `operation` is invoked once per attempt to produce a fresh future; it must
 /// therefore be idempotent (or, more precisely, safe to re-issue from scratch).
-/// The semaphore permit and [`InflightGuard`] are held for the lifetime of all
-/// attempts.
+/// One [`RequestSlot`] is held for the lifetime of all attempts.
 ///
 /// # Errors
 /// Returns [`ResilienceError::Disabled`] if the shared disabled flag is set,
@@ -234,49 +314,16 @@ where
         return Err(ResilienceError::Disabled);
     }
 
-    let _permit = match &config.semaphore {
-        Some(s) => Some(
-            Arc::<Semaphore>::clone(s)
-                .acquire_owned()
-                .await
-                .map_err(|_| ResilienceError::Disabled)?,
-        ),
-        None => None,
-    };
-
-    let _inflight = InflightGuard::enter(Arc::<AtomicU64>::clone(&config.inflight));
+    let _slot = config.request_slot().await?;
 
     let mut attempt: u32 = 0;
     loop {
         match operation().await {
             Ok(v) => return Ok(v),
             Err(err) => {
-                let is_perm = is_permanent_error(&err);
-
-                if is_perm && config.disable_on_permanent_error {
-                    config.disabled.store(true, Ordering::Release);
-                    tracing::error!(
-                        endpoint = %endpoint,
-                        "Permanent error from Azure Cosmos DB; disabling connector. {err}"
-                    );
+                let Some(delay) = retry_delay(config, endpoint, attempt, &err) else {
                     return Err(ResilienceError::Request(err));
-                }
-
-                if is_perm || attempt >= config.max_retries {
-                    return Err(ResilienceError::Request(err));
-                }
-
-                let backoff = backoff_delay(config.backoff, attempt);
-                let retry_after = retry_after_from_error(&err);
-                let delay = retry_after.map_or(backoff, |ra| ra.max(backoff));
-
-                tracing::warn!(
-                    endpoint = %endpoint,
-                    attempt = attempt + 1,
-                    max_retries = config.max_retries,
-                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                    "Transient error from Azure Cosmos DB, retrying. {err}"
-                );
+                };
                 tokio::time::sleep(delay).await;
                 attempt += 1;
             }
@@ -407,6 +454,26 @@ mod tests {
 
         let io_err = azure_core::Error::new(ErrorKind::Io, std::io::Error::other("io"));
         assert!(!is_permanent_error(&io_err));
+    }
+
+    /// The statuses come from Azure's table of which Cosmos DB errors to retry
+    /// (<https://learn.microsoft.com/azure/cosmos-db/nosql/conceptual-resilient-sdk-applications>),
+    /// plus every other 5xx, which Spice documents `http_max_retries` as covering.
+    #[test]
+    fn is_transient_error_covers_what_a_resend_can_fix() {
+        for status in [408, 410, 429, 449, 500, 502, 503, 504] {
+            let err = make_error_with_headers(status.into(), vec![]);
+            assert!(is_transient_error(&err), "{status} should be retried");
+        }
+        for status in [400, 401, 403, 404, 409, 412, 413] {
+            let err = make_error_with_headers(status.into(), vec![]);
+            assert!(!is_transient_error(&err), "{status} should not be retried");
+        }
+        let broken = azure_core::Error::new(ErrorKind::Io, std::io::Error::other("reset"));
+        assert!(is_transient_error(&broken));
+        let unparsable =
+            azure_core::Error::new(ErrorKind::DataConversion, std::io::Error::other("json"));
+        assert!(!is_transient_error(&unparsable));
     }
 
     fn make_error_with_headers(
