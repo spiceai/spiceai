@@ -23,17 +23,24 @@ limitations under the License.
 //! Point lookups by a secondary index with its runs in memory, and with them
 //! paged to local disk.
 //!
-//! Two tables take the same rows, each on a memory pool of its own of the same
-//! size, and answer the same lookups of random keys, in an order that rotates.
-//! The table in memory is measured twice, as the A/A noise. A pool the index
-//! does not fit in shows what paging is worth; one it fits in shows its cost,
-//! with `PAGING_BENCH_ALWAYS=1`, since runs are otherwise paged out only under
-//! memory pressure.
+//! Three tables take the same rows, each on a memory pool of its own of the
+//! same size: two with their runs in memory, which give the A/A noise, and one
+//! with them paged. Operations go to the tables in an order that rotates. A
+//! pool the index does not fit in shows what paging is worth; one it fits in
+//! shows its cost, with `PAGING_BENCH_ALWAYS=1`, since runs are otherwise paged
+//! out only under memory pressure.
+//!
+//! `PAGING_BENCH_CLIENTS` looks keys up from that many tasks at once.
+//! `PAGING_BENCH_UPSERTS` measures that many upserts per table instead, each of
+//! `PAGING_BENCH_UPSERT_ROWS` rows (default 256), half of them of random
+//! existing keys, into tables with a primary key that is indexed too. The rows
+//! are counted and their keys summed at the end.
 //!
 //! Knobs: `PAGING_BENCH_ROWS` (default 8,000,000), `PAGING_BENCH_POOL_MIB` (default 256),
 //! `PAGING_BENCH_LOOKUPS` (per arm, default 20,000), `PAGING_BENCH_FILE_MIB`
 //! (target size of a data file, default Cayenne's).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,7 +48,7 @@ use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use cayenne::lookup_index::{IndexPaging, IndexPersistence};
-use cayenne::metadata::{CreateTableOptions, VortexConfig};
+use cayenne::metadata::{CreateTableOptions, DeletionMode, VortexConfig};
 use cayenne::{
     CayenneCatalog, CayenneContext, CayenneTableProvider, CayenneTableProviderBuilder,
     MetadataCatalog,
@@ -52,6 +59,9 @@ use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionContext;
 use datafusion_expr::dml::InsertOp;
+use datafusion_table_providers::util::{
+    column_reference::ColumnReference, on_conflict::OnConflict,
+};
 
 const LOAD_BATCH: usize = 65_536;
 const SETTLE: Duration = Duration::from_secs(300);
@@ -100,6 +110,7 @@ impl Arm {
         name: &'static str,
         pool: usize,
         persistence: IndexPersistence,
+        upserts: bool,
     ) -> Self {
         let env = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool)))
@@ -107,7 +118,17 @@ impl Arm {
             .expect("runtime env");
         let default = VortexConfig::default().target_vortex_file_size_mb;
         let file_mib = env_usize("PAGING_BENCH_FILE_MIB", default);
+        let mut indexes = vec![vec!["service".to_string()]];
+        let mut key = Vec::new();
+        let mut deletion_mode = VortexConfig::default().deletion_mode;
+        if upserts {
+            key.push("id".to_string());
+            indexes.push(key.clone());
+            // One that deletes by position looks no upserted key up in an index.
+            deletion_mode = DeletionMode::Key;
+        }
         let vortex_config = VortexConfig {
+            deletion_mode,
             compaction_background_interval_ms: 0,
             target_vortex_file_size_mb: file_mib,
             ..VortexConfig::default()
@@ -117,12 +138,13 @@ impl Arm {
             CayenneTableProviderBuilder::new(Arc::clone(catalog) as Arc<dyn MetadataCatalog>, env)
                 .with_context(context)
                 .with_index_persistence(persistence)
-                .with_secondary_indexes(vec![vec!["service".to_string()]])
+                .with_secondary_indexes(indexes)
                 .create(CreateTableOptions {
                     table_name: name.to_string(),
                     schema: schema(),
-                    primary_key: Vec::new(),
-                    on_conflict: None,
+                    on_conflict: upserts
+                        .then(|| OnConflict::Upsert(ColumnReference::new(key.clone()))),
+                    primary_key: key,
                     base_path: base.to_string_lossy().to_string(),
                     partition_column: None,
                     vortex_config,
@@ -136,16 +158,27 @@ impl Arm {
         Self { name, table, ctx }
     }
 
-    async fn load(&self, batches: Vec<RecordBatch>) {
+    async fn write(&self, batches: Vec<RecordBatch>, op: InsertOp) {
         let exec = MemorySourceConfig::try_new_exec(&[batches], schema(), None).expect("exec");
         let plan = self
             .table
-            .insert_into(&self.ctx.state(), exec, InsertOp::Overwrite)
+            .insert_into(&self.ctx.state(), exec, op)
             .await
             .expect("insert plan");
         datafusion_physical_plan::collect(plan, self.ctx.task_ctx())
             .await
             .expect("insert");
+    }
+
+    /// The row count and the sum of the ids.
+    async fn totals(&self) -> (i64, i64) {
+        let plan = self.ctx.sql("SELECT COUNT(*), SUM(id) FROM t").await;
+        let batches = plan.expect("plan").collect().await.expect("totals");
+        let value = |column: usize| {
+            let values = batches[0].column(column).as_any();
+            values.downcast_ref::<Int64Array>().expect("int64").value(0)
+        };
+        (value(0), value(1))
     }
 
     async fn lookup(&self, id: i64) -> Duration {
@@ -203,18 +236,19 @@ impl Arm {
     }
 }
 
+/// A percentile with fewer than 10 samples beyond it is not given.
 fn report(label: &str, mut samples: Vec<Duration>) {
     samples.sort_unstable();
-    let at = |q: f64| {
-        let index = ((samples.len() as f64 * q).ceil() as usize).clamp(1, samples.len()) - 1;
-        samples[index].as_secs_f64() * 1e3
+    let at = |per_mille: usize| {
+        let beyond = samples.len() * (1000 - per_mille) / 1000;
+        if beyond < 10 {
+            return "n/a".to_string();
+        }
+        let sample = samples[samples.len() - beyond - 1];
+        format!("{:.3}ms", sample.as_secs_f64() * 1e3)
     };
-    println!(
-        "{label:<12} n={} p99={:.3}ms p99.9={:.3}ms",
-        samples.len(),
-        at(0.99),
-        at(0.999)
-    );
+    let (p99, p999) = (at(990), at(999));
+    println!("{label:<12} n={} p99={p99} p99.9={p999}", samples.len());
 }
 
 async fn run() {
@@ -240,42 +274,128 @@ async fn run() {
     let catalog = CayenneCatalog::new(format!("sqlite://{}", database.display())).expect("catalog");
     let catalog = Arc::new(catalog);
     catalog.init().await.expect("catalog init");
+    let clients = env_usize("PAGING_BENCH_CLIENTS", 1);
+    let upserts = env_usize("PAGING_BENCH_UPSERTS", 0);
     let paged = IndexPersistence::Paged(paging);
-    let memory = Arm::open(&catalog, &data, "memory", pool, IndexPersistence::Enabled).await;
-    let paged = Arm::open(&catalog, &data, "paged", pool, paged).await;
+    let mut arms = Vec::new();
+    for (name, persistence) in [
+        ("memory", IndexPersistence::Enabled),
+        ("paged", paged),
+        ("memory2", IndexPersistence::Enabled),
+    ] {
+        let arm = Arm::open(&catalog, &data, name, pool, persistence, upserts > 0).await;
+        arms.push(Arc::new(arm));
+    }
     let started = Instant::now();
     let batches: Vec<RecordBatch> = (0..total)
         .step_by(LOAD_BATCH)
         .map(|first| rows(first..total.min(first + LOAD_BATCH as i64)))
         .collect();
-    memory.load(batches.clone()).await;
-    paged.load(batches).await;
+    for arm in &arms {
+        arm.write(batches.clone(), InsertOp::Overwrite).await;
+    }
+    drop(batches);
     println!("loaded in {:.0?}", started.elapsed());
-    memory.settle(total).await;
-    paged.settle(total).await;
+    for arm in &arms {
+        arm.settle(total).await;
+    }
     println!("settled after {:.0?}", started.elapsed());
 
-    let arms = [&memory, &paged, &memory];
-    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
-    let mut random = 0x2545_F491_4F6C_DD1D_u64;
-    for round in 0..lookups {
-        random ^= random << 13;
-        random ^= random >> 7;
-        random ^= random << 17;
-        // Each arm its own key, so none finds pages of the OS warmed for it.
-        for turn in 0..arms.len() {
-            let arm = (round + turn) % arms.len();
-            let id = random.wrapping_add(arm as u64 * 0x9E37_79B9) % total as u64;
-            samples[arm].push(arms[arm].lookup(id as i64).await);
-        }
+    let samples = if upserts > 0 {
+        measure_upserts(&arms, total, upserts).await
+    } else {
+        measure_lookups(&arms, total, lookups, clients).await
+    };
+    for (label, samples) in ["memory (A)", "paged (B)", "memory (A')"]
+        .into_iter()
+        .zip(samples)
+    {
+        report(label, samples);
     }
-    let [first, paged_samples, second] = samples;
-    report("memory (A)", first);
-    report("memory (A')", second);
-    report("paged (B)", paged_samples);
-    for arm in [&memory, &paged] {
+    for arm in &arms {
         println!("{} {:?}", arm.name, arm.table.lookup_index_counters());
     }
+}
+
+const SEED: u64 = 0x2545_F491_4F6C_DD1D;
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: i64) -> i64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as i64
+    }
+}
+
+/// At least `lookups` in each table. Several clients all look up in one table
+/// at a time, in turns of 1,000 lookups.
+async fn measure_lookups(
+    arms: &[Arc<Arm>],
+    total: i64,
+    lookups: usize,
+    clients: usize,
+) -> Vec<Vec<Duration>> {
+    let mut samples = vec![Vec::new(); arms.len()];
+    let turn = if clients == 1 { 1 } else { 1000 };
+    for round in 0..lookups.div_ceil(turn) {
+        for next in 0..arms.len() {
+            let at = (round + next) % arms.len();
+            let running: Vec<_> = (0..clients)
+                .map(|client| {
+                    let arm = Arc::clone(&arms[at]);
+                    // Keys of its own, so none finds the OS warmed for it.
+                    let nonce = (round * arms.len() + at) * clients + client;
+                    let mut random = Random(SEED.wrapping_mul(2 * nonce as u64 + 1));
+                    tokio::spawn(async move {
+                        let mut taken = Vec::new();
+                        for _ in 0..turn.div_ceil(clients) {
+                            taken.push(arm.lookup(random.below(total)).await);
+                        }
+                        taken
+                    })
+                })
+                .collect();
+            for client in running {
+                samples[at].extend(client.await.expect("client"));
+            }
+        }
+    }
+    samples
+}
+
+/// The same upserts into every table.
+async fn measure_upserts(arms: &[Arc<Arm>], total: i64, upserts: usize) -> Vec<Vec<Duration>> {
+    let half = env_usize("PAGING_BENCH_UPSERT_ROWS", 256) as i64 / 2;
+    let mut samples = vec![Vec::new(); arms.len()];
+    let mut random = Random(SEED);
+    let mut end = total;
+    for round in 0..upserts {
+        let existing: BTreeSet<i64> = (0..half).map(|_| random.below(total)).collect();
+        let mut parts: Vec<RecordBatch> = existing.into_iter().map(|id| rows(id..id + 1)).collect();
+        parts.push(rows(end..end + half));
+        end += half;
+        let batch = arrow::compute::concat_batches(&schema(), &parts).expect("concat");
+        for next in 0..arms.len() {
+            let at = (round + next) % arms.len();
+            let batch = vec![batch.clone()];
+            let started = Instant::now();
+            arms[at].write(batch, InsertOp::Append).await;
+            samples[at].push(started.elapsed());
+        }
+    }
+    for arm in arms {
+        assert_eq!(
+            arm.totals().await,
+            (end, end * (end - 1) / 2),
+            "'{}'",
+            arm.name
+        );
+    }
+    println!("each table holds each of {end} keys once");
+    samples
 }
 
 fn main() {
