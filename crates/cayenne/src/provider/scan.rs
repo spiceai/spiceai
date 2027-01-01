@@ -245,6 +245,7 @@ impl object_store::ObjectStore for ReadDeadlineStore {
             meta,
             range,
             attributes,
+            extensions,
         } = self
             .inner
             .get_opts(location, options)
@@ -272,6 +273,7 @@ impl object_store::ObjectStore for ReadDeadlineStore {
             meta,
             range,
             attributes,
+            extensions,
         })
     }
 
