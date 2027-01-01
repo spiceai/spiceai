@@ -199,6 +199,9 @@ pub struct Writer {
     /// How long checkpoints keep an accepted attempt id, on the store time of
     /// the batch each checkpoint ends at.
     attempt_horizon: std::time::Duration,
+    /// The features the application asked to be listed or not ([`Self::set_feature`]), which
+    /// every head this writer prepares follows.
+    features: Vec<(&'static str, bool)>,
 }
 
 /// The write of a spilled payload's object beside the head that holds the
@@ -324,6 +327,7 @@ impl Writer {
             sealing: None,
             payload_write: None,
             attempt_horizon: DEFAULT_ATTEMPT_HORIZON,
+            features: Vec::new(),
         })
     }
 
@@ -360,6 +364,7 @@ impl Writer {
             sealing: None,
             payload_write: None,
             attempt_horizon: DEFAULT_ATTEMPT_HORIZON,
+            features: Vec::new(),
         })
     }
 
@@ -368,6 +373,24 @@ impl Writer {
     /// checkpoint ends at.
     pub fn set_attempt_horizon(&mut self, horizon: std::time::Duration) {
         self.attempt_horizon = horizon;
+    }
+
+    /// Lists `feature` in the head from this writer's next commit on, or stops listing it. A
+    /// build that does not know a listed feature refuses the log, so the application lists a
+    /// feature before the state it guards exists, and stops only once that state is gone. The
+    /// change is durable with the next commit, not before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a feature this version does not read, and for one the log sets
+    /// itself.
+    pub fn set_feature(&mut self, feature: &'static str, listed: bool) -> Result<()> {
+        if feature == NEWEST_PAYLOAD || !KNOWN_FEATURES.contains(&feature) {
+            return invalid("not a feature the application sets");
+        }
+        self.features.retain(|(name, _)| *name != feature);
+        self.features.push((feature, listed));
+        Ok(())
     }
 
     #[must_use]
@@ -524,6 +547,16 @@ impl Writer {
         let observed_start = self.state.head.window_start();
         let mut head = self.state.head.clone();
         head.newest_payload = None;
+        for (feature, listed) in &self.features {
+            let at = head.features.iter().position(|name| name == feature);
+            match (at, listed) {
+                (None, true) => head.features.push((*feature).into()),
+                (Some(at), false) => {
+                    head.features.remove(at);
+                }
+                (Some(_), true) | (None, false) => {}
+            }
+        }
         if newest_payload.is_some() && !head.features.iter().any(|f| f == NEWEST_PAYLOAD) {
             head.features.push(NEWEST_PAYLOAD.into());
         }
@@ -1346,6 +1379,15 @@ pub const MAX_PACKS: usize = 16;
 /// The head feature of a log whose heads may hold the payload of their
 /// newest record ([`Head::newest_payload`]).
 pub const NEWEST_PAYLOAD: &str = "newest-payload";
+
+/// Listed by the application above the log ([`Writer::set_feature`]) while the dataset keeps an
+/// ingest write-ahead log that may hold acknowledged writes its committed state does not hold.
+/// A build that does not know that log refuses the head, and so does not serve the dataset
+/// without those writes.
+pub const INGEST_LOG: &str = "ingest-log";
+
+/// Every feature this version reads. A head that lists another is refused.
+pub const KNOWN_FEATURES: &[&str] = &[NEWEST_PAYLOAD, INGEST_LOG];
 
 /// What a checkpoint upload wrote, and how long each of its steps took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

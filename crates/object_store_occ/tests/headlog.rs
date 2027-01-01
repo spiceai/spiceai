@@ -21,8 +21,8 @@ use object_store::{
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
 };
 use object_store_occ::headlog::{
-    CheckpointUpload, Collected, Collector, DEFAULT_RETENTION, HeadLog, HeadLogConfig, MAX_PACKS,
-    Outcome, PageOut, Poll, PreparedAttempt, Reader, Record, Writer,
+    CheckpointUpload, Collected, Collector, DEFAULT_RETENTION, HeadLog, HeadLogConfig, INGEST_LOG,
+    MAX_PACKS, NEWEST_PAYLOAD, Outcome, PageOut, Poll, PreparedAttempt, Reader, Record, Writer,
 };
 use object_store_occ::{Expected, LocalConditionalPut, conditional_put};
 use object_store_sim::Op;
@@ -941,6 +941,63 @@ async fn headlog_invalid_config_record_limit_and_unknown_features_fail_closed() 
         Reader::open(Arc::clone(&backend.store), backend.prefix)
             .await
             .expect_err("operation must fail");
+    }
+}
+
+/// A feature the application sets is listed by the commit after the request, stays through later
+/// commits and a writer that takes the log over, and is gone with the commit after the request
+/// to stop listing it. A reader of this version opens the log in each state.
+#[tokio::test]
+async fn headlog_lists_a_feature_the_application_sets_until_it_stops() {
+    for backend in backends() {
+        let features = |writer: &Writer| writer.state().head.features.clone();
+        let mut writer = writer(&backend).await;
+        append(&mut writer, Bytes::from_static(b"before")).await;
+        assert_eq!(features(&writer), Vec::<String>::new());
+
+        writer
+            .set_feature(INGEST_LOG, true)
+            .expect("a feature the application sets");
+        assert_eq!(
+            features(&writer),
+            Vec::<String>::new(),
+            "listed by a commit, not by the request"
+        );
+        append(&mut writer, Bytes::from_static(b"listed")).await;
+        assert_eq!(features(&writer), vec![INGEST_LOG.to_string()]);
+        append(&mut writer, Bytes::from_static(b"still listed")).await;
+        assert_eq!(features(&writer), vec![INGEST_LOG.to_string()]);
+        let (_, stored) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("this version reads the feature");
+        assert_eq!(stored.state.head.features, vec![INGEST_LOG.to_string()]);
+
+        let mut next = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            config(),
+            writer.generation() + 1,
+        )
+        .await
+        .expect("take the log over");
+        append(&mut next, Bytes::from_static(b"another writer")).await;
+        assert_eq!(
+            features(&next),
+            vec![INGEST_LOG.to_string()],
+            "a writer that did not ask keeps what the head lists"
+        );
+
+        next.set_feature(INGEST_LOG, false).expect("stop listing");
+        append(&mut next, Bytes::from_static(b"unlisted")).await;
+        assert_eq!(features(&next), Vec::<String>::new());
+        Reader::open(Arc::clone(&backend.store), backend.prefix)
+            .await
+            .expect("open without the feature");
+
+        next.set_feature("unknown-required-action", true)
+            .expect_err("a feature this version does not read");
+        next.set_feature(NEWEST_PAYLOAD, false)
+            .expect_err("a feature the log sets itself");
     }
 }
 

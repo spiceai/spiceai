@@ -8,17 +8,24 @@ use datafusion_execution::cache::cache_manager::FileMetadata;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use object_store::ObjectMeta;
 use object_store::path::Path;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::StructFields;
+use vortex::error::VortexResult;
 use vortex::file::Footer;
 use vortex::file::SegmentSpec;
 use vortex::file::VortexFile;
 use vortex::layout::layouts::zoned::{LegacyStats, Zoned};
+use vortex::layout::segments::{NoOpSegmentCache, SegmentCache, SegmentId};
+use vortex::session::VortexSession;
 
 use super::format::DEFAULT_FOOTER_INITIAL_READ_SIZE_BYTES;
 
 /// Cached Vortex file metadata for use with `DataFusion`'s [`FileMetadataCache`].
+#[derive(Clone)]
 pub struct CachedVortexMetadata {
     footer: Footer,
+    // Lazy layout children hold a weak session. Written footers already own all their children.
+    session: Option<VortexSession>,
     /// Fixed at construction: the cache adds this on insert and subtracts it
     /// on eviction by calling [`FileMetadata::memory_size`] each time, so a
     /// value that changed in between would corrupt its running total.
@@ -86,10 +93,53 @@ fn partial_statistics(footer: &Footer) -> usize {
     })
 }
 
+impl std::ops::Deref for CachedVortexMetadata {
+    type Target = Footer;
+
+    fn deref(&self) -> &Footer {
+        &self.footer
+    }
+}
+
+// The segment source lives as long as the layout reader, even after footer cache eviction.
+// Keep the decoder alive without switching the scan to the schema reader's runtime.
+struct FooterSession {
+    _session: VortexSession,
+    cache: Arc<dyn SegmentCache>,
+}
+
+#[async_trait::async_trait]
+#[deny(clippy::missing_trait_methods)]
+impl SegmentCache for FooterSession {
+    async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
+        self.cache.get(id).await
+    }
+
+    async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
+        self.cache.put(id, buffer).await
+    }
+}
+
 impl CachedVortexMetadata {
     /// Create a new cached metadata entry from a `VortexFile`.
     pub fn new(vortex_file: &VortexFile) -> Self {
-        Self::from_footer(vortex_file.footer().clone())
+        Self {
+            session: Some(vortex_file.session().clone()),
+            ..Self::from_footer(vortex_file.footer().clone())
+        }
+    }
+
+    pub(super) fn retain_session(
+        &self,
+        cache: Option<Arc<dyn SegmentCache>>,
+    ) -> Option<Arc<dyn SegmentCache>> {
+        let Some(session) = &self.session else {
+            return cache;
+        };
+        Some(Arc::new(FooterSession {
+            _session: session.clone(),
+            cache: cache.unwrap_or_else(|| Arc::new(NoOpSegmentCache)),
+        }))
     }
 
     /// Create a cached metadata entry directly from a just-written file's footer,
@@ -99,6 +149,7 @@ impl CachedVortexMetadata {
         let memory_size = footer_memory_size(&footer);
         Self {
             footer,
+            session: None,
             memory_size,
         }
     }

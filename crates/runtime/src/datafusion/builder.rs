@@ -45,7 +45,7 @@ use datafusion::{
     catalog::{CatalogProvider, MemoryCatalogProvider},
     execution::{
         DiskManager, FunctionRegistry, SessionStateBuilder,
-        disk_manager::{DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerMode},
+        disk_manager::DiskManagerMode,
         object_store::ObjectStoreRegistry,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
@@ -1702,9 +1702,9 @@ pub(crate) fn spill_codec(compression: SpiceSpillCompression) -> SpillCompressio
 }
 
 // Leave a fifth of the space available at startup for other writers, including
-// the dataset itself when it shares the volume. Never raise DataFusion's limit.
+// the dataset itself when it shares the volume.
 fn spill_limit(available: u64) -> u64 {
-    DEFAULT_MAX_TEMP_DIRECTORY_SIZE.min(available - available.div_ceil(5))
+    available - available.div_ceil(5)
 }
 
 fn spill_path(directory: Option<&str>) -> std::path::PathBuf {
@@ -2610,12 +2610,14 @@ mod tests {
     }
 
     #[test]
-    fn spill_limit_leaves_headroom_and_never_raises_the_default() {
+    fn spill_limit_leaves_a_fifth_of_available_space() {
         assert_eq!(super::spill_limit(0), 0);
         assert_eq!(super::spill_limit(2 * 1024 * 1024 * 1024), 1_717_986_918);
+        let tib = 1024_u64.pow(4);
+        assert_eq!(super::spill_limit(2 * tib), 1_759_218_604_441);
         assert_eq!(
             super::spill_limit(u64::MAX),
-            super::DEFAULT_MAX_TEMP_DIRECTORY_SIZE
+            u64::MAX - u64::MAX.div_ceil(5)
         );
     }
 
