@@ -880,6 +880,48 @@ impl Runtime {
         }) && self.df.table_exists(&ds.name)
     }
 
+    /// Whether an edited `ds` recreates its acceleration and loads from its source, once
+    /// its accelerator has accepted it. Changes nothing.
+    async fn validate_recreate(&self, ds: &Arc<Dataset>) -> Result<bool> {
+        // The initialization skips a replica, which loads no source, and reports a lookup
+        // that fails. It deletes nothing for either.
+        let Some(acceleration) = ds
+            .acceleration
+            .as_ref()
+            .filter(|_| self.recreates_registered_acceleration(ds))
+        else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.stored_replica_table(ds).await,
+            Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
+        ) {
+            return Ok(false);
+        }
+        let Some(accelerator) = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration.engine)
+            .await
+        else {
+            return Ok(false);
+        };
+        let Err(source) = accelerator.validate_init(ds.as_ref()).await else {
+            return Ok(true);
+        };
+        let err = Error::AcceleratorInitializationFailed {
+            name: acceleration.engine.to_string(),
+            source,
+        };
+        self.status.update_dataset(
+            &ds.name,
+            status::ComponentStatus::error_with_message(err.to_string()),
+        );
+        metrics::datasets::LOAD_ERROR.add(1, &[]);
+        let spaced_tracer = Arc::clone(&self.spaced_tracer);
+        warn_spaced!(spaced_tracer, "{} {err}", ds.name.table());
+        Err(err)
+    }
+
     /// Builds the connector of an edited `ds` before initializing its accelerator deletes
     /// the files that its registered table reads, so an edit that cannot load leaves that
     /// table whole. Returns the connector to load with, or `None` when it has to be built
@@ -888,42 +930,10 @@ impl Runtime {
         &self,
         ds: &Arc<Dataset>,
     ) -> Result<Option<Arc<dyn DataConnector>>> {
-        // The initialization refuses or skips these itself, and deletes nothing. Only a
-        // table that is known not to be a replica loads from its source.
-        if !self.recreates_registered_acceleration(ds)
-            || check_dataset(ds, self.role()).is_err()
-            || !matches!(
-                self.stored_replica_table(ds).await,
-                Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
-            )
-        {
-            return Ok(None);
-        }
-        let Some(acceleration) = &ds.acceleration else {
-            return Ok(None);
-        };
-        let Some(accelerator) = self
-            .accelerator_engine_registry
-            .get_accelerator_engine(acceleration.engine)
-            .await
-        else {
-            return Ok(None);
-        };
         // A connector can start work of its own when it is built, so the accelerator
         // accepts the edit first.
-        if let Err(source) = accelerator.validate_init(ds.as_ref()).await {
-            let err = Error::AcceleratorInitializationFailed {
-                name: acceleration.engine.to_string(),
-                source,
-            };
-            self.status.update_dataset(
-                &ds.name,
-                status::ComponentStatus::error_with_message(err.to_string()),
-            );
-            metrics::datasets::LOAD_ERROR.add(1, &[]);
-            let spaced_tracer = Arc::clone(&self.spaced_tracer);
-            warn_spaced!(spaced_tracer, "{} {err}", ds.name.table());
-            return Err(err);
+        if !self.validate_recreate(ds).await? {
+            return Ok(None);
         }
         self.dataset_loads.attempting(&ds.name);
         match self.connector_for_edit(ds).await {
@@ -966,13 +976,18 @@ impl Runtime {
 
     /// [`Self::initialize_datasets_accelerators`] for an edited `ds` whose previous table
     /// serves. Deletes nothing that table reads unless `ds` can be loaded.
+    /// `built` is its connector, if [`Self::connector_before_recreate`] returned one.
     async fn initialize_edited_accelerator(
         &self,
         ds: &Arc<Dataset>,
+        built: Option<Arc<dyn DataConnector>>,
     ) -> HashMap<TableReference, Result<AcceleratorBootstrap>> {
-        let connector = match self.connector_before_recreate(ds).await {
-            Ok(connector) => connector,
-            Err(err) => return HashMap::from([(ds.name.clone(), Err(err))]),
+        let connector = match built {
+            Some(connector) => Some(connector),
+            None => match self.connector_before_recreate(ds).await {
+                Ok(connector) => connector,
+                Err(err) => return HashMap::from([(ds.name.clone(), Err(err))]),
+            },
         };
         let results = self
             .initialize_datasets_accelerators(std::slice::from_ref(ds))
@@ -4323,14 +4338,39 @@ impl Runtime {
         // recreate a child's `file_create` acceleration, and a refused child
         // may still have to follow a parent replaced by this same apply.
         //
-        // An edit that recreates an acceleration in use waits for its turn below, so
-        // its files are deleted just before its own replacement loads. A load that had
-        // not finished is replaced like an added dataset's, which unregisters the table.
-        let (recreating, edits): (Vec<_>, Vec<_>) = edits.into_iter().partition(|ds| {
+        // An edit that recreates an acceleration in use is only checked here. Its files
+        // are deleted in its turn below, just before its own replacement loads. A load
+        // that had not finished is replaced like an added dataset's, which unregisters
+        // the table.
+        let (recreates, edits): (Vec<_>, Vec<_>) = edits.into_iter().partition(|ds| {
             !still_loading.contains(&ds.name) && self.recreates_registered_acceleration(ds)
         });
-        let recreating: HashSet<_> = recreating.iter().map(|ds| ds.name.clone()).collect();
         let mut init_results = self.initialize_datasets_accelerators(&edits).await;
+        let mut recreating = HashMap::with_capacity(recreates.len());
+        for ds in &recreates {
+            let previous = match self.dataset_loads.standing(&ds.name) {
+                Some(app) => self.standing_dataset(&app, &ds.name),
+                None => existing_datasets.get(&ds.name).map(Arc::clone),
+            };
+            let checked =
+                match preflight_dataset(ds, self.role(), &self.status, &self.spaced_tracer) {
+                    Err(err) => Err(err),
+                    // A reader that is refused still follows its parent, which the walk
+                    // below has to know.
+                    Ok(()) if previous.is_some_and(|ds| localpod_parent(&ds).is_some()) => {
+                        self.connector_before_recreate(ds).await
+                    }
+                    Ok(()) => self.validate_recreate(ds).await.map(|_| None),
+                };
+            match checked {
+                Ok(connector) => {
+                    recreating.insert(ds.name.clone(), connector);
+                }
+                Err(err) => {
+                    init_results.insert(ds.name.clone(), Err(err));
+                }
+            }
+        }
         let changed_embeddings = crate::init::embedding::changed_embeddings(current_app, new_app);
         let mut changed_datasets = Vec::new();
         let mut dependents = Vec::with_capacity(new_app.datasets.len());
@@ -4365,7 +4405,7 @@ impl Runtime {
                     .dataset_will_not_open(&name)
                     .await;
             }
-            let edited = init.is_some() || recreating.contains(&name);
+            let edited = init.is_some() || recreating.contains_key(&name);
             let (ds, edited) = if let Some(ds) = requested.get(&name)
                 && !refused
                 && (edited || standing.is_none())
@@ -4439,8 +4479,19 @@ impl Runtime {
                 previous_tables
                     .insert(name.clone(), self.df.capture_table_instance(&ds.name).await);
             }
-            if recreating.contains(&ds.name) {
-                init_results.extend(self.initialize_edited_accelerator(ds).await);
+            if let Some(connector) = recreating.remove(&ds.name) {
+                init_results.extend(self.initialize_edited_accelerator(ds, connector).await);
+                // The previous table stays, and so does what reads it.
+                if let Some(Err(err)) = init_results.get(&ds.name)
+                    && !retries_initialization(err)
+                {
+                    self.dataset_loads.stands(
+                        &ds.name,
+                        current_app,
+                        matches!(err, Error::PermanentDatasetFailure { .. }),
+                    );
+                    continue;
+                }
             }
             // A retained child needs its own bootstrap, never the refused
             // edit's. Wait for the parent's turn before initializing it:
@@ -5528,19 +5579,6 @@ fn pk_conflict_detection_refusal(
     Some((param, writes))
 }
 
-/// The refusal [`preflight_dataset`] reports, unreported.
-fn check_dataset(ds: &Arc<Dataset>, role: crate::config::Role) -> Result<()> {
-    validate_dataset(ds)?;
-    match sidecar_cold_tier_setting(ds).filter(|_| role == crate::config::Role::Sidecar) {
-        Some(setting) => Err(SidecarColdTierSnafu {
-            dataset_name: ds.name.to_string(),
-            setting,
-        }
-        .build()),
-        None => Ok(()),
-    }
-}
-
 /// Refuse a dataset whose configuration cannot be made to work, reporting the
 /// refusal once.
 ///
@@ -5558,7 +5596,17 @@ fn preflight_dataset(
     status: &status::RuntimeStatus,
     spaced_tracer: &Arc<util::tracers::SpacedTracer>,
 ) -> Result<()> {
-    let Err(err) = check_dataset(ds, role) else {
+    let checked = validate_dataset(ds).and_then(|()| {
+        match sidecar_cold_tier_setting(ds).filter(|_| role == crate::config::Role::Sidecar) {
+            Some(setting) => Err(SidecarColdTierSnafu {
+                dataset_name: ds.name.to_string(),
+                setting,
+            }
+            .build()),
+            None => Ok(()),
+        }
+    });
+    let Err(err) = checked else {
         return Ok(());
     };
     // Everything `validate_dataset` raises is a pure function of the Spicepod, so
@@ -9568,7 +9616,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             runtime
-                .initialize_edited_accelerator(&ds)
+                .initialize_edited_accelerator(&ds, None)
                 .await
                 .remove(&ds.name)
                 .expect("a result for the edit")
@@ -9578,7 +9626,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         assert_eq!(builds.available_permits(), 1, "and no connector was built");
 
         let bootstrap = runtime
-            .initialize_edited_accelerator(&ds)
+            .initialize_edited_accelerator(&ds, None)
             .await
             .remove(&ds.name)
             .expect("a result for the edit")

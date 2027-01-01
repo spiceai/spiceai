@@ -2,9 +2,10 @@ name: refused-edit-keeps-acceleration
 duration: 5s
 description: >
   A Spicepod edit whose connector cannot be built leaves a `mode: file_create`
-  dataset as it was: its data files stay, it answers with every row, and it still
-  refreshes. An edit that loads then recreates the acceleration. The dataset the
-  edits leave alone is the control.
+  dataset as it was: its data files stay, it and the view over it answer with every
+  row, and it still refreshes. An edit that loads then recreates the acceleration. The
+  dataset the edits leave alone is the control. A `localpod` reader whose edit is
+  refused follows a parent that the same change replaces.
 
 sources:
   lake: { kind: files }
@@ -29,6 +30,13 @@ spicepod:
       name: untouched
       params: *csv
       acceleration: *recreated
+    - from: 'file:${sources.lake.path}/a.csv'
+      name: parent
+      params: *csv
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full }
+    - { from: 'localpod:parent', name: reader }
+  views:
+    - { name: seen, sql: 'SELECT id, v FROM edited' }
 
 defaults:
   spiced-args: [--pods-watcher-enabled]
@@ -56,6 +64,8 @@ steps:
     expect: { status: 200, body-lacks: ['Not served'] }
   - assert-files: { unchanged-since: loaded }
   - query: SELECT id, v FROM edited ORDER BY id
+    expect: { rows: [['1', a1], ['2', a2]] }
+  - query: SELECT id, v FROM seen ORDER BY id
     expect: { rows: [['1', a1], ['2', a2]] }
 
   # The connector refuses a setting.
@@ -101,6 +111,20 @@ steps:
     eventually: 15s
   - query: SELECT id, v FROM untouched ORDER BY id
     expect: { rows: [['1', a1], ['2', a2]] }
+
+  - edit-spicepod:
+      datasets:
+        parent: { from: 'file:${sources.lake.path}/b.csv' }
+        reader:
+          from: 'unknownparent:a'
+          acceleration: { enabled: true, engine: cayenne, mode: file_create, refresh_mode: full }
+  - query: SELECT id, v FROM parent
+    expect: { rows: [['10', b10]] }
+    eventually: 30s
+  - query: SELECT id, v FROM reader
+    expect: { rows: [['10', b10]] }
+    eventually: 15s
+  - assert-log: { contains: "Unknown data connector 'unknownparent'" }
 
   # A sink stores no rows of the source it replaces, and takes the schema of its first write.
   - edit-spicepod:
