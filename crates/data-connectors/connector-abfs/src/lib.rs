@@ -30,6 +30,7 @@ use data_connector_api::{
     ConnectorComponent, ConnectorParams, DataConnector, DataConnectorError, DataConnectorFactory,
     DataConnectorResult,
 };
+use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::error::DataFusionError;
 use runtime_component::dataset::DatasetSpec;
 use runtime_object_store::build_azure_object_store;
@@ -48,6 +49,10 @@ use url::{Url, form_urlencoded};
 static PREFIX: &str = "abfs";
 
 const ABFS_DOCS: &str = "https://spiceai.org/docs/components/data-connectors/abfs";
+
+const TOKEN_NOT_ISSUED: &str = "The token endpoint did not issue a token.";
+
+const MSI_ENDPOINT_ADVICE: &str = "Verify that `abfs_msi_endpoint` is the URL of a managed identity endpoint and that it is available.";
 
 static VALIDATORS: LazyLock<
     Vec<
@@ -141,15 +146,20 @@ impl AzureBlobFS {
             .to_string()
             .contains("Error performing token request");
         let (problem, advice) = match object_store_failure(source) {
+            // `object_store` gives a managed identity endpoint 1 s to accept a connection, whatever
+            // `client_timeout` is.
+            ObjectStoreFailure::TimedOut if for_token && self.is_set("msi_endpoint") => {
+                (TOKEN_NOT_ISSUED, MSI_ENDPOINT_ADVICE)
+            }
             ObjectStoreFailure::Unreachable
             | ObjectStoreFailure::Unavailable
             | ObjectStoreFailure::NotFound
                 if for_token =>
             {
                 (
-                    "The token endpoint did not issue a token.",
+                    TOKEN_NOT_ISSUED,
                     if self.is_set("msi_endpoint") {
-                        "Verify that `abfs_msi_endpoint` is the URL of a managed identity endpoint and that it is available."
+                        MSI_ENDPOINT_ADVICE
                     } else {
                         "Verify the dataset's credentials, and that the network allows connections to the token endpoint."
                     },
@@ -202,6 +212,7 @@ impl AzureBlobFS {
             ),
             connector_component: ConnectorComponent::from(dataset),
         };
+        ListingTableUrl::parse(&dataset.from).map_err(|error| refused(format!("{error}.")))?;
         url.set_scheme("abfss")
             .map_err(|()| refused(format!("'{}' is not an Azure URL.", dataset.from)))?;
         build_azure_object_store(&url, &settings, self.tokio_io_runtime.clone())
@@ -829,7 +840,19 @@ mod tests {
                 Some("account.unknown-host.example"),
             ),
             (
+                "abfs://container@account.dfs.core.windows.net/path//2026/",
+                "client_timeout",
+                "5s",
+                Some("empty path segment"),
+            ),
+            (
                 "abfs://container@account.dfs.core.windows.net/path/",
+                "client_timeout",
+                "5s",
+                None,
+            ),
+            (
+                "abfs://container@account.dfs.core.windows.net/a b/50%25/*.csv",
                 "client_timeout",
                 "5s",
                 None,
@@ -851,5 +874,44 @@ mod tests {
                 (result, _) => panic!("{from} with {value}: {result:?}"),
             }
         }
+    }
+
+    /// `object_store` gives a managed identity endpoint 1 s to accept a connection, so a longer
+    /// `client_timeout` would not help.
+    #[tokio::test]
+    async fn a_managed_identity_timeout_names_the_endpoint() {
+        #[derive(Debug, Snafu)]
+        #[snafu(display("Error performing token request: {source}"))]
+        struct TokenRequest {
+            source: HttpError,
+        }
+        let params = create_test_parameters(vec![
+            (
+                "abfs_msi_endpoint".to_string(),
+                "http://10.0.0.1/token".to_string().into(),
+            ),
+            ("client_timeout".to_string(), "25s".to_string().into()),
+        ])
+        .await;
+        let dataset = DatasetSpec::new("abfs://container/path/", TableReference::bare("orders"));
+        let error = create_test_connector(params).handle_object_store_error(
+            &dataset,
+            object_store::Error::Generic {
+                store: "MicrosoftAzure",
+                source: Box::new(TokenRequest {
+                    source: HttpError::new(
+                        HttpErrorKind::Timeout,
+                        std::io::Error::other("connection timed out"),
+                    ),
+                }),
+            },
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("Verify that `abfs_msi_endpoint`"),
+            "{message}"
+        );
+        assert!(!message.contains("client_timeout"), "{message}");
+        assert!(error.is_retriable(), "{message}");
     }
 }

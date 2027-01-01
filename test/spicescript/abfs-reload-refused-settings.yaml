@@ -3,8 +3,8 @@ duration: 10s
 description: >
   An edit that gives a working Azure Blob Storage dataset a setting no store
   accepts is refused, and the dataset keeps answering with its last accepted
-  settings: a `client_timeout` that is not a duration, and a `from` on a host
-  that is not Azure's. An edit that corrects the setting is applied. The store
+  settings: a `client_timeout` that is not a duration, a `from` on a host that
+  is not Azure's, and one whose path has an empty segment. An edit that corrects the setting is applied. The store
   is a mock that answers as the Azure API does.
 
 sources:
@@ -66,6 +66,13 @@ steps:
 
   - edit-spicepod: { datasets: { orders: { from: 'abfs://data@account.unknown-host.example/orders/' } } }
   - assert-log: { contains: ['Unable to update dataset orders.*unknown-host'] }
+    eventually: 15s
+  - query: *orders
+    expect: *rows
+    consistently: 2s
+
+  - edit-spicepod: { datasets: { orders: { from: 'abfs://data@account.dfs.core.windows.net/orders//2026/' } } }
+  - assert-log: { contains: ['Unable to update dataset orders.*empty path segment'] }
     eventually: 15s
   - query: *orders
     expect: *rows
