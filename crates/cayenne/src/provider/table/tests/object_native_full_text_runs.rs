@@ -373,10 +373,10 @@ fn fizz(ids: impl Iterator<Item = i64>) -> Vec<i64> {
 }
 
 /// A compaction committed in place replaces three files, each with its own
-/// run, and retires the files in the current snapshot. The next sweep finds no
-/// readable file under the replaced runs, so it unregisters and retires them;
-/// their objects are deleted only once their own retention has passed.
-/// Searches stay exact throughout.
+/// run, and retires the files in the current snapshot. Before its maintenance
+/// ends, a sweep finds no readable file under the replaced runs, so it
+/// unregisters and retires them; their objects are deleted only once their own
+/// retention has passed. Searches stay exact throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replaced_runs_leave_after_their_files_and_their_objects_after_the_retention() {
     let f = Fixture::new(1, true).await;
@@ -392,29 +392,32 @@ async fn replaced_runs_leave_after_their_files_and_their_objects_after_the_reten
 
     f.hold_off_scheduled_compaction(false);
     f.compact_small_files().await;
-    let committed = f.registered_runs().await;
-    let output: BTreeSet<String> = committed.difference(&appended).cloned().collect();
-    assert_eq!(
-        (committed.len(), output.len()),
-        (4, 1),
-        "the compaction registers its output's run and keeps the replaced ones: {committed:?}"
-    );
-    assert_eq!(f.matching_ids("fizz").await, fizz(1..=60));
-
     // The replaced files are retired in place, so no snapshot names them: the
-    // next sweep unregisters and retires their runs.
-    f.sweep(false).await;
-    assert_eq!(f.registered_runs().await, output);
+    // compaction's maintenance unregisters and retires their runs.
+    let registered = f.registered_runs().await;
+    let output: BTreeSet<String> = registered.difference(&appended).cloned().collect();
+    assert_eq!(
+        (registered.len(), output.len()),
+        (1, 1),
+        "the compaction registers its output's run, and the replaced runs leave: {registered:?}"
+    );
     let retired = f.retired().await;
     assert!(
         appended.iter().all(|key| retired.contains(key)),
         "the replaced runs are retired: {retired:?}"
     );
+    let stored: BTreeSet<String> = appended.union(&output).cloned().collect();
     assert_eq!(
         f.run_objects().await,
-        committed,
+        stored,
         "a retired run object stays until its own retention has passed"
     );
+    assert_eq!(f.matching_ids("fizz").await, fizz(1..=60));
+
+    // A sweep before the retention has passed deletes nothing.
+    f.sweep(false).await;
+    assert_eq!(f.registered_runs().await, output);
+    assert_eq!(f.run_objects().await, stored);
     assert_eq!(f.matching_ids("fizz").await, fizz(1..=60));
 
     // Their retention passes.
@@ -498,7 +501,11 @@ async fn an_unregistered_run_is_kept_while_a_file_it_covers_is_readable_and_then
         refused.to_string().contains("stays registered"),
         "{refused}"
     );
-    f.insert(41, 60).await;
+    // The third append reaches `compaction_trigger_files`. The pass it would
+    // schedule is held off, as a compaction in place retires the committed
+    // file and unregisters the runs over it.
+    f.hold_off_scheduled_compaction(true);
+    f.insert_without_compaction(41, 60).await;
     assert!(f.registered_runs().await.contains(&registered));
 
     // Deleted after the retention, and forgotten.
