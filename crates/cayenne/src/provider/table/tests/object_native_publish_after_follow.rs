@@ -31,13 +31,16 @@ use object_store_sim::{
 
 const TABLE: &str = "logs";
 
+/// Insert `first..=last`, each row with `first` as its `batch`.
 async fn insert(ctx: &SessionContext, first: i64, last: i64) {
     try_insert(ctx, first, last).await.expect("insert");
 }
 
 async fn try_insert(ctx: &SessionContext, first: i64, last: i64) -> datafusion_common::Result<()> {
-    let insert =
-        format!("INSERT INTO {TABLE} SELECT value AS id FROM generate_series({first}, {last})");
+    let insert = format!(
+        "INSERT INTO {TABLE} SELECT value AS id, {first} AS batch \
+         FROM generate_series({first}, {last})"
+    );
     ctx.sql(&insert).await?.collect().await.map(|_| ())
 }
 
@@ -121,7 +124,10 @@ impl Table {
         let provider = builder(&bucket, &catalog, &data_url, &ctx)
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
-                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                schema: Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("batch", DataType::Int64, false),
+                ])),
                 primary_key: key.clone(),
                 on_conflict: keyed.then(|| OnConflict::Upsert(ColumnReference::new(key))),
                 base_path: data_url.clone(),
@@ -600,32 +606,43 @@ async fn a_write_abandoned_at_a_takeover_refuses_no_query(
     }
     drop(write);
     assert!(!table.provider.refuses_work_until_reload());
-    let expected: Vec<i64> = (1..=30)
+    let batch = |id| match id {
+        21.. => 21,
+        id if committed && id >= first => first,
+        _ => 1,
+    };
+    let expected: Vec<(i64, i64)> = (1..=30)
         .filter(|id| committed || !(11..=20).contains(id))
+        .map(|id| (id, batch(id)))
         .collect();
-    assert_eq!(served_ids(&table.ctx).await, expected);
+    assert_eq!(served_rows(&table.ctx).await, expected);
     let count = i64::try_from(expected.len()).expect("row count");
     table.holds_inline(count).await;
 }
 
 async fn served_ids(ctx: &SessionContext) -> Vec<i64> {
+    let rows = served_rows(ctx).await;
+    rows.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Each row's `id` and `batch`, in the order of `id`.
+async fn served_rows(ctx: &SessionContext) -> Vec<(i64, i64)> {
     let batches = ctx
-        .sql("SELECT id FROM logs ORDER BY id")
+        .sql("SELECT id, batch FROM logs ORDER BY id")
         .await
         .expect("plan the query")
         .collect()
         .await
         .expect("read the rows");
-    let mut result = Vec::new();
+    let mut rows = Vec::new();
     for batch in batches {
-        let ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("ids");
-        result.extend_from_slice(ids.values());
+        let [ids, values] = [0, 1].map(|column| {
+            let column = batch.column(column).as_any().downcast_ref::<Int64Array>();
+            column.expect("int64 column").values()
+        });
+        rows.extend(ids.iter().copied().zip(values.iter().copied()));
     }
-    result
+    rows
 }
 
 /// A table is replaced in the same instance. The shared log moves rows
