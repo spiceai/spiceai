@@ -1,5 +1,7 @@
 name: oracle-fallback-filters
 duration: 69s
+# Only the jobs that run `long` scripts install the Oracle client.
+tags: [long]
 description: >
   While the first load of an accelerated Oracle dataset has not succeeded,
   `ready_state: on_registration` answers from the source with the rows an
