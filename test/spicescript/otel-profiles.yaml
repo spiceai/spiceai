@@ -216,11 +216,13 @@ steps:
         - [runtime.mallocgc, '1700000004000000000', '20000000']
     eventually: 30s
   # Which write path stored them, in each dataset.
-  - assert-log: { contains: "Staging OpenTelemetry profile exports of dataset 'profiles' as slice 'otlp-" }
+  - assert-log: { contains: "Staged batch 1 of staged slice 'otlp-[^']+' of dataset 'profiles', records 1 to 1 of its ingest log" }
+    eventually: 30s
     when: { vnext: enabled }
-  - assert-log: { contains: "Staging OpenTelemetry profile exports of dataset 'hot_functions' as slice 'otlp-" }
+  - assert-log: { contains: "Staged batch 1 of staged slice 'otlp-[^']+' of dataset 'hot_functions', records 1 to 1 of its ingest log" }
+    eventually: 30s
     when: { vnext: enabled }
-  - assert-log: { lacks: 'Staging OpenTelemetry profile exports of dataset' }
+  - assert-log: { lacks: ['Staging OpenTelemetry profile exports of dataset', 'Staged batch \d+ of staged slice'] }
     when: { vnext: disabled }
   # The five rows are counted once in each dataset, and the rejected profile's
   # row in neither.
@@ -471,11 +473,13 @@ steps:
   - query: SELECT count(*) FROM staged
     expect: { rows: [['0']] }
   # Which write path stored them, in each dataset.
-  - assert-log: { contains: "Staging OpenTelemetry profile exports of dataset 'Mixed' as slice 'otlp-" }
+  - assert-log: { contains: "Staged batch 1 of staged slice 'otlp-[^']+' of dataset 'Mixed', records 1 to 1 of its ingest log" }
+    eventually: 30s
     when: { vnext: enabled }
-  - assert-log: { contains: "Staging OpenTelemetry profile exports of dataset 'Staged' as slice 'otlp-" }
+  - assert-log: { contains: "Staged batch 1 of staged slice 'otlp-[^']+' of dataset 'Staged', records 1 to 1 of its ingest log" }
+    eventually: 30s
     when: { vnext: enabled }
-  - assert-log: { lacks: 'Staging OpenTelemetry profile exports of dataset' }
+  - assert-log: { lacks: ['Staging OpenTelemetry profile exports of dataset', 'Staged batch \d+ of staged slice'] }
     when: { vnext: disabled }
   # The last datasets' loads are over too, and no load of the script told a dataset that its
   # stored schema is behind what it is given.
