@@ -27,6 +27,8 @@ mod sink;
 mod sorted_file;
 mod source;
 mod stream;
+#[cfg(test)]
+mod text_filters;
 mod upload;
 
 pub use access_plan::{

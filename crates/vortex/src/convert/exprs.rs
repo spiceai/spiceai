@@ -33,7 +33,12 @@ use datafusion_common::arrow::datatypes::i256;
 use datafusion_common::exec_datafusion_err;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::Operator as DFOperator;
+use datafusion_functions::core::coalesce::CoalesceFunc;
 use datafusion_functions::core::getfield::GetFieldFunc;
+use datafusion_functions::string::contains::ContainsFunc;
+use datafusion_functions::string::ends_with::EndsWithFunc;
+use datafusion_functions::string::lower::LowerFunc;
+use datafusion_functions::unicode::strpos::StrposFunc;
 use datafusion_functions_nested::length::ArrayLength;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::ScalarFunctionExpr;
@@ -50,18 +55,22 @@ use vortex::arrow::ArrowSessionExt;
 use vortex::arrow::ExecuteArrowExt;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
+use vortex::dtype::PType;
 use vortex::dtype::half::f16;
 use vortex::error::VortexResult;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
 use vortex::expr::cast;
+use vortex::expr::fill_null;
 use vortex::expr::get_item;
 use vortex::expr::list_contains;
 use vortex::expr::list_length;
 use vortex::expr::lit;
+use vortex::expr::lower;
 use vortex::expr::not;
 use vortex::expr::pack;
 use vortex::expr::root;
+use vortex::expr::strpos;
 use vortex::expr::zip_expr;
 use vortex::expr::{ScalarFnExprExt, and, binary, date_at_time, ext_storage, or};
 use vortex::expr::{is_not_null, is_null};
@@ -254,6 +263,41 @@ impl DefaultExpressionConvertor {
                 result = get_item(field_name.to_string(), result);
             }
             return Ok(result);
+        }
+
+        if let Some(function) = text_function(scalar_fn)
+            && has_text_arguments(scalar_fn, schema)
+        {
+            let convert = |arg: &Arc<dyn PhysicalExpr>| self.convert(arg.as_ref(), schema);
+            return Ok(match function {
+                TextFunction::Lower(input) => lower(convert(input)?),
+                TextFunction::Strpos(input, needle) => {
+                    let position = strpos(convert(input)?, convert(needle)?);
+                    if scalar_fn.return_type() == &DataType::Int32 {
+                        narrow_position(position, &input.data_type(schema)?, scalar_fn.nullable())
+                    } else {
+                        position
+                    }
+                }
+                TextFunction::Coalesce(input, fallback) => {
+                    fill_null(convert(input)?, lit(fallback.to_owned()))
+                }
+                TextFunction::Contains(input, needle) | TextFunction::EndsWith(input, needle) => {
+                    // Escape backslashes too, so a trailing one cannot quote the wildcard.
+                    let mut pattern = String::with_capacity(needle.len() + 2);
+                    pattern.push('%');
+                    for ch in needle.chars() {
+                        if matches!(ch, '%' | '_' | '\\') {
+                            pattern.push('\\');
+                        }
+                        pattern.push(ch);
+                    }
+                    if matches!(function, TextFunction::Contains(..)) {
+                        pattern.push('%');
+                    }
+                    Like.new_expr(LikeOptions::default(), [convert(input)?, lit(pattern)])
+                }
+            });
         }
 
         Err(exec_datafusion_err!(
@@ -812,7 +856,7 @@ fn is_convertible_expr(df_expr: &Arc<dyn PhysicalExpr>) -> bool {
     // convert()-specific restrictions (supported binary operators, literal-only
     // IN lists, UTF-8 get_field names, CASE with ELSE). Accepting a wrapper
     // whose child convert() cannot rewrite would let
-    // `array_length(CASE WHEN lower(name) LIKE '%x%' THEN a ELSE b END)` pass
+    // `array_length(CASE WHEN upper(name) LIKE '%x%' THEN a ELSE b END)` pass
     // the pushdown gate and then fail at scan planning.
     expr.downcast_ref::<df_expr::BinaryExpr>()
         .is_some_and(|binary| {
@@ -847,9 +891,11 @@ fn is_convertible_expr(df_expr: &Arc<dyn PhysicalExpr>) -> bool {
         || expr
             .downcast_ref::<df_expr::CaseExpr>()
             .is_some_and(is_convertible_case_expr)
-        || expr
-            .downcast_ref::<ScalarFunctionExpr>()
-            .is_some_and(|sf| is_convertible_get_field(sf) || is_convertible_array_length(sf))
+        || expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|sf| {
+            is_convertible_get_field(sf)
+                || is_convertible_array_length(sf)
+                || (text_function(sf).is_some() && sf.args().iter().all(is_convertible_expr))
+        })
 }
 
 /// Type-only convertibility check for `InListExpr`, matching `convert()`:
@@ -1060,6 +1106,15 @@ fn contains_an_expression_the_scan_evaluates_differently(
     df_expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
 ) -> bool {
+    // The structural check under CAST and array_length has no schema. Check
+    // types here too, before accepting a binary argument as a UTF-8 string.
+    if let Some(call) = df_expr.downcast_ref::<ScalarFunctionExpr>()
+        && text_function(call).is_some()
+        && !has_text_arguments(call, schema)
+    {
+        return true;
+    }
+
     if let Some(binary) = df_expr.downcast_ref::<df_expr::BinaryExpr>()
         && (!arithmetic_operands_share_a_type(binary, schema)
             || compares_two_float_expressions(*binary.op(), binary.left(), binary.right(), schema))
@@ -1440,10 +1495,70 @@ fn supported_data_types(dt: &DataType) -> bool {
     is_supported
 }
 
-/// Checks if a scalar function can be pushed down.
-/// Currently `GetFieldFunc` (when its arguments are pushable) and `ArrayLength` are supported.
+fn narrow_position(position: Expression, input: &DataType, nullable: bool) -> Expression {
+    // Utf8 offsets bound every position to i32. A single Utf8View can be
+    // longer. DataFusion's conversion to i32 returns NULL on overflow.
+    if *input == DataType::Utf8 {
+        return cast(position, DType::Primitive(PType::I32, nullable.into()));
+    }
+    let fits = vortex::expr::lt_eq(position.clone(), lit(i64::from(i32::MAX)));
+    cast(
+        vortex::expr::case_when_no_else(fits, position),
+        DType::Primitive(PType::I32, Nullability::Nullable),
+    )
+}
+
+/// The same argument shapes must convert both directly and under a cast or CASE.
+enum TextFunction<'a> {
+    Lower(&'a Arc<dyn PhysicalExpr>),
+    Strpos(&'a Arc<dyn PhysicalExpr>, &'a Arc<dyn PhysicalExpr>),
+    Contains(&'a Arc<dyn PhysicalExpr>, &'a str),
+    EndsWith(&'a Arc<dyn PhysicalExpr>, &'a str),
+    Coalesce(&'a Arc<dyn PhysicalExpr>, &'a str),
+}
+
+fn text_function(call: &ScalarFunctionExpr) -> Option<TextFunction<'_>> {
+    let udf = call.fun().inner();
+    match call.args() {
+        [input] if udf.is::<LowerFunc>() => Some(TextFunction::Lower(input)),
+        [input, needle]
+            if udf.is::<StrposFunc>()
+                && matches!(call.return_type(), DataType::Int32 | DataType::Int64) =>
+        {
+            Some(TextFunction::Strpos(input, needle))
+        }
+        [input, literal] => {
+            let value = literal
+                .downcast_ref::<df_expr::Literal>()?
+                .value()
+                .try_as_str()??;
+            if udf.is::<ContainsFunc>() {
+                Some(TextFunction::Contains(input, value))
+            } else if udf.is::<EndsWithFunc>() {
+                Some(TextFunction::EndsWith(input, value))
+            } else if udf.is::<CoalesceFunc>() {
+                // SQL normally becomes CASE. A physical call can also arrive unsimplified.
+                Some(TextFunction::Coalesce(input, value))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn has_text_arguments(call: &ScalarFunctionExpr, schema: &Schema) -> bool {
+    call.args().iter().all(|arg| {
+        arg.data_type(schema).is_ok_and(|ty| {
+            ty.is_string() || matches!(ty, DataType::Dictionary(_, values) if values.is_string())
+        })
+    })
+}
+
 fn can_scalar_fn_be_pushed_down(scalar_fn: &ScalarFunctionExpr, schema: &Schema) -> bool {
-    if ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(scalar_fn).is_some() {
+    if ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(scalar_fn).is_some()
+        || text_function(scalar_fn).is_some()
+    {
         return scalar_fn
             .args()
             .iter()
@@ -1527,7 +1642,6 @@ mod tests {
     use insta::assert_snapshot;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
-    use vortex::dtype::PType;
     use vortex::dtype::StructFields;
     use vortex::session::VortexSession;
 
@@ -1574,16 +1688,70 @@ mod tests {
         )
     }
 
-    fn lower_name_expr(schema: &Schema) -> Arc<dyn PhysicalExpr> {
+    #[rstest]
+    fn text_filters_view_position_overflow_is_null(
+        #[values(true, false)] nullable: bool,
+    ) -> anyhow::Result<()> {
+        use vortex::expr::ArrayExprExt;
+        // Model the output of strpos without allocating a multi-gigabyte string.
+        let max = i64::from(i32::MAX);
+        let mut values = vec![Some(max), Some(max + 1)];
+        if nullable {
+            values.push(None);
+        }
+        let positions = Arc::new(Int64Array::from(values)) as ArrowArrayRef;
+        let expected = datafusion_common::arrow::compute::cast(&positions, &DataType::Int32)?;
+        let session = VortexSession::default();
+        let actual = session
+            .arrow()
+            .from_arrow_array(positions, nullable)?
+            .apply(&narrow_position(root(), &DataType::Utf8View, nullable))?
+            .execute_arrow(None, &mut session.create_execution_ctx())?;
+        assert_eq!(actual.as_ref(), expected.as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn text_filters_unsimplified_coalesce() -> anyhow::Result<()> {
+        use datafusion_common::arrow::array::{RecordBatch, StringArray};
+        use vortex::expr::ArrayExprExt;
+        let batch = RecordBatch::try_from_iter([(
+            "Body",
+            Arc::new(StringArray::from(vec![None, Some(""), Some("X")])) as ArrowArrayRef,
+        )])?;
+        let schema = batch.schema();
+        let call = Arc::new(ScalarFunctionExpr::try_new(
+            datafusion_functions::core::coalesce(),
+            vec![df_expr::col("Body", &schema)?, df_expr::lit("fallback")],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?) as Arc<dyn PhysicalExpr>;
+        let expected = call.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let converter = DefaultExpressionConvertor::default();
+        assert!(converter.can_be_pushed_down(&call, &schema));
+        let expr = converter.convert(call.as_ref(), &schema)?;
+        let session = VortexSession::default();
+        let actual = session
+            .arrow()
+            .from_arrow_record_batch(batch, &schema)?
+            .apply(&expr)?;
+        assert_eq!(actual.dtype(), &DType::Utf8(Nullability::NonNullable));
+        let field = call.return_field(&schema)?;
+        let values = actual.execute_arrow(Some(&field), &mut session.create_execution_ctx())?;
+        assert_eq!(values.as_ref(), expected.as_ref());
+        Ok(())
+    }
+
+    fn upper_name_expr(schema: &Schema) -> Arc<dyn PhysicalExpr> {
         let name = Arc::new(df_expr::Column::new("name", 1)) as Arc<dyn PhysicalExpr>;
         Arc::new(
             ScalarFunctionExpr::try_new(
-                datafusion_functions::string::lower(),
+                datafusion_functions::string::upper(),
                 vec![name],
                 schema,
                 Arc::new(ConfigOptions::new()),
             )
-            .expect("lower(name) expression should be valid"),
+            .expect("upper(name) expression should be valid"),
         )
     }
 
@@ -2665,36 +2833,36 @@ mod tests {
 
     #[rstest]
     fn test_array_length_case_with_unconvertible_like_when_not_pushed_down(test_schema: Schema) {
-        // `CASE WHEN lower(name) LIKE '%x%' THEN tags ELSE unsupported_list END`
-        // is list-typed. convert() rejects `lower`, so LikeExpr must recurse
+        // `CASE WHEN upper(name) LIKE '%x%' THEN tags ELSE unsupported_list END`
+        // is list-typed. convert() rejects `upper`, so LikeExpr must recurse
         // into its children and decline — otherwise the pushdown gate accepts
         // the CASE and convert() fails at scan planning.
-        let when = like_pattern(lower_name_expr(&test_schema), "%x%");
+        let when = like_pattern(upper_name_expr(&test_schema), "%x%");
         let then_list = Arc::new(df_expr::Column::new("tags", 6)) as Arc<dyn PhysicalExpr>;
         let else_list =
             Arc::new(df_expr::Column::new("unsupported_list", 5)) as Arc<dyn PhysicalExpr>;
         let declined_case = Arc::new(
             df_expr::CaseExpr::try_new(None, vec![(when, then_list)], Some(else_list))
-                .expect("CASE with lower(name) LIKE WHEN should build"),
+                .expect("CASE with upper(name) LIKE WHEN should build"),
         ) as Arc<dyn PhysicalExpr>;
 
         DefaultExpressionConvertor::default()
             .convert(declined_case.as_ref(), &test_schema)
-            .expect_err("LIKE over lower(name) must not convert to a Vortex expression");
+            .expect_err("LIKE over upper(name) must not convert to a Vortex expression");
 
         assert!(
             !is_convertible_expr(&declined_case),
-            "CASE WHEN lower(name) LIKE '%x%' must not be convertible"
+            "CASE WHEN upper(name) LIKE '%x%' must not be convertible"
         );
 
         let declined = array_length_expr(vec![declined_case], &test_schema);
         assert!(
             !is_convertible_expr(&declined),
-            "array_length over a CASE with lower(name) LIKE WHEN must not be convertible"
+            "array_length over a CASE with upper(name) LIKE WHEN must not be convertible"
         );
         assert!(
             !can_be_pushed_down_impl(&declined, &test_schema),
-            "array_length over a CASE with lower(name) LIKE WHEN must not be accepted for pushdown"
+            "array_length over a CASE with upper(name) LIKE WHEN must not be accepted for pushdown"
         );
 
         // The same CASE with only convertible children still pushes down.
