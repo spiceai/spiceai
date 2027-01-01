@@ -320,10 +320,13 @@ impl ClickhouseConfig {
 
 /// Returns a `ClickhouseConfig` based on user-provided parameters.
 async fn get_config_from_params(params: Parameters) -> Result<ClickhouseConfig> {
-    let mut db: Arc<str> = "default".into();
-    let connection_string = match params.get("connection_string") {
-        ParamLookup::Present(clickhouse_connection_string) => {
-            clickhouse_connection_string.expose_secret().to_string()
+    let ClickhouseConfig {
+        mut options,
+        db,
+        compute_context,
+    } = match params.get("connection_string") {
+        ParamLookup::Present(connection_string) => {
+            config_from_connection_string(connection_string.expose_secret())?
         }
         ParamLookup::Absent(_) => {
             let user = params.get("user").expose().ok_or_else(|p| {
@@ -354,32 +357,15 @@ async fn get_config_from_params(params: Parameters) -> Result<ClickhouseConfig> 
                 .await
                 .map_err(std::convert::Into::into)
                 .context(InvalidHostOrPortSnafu { host, port })?;
-            let db_param = params.get("db").expose().ok_or_else(|p| {
+            let db = params.get("db").expose().ok_or_else(|p| {
                 Error::MissingRequiredParameterForConnection {
                     parameter_name: p.0,
                 }
             })?;
 
-            format!("tcp://{user}:{password}@{host}:{port}/{db_param}")
+            config_from_parts(user, &password, host, port_in_usize, db)?
         }
     };
-
-    if let Some(db_name) = get_database_from_url(&connection_string) {
-        db = db_name.into();
-    }
-
-    let mut sanitized_connection_string =
-        Url::parse(&connection_string).context(UnableToParseConnectionStringSnafu)?;
-    sanitized_connection_string
-        .set_password(None)
-        .map_err(|()| Error::UnableToSanitizeConnectionString)?;
-
-    let mut options =
-        Options::from_str(&connection_string).context(InvalidConnectionStringSnafu)?;
-    if !connection_string.contains("connection_timeout") {
-        // Default timeout of 500ms is not enough in some cases.
-        options = options.connection_timeout(DEFAULT_CONNECTION_TIMEOUT);
-    }
 
     if let Some(connection_timeout) = params.get("connection_timeout").expose().ok() {
         let connection_timeout = connection_timeout
@@ -399,11 +385,70 @@ async fn get_config_from_params(params: Parameters) -> Result<ClickhouseConfig> 
         })?;
     options = options.secure(secure.unwrap_or(true));
 
+    Ok(ClickhouseConfig::new(options, db, compute_context))
+}
+
+fn config_from_connection_string(connection_string: &str) -> Result<ClickhouseConfig> {
+    let db = get_database_from_url(connection_string).unwrap_or_else(|| "default".to_string());
+
+    let mut sanitized_connection_string =
+        Url::parse(connection_string).context(UnableToParseConnectionStringSnafu)?;
+    sanitized_connection_string
+        .set_password(None)
+        .map_err(|()| Error::UnableToSanitizeConnectionString)?;
+
+    let mut options = Options::from_str(connection_string).context(InvalidConnectionStringSnafu)?;
+    if !connection_string.contains("connection_timeout") {
+        // Default timeout of 500ms is not enough in some cases.
+        options = options.connection_timeout(DEFAULT_CONNECTION_TIMEOUT);
+    }
+
     Ok(ClickhouseConfig::new(
         options,
-        db,
+        db.into(),
         sanitized_connection_string.to_string(),
     ))
+}
+
+/// The user, password and database are set as they are given: in a URL, characters such as
+/// `/`, `#` and `%` would have a meaning of their own. As in a connection string, an empty
+/// user or database is `default`.
+fn config_from_parts(
+    user: &str,
+    password: &str,
+    host: &str,
+    port: u16,
+    db: &str,
+) -> Result<ClickhouseConfig> {
+    let user = if user.is_empty() { "default" } else { user };
+    let db = if db.is_empty() { "default" } else { db };
+    let options = Options::from_str(&format!("tcp://{host}:{port}"))
+        .context(InvalidConnectionStringSnafu)?
+        .username(user)
+        .password(password)
+        .database(db)
+        .connection_timeout(DEFAULT_CONNECTION_TIMEOUT);
+
+    Ok(ClickhouseConfig::new(
+        options,
+        db.into(),
+        parts_compute_context(user, host, port, db),
+    ))
+}
+
+/// Datasets with the same context are queried through one connection. Names that mean the same in
+/// a URL share the context of a connection string. Others get one that no URL has: the user `a%41`
+/// is not the user `aA`, which a connection string writes as `a%41`.
+fn parts_compute_context(user: &str, host: &str, port: u16, db: &str) -> String {
+    let plain = |name: &str| {
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    };
+    if plain(user) && plain(db) {
+        format!("tcp://{user}@{host}:{port}/{db}")
+    } else {
+        format!("{host}:{port} user {user:?} database {db:?}")
+    }
 }
 
 /// Extracts the database name from a Clickhouse URL.
@@ -478,6 +523,42 @@ mod tests {
     fn test_get_database_from_url_with_invalid_path() {
         let result = get_database_from_url("tcp://user:pass@host:9000/db/invalid");
         assert!(result.is_none(), "Expected None for invalid path");
+    }
+
+    #[test]
+    fn the_compute_context_tells_users_and_databases_apart() {
+        let parts = |user: &str, db: &str| {
+            config_from_parts(user, "secret", "localhost", 9000, db)
+                .expect("a configuration from parts")
+                .compute_context
+        };
+        let url = |url: &str| {
+            config_from_connection_string(url)
+                .expect("a configuration from a connection string")
+                .compute_context
+        };
+
+        // The same user and database, given either way, share a connection.
+        assert_eq!(
+            parts("reader", "my-db_1.x"),
+            url("tcp://reader:secret@localhost:9000/my-db_1.x")
+        );
+        // A connection string decodes its user, keeps the escapes of its database, and ends the
+        // database at `?` or `#`.
+        for (user, db, connection_string) in [
+            ("a%41", "db", "tcp://a%41:secret@localhost:9000/db"),
+            ("a", "d#1", "tcp://a:secret@localhost:9000/d%231"),
+            ("a", "d#1", "tcp://a:secret@localhost:9000/d#1"),
+            ("a", "d?x=1", "tcp://a:secret@localhost:9000/d?x=1"),
+        ] {
+            assert_ne!(parts(user, db), url(connection_string), "{user} {db}");
+        }
+        assert_ne!(parts("a@localhost:9000/x", "db"), parts("a", "x"));
+        assert_ne!(
+            parts("a\" database \"b", "c d"),
+            parts("a", "b\" database \"c d")
+        );
+        assert!(!parts("reader", "db").contains("secret"));
     }
 
     /// The longest server name, time zone or other protocol string `clickhouse-rs` accepts.

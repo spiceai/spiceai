@@ -1,0 +1,37 @@
+name: clickhouse-concurrent-queries
+duration: 40s
+description: >
+  A ClickHouse dataset answers more queries at once than its pool has connections
+  (20), and one whose pool has a single connection answers a query. A query that
+  holds a connection while it waits for another stops both.
+
+sources:
+  src: { kind: clickhouse }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: clickhouse-concurrent-queries
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: clickhouse:t
+      name: t
+      params: ${sources.src.params}
+    - from: clickhouse:t
+      name: one_connection
+      params:
+        clickhouse_connection_string: 'tcp://${sources.src.params.clickhouse_user}:${sources.src.params.clickhouse_pass}@127.0.0.1:${sources.src.params.clickhouse_tcp_port}/${sources.src.namespace}?pool_max=1&pool_min=1'
+        clickhouse_secure: 'false'
+
+defaults:
+  query-timeout: 25s
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id Int32) ENGINE = MergeTree ORDER BY id;
+        INSERT INTO t VALUES (1), (2), (3);
+  - start: {}
+  - load: { queries: [{ sql: SELECT sum(id) AS s FROM one_connection, expect: { rows: [['6']] } }], clients: 4, count: 40 }
+  - load: { queries: [{ sql: SELECT sum(id) AS s FROM t, expect: { rows: [['6']] } }], clients: 64, count: 2000 }

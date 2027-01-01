@@ -34,8 +34,8 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::{
     self, AsyncDbConnection, DbConnection,
 };
-use futures::lock::Mutex;
 use futures::{Stream, StreamExt};
+use parking_lot::Mutex;
 use snafu::prelude::*;
 
 #[derive(Debug, Snafu)]
@@ -55,19 +55,29 @@ pub enum Error {
 }
 
 pub struct ClickhouseConnection {
-    pub conn: Arc<Mutex<ClientHandle>>,
+    /// The handle the pool gave out for this connection, until a call uses it.
+    conn: Mutex<Option<ClientHandle>>,
     pool: Arc<Pool>,
     db: Arc<str>,
 }
 
 impl ClickhouseConnection {
-    // We need to pass the pool to the connection so that we can get a new connection handle
-    // This needs to be done because the query_owned consumes the connection handle
+    // `query_owned` consumes the handle, so a second query needs a new one from the pool.
     pub fn new(conn: ClientHandle, pool: Arc<Pool>, db: Arc<str>) -> Self {
         Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Mutex::new(Some(conn)),
             pool,
             db,
+        }
+    }
+
+    /// A query that kept its own handle while it waited for another could wait forever: once
+    /// such queries hold the whole pool, none of them gets a second handle.
+    async fn take_handle(&self) -> Result<ClientHandle, clickhouse_rs::errors::Error> {
+        let handle = self.conn.lock().take();
+        match handle {
+            Some(handle) => Ok(handle),
+            None => self.pool.get_handle().await,
         }
     }
 }
@@ -97,8 +107,11 @@ impl<'a> AsyncDbConnection<ClientHandle, &'a dyn Sync> for ClickhouseConnection 
     }
 
     async fn tables(&self, schema: &str) -> Result<Vec<String>, dbconnection::Error> {
-        let mut conn = self.conn.lock().await;
-        let conn = &mut *conn;
+        let mut conn = self
+            .take_handle()
+            .await
+            .boxed()
+            .map_err(|e| dbconnection::Error::UnableToGetTables { source: e })?;
 
         // Escape single quotes by doubling them to prevent SQL injection
         let escaped_schema = schema.replace('\'', "''");
@@ -121,8 +134,11 @@ impl<'a> AsyncDbConnection<ClientHandle, &'a dyn Sync> for ClickhouseConnection 
     }
 
     async fn schemas(&self) -> Result<Vec<String>, dbconnection::Error> {
-        let mut conn = self.conn.lock().await;
-        let conn = &mut *conn;
+        let mut conn = self
+            .take_handle()
+            .await
+            .boxed()
+            .map_err(|e| dbconnection::Error::UnableToGetSchemas { source: e })?;
 
         let query = "SELECT name FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')";
         let block = conn
@@ -146,8 +162,11 @@ impl<'a> AsyncDbConnection<ClientHandle, &'a dyn Sync> for ClickhouseConnection 
         &self,
         table_reference: &TableReference,
     ) -> Result<SchemaRef, dbconnection::Error> {
-        let mut conn = self.conn.lock().await;
-        let conn = &mut *conn;
+        let mut conn = self
+            .take_handle()
+            .await
+            .boxed()
+            .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
 
         let (database, table) = match table_reference {
             TableReference::Full { schema, table, .. }
@@ -189,7 +208,7 @@ impl<'a> AsyncDbConnection<ClientHandle, &'a dyn Sync> for ClickhouseConnection 
         _: &[&'a dyn Sync],
         projected_schema: Option<SchemaRef>,
     ) -> Result<SendableRecordBatchStream, Box<dyn std::error::Error + Send + Sync>> {
-        let conn = self.pool.get_handle().await.context(ConnectionPoolSnafu)?;
+        let conn = self.take_handle().await.context(ConnectionPoolSnafu)?;
         let mut block_stream = conn.query_owned(sql).stream_blocks();
         let first_block = block_stream.next().await;
         if first_block.is_none() {
@@ -212,8 +231,7 @@ impl<'a> AsyncDbConnection<ClientHandle, &'a dyn Sync> for ClickhouseConnection 
         query: &str,
         _: &[&'a dyn Sync],
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let mut conn = self.conn.lock().await;
-        let conn = &mut *conn;
+        let mut conn = self.take_handle().await.context(ConnectionPoolSnafu)?;
         conn.execute(query).await.context(QuerySnafu)?;
         // Clickhouse driver doesn't return number of rows affected.
         // Shouldn't be an issue for now since we don't have a data accelerator for now.
@@ -409,6 +427,52 @@ fn map_decimal(type_str: &str) -> Result<DataType, clickhouse_rs::errors::Error>
 mod tests {
     use super::*;
     use arrow::datatypes::DataType;
+
+    /// A server that answers a hello, a ping, and any query with an empty result.
+    async fn empty_server() -> Pool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local listener");
+        let port = listener.local_addr().expect("listener address").port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut packet = [0_u8; 4096];
+                    while let Ok(1..) = socket.read(&mut packet).await {
+                        let answer: &[u8] = match packet[0] {
+                            // A server named "s", version 1.1, revision 1.
+                            0 => &[0, 1, b's', 1, 1, 1],
+                            4 => &[4],
+                            _ => &[5],
+                        };
+                        socket.write_all(answer).await.expect("answer the client");
+                    }
+                });
+            }
+        });
+        Pool::new(format!(
+            "tcp://default@127.0.0.1:{port}/default?pool_min=1&pool_max=1"
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_query_needs_one_connection() {
+        let pool = Arc::new(empty_server().await);
+        let handle = pool.get_handle().await.expect("the pool's only handle");
+        let connection = ClickhouseConnection::new(handle, Arc::clone(&pool), "default".into());
+        for _ in 0..2 {
+            let stream = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                connection.query_arrow("SELECT 1", &[], None),
+            )
+            .await
+            .expect("the query does not wait for a second connection")
+            .expect("the query succeeds");
+            assert_eq!(stream.count().await, 0);
+        }
+    }
 
     /// Regression test for #13015: a query the server answers with no blocks
     /// must still carry the projected schema, so an empty result is an empty
