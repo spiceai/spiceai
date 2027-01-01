@@ -584,6 +584,7 @@ impl FencedCatalog {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl MetadataCatalog for FencedCatalog {
     fn as_any(&self) -> &dyn std::any::Any {
         self.inner.as_any()

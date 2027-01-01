@@ -28,7 +28,7 @@ limitations under the License.
 //!  - `score` (f32): The similarity score of the row with the request `query`.
 
 use arrow_schema::DataType;
-use datafusion::common::{DFSchema, exec_err};
+use datafusion::common::{DFSchema, TableReference, exec_err};
 use datafusion::logical_expr::{ColumnarValue, DocSection, Documentation, Signature, Volatility};
 use datafusion::physical_plan::table_function::TableFunctionBinding;
 use datafusion::{
@@ -138,6 +138,23 @@ fn all_indexed_fields(fts_indexes: &[&FullTextDatabaseIndex]) -> Vec<String> {
 /// case-insensitive Levenshtein distance. Returns `None` if no column is reasonably close.
 fn suggest_column(target: &str, candidates: &[String]) -> Option<String> {
     crate::udtf::closest_column(target, candidates)
+}
+
+/// The native index builds its own provider. Retain the resolved argument
+/// on that scan so result invalidation sees the same dependency as it does
+/// for a search built with `SearchQueryProvider`.
+#[derive(Debug)]
+struct NativeSearchSource(TableReference);
+
+impl spice_table::TableLayer for NativeSearchSource {}
+
+/// Return the dataset searched by a native `text_search` table function.
+#[must_use]
+pub fn native_search_source(provider: &dyn TableProvider) -> Option<TableReference> {
+    provider
+        .downcast_ref::<spice_table::SpiceTable>()?
+        .layer_as::<NativeSearchSource>()
+        .map(|source| source.0.clone())
 }
 
 #[derive(Debug, Clone)]
@@ -491,7 +508,11 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                     index.column()
                 )));
             }
-            return index.query(&args.query, args.limit, args.include_score.unwrap_or(true));
+            let query = index.query(&args.query, args.limit, args.include_score.unwrap_or(true))?;
+            return Ok(spice_table::SpiceTable::over(
+                Arc::new(NativeSearchSource(args.tbl)),
+                query,
+            ));
         }
 
         // Phase 0: compound (write-through) full-text index — a warm Tantivy primary paired
@@ -661,7 +682,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
 
         // A local index can return zero hits without ever scanning the table.
         // Honor the scan's readiness check while a replica builds its index.
-        if let Some(error) = self.explorer.not_ready_error(&table_provider) {
+        if let Some(error) = self.explorer.search_not_ready_error(&table_provider) {
             return Err(error);
         }
 
@@ -756,6 +777,13 @@ mod tests {
         }
 
         fn not_ready_error(
+            &self,
+            _tbl: &Arc<dyn datafusion::datasource::TableProvider>,
+        ) -> Option<datafusion::error::DataFusionError> {
+            None
+        }
+
+        fn search_not_ready_error(
             &self,
             _tbl: &Arc<dyn datafusion::datasource::TableProvider>,
         ) -> Option<datafusion::error::DataFusionError> {

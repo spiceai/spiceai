@@ -841,6 +841,8 @@ pub(crate) fn holds<M: stateright::Model>(model: &M, state: &M::State, name: &st
 mod tests {
     use stateright::{Expectation, Model};
 
+    use crate::ingest_update::Action;
+
     /// The first state, breadth first, where an `always` property fails.
     fn first_violation<M: Model>(model: &M) -> stateright::Path<M::State, M::Action>
     where
@@ -880,5 +882,155 @@ mod tests {
             ),
             "{svg}"
         );
+
+        for mode in ["split-delete", "shared-buffer", "failed-abort"] {
+            let model = crate::ingest_update::Protocol::new(mode);
+            let svg = model
+                .as_svg(first_violation(&model))
+                .expect("ingest-update draws the violating path");
+            assert!(
+                svg.contains("BREAKS an acknowledged row survives an update and recovery"),
+                "{mode}: {svg}"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_update_trace_shows_buffered_delete_and_refusal() {
+        fn dots(svg: &str) -> Vec<&str> {
+            svg.split("<circle")
+                .skip(1)
+                .map(|tail| tail.split_once("/>").expect("event dot is closed").0)
+                .collect()
+        }
+
+        let model = crate::ingest_update::Protocol::new("failed-abort");
+        let path = stateright::Path::from_actions(
+            &model,
+            model.init_states()[0].clone(),
+            &[Action::StageDelete, Action::FailInsert],
+        )
+        .expect("failed insert path is enabled");
+        let svg = model.as_svg(path).expect("failed-abort draws");
+        assert!(
+            svg.contains("FailInsert: row Old, phase Failed, delete buffered true"),
+            "{svg}"
+        );
+        assert!(
+            dots(&svg)[1].contains("class=\"cm-dot cm-staged\""),
+            "{svg}"
+        );
+
+        let model = crate::ingest_update::Protocol::new("design");
+        let path = stateright::Path::from_actions(
+            &model,
+            model.init_states()[0].clone(),
+            &[Action::StageDelete, Action::CommitUnrelated],
+        )
+        .expect("unrelated commit path is enabled");
+        let svg = model.as_svg(path).expect("design draws");
+        assert!(
+            svg.contains(
+                "CommitUnrelated: row Old, phase DeleteBuffered, delete buffered true, refused true"
+            ),
+            "{svg}"
+        );
+        assert!(
+            dots(&svg)[1].contains("cx=\"190\"")
+                && dots(&svg)[1].contains("class=\"cm-dot cm-gone\""),
+            "{svg}"
+        );
+
+        let path = stateright::Path::from_actions(
+            &model,
+            model.init_states()[0].clone(),
+            &[Action::StageDelete, Action::FailInsert],
+        )
+        .expect("design failed insert path is enabled");
+        let svg = model.as_svg(path).expect("design draws the failed insert");
+        assert!(dots(&svg)[1].contains("class=\"cm-dot cm-gone\""), "{svg}");
+
+        let model = crate::ingest_update::Protocol::new("shared-buffer");
+        let path = stateright::Path::from_actions(
+            &model,
+            model.init_states()[0].clone(),
+            &[
+                Action::StageDelete,
+                Action::StageInsert,
+                Action::CommitUnrelated,
+            ],
+        )
+        .expect("unrelated commit publishes the replacement");
+        let svg = model.as_svg(path).expect("shared-buffer draws");
+        assert!(
+            dots(&svg)[2].contains("cx=\"190\"")
+                && dots(&svg)[2].contains("class=\"cm-dot cm-live\""),
+            "{svg}"
+        );
+
+        let model = crate::ingest_update::Protocol::new("split-delete");
+        let path = stateright::Path::from_actions(
+            &model,
+            model.init_states()[0].clone(),
+            &[Action::StageDelete],
+        )
+        .expect("split delete path is enabled");
+        let svg = model.as_svg(path).expect("split-delete draws");
+        assert!(dots(&svg)[0].contains("class=\"cm-dot cm-bad\""), "{svg}");
+    }
+
+    #[test]
+    fn ingest_update_drawing_distinguishes_ready_discarded_and_committed() {
+        fn update_box(svg: &str) -> &str {
+            svg.split_once("</defs>")
+                .expect("drawing has definitions")
+                .1
+                .split("<rect")
+                .nth(2)
+                .expect("drawing has an update box")
+                .split_once("/>")
+                .expect("update box is closed")
+                .0
+        }
+
+        for (mode, actions, tone) in [
+            ("design", vec![], "cm-actor"),
+            ("design", vec![Action::StageDelete], "cm-staged"),
+            (
+                "design",
+                vec![Action::StageDelete, Action::FailInsert],
+                "cm-gone",
+            ),
+            (
+                "design",
+                vec![Action::StageDelete, Action::Restart],
+                "cm-gone",
+            ),
+            (
+                "failed-abort",
+                vec![Action::StageDelete, Action::FailInsert],
+                "cm-staged",
+            ),
+            (
+                "design",
+                vec![
+                    Action::StageDelete,
+                    Action::StageInsert,
+                    Action::CommitUpdate,
+                ],
+                "cm-live",
+            ),
+            ("split-delete", vec![Action::StageDelete], "cm-bad"),
+        ] {
+            let model = crate::ingest_update::Protocol::new(mode);
+            let path =
+                stateright::Path::from_actions(&model, model.init_states()[0].clone(), &actions)
+                    .expect("update path is enabled");
+            let svg = model.as_svg(path).expect("ingest-update draws");
+            assert!(
+                update_box(&svg).contains(&format!("class=\"cm-box {tone}\"")),
+                "{mode} {actions:?}: {svg}"
+            );
+        }
     }
 }

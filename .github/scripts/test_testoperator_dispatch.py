@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests that each leg of testoperator_dispatch.yml's scheduled dispatch runs in a run of its own branch.
+"""Tests for scheduled testoperator dispatches and CH-benCHmark workload settings.
 
 A run's store credentials write its own ref's keys, so a trunk run builds and runs only trunk's
 code and builds. The daily schedule's release leg is therefore a run on the release branch
@@ -23,6 +23,25 @@ WEEKLY = "0 0 * * 0"
 
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class ChbenchDispatchTest(unittest.TestCase):
+    def test_manual_htap_default_rate(self):
+        workflow = WORKFLOW.with_name("testoperator_run_htap.yml")
+        inputs = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["rate"].get("default"), "10000")
+
+    def test_all_scale_factors_target_10000_transactions_per_second(self):
+        root = WORKFLOW.parents[2] / "tools/testoperator/dispatch/chbench"
+        scales = set()
+        for path in root.rglob("*.yaml"):
+            htap = yaml.safe_load(path.read_text())["tests"].get("htap", [])
+            runs = htap if isinstance(htap, list) else [htap]
+            for run in runs:
+                with self.subTest(path=path, spicepod=run["spicepod_path"]):
+                    scales.add(run["scale_factor"])
+                    self.assertEqual(run.get("rate"), 10_000)
+        self.assertLessEqual({1, 10, 100, 1000}, scales)
 
 
 class TestoperatorDispatchTest(unittest.TestCase):
