@@ -35,7 +35,9 @@ limitations under the License.
 //! that both prepared against V1 would both write V2). Snapshot id is not a
 //! freshness signal here: an inline write does not rotate it.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -196,18 +198,57 @@ impl ExecutionPlan for CayenneUpdateExec {
         let filters = self.filters.clone();
         let validator = self.validator.clone();
         let upsert_only = self.upsert_only;
+        let held_change_location = table.data_in_object_native_location() && !upsert_only;
+        let catalog = Arc::clone(table.catalog());
+        let table_id = table.table_id().to_owned();
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
             DataType::UInt64,
             false,
         )]));
 
-        let stream = futures::stream::once(async move {
-            // The delete half writes key tombstones, so on an upserting table it
-            // is ordered after the appends staged before it
-            // (`key_tombstones_wait_for_staged_appends`). On any other table it
-            // removes matching inline rows that are not published yet, which the
-            // read before it does not see, so those publish first.
+        let update = async move {
+            let held = table.held_rows();
+            let _update = if let Some(held) = held {
+                Some(held.rows().update_guard().await)
+            } else {
+                None
+            };
+            let deadline = tokio::time::Instant::now() + super::table::HELD_ROWS_COMMIT_WAIT;
+            let timeout_error = || {
+                DataFusionError::Execution(format!(
+                    "Failed to update dataset '{}' (cayenne): earlier OpenTelemetry exports did not finish and commit within {} seconds, so no row was updated. Retry the statement; if it fails again, inspect the dataset's commit errors in the log",
+                    table.table_name(),
+                    super::table::HELD_ROWS_COMMIT_WAIT.as_secs()
+                ))
+            };
+            // A WAL append takes one permit through its acknowledgement. All
+            // permits stop new acknowledgements while the rows already held
+            // finish committing, so the source scan and delete share a
+            // committed starting point under the table's write lock.
+            let _acknowledgements = if let Some(held) = held {
+                let permits = held.rows().acknowledgement_permits();
+                Some(
+                    tokio::time::timeout_at(deadline, permits.acquire_many_owned(u32::MAX))
+                        .await
+                        .map_err(|_| timeout_error())?
+                        .map_err(|error| {
+                            DataFusionError::Execution(format!(
+                                "Failed to update dataset '{}' (cayenne): its acknowledgement gate closed: {error}",
+                                table.table_name()
+                            ))
+                        })?,
+                )
+            } else {
+                None
+            };
+            hold_update_for_test("after_gate").await;
+            table
+                .commit_held_rows_first_before(deadline, timeout_error())
+                .await?;
+            // A key tombstone follows staged appends. Otherwise wait for
+            // unpublished inline writes before reading rows to replace, so a
+            // catalog entry cannot be deleted before its rows are visible.
             let write_guard = Arc::new(
                 if table.key_tombstones_wait_for_staged_appends() {
                     table
@@ -243,6 +284,20 @@ impl ExecutionPlan for CayenneUpdateExec {
                     .await
                 })
                 .await
+        };
+        let stream = futures::stream::once(async move {
+            // A deferred scope's owner commits its writes. Only a catalog
+            // that can hold both legs in one change permits cancellation
+            // before handover; a data path alone does not establish that.
+            // Once handed over, the committed publish runs in its own task.
+            if crate::catalog::commits_deferred()
+                || (held_change_location
+                    && catalog.table_change_revision(&table_id).await.is_some())
+            {
+                update.await
+            } else {
+                super::finish_when_dropped::run(update).await
+            }
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
@@ -258,6 +313,12 @@ async fn apply_update(
     upsert_only: bool,
     context: Arc<TaskContext>,
 ) -> Result<RecordBatch, DataFusionError> {
+    if table.held_rows().is_some() && !upsert_only && crate::catalog::commits_deferred() {
+        return Err(DataFusionError::Execution(format!(
+            "Failed to update dataset '{}' (cayenne): its acknowledged rows require one atomic commit, but the caller owns a deferred commit without an atomic publication scope",
+            table.table_name()
+        )));
+    }
     // On an upsert-on-key table the insert leg alone supersedes each matched
     // row in one change. Otherwise the statement is a delete leg and an insert
     // leg, which must commit as one change and become visible together. A
@@ -279,7 +340,15 @@ async fn apply_update(
             .await?
             {
                 HeldAttempt::Committed(matched) => return affected_rows(matched),
-                HeldAttempt::NotHeld => break,
+                HeldAttempt::NotHeld => {
+                    if table.held_rows().is_some() {
+                        return Err(DataFusionError::Execution(format!(
+                            "Failed to update dataset '{}' (cayenne): its acknowledged rows require one atomic commit, but the catalog cannot hold the replacement with the delete",
+                            table.table_name()
+                        )));
+                    }
+                    break;
+                }
                 HeldAttempt::Refused => {
                     // An attempt that kept an in-memory hold leaves the
                     // table's view unknown until it reloads: the statement
@@ -393,6 +462,10 @@ async fn apply_held_update(
     let (fences, after_commit) = (table.lock_delete_publish().await, after_commit);
     #[cfg(test)]
     attach_test_fence_release(table, &fences);
+    // The publisher outlives a cancelled caller. Admit it while this UPDATE is
+    // still admitted, before the held change can commit, so a replacement
+    // provider waits for publication even if the caller disconnects.
+    let publisher_permit = table.admit_write().map_err(DataFusionError::from)?;
     let committed = after_commit
         .commit_held(catalog.as_ref(), table.table_id(), base, &held)
         .await
@@ -416,21 +489,30 @@ async fn apply_held_update(
     let publish = CommittedPublish {
         table: table.clone_for_write(),
         fences,
+        permit: publisher_permit,
         done: false,
     };
     let publishing = tokio::spawn(async move {
         let mut publish = publish;
         publish
-            .table
-            .run_under_publish_fences(&publish.fences, after_commit.run())
+            .permit
+            .within(async {
+                hold_update_for_test("after_commit").await;
+                #[cfg(test)]
+                run_test_after_held_commit(&publish.table).await;
+                publish
+                    .table
+                    .run_under_publish_fences(&publish.fences, after_commit.run())
+                    .await;
+                #[cfg(test)]
+                if PANIC_AFTER_HELD_PUBLISH
+                    .lock()
+                    .remove(publish.table.table_name())
+                {
+                    panic!("a panic a test injected after a held UPDATE published");
+                }
+            })
             .await;
-        #[cfg(test)]
-        if PANIC_AFTER_HELD_PUBLISH
-            .lock()
-            .remove(publish.table.table_name())
-        {
-            panic!("a panic a test injected after a held UPDATE published");
-        }
         publish.done = true;
     });
     #[cfg(test)]
@@ -466,6 +548,7 @@ async fn apply_held_update(
 struct CommittedPublish {
     table: CayenneTableProvider,
     fences: super::table::DeletePublishFences,
+    permit: super::hand_over::WritePermit,
     done: bool,
 }
 
@@ -527,6 +610,7 @@ async fn apply_legs(
         let delete_plan = provider.delete_from(session_state, filters).await?;
         let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
         let _delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
+        hold_update_for_test("after_delete").await;
     }
 
     if !rows.is_empty() {
@@ -613,6 +697,21 @@ async fn run_test_before_held_commit(table: &CayenneTableProvider) {
             .filter(|work| !work.is_empty())
             .map(|work| work.remove(0))
     };
+    if let Some(work) = work {
+        work.await;
+    }
+}
+
+/// Work a test runs after the held change commits and before its publisher
+/// applies either leg to the live table.
+#[cfg(test)]
+pub(crate) static AFTER_HELD_COMMIT: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, futures::future::BoxFuture<'static, ()>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+async fn run_test_after_held_commit(table: &CayenneTableProvider) {
+    let work = AFTER_HELD_COMMIT.lock().remove(table.table_name());
     if let Some(work) = work {
         work.await;
     }
@@ -767,6 +866,50 @@ fn unreported_rows_message(table_name: &str) -> String {
     format!(
         "Failed to update dataset '{table_name}': the write did not report how many rows it wrote. Report this at https://github.com/spiceai/spiceai/issues"
     )
+}
+
+/// The bounded pause used by end-to-end UPDATE recovery scenarios. Read once so
+/// changing the process environment cannot alter a running table's behavior.
+static TEST_UPDATE_PAUSE: LazyLock<Option<(String, Duration)>> = LazyLock::new(|| {
+    if std::env::var("SPICE_TEST_CAYENNE_UPDATE_HOOK").as_deref() != Ok("enabled") {
+        return None;
+    }
+    let value = std::env::var("SPICE_TEST_CAYENNE_UPDATE_PAUSE").ok()?;
+    let (point, millis) = value.split_once(':')?;
+    if !matches!(
+        point,
+        "after_gate"
+            | "before_delete_commit"
+            | "after_delete"
+            | "before_inline_commit"
+            | "after_commit"
+    ) {
+        return None;
+    }
+    let millis = millis.parse::<u64>().ok()?;
+    if millis > 30_000 {
+        return None;
+    }
+    Some((point.to_string(), Duration::from_millis(millis)))
+});
+static TEST_UPDATE_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Pause one `UPDATE` phase when an engine scenario requests it.
+pub(crate) async fn hold_update_for_test(point: &str) {
+    let Some((at, duration)) = TEST_UPDATE_PAUSE.as_ref() else {
+        return;
+    };
+    if at != point {
+        return;
+    }
+    if TEST_UPDATE_PAUSED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tracing::warn!(
+        "Holding UPDATE at {point} for {}ms for a test (SPICE_TEST_CAYENNE_UPDATE_PAUSE)",
+        duration.as_millis()
+    );
+    tokio::time::sleep(*duration).await;
 }
 
 async fn materialize_from_logical(
