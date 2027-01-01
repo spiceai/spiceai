@@ -194,11 +194,19 @@ impl AzureBlobFS {
         ))
     }
 
-    /// Builds the dataset's store once, which sends no request, so that settings no store accepts
-    /// are refused here. A reload removes the table that the last accepted settings serve once the
-    /// connector is created, and the store the dataset reads from is built after that.
+    /// Builds each store the dataset reads once, which sends no request, so that settings no store
+    /// accepts are refused here. A reload removes the table that the last accepted settings serve
+    /// once the connector is created, and the stores the dataset reads are built after that.
     fn check_store_settings(&self, dataset: &DatasetSpec) -> DataConnectorResult<()> {
-        let mut url = self.get_object_store_url(dataset, None)?;
+        self.check_store_of(dataset, dataset.from.as_str())?;
+        match dataset.params.get("schema_source_path") {
+            Some(schema_source) => self.check_store_of(dataset, schema_source),
+            None => Ok(()),
+        }
+    }
+
+    fn check_store_of(&self, dataset: &DatasetSpec, from: &str) -> DataConnectorResult<()> {
+        let mut url = self.get_object_store_url(dataset, Some(from))?;
         let settings: HashMap<String, String> =
             form_urlencoded::parse(url.fragment().unwrap_or_default().as_bytes())
                 .into_owned()
@@ -212,9 +220,9 @@ impl AzureBlobFS {
             ),
             connector_component: ConnectorComponent::from(dataset),
         };
-        ListingTableUrl::parse(&dataset.from).map_err(|error| refused(format!("{error}.")))?;
+        ListingTableUrl::parse(from).map_err(|error| refused(format!("{error}.")))?;
         url.set_scheme("abfss")
-            .map_err(|()| refused(format!("'{}' is not an Azure URL.", dataset.from)))?;
+            .map_err(|()| refused(format!("'{from}' is not an Azure URL.")))?;
         build_azure_object_store(&url, &settings, self.tokio_io_runtime.clone())
             .map(|_| ())
             .map_err(|error| refused(format!("{error}.")))
@@ -913,5 +921,28 @@ mod tests {
         );
         assert!(!message.contains("client_timeout"), "{message}");
         assert!(error.is_retriable(), "{message}");
+    }
+
+    /// The account in `from` is not the account of a schema source that names none.
+    #[tokio::test]
+    async fn a_schema_source_without_an_account_is_refused() {
+        let connector = create_test_connector(create_test_parameters(Vec::new()).await);
+        let mut dataset = DatasetSpec::new(
+            "abfs://container@account.dfs.core.windows.net/path/",
+            TableReference::bare("orders"),
+        );
+        for (schema_source, accepted) in [
+            (
+                "abfs://container@account.dfs.core.windows.net/path/a.csv",
+                true,
+            ),
+            ("abfs://container/path/a.csv", false),
+        ] {
+            dataset
+                .params
+                .insert("schema_source_path".to_string(), schema_source.to_string());
+            let checked = connector.check_store_settings(&dataset);
+            assert_eq!(checked.is_ok(), accepted, "{schema_source}: {checked:?}");
+        }
     }
 }
