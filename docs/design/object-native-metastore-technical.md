@@ -375,8 +375,9 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   the log, taking it over at a new generation so that a copy of the attempt
   still in flight fails its condition, and replays what committed. Under a
   writer lease, the dataset asks its lease to renew as soon as the head can be
-  read (at most once a second, since a takeover can end with an unknown outcome
-  again), and that renewal takes every dataset of the lease over at a new
+  read (such requests are served at least a second apart, since a takeover can
+  end with an unknown outcome again), and that renewal takes every dataset of
+  the lease over at a new
   generation, which settles the attempt the same way. The state read before
   that takeover settles nothing: a copy of the attempt can still land, so the
   dataset serves none of it, to queries that follow the head included. An

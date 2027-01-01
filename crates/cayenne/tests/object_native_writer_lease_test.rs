@@ -7177,14 +7177,14 @@ async fn a_head_feature_is_not_reported_listed_while_its_removal_can_still_land(
         }
     };
     let (removal, late) = lose_the_commit_of(removal, &a, &head, &head_down).await;
-    let listed = tokio::time::timeout(
-        Duration::from_secs(5),
-        a.native.set_head_feature(&key, feature, true),
-    )
-    .await;
+    let refused = a
+        .native
+        .set_head_feature(&key, feature, true)
+        .await
+        .expect_err("the feature's removal can still land");
     assert!(
-        !matches!(listed, Ok(Ok(()))),
-        "the feature is reported listed while its removal can still land"
+        refused.to_string().contains("is reading its state back"),
+        "{refused}"
     );
     a.requests.deliver(late).await.expect("the removal lands");
     head_down.store(false, std::sync::atomic::Ordering::SeqCst);

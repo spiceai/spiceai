@@ -2530,7 +2530,6 @@ mod tests {
             use std::sync::atomic::{AtomicBool, Ordering};
 
             const TXN: &str = "01a19500-0000-7000-8000-000000000000";
-            const WATCHED: std::time::Duration = std::time::Duration::from_secs(2);
             let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
             let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
             let units = units(&store, "a", WriteUnits::default());
@@ -2615,15 +2614,19 @@ mod tests {
                 path == &head && !renewed.swap(false, Ordering::SeqCst)
             });
             let before = x.writer_generation().await.expect("a writes x");
+            let started = std::time::Instant::now();
             x.commit_actions(vec![position("other", "1", Some(vec![1]))])
                 .await
                 .expect_err("the commit fails");
-            tokio::time::sleep(WATCHED).await;
+            while self::head(&store, "x").await.expect("a head") < before + 3 {
+                assert!(started.elapsed() < LEASE / 3, "no third takeover");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let took = started.elapsed();
             faults.clear_rules();
-            let takeovers = self::head(&store, "x").await.expect("a head") - before;
             assert!(
-                (2..=3).contains(&takeovers),
-                "{takeovers} takeovers in {WATCHED:?}"
+                took >= super::super::ASKED_RENEWAL_GAP * 2,
+                "three takeovers in {took:?}"
             );
 
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
