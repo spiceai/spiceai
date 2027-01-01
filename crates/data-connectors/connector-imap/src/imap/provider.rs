@@ -114,9 +114,8 @@ fn decode(value: &[u8]) -> String {
 ///
 /// `ParsedMail::get_body` applies the part's `Content-Transfer-Encoding`
 /// (base64 / quoted-printable) and charset, so the returned text is
-/// human-readable rather than the raw wire bytes. Attachment parts (any other
-/// MIME type) are never descended into for their content — only their nested
-/// text parts, if any, are considered.
+/// human-readable rather than the raw wire bytes. Attachments are skipped with
+/// everything nested in them, whatever their MIME type.
 fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
     if part.subparts.is_empty() {
         if part.ctype.mimetype.eq_ignore_ascii_case(mimetype) {
@@ -127,7 +126,52 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 
     part.subparts
         .iter()
+        .filter(|sub| !is_attachment(sub))
         .find_map(|sub| find_part_body(sub, mimetype))
+}
+
+/// Whether the sender marked a part as an attachment
+/// ([RFC 2183 §2.2](https://www.rfc-editor.org/rfc/rfc2183#section-2.2)).
+///
+/// Text with an unknown disposition is kept: it could be the message's own. Older mail
+/// can have spaces before the colon
+/// ([RFC 5322 §4.5](https://www.rfc-editor.org/rfc/rfc5322#section-4.5)), which `mailparse`
+/// keeps in the name.
+fn is_attachment(part: &ParsedMail) -> bool {
+    part.headers
+        .iter()
+        .find(|header| {
+            let name = header.get_key_ref();
+            name.trim_end().eq_ignore_ascii_case("Content-Disposition")
+        })
+        .is_some_and(|header| {
+            let value = String::from_utf8_lossy(header.get_value_raw());
+            first_word(&value).trim().eq_ignore_ascii_case("attachment")
+        })
+}
+
+/// A structured header's raw value up to its parameters, without comments, which can
+/// stand anywhere, nest, and hold escaped characters
+/// ([RFC 5322 §3.2.2](https://www.rfc-editor.org/rfc/rfc5322#section-3.2.2)).
+/// `mailparse` keeps them in the value, and decodes encoded words in them, which
+/// can add a parenthesis.
+fn first_word(value: &str) -> String {
+    let mut word = String::new();
+    let mut depth = 0_usize;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if depth > 0 => {
+                chars.next();
+            }
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ';' if depth == 0 => break,
+            _ if depth == 0 => word.push(c),
+            _ => {}
+        }
+    }
+    word
 }
 
 /// Extract the human-readable text body from a raw RFC822 message.
@@ -143,7 +187,8 @@ fn find_part_body(part: &ParsedMail, mimetype: &str) -> Option<String> {
 /// back to the `text/html` part, then to the top-level decoded body for
 /// non-multipart messages, and finally to the raw decoded bytes if `mailparse`
 /// cannot parse the message at all — so content is never silently dropped.
-/// Attachment part bytes are never returned.
+/// Attachment part bytes are never returned. A message that is itself one file,
+/// with no parts, is returned whatever its disposition: it has no other text.
 fn extract_text_body(raw: &[u8]) -> String {
     if let Ok(parsed) = parse_mail(raw) {
         if let Some(text) =
@@ -647,6 +692,118 @@ mod tests {
             !body.contains("AAAAAAAAAAAAAAAAAAA"),
             "attachment bytes leaked into content: {body:?}"
         );
+    }
+
+    /// A `multipart/mixed` message with one part for each `(headers, text)`.
+    fn mixed(parts: &[(&str, &str)]) -> Vec<u8> {
+        let mut raw = String::from("Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n");
+        for (headers, text) in parts {
+            raw.push_str("--b\r\n");
+            raw.push_str(headers);
+            raw.push_str("\r\n\r\n");
+            raw.push_str(text);
+            raw.push_str("\r\n");
+        }
+        raw.push_str("--b--\r\n");
+        raw.into_bytes()
+    }
+
+    const TEXT_ATTACHMENT: (&str, &str) = (
+        "Content-Type: text/plain\r\nContent-Disposition: attachment; filename=\"a.txt\"",
+        "attached file",
+    );
+
+    #[test]
+    fn extract_text_body_never_returns_a_text_attachment() {
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        let plain = ("Content-Type: text/plain", "the body");
+
+        assert_eq!(
+            extract_text_body(&mixed(&[html, TEXT_ATTACHMENT])).trim(),
+            "<p>the body</p>"
+        );
+        assert_eq!(
+            extract_text_body(&mixed(&[TEXT_ATTACHMENT, plain])).trim(),
+            "the body"
+        );
+        assert_eq!(
+            extract_text_body(&mixed(&[plain, TEXT_ATTACHMENT])).trim(),
+            "the body"
+        );
+        assert_eq!(extract_text_body(&mixed(&[TEXT_ATTACHMENT])), "");
+    }
+
+    #[test]
+    fn extract_text_body_skips_the_parts_of_an_attached_multipart() {
+        let attached = (
+            "Content-Type: multipart/mixed; boundary=\"c\"\r\nContent-Disposition: attachment",
+            "--c\r\nContent-Type: text/plain\r\n\r\nattached file\r\n--c--",
+        );
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        assert_eq!(
+            extract_text_body(&mixed(&[attached, html])).trim(),
+            "<p>the body</p>"
+        );
+    }
+
+    #[test]
+    fn extract_text_body_skips_every_spelling_of_attachment() {
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        for disposition in [
+            "ATTACHMENT",
+            "attachment (a comment); filename=\"a.txt\"",
+            "(a comment) attachment",
+            "attachment\r\n (=?UTF-8?Q?a_=29?=)",
+            "(a; (nested\\) one)) attachment; filename=\"a.txt\"",
+        ] {
+            let headers = format!("Content-Type: text/plain\r\nContent-Disposition: {disposition}");
+            let attached = (headers.as_str(), "attached file");
+            assert_eq!(
+                extract_text_body(&mixed(&[attached, html])).trim(),
+                "<p>the body</p>",
+                "{disposition}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_text_body_skips_an_attachment_with_spaces_before_the_colon() {
+        let html = ("Content-Type: text/html", "<p>the body</p>");
+        for name in ["Content-Disposition ", "Content-Disposition\t"] {
+            let headers = format!("Content-Type: text/plain\r\n{name}: attachment");
+            let attached = (headers.as_str(), "attached file");
+            assert_eq!(
+                extract_text_body(&mixed(&[attached, html])).trim(),
+                "<p>the body</p>",
+                "{name:?}"
+            );
+            assert_eq!(extract_text_body(&mixed(&[attached])), "", "{name:?}");
+        }
+    }
+
+    #[test]
+    fn extract_text_body_keeps_a_message_that_is_one_file() {
+        let raw = b"Content-Type: text/plain\r\n\
+                    Content-Disposition: attachment; filename=\"a.txt\"\r\n\r\n\
+                    the only text\r\n";
+        assert_eq!(extract_text_body(raw).trim(), "the only text");
+    }
+
+    #[test]
+    fn extract_text_body_keeps_text_not_marked_as_an_attachment() {
+        for disposition in [
+            "inline; filename=\"a.txt\"",
+            "inline (attachment)",
+            "(attachment) inline",
+            "x-other",
+        ] {
+            let headers = format!("Content-Type: text/plain\r\nContent-Disposition: {disposition}");
+            assert_eq!(
+                extract_text_body(&mixed(&[(&headers, "the body")])).trim(),
+                "the body",
+                "{disposition}"
+            );
+        }
     }
 
     #[test]

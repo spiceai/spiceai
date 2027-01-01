@@ -3,7 +3,8 @@ duration: 30s
 description: >
   A mailbox on a Dovecot server returns every message it holds: one sent to a group,
   such as undisclosed-recipients:;, has the group's members, and one with a missing or
-  unreadable Date: header has the date the server received it, filtered on or not. A
+  unreadable Date: header has the date the server received it, filtered on or not. The
+  content of a message is its own text, never the text of an attached file. A
   refused login, an unknown mailbox and a stopped server each say so, and a server that
   stops answering keeps no other query waiting.
 
@@ -35,7 +36,7 @@ sources:
           args = uid=1000 gid=1000 home=/srv/home
         }
         EOF
-        mkdir -p /srv/home /srv/mail/cur /srv/mail/new /srv/mail/tmp
+        mkdir -p /srv/home /srv/mail/cur /srv/mail/new /srv/mail/tmp /srv/mail/.Files/cur /srv/mail/.Files/new /srv/mail/.Files/tmp
         chown -R 1000:1000 /srv/home /srv/mail
         exec dovecot -F -c /tmp/dovecot.conf
     ready: bash -c 'exec 3<>/dev/tcp/127.0.0.1/143 && read -r -t 2 line <&3 && [[ $line == "* OK"* ]]'
@@ -64,7 +65,11 @@ spicepod:
     - from: imap:ann@example.com
       name: mail_loaded
       params: *mail
-      acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
+      acceleration: &loaded { enabled: true, engine: cayenne, refresh_mode: full }
+    - from: imap:ann@example.com
+      name: mail_with_files
+      params: { <<: *mail, imap_mailbox: Files }
+      acceleration: *loaded
     - from: imap:ann@example.com
       name: wrong_password
       params: { <<: *mail, imap_password: wrong }
@@ -90,6 +95,25 @@ steps:
         put team 'team: c@example.org, d@example.org;, bob@example.com' 'Thu, 3 Jul 2003 10:52:37 +0000'
         put undated bob@example.com ''
         put misdated bob@example.com yesterday
+
+        # Messages of several parts, in a mailbox of their own.
+        part() { printf -- '--b\nContent-Type: %s\nContent-Disposition: %s\n\n%s\n' "$1" "$2" "$3"; }
+        file() {
+          {
+            printf 'Date: Tue, 1 Jul 2003 10:52:37 +0000\nFrom: ann@example.com\nTo: bob@example.com\nSubject: %s\n' "$1"
+            printf 'MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n'
+            cat
+            printf -- '--b--\n'
+          } > "/srv/mail/.Files/cur/$1:2,"
+        }
+        attached() { part text/plain 'attachment; filename="a.txt"' 'the attached file'; }
+        { part text/html inline '<p>the body</p>'; attached; } | file html-then-file
+        { attached; part text/plain inline 'the body'; } | file file-then-text
+        { part text/plain inline 'the body'; attached; } | file text-then-file
+        attached | file only-a-file
+        # Older mail can have a space before the colon (RFC 5322 section 4.5).
+        { part text/html inline '<p>the body</p>'; attached | sed 's/^Content-Disposition:/Content-Disposition :/'; } | file old-style-header
+        chown -R 1000:1000 /srv/mail/.Files
   - start: {}
   - query: &all SELECT subject, array_to_string("to", ',') AS recipients, CAST(date AS VARCHAR) AS sent FROM mail ORDER BY subject
     expect: &rows
@@ -106,6 +130,15 @@ steps:
   - query: SELECT content FROM mail_loaded WHERE subject = 'team'
     # Every line of a message ends in CRLF (RFC 5322 section 2.1).
     expect: { rows: [["body of team\r\n"]] }
+  # A part marked as an attachment is not the message's text (RFC 2183 section 2.2).
+  - query: "SELECT subject, btrim(content, '\r\n') AS text FROM mail_with_files ORDER BY subject"
+    expect:
+      rows:
+        - [file-then-text, the body]
+        - [html-then-file, <p>the body</p>]
+        - [old-style-header, <p>the body</p>]
+        - [only-a-file, '']
+        - [text-then-file, the body]
   - query: SELECT subject FROM mail WHERE date >= '2003-07-05' ORDER BY subject
     expect: { rows: [[misdated], [undated]] }
   - query: SELECT subject FROM mail WHERE date < '2003-07-06' AND date > '2003-07-02' ORDER BY subject
