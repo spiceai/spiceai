@@ -35,6 +35,7 @@ mod handed_out_merges;
 mod native_fts_demo;
 pub use handed_out_merges::MergeCommitOutcome;
 pub use native_fts_demo::TextQueryHold;
+pub(crate) use native_fts_demo::match_top_k;
 
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
