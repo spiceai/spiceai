@@ -73,8 +73,9 @@ pub use planning::{
     LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
 pub use store::{
-    AcceleratedStore, EngineTransaction, MergeCommitOutcome, PublishOutcome, StageBatchAs,
-    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
+    AcceleratedStore, EngineTransaction, HeldRows, IngestLogHome, MergeCommitOutcome,
+    PublishOutcome, StageBatchAs, StagedAppend, StagedBatch, StagedBatchForm, StagedCheckpoint,
+    StagedRowsBound, TransactionCommitError,
 };
 
 pub mod keep_first;
@@ -600,6 +601,19 @@ pub enum StoredReplicaTableError {
     Storage {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+}
+
+/// [`DataAccelerator::init`] could not drop a shared acceleration for
+/// `mode: file_create`, because another instance writes it. Nothing was changed:
+/// initializing the dataset again drops it once this instance writes it
+/// ([`WriterRole::writes`]).
+#[derive(Debug, Snafu)]
+#[snafu(display(
+    "Dataset '{dataset}' ({engine}) is written by another Spice instance, so `mode: file_create` cannot replace its copy yet. This instance loads the dataset once the other instance stops writing it."
+))]
+pub struct RecreateAwaitsWriter {
+    pub dataset: String,
+    pub engine: &'static str,
 }
 
 /// Which instance writes an acceleration shared with other instances, and

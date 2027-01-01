@@ -508,10 +508,22 @@ fn in_location(base: &Path, name: &str, flag: &str, mode: Mode) -> TestAccelerat
 /// A fresh accelerator whose object-native catalog is the one in `store`, an in-memory
 /// store standing in for the location's bucket.
 async fn placed_accelerator(store: &Arc<dyn ObjectStore>) -> Arc<CayenneAccelerator> {
-    let catalog = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+    use cayenne::metastore::object_native::NativeCatalogConfig;
+
+    placed_accelerator_with(store, NativeCatalogConfig::default()).await
+}
+
+async fn placed_accelerator_with(
+    store: &Arc<dyn ObjectStore>,
+    config: cayenne::metastore::object_native::NativeCatalogConfig,
+) -> Arc<CayenneAccelerator> {
+    use cayenne::metastore::object_native::ObjectNativeCatalog;
+
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
         Arc::clone(store),
         StorePath::from("state/cayenne/v1/catalog"),
         "s3://bucket/state/cayenne/v1",
+        config,
     )
     .await
     .expect("open the catalog")
@@ -717,6 +729,63 @@ async fn dropping_a_table_on_a_read_replica_preserves_its_saved_state() {
         error.to_string(),
         "Invalid operation: Dataset 'orders' (cayenne) is written by another Spice instance; this instance serves its queries from the saved state and accepts no change."
     );
+}
+
+/// `mode: file_create` leaves a dataset another instance writes as it is, and says what
+/// it waits for. Once this instance writes the dataset, the same start drops it.
+#[tokio::test]
+async fn a_file_create_of_a_dataset_another_instance_writes_waits_for_the_lease() {
+    use cayenne::metastore::object_native::{Access, LeaseSettings, NativeCatalogConfig};
+
+    const TABLE: &str = "orders";
+    let instance = |identity| NativeCatalogConfig {
+        access: Access::Leased(LeaseSettings {
+            duration: std::time::Duration::from_secs(2),
+            identity,
+            process: None,
+        }),
+        ..NativeCatalogConfig::default()
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let base = tempfile::tempdir().expect("temp dir");
+    let written = placed_dataset(base.path(), TABLE, Mode::File);
+    let other = placed_accelerator_with(&store, instance(Some("other"))).await;
+    let (other, table) = start_with(other, &written).await;
+    load(&other, &written, &table, 1..4).await;
+
+    let recreated = placed_dataset(base.path(), TABLE, Mode::FileCreate);
+    let accelerator = placed_accelerator_with(&store, instance(None)).await;
+    let Err(refused) = accelerator.init(&recreated).await else {
+        panic!("the other instance writes the dataset");
+    };
+    assert!(
+        std::iter::successors(
+            Some(refused.as_ref() as &(dyn std::error::Error + 'static)),
+            |error| error.source()
+        )
+        .any(<dyn std::error::Error>::is::<data_accelerator_api::RecreateAwaitsWriter>),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        "Acceleration initialization failed: Dataset 'orders' (cayenne) is written by another Spice instance, so `mode: file_create` cannot replace its copy yet. This instance loads the dataset once the other instance stops writing it."
+    );
+    assert_eq!(row_count(&table).await, 3, "the refusal changes nothing");
+
+    other.release_writer_leases().await;
+    let mut role = accelerator
+        .writer_role(&recreated)
+        .await
+        .expect("the dataset is shared");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        role.writes.wait_for(|writes| *writes),
+    )
+    .await
+    .expect("this instance takes the lease over")
+    .expect("the dataset is open");
+    let (_, table) = start_with(accelerator, &recreated).await;
+    assert_eq!(row_count(&table).await, 0, "the copy is recreated");
 }
 
 /// A dataset whose data files go to the state location has no local data directory:

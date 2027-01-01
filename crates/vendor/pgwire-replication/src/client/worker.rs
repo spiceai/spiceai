@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -25,13 +25,21 @@ use crate::protocol::replication::{
 /// without async backpressure.
 pub struct SharedProgress {
     applied: AtomicU64,
+    awaiting_position: AtomicBool,
 }
 
 impl SharedProgress {
     pub fn new(start: Lsn) -> Self {
         Self {
             applied: AtomicU64::new(start.as_u64()),
+            awaiting_position: AtomicBool::new(false),
         }
+    }
+
+    /// See [`ReplicationClient::await_position`](crate::ReplicationClient::await_position).
+    #[inline]
+    pub fn await_position(&self, awaiting: bool) {
+        self.awaiting_position.store(awaiting, Ordering::Relaxed);
     }
 
     #[inline]
@@ -343,9 +351,11 @@ impl WorkerState {
                         let applied = self.progress.load_applied();
                         last_applied = applied;
                         // Keep asking for a reply once per `status_interval`
-                        // while the connection is silent (see above).
-                        let request_reply =
-                            last_reply_requested.elapsed() >= self.cfg.status_interval;
+                        // while the connection is silent (see above), and every
+                        // time while the consumer waits for a position.
+                        let request_reply = last_reply_requested.elapsed()
+                            >= self.cfg.status_interval
+                            || self.progress.awaiting_position.load(Ordering::Relaxed);
                         self.send_feedback(stream, applied, request_reply).await?;
                         last_status_sent = Instant::now();
                         if request_reply {
@@ -1124,6 +1134,45 @@ mod tests {
             reply_requested, expected,
             "a reply should be requested at 0s, 5s, 10s, 15s and 20s of silence"
         );
+    }
+
+    /// A walsender that has sent everything the client already acknowledged says
+    /// nothing until asked, so a consumer waiting for a position must not wait
+    /// out `status_interval` to learn that the stream has passed it.
+    #[tokio::test(start_paused = true)]
+    async fn idle_connection_requests_a_reply_every_wakeup_while_a_position_is_awaited() {
+        use tokio::io::{duplex, AsyncReadExt};
+
+        let (out_tx, _out_rx) =
+            mpsc::channel::<std::result::Result<ReplicationEvent, PgWireError>>(16);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ReplicationConfig {
+            status_interval: std::time::Duration::from_secs(10),
+            idle_wakeup_interval: std::time::Duration::from_secs(1),
+            ..Default::default()
+        };
+        let progress = Arc::new(SharedProgress::new(Lsn(42)));
+        progress.await_position(true);
+        let mut worker = WorkerState::new(cfg, Arc::clone(&progress), stop_rx, out_tx);
+        let (mut client_io, mut server_io) = duplex(64 * 1024);
+        let stream = tokio::spawn(async move { worker.stream_loop(&mut client_io).await });
+
+        let started = Instant::now();
+        let mut reply_requested = Vec::new();
+        for update in 0..15 {
+            let mut frame = [0u8; 39];
+            server_io.read_exact(&mut frame).await.expect("read frame");
+            assert_eq!((frame[0], frame[5]), (b'd', b'r'), "a status update");
+            assert_eq!(started.elapsed().as_secs(), update, "one per wakeup");
+            reply_requested.push(frame[38] == 1);
+            if update == 3 {
+                progress.await_position(false);
+            }
+        }
+        stream.abort();
+
+        let expected: Vec<bool> = (0..15).map(|i| i <= 3 || i == 13).collect();
+        assert_eq!(reply_requested, expected);
     }
 
     /// Reads one frame the worker wrote and returns its tag.

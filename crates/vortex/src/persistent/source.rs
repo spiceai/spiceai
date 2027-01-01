@@ -40,6 +40,7 @@ use vortex::arrow::ArrowSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::io::InstrumentedReadAt;
 use vortex::layout::LayoutReader;
+use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::metrics::DefaultMetricsRegistry;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
@@ -47,6 +48,7 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 
 use super::VortexRuntimeAccessPlanProvider;
+use super::opener::BoundFilters;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use super::opener::contains_dynamic_filter;
@@ -92,6 +94,8 @@ pub struct VortexSource {
     ///
     /// Sharing the readers allows us to only read every layout once from the file, even across partitions.
     layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
+    /// Shared bound filter trees, so every partition hands a file the same tree.
+    bound_filters: Arc<BoundFilters>,
     /// Shared full-file natural split ranges keyed by path.
     natural_split_ranges: Arc<DashMap<Path, Arc<NaturalSplits>>>,
     /// Per file, the static filter conjuncts its footer statistics prove TRUE for
@@ -101,6 +105,7 @@ pub struct VortexSource {
     pub(super) expected_etags: bool,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
+    scan_metrics: ScanMetrics,
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
     segment_cache: Option<Arc<SharedSegmentCache>>,
     target_partitions: Option<usize>,
@@ -186,6 +191,8 @@ impl VortexSource {
         let full_schema = table_schema.table_schema();
         let indices = (0..full_schema.fields().len()).collect::<Vec<_>>();
         let projection = ProjectionExprs::from_indices(&indices, full_schema);
+        let vx_metrics_registry = Arc::new(DefaultMetricsRegistry::default());
+        let scan_metrics = ScanMetrics::new(vx_metrics_registry.as_ref());
 
         Self {
             session,
@@ -197,12 +204,14 @@ impl VortexSource {
             batch_size: None,
             df_metrics: ExecutionPlanMetricsSet::default(),
             layout_readers: Arc::new(DashMap::default()),
+            bound_filters: Arc::default(),
             natural_split_ranges: Arc::new(DashMap::default()),
             proven_true_by_file: Arc::new(DashMap::default()),
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
             expected_etags: false,
             vortex_reader_factory: None,
-            vx_metrics_registry: Arc::new(DefaultMetricsRegistry::default()),
+            vx_metrics_registry,
+            scan_metrics,
             file_metadata_cache: None,
             segment_cache: None,
             target_partitions: None,
@@ -595,7 +604,9 @@ impl FileSource for VortexSource {
             batch_size,
             limit: base_config.limit.map(|l| l as u64),
             metrics_registry: Arc::clone(&self.vx_metrics_registry),
+            scan_metrics: self.scan_metrics.clone(),
             layout_readers: Arc::clone(&self.layout_readers),
+            bound_filters: Arc::clone(&self.bound_filters),
             natural_split_ranges: Arc::clone(&self.natural_split_ranges),
             has_output_ordering: !base_config.output_ordering.is_empty(),
             expression_convertor: Arc::clone(&self.expression_convertor),
@@ -771,6 +782,8 @@ impl FileSource for VortexSource {
             };
             tracing::debug!(%predicate, "Saving predicate");
             source.vortex_predicate = Some(predicate);
+            // Separate filtered plans can be derived from the same base source.
+            source.bound_filters = Arc::default();
         }
 
         let pushdown_result = row_eval

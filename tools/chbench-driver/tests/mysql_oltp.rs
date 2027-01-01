@@ -113,7 +113,7 @@ async fn raw_conn(cfg: &MysqlSourceConfig) -> mysql_async::Conn {
 ///
 /// The knobs mirror the HTAP dispatch config so a local run can reproduce what
 /// CI asks for: `CHBENCH_TERMINALS` (default 10, CI uses `scale_factor * 10`),
-/// `CHBENCH_RATE` (txn/s; unset = unlimited, CI uses 9250 at SF1), and
+/// `CHBENCH_RATE` (transactions per second, unlimited when unset), and
 /// `CHBENCH_BENCH_SECS` (default 30).
 #[tokio::test(flavor = "multi_thread")]
 async fn throughput() {
@@ -187,9 +187,7 @@ async fn throughput() {
     let report = driver.run(stop).await.expect("run the OLTP workload");
     report.print_summary();
 
-    // The headline comparison: tpmC against the rate the SF1 HTAP dispatch asks
-    // for (9250 txn/s x 45% new-order x 60 = 249_750 tpmC).
-    let target_tpmc = f64::from(rate.unwrap_or(9250)) * 0.45 * 60.0;
+    let target_tpmc = f64::from(rate.unwrap_or(10_000)) * 0.45 * 60.0;
     println!(
         "  terminals: {terminals}, rate: {}",
         rate.map_or_else(|| "unlimited".to_string(), |r| format!("{r} txn/s")),
