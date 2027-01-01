@@ -1,0 +1,153 @@
+# A `spice.ai:` embedding model whose endpoint is another Spice runtime, not a mock of one.
+name: spiceai-embeddings-spice-endpoint
+duration: 3s
+description: >
+  An application's Spice runtime embeds text with a model of a central Spice
+  runtime, which requires API keys, through a `spice.ai:` model. A request gets the
+  central model's vectors, as floats and as base64, and its usage. A rate limit of
+  the provider behind the central runtime reaches the client as HTTP 429 through
+  both runtimes, and a text the provider refuses as HTTP 400, each with the
+  provider's message. `embed()` waits out a rate limit, and asks the provider once
+  for a text it refuses. A mock server stands in only for that provider.
+
+# A retried refusal would hold a query for minutes.
+defaults: { api-key: admin-key, query-timeout: 8s }
+
+sources:
+  provider: { kind: mock-http }
+
+# The central runtime: it holds the provider's key and requires API keys of its clients.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spiceai-embeddings-spice-endpoint-central
+  runtime:
+    auth:
+      api-key: { enabled: true, keys: ['admin-key:rw', 'app-key:ro'] }
+  embeddings:
+    - from: openai:text-embedding-3-small-mock
+      name: central
+      params: { endpoint: '${sources.provider.url}/v1', openai_api_key: provider-key }
+
+# The application's runtime.
+sidecar:
+  role: server
+  spicepod:
+    version: v1
+    kind: Spicepod
+    name: spiceai-embeddings-spice-endpoint-app
+    embeddings:
+      - from: spice.ai:central
+        name: app
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.http_port}', spiceai_api_key: app-key }
+
+steps:
+  - source-exec:
+      provider:
+        - &answer |
+          path: /v1/embeddings
+          headers-match: { authorization: Bearer provider-key }
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":[0.5,0.25]}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+  - start: {}
+
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "app", "input": "hello"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /model, equals: app }
+        - { pointer: /data/0/embedding/0, equals: 0.5 }
+        - { pointer: /data/0/embedding/1, equals: 0.25 }
+        - { pointer: /usage/prompt_tokens, equals: 3 }
+        - { pointer: /usage/total_tokens, equals: 3 }
+
+  # The provider's base64 answer: 0.5 and 0.25 as little-endian 32-bit floats.
+  - source-exec:
+      provider:
+        - |
+          path: /v1/embeddings
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"object":"list","model":"mock","data":[{"object":"embedding","index":0,"embedding":"AAAAPwAAgD4="}],"usage":{"prompt_tokens":3,"total_tokens":3}}'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "app", "input": "hello in base64", "encoding_format": "base64"}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding, equals: AAAAPwAAgD4= }
+        - { pointer: /usage/total_tokens, equals: 3 }
+  - source-query: { provider: json /v1/embeddings /encoding_format last }
+    expect: { rows: [['["base64"]']] }
+
+  # A rate limit, to a client of each runtime.
+  - source-exec:
+      provider:
+        - &limited |
+          path: /v1/embeddings
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-429 Rate limit reached.","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "central", "input": "limited at the central runtime"}'
+    on: upstream
+    expect: { status: 429, body-contains: marker-429 }
+  - source-exec: { provider: [*limited] }
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "app", "input": "limited"}'
+    expect: { status: 429, body-contains: marker-429, body-lacks: deserialize }
+
+  # The model waits out a rate limit in a query.
+  - source-exec: { provider: [*limited] }
+  - query: SELECT array_element(embed('a limited query', 'app'), 1) AS e0
+    expect: { rows: [['0.5']] }
+
+  # A text over the model's context length, as OpenAI refuses it.
+  - source-exec:
+      provider:
+        - reset
+        - |
+          path: /v1/embeddings
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-400 maximum context length is 8192 tokens","type":"invalid_request_error","param":null,"code":null}}'
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "central", "input": "too long at the central runtime"}'
+    on: upstream
+    expect: { status: 400, body-contains: marker-400 }
+  - http:
+      method: POST
+      path: /v1/embeddings
+      headers: { content-type: application/json }
+      body: '{"model": "app", "input": "too long"}'
+    expect: { status: 400, body-contains: marker-400 }
+  # Refused once and answered after that, so a model that asks again gets a vector and no error.
+  # The text comes from a column, because the planner can evaluate a constant call twice.
+  - source-exec:
+      provider:
+        - reset
+        - *answer
+        - |
+          path: /v1/embeddings
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-400 maximum context length is 8192 tokens","type":"invalid_request_error","param":null,"code":null}}'
+  - query: SELECT embed(body, 'app') FROM (VALUES ('a text the provider refuses')) AS t(body)
+    expect-error: marker-400

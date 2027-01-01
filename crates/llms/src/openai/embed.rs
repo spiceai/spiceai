@@ -86,8 +86,9 @@ impl<C: Config + Clone> OpenaiEmbed<C> {
     /// Classify an invalid input before `async-openai` discards the HTTP status.
     #[must_use]
     pub fn new(mut inner: Openai<C>, rate_controller: Option<Arc<RateController>>) -> Self {
-        inner.client =
-            crate::error_body::client(inner.client.config().clone(), read_embedding_error);
+        inner.client = crate::error_body::client(inner.client.config().clone(), |status, body| {
+            read_embedding_error(status, body).or_else(|| read_text_refusal(status, body))
+        });
         Self {
             inner,
             chunk_sizer: None,
@@ -155,6 +156,8 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
             .map_err(|err| {
                 if is_throttling_error(&err) {
                     EmbedError::RateLimited { source: err.into() }
+                } else if is_input_error(&err) {
+                    EmbedError::FailedToPrepareInput { source: err.into() }
                 } else {
                     EmbedError::FailedToCreateEmbedding { source: err.into() }
                 }
@@ -348,6 +351,32 @@ fn read_embedding_error(status: StatusCode, body: &[u8]) -> Option<ApiError> {
         .code
         .get_or_insert_with(|| status.as_str().to_string());
     Some(error)
+}
+
+/// Reads a refusal whose body is not JSON. A Spice runtime answers `/v1/embeddings` with the
+/// message alone, as `text/plain`, so only the HTTP status says what kind it is.
+fn read_text_refusal(status: StatusCode, body: &[u8]) -> Option<ApiError> {
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::TOO_MANY_REQUESTS
+    ) || serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
+    {
+        return None;
+    }
+    let mut error = crate::error_body::read_refusal(status, body)?;
+    error
+        .code
+        .get_or_insert_with(|| status.as_str().to_string());
+    Some(error)
+}
+
+/// Whether the endpoint refused the input itself, by an HTTP status that
+/// [`read_embedding_error`] or [`read_text_refusal`] kept in `code`. An invalid request with
+/// another code can be the model's configuration, as `model_not_found` is.
+fn is_input_error(err: &OpenAIError) -> bool {
+    matches!(err, OpenAIError::ApiError(error)
+        if ApiErrorKind::of(error) == Some(ApiErrorKind::InvalidRequest)
+            && matches!(error.code.as_deref(), Some("400" | "413" | "422")))
 }
 
 fn is_retriable_error(err: &OpenAIError) -> bool {

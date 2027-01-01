@@ -218,10 +218,24 @@ async fn an_openai_error_is_unchanged() {
     }
 }
 
+fn embedding_model(server: &MockServer) -> impl Embed + use<> {
+    let client = new_openai_client(
+        "text-embedding-3-small".to_string(),
+        Some(&server.uri()),
+        Some("key"),
+        None,
+        None,
+        None,
+    )
+    .expect("OpenAI client");
+    OpenaiEmbed::new(client, None)
+}
+
 /// The embedding of one text by an endpoint that answers its first request with `status` and
 /// `body`, and any later one with a vector. The endpoint must receive `requests` requests.
 async fn embed_after(status: u16, body: &str, requests: u64) -> Result<Vec<Vec<f32>>, String> {
     let server = MockServer::start().await;
+    let model = embedding_model(&server);
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(status).set_body_string(body))
         .up_to_n_times(1)
@@ -239,17 +253,7 @@ async fn embed_after(status: u16, body: &str, requests: u64) -> Result<Vec<Vec<f
         .expect(requests - 1)
         .mount(&server)
         .await;
-    let client = new_openai_client(
-        "text-embedding-3-small".to_string(),
-        Some(&server.uri()),
-        Some("key"),
-        None,
-        None,
-        None,
-    )
-    .expect("OpenAI client");
-
-    OpenaiEmbed::new(client, None)
+    model
         .embed(EmbeddingInput::String("hi".to_string()))
         .await
         .map(|vectors| vectors.to_vec())
@@ -273,6 +277,12 @@ async fn an_embedding_does_not_retry_an_invalid_request() {
         ),
         (413, "<html>Request Entity Too Large</html>", "Too Large"),
         (422, "", "HTTP 422"),
+        // How a Spice runtime refuses it.
+        (
+            400,
+            "Failed to prepare input for embedding: too long",
+            "embedding: too long",
+        ),
     ] {
         let error = embed_after(status, body, 1)
             .await
@@ -303,6 +313,7 @@ async fn an_embedding_retries_a_refusal_that_can_clear() {
             r#"{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}"#,
         ),
         (400, r#"{"error":{"message":"bad key"}}"#),
+        (401, "Unauthorized"),
         (403, "Forbidden"),
         (404, "<html>404 Not Found</html>"),
         (408, "timed out"),
@@ -310,6 +321,7 @@ async fn an_embedding_retries_a_refusal_that_can_clear() {
             500,
             r#"{"error":{"message":"oops","type":"server_error","code":null}}"#,
         ),
+        (429, "Embedding rate limit exceeded. slow down."),
         (503, "loading"),
     ] {
         assert_eq!(
@@ -317,5 +329,61 @@ async fn an_embedding_retries_a_refusal_that_can_clear() {
             Ok(vec![vec![0.5_f32, 0.25]]),
             "{status} {body}"
         );
+    }
+}
+
+/// `/v1/embeddings` answers a client with HTTP 400 for `FailedToPrepareInput`, 429 for
+/// `RateLimited` and 500 for the rest, so the kind of error is what the client can act on.
+#[tokio::test]
+async fn a_client_request_keeps_the_kind_of_its_refusal() {
+    use llms::embeddings::Error;
+    let wrapped = |r#type: &str, code: Option<&str>| {
+        json!({ "error": { "message": "refused", "type": r#type, "param": null, "code": code } })
+            .to_string()
+    };
+    for (status, body, kind) in [
+        (400, wrapped("invalid_request_error", None), "input"),
+        (400, "refused".to_string(), "input"),
+        (413, "refused".to_string(), "input"),
+        (
+            429,
+            wrapped("requests", Some("rate_limit_exceeded")),
+            "rate limit",
+        ),
+        (429, "refused".to_string(), "rate limit"),
+        (
+            429,
+            wrapped("insufficient_quota", Some("insufficient_quota")),
+            "other",
+        ),
+        (401, "refused".to_string(), "other"),
+        // The model's configuration, not the client's input.
+        (
+            404,
+            wrapped("invalid_request_error", Some("model_not_found")),
+            "other",
+        ),
+        (404, "refused".to_string(), "other"),
+        (500, "refused".to_string(), "other"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let request = serde_json::from_value(json!({ "model": "m", "input": "hi" }))
+            .expect("an embedding request");
+        let error = embedding_model(&server)
+            .embed_request(request)
+            .await
+            .expect_err("a refusal");
+        let actual = match &error {
+            Error::FailedToPrepareInput { .. } => "input",
+            Error::RateLimited { .. } => "rate limit",
+            _ => "other",
+        };
+        assert_eq!(actual, kind, "{status} {body}: {error}");
+        assert!(error.to_string().contains("refused"), "{status}: {error}");
     }
 }
