@@ -230,23 +230,6 @@ impl TableProvider for SqlServerTableProvider {
     }
 }
 
-pub fn project_schema(
-    schema: &SchemaRef,
-    projection: Option<&[usize]>,
-) -> datafusion::error::Result<SchemaRef> {
-    let schema = match projection {
-        Some(columns) => {
-            if columns.is_empty() {
-                Arc::clone(schema)
-            } else {
-                Arc::new(schema.project(columns)?)
-            }
-        }
-        None => Arc::clone(schema),
-    };
-    Ok(schema)
-}
-
 /// How far SQL Server can be trusted to evaluate `filter` as `DataFusion` does.
 ///
 /// SQL Server compares text by the column's collation (the default ignores case and trailing

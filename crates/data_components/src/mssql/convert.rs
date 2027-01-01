@@ -54,7 +54,8 @@ pub(crate) fn rows_to_arrow(rows: &[Row], schema: &SchemaRef) -> super::Result<R
     let mut mssql_types: Vec<ColumnType> = Vec::new();
     let mut column_names: Vec<String> = Vec::new();
 
-    if !rows.is_empty() {
+    // With no field to fill, the rows hold a constant and only their number matters.
+    if !rows.is_empty() && !schema.fields().is_empty() {
         let row = &rows[0];
         for column in row.columns() {
             let column_name = column.name();

@@ -19,7 +19,7 @@ use std::{fmt, sync::Arc};
 use crate::mssql::{ConnectionPoolSnafu, QuerySnafu, convert::rows_to_arrow};
 use arrow::datatypes::SchemaRef;
 use datafusion::{
-    common::TableReference,
+    common::{TableReference, project_schema},
     error::{DataFusionError, Result as DataFusionResult},
     execution::TaskContext,
     logical_expr::Expr,
@@ -56,23 +56,6 @@ pub struct SqlServerExecPlan {
     properties: Arc<PlanProperties>,
 }
 
-pub fn project_schema_safe(
-    schema: &SchemaRef,
-    projection: Option<&[usize]>,
-) -> DataFusionResult<SchemaRef> {
-    let schema = match projection {
-        Some(columns) => {
-            if columns.is_empty() {
-                Arc::clone(schema)
-            } else {
-                Arc::new(schema.project(columns)?)
-            }
-        }
-        None => Arc::clone(schema),
-    };
-    Ok(schema)
-}
-
 impl SqlServerExecPlan {
     pub fn new(
         projections: Option<&[usize]>,
@@ -82,7 +65,7 @@ impl SqlServerExecPlan {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Self> {
-        let projected_schema = project_schema_safe(schema, projections)?;
+        let projected_schema = project_schema(schema, projections)?;
 
         Ok(Self {
             projected_schema: Arc::clone(&projected_schema),
@@ -101,13 +84,17 @@ impl SqlServerExecPlan {
     }
 
     pub fn sql(&self) -> DataFusionResult<String> {
-        let columns = self
-            .projected_schema
-            .fields()
-            .iter()
-            .map(|f| quote_identifier(f.name()))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let columns = if self.projected_schema.fields().is_empty() {
+            // Only the number of rows is needed.
+            "1".to_string()
+        } else {
+            self.projected_schema
+                .fields()
+                .iter()
+                .map(|f| quote_identifier(f.name()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
 
         let top_expr = match self.limit {
             Some(limit) => format!("TOP {limit} "),

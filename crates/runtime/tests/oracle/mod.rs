@@ -394,6 +394,7 @@ async fn oracle_test_direct_connection() -> Result<(), anyhow::Error> {
             failures.extend(region_time_failures(&rt).await);
             failures.extend(filter_failures(&rt).await);
             failures.extend(schema_failures(&rt).await);
+            failures.extend(no_column_failures(&rt).await);
             failures.extend(slow_query_failure(&rt).await);
             failures.extend(cancelled_query_failure(&rt).await);
 
@@ -578,6 +579,29 @@ async fn schema_failures(rt: &Runtime) -> Vec<String> {
                 &["unsupported_types 2", "wide 1000"],
             ),
             ("select * from unsupported_types", &["1 kept"]),
+        ],
+    )
+    .await
+}
+
+/// A query that needs no column of a table still counts its rows, and that table's columns do not
+/// take the place of another's.
+async fn no_column_failures(rt: &Runtime) -> Vec<String> {
+    failures_of(
+        rt,
+        &[
+            (
+                r#"select f."ID" + 0 as id, f."N" as n from lower_case_table l cross join filters f where f."N" = 2"#,
+                &["2 2", "2 2", "2 2"],
+            ),
+            (
+                r#"select l."ID" + 0 as id, l."kind" as kind from lower_case_table l cross join (select 1 from filters limit 2) f where l."kind" = 'b'"#,
+                &["11 b", "11 b"],
+            ),
+            (
+                "select 'x' as x, 'y' as y from lower_case_table",
+                &["x y", "x y", "x y"],
+            ),
         ],
     )
     .await
