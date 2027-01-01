@@ -10,17 +10,12 @@ description: >
   `vector_search` over `vdocs`, the same file with embeddings only (so
   `/v1/search` over `docs` stays a text search): after its refresh, the cached
   query returns doc 5's refreshed body as a MISS. A call after `LATERAL`, which
-  runs once for each input row, is cached and evicted as the others are. A
-  refresh evicts only the results that search the refreshed dataset: `vdocs`
-  is refreshed first and alone, and the results that search `docs` stay HITs
-  until `docs` is refreshed, which in turn leaves the ones that search `vdocs`.
-  The table is found when a named argument is written before it, and inside a
-  `LATERAL rrf` whose option reads the input row (the one `rrf` that is cached).
-  A `LATERAL rrf` of a search of `docs` and a search of `vdocs` reads both: the
-  refresh of each evicts it. A `LATERAL` search whose query a function computes
-  is not cached, asked directly or through a view that holds it; a view that
-  holds a `LATERAL` search of a named table is cached and evicted as the search
-  is.
+  runs once for each input row, is never cached, asked directly or through a
+  view that holds it: it reports no cache status and returns the rows of the
+  moment, before and after each refresh. A refresh evicts only the results
+  that search the refreshed dataset: `vdocs` is refreshed first and alone, and
+  the results that search `docs` stay HITs until `docs` is refreshed, which in
+  turn leaves the ones that search `vdocs`.
 
 sources:
   lake: { kind: files }
@@ -97,38 +92,37 @@ steps:
   - http: { method: POST, path: /v1/sql, body: "SELECT body FROM vector_search(vdocs, 'zulu') WHERE id = 5" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"echo report number 5"}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
-  # A search whose query a function computes from the input row is not cached,
-  # asked directly or through a view. A view over a search of a named table is.
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
+  # A search after LATERAL is not cached, asked directly or through a view.
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('ZULU')) AS q(term) CROSS JOIN LATERAL text_search(docs, lower(q.term)) AS t ORDER BY t.id" }
     expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM shouted_hits ORDER BY id" }
     expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   # A named argument written before the table, and a fusion of two searches whose
-  # option reads the input row, which is cached where a plain `rrf` is not.
+  # option reads the input row: not cached either.
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(limit => 3, docs, q.term) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(limit => 3, docs, q.term) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (5)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), text_search(docs, 'zulu unique'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (5)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), text_search(docs, 'zulu unique'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   # A fusion of a search of `docs` and a search of `vdocs` reads both datasets.
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (8)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), vector_search(vdocs, 'zulu'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (8)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), vector_search(vdocs, 'zulu'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.body FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL vector_search(vdocs, q.term) AS t WHERE t.id = 5" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"body":"echo report number 5"}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"body":"echo report number 5"}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.body FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL vector_search(vdocs, q.term) AS t WHERE t.id = 5" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"echo report number 5"}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"body":"echo report number 5"}]' }
 
   - source-exec:
       lake: |
@@ -153,24 +147,24 @@ steps:
   - http: { method: POST, path: /v1/sql, body: "SELECT body FROM vector_search(vdocs, 'zulu') WHERE id = 5" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"zulu unique token after refresh"}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.body FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL vector_search(vdocs, q.term) AS t WHERE t.id = 5" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"body":"zulu unique token after refresh"}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"body":"zulu unique token after refresh"}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.body FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL vector_search(vdocs, q.term) AS t WHERE t.id = 5" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"zulu unique token after refresh"}]' }
-  # The fusion read `vdocs` through its second search, so this refresh evicts it.
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"body":"zulu unique token after refresh"}]' }
+  # The fusion reads `vdocs` through its second search: the rows of the moment.
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (8)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), vector_search(vdocs, 'zulu'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (8)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), vector_search(vdocs, 'zulu'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM text_search(docs, 'zulu') ORDER BY id" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(limit => 3, docs, q.term) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (5)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), text_search(docs, 'zulu unique'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
 
   # Then `docs`: the results that search it are evicted, and the ones that
   # search `vdocs` stay.
@@ -190,9 +184,9 @@ steps:
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM shouted_hits ORDER BY id" }
     expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":5}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"id":5}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('ZULU')) AS q(term) CROSS JOIN LATERAL text_search(docs, lower(q.term)) AS t ORDER BY t.id" }
     expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   # A refresh leaves SQL that only scans the dataset to its `item_ttl`.
@@ -201,17 +195,17 @@ steps:
   - http: { method: POST, path: /v1/sql, body: "SELECT id FROM rrf(text_search(docs, 'zulu'), text_search(docs, 'zulu unique')) ORDER BY id" }
     expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(docs, q.term) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":5}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL text_search(limit => 3, docs, q.term) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":5}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (5)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), text_search(docs, 'zulu unique'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":5}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT body FROM vector_search(vdocs, 'zulu') WHERE id = 5" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"zulu unique token after refresh"}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.body FROM (VALUES ('zulu')) AS q(term) CROSS JOIN LATERAL vector_search(vdocs, q.term) AS t WHERE t.id = 5" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"body":"zulu unique token after refresh"}]' }
-  # And it read `docs` through its first search, so that refresh evicts it too.
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"body":"zulu unique token after refresh"}]' }
+  # And it reads `docs` through its first search: the rows of the moment.
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (8)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), vector_search(vdocs, 'zulu'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (8)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), vector_search(vdocs, 'zulu'), limit => q.n) AS t ORDER BY t.id" }
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8}]' }
