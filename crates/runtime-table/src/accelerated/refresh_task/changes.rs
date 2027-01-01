@@ -91,7 +91,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use telemetry::timing::MultiTimeMeasurement;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
 #[cfg(test)]
 type PendingApplyFinalize = Publication;
@@ -524,7 +524,7 @@ struct ApplyContext<'a> {
     metric_labels: &'a DatasetMetricLabels,
     caching: Option<&'a Weak<Caching>>,
     refresh_completion: Option<&'a RefreshCompletion>,
-    initial_load_completed: &'a Arc<AtomicBool>,
+    initial_load_completed: &'a Arc<watch::Sender<bool>>,
     #[cfg(test)]
     write_ctx: &'a SessionContext,
     #[cfg(test)]
@@ -1148,7 +1148,7 @@ impl RefreshTask {
         changes_stream: ChangesStream,
         caching: Option<Weak<Caching>>,
         refresh_completion: Option<RefreshCompletion>,
-        initial_load_completed: Arc<AtomicBool>,
+        initial_load_completed: Arc<watch::Sender<bool>>,
     ) -> crate::accelerated::Result<()> {
         self.start_changes_stream_with_config(
             dataset_cdc_config(self.cdc_param_overrides.as_deref()),
@@ -1170,7 +1170,7 @@ impl RefreshTask {
         changes_stream: ChangesStream,
         caching: Option<Weak<Caching>>,
         refresh_completion: Option<RefreshCompletion>,
-        initial_load_completed: Arc<AtomicBool>,
+        initial_load_completed: Arc<watch::Sender<bool>>,
     ) -> crate::accelerated::Result<()> {
         self.consume_changes(
             cdc_cfg,
@@ -1193,13 +1193,11 @@ impl RefreshTask {
     /// before it caught up. Later signals leave the views alone: they come with
     /// every heartbeat, and a ready dataset may lag its source.
     async fn signal_dataset_ready(&self, context: &ApplyContext<'_>) {
-        if !context.initial_load_completed.load(Ordering::Relaxed) {
+        if !*context.initial_load_completed.borrow() {
             crate::accelerated::write::dual_write::cayenne_retire_scan_views(&self.accelerator)
                 .await;
         }
-        context
-            .initial_load_completed
-            .store(true, Ordering::Relaxed);
+        context.initial_load_completed.send_replace(true);
         if let Some(refresh_completion) = context.refresh_completion {
             // A CDC apply answers no trigger, so it is recorded without a
             // request id: it releases every waiter taken before it and none
@@ -5022,7 +5020,7 @@ mod tests {
             stream,
             None,
             None,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(watch::Sender::new(false)),
         )
         .await
     }
@@ -5198,7 +5196,7 @@ mod tests {
         task: &RefreshTask,
         stream: ChangesStream,
         refresh_completion: Option<RefreshCompletion>,
-        initial_load_completed: Arc<AtomicBool>,
+        initial_load_completed: Arc<watch::Sender<bool>>,
     ) -> crate::accelerated::Result<()> {
         let refresh = Arc::new(RwLock::new(crate::accelerated::refresh::Refresh::default()));
         task.start_changes_stream(
@@ -5315,7 +5313,7 @@ mod tests {
         let stream =
             make_changes_stream(vec![Ok(make_tracked_envelope(1, Arc::clone(&log), false))]);
 
-        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+        run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false)))
             .await
             .expect("start_changes_stream should succeed");
 
@@ -5343,7 +5341,7 @@ mod tests {
             Ok(make_tracked_envelope(4, Arc::clone(&log), false)),
         ]);
 
-        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+        run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false)))
             .await
             .expect("start_changes_stream should succeed");
 
@@ -5659,7 +5657,7 @@ mod tests {
         };
 
         let stream = make_changes_stream(vec![Ok(mk(1)), Ok(mk(2)), Ok(mk(3))]);
-        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+        run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false)))
             .await
             .expect("start_changes_stream should succeed");
 
@@ -5704,7 +5702,7 @@ mod tests {
             Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
         ]);
 
-        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+        run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false)))
             .await
             .expect("start_changes_stream should not propagate stream errors");
 
@@ -5727,7 +5725,7 @@ mod tests {
             Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
         ]);
 
-        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+        run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false)))
             .await
             .expect("the consumer stops without failing the refresh task");
 
@@ -5783,7 +5781,7 @@ mod tests {
             Ok(make_tracked_envelope(2, Arc::clone(&log), true)),
         ]);
 
-        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+        run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false)))
             .await
             .expect("the consumer stops without failing the refresh task");
 
@@ -5827,7 +5825,7 @@ mod tests {
             Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
         ]);
 
-        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+        run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false)))
             .await
             .expect("start_changes_stream should not propagate stream errors");
 
@@ -5894,7 +5892,7 @@ mod tests {
         let log = CommitLog::new();
         let dataset_name = TableReference::bare("test");
         let metric_labels = DatasetMetricLabels::new(&dataset_name);
-        let initial_load_completed = Arc::new(AtomicBool::new(false));
+        let initial_load_completed = Arc::new(watch::Sender::new(false));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -5948,7 +5946,7 @@ mod tests {
             "write failure should mark dataset refresh status as error"
         );
         assert!(
-            !initial_load_completed.load(Ordering::Relaxed),
+            !*initial_load_completed.borrow(),
             "failed writes must not mark initial load complete"
         );
     }
@@ -6162,7 +6160,7 @@ mod tests {
             make_mem_table() as Arc<dyn TableProvider>,
         );
         let log = CommitLog::new();
-        let initial_load_completed = Arc::new(AtomicBool::new(false));
+        let initial_load_completed = Arc::new(watch::Sender::new(false));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -6227,7 +6225,7 @@ mod tests {
             make_mem_table() as Arc<dyn TableProvider>,
         );
         let log = CommitLog::new();
-        let initial_load_completed = Arc::new(AtomicBool::new(false));
+        let initial_load_completed = Arc::new(watch::Sender::new(false));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -6493,7 +6491,7 @@ mod tests {
         }
 
         let log = CommitLog::new();
-        let initial_load_completed = Arc::new(AtomicBool::new(false));
+        let initial_load_completed = Arc::new(watch::Sender::new(false));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -6739,7 +6737,7 @@ mod tests {
 
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false))),
+            run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false))),
         )
         .await
         .expect("must not hang on empty stream");
@@ -6812,7 +6810,7 @@ mod tests {
         let task = make_refresh_task_named("ready_after_backlog", Arc::new(cayenne));
 
         let log = CommitLog::new();
-        let initial_load = Arc::new(AtomicBool::new(false));
+        let initial_load = Arc::new(watch::Sender::new(false));
         let apply = async |id: i32, ready: bool| {
             let change = make_tracked_envelope(id, Arc::clone(&log), ready);
             let stream = make_changes_stream(vec![Ok(change)]);
@@ -6840,7 +6838,7 @@ mod tests {
     async fn test_start_changes_stream_signals_dataset_ready() {
         let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
         let log = CommitLog::new();
-        let initial_load = Arc::new(AtomicBool::new(false));
+        let initial_load = Arc::new(watch::Sender::new(false));
         let refresh_completion = RefreshCompletion::new();
 
         // Take the waiter before the stream runs, and await it only after the
@@ -6863,7 +6861,7 @@ mod tests {
         .expect("start_changes_stream should succeed");
 
         assert!(
-            initial_load.load(Ordering::Relaxed),
+            *initial_load.borrow(),
             "initial_load_completed must flip to true once a ready envelope is processed"
         );
         tokio::time::timeout(Duration::from_secs(5), waiter.wait())
@@ -6929,7 +6927,7 @@ mod tests {
 
         let dataset_name = TableReference::bare(dataset);
         let metric_labels = DatasetMetricLabels::new(&dataset_name);
-        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let initial_load_completed = Arc::new(watch::Sender::new(true));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -7020,7 +7018,7 @@ mod tests {
             let lost =
                 cdc::build_history_unavailable_envelope(&schema).expect("rebuild signal builds");
             let next = make_tracked_envelope(1, Arc::clone(&log), true);
-            let loaded = Arc::new(AtomicBool::new(false));
+            let loaded = Arc::new(watch::Sender::new(false));
             run_changes_stream(
                 &task,
                 make_changes_stream(vec![Ok(lost), Ok(next)]),
@@ -7030,7 +7028,7 @@ mod tests {
             .await
             .expect("the consumer stops without failing the refresh task");
             assert_eq!(log.ids().await, Vec::<i32>::new(), "shutdown: {shutdown}");
-            assert!(!loaded.load(AtomicOrdering::SeqCst), "shutdown: {shutdown}");
+            assert!(!*loaded.borrow(), "shutdown: {shutdown}");
         }
     }
 
@@ -7072,7 +7070,7 @@ mod tests {
 
         let dataset_name = TableReference::bare(dataset);
         let metric_labels = DatasetMetricLabels::new(&dataset_name);
-        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let initial_load_completed = Arc::new(watch::Sender::new(true));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -7171,7 +7169,7 @@ mod tests {
 
         let dataset_name = TableReference::bare(dataset);
         let metric_labels = DatasetMetricLabels::new(&dataset_name);
-        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let initial_load_completed = Arc::new(watch::Sender::new(true));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -7314,7 +7312,7 @@ mod tests {
 
         let dataset_name = TableReference::bare(dataset);
         let metric_labels = DatasetMetricLabels::new(&dataset_name);
-        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let initial_load_completed = Arc::new(watch::Sender::new(true));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -7415,7 +7413,7 @@ mod tests {
             Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
         ]);
 
-        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+        run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false)))
             .await
             .expect("the consumer stops without failing the refresh task");
 
@@ -7540,7 +7538,7 @@ mod tests {
         );
         let dataset_name = TableReference::bare(dataset);
         let metric_labels = DatasetMetricLabels::new(&dataset_name);
-        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let initial_load_completed = Arc::new(watch::Sender::new(true));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -7657,7 +7655,7 @@ mod tests {
 
         let dataset_name = TableReference::bare(dataset);
         let metric_labels = DatasetMetricLabels::new(&dataset_name);
-        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let initial_load_completed = Arc::new(watch::Sender::new(true));
         let mut pending_finalize = None;
         let mut pending_commit = None;
         let write_ctx = SessionContext::new();
@@ -7798,7 +7796,7 @@ mod tests {
             insert_execution_calls: Arc::clone(&insert_execution_calls),
         });
         let task = make_refresh_task(provider as Arc<dyn TableProvider>);
-        let initial_load = Arc::new(AtomicBool::new(false));
+        let initial_load = Arc::new(watch::Sender::new(false));
         let refresh_completion = RefreshCompletion::new();
 
         let stream = make_changes_stream(vec![
@@ -7816,7 +7814,7 @@ mod tests {
         .expect("heartbeat-only stream should succeed");
 
         assert!(
-            initial_load.load(Ordering::Relaxed),
+            *initial_load.borrow(),
             "a ready heartbeat must still flip initial_load_completed"
         );
         assert_eq!(
@@ -7838,7 +7836,7 @@ mod tests {
     async fn test_heartbeats_interleaved_with_data_preserve_apply_and_commit_order() {
         let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
         let log = CommitLog::new();
-        let initial_load = Arc::new(AtomicBool::new(false));
+        let initial_load = Arc::new(watch::Sender::new(false));
         let refresh_completion = RefreshCompletion::new();
 
         let stream = make_changes_stream(vec![
@@ -7863,7 +7861,7 @@ mod tests {
             "real committers must commit exactly once, in stream order, with heartbeats stripped"
         );
         assert!(
-            initial_load.load(Ordering::Relaxed),
+            *initial_load.borrow(),
             "the ready flag carried by a heartbeat must be honored"
         );
     }
@@ -8005,7 +8003,7 @@ mod tests {
                     stream,
                     caching,
                     None,
-                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(watch::Sender::new(false)),
                 )
                 .await
             })
@@ -8236,7 +8234,7 @@ mod tests {
                     stream,
                     caching,
                     None,
-                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(watch::Sender::new(false)),
                 )
                 .await
             })
@@ -8351,7 +8349,7 @@ mod tests {
         let stream: ChangesStream = counting.boxed();
 
         let task_handle = tokio::spawn(async move {
-            run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false))).await
+            run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false))).await
         });
 
         // Wait until the first write has started — that means the apply task
@@ -8470,7 +8468,7 @@ mod tests {
         let stream: ChangesStream = drop_signaling.boxed();
 
         let join = tokio::spawn(async move {
-            run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false))).await
+            run_changes_stream(&task, stream, None, Arc::new(watch::Sender::new(false))).await
         });
 
         // Wait for the first envelope to commit so we know the apply loop is
@@ -9133,7 +9131,7 @@ mod tests {
                     tokio_stream::wrappers::ReceiverStream::new(source).boxed(),
                     None,
                     Some(completion),
-                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(watch::Sender::new(true)),
                 )
                 .await
             });
@@ -9205,7 +9203,7 @@ mod tests {
                     tokio_stream::wrappers::ReceiverStream::new(source).boxed(),
                     None,
                     Some(completion),
-                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(watch::Sender::new(true)),
                 )
                 .await
             }

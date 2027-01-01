@@ -109,7 +109,7 @@ use std::{sync::Arc, time::SystemTime};
 use telemetry::timing::MultiTimeMeasurement;
 use tokio::{
     runtime::Handle,
-    sync::{Mutex, RwLock, Semaphore, oneshot},
+    sync::{Mutex, RwLock, Semaphore, oneshot, watch},
     time::Instant,
 };
 use tracing::{Instrument, Span};
@@ -350,7 +350,7 @@ pub struct RefreshTaskBuilder {
     /// initial data load has completed. Set to `true` just before the status
     /// transitions to `Ready` so there is no window where the runtime reports
     /// ready but scans still see `initial_load_completed == false`.
-    initial_load_completed: Option<Arc<AtomicBool>>,
+    initial_load_completed: Option<Arc<watch::Sender<bool>>>,
     /// Whether the acceleration uses S3 Express One Zone storage.
     is_s3_express_acceleration: bool,
     /// The acceleration engine's own type rewrites, forwarded to the sink so an
@@ -536,7 +536,7 @@ impl RefreshTaskBuilder {
     #[must_use]
     pub fn with_initial_load_completed(
         mut self,
-        initial_load_completed: Arc<AtomicBool>,
+        initial_load_completed: Arc<watch::Sender<bool>>,
     ) -> RefreshTaskBuilder {
         self.initial_load_completed = Some(initial_load_completed);
         self
@@ -793,7 +793,7 @@ pub struct RefreshTask {
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag set to `true` just before status transitions to `Ready`.
-    initial_load_completed: Option<Arc<AtomicBool>>,
+    initial_load_completed: Option<Arc<watch::Sender<bool>>>,
     /// Whether the acceleration uses S3 Express One Zone storage.
     is_s3_express_acceleration: bool,
     /// The acceleration engine's own creation-time type rewrites. The CDC
@@ -3961,7 +3961,7 @@ impl RefreshTask {
         // This closes the race window where `is_ready()` returns true but
         // `AcceleratedTable::scan` still sees `initial_load_completed == false`.
         if is_ready && let Some(flag) = &self.initial_load_completed {
-            flag.store(true, std::sync::atomic::Ordering::Release);
+            flag.send_replace(true);
         }
 
         // runtime status update

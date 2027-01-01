@@ -87,6 +87,11 @@ pub use utils::{
 /// - `datafusion_dml::DmlExtensionNode` → `"DmlExtension"`
 pub const WRITE_CAPABLE_EXTENSION_NAMES: &[&str] = &["DdlExtension", "DmlExtension"];
 
+/// Table functions whose rows depend on their arguments alone. Their `LATERAL` calls read no
+/// table that the plan does not show, so their results can be cached.
+pub const TABLE_FUNCTIONS_OF_ARGUMENTS_ONLY: &[&str] =
+    &["flatten_json", "flatten_json_properties", "json_tree"];
+
 use crate::result::embeddings::CachedEmbeddingResult;
 
 #[derive(Debug, Snafu)]
@@ -1954,9 +1959,10 @@ impl QueryResultsCacheProvider {
     /// either: that is how a table function whose rows can change between
     /// executions is planned (remote and search table functions, and SQL and
     /// WASM table functions not declared `immutable`). A bound LATERAL table
-    /// function also cannot be cached: its data dependency is hidden in the
-    /// binding rather than a table scan. Such queries report no results-cache
-    /// status.
+    /// function also cannot be cached, unless it is one of
+    /// [`TABLE_FUNCTIONS_OF_ARGUMENTS_ONLY`]: its data dependency is hidden in
+    /// the binding rather than a table scan. Such queries report no
+    /// results-cache status.
     #[must_use]
     pub fn cache_is_enabled_for_plan(&self, plan: &LogicalPlan) -> bool {
         use datafusion::common::tree_node::TreeNodeRecursion;
@@ -1981,8 +1987,10 @@ impl QueryResultsCacheProvider {
 
     /// Checks one plan node, not its inputs or subqueries.
     fn plan_node_is_cacheable(&self, node: &LogicalPlan) -> bool {
-        if datafusion::logical_expr::table_function::TableFunctionApply::from_plan(node).is_some() {
-            return false;
+        if let Some(call) =
+            datafusion::logical_expr::table_function::TableFunctionApply::from_plan(node)
+        {
+            return TABLE_FUNCTIONS_OF_ARGUMENTS_ONLY.contains(&call.function_name.as_str());
         }
         match node {
             LogicalPlan::TableScan(source, ..) => {
@@ -3952,6 +3960,60 @@ mod tests {
         }
     }
 
+    /// A `LATERAL` call hides the tables its function reads, so a function that reads one,
+    /// or is not known, keeps a plan out of the cache.
+    #[test]
+    fn only_lateral_functions_of_their_arguments_are_cached() {
+        use datafusion::arrow::datatypes::{Schema, SchemaRef};
+        use datafusion::logical_expr::LogicalPlanBuilder;
+        use datafusion::logical_expr::table_function::{
+            BoundTableFunction, TableFunctionApply, TableFunctionSource,
+        };
+
+        #[derive(Debug)]
+        struct Bound;
+        impl TableFunctionSource for Bound {
+            fn schema(&self) -> SchemaRef {
+                Arc::new(Schema::empty())
+            }
+        }
+
+        let cache_provider =
+            QueryResultsCacheProvider::try_new(&SQLResultsCacheConfig::default(), Box::new([]))
+                .expect("valid cache provider");
+        for (function, cacheable) in [
+            ("flatten_json", true),
+            ("flatten_json_properties", true),
+            ("json_tree", true),
+            ("text_search", false),
+            ("vector_search", false),
+            ("user_function", false),
+        ] {
+            let input = Arc::new(LogicalPlanBuilder::empty(true).build().expect("plan"));
+            let schema = Arc::clone(input.schema());
+            let plan = TableFunctionApply {
+                function_name: function.to_string(),
+                call_arguments: Vec::new(),
+                input,
+                function: BoundTableFunction {
+                    source: Arc::new(Bound),
+                    arguments: Vec::new(),
+                    is_volatile: false,
+                },
+                preserve_unmatched: false,
+                predicate: None,
+                projection: Vec::new(),
+                schema,
+            }
+            .into_plan();
+            assert_eq!(
+                cache_provider.cache_is_enabled_for_plan(&plan),
+                cacheable,
+                "{function}"
+            );
+        }
+    }
+
     /// What a table function bound to the rows of a `LATERAL` input returns.
     #[derive(Debug)]
     struct BoundRows(arrow::datatypes::SchemaRef);
@@ -3962,9 +4024,9 @@ mod tests {
         }
     }
 
-    /// `input` with the table function `function` bound to each of its rows, as
-    /// `FROM input CROSS JOIN LATERAL function(arguments)` is planned.
-    fn lateral_call(
+    /// `input` under a `LIMIT`, with the table function `function` bound to each of its
+    /// rows, as `FROM input CROSS JOIN LATERAL function(arguments) LIMIT 1` is planned.
+    fn lateral_call_under_a_limit(
         function: &str,
         arguments: Vec<datafusion::logical_expr::Expr>,
         input: LogicalPlan,
@@ -3973,7 +4035,7 @@ mod tests {
         use datafusion::logical_expr::table_function::{BoundTableFunction, TableFunctionApply};
 
         let rows = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
-        TableFunctionApply {
+        let call = TableFunctionApply {
             function_name: function.to_string(),
             call_arguments: arguments,
             schema: Arc::clone(input.schema()),
@@ -3987,15 +4049,20 @@ mod tests {
             predicate: None,
             projection: Vec::new(),
         }
-        .into_plan()
+        .into_plan();
+        datafusion::logical_expr::LogicalPlanBuilder::from(call)
+            .limit(0, Some(1))
+            .expect("limit")
+            .build()
+            .expect("plan")
     }
 
-    /// A table function bound to the rows of a `LATERAL` input reads what no scan
-    /// of the plan names, so its plan is not cached, wherever the call is in the
-    /// plan and whatever the function: a search call that names the table it
-    /// searches is refused as any other call is.
+    /// The rule for a `LATERAL` call holds wherever the call is in the plan, not only at
+    /// its root: under a `LIMIT` over a cached input, a search call and a function that
+    /// is not known keep the plan out of the cache, and a function of its arguments
+    /// alone leaves it in.
     #[tokio::test]
-    async fn test_cache_is_disabled_for_a_lateral_table_function() {
+    async fn test_a_lateral_call_under_another_node_is_cached_by_the_same_rule() {
         let cache_provider =
             QueryResultsCacheProvider::try_new(&SQLResultsCacheConfig::default(), Box::new([]))
                 .expect("valid cache provider");
@@ -4005,27 +4072,19 @@ mod tests {
             "premise: the input alone is cached"
         );
 
-        let bound = lateral_call("read_rows", Vec::new(), customers.clone());
-        let under_a_limit = datafusion::logical_expr::LogicalPlanBuilder::from(lateral_call(
-            "read_rows",
-            Vec::new(),
-            customers.clone(),
-        ))
-        .limit(0, Some(1))
-        .expect("limit")
-        .build()
-        .expect("plan");
-        let search = lateral_call(
+        let search = lateral_call_under_a_limit(
             "text_search",
             vec![
                 datafusion::prelude::col("docs"),
                 datafusion::prelude::lit("zulu"),
             ],
-            customers,
+            customers.clone(),
         );
-        for plan in [&bound, &under_a_limit, &search] {
-            assert!(!cache_provider.cache_is_enabled_for_plan(plan));
-        }
+        assert!(!cache_provider.cache_is_enabled_for_plan(&search));
+        let unknown = lateral_call_under_a_limit("read_rows", Vec::new(), customers.clone());
+        assert!(!cache_provider.cache_is_enabled_for_plan(&unknown));
+        let of_its_arguments = lateral_call_under_a_limit("flatten_json", Vec::new(), customers);
+        assert!(cache_provider.cache_is_enabled_for_plan(&of_its_arguments));
     }
 
     /// A recursive CTE's work table is a `Temporary` scan of the rows the query

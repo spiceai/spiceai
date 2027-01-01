@@ -46,7 +46,6 @@ limitations under the License.
 use super::make_refresh_task;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
@@ -244,7 +243,7 @@ async fn apply_stream(
         stream,
         None,
         None,
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::watch::Sender::new(false)),
     )
     .await
     .expect("start_changes_stream");
@@ -507,7 +506,7 @@ async fn debezium_json_nesting_folds_into_catch_all() {
         stream,
         None,
         None,
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::watch::Sender::new(false)),
     )
     .await
     .expect("start_changes_stream");

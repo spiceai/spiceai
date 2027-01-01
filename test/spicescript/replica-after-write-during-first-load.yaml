@@ -1,0 +1,121 @@
+name: replica-after-write-during-first-load
+duration: 30s
+description: >
+  A client writes straight to the acceleration of a dataset whose first load is
+  still running. A read replica that starts on a copy of the state location must
+  not serve the dataset until that load has completed, whatever was written.
+matrix:
+  statement: [INSERT, EXPLAIN INSERT]
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  writer: {}
+  replica:
+    spicepod:
+      runtime: { state: { location: 's3://${sources.lake.shared_bucket}/copy' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: replica-after-write-during-first-load
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/writer
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  query-timeout: 5s
+
+steps:
+  # 1. Reading `items` blocks until `gate` has a row, so its load does not finish.
+  - source-exec:
+      src: |
+        CREATE TABLE gate (opened boolean);
+        CREATE FUNCTION wait_for_gate() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN
+          WHILE NOT EXISTS (SELECT 1 FROM gate) LOOP PERFORM pg_sleep(0.1); END LOOP;
+          RETURN true;
+        END $$;
+        CREATE TABLE base AS SELECT i AS id FROM generate_series(1, 1000) i;
+        CREATE VIEW items AS SELECT b.id FROM (SELECT wait_for_gate() AS opened OFFSET 0) g, base b WHERE g.opened;
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - assert-log: { contains: 'Loading data for dataset items' }
+    eventually: 10s
+    only: writer
+  # An INSERT waits behind the load; EXPLAIN only plans one.
+  - query: INSERT INTO items VALUES (5000)
+    expect-error: did not return
+    only: writer
+    when: { statement: INSERT }
+  - query: EXPLAIN INSERT INTO items VALUES (5000)
+    only: writer
+    when: { statement: EXPLAIN INSERT }
+  - sleep: 2s
+    only: writer
+  - source-exec: { lake: 'replicate writer copy' }
+    only: writer
+
+  # 2. The replica has nothing to serve yet.
+  - start: { ready: false }
+    only: replica
+  - assert-log:
+      count: { 'State location ''s3://shared/copy'' is a copy of ''s3://shared/writer'', so this instance is a read replica': 1 }
+    eventually: 5s
+    only: replica
+  - http: &ready { path: /v1/ready, method: GET }
+    expect: { status: 503 }
+    consistently: 3s
+    only: replica
+  - query: &items SELECT count(*) AS n FROM items WHERE id <= 1000
+    expect-error: items
+    only: replica
+
+  # 3. The load completes and reaches the replica.
+  - source-exec: { src: INSERT INTO gate VALUES (true) }
+    only: writer
+  - wait-ready: { timeout: 30s }
+    only: writer
+  - query: *items
+    expect: { rows: [['1000']] }
+    only: writer
+  - query: INSERT INTO items VALUES (6001), (6002)
+    expect: { rows: [['2']] }
+    only: writer
+  - query: &written SELECT id FROM items WHERE id > 6000 ORDER BY id
+    expect: { rows: [['6001'], ['6002']] }
+    only: writer
+  - background: { id: replicate, every: 500ms, source-exec: { lake: 'replicate writer copy' } }
+    only: writer
+  - http: *ready
+    expect: { status: 200 }
+    eventually: 15s
+    only: replica
+  - query: *items
+    expect: { rows: [['1000']] }
+    only: replica
+  - query: *written
+    expect: { rows: [['6001'], ['6002']] }
+    eventually: 15s
+    only: replica
+  - stop-background: replicate
+    only: writer

@@ -126,7 +126,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
     /// scannable so the existing not-found handling still owns that error.
     async fn not_ready_error(&self, tbl: &TableReference) -> Option<DataFusionError> {
         let table_provider = self.df.get_table(tbl).await?;
-        self.explorer.not_ready_error(&table_provider)
+        self.explorer.search_not_ready_error(&table_provider)
     }
 
     async fn embedding_columns_from_table(&self, tbl: &TableReference) -> Option<Vec<String>> {
