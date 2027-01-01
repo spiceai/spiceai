@@ -6942,15 +6942,17 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
     let a =
         Arc::new(Instance::start_with_config(&objects, "a", LEASE, None, quick_retries()).await);
     let data_url = a.create().await;
+    // The table another one replaced, as a query planned before a reload reads
+    // it: no write of its own holds its scans. It is not read before the
+    // commit is lost, so it has no answer to give again within its lag. The
+    // first write of the table opened again commits a change of its own first,
+    // so it comes before the one that loses its commit.
+    let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
+    a.open_table(&data_url).await;
     a.insert(1, 10).await.expect("A writes");
     let b = Instance::start_with_config(&objects, "b", LEASE, None, quick_retries()).await;
     b.open_table(&data_url).await;
     let head = a.native.dataset_log(TABLE).expect("a log").join("head");
-    // A table opened again beside the one that writes, as a query planned
-    // before a reload reads it: no write of its own holds its scans.
-    let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
-    a.open_table(&data_url).await;
-    assert_eq!(rows_answered(Arc::clone(&earlier)).await, Some(10));
 
     let of_head = head.clone();
     b.requests
@@ -6973,7 +6975,8 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
     tokio::time::sleep(LEASE).await;
     assert!(
         !write.is_finished(),
-        "A's write learned an outcome while its commit could still land"
+        "A's write learned an outcome while its commit could still land: {:?}",
+        write.await
     );
     assert_eq!(
         rows_answered(Arc::clone(&earlier)).await,
@@ -7098,13 +7101,14 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
             Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await,
         );
         let data_url = a.create().await;
+        // As in
+        // `a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_fences_it`.
+        let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
+        a.open_table(&data_url).await;
         a.insert(1, 10).await.expect("A writes");
         let head = a.native.dataset_log(TABLE).expect("a log").join("head");
         let before = a.head_generation(&objects).await;
         let (count, sum) = expected(1..=10);
-        let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
-        a.open_table(&data_url).await;
-        assert_eq!(rows_answered(Arc::clone(&earlier)).await, Some(10));
 
         a.requests
             .gate_reads(|path: &Path| path.as_ref().contains("/leases/"));
