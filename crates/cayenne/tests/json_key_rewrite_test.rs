@@ -2621,7 +2621,7 @@ async fn read_vortex_file(path: &Path) -> TestResult<Option<RecordBatch>> {
     use futures::StreamExt;
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
-    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::ExecuteArrowExt;
     use vortex::file::OpenOptionsSessionExt;
 
     let bytes = match tokio::fs::read(path).await {
@@ -2638,7 +2638,7 @@ async fn read_vortex_file(path: &Path) -> TestResult<Option<RecordBatch>> {
     let mut batches = Vec::new();
     while let Some(chunk) = stream.next().await {
         let mut ctx = session.create_execution_ctx();
-        let arrow = session.arrow().execute_arrow(chunk?, None, &mut ctx)?;
+        let arrow = chunk?.execute_arrow(None, &mut ctx)?;
         batches.push(RecordBatch::from(arrow.as_struct().clone()));
     }
     let Some(first) = batches.first() else {
