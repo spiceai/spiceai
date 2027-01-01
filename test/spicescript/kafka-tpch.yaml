@@ -124,7 +124,7 @@ steps:
             cat > /dev/null
             setsid perl -MIO::Socket::INET -e '
               $s = IO::Socket::INET->new(LocalPort => 5999, Listen => 9, ReuseAddr => 1) or die $!;
-              while ($c = $s->accept) { chomp($f = <$c>); open(F, "<", "/tmp/$f.json") or next; print $c $_ while <F>; close F; close $c }
+              while ($c = $s->accept) { chomp($f = <$c>); if (open(F, "<", "/tmp/$f.json")) { print $c $_ while <F>; close F } close $c }
             ' > /tmp/serve.log 2>&1 < /dev/null &
             perl -MIO::Socket::INET -e '
               for (1..100) { exit 0 if IO::Socket::INET->new("127.0.0.1:5999"); select(undef, undef, undef, 0.1) }
@@ -183,5 +183,13 @@ steps:
       min(l_shipdate) AS first_day, max(l_receiptdate) AS last_day FROM lineitem
     comparison: exact
     eventually: 60s
+
+  # The corpus can miss a lost row: no query reads the regions AFRICA and MIDDLE EAST.
+  - query: SELECT * FROM region ORDER BY r_regionkey
+    comparison: exact
+  - query: >-
+      SELECT (SELECT count(*) FROM nation) AS nation, (SELECT count(*) FROM supplier) AS supplier, (SELECT count(*) FROM customer) AS customer,
+      (SELECT count(*) FROM part) AS part, (SELECT count(*) FROM partsupp) AS partsupp
+    comparison: exact
 
   - corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
