@@ -1929,9 +1929,10 @@ write, the object-native placement did not show the file. The same test counted
     are orphans and the table is not reloaded. Any other unfinished UPDATE (its
     record handed over, or a hold not released) marks its outcome unknown: the
     table refuses queries until it reloads from the head, once the record can no
-    longer land. This cancellation rule requires a catalog that holds the two legs as one change; a local
-    SQLite catalog finishes a split update after client disconnect once its
-    delete commits, even when its data path resembles an object-native path.
+    longer land. This cancellation rule requires a catalog that holds the two
+    legs as one change; a local SQLite catalog finishes a split update after
+    client disconnect once its delete commits, even when its data path resembles
+    an object-native path.
     A committed change's detached publisher carries its own write admission,
     taken before the commit while the caller is admitted. A replacement table
     provider waits for that publisher to finish before opening over its pins.
