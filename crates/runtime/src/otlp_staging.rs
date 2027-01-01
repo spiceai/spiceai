@@ -530,8 +530,12 @@ pub(crate) async fn replay_ingest_log(
         .ok_or_else(|| {
             format!("the acceleration of dataset '{table}' is unavailable after replay")
         })?;
-        accelerated.refresher().set_initial_load_completed(true);
-        true
+        // A replica is ready once it and its search indexes have caught up with the writer.
+        let writes = accelerated.takes_shared_writes() != Some(false);
+        if writes {
+            accelerated.refresher().set_initial_load_completed(true);
+        }
+        writes
     } else {
         false
     };

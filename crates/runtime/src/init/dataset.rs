@@ -7159,6 +7159,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replica_of_an_otlp_dataset_is_not_ready_before_its_writer_has_loaded_it() {
+        let directory = tempfile::tempdir().expect("state location");
+        let mut dataset = spicepod_dataset("otlp:logs", "events");
+        dataset.access = spicepod::component::access::AccessMode::ReadWrite;
+        dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+            enabled: true,
+            engine: Some("cayenne".into()),
+            mode: Some(spicepod::acceleration::Mode::File),
+            refresh_mode: Some(spicepod::acceleration::RefreshMode::Append),
+            ..Default::default()
+        });
+        let mut app = app::AppBuilder::new("otlp_replica")
+            .with_dataset(dataset)
+            .build();
+        app.runtime
+            .params
+            .insert("cayenne_vnext".into(), "enabled".into());
+        app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+            location: url::Url::from_directory_path(directory.path())
+                .expect("state URL")
+                .to_string(),
+            params: None,
+        });
+        let runtime = Arc::new(
+            crate::Runtime::builder()
+                .with_app(app.clone())
+                .build()
+                .await,
+        );
+        let engine = Arc::new(
+            super::super::dataset_initialization::tests::FlakyInitAccelerator::new(Arc::new(
+                accelerator_cayenne::CayenneAccelerator::new(),
+            )),
+        );
+        *engine.role.lock() = Some(data_accelerator_api::WriterRole {
+            read_replica_of: None,
+            writes: tokio::sync::watch::channel(false).1,
+            writer: tokio::sync::watch::channel(Some("writer".into())).1,
+            reopens: tokio::sync::watch::channel(0).1,
+        });
+        runtime
+            .accelerator_engine_registry
+            .register_accelerator_engine(Engine::Cayenne, engine)
+            .await;
+        Arc::clone(&runtime).set_components_initializing().await;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            Arc::clone(&runtime).load_datasets(),
+        )
+        .await
+        .expect("the replica registers");
+
+        let events = TableReference::bare("events");
+        let registered = runtime
+            .df
+            .get_accelerated_table_provider("events")
+            .await
+            .expect("registered");
+        let accelerated = spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+            registered.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .expect("an accelerated table");
+        let ready = Some(status::ComponentStatus::Ready);
+        assert_eq!(accelerated.takes_shared_writes(), Some(false), "premise");
+        assert!(!accelerated.refresher().initial_load_completed());
+        assert_ne!(runtime.status.get_dataset_status(&events), ready);
+
+        let dataset = Arc::clone(&runtime)
+            .get_valid_datasets(&Arc::new(app), LogErrors(false))
+            .remove(0);
+        crate::dataaccelerator::spice_sys::sidecar_for(
+            dataset.as_ref(),
+            runtime.accelerator_engine_registry(),
+            runtime_acceleration::sidecar::OpenOption::CreateIfNotExists,
+        )
+        .await
+        .expect("sidecar")
+        .blob_checkpoint_store(runtime_checkpoint_api::INITIAL_LOAD_TABLE)
+        .expect("initial load record")
+        .upsert("loaded")
+        .await
+        .expect("record the writer's load");
+        assert!(
+            test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                runtime.status.get_dataset_status(&events) == ready
+            })
+            .await,
+            "the replica is ready once its writer has loaded the dataset"
+        );
+        runtime.status.mark_shutdown();
+    }
+
+    #[tokio::test]
     async fn read_replica_loads_full_changes_and_append_with_zero_connector_calls() {
         use arrow_schema::{DataType, Field, Schema};
         use datafusion::common::{Constraint, Constraints};
