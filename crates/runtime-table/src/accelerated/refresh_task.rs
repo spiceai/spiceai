@@ -9941,13 +9941,12 @@ mod publication_tests {
         );
     }
 
-    /// An accelerator whose first `failures` writes read their whole input and then
-    /// fail as an upload the object store timed out on does, and whose later writes
-    /// store their rows. Each write waits for `release` once its input has ended,
-    /// after it says so on `input_ended`; each plan notes what `seen_by_the_cache`
-    /// answered when it was made.
+    /// A layer over an accelerator whose first `failures` writes read their whole
+    /// input and then fail as an upload the object store timed out on does, and
+    /// whose later writes store their rows. Each write waits for `release` once its
+    /// input has ended, after it says so on `input_ended`; each plan notes what
+    /// `seen_by_the_cache` answered when it was made.
     struct FailsAfterItsInput {
-        inner: Arc<dyn TableProvider>,
         failures: std::sync::atomic::AtomicUsize,
         input_ended: Arc<Notify>,
         release: Arc<Notify>,
@@ -9971,27 +9970,10 @@ mod publication_tests {
     }
 
     #[async_trait::async_trait]
-    impl TableProvider for FailsAfterItsInput {
-        fn schema(&self) -> SchemaRef {
-            self.inner.schema()
-        }
-
-        fn table_type(&self) -> TableType {
-            self.inner.table_type()
-        }
-
-        async fn scan(
-            &self,
-            state: &dyn Session,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            limit: Option<usize>,
-        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-            self.inner.scan(state, projection, filters, limit).await
-        }
-
+    impl spice_table::TableLayer for FailsAfterItsInput {
         async fn insert_into(
             &self,
+            below: &Arc<dyn TableProvider>,
             state: &dyn Session,
             input: Arc<dyn ExecutionPlan>,
             insert_op: InsertOp,
@@ -10005,7 +9987,7 @@ mod publication_tests {
                     left.checked_sub(1)
                 })
                 .is_ok();
-            let inner = self.inner.insert_into(state, input, insert_op).await?;
+            let inner = below.insert_into(state, input, insert_op).await?;
             Ok(Arc::new(FailAfterInputExec {
                 inner,
                 fails,
@@ -10140,17 +10122,19 @@ mod publication_tests {
         };
         let (input_ended, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let seen_at_each_plan = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let accelerator: Arc<dyn TableProvider> = Arc::new(FailsAfterItsInput {
-            inner: Arc::new(
+        let accelerator: Arc<dyn TableProvider> = spice_table::SpiceTable::over(
+            Arc::new(FailsAfterItsInput {
+                failures: std::sync::atomic::AtomicUsize::new(1),
+                input_ended: Arc::clone(&input_ended),
+                release: Arc::clone(&release),
+                seen_by_the_cache: Box::new(seen_by_the_cache),
+                seen_at_each_plan: Arc::clone(&seen_at_each_plan),
+            }),
+            Arc::new(
                 data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
                     .expect("accelerator mem table should be created"),
             ),
-            failures: std::sync::atomic::AtomicUsize::new(1),
-            input_ended: Arc::clone(&input_ended),
-            release: Arc::clone(&release),
-            seen_by_the_cache: Box::new(seen_by_the_cache),
-            seen_at_each_plan: Arc::clone(&seen_at_each_plan),
-        });
+        );
         let source = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
