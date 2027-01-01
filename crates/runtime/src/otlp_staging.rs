@@ -3930,6 +3930,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_export_to_an_unloaded_dataset_names_that_cause() {
+        let df = Arc::new(
+            instance(
+                &["--allow-insecure-connections"],
+                util::instance_id::instance_id(),
+                "http://unused",
+            )
+            .await,
+        );
+        let refused = store_export(
+            &df,
+            &TableReference::bare("otel_logs"),
+            OtlpSignal::Logs,
+            Arc::new(arrow::datatypes::Schema::empty()),
+            Vec::new(),
+        )
+        .await
+        .expect_err("the dataset is not loaded");
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            refused.message(),
+            "The OpenTelemetry logs export was not stored in dataset 'otel_logs'; retry the export. Cause: the dataset is not loaded"
+        );
+    }
+
+    #[tokio::test]
     async fn closing_an_ingest_log_stops_retries_for_a_removed_dataset() {
         let df = Arc::new(
             instance(

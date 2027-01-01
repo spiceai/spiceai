@@ -1322,6 +1322,9 @@ pub(crate) async fn ingest_log(
             Ok(home.map(|home| (store, home)))
         }
         Err(StoreLookup::Unsupported(_)) => Ok(None),
+        Err(StoreLookup::NotLoaded(_)) if !df.table_exists(&TableReference::parse_str(dataset)) => {
+            Err("the dataset is not loaded".to_string())
+        }
         Err(StoreLookup::NotLoaded(cause) | StoreLookup::Replaced(cause)) => Err(cause),
     }
 }

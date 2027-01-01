@@ -130,7 +130,7 @@ steps:
       id: redefined
       allow:
         - "^export [0-9]+ refused: 503 Service Unavailable: .*dataset 'otel_logs' is not loaded yet, so this export was not stored; retry the export"
-        - "^export [0-9]+ refused: 503 Service Unavailable: .*was not stored in dataset 'otel_logs'; retry the export[.] Cause: its ingest log could not be written: the log is closed"
+        - "^export [0-9]+ refused: 503 Service Unavailable: .*was not stored in dataset 'otel_logs'; retry the export[.] Cause: (the dataset is not loaded|its ingest log is closed|its ingest log could not be written: the log is closed)"
         - "^export [0-9]+ refused: 503 Service Unavailable: .*The OpenTelemetry logs export was not stored in dataset 'otel_logs': its acknowledged ingest log has not been recovered[.] Retry after recovery; the dataset status names the cause[.]"
   - &redefined_acknowledged
     query: >
