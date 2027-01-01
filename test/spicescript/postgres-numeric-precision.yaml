@@ -1,0 +1,46 @@
+name: postgres-numeric-precision
+duration: 4s
+description: >
+  A PostgreSQL numeric keeps every digit: in an average PostgreSQL computes for
+  Spice, whose type is wider than the column's, and in the elements of an array.
+
+sources: { src: { kind: postgres } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-numeric-precision
+  datasets:
+    - from: postgres:public.averages
+      name: averages
+      params: ${sources.src.params}
+    - from: postgres:public.arrays
+      name: arrays
+      params: ${sources.src.params}
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE averages ("Id" int PRIMARY KEY, "Small" numeric(38,30), "Large" numeric(38,2));
+        INSERT INTO averages VALUES (1, 1e-25, 100000000000000000000.10), (2, 3e-25, 300000000000000000000.30), (3, 5e-25, 1), (4, NULL, NULL);
+        CREATE TABLE arrays ("Id" int PRIMARY KEY, "Plain" numeric[], "NegativeScale" numeric(5,-3)[]);
+        INSERT INTO arrays VALUES (1, '{1000000000, 0.5}', '{12000}'), (2, '{12345678901.5, NULL}', '{0}'), (3, NULL, NULL);
+  - start: {}
+  # PostgreSQL computes the average, so its type is the one that is read.
+  - explain: SELECT avg("Small") AS a FROM averages
+    contains: [VirtualExecutionPlan, 'avg("averages"."Small")']
+  - explain: SELECT avg("Large") AS a FROM averages
+    contains: [VirtualExecutionPlan, 'avg("averages"."Large")']
+  # Over HTTP, because the script runner's comparison of computed decimals takes 0 for 3e-25. The average
+  # is returned as it is: compared in SQL, PostgreSQL would do it all.
+  - http: { path: /v1/sql, method: POST, body: 'SELECT avg("Small") AS a FROM averages' }
+    expect: { status: 200, body-matches: ['^\[\{"a":0\.0{24}30*\}\]$'] }
+  - http: { path: /v1/sql, method: POST, body: 'SELECT avg("Large") AS a FROM averages' }
+    expect: { status: 200, body-matches: ['^\[\{"a":133333333333333333333\.80*\}\]$'] }
+  - http: { path: /v1/sql, method: POST, body: 'SELECT "Id", "Plain", "NegativeScale" FROM arrays ORDER BY "Id"' }
+    expect:
+      status: 200
+      body-matches:
+        - '^\[\{"Id":1,"Plain":\[1000000000(\.0+)?,0\.50*\],"NegativeScale":\[12000(\.0+)?\]\},\{"Id":2,"Plain":\[12345678901\.50*,null\],"NegativeScale":\[0(\.0+)?\]\},\{"Id":3,"Plain":null,"NegativeScale":null\}\]$'
+  - query: SELECT "Id", "Plain" FROM arrays ORDER BY "Id"
+    expect: { oracle: src }
