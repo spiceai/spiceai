@@ -55,7 +55,7 @@ sources:
         for path, text in {'users/ann@example.com/root.txt': 'drive root', 'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
                            'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes.v1-old/z.txt': 'another folder',
                            'me/50% #1/plan#1.txt': 'number sign', 'me/50% #1/plan%231.txt': 'percent sign',
-                           'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes.v1/n.txt': 'first account', 'me-2/notes.v1/n.txt': 'second account', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
+                           'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes.v1/n.txt': 'first account', 'me-2/notes.v1/n.txt': 'second account', 'me-2/reports/a.csv': 'id,Name\n8,eve\n', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
             os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
             with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
         os.makedirs(f'{ROOT}/me/table')
@@ -69,8 +69,9 @@ sources:
             if os.path.isdir(path):
                 return out | {'size': 0, 'eTag': '"{F},1"', 'folder': {'childCount': len(os.listdir(path))}}
             with open(path, 'rb') as f: body = f.read()
-            # While /tmp/replacing exists, every read finds another version of a file in `reports`.
-            version = time.time_ns() if '/reports/' in path and os.path.exists('/tmp/replacing') else 1
+            # While /tmp/replacing exists, every read finds another version of a file in `me/reports`.
+            # Other variants read the other drives at the same time.
+            version = time.time_ns() if '/me/reports/' in path and os.path.exists('/tmp/replacing') else 1
             guid = hashlib.sha256(body).hexdigest()[:32].upper()
             return out | {'size': len(body), 'eTag': f'"{{{guid}}},{version}"', 'cTag': f'"c:{{{guid}}},{version}"', 'file': {}}
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -301,6 +302,11 @@ steps:
   - start: { ready: false }
     only: two-accounts
   - assert-log: { count: { 'already registered under': 1 } }
+    eventually: 20s
+    only: two-accounts
+  # The other one loads.
+  - query: SELECT count(*) AS loaded FROM information_schema.tables WHERE table_name IN ('first', 'second')
+    expect: { rows: [[1]] }
     eventually: 20s
     only: two-accounts
   - query: SELECT content FROM text_first
