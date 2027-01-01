@@ -415,7 +415,8 @@ pub fn sanitize_error_body(body: &str, max_bytes: usize) -> String {
 /// out of the logs.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex, Once, PoisonError};
 
     /// The path of the fake presigned result URL the tests request.
     pub(crate) const PRESIGNED_PATH: &str = "/redaction-probe/presigned-result-chunk-0.arrow";
@@ -442,12 +443,25 @@ pub(crate) mod test_support {
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<u8>>>);
 
-    impl std::io::Write for Sink {
+    thread_local! {
+        /// The sink of the innermost [`capture_logs`] running on this thread.
+        static CAPTURE_SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+    }
+
+    /// Writes each event to the sink of the thread that emitted it, and discards it when that
+    /// thread has none.
+    struct ThreadSink;
+
+    impl std::io::Write for ThreadSink {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(buf);
+            let _ = CAPTURE_SINK.try_with(|current| {
+                if let Some(sink) = current.borrow().as_ref() {
+                    sink.0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend_from_slice(buf);
+                }
+            });
             Ok(buf.len())
         }
 
@@ -456,28 +470,44 @@ pub(crate) mod test_support {
         }
     }
 
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
-        type Writer = Self;
+    /// Sets this thread's sink until dropped, including by a panic, then restores the sink it
+    /// replaced, so a nested capture hands the thread back to the outer one.
+    struct SinkGuard(Option<Sink>);
 
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
+    impl SinkGuard {
+        fn set(sink: Sink) -> Self {
+            Self(CAPTURE_SINK.with(|current| current.replace(Some(sink))))
+        }
+    }
+
+    impl Drop for SinkGuard {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            let _ = CAPTURE_SINK.try_with(|current| current.replace(previous));
         }
     }
 
     /// Runs `future` with a subscriber that records this crate's events at every level, and
     /// returns its output with the recorded lines, which it also prints.
     ///
-    /// The subscriber is the thread's default, so the test must run on a current-thread
-    /// runtime.
+    /// The subscriber is installed globally, once per test binary, because `tracing` caches
+    /// whether a callsite is enabled process-wide: a subscriber set only on this thread misses
+    /// an event whose callsite a parallel test reached first without one. Each capture records
+    /// only the events of its own thread, so the test must run on a current-thread runtime.
     pub(crate) async fn capture_logs<F: Future>(future: F) -> (F::Output, Vec<String>) {
+        static SUBSCRIBER: Once = Once::new();
+        SUBSCRIBER.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| ThreadSink)
+                .with_env_filter(tracing_subscriber::EnvFilter::new("data_components=trace"))
+                .with_ansi(false)
+                .without_time()
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber should be set in this test binary");
+        });
         let sink = Sink::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(sink.clone())
-            .with_env_filter(tracing_subscriber::EnvFilter::new("data_components=trace"))
-            .with_ansi(false)
-            .without_time()
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+        let guard = SinkGuard::set(sink.clone());
         let output = future.await;
         drop(guard);
 
