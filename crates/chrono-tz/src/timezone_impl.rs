@@ -18,7 +18,9 @@ limitations under the License.
 use core::cmp::Ordering;
 use core::fmt::{Debug, Display, Error, Formatter, Write};
 
-use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
+use chrono::{
+    DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone,
+};
 
 use crate::binary_search::binary_search;
 use crate::timezones::Tz;
@@ -318,5 +320,72 @@ impl TimeZone for Tz {
         let index =
             binary_search(0, timespans.len(), |i| timespans.utc_span(i).cmp(timestamp)).unwrap();
         TzOffset::new(*self, timespans.get(index))
+    }
+}
+
+/// Represents the information of a gap.
+///
+/// This returns useful information that can be used when converting a local [`NaiveDateTime`]
+/// to a timezone-aware [`DateTime`] with [`TimeZone::from_local_datetime`] and a gap
+/// ([`LocalResult::None`]) is found.
+pub struct GapInfo {
+    /// When available it contains information about the beginning of the gap.
+    ///
+    /// The time represents the first instant in which the gap starts.
+    /// This means that it is the first instant that when used with [`TimeZone::from_local_datetime`]
+    /// it will return [`LocalResult::None`].
+    ///
+    /// The offset represents the offset of the first instant before the gap.
+    pub begin: Option<(NaiveDateTime, TzOffset)>,
+    /// When available it contains the first instant after the gap.
+    pub end: Option<DateTime<Tz>>,
+}
+
+impl GapInfo {
+    /// Return information about a gap.
+    ///
+    /// It returns `None` if `local` is not in a gap for the current timezone.
+    ///
+    /// If `local` is at the limits of the known timestamps the fields `begin` or `end` in
+    /// [`GapInfo`] will be `None`.
+    #[must_use]
+    pub fn new(local: &NaiveDateTime, tz: &Tz) -> Option<Self> {
+        let timestamp = local.and_utc().timestamp();
+        let timespans = tz.timespans();
+        let index = binary_search(0, timespans.len(), |i| {
+            timespans.local_span(i).cmp(timestamp)
+        });
+
+        let Err(end_idx) = index else {
+            return None;
+        };
+
+        let begin = end_idx.checked_sub(1).and_then(|start_idx| {
+            timespans
+                .local_span(start_idx)
+                .end
+                .and_then(|start_time| DateTime::from_timestamp(start_time, 0))
+                .map(|start_time| {
+                    (
+                        start_time.naive_local(),
+                        TzOffset::new(*tz, timespans.get(start_idx)),
+                    )
+                })
+        });
+
+        let end = if end_idx < timespans.len() {
+            timespans
+                .local_span(end_idx)
+                .begin
+                .and_then(|end_time| DateTime::from_timestamp(end_time, 0))
+                .and_then(|date_time| {
+                    // we create the DateTime from a timestamp that exists in the timezone
+                    tz.from_local_datetime(&date_time.naive_local()).single()
+                })
+        } else {
+            None
+        };
+
+        Some(Self { begin, end })
     }
 }

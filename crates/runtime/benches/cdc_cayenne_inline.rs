@@ -27,7 +27,6 @@ limitations under the License.
 
 use std::hint::black_box;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use arrow::array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, StructArray};
 use arrow::buffer::OffsetBuffer;
@@ -49,6 +48,7 @@ use runtime::accelerated::refresh::Refresh;
 use runtime::accelerated::refresh_task::{RefreshTask, RefreshTaskBuilder};
 use runtime::federated::FederatedTable;
 use runtime::status::RuntimeStatus;
+use runtime_acceleration::write_lock::AcceleratorWriteLock;
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime as TokioRuntime};
 use tokio::sync::RwLock;
@@ -167,7 +167,7 @@ fn make_refresh_task(fixture: &CayenneFixture) -> RefreshTask {
         None,
         accelerator,
         Handle::current(),
-        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(AcceleratorWriteLock::new()),
     )
     .build()
 }
@@ -201,7 +201,7 @@ fn bench_cdc_into_cayenne_inline(c: &mut Criterion) {
                             stream,
                             None,
                             None,
-                            Arc::new(AtomicBool::new(false)),
+                            Arc::new(tokio::sync::watch::Sender::new(false)),
                         )
                         .await
                         .expect("start_changes_stream");

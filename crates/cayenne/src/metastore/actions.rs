@@ -74,6 +74,13 @@ pub(crate) fn add_files(
                         values: values.clone(),
                     }),
                 sketch_pending: f.sketch_pending,
+                layout: f.layout.as_ref().map(|layout| proto::FileLayout {
+                    columns: layout.columns.clone(),
+                    order: match layout.order {
+                        crate::metadata::FileOrder::Sort => proto::FileOrder::Sort,
+                        crate::metadata::FileOrder::Hilbert => proto::FileOrder::Hilbert,
+                    } as i32,
+                }),
             })
             .collect(),
         upsert,
@@ -88,10 +95,17 @@ pub(crate) fn remove_files(table_id: &str, select: Select, snapshot_ids: &[Strin
     }))
 }
 
-pub(crate) fn retire_files(table_id: &str, keys: &[String]) -> Action {
-    Action::new(Kind::RetireFiles(proto::FileKeys {
+/// Retire `files`, each a key with its size in bytes.
+pub(crate) fn retire_files(table_id: &str, files: &[(String, u64)]) -> Action {
+    Action::new(Kind::RetireFiles(proto::RetiredFiles {
         table_id: table_id.to_string(),
-        keys: keys.to_vec(),
+        files: files
+            .iter()
+            .map(|(key, size)| proto::RetiredFile {
+                key: key.clone(),
+                size: *size,
+            })
+            .collect(),
     }))
 }
 

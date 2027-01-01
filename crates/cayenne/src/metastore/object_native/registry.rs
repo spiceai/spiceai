@@ -188,6 +188,10 @@ pub struct CacheableFiles {
     pub unpublished: Vec<String>,
     /// The keys of files that left the live set and are not deleted yet.
     pub retired: Vec<String>,
+    /// The commit at which the table's retired set last changed: no listing of
+    /// a live snapshot read at that commit or later names a file in
+    /// `retired`.
+    pub commit: u64,
 }
 
 /// Which log holds each table.
@@ -346,6 +350,26 @@ pub async fn dataset_log_at(
             Ok(sibling(prefix, "datasets").join(folder.as_str()))
         })
         .transpose()
+}
+
+/// The state of `dataset`'s log in the catalog at `prefix`, replayed from
+/// storage alone as a reader that opens the log replays it, with the floor of
+/// the checkpoint it starts from, if any. `None` for a dataset the registry
+/// does not hold.
+#[cfg(test)]
+pub(crate) async fn replayed_dataset_at(
+    store: Arc<dyn ObjectStore>,
+    prefix: &Path,
+    dataset: &str,
+) -> CatalogResult<Option<(cayenne_metastore_actions::DatasetState, Option<u64>)>> {
+    let Some(log) = dataset_log_at(Arc::clone(&store), prefix, dataset).await? else {
+        return Ok(None);
+    };
+    let (_, opened) = object_store_occ::headlog::Reader::open(store, log)
+        .await
+        .map_err(invalid)?;
+    let checkpoint = opened.checkpoint_root.is_some().then_some(opened.floor);
+    Ok(Some((super::replay_state(opened)?.state, checkpoint)))
 }
 
 impl ObjectNativeCatalog {
@@ -1181,7 +1205,18 @@ impl ObjectNativeCatalog {
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
-        let dropped = domain.drop_table(name).await;
+        let dropped = async {
+            // A drop refused by the registry after this log committed it leaves the
+            // dataset registered without its table, and every query of it fails.
+            if own {
+                if !table_ids.is_empty() {
+                    domain.ensure_accepting().await?;
+                }
+                self.take_registry().await?;
+            }
+            domain.drop_table(name).await
+        }
+        .await;
         if alone {
             // Followed as a replica before the lease is handed back, so a log
             // the registry still names after a failed commit below is
@@ -1220,6 +1255,52 @@ impl ObjectNativeCatalog {
         let tables = domain.tables().await;
         self.routes.write().refresh(&domain, tables);
         Ok(dropped)
+    }
+
+    /// Wait until this instance writes the registry, asking the instance that writes
+    /// it for its lease each lease duration, as [`Self::wait_for_registration`] does.
+    /// Bounded by two lease durations: the lease of a holder that ended lapses by
+    /// then, and one that runs has had two requests.
+    /// # Errors
+    /// Returns [`CatalogError::WrittenByAnotherInstance`] when another instance still
+    /// writes the registry then, or the error of a registry that accepts no change.
+    async fn take_registry(&self) -> CatalogResult<()> {
+        let lease = self.lease_duration();
+        let started = tokio::time::Instant::now();
+        let deadline = started + lease * 2;
+        let mut next_request = started;
+        // Withdraws the requests when the wait ends, however it ends.
+        let mut requested = self
+            .registry
+            .unit
+            .as_ref()
+            .map(|unit| super::unit::HandoffRequested::new(Arc::clone(unit)));
+        loop {
+            let refused = match self.registry.ensure_accepting().await {
+                Err(refused @ CatalogError::WrittenByAnotherInstance { .. }) => refused,
+                accepting => return accepting,
+            };
+            let now = tokio::time::Instant::now();
+            let Some(requested) = requested.as_mut().filter(|_| now < deadline) else {
+                return Err(refused);
+            };
+            if now >= next_request {
+                // Bounded, so a stalled write does not hold the wait past its deadline.
+                let _ = tokio::time::timeout(lease / 6, requested.request()).await;
+                next_request = now + lease;
+            }
+            tokio::time::sleep((lease / 6).max(std::time::Duration::from_millis(50))).await;
+        }
+    }
+
+    /// The duration of the writer leases of this location.
+    fn lease_duration(&self) -> std::time::Duration {
+        match self.config.access {
+            super::Access::Leased(settings) => settings.duration,
+            super::Access::Writer | super::Access::Replica => {
+                super::LeaseSettings::default().duration
+            }
+        }
     }
 
     /// Drop the dataset another instance created as `name` after it dropped `domain`,
@@ -1297,6 +1378,31 @@ impl ObjectNativeCatalog {
         self.for_key(key)
             .set_sidecar_value_and_counters(key, ValueChange::Keep, counters)
             .await
+    }
+
+    /// List `feature` in the head of the dataset that `key` names (`<group>/<dataset>`), or
+    /// stop listing it, in a commit of its own. A build that does not know a listed feature
+    /// refuses the dataset, so that it does not serve the dataset without the state the feature
+    /// guards; see [`object_store_occ::headlog::KNOWN_FEATURES`].
+    /// # Errors
+    /// Returns an error on an instance that does not write the dataset, for a feature this
+    /// version does not read, and when the commit is not accepted.
+    pub async fn set_head_feature(
+        &self,
+        key: &str,
+        feature: &'static str,
+        listed: bool,
+    ) -> CatalogResult<()> {
+        self.for_key(key)
+            .set_head_feature(key, feature, listed)
+            .await
+    }
+
+    /// The features that the head of the dataset `key` names lists.
+    /// # Errors
+    /// Returns an error if the dataset's log cannot be read.
+    pub async fn head_features(&self, key: &str) -> CatalogResult<Vec<String>> {
+        self.for_key(key).head_features().await
     }
 
     /// Remove the counters `names` kept under `key` by
@@ -1827,9 +1933,9 @@ impl ObjectNativeCatalog {
     }
     /// The keys of `table_id`'s retired files that are not deleted yet, on the
     /// writer or a replica, for releasing what the caches hold of them; never
-    /// a license to delete one. `None` when [`Self::cacheable_files`] is, or
-    /// when the dataset's log is no longer at `revision`, the revision the
-    /// caller's table has loaded.
+    /// a license to delete one. With them, the commit at which the table's
+    /// retired set last changed: no listing of a live snapshot read at that
+    /// commit or later names one. `None` when [`Self::cacheable_files`] is.
     ///
     /// # Errors
     ///
@@ -1837,10 +1943,38 @@ impl ObjectNativeCatalog {
     pub async fn retired_files_to_release(
         &self,
         table_id: &str,
-        revision: u64,
-    ) -> CatalogResult<Option<Vec<String>>> {
+    ) -> CatalogResult<Option<(Vec<String>, u64)>> {
         self.for_table(table_id)
-            .retired_files_to_release(table_id, revision)
+            .retired_files_to_release(table_id)
+            .await
+    }
+
+    /// [`crate::catalog::MetadataCatalog::retired_files`], with the commit at
+    /// which the table's retired set last changed (see
+    /// [`Self::retired_files_to_release`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn retired_files_at(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<(Vec<String>, u64)>> {
+        self.for_table(table_id).retired_files_at(table_id).await
+    }
+
+    /// [`Self::retired_files_at`], with the size in bytes each file was retired
+    /// at, which the sweep counts when it deletes the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::TableNotFound`] for a table the catalog does not hold.
+    pub async fn retired_file_sizes_at(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<(Vec<(String, u64)>, u64)>> {
+        self.for_table(table_id)
+            .retired_file_sizes_at(table_id)
             .await
     }
 
@@ -2041,6 +2175,27 @@ impl ObjectNativeCatalog {
             .revision
     }
 
+    /// The number of the last commit this process made to `table_id`'s dataset
+    /// log since its checkpoint, or 0 when it made none: one per head written,
+    /// unlike [`Self::dataset_revision`], which counts the changes applied.
+    #[cfg(test)]
+    pub(crate) async fn test_last_commit(&self, table_id: &str) -> u64 {
+        self.for_table(table_id)
+            .inner
+            .take()
+            .await
+            .since_floor
+            .last()
+            .map_or(0, |(commit, _)| *commit)
+    }
+
+    /// Whether a change buffered on `table_id`'s dataset log is waiting to join
+    /// another change's commit.
+    #[cfg(test)]
+    pub(crate) async fn test_joining(&self, table_id: &str) -> bool {
+        self.for_table(table_id).test_joining().await
+    }
+
     /// Status of the copy's served state. The caller holds the publication
     /// read lock through the provider reload so it uses this same revision.
     pub(crate) async fn published_late_arrival_commits(
@@ -2090,12 +2245,7 @@ impl ObjectNativeCatalog {
     /// handoff interrupts on the holder is fenced, and starts again
     /// ([`Self::create_dataset_retrying`]).
     async fn wait_for_registration(&self, name: &str) -> CatalogResult<()> {
-        let lease = match self.config.access {
-            super::Access::Leased(settings) => settings.duration,
-            super::Access::Writer | super::Access::Replica => {
-                super::LeaseSettings::default().duration
-            }
-        };
+        let lease = self.lease_duration();
         let unit = self.registry.unit.clone();
         let started = tokio::time::Instant::now();
         // The registry's progress defers the request only this long, about
@@ -2285,7 +2435,10 @@ impl ObjectNativeCatalog {
         let domain = self.for_table(table_id);
         // Its outcome does not matter here: a change that failed will never
         // commit, and a log stopped by an unknown outcome is read back below.
-        if let Err(error) = domain.group_flush(Some(table_id)).await {
+        if let Err(error) = domain
+            .group_flush(Some(table_id), super::group_commit::Flush::All)
+            .await
+        {
             tracing::debug!(
                 table_id,
                 %error,
@@ -2735,6 +2888,65 @@ mod tests {
             Recreated::create(&restarted, live.clone()).await,
             (third_id, live, third)
         );
+    }
+
+    /// An instance drops a dataset only once it writes both the dataset and the
+    /// registry. It does not ask for the registry while another instance writes the
+    /// dataset. Then the instance that writes the registry hands it over when asked,
+    /// and while it cannot, the refused drop leaves the table as it is.
+    #[tokio::test]
+    async fn a_drop_changes_nothing_until_this_instance_writes_the_registry() {
+        use crate::catalog::MetadataCatalog;
+        for registry_writer_runs in [true, false] {
+            let location = Recreated::new();
+            let grace = std::time::Duration::from_millis(100);
+            let lease = std::time::Duration::from_secs(if registry_writer_runs { 2 } else { 60 });
+            let first = location.open_with("first", lease, grace).await;
+            Recreated::create(&first, Recreated::new_path(&first)).await;
+            let second = location
+                .open_with("second", std::time::Duration::from_secs(2), grace)
+                .await;
+            let orders = |catalog: &super::ObjectNativeCatalog| {
+                let log = catalog.routes.read().datasets.get("orders").cloned();
+                log.expect("the log of orders")
+            };
+            let refused = second.drop_table("orders").await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::CatalogError::WrittenByAnotherInstance { .. })
+                ),
+                "{refused:?}"
+            );
+            orders(&first).decline_lease().await;
+            let first = registry_writer_runs.then_some(first);
+            Recreated::wait_until(&orders(&second)).await;
+            assert_eq!(
+                second.registry.writer_generation().await,
+                None,
+                "precondition: the first instance writes the registry"
+            );
+
+            let dropped = second.drop_table("orders").await;
+            let stored = second.get_table("orders").await;
+            if registry_writer_runs {
+                assert!(matches!(dropped, Ok(true)), "{dropped:?}");
+                assert!(
+                    matches!(stored, Err(crate::CatalogError::TableNotFound { .. })),
+                    "{stored:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        dropped,
+                        Err(crate::CatalogError::WrittenByAnotherInstance { .. })
+                    ),
+                    "{dropped:?}"
+                );
+                assert_eq!(stored.expect("the table is kept").table_name, "orders");
+            }
+            drop(first);
+        }
     }
 
     /// The same while the dropped folder waits to be deleted: the create does

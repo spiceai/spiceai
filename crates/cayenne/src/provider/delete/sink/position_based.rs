@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::DefaultExpressionConvertor;
 use vortex_datafusion::ExpressionConvertor;
@@ -65,9 +65,7 @@ fn chunk_to_arrow(
     vortex_session: &VortexSession,
     chunk: vortex::array::ArrayRef,
 ) -> vortex::error::VortexResult<arrow::array::ArrayRef> {
-    vortex_session
-        .arrow()
-        .execute_arrow(chunk, None, &mut vortex_session.create_execution_ctx())
+    chunk.execute_arrow(None, &mut vortex_session.create_execution_ctx())
 }
 
 /// A strict time cutoff in the retention column's own type.
@@ -180,7 +178,9 @@ impl CayenneDeletionSink {
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
     ) -> crate::provider::Result<u64> {
-        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        let (row_ids, removable) = self
+            .scan_filtered_rows_position_based(ctx, tables, false)
+            .await?;
         self.persist_position_based_deletions_removing(row_ids, removable)
             .await
     }
@@ -193,7 +193,9 @@ impl CayenneDeletionSink {
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
-        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        let (row_ids, removable) = self
+            .scan_filtered_rows_position_based(ctx, tables, true)
+            .await?;
         self.prepare_position_based_deletions(row_ids, removable)
             .await
     }
@@ -202,25 +204,48 @@ impl CayenneDeletionSink {
     /// scan source, may take files out of it whole: the table has no primary key,
     /// its catalog keeps the record that holds a removed file until no reader can
     /// still use it, `main` reads the snapshot's committed files, the sink has
-    /// the table, whose scans the removal is published to, and the delete
-    /// commits its own change, so it can publish the removal under the fences it
-    /// took before that commit.
-    fn removable_manifest(&self, main: &DeleteScanTable) -> Option<Arc<CommittedManifest>> {
+    /// the table, whose scans the removal is published to, and the removal's
+    /// commit and publish land under one hold of the scan fences.
+    ///
+    /// A delete that commits its own change takes those fences before its
+    /// commit. A delete in a deferred scope does not commit its change, so in
+    /// general it cannot hold fences across the commit that does, and between
+    /// that commit and its publish a scan would list the snapshot without the
+    /// removed files while their rows' replacements and the delete's other
+    /// vectors were still unpublished. The exception is a held change
+    /// (`with_one_change_commits`) whose owner takes the fences before handing
+    /// it over and runs its publishes under them
+    /// ([`crate::catalog::HeldChanges::publish_under_owner_fences`]): the
+    /// removal is in the held record with the rest of the change, and it is
+    /// published under the owner's hold. `publish_deferred` says the caller
+    /// leaves its publish to the scope's owner instead of publishing at once.
+    fn removable_manifest(
+        &self,
+        main: &DeleteScanTable,
+        publish_deferred: bool,
+    ) -> Option<Arc<CommittedManifest>> {
+        let commits_here = !crate::catalog::commits_deferred();
+        let owner_publishes_under_fences = publish_deferred
+            && crate::catalog::commit_left_to_scope_owner()
+            && crate::catalog::held_changes()
+                .is_some_and(|held| held.publishes_under_owner_fences());
         (self.pk_deletion_strategy.is_position_based()
             && self.catalog.keeps_retirement_record()
             && self.owner.is_some()
-            && !crate::catalog::commits_deferred())
-        .then(|| main.committed_manifest().map(Arc::clone))
-        .flatten()
+            && (commits_here || owner_publishes_under_fences))
+            .then(|| main.committed_manifest().map(Arc::clone))
+            .flatten()
     }
 
     /// The file-local positions of the rows the filter matches in `tables`, per
     /// data file, leaving out rows a deletion vector already hides, with the
-    /// files of the current snapshot the delete may take out whole.
+    /// files of the current snapshot the delete may take out whole
+    /// (`publish_deferred`: see [`Self::removable_manifest`]).
     async fn scan_filtered_rows_position_based(
         &self,
         ctx: &SessionContext,
         tables: &[DeleteScanTable],
+        publish_deferred: bool,
     ) -> crate::provider::Result<(HashMap<String, Vec<u64>>, Option<RemovableFiles>)> {
         let table_name = &self.table_metadata.table_name;
 
@@ -236,7 +261,7 @@ impl CayenneDeletionSink {
         // The main source comes first; only its snapshot is the current one.
         let mut removable = tables
             .first()
-            .and_then(|main| self.removable_manifest(main))
+            .and_then(|main| self.removable_manifest(main, publish_deferred))
             .map(|manifest| RemovableFiles {
                 manifest,
                 row_counts: HashMap::new(),
@@ -1553,7 +1578,9 @@ fn build_vortex_filter(
     // deletes), try decomposing the expression into Vortex-compatible form.
     let mut combined: Option<vortex::expr::Expression> = None;
     for phys_filter in &physical_filters {
-        let vortex_expr = match expr_convertor.convert_predicate(phys_filter.as_ref()) {
+        let vortex_expr = match expr_convertor
+            .convert_predicate(phys_filter.as_ref(), df_schema.as_arrow())
+        {
             Ok(expr) => expr,
             Err(_) => {
                 match try_decompose_struct_in_list(phys_filter.as_ref(), &expr_convertor, df_schema)
@@ -1618,10 +1645,10 @@ fn try_decompose_struct_in_list(
     let mut vortex_columns: Vec<vortex::expr::Expression> =
         Vec::with_capacity(struct_fn.args().len());
     let mut col_types: Vec<arrow::datatypes::DataType> = Vec::with_capacity(struct_fn.args().len());
-    let arrow_schema: arrow::datatypes::Schema = df_schema.as_arrow().as_ref().clone();
+    let arrow_schema = df_schema.as_arrow();
     for arg in struct_fn.args() {
-        let vx = convertor.convert(arg.as_ref()).ok()?;
-        let dt = arg.data_type(&arrow_schema).ok()?;
+        let vx = convertor.convert(arg.as_ref(), arrow_schema).ok()?;
+        let dt = arg.data_type(arrow_schema).ok()?;
         vortex_columns.push(vx);
         col_types.push(dt);
     }
@@ -1651,7 +1678,7 @@ fn try_decompose_struct_in_list(
                         .ok()
                         .unwrap_or(field_scalar);
                     let phys_lit = phys_expr::Literal::new(cast_scalar);
-                    let vortex_lit = convertor.convert(&phys_lit).ok()?;
+                    let vortex_lit = convertor.convert(&phys_lit, arrow_schema).ok()?;
                     Some(vortex::expr::eq(vortex_columns[i].clone(), vortex_lit))
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -1715,13 +1742,13 @@ fn try_decompose_struct_eq(
     };
 
     // Convert each column arg to a Vortex expression and collect native types.
-    let arrow_schema: arrow::datatypes::Schema = df_schema.as_arrow().as_ref().clone();
+    let arrow_schema = df_schema.as_arrow();
     let mut vortex_columns: Vec<vortex::expr::Expression> =
         Vec::with_capacity(struct_fn.args().len());
     let mut col_types: Vec<arrow::datatypes::DataType> = Vec::with_capacity(struct_fn.args().len());
     for arg in struct_fn.args() {
-        let vx = convertor.convert(arg.as_ref()).ok()?;
-        let dt = arg.data_type(&arrow_schema).ok()?;
+        let vx = convertor.convert(arg.as_ref(), arrow_schema).ok()?;
+        let dt = arg.data_type(arrow_schema).ok()?;
         vortex_columns.push(vx);
         col_types.push(dt);
     }
@@ -1738,7 +1765,7 @@ fn try_decompose_struct_eq(
                 .ok()
                 .unwrap_or(field_scalar);
             let phys_lit = phys_expr::Literal::new(cast_scalar);
-            let vortex_lit = convertor.convert(&phys_lit).ok()?;
+            let vortex_lit = convertor.convert(&phys_lit, arrow_schema).ok()?;
             Some(vortex::expr::eq(vortex_columns[i].clone(), vortex_lit))
         })
         .collect::<Option<Vec<_>>>()?;

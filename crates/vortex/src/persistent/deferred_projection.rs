@@ -15,6 +15,8 @@ use vortex::layout::RowSplits;
 use vortex::layout::SplitRange;
 use vortex::mask::Mask;
 
+use crate::persistent::opener::bound_conjuncts;
+
 /// Defers projection setup, and the segment reads it registers, until the scan's filter
 /// has resolved.
 ///
@@ -34,6 +36,11 @@ use vortex::mask::Mask;
 /// Only applied to filtered scans. Without a filter every split's mask is already
 /// resolved, so there is nothing to defer, and the eager registration is what lets the
 /// coalescer merge the projection reads of adjacent splits.
+///
+/// It also evaluates a filter's conditions one at a time. Vortex joins the conditions that
+/// read one column into a single `AND`, which would run each of them on every row. Taken
+/// in order, a condition sees only the rows the earlier ones kept, so `v = 5 AND 12 / v > 0`
+/// does not divide by the zero in another row.
 pub(crate) struct DeferredProjectionReader {
     inner: Arc<dyn LayoutReader>,
 }
@@ -44,6 +51,7 @@ impl DeferredProjectionReader {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl LayoutReader for DeferredProjectionReader {
     fn name(&self) -> &Arc<str> {
         self.inner.name()
@@ -81,13 +89,49 @@ impl LayoutReader for DeferredProjectionReader {
         self.inner.pruning_evaluation(row_range, expr, mask)
     }
 
+    fn can_prune_file(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        self.inner.can_prune_file(expr)
+    }
+
+    fn split_pruning_evaluation(
+        &self,
+        range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+    ) -> VortexResult<MaskFuture> {
+        self.inner.split_pruning_evaluation(range, expr, mask)
+    }
+
+    fn split_pruning_is_statistics(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        self.inner.split_pruning_is_statistics(expr)
+    }
+
     fn filter_evaluation(
         &self,
         row_range: &Range<u64>,
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
-        self.inner.filter_evaluation(row_range, expr, mask)
+        let conjuncts = bound_conjuncts(expr);
+        if conjuncts.len() <= 1 {
+            return self.inner.filter_evaluation(row_range, expr, mask);
+        }
+
+        // Each condition gets the mask the previous one returned.
+        let inner = Arc::clone(&self.inner);
+        let row_range = row_range.clone();
+        Ok(MaskFuture::new(mask.len(), async move {
+            let mut mask = mask.await?;
+            for conjunct in &conjuncts {
+                if mask.all_false() {
+                    break;
+                }
+                mask = inner
+                    .filter_evaluation(&row_range, conjunct, MaskFuture::ready(mask))?
+                    .await?;
+            }
+            Ok(mask)
+        }))
     }
 
     fn projection_evaluation(

@@ -49,8 +49,7 @@ pub(super) struct PreparedResolvedAppend {
     /// Holds the mem-tier checkpoint off until publication has acted on what
     /// validation decided about where each replaced row lives
     /// ([`CayenneTableProvider::lock_mem_tier_checkpoint_for_durable_write`]).
-    /// `None` for a transaction's staged upsert, which does not take it.
-    pub _checkpoint_guard: Option<OwnedMutexGuard<()>>,
+    pub _checkpoint_guard: OwnedMutexGuard<()>,
     pub snapshot_id: String,
     pub rows: u64,
     pub stats: Arc<ColumnStatsAccumulator>,
@@ -223,14 +222,14 @@ impl PreparedResolvedAppend {
             delta,
             published_delta,
         );
-        if retention || self.into_empty_table {
+        if self.into_empty_table {
             self.table.clear_cached_pk_keyset();
             if let Some(filter) = self.first_load_pk_bloom.take() {
                 filter.install(&self.table);
             }
         } else {
             self.table
-                .record_file_pk_keys(&self.validated_keys, sequence);
+                .record_written_file_pk_keys(&self.validated_keys, sequence);
         }
         record_cayenne_write_phase(self.table.table_name(), "publish_cas", cas_start);
         record_cayenne_write_phase(self.table.table_name(), "publish", publish_start);

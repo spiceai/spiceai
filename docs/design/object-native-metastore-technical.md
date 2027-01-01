@@ -548,6 +548,14 @@ requester is gone, the handoff can still pause writes once, until the lease
 lapses and a standby takes over.
 Balancing requests have the same bound.
 
+A drop commits to the dataset's log and then removes the name from the
+registry, and the two leases can come free seconds apart after their holder
+stops. So an instance that writes the dataset, but not the registry, first asks
+for the registry the same way, for up to two lease durations, and refuses the
+drop before the log changes when it still cannot write it. A registry that moves
+to another instance between the two commits leaves the dataset named without its
+table until the drop is repeated.
+
 A create's registration commits only while the registry still names no folder
 for the dataset, and holds exactly the bookkeeping the create moved into its
 log. Both are checked against the state the commit applies to. A create on an
@@ -575,9 +583,28 @@ A replica opens a dataset from the head, follows commits it did not write
 (scans union their files, and the PK and deletion indexes merge their state),
 and rebuilds derived sidecar indexes, such as full-text search, from the
 committed state it follows. A write on a replica is refused with an error that
-names the writer. A cluster scheduler or executor keeps the SQLite metastore:
-executors share the location, and one writer per dataset log would make each
-fence the others.
+names the writer.
+
+**Clusters.** A cluster's executors share the location as the instances
+above do, one log per dataset (decision L3): the executor holding a dataset's
+writer lease runs its refresh or change stream for all of it, and every other
+executor follows the dataset as a replica. Write units spread across the
+executors and move on takeover and handoff as they do between instances, so
+a cluster adds no lease, record or object. The scheduler's partition
+assignment only routes reads: a scheduler reads each partition from a ready
+executor with a filter for that partition, preferring the executor assigned
+it, and from any ready executor when none is, so an executor that leaves
+costs no reload from the source. A scan's filter on a partition expression
+skips the other keys' files by their recorded key. The scheduler opens no
+dataset's acceleration, in the location or in its own directory, and writes
+nothing to the location.
+
+**One query reads each executor's own commit.** Each executor follows a
+dataset's head on its own, so a query that reads a dataset's partitions from
+several executors can read them at different commits: a change that moves a
+row between partitions can show it twice or not at all (#17904). A snapshot
+token the scheduler sends with each executor scan closes this; it is an open
+question below.
 
 **PostgreSQL consumer identity.** A dataset's generated slot is named for the
 dataset and the identity recorded in its state location, so instances sharing
@@ -621,7 +648,18 @@ same way; see
   own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
-  writer never polls its own datasets. On a replicated copy, only the
+  writer never polls its own datasets. A table that a reload of the dataset
+  replaced follows the same way, so what still queries it serves the
+  replacement's commits; while the instance holds the lease, the state it
+  committed is the head, and a confirmation reads nothing. Until the replacement
+  has opened or changes the dataset, the replaced table answers from the state it
+  loaded, which is still the committed one while the instance holds the lease, so
+  an open that the store fails does not by itself fail its queries. Once the
+  replacement is registered, each `localpod` dataset that read the replaced table
+  directly or through another, and has loaded, is registered over the replacement
+  in one step, as the Spicepod in force defines it. One that cannot be keeps the
+  replaced table, and one that has its own acceleration, embeddings or full-text
+  search is left as it is. On a replicated copy, only the
   follower reads the dataset head. Queries use the version it last published.
   Freshness on the copy depends on the follow period. Lag behind the writer
   can be longer while objects replicate ([Future: multi-region](#future-multi-region)).
@@ -865,11 +903,15 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   still the expected one), so a racing or stale writer has no effect.
   `AdvanceSeq` moves the high-water mark forward only.
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
-  digest, optional ETag from the write, and the footer statistics its writer
-  recorded (`FileEntry`). Reads use `If-Match` when the ETag is present, except
-  on read-only copies or with `cayenne_integrity_checksums: false`.
-  `AddFiles` adds them under a snapshot, and `RemoveFiles` removes a snapshot's
-  files. A file's statistics live only in its entry: no scan saves any apart
+  digest, optional ETag from the write, the footer statistics its writer
+  recorded, and the order a compaction wrote it in ([Compaction in
+  place](#compaction-in-place)) (`FileEntry`). Reads use `If-Match` when the
+  ETag is present, except on read-only copies or with
+  `cayenne_integrity_checksums: false`.
+  `AddFiles` adds them under a snapshot, `RemoveFiles` removes a snapshot's
+  files, and `ReplaceFiles` swaps a compaction's inputs for its outputs in the
+  current snapshot ([Compaction in place](#compaction-in-place)). A file's
+  statistics live only in its entry: no scan saves any apart
   from it, so they leave with the entry. A file recorded without them (its
   statistics failed to serialize, or a rebuild listed a file this process did
   not write) reads its footer.
@@ -966,11 +1008,15 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `RemoveInlinedDeletes`, `AddInsertRecords`, `ClearInsertRecords`), carried
   over from the SQLite tables until decision S2 retires the inline tier
   ([Small writes](#small-writes)).
-- **Retired files:** the keys of data files and deletion vectors that left the
-  live set and are not deleted yet. `apply` retires every key that was live
-  before a record and is not after it, so no action has to name them;
-  `RetireFiles` adds orphans the sweep found, and `ForgetRetired` removes keys
-  once they are deleted. No record may make a retired key live again
+- **Retired files:** the keys of data files, deletion vectors and blobs that
+  left the live set and are not deleted yet, each with its size in bytes.
+  `apply` retires every key that was live before a record and is not after it,
+  at the size its entry, deletion vector or blob reference recorded, so no
+  action has to name them; `RetireFiles` adds orphans the sweep found and
+  lookup-index run files, at the size the writer knows (the store's listing, or
+  the run's registration; 0 for a run kept after it was unregistered), and
+  `ForgetRetired` removes keys once they are deleted. No record may make a
+  retired key live again
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 - **Source positions,** keyed by (source, partition): `AdvanceSourcePosition`,
   in the same record as the state it covers (decision L5). The connectors'
@@ -978,19 +1024,18 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   API does not change.
 
 Every guarded operation is actions plus guards in one record: a compaction
-removes its inputs' snapshots and adds its outputs, and a full compaction
-replaces the table's statistics with them ([Statistics](#statistics) has the
-one exception); an overwrite removes every
+replaces its inputs with its outputs in the current snapshot, and a full
+compaction replaces the table's statistics with them ([Statistics](#statistics)
+has the one exception); an overwrite removes every
 live file and adds the new ones; on-conflict deletions add deletion vectors and
 files together; a schema change that invalidates statistics sets the schema and
 clears them together.
 
-**Where it is going: file-level actions** (decision S3). Today's actions are
-scoped by snapshot, as the SQLite catalog is. Running maintenance beside the
-writer needs actions that name files, such as replacing a
-compaction's input files with its outputs guarded by the inputs being live, and
-per-file group membership and applied cutoffs, so that a compaction conflicts
-only with commits that touch its inputs.
+**Where it is going: file-level actions** (decision S3). Most actions are
+scoped by snapshot, as the SQLite catalog is. A compaction's commit names files
+(`ReplaceFiles`, guarded by its inputs being live); running maintenance beside
+the writer also needs per-file group membership and applied cutoffs, so that a
+compaction conflicts only with commits that touch its inputs.
 
 Model: `delete-coverage`, `delete-coverage-no-cold`, `dataset-prepare-cutoff-cap`, `dataset-prepare-no-cutoff-cap`, `pk-index*`, `pk-index-checkpoint-no-refresh`, `cold-promotion`, `cold-promotion-no-input-removal`.
 
@@ -1021,7 +1066,7 @@ Two numbers order things, and they are kept apart (decision L4):
 | Density | Dense | Sparse: a buffer lost in a crash leaves a gap |
 | Scope | Per dataset (one head) | Per table: the parent and each partition child have their own allocator |
 | Assigned by | The CAS that accepts the record | Cayenne's allocator, while buffering |
-| Used for | Naming states in the log: batches, checkpoints, the floor, polls and unknown-outcome resolution. A table's caches track a separate in-memory revision of the catalog, not the commit number | Visibility, and compaction and bake cutoffs |
+| Used for | Naming states in the log: batches, checkpoints, the floor, polls and unknown-outcome resolution; when a retired file's cached segments may be released. A table's caches track a separate in-memory revision of the catalog, not the commit number | Visibility, and compaction and bake cutoffs |
 
 `seq`s are `i64`s drawn per write operation, per table, while buffering, and
 stamped into the mem-tier, the deletion index, the PK keyset, and file and
@@ -1212,6 +1257,341 @@ writers defer. It must be specified before parallel loaders exist.
 
 Model: `source-positions`, `source-ack-before-acceptance`, `source-position-before-data`, `source-position-after-data`, `source-no-redelivery-skip`.
 
+### Local ingest log
+
+For a local directory, the writer of an eligible append-only OpenTelemetry
+dataset takes an exclusive lock on its `ingest-wal/` directory. Before
+accepting writes it creates and syncs an empty segment, then publishes the
+`ingest-log` head feature. The segment distinguishes an empty log from a
+missing log after a crash. A reader that
+does not support the feature must refuse the head. Keep the feature across
+a crash, an ambiguous commit, or a shutdown with outstanding records. Remove
+it only after sealing admission and establishing that every append completed
+and the dataset committed the entire log. This removes the need for an
+operator to coordinate a separate checkpoint store.
+
+Each export fits in one record or follows the existing staged commit path
+as a whole. An oversized export waits for the dataset commit before its
+acknowledgement. Splitting a single export across independent syncs would
+let a later failure leave a retryable prefix.
+
+The writer syncs a group of numbered records, holds the rows by position
+and invalidates cached reads before acknowledging. A scan captures held
+rows before taking its file view. Under the listing fence the view records
+both the published prefix and any committing ranges already in its file
+set. The scan adds only the uncovered rows. A view behind the position
+already released by the log cannot serve that snapshot.
+
+A staged batch carries the contiguous range `(after, position]`. The
+publisher validates `after` against the `ingest-wal` counter under
+`spice_sys_staged_checkpoints/<dataset>`, including preceding batches in
+the same commit. It advances the counter in the record that adds the rows,
+under the normal lease generation check. Reclaim only records covered by
+that committed position. On a lost reply or failed stage, read the durable
+position and reassemble the remaining records in sequence order. A delayed
+send and its retry cannot both advance the same prefix.
+
+Closing admission stops retries between staged sends and drops staged batches
+that have not been sent during removal, redefinition, shutdown, or log reopen.
+Close itself does not cancel a send already in progress. Removal and
+redefinition wait for its definite answer or deadline; shutdown may return
+after its budget while the send retains the directory lock. If the outcome
+remains unknown, the log keeps its acknowledged suffix and feature marker for
+recovery by the next table instance. An unresolved send can publish after
+close; its checkpoint then fences replay of the same prefix. A repair waiting
+for the log's readable prefix to commit exits when that log closes, releasing
+its directory lock. Removal retires the old stager before inspecting its
+attachment, so a repair cannot reopen it after removal; a replacement uses a
+new stager generation. Retired ordinary lanes refuse queued and unsent exports,
+stop retries, and stop waiting for unresolved sends already underway.
+Definitely unsent exports retain the existing retryable stopped-stager response;
+an unresolved send reports its unknown outcome and warns that retrying can
+duplicate rows.
+The OTLP `UNAVAILABLE` status remains retryable to exporters, so this warning
+is for operators and an unacknowledged export can be duplicated by an
+automatic retry. A definitively uncommitted front batch prevents later
+batches of its slice from committing; retirement releases their send turns.
+After retirement, no retry starts against the replacement dataset. A retired
+generation releases exports still waiting for an admission place. Successive
+stager generations share their export admission and in-flight batch budgets;
+retirement releases the old generation's permits after outstanding exports
+receive definite or unknown answers. A commit already admitted to the
+publisher may still finish after the exporter receives an unknown answer.
+An old send's completion wakes the replacement lanes. The active-lane gauge
+includes retiring generations until their sends finish.
+
+The staged-batch wire version distinguishes the index runs from the source
+checkpoint. Format 1 uses field 12 for full-text runs. Format 2 uses that
+field for a source checkpoint. Format 3 uses field 12 for full-text runs and
+field 13 for the checkpoint. A reader decodes field 12 according to the
+format and rejects an unsupported format before publishing any rows. A
+format-3 batch advances its source checkpoint with its data and index runs.
+
+On restart, replay records after the committed position. The writer claims
+both the directory and the position file before delivering replay records
+to its caller. A failed owner claim cannot leave rows in a retry's replay
+buffer. A read-only walk checks the synced position before a writer repairs or
+reclaims any segment; a refused open leaves the files available for repair. A
+busy log or a failed open must keep the writer from reporting ready.
+Each group first syncs
+its records, then writes and syncs a checksummed witness stating its final
+sequence number, before acknowledging the group. One copy follows the
+records in the same group area, with space reserved even in a full segment.
+A second copy occupies a known position in the segment header, so recovery
+can find it when a damaged record header loses its length. This ordering
+prevents a torn, unacknowledged group from leaving a durable
+claim about records that were not synced. Recovery follows the stated frame
+lengths past a damaged record to find its witness, including when a previous
+group's padding precedes the damaged record. If a damaged header no longer
+states its length, recovery searches aligned frame positions for the
+checksummed witness. If a checksum failure leaves an acknowledged gap,
+preserve the affected segment and refuse queries and new exports for that
+dataset until repair. The recovery reader may identify intact rows on either
+side of the gap for replay, but no query may present that incomplete set as a
+full answer. A table whose committed head says its log may hold acknowledged
+exports refuses queries from registration until the log has been inspected
+and every readable export has been installed. Each installed table has its
+own recovery check, shared with its write handle. A replica's earlier
+snapshot cannot satisfy the check for a new writer. A failed open keeps
+both reads and readiness blocked through registration retries. Only the
+exclusive log owner publishes a corruption error shared by all tables
+for the directory. A successful replica inspection after a repair can
+retire the specific error present when the table opened. It cannot
+clear a later failure, even one with an identical message. A failed replica inspection blocks that
+replica independently. The live read-only owner publishes a cursor so replicas name the
+same unreadable record instead of treating the absent writer as a torn cursor.
+An unsupported segment format requires an intact header checksum for that
+format. When the version field and checksum are damaged, recovery reads the
+checksummed record frames before deciding whether the segment is usable.
+If a record header has lost its length, later bytes in that group cannot be
+trusted as record boundaries and remain on disk for repair. The
+idle witness may use the reserved end of the header block when the log
+fills. Before erasing a released segment, sync a header marker bound to the
+log identity and the minimum replay position at which its contents may be
+discarded. Erase the body, then the marker. Recovery resumes an interrupted
+clear only when the caller's replay position is at or beyond that bound;
+an older checkpoint is refused. This prevents a torn cleanup from making an
+adopted copy's sealed-prefix checksum look like damage to live rows.
+A recovery copy uses the reserved header space even when a
+partial block remains.
+The writer retains the released position across an idle witness roll and
+reclaims a preceding segment as soon as the roll supplies its successor.
+An earlier release need not be repeated to make room for the next export.
+If recovery finds a synced but unwitnessed append after an adopted copy's
+sealed prefix, the writer keeps it eligible for an idle witness. Once that
+witness syncs, later media damage to the recovered record is reported instead
+of being mistaken for an unacknowledged tail.
+
+A replica pins a table view and reads the suffix after its committed
+checkpoint, both before readiness and when planning a query. A live writer
+publishes a checksummed position in `ingest-wal/SNAPSHOT` after each
+successful group sync and before replying. Each open gets a fresh random
+epoch. The writer keeps an exclusive lock on this file while publishing.
+The 48-byte position contains the epoch, the log identity, the last
+acknowledged sequence and a checksum. The writer checks that identity in a
+read-only walk before changing a segment, so a segment restored from another
+dataset cannot satisfy the position even when its sequence number matches.
+If a position update fails, the writer refuses that group's acknowledgements
+and further appends. The synced group may still be adopted during recovery,
+so a failed export has an ambiguous outcome. A replica requires a
+live publisher while the writer owns the directory. Its SQL result cache
+cannot observe a remote invalidation, so it excludes results that depend
+on this table, including search function results.
+
+A replica reads up to the captured position and checks continuity and
+ownership before installing the rows. It can reuse a contiguous suffix
+held in memory. A paused reader holds no lock needed by the appender.
+A missing segment, unreadable record or ownership change during capture
+fails the read. The replica checks the pinned view against concurrent
+releases before serving rows.
+Updates serialize per dataset before an `UPDATE` reserves the dataset's
+acknowledgement permits and waits
+for the rows already acknowledged at the log to commit. Each append holds
+one permit from before its log write until its acknowledgement is present
+in the held-row set. Ordinary appends run concurrently outside an update;
+exporters wait before admission while the update holds all permits. The
+update then takes the table's write lock for its source scan, delete and
+insert. A keyless update holds its delete and replacement insert outside
+the dataset log, hands them to the log as one change, and publishes both
+only after that record commits. A crash
+before the commit leaves the old rows visible; a crash after it recovers the
+replacement. A keyed update that changes no key or partition column uses its
+single upsert commit. Cancellation before the held change reaches the log
+discards both staged legs and releases the permits. Once the change reaches
+the log, a lost commit answer marks the table's publication outcome unknown
+before readers can pass its scan fences. A committed change completes both
+publishes even if the client disconnects. The held change cannot reach the
+log until the replacement is staged. A failed replacement drops the held
+change without publishing the delete. An inline replacement's publication
+guard checks the held change's log handover before marking the table's outcome
+unknown, so cancellation while its catalog change is still buffered leaves
+the acknowledged rows queryable without a reload.
+This prevents a new acknowledgement
+from entering the scan after the drain while the corresponding staged commit
+waits for the same write lock. The engine scenario
+`otlp-ingest-wal-update.yaml` checks the exact rows before and after an update
+with a delayed staged commit; `otlp-ingest-wal-update-recovery.yaml` kills the
+writer between delete staging and the replacement, then checks the
+acknowledged row after recovery. `otlp-ingest-wal-update-cancel.yaml` checks
+that disconnecting before handover, including while its delete is buffered,
+leaves the old row immediately readable and durable. The buffered delete
+cannot mark the live table's outcome unknown because it has not reached the
+log. The
+`otlp-ingest-wal-update-postcommit-recovery.yaml` kills the writer after the
+atomic head commit, then checks that recovery finds the replacement.
+The ingest-update models show the atomicity requirement and the split-delete
+counterexample. The held-change model separates the committed head from the
+detached publisher, client cancellation, and replacement opening. Its
+no-publisher-admission control lets replacement open after the client
+disconnects and releases its admission, but before the committed rows publish.
+Model: `ingest-update-design-1-exhaust`,
+`ingest-update-split-delete-1-exhaust`, `ingest-update-shared-buffer-1-exhaust`,
+`ingest-update-failed-abort-1-exhaust`, `held-update-held-exhaust`,
+`held-update-no-publisher-admission-exhaust`.
+When the dataset head names an ingest log, every query requires evidence of
+its segment, even if the requested suffix is empty. A writer checks the WAL's
+numbered segment list under the directory lock before replay or admission;
+an unrelated file ending in `.seg` is not evidence. This also applies to a
+replica that was already running when the head first named the log. A follower
+uses the current head's feature so a cluster takeover that drains and clears
+the feature can serve committed rows without the retired log.
+
+The position file is a synced high-water mark, published before an
+acknowledgement. Opening a writer preserves the old position until it has
+checked the log and publishes the next position before creating an empty
+segment. An empty, invalid position with no segment can be reinitialized. Its
+file is resized to the encoded position before the new position is synced, so
+trailing bytes cannot make a later open reject an acknowledged export; one
+with segments refuses recovery. The cursor's log identity anchors a retry after
+the first segment's header
+was not created. A valid cursor with no acknowledged records can therefore
+recover an empty non-required log. A required log with no segment still refuses
+recovery because its committed head names that log. An inactive replica reads
+every intact record
+and uses the position as a required floor, so a stale position cannot hide
+readable rows. A kept copy adopted after an explicit discard records the exact
+sequence ranges it skipped. Its format-2 header records the boundary and
+checksum of the copied prefix and the last sequence the discard can cover.
+Later appends may use only space after that prefix. A changed copied prefix
+still needed after the checkpoint, or a new gap beyond the recorded sequence,
+fails recovery rather than becoming
+another implicit discard. An inactive reader accepts the original skipped
+ranges as coverage, but refuses any other gap through the published position. An invalid
+cursor or missing newest acknowledged segment
+refuses a partial result. A power loss while rewriting this single position
+can leave it invalid; recovery then refuses a partial result until the file
+is restored. A
+replica cannot repair files, change the head feature
+or admit writes. A takeover that installs a new table but fails to acquire
+the log retries against that table while the same definition is installed.
+Once the dataset checkpoint passes a kept or adopted copy's last copied
+sequence, recovery does not require that copy's body or witness. It starts an
+adopted copy at the sealed boundary and verifies only the suffix it still
+needs. Damage to an already committed copied record cannot block a later
+intact acknowledged export. The checksummed header and the published position
+still bind the suffix to the log identity and its committed floor.
+Recovery reads only from an adopted segment's sealed boundary when the caller
+has committed the copied prefix. It does not read the body of a kept copy
+whose entire range is committed. A read fault in either copied body therefore
+cannot block a later intact required suffix.
+The adopted segment's header is still read because its fixed-position witness
+can prove that a damaged later export was acknowledged even when that export's
+own frame and inline witness cannot be read.
+If a later record in an adopted segment is damaged, recovery keeps that
+segment for repair instead of making another kept copy. The adopted segment
+may contain intact copied records before the new damage; a second copy from
+only its readable suffix could make those records appear discardable after
+the adopted file is moved out. Restore the segment from backup before
+resuming the affected suffix.
+When a live follower stages a batch before promotion, its delayed send can
+reach the promoted table during ingest-log recovery. The staged commit checks
+the current table's recovery refusal under its write lock, after recognizing
+already-committed retries. It refuses an uncommitted batch while recovery is
+incomplete. A writer that discovers a damaged record may still commit the
+readable records it verified under the exclusive log lock, through the last
+verified record before damage. The permission is stored on that table and
+requires its log owner's unique staged-slice prefix and a checkpoint within
+the verified range. A skipped record within that range need not have held
+rows. Several batches may advance the checkpoint within that same grant,
+including a batch that follows a skipped record. This lets the checkpoint
+advance through verified records before the writer closes and reopens the
+repaired log. A follower's old snapshot cannot
+extend the new writer's permission. The same refusal covers
+late batches from the former writer and new exports until recovery succeeds.
+Model: `ingest-log-recovery-staged-design-2-exhaust`, `ingest-log-recovery-staged-unfenced-2-exhaust`, `ingest-log-recovery-staged-no-owner-2-exhaust`, `ingest-log-recovery-staged-no-bound-2-exhaust`, `ingest-log-recovery-staged-require-contiguous-2-exhaust`, `ingest-log-recovery-staged-omit-readable-2-exhaust`.
+
+Recovery errors direct restoration for any unreadable segment. They do not
+offer removal as a default action, because removing a segment can lose
+acknowledged exports and cannot recover an adopted segment.
+
+Format 1 was written only by builds of this unmerged preview. Format 2 does
+not open those directories. Before replacing a preview build, stop admission,
+let that build drain and stop cleanly, and verify in its catalog that the
+`ingest-wal` checkpoint covers the old position file and the dataset head no
+longer lists the ingest-log feature. Archive the old `ingest-wal` directory
+before starting the format-2 build, which creates a new log. If either check
+cannot be made, keep the old build and directory for recovery; removing the
+directory could discard acknowledged exports.
+A valid format-1 position remains a refusal even when every segment is gone:
+that position may be the sole evidence of acknowledged exports.
+
+Native full-text search uses the same view and uncovered rows as a scan.
+A query builds a temporary run for those rows, applies retention and
+ranks the run together with the published index. No replica writes an
+index file or waits for the writer to publish one.
+
+The two-record model covers writer and follower replay, a delayed
+declaration racing a retry, and downgrade eligibility. It models the
+record sync before the witness sync and acknowledgement. The engine can adopt
+a readable unwitnessed tail on restart. Retrying a failed export can therefore
+duplicate its rows without an idempotency key; the exactly-once guarantee is
+for acknowledged exports. An attempted payload write, sync, position update
+or append task failure after admission has an unknown outcome; the OTLP error
+says retrying may duplicate rows. A refusal before admission, or proof that
+the writer never attempted an export, says the export was not stored.
+A writer that explicitly refuses an unwritten queued append reports that
+definite refusal. A reply lost when the writer stops unexpectedly has an
+unknown outcome, even if no reply reached the caller.
+A later append refused after the writer has failed is definitely unwritten;
+the append attempted at the failure retains its unknown outcome.
+When an idle witness fails before a waiting append is attempted, that append
+is definitely unwritten. If publishing a group's position fails, attempted
+records have unknown outcomes and the group's unattempted suffix is refused.
+A group write failure applies to the records selected for that device write;
+records left beyond the group limit were not attempted and are refused.
+A segment setup failure before the payload write refuses every queued export.
+The log serializes append admission with a clean stop. Appends sent before
+the stop are answered after sync or explicitly refused as unwritten; ones
+attempted after the stop are refused without entering the writer channel.
+The writer and follower model does not explore tail adoption. Its
+cursor-lock case holds a reader's shared position-file lock across a writer's
+failed reopen and retry. No replay callback may escape the failed owner claim.
+The `inherit-ready` control lets a blocked takeover serve the old replica
+snapshot, omitting a later acknowledgement.
+Delivering callbacks before the claim duplicates a record in the
+`replay-before-claim` control. Segment filename parsing and media damage are
+checked by real-file and engine tests. The recovery model abstracts the
+original copied prefix, later acknowledgements, a foreign segment, release
+capacity, interrupted clearing, a released copied prefix, a recovered
+append's idle witness, recopy of an adopted segment, and ambiguous failures. Its committed-prefix coverage
+requires an actual later acknowledged record to be returned by the read; a
+successful empty read does not satisfy it. A successful read of an intact
+copy is also required. Its ten negative controls each violate the
+corresponding invariant. Real-file and engine tests check these states against
+the WAL implementation. This is an abstract protocol model; it does not
+execute the WAL, compute byte checksums, or simulate cursor-file I/O.
+Acknowledging before either sync violates the durable
+acknowledgement invariants. A replica captures a position and reads the suffix
+while publication, further syncs and restart can interleave. The model
+checks the captured prefix exactly once. Media damage, lease transfer
+and query planning are outside the model. The missing-tail case removes the
+last record's segment after a crash and checks that the preserved cursor
+refuses the shortened log; controls show that ignoring the cursor or
+acknowledging before publishing it violates this requirement.
+
+Model: `ingest-log-design-2-exhaust`, `ingest-log-close-pending-2-exhaust`, `ingest-log-cursor-lock-2-exhaust`, `ingest-log-inherit-ready-2-exhaust`, `ingest-log-replay-before-claim-2-exhaust`, `ingest-log-ack-before-data-2-exhaust`, `ingest-log-ack-before-witness-2-exhaust`, `ingest-log-ack-before-cursor-2-exhaust`, `ingest-log-missing-tail-2-exhaust`, `ingest-log-ignore-cursor-2-exhaust`, `ingest-log-miss-live-2-exhaust`, `ingest-log-stale-follower-2-exhaust`, `ingest-log-stale-retry-2-exhaust`, `ingest-log-unordered-retry-2-exhaust`, `ingest-log-early-ready-2-exhaust`, `ingest-log-early-downgrade-2-exhaust`, `ingest-log-recovery-design-2-exhaust`, `ingest-log-recovery-refuse-read-2-exhaust`, `ingest-log-recovery-no-prefix-hash-2-exhaust`, `ingest-log-recovery-unbounded-adoption-2-exhaust`, `ingest-log-recovery-unbound-identity-2-exhaust`, `ingest-log-recovery-forget-release-2-exhaust`, `ingest-log-recovery-definite-error-2-exhaust`, `ingest-log-recovery-no-clear-marker-2-exhaust`, `ingest-log-recovery-forget-recovered-witness-2-exhaust`, `ingest-log-recovery-verify-released-prefix-2-exhaust`.
+Additional recovery control: `ingest-log-recovery-recopy-adopted-2-exhaust`.
+
 ## Data files
 
 Decisions D1 to D4 set how data files are written and found, and decision
@@ -1320,8 +1700,10 @@ matters only for a production local mode, which is not planned.
   choice of inputs, sizing, and every manifest a write records take their files
   from committed state or from what the writer itself wrote
   (`scans_from_manifest`, `snapshot_files_from_state` in `provider/table.rs`). A
-  manifest that cannot be read fails the scan; an empty manifest is an empty
-  table. Neither falls back to a listing, and no manifest is rebuilt from one.
+  manifest that cannot be read fails the scan, as does a current or protected
+  snapshot the state no longer keeps (never written, or forgotten after T);
+  an empty manifest is an empty table. None falls back to a listing, and no
+  manifest is rebuilt from one.
 - **The writer's record.** What this process wrote and no commit names yet is
   in the table's uncommitted-files record (`provider/uncommitted_files.rs`):
   each file the Vortex sink closes, under its snapshot or under the write's own
@@ -1403,8 +1785,9 @@ write, the object-native placement did not show the file. The same test counted
   same snapshot (an inline flush, a mem-tier checkpoint) never commits them. A
   retry after an unknown outcome writes new keys.
 - **Other writes write once too.** Overwrites, compaction outputs and
-  deletion vectors write under new names. A compaction names the files it
-  carries unchanged in place, so nothing is copied.
+  deletion vectors write under new names. A compaction names only the files it
+  read and wrote ([Compaction in place](#compaction-in-place)), so nothing is
+  copied.
 - **A keyed write into a new protected snapshot commits once.** A write that
   may replace rows (an upsert-mode write, a CDC burst into a keyed table, or
   any write into a table that holds tombstones) goes into a new protected
@@ -1507,6 +1890,62 @@ write, the object-native placement did not show the file. The same test counted
   table from the store: with two commits, a kill before the second left neither
   all the rows from before the write nor all from after it; with one record,
   every kill point leaves one or the other.
+- **An UPDATE commits once.** An UPDATE of a dataset without an upsert key
+  removes the rows it matches and adds their new versions. Both changes are
+  held back in the statement's held change (`with_one_change_commits` in
+  `crates/cayenne/src/catalog.rs`) and handed to the log as one record,
+  conditional on the table not having changed since the UPDATE read it. A
+  change in between refuses the attempt, which committed nothing, and the
+  UPDATE re-runs on the new head, up to three attempts, as decision C7's
+  re-run does (any change to the table is a conflict until read validation
+  lands). Then it reports the write conflict. A refused attempt that kept an
+  in-memory hold stops the statement instead, since its outcome is unknown
+  until the table reloads; each attempt's removal and addition also refuse to
+  stage while the outcome is unknown. Readers see the table before or after
+  the UPDATE, never between. Rows a change stream holds only in memory are made
+  durable in their own record before the held change opens, so the UPDATE never
+  carries them and no source position is acknowledged for rows only the
+  UPDATE's record would make durable.
+  - **Cancellation.** The in-memory holds an UPDATE takes are counted and
+    released when dropped. An UPDATE cancelled before its record was handed to
+    the log, with every hold released, changed nothing anywhere: its uploads
+    are orphans and the table is not reloaded. Any other unfinished UPDATE (its
+    record handed over, or a hold not released) marks its outcome unknown: the
+    table refuses queries until it reloads from the head. This cancellation
+    rule requires a catalog that holds the two legs as one change; a local
+    SQLite catalog finishes a split update after client disconnect once its
+    delete commits, even when its data path resembles an object-native path.
+    A committed change's detached publisher carries its own write admission,
+    taken before the commit while the caller is admitted. A replacement table
+    provider waits for that publisher to finish before opening over its pins.
+    If publication ends early, it marks the outcome unknown before releasing
+    its scan fences and write admission.
+  - **A volatile WHERE clause is refused.** The rows an UPDATE changes are
+    chosen once to compute their new versions and again to remove them. A
+    WHERE clause that calls a volatile function, such as `random()`, could
+    choose different rows each time, so the UPDATE is refused before it writes.
+    A volatile function in `SET` is computed once and is allowed.
+  - **A file the delete leg empties is taken out in the same record.** As for
+    a position delete that commits on its own (see *Lost races* below), a
+    file of the current snapshot left with no row gets no vector: the held
+    record takes it out of the snapshot and retires it, together with the
+    leg's vectors and the insert leg's new files. A delete in another deferred scope still writes
+    the vector, because the removal must be published under the scan fences
+    held from before the commit, and only the held UPDATE, which takes them
+    before it hands its change over and runs its publishes under them,
+    commits under that hold. A crash after the record lands leaves the
+    removal and the replacements durable together, so a restart lists
+    neither the emptied file nor the rows twice.
+  - Not covered: an UPDATE of SQLite-metastore partition children,
+    memory mode, and a table whose data is outside the object-native location.
+    There the insert leg renames its files into the snapshot's directory,
+    where a listing finds them before the change commits, so the legs commit
+    one after the other. An object-native dataset with `partition_by` keeps
+    one table whose data files carry their partition key, and uses the held
+    UPDATE for a statement that needs both legs when its data is inside the
+    object-native location.
+
+  Model: `held-update-held-exhaust`, and the controls `held-update-no-publisher-admission-exhaust` (replacement opens after the head commits but before its detached publisher finishes), `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold, past the retry's outcome check and the attempt's own, reads a table missing the matched row and reports success without applying it), and `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer, past both checks, applies twice an UPDATE whose rows still match after it, such as one that adds 1 to a column: once the table reloads the landed record, the retry reads a revision that includes it. The publication's condition fences only the earlier attempt's own copies, so the outcome checks are what keep the UPDATE from applying twice). The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
   atomically and moves no data, but only in directory buckets, and the
   `object_store` client does not expose it. With every write at its final key,
@@ -1516,6 +1955,280 @@ write, the object-native placement did not show the file. The same test counted
   uploads that never complete.
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
+
+### Compaction in place
+
+A small-file compaction of a table in the object-native location commits one
+`ReplaceFiles` action on the table's current snapshot: its inputs leave the
+snapshot's manifest, its outputs join it, and the position deletes the outputs
+already apply retire with the inputs. The snapshot id does not change, and no
+other file's entry does. A full rewrite, an overwrite, a reload and cold
+promotion still commit a new snapshot.
+
+**Why.** A compaction that committed a new snapshot restated every live file in
+it, carried the files appended during its encode into it, and held writers from
+that carry until its head CAS. Its manifest also gave every file a new
+`(snapshot, path)` key and one merged `seq` range, so most checkpoint pages
+changed at each compaction and uploaded again, and the replaced snapshot's delta
+repeated most live files (#17333). In place, the record names only the files
+the compaction read and wrote, appends commute with it, and the checkpoint
+pages of files it did not touch keep their bytes.
+
+**The action and its guards.** `ReplaceFiles { table_id, snapshot_id, inputs,
+outputs, applied_deletes }` applies only when:
+
+- `snapshot_id` is the table's current snapshot;
+- every input is a file of that snapshot's manifest, and of no protected
+  snapshot's: the applied vectors retire table-wide, so a protected snapshot
+  naming an input would lose its deletes;
+- the position deletes whose target file is an input, matched by file name, are
+  exactly `applied_deletes`: a delete that landed on an input after the
+  compaction read it names rows the outputs still hold, and a vector the
+  compaction applied that was replaced since names other rows;
+- each output is a new file, as for `AddFiles`, and is not an input, and no
+  retired file becomes live again (the guards every record keeps).
+
+Every output keeps the `seq` range its writer recorded, which covers the rows of
+its inputs only. `apply` retires the inputs and the applied vectors because
+they leave the live set, as for every record, and rebases the kept deltas of
+replaced snapshots that resolve through the current one, as any change in place
+does ([Replaced snapshots](#data-files-retirement-and-orphans)). A build that
+does not know the action refuses the record.
+
+**A race is not a corruption.** A guard that fails while a writer applies a
+record it built is otherwise a defect of the writer's own checks, and stops the
+log until the process restarts. The guards above meet ordinary races instead:
+a delete or an overwrite applied since the compaction read the table. `apply`
+reports them as lost (`ApplyError::Lost`); the writer then changes nothing,
+answers `ChangeOvertaken`, and keeps the log running. The compaction drops its
+outputs, which no record names, and a later pass picks again, so a lost replace
+leaves its inputs live and none of its outputs. Only these race guards, and the
+writer's source-live check of a delete below, report lost; every other guard,
+of this record or any other, still stops the log.
+
+**A position delete names a live file.** A delete is planned against the files
+a scan listed. If a compaction retired its target file since, the rows are in
+the compaction's outputs, and a vector on the retired file would leave them
+visible. So the writer refuses a record whose new deletion vector, in an object
+or inline, targets a file that no live snapshot names, as lost, and the delete
+is planned again against the outputs. A `Prepare`'s deletes are checked at the
+`Prepare`: its tables stay reserved until the `Resolve`, which must then
+commit. The check is the writer's, not `apply`'s. `apply` also replays the log
+and loads checkpoints, where a refusal fails the dataset's open: a record an
+older build committed, or a checkpoint that keeps a vector whose file has gone,
+must still load. A committed record passed the check when its writer applied
+it. The model checks the same split: the writer refuses the delete, and
+replaying the committed log, where an older build's vector on a retired file
+may sit, accepts it and reaches the writer's rows. Remapping a lost delete onto the outputs instead of planning it again is
+the next step ([Lost races](#lost-races)).
+
+**The commit.** The pass encodes its outputs at final keys with no table lock
+held, as before; the files stay in the writer's uncommitted set, so the orphan
+sweep keeps away from them. Then it holds the table's writers (the write lock,
+then the visibility lock) and checks: the snapshot it read is still current,
+its inputs are still listed, the picked files' delete vectors have the lengths
+it applied, the catalog's delete rows for them are those vectors, no
+earlier commit's outcome is unknown, and the table has no protected snapshot.
+A protected snapshot can name a file under an input's path, and retiring the
+applied vectors table-wide would drop its deletes. A table without a primary
+key publishes none (its staged writes clone into a new snapshot, which the
+first check catches), and the pass is not picked while one exists; the last
+check keeps that true if a write path ever publishes one during an encode. A
+table with a primary key differs in what it holds and checks (*With a primary
+key*, below). It withdraws the sorted-run claim, but not the maintained
+aggregates, since the outputs hold the rows the inputs showed. Then it buffers
+the record and commits it by its own head CAS. Without a primary key it holds
+the writers through the commit, as the snapshot commit did: a delete that
+planned against an input while the CAS was in flight would be refused as lost, and the delete path does not yet plan
+again on that error. Accepted, it publishes the change to the in-memory
+listing under the listing fence: the inputs out, the outputs in, a new listing
+generation, the applied vectors retired. Refused as lost, it drops the outputs:
+the guard ran on the writer's state before anything was sent, so no copy of
+the record can land. Any other failure is an unknown outcome, even a refusal
+that follows a lost answer.
+An unknown outcome is read back once the log has recovered: the recovery takes
+the log over at a new generation, so no copy of the record still in flight can
+land after the read. The record landed if the head names the outputs; it did
+not if the head still names every input, and the pass then deletes its
+outputs, which the head does not name. Anything else (outputs and inputs both
+gone, as when a later replace by another writer retired the outputs) leaves
+the table reloading from its catalog, with the outputs kept.
+
+**With a primary key.** The deletes of such a table name keys, not files. A scan
+hides a row of the current snapshot when any key tombstone names its key, so a
+tombstone recorded during the encode hides the row in the output as it did in the
+input, and the pass has no delete to check or retire:
+
+- *It retires no tombstone.* The output lacks the rows the tombstones hid at the
+  capture, but a file the pass left may still hold a row that one of them hides.
+  A tombstone goes only with a bake or a full rewrite.
+- *Its outputs keep the `seq` range of their inputs.* A bake prunes a tombstone
+  only when every row of the current snapshot was written after it, which it reads
+  from those ranges. An output that recorded a range starting at its landing would
+  let a bake prune the tombstone of a delete that landed during the encode, and the
+  output still holds that row.
+- *It commits beside protected snapshots and leaves them.* An upsert publishes its
+  row as one, under a tombstone for the version it replaces. The pass changes only
+  the files it names, and the guard on an input that a protected snapshot names
+  still applies.
+- *It holds neither the writers nor the listing fence through the commit.* The pass
+  does not wait for a write in flight to finish, commits beside an append that finished
+  during its encode, and takes the fence only to publish, so no scan waits on its storage
+  requests, and a write waits for the pass only when it needs a commit while one that the
+  pass began is in flight. The record's guards refuse it if the snapshot was replaced or an
+  input is gone. A scan that lists the snapshot between the commit and the publish reads
+  the inputs or the outputs, which show the same rows. An overwrite that lands in between
+  has replaced the snapshot by then, and the publish only expires its listing.
+- *It leaves its record for a write's commit to carry.* The log commits one record at a
+  time, so a commit of the pass's own makes a write that arrives meanwhile wait for one
+  more round trip. When a write ran beside the pass, it buffers its record and waits up
+  to a second for another commit of the dataset to take it, then commits it itself; with
+  no write beside it, it commits at once. Until then a write whose own changes have
+  committed acknowledges without waiting for that record or beginning a commit for it,
+  since nothing it acknowledges depends on it; a write whose changes are still buffered
+  carries the record along. One that asks in the instant between the buffering and the
+  wait does wait for the record, which can cost it a round trip. A table without a
+  primary key holds its writers, so no such commit can come and the pass commits at
+  once. A buffered record is taken back when its commit is known not to have landed, and
+  the snapshot keeps its id, so a read that sees buffered changes (a held change's legs)
+  neither answers from nor fills the table's cached listing of the snapshot, nor
+  publishes a scan view other scans reuse, either of which would otherwise name the
+  pass's outputs after it deletes them. Model:
+  `commit-joining-ordered-3-exhaust` holds;
+  `commit-joining-marks-scope-2-exhaust` (a pass run in a write's scope lets that
+  write's change join as well) finds a write acknowledged before its change commits, and
+  `commit-joining-keeps-dependents-2-exhaust` (a failed commit leaves the changes
+  buffered on top of it) finds one committed without what it was applied on.
+
+A table with a primary key that holds position deletes does not compact in place:
+its key tombstones and position deletes cannot be retired apart.
+
+**Which pass runs.** The small-file pass rewrites the files it picked, in place, and
+takes the full rewrite only for a table with `cayenne_cluster_by`, for a table sorted
+by inferred columns that has no primary key, for a keyed table with position deletes,
+and for a pick of every file of a keyed table while key deletes are pending, other than
+to lay the table out: the full rewrite encodes the same rows and drops those deletes.
+The full rewrite also runs on its own trigger, to drop the key deletes of rows in the
+current snapshot, which no bake reaches and no pass in place frees: once their vectors
+pile up, or once they hold more than a quarter of the query memory pool. On a
+`deletion_mode: key` table those runs take at most a tenth of the time, except that an
+index over its share of the pool waits only after a run that left it there. A pass in
+place leaves the protected snapshots, so the trigger that ran it goes on to merge them.
+
+**Layout.** An unpartitioned keyed table whose sort columns are inferred is laid out in
+place too, so a steady append does not discard the pass. One pass over every file writes
+the table by the columns its queries filter on; later merges write their outputs in the
+same order. Each file's entry records the order its compaction wrote it in
+(`FileEntry.layout`: the columns, and whether they sort the rows or place them on a
+Hilbert curve), and the table's layout is the one most of its bytes record. So it commits
+with the files, survives a restart, and is right whichever pass wrote them, a full
+rewrite included; an entry without one, as an append or an older build writes it, counts
+as in no order.
+
+- *It is advisory.* A compaction reads it to choose the order it writes, and nothing
+  else does: a scan never takes it as evidence of a file's order, and a build that does
+  not know the field skips it, which costs a pass and no rows. So it needs no `format`
+  or `features` change ([Encoding](#encoding)), and adds no guard to any action.
+- *It is in the entry, not the file's footer.* A compaction needs the layout of every
+  file to know the table's, and after a restart it would read every footer to learn it;
+  the statistics are in the entry for the same reason. It takes 48 bytes for two
+  20-character column names, beside an entry of about 1.1 KB for a table of 10 numeric
+  columns, most of it statistics. The files only a replaced snapshot names keep neither.
+- *It changes on evidence.* A layout prunes on some columns: the first of a sort, all of a
+  curve's. It is replaced only for a column it does not prune on, with at least 64 filtered
+  scans in this process, and more than twice those of the coldest column it prunes on, or,
+  where the new layout prunes on all of its columns too, half those of the hottest. A table
+  whose files record none takes the filtered columns at once. Filter counts are not stored:
+  after a restart they start at zero, and the layout stands until they pass that floor.
+- *It is paced.* A small-file pass that has files to merge may lay the whole table out
+  instead. Those passes take at most a tenth of a table provider's time, so alternating
+  filters cannot keep the table rewriting. One is also due once less than half of the
+  table's bytes are in its layout, unless that is the inferred order, which only merges
+  bring files into. After one fails, the picker's own choice of files is merged first, so
+  a table too large to sort whole still merges some of its files. A full rewrite, which
+  runs for its own reasons, picks the layout by the same evidence and is not counted.
+- *It does not wait for key deletes.* The pass runs while they are pending and keeps them;
+  their own trigger drops them. Otherwise a table with steady upserts would never be laid
+  out.
+
+**Index runs.** A full-text search reads every run its scan captured and fails
+when a live file has no run covering it, so the record that makes the outputs
+live also registers their runs: the outputs' full-text and lookup-index runs,
+uploaded during the encode, are `AddIndexRun` actions in the same record as
+`ReplaceFiles`, and land or are lost with it. The writer stages the full-text
+runs over exactly the files the outputs' manifest rows were built from, so the
+pass fails when any of them has no full-text observation, and it refuses to
+buffer the record unless the runs index as many rows as those manifest rows
+hold. The inputs' full-text runs stay registered, as after a compaction that
+commits a new snapshot; a search reads only the rows of live files, so they
+cost storage, not results. Full-text runs are never retired while a reader can
+reach a view that needs them: retiring one needs every file it covers gone from
+the current and every protected snapshot, and no reachable scan view that
+captured it. That rule is the same for both compaction paths and is not part of
+this record.
+
+**Readers capture their version.** A snapshot id names a logical version of the
+table, not a file set: a compaction in place changes the files under the same
+id. A scan's consistency comes from the state it captured. Its listing reads
+each snapshot's manifest rows, and for a table with a full-text index the
+table's index runs, from one committed state of the log, and the scan view
+carries them with each file. The view also captures whether those files are
+one sorted run: it reads the sorted-run claim after the listing, and a write
+that adds files withdraws the claim before the catalog names them, so a claim
+still naming the snapshot then describes the listed files. Everything the scan
+reads afterwards (row counts, runs, statistics, deletes, the sorted-run claim)
+comes from that capture, never from a second read by snapshot id, which can
+name other files. Caches that outlive a view are keyed
+by immutable objects (a data file, a run) or by the listing generation an
+in-place commit bumps. The release of a retired input's cached segments waits
+for every view whose files were listed before the commit that retired it,
+whatever snapshot the view names
+([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
+
+With a primary key, model: `replace-in-place-keyed` holds;
+`replace-in-place-keyed-no-tombstones-kept` (the pass retires the tombstones it
+applied, and a row in a file it left comes back) and
+`replace-in-place-keyed-range-from-landing` (a bake prunes the tombstone of a delete
+that landed during the encode) each find a violation.
+`replace-in-place-keyed-range-from-capture` holds: an output may record that it starts
+above every sequence at its capture, whose deletes it applied. The engine records the
+inputs' lower range, so a bake prunes less than it could.
+
+Model: `replace-in-place`, `replace-in-place-overwrite`,
+`replace-in-place-two-passes`, `replace-in-place-carry-switch` hold;
+`replace-in-place-two-passes-no-input-guard` (two passes over one file both
+land), `replace-in-place-no-applied-deletes-guard` (a delete that landed during
+the pass comes back), `replace-in-place-delete-no-source-live-guard` (a delete
+on a retired input leaves its row in the output),
+`replace-in-place-carry-switch-no-snapshot-guard` (after a switch that carries
+the inputs, the replace edits the replaced snapshot's manifest and its output
+is stranded), `replace-in-place-readback-ignores-head` (a pass deletes a
+live output), `replace-in-place-readback-unfenced` (a read-back runs while
+a copy of the record is in flight, which then lands over the deleted output)
+and `replace-in-place-refused-resend-deletes` (after a lost answer, a refusal of
+a later copy is taken to mean the record did not land, though the first copy
+did) each find a violation. `replace-in-place-overwrite-no-snapshot-guard`
+holds: an overwrite retires every input, so the input guard alone refuses the
+replace; the snapshot guard is needed only once a snapshot switch carries files
+while a compaction runs, which no switch does today (cold promotion and full
+rewrites hold the compaction lock). `replace-in-place-no-output-name-guard`
+holds: a resent record's inputs were retired by its first copy.
+`replace-in-place-legacy-log` holds with an older build's deletion vector on a
+retired file in the log; `replace-in-place-legacy-log-check-in-replay`, which
+applies the source-live check in replay too, finds a committed log that no
+longer replays. With a scan that captures the head in one read,
+`replace-in-place-reader` holds, and so does
+`replace-in-place-reader-retire-runs-after-readers`, which retires a run only
+once no snapshot names its file and no scan holds a capture naming it, and
+retires a run a scan captured once that scan has finished. No engine path
+retires a full-text run yet: this run checks the rule that retirement must keep,
+with one scan; the change that adds retirement models it with several.
+`replace-in-place-reader-rereads-manifest` (the scan reads its files back by
+the captured snapshot id, which a replace has since changed),
+`replace-in-place-reader-no-output-runs` (a replace lands without its output's
+run, and a later scan finds a live file no run covers) and
+`replace-in-place-reader-retire-input-runs` (a replaced file's run is retired
+while a scan that captured it can still reach it) each find a violation.
 
 ### Deletion vectors under CDC
 
@@ -1565,6 +2278,101 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   holds 64 key deletion vectors (`DELETION_VECTOR_RECLAIM_TRIGGER`) rewrites its
   current snapshot whole, paced, and the compaction's commit drops the vectors
   at or below its cutoff, so the count stays bounded under a steady stream.
+- **A merge when no rewrite can apply them.** A table whose current snapshot
+  holds no rows (every row an `INSERT INTO` writes to a keyed table is in a
+  protected snapshot) has nothing for that rewrite to apply its vectors to.
+  At the same trigger it merges its pure key vectors (no data file, no
+  re-insert sequence) into one merged key file, in one record that removes
+  them and adds it (`merge_key_deletion_vectors`, `replace_key_delete_files`).
+  The merged file holds each key at its highest delete sequence, which is what
+  a reader takes when it merges vectors, so the deletion index and every row's
+  visibility stay the same, and no delete is cleared. The record applies only
+  while every input is still live, checked under the writer's lock, so a
+  removal by an overwrite, a rewrite or a sweep after the merge read its list
+  makes the merge change nothing. A vector that holds a key with a re-insert
+  record (an insert record, or a key of a re-inserting vector) is not merged: a
+  tombstone clear at a sequence between that key's delete and the merged
+  vector's recorded sequence would remove the record and keep the tombstone,
+  and hide the row. The sweep and the clear remove the re-inserting vector by
+  its own recorded sequence, so the same holds for them. A re-insert can
+  publish after the merge listed the table: a pipelined upsert reserves its
+  sequences, and commits its deletes with its data later. So the merge lists
+  with no lock held and checks its inputs again before it commits: no input
+  key has an insert record or is in a re-inserting vector it did not list,
+  and no input is at or above a delete still in the mem tier. It runs the
+  check first with no lock held, reading the keys of each re-inserting vector
+  committed since the listing. It then runs the check again from the
+  catalog's in-memory state alone, with no object read, under `write_lock`
+  (taken once no staged write is between reserving and publishing) and
+  `mem_checkpoint_lock` (after `write_lock`). There a re-inserting vector the
+  first check did not read stops the merge. It commits under the same locks.
+  If any check fails, it commits nothing and deletes the merged object. A
+  write that starts later takes sequences above every input. If the commit
+  reports an error, the merge reads the catalog back. When the catalog does
+  not name the merged vector, the merge deletes it. When the read fails too,
+  the outcome stays unknown, as after any commit whose outcome is unknown. A vector that holds more deletes than all the
+  smaller inputs together stays out of the merge, so each delete is rewritten
+  about log2(deletes) times. The record retires the inputs like any removal.
+  - *No prune splits a key vector that spans sequences.* A bake prunes
+    the in-memory index by each key's sequence, but the deletion-vector sweep
+    removes a vector by its recorded sequence, the highest of its keys. A merged
+    vector, and a mem-tier checkpoint's vector for several sequences, hold keys
+    below that sequence. A cutoff between such a vector's lowest key and its
+    recorded sequence would drop the lower keys from memory and keep them on
+    disk: an insert of such a key then finds no tombstone and records no
+    re-insert, and the next open hides the row. So the table keeps the span
+    (lowest key, recorded sequence) of each such vector in memory
+    (`KeyVectorSpans`), by the vector's path: the path names the vector from
+    its write on, while the catalog assigns its delete file id only when it
+    commits it. It adds a span before the commit that makes the vector
+    live: at the vector's write (merge or checkpoint), and at each load of the
+    deletion index (open, refresh, recovery), before the loaded index is
+    published. The bake lowers its prune cutoff to the highest one that splits
+    no span (`UnsplitCutoff`), and checks again under the listing fence, where
+    it publishes the prune, that no span added since splits it; if one does,
+    it drops the prune and a later bake makes it. Pruning less than a bake may
+    is always sound, as the bake keeps every tombstone above its cutoff anyway.
+    A span leaves the set when a published prune covers it whole. The guard is
+    in the bake, not in the merge, so it holds for every cutoff source: the
+    prefix's data sequences, the delete fence and the oldest delete still in
+    the mem tier, the cold cap and the inline floor, including a source that
+    appears after the merge, such as a write that reserved its sequence before
+    the merge and publishes after it.
+  - *Clears that remove vectors and the index together use the same rule.* On
+    a table with a cold tier, three paths remove vectors (and insert records)
+    at or below a cutoff in the catalog and drop the keys at or below it from
+    the index: the tombstone clear after a datalake compaction, a promotion
+    that keeps the tombstones above a cutoff without rewriting them, and a
+    current-snapshot rewrite capped at the oldest datalake file. Each lowers
+    its cutoff to one that splits no span before it uses it, and uses that one
+    value for the catalog and for the index. Clearing less in both alike is
+    sound: the cutoff was chosen so that no tombstone at or below it hides a
+    row. A promotion that rewrites the tombstones it keeps replaces every
+    vector, one per sequence, so it splits none. A mem-tier checkpoint or seal
+    adds its vector's span, commits the vector and publishes its keys all
+    under `mem_checkpoint_lock`, and with one shard it takes no `write_lock`.
+    So the clear after a datalake compaction holds `mem_checkpoint_lock`
+    (after `write_lock`, the order every holder of both uses) from its span
+    read to its prune: no vector its read did not see can publish keys the
+    prune would drop. The current-snapshot rewrite reads its cap, commits and
+    clears the index under `listing_fence`, under which a checkpoint
+    publishes its keys, so a checkpoint's keys reach the index only after the
+    clear. A promotion holds `write_lock`, which every apply takes, and
+    checkpoints the mem tier before it reads anything, so no checkpoint has
+    deletes to publish while it runs.
+  - *Merge groups keep the bake from pruning less.* The merge reads, under the
+    writer's lock, every sequence a cutoff is taken from (protected snapshot
+    tags, each data file's sequence range, each inline entry, insert records,
+    and the other vectors' sequences), and merges only vectors between the same
+    two of them; a vector whose own keys span one is not merged, nor is a
+    vector at or above the oldest delete still in the mem tier. This is not
+    what keeps a prune from splitting a merged vector; it keeps the bake from
+    having to lower its cutoff. Without a cold tier, the current-snapshot
+    rewrite clears at a sequence high-water mark, at or above every vector's
+    recorded sequence, so it splits no vector. A table with a cold tier does
+    not merge: its datalake retention reads single keys, and merged vectors
+    would make its clears lower their cutoffs more often. Each group commits
+    as its own record.
 - **Sealed rows stay inline in the log.** A seal makes the mem-tier's rows
   durable as an inline record. Writing them as a data file instead makes the
   log smaller but the reopen and the commits slower (measured below), and a
@@ -1866,12 +2674,15 @@ their own (decision D2). The sweeps run in the writer's process.
   rule of their own. Delta Lake (`remove` tombstones), DuckLake (`end_snapshot`,
   then scheduled for deletion) and Iceberg ("the snapshot in which it was
   deleted") retire files the same way.
-- Checkpoints carry the retired set. `ForgetRetired` takes keys out of it: the
+- Checkpoints carry the retired set, each key with its size: forgetting a file
+  can forget the replaced snapshots whose entries named other retired files,
+  and the sweep still counts their bytes. `ForgetRetired` takes keys out of it: the
   sweep commits it after deleting them, in one record with the removal of their
   entries and statistics. `apply` does not check that the files are gone; the
   sweep's order does.
-- A retired file keeps its entry until it is forgotten, so a scan that captured
-  it just before the commit still reads it.
+- A retired file keeps its entry while a kept replaced snapshot names it, so a
+  scan that captured it just before the commit still reads it. Forgetting the
+  file forgets those snapshots (see the replaced snapshots below).
 
 **The retention.**
 
@@ -1888,8 +2699,54 @@ their own (decision D2). The sweeps run in the writer's process.
   T; a durable removal time is deferred.
 - Scans hold nothing back: T alone protects a query, on the sweeping instance as
   on any other. A restore point holds the table's file deletions.
-- **Snapshots share files.** A compaction keeps a file it carries in place, so
-  several snapshots can name one file. Per-file retirement needs nothing more:
+- **A retired file leaves the process's caches at its retirement, not at its
+  deletion,** once no scan that may still open it runs (#17365). Released while
+  such a scan runs, the file is read from the store again and its segments are
+  cached again until it is deleted. The rule uses the log's commit numbers.
+  Each state the catalog serves carries the commit of the last record it
+  holds: a writer's state the commit its last accepted record carries (records
+  joined into one commit arrive as one), a replica's the last entry it followed,
+  a copy's the version it switched to, and a reload or takeover the last record
+  it replayed. Each table's state also carries the commit at which its retired
+  set last changed; commits that leave the set alone, of appends, positions or
+  other tables, do not move it. A listing of a snapshot carries the commit of
+  the state it was read from, taken from the same state as its files, and only
+  when that state holds the snapshot live: a state can still resolve a
+  snapshot it replaced, and that listing carries none. A scan, or a cached scan
+  view, pins the lowest commit of the listings it captured, or none if one
+  carries none. A release carries the commit at which the retired set changed,
+  read with the retired keys. A file retired by commit c is in no listing of a
+  live snapshot read at c or later, since a later state holds every record of
+  an earlier one and a retired file is never live again. So the release waits
+  only for pins below c or without a commit, whatever snapshot they name: a
+  compaction committed in place retires files from a snapshot that stays
+  current ([Compaction in place](#compaction-in-place)). Every in-memory
+  source a capture can read from holds the release the same way, at its
+  stamp: the listing cached for reuse at the commit it was read at, a
+  replica's adopted state at its commit, and a current or protected snapshot
+  memory names that is not live in the state unstamped, as between a commit
+  and its publish. A capture takes its pin when it starts, unstamped until it
+  records what it listed, and a replica's reload of a table holds unstamped
+  from before it reads the catalog until it has published what it read, as
+  does a writer's recovery of a commit whose in-memory publication was cut
+  short. That recovery publishes what it read only if memory's protected
+  snapshots have not changed since it read them, and otherwise reads them
+  again. Otherwise a merge that committed and published in between would
+  have the snapshots it retired put back in memory, and scans would read
+  them after their files are deleted at T.
+  The release is due once no holder is below c. Scans and
+  views listed at c or later never hold the release, so a steady query load
+  does not defer it. A release with no commit, of a retired snapshot directory
+  on local disk, keeps the pin order: it fixes a boundary, the next pin
+  number, under the listing fence, and waits for the pins before it that name a
+  snapshot neither current nor protected. Either way the release is made at T
+  at the latest. Only what the caches hold waits; query results do not depend
+  on it, and deletion at T is unchanged, so the protocol model does not cover
+  it.
+- **Snapshots share files.** A record that makes a new snapshot keeps the files
+  it carries in place, so several snapshots can name one file. A compaction
+  committed in place makes no snapshot ([Compaction in place](#compaction-in-place)).
+  Per-file retirement needs nothing more:
   a carried file is never removed, so it is never retired. A snapshot-level rule
   that keeps only the files live snapshots reference is not enough once files
   are shared ([Data-files model](#data-files-model)).
@@ -1900,9 +2757,11 @@ A query captures a snapshot and resolves its manifest (each file's entry and the
 commit-sequence range the snapshot tags it with) for up to T. So the state keeps
 a snapshot a record replaces until T has passed. Keeping it as a full manifest
 grows the state, and every checkpoint, with replaced snapshots times live files
-(#17333): a compaction carries most files into its new snapshot and stamps one
-merged range on all of them, so each replaced snapshot repeats nearly every
-live file's entry with an older range. And since only files are retired,
+(#17333): a compaction that made a new snapshot carried most files into it and
+stamped one merged range on all of them, so each replaced snapshot repeated
+nearly every live file's entry with an older range. A compaction committed in
+place replaces no snapshot ([Compaction in place](#compaction-in-place)), but
+overwrites, full rewrites and cold promotion still do. And since only files are retired,
 nothing ever forgot a replaced snapshot's entries for files still live.
 
 - **Live snapshots keep full manifests.** A record that replaces snapshot S
@@ -1968,9 +2827,23 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   `ForgetSnapshots`, for a snapshot still kept under the generation it timed.
   A table whose files the sweep does not delete by name still forgets them. `apply` also forgets every kept
   snapshot that resolves through a forgotten one, so no delta names a missing
-  snapshot; with one timer per pass that cascade never fires, because a
-  snapshot that resolves through S was replaced before S. Forgetting a retired
-  file removes it from every delta's `own`. A replaced
+  snapshot. The snapshot pass alone never needs that cascade, because a
+  snapshot that resolves through S was replaced before S. The sweep forgets
+  retired files in a separate pass with its own timers, which may come due
+  before the snapshot pass observes a snapshot whose delta names the file.
+  Forgetting a retired file therefore also forgets every kept snapshot whose
+  `own` names it, with the snapshots that resolve through it (a file an
+  in-place change retired may be named only by a later snapshot's delta, which
+  earlier ones resolve through, so here the cascade is required): without the file
+  it would resolve to a manifest it never had, and a scan of it would miss
+  rows. That is safe, because a query of such a snapshot started before the
+  file was retired, more than T ago. `apply` refuses a record that forgets a
+  file of a snapshot the same record changes or makes live, and the writer
+  commits the forget only while no change to the table is buffered, so the
+  forget is never joined to one. The rule applies when a log is replayed; a
+  checkpoint written by a build without it already states the snapshot
+  without the file, and nothing can tell. No release has that format: 2.5.0
+  is the first stable object-native one. A replaced
   snapshot keeps its own entries (the files only it names) without their
   recorded statistics, which were most of a checkpoint's bytes: the files it
   shares with its successor resolve with the successor's. A scan plans on a
@@ -1995,8 +2868,8 @@ Model: `snapshot-deltas`, `snapshot-deltas-revival`,
 `snapshot-deltas-forget-ignores-retention`, `snapshot-deltas-drops-ranges`,
 `snapshot-deltas-drops-changed`, `snapshot-deltas-no-rebase`,
 `snapshot-deltas-carry-no-version-check`, `snapshot-deltas-timer-by-id`,
-`snapshot-deltas-no-cascade` and `snapshot-deltas-no-cascade-revival` (hold:
-the cascade is not required).
+`snapshot-deltas-file-forget-keeps-snapshot`,
+`snapshot-deltas-no-cascade` and `snapshot-deltas-no-cascade-revival`.
 
 **The retirement sweep.**
 
@@ -2004,7 +2877,12 @@ the cascade is not required).
   retirement record is not settled: the log is stopped, a change to the table
   is not committed yet, or a transaction across datasets reserves the table.
 - It deletes only the files that the retired set names, by name, never by a
-  listing or a prefix.
+  listing or a prefix, and counts each deleted file at the size the retired set
+  holds for it (`cayenne_maintenance_reclaimed_bytes_total`), not from entries a
+  snapshot forget may already have taken. A file it deleted whose forget did
+  not commit (a failed delete in its batch, a deferred forget) is deleted again
+  by a later pass but counted once, by the process that deleted it; a restart
+  in between counts it again.
 - **Deletes are batched.** They go through `delete_stream`, which an S3 store
   sends as `DeleteObjects` requests of up to 250 keys (`DELETE_BATCH`,
   `dataset_storage.rs`). The sweep forgets each batch in one record.
@@ -2361,9 +3239,18 @@ H.
   `SetFileStats` (9) and `RemoveFileStats` (10) as no-ops because per-file
   statistics come from the file entry or its [footer](#statistics).
 - **Upgrade compatibility:** a feature is read by release N and
-  written from N+1.
+  written from N+1. Before the format freezes at 2.5.0, a new action may be
+  read and written from the same release: `ReplaceFiles` (49) is, so a build
+  without it refuses a dataset a newer build compacted, with the message above.
+- **A new check on an existing action runs where a writer builds records, not
+  in `apply`.** `apply` replays logs older builds wrote and loads checkpoints,
+  and must accept every record they committed; a record that fails the newer
+  check there would make the dataset fail to open. The writer checks each
+  record it builds, so no record it commits fails the check
+  ([Compaction in place](#compaction-in-place)).
 
-Model: `unknown-action-refusal`, `unknown-action-skip`.
+Model: `unknown-action-refusal`, `unknown-action-skip`, `unknown-action-upgrade`,
+`unknown-action-upgrade-check-in-apply`.
 
 ## Concurrent writers
 
@@ -2381,7 +3268,9 @@ compaction can change.
 
 ### Maintenance beside the writer
 
-One ingest writer per dataset stays. Compaction, the bake and cold promotion run
+One ingest writer per dataset stays. Today a merge runs on another instance only
+when [the writer hands it out](#merges-the-writer-hands-out). Next, where the
+writer's commits become the limit, compaction, the bake and cold promotion run
 on any node and commit by CAS, racing the writer, under leases over file sets: a
 compaction group in one key range, or a file-group range for the bake. They need
 the lost-race classes below, but not key footprints or the lost-race `seq` rule:
@@ -2408,6 +3297,66 @@ not enough. GC on another node holds a GC lease for its empty commits
 
 Model: `remote-maintenance`, `remote-maintenance-prepare`, `remote-maintenance-minimal-lease-outside-head`, `remote-maintenance-no-retry-lease-check`, `remote-maintenance-no-stable-high-water`, `remote-maintenance-no-committed-cutoff`, `remote-maintenance-no-file-set-lease-no-guard-revalidation`.
 
+### Merges the writer hands out
+
+A merge of protected snapshots runs on any instance that shares the location,
+and the writer commits it. The writer keeps the one place that commits, so a
+merge needs no lease and no CAS of its own, and never makes an ingest commit
+lose the head: its swap rides in the writer's next record.
+
+1. **Ask.** Each replica asks each dataset's writer for a merge every 5 seconds
+   (`TakeMerge` on the internal `PublisherService`), and runs one at a time. It
+   asks every writer again after each merge that commits, and none while it
+   merges.
+2. **Hand out.** The writer chooses inputs as for a merge of its own, claims
+   them in memory, commits what it holds buffered, and then answers with the
+   inputs, their files and deletion thresholds, the id of the merged snapshot,
+   and the merge's *cutoff*: the
+   newest delete it saw, below any delete still only in its memory.
+3. **Merge.** The replica reads the head after the answer arrived, so its state
+   holds every delete up to the cutoff. It merges the inputs only if it holds
+   exactly the files named, uploads the outputs with create-only `PUT`s, and
+   returns their names, sizes and statistics (`Publish` with `replace_files`).
+   When every row was deleted it returns none, and the merge commits empty.
+   It deletes nothing, since a merge whose answer was lost may have committed.
+4. **Commit.** The writer takes only a merge it has on record, with the inputs and
+   the cutoff it handed out. It holds the outputs against its orphan sweep, then
+   checks them: each is in the store with its declared size and is too young for
+   an earlier sweep to have taken, their rows add up to the rows the merge
+   wrote, and the rows written and deleted add up to the rows the inputs'
+   entries record. It swaps the snapshots under its buffered state with the
+   cutoff as the output's threshold, and waits up to a second for a write's
+   commit to carry the swap.
+
+The guard is that every input is still live when the swap is applied; claims
+only avoid duplicate work. Deletes committed after the cutoff stay in the
+index and apply to the output when it is read. An input may have a threshold
+above the cutoff when no delete is only in the writer's memory, since an insert
+of a new key records no delete. Every later delete then has a higher sequence
+than the inputs. The writer checks that again just before the swap, and drops
+the merge if a delete surfaced between the cutoff and an input's threshold, as
+it would hide rows the input was exempt from.
+
+**A merge that does not come back.** A claim lasts one compaction interval, at
+least 30 seconds, and the time to merge its bytes at 16 MiB/s, at most 20
+minutes, well within the orphan sweep's age floor. Past it the writer merges
+those snapshots itself, as it does a merge that no replica takes within one
+interval, and one it refused. A late result still commits if the writer has not
+merged its inputs yet. The record is lost with the writer: its successor hands
+out anew and takes no merge the old writer handed out, whose files the orphan
+sweep removes. A return the writer has no record of, or that comes while an
+earlier one of the same merge commits, gets an error, not a refusal, since the
+merge may have committed or may yet.
+
+Returned merges have places of their own in the writer's queue of commits, so
+merges that wait for storage never keep a staged batch waiting.
+
+Only the merges of protected snapshots of tables that delete by key are handed
+out. The bake, merges of the current snapshot's small files, and tables with a
+lookup or full-text index stay on the writer.
+
+Model: `compaction-handout-protected`, `compaction-handout-protected-reached`, `compaction-handout-protected-no-input-guard`, `compaction-handout-protected-checks-committed`, `compaction-handout-protected-cutoff-ignores-memory`, `compaction-handout-protected-cutoff-at-landing`, `compaction-handout-protected-hands-out-above-cutoff`, `compaction-handout-protected-reads-older-head`; the holds, the sweep and lost answers: `compaction-handout-keyed`, `compaction-handout-sweep-ignores-hold`, `compaction-handout-holds-retired-output`, `compaction-handout-delete-on-refusal`.
+
 ### Lost races
 
 A loser reads the winners and checks its guards and footprint against theirs
@@ -2427,8 +3376,8 @@ target committed earlier:
 |---|---|---|---|---|
 | append | commute | commute | commute | commute |
 | keyed write | commute | blind upserts: commute (the later commit's `seq`s win); a write whose form depended on a read: retryable | commute (outputs inherit input sequences) | commute |
-| maintenance | commute | commute | conflict iff inputs intersect | rebasable: remap its positions onto my outputs |
-| position delete | commute | commute | rebasable: remap onto its outputs | commute |
+| maintenance | commute | commute | conflict iff inputs intersect | retryable: the applied-deletes guard refuses me and I re-plan; later rebasable (remap its positions onto my outputs) |
+| position delete | commute | commute | retryable: the live-target check refuses me and I am planned again; later rebasable (remap onto its outputs) | commute |
 
 A position delete that leaves no row in a file takes the file out of the
 snapshot in the same record instead of writing a vector for it. Against
@@ -2446,7 +3395,10 @@ is a conflict, never a silent success. If the delete commits first, the
 compaction applies it or re-plans. Compactions keep mappings while any position
 delete planned before them can still retry.
 
-Model: `position-delete*`.
+A compaction committed in place takes the retryable class today, both ways
+([Compaction in place](#compaction-in-place)).
+
+Model: `position-delete*`, `replace-in-place*`.
 
 ### Concurrent ingest writers
 
@@ -2477,7 +3429,10 @@ equals running the accepted writes one at a time in commit order.**
   rows).
 - **Retry and re-plan.** No conflict: keep snapshot, actions and footprint and
   retry under the `seq` rule. A conflict: discard the actions and re-run the
-  statement on the new head, up to a bounded number of attempts.
+  statement on the new head, up to a bounded number of attempts. Implemented
+  so far for an UPDATE of a dataset without an upsert key, which treats any
+  change to its table as a conflict (`apply_update` in
+  `crates/cayenne/src/provider/update_exec.rs`; see *An UPDATE commits once*).
 - **A transaction validates as one unit.** `BEGIN` fixes one snapshot, each
   statement reads it plus the transaction's earlier writes, and `COMMIT`
   publishes one record whose footprint is the union over every statement,
@@ -2596,7 +3551,10 @@ Replicating data, and the state one way, works with a single writer
   the copy and does not connect to the datasets' sources. It creates or
   deletes nothing, takes no lease, and runs no recovery or collector.
   A replica opens a dataset's log on its first lookup. A dataset whose head
-  has not arrived stays unready while other datasets open. A copy holds no
+  has not arrived stays unready while other datasets open, and so does one whose
+  head has arrived without the writer's record of a completed initial load
+  (`spice_sys_initial_load`), which the writer commits to the dataset's log
+  after the load. A copy holds no
   cold-tier files because the writer refuses `cayenne_datalake_location` with
   a state location.
 - **Read and served positions.** The read position is the newest commit whose
@@ -2695,7 +3653,7 @@ The direction document links here; this is the one list.
 | An exact-key PK index on by default for caching datasets | The caching workload of [Small writes](#small-writes); a behavior change, so an Enhancement |
 | Versioned buckets: GC removes noncurrent versions by version id once replicated (preferred), or the docs require a lifecycle rule | Design review |
 | The backfill rule alongside live CDC | Specification, before parallel loaders exist |
-| Clusters under shared state: the cluster acceleration flow, which keeps SQLite today | Mapping the current flow |
+| One snapshot for a cluster query that reads a dataset's partitions from several executors (#17904) | Specified as a snapshot token the scheduler chooses from the head; implementation follows |
 | Source-version ordering (deferred, decision C4) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
 | Multi-region readers of replicated data: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |

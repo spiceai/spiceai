@@ -5,8 +5,8 @@ name: build_release
 # runners and keeps them, with the install scripts and a SHA256SUMS manifest of
 # them all, as artifacts of this run. Each of those files
 # gets a build provenance attestation. It creates no tag and publishes nothing.
-# publish_release publishes them after approval, and creates the release tag at
-# the commit this run built.
+# publish_release attaches them to the draft release and prints the command
+# that publishes it, which creates the release tag at the commit this run built.
 on:
   push:
     # Release branches build for the same reason trunk does: the `build` job uploads
@@ -444,7 +444,8 @@ jobs:
           subject-digest: sha256:${{ needs.build-ci-store.outputs.spiced-odbc-sha256 }}
 
   # publish_release checks every artifact against this manifest before it
-  # publishes, and publishes exactly the files it lists, plus the manifest. It
+  # attaches it, and the release holds exactly the files it lists, plus the
+  # manifest. It
   # finds this run by the manifest's artifact name, which carries the version,
   # so the manifest is uploaded last: a release build that misses a file, or
   # whose attestations fail, never uploads it, and publish_release never finds it.

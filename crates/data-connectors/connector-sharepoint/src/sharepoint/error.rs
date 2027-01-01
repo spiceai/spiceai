@@ -43,6 +43,26 @@ pub enum Error {
     #[snafu(display("Error interacting with Microsoft Sharepoint: {e}", e=resolve_graph_failure(source)))]
     MicrosoftGraphFailure { source: Box<GraphFailure> },
 
+    #[snafu(display(
+        "Failed to download SharePoint file '{name}' (id '{id}'): Microsoft Graph answered HTTP {status}: {message}. Check that the application can read the file, or query the dataset without its 'content' column. For details, visit: https://spiceai.org/docs/components/data-connectors/sharepoint"
+    ))]
+    DownloadRefused {
+        name: String,
+        id: String,
+        status: u16,
+        message: String,
+    },
+
+    #[snafu(display(
+        "Failed to find the SharePoint {kind} '{name}': {count} have that name. Name one by its ID instead, as in 'sharepoint:{kind}Id:<id>/root'. IDs: {ids}. For details, visit: https://spiceai.org/docs/components/data-connectors/sharepoint#from-formats",
+        count = ids.len(), ids = ids.join(", ")
+    ))]
+    AmbiguousName {
+        kind: &'static str,
+        name: String,
+        ids: Vec<String>,
+    },
+
     #[snafu(display("Error parsing document: {source}"))]
     DocumentParsing { source: document_parse::Error },
 
@@ -59,6 +79,21 @@ pub enum Error {
         id: String,
         source: serde_path_to_error::Error<serde_json::Error>,
     },
+}
+
+/// Describes a request that got no complete response, in one line that ends in its root cause.
+fn request_failure(e: &reqwest::Error) -> String {
+    let causes = std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source());
+    let cause = causes.last().map_or_default(ToString::to_string);
+    if e.is_redirect() {
+        "Microsoft Graph sent a redirect that Spice does not follow".to_string()
+    } else if e.is_connect() {
+        format!(
+            "could not connect to Microsoft Graph: {cause}. Verify that Spice can reach https://graph.microsoft.com"
+        )
+    } else {
+        format!("the request to Microsoft Graph failed: {cause}")
+    }
 }
 
 /// Resolves a `GraphFailure` into a human-readable error message.
@@ -91,6 +126,7 @@ pub(crate) fn resolve_graph_failure(e: &GraphFailure) -> String {
                 )
             }
         }
+        GraphFailure::ReqwestError(e) => Some(request_failure(e)),
         _ => None,
     }.unwrap_or(e.to_string())
 }

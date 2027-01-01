@@ -35,6 +35,7 @@ use async_trait::async_trait;
 use std::{collections::HashMap, sync::Arc};
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl MetadataCatalog for ObjectNativeCatalog {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -180,6 +181,33 @@ impl MetadataCatalog for ObjectNativeCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).commit_pending_for(table_id).await
+    }
+
+    async fn table_change_revision(&self, table_id: &str) -> Option<u64> {
+        self.for_table(table_id)
+            .table_change_revision(table_id)
+            .await
+    }
+
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        base: u64,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .commit_held(table_id, base, actions)
+            .await
+    }
+
+    async fn commit_pending_for_joining(
+        &self,
+        table_id: &str,
+        join_for: std::time::Duration,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .commit_pending_for_joining(table_id, join_for)
+            .await
     }
 
     async fn settle_changes(&self) -> CatalogResult<()> {
@@ -431,6 +459,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .remove_delete_files(table_id, delete_file_ids)
             .await
     }
+    async fn replace_key_delete_files(
+        &self,
+        table_id: &str,
+        replaced_ids: &[String],
+        replacement: DeleteFile,
+    ) -> CatalogResult<bool> {
+        self.for_table(table_id)
+            .replace_key_delete_files(table_id, replaced_ids, replacement)
+            .await
+    }
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
         self.for_table(table_id).clear_delete_files(table_id).await
     }
@@ -527,6 +565,18 @@ impl MetadataCatalog for ObjectNativeCatalog {
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_compaction(table_id, replaced_snapshot_id, new_snapshot_id)
+            .await
+    }
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .commit_replace_files(table_id, snapshot_id, inputs, applied_deletes, outputs)
             .await
     }
     async fn commit_compaction_fenced(
@@ -687,6 +737,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self.dataset_for_read(table_name)
             .await?
             .verify_existing_stored_data_files(table_name, verify_digests)
+            .await
+    }
+    async fn verify_catalog_table_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
+        self.dataset_for_read(table_name)
+            .await?
+            .verify_catalog_table_data_files(table_name, verify_digests)
             .await
     }
     async fn clear_snapshot_files(&self, table_id: &str) -> CatalogResult<()> {
