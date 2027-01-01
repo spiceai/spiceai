@@ -39,6 +39,7 @@ use data_accelerator_api::BootstrapStatus;
 use data_components::cdc::ChangesStream;
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
+use datafusion_expr::Expr;
 use futures::future::BoxFuture;
 use opentelemetry::KeyValue;
 use rand::RngExt;
@@ -159,6 +160,9 @@ pub struct Refresh {
     /// version of their key already kept (see `refresh_task::latest_by_time`), resolved as the
     /// accelerator needs.
     pub(crate) versions_by_time: Option<VersionsByTime>,
+    /// The condition of the dataset's `retention_sql`, which the retention pass applies. An
+    /// append also applies it to the rows with a NULL time that its source returns again.
+    pub(crate) retention_delete_expr: Option<Expr>,
     pub(crate) retry_enabled: bool,
     pub(crate) retry_max_attempts: Option<usize>,
     /// TTL for cache entries. Data older than this is considered stale.
@@ -420,6 +424,12 @@ impl Refresh {
     #[must_use]
     pub fn versions_by_time(mut self, versions_by_time: Option<VersionsByTime>) -> Self {
         self.versions_by_time = versions_by_time;
+        self
+    }
+
+    #[must_use]
+    pub fn retention_delete_expr(mut self, retention_delete_expr: Option<Expr>) -> Self {
+        self.retention_delete_expr = retention_delete_expr;
         self
     }
 
@@ -924,6 +934,7 @@ impl Default for Refresh {
             period_keeps_null_time: false,
             append_overlap: None,
             versions_by_time: None,
+            retention_delete_expr: None,
             retry_enabled: false,
             retry_max_attempts: None,
             caching_ttl: None,

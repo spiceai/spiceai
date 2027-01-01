@@ -47,8 +47,8 @@ use data_components::poly::PolyTableProvider;
 use data_components::{FieldMetadata, metadata_enriched_table_provider};
 use datafusion::catalog::MemoryCatalogProvider;
 use datafusion::datasource::{DefaultTableSource, TableType};
-use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{SessionContext, SessionState};
+use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_planner::ExtensionPlanner;
 use datafusion::{
@@ -65,7 +65,7 @@ use datafusion_optimizer_rules::physical_plan::HttpParamsPushdown;
 use datafusion_table_providers::util::retriable_error::{
     check_and_mark_retriable_error, is_retriable_error,
 };
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::client::{HttpError, HttpErrorKind};
 use opentelemetry::KeyValue;
 use runtime_acceleration::dataupdate::{DataUpdatePublisher, StreamingDataUpdate, UpdateType};
@@ -122,6 +122,7 @@ pub mod changes;
 #[cfg(test)]
 mod deletion;
 mod latest_by_time;
+mod null_time_rows;
 mod published_append;
 mod slow_refresh;
 mod source_schema;
@@ -629,6 +630,7 @@ impl RefreshTaskBuilder {
             source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
             leaves_out_source_text_bound: AtomicBool::new(false),
+            null_times_reported: AtomicBool::new(false),
             session_state,
             refresh_write,
             initial_copy,
@@ -759,6 +761,8 @@ pub struct RefreshTask {
     /// which it can refuse (`PostgreSQL` has no `LIKE` for a column with a
     /// nondeterministic collation).
     leaves_out_source_text_bound: AtomicBool,
+    /// Whether the warning that appends load no rows with a NULL time was logged.
+    null_times_reported: AtomicBool,
     /// Built once instead of a fresh `SessionContext` per stale entry.
     session_state: Arc<SessionState>,
     /// A replacement must see the previous save before choosing its append window.
@@ -784,6 +788,16 @@ impl std::fmt::Debug for RefreshTask {
             .field("resource_monitor", &self.resource_monitor)
             .finish_non_exhaustive()
     }
+}
+
+/// `rows` without the batches whose rows were all dropped: appending one would publish a
+/// data file without rows on each refresh that finds nothing new.
+fn without_empty_batches(rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
+    let schema = rows.schema();
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        rows.try_filter(|batch| std::future::ready(batch.num_rows() > 0)),
+    ))
 }
 
 /// Which stored rows an append's incoming rows are compared with, by the keep-newest
@@ -1432,6 +1446,11 @@ impl RefreshTask {
         // holding it, and every refresh queued behind it, for ever.
         let source =
             super::source_stall::with_stall_timeout(data_update.data, dataset_name.to_string());
+        // After the timeout, which a batch without rows restarts too.
+        let source = match overwrite {
+            InsertOp::Append => without_empty_batches(source),
+            _ => source,
+        };
         // Fence the commit before deciding whether to keep its rows, so no
         // subscriber can arrive between that decision and the publish.
         let publisher = self
@@ -1720,6 +1739,10 @@ impl RefreshTask {
         .await;
 
         let refresh = refresh.clone();
+        let source = match source {
+            Some(source) => source,
+            None => self.source_provider().await,
+        };
         let mut filters = vec![];
         if let Some(converter) = filter_converter.as_ref() {
             if let Some(mark) = mark {
@@ -1728,8 +1751,7 @@ impl RefreshTask {
                 // to midnight, and let `except_existing_records_from` drop the
                 // already-loaded rows it brings back (#12492). The partition column
                 // is bounded by a stored row's partition value, never by the mark.
-                filters.push(converter.convert_high_water_mark(mark.time, mark.partition));
-                filters.extend(self.source_text_bound(converter, mark.time));
+                filters.push(self.append_filter(&refresh, converter, mark, &source));
             } else if let Some(period) = refresh.period {
                 // The window's start says nothing about the partition its oldest
                 // rows are in. A row already stored at or before the start does.
@@ -1757,10 +1779,6 @@ impl RefreshTask {
         }
 
         let update_type = Self::update_type_for(refresh.mode);
-        let source = match source {
-            Some(source) => source,
-            None => self.source_provider().await,
-        };
         self.get_data_update(filters, &refresh, update_type, source, stored_from)
             .await
     }
@@ -2851,9 +2869,10 @@ impl RefreshTask {
             .versions_by_time
             .and_then(|_| self.version_ordering(refresh))
         else {
-            return self
+            let update = self
                 .read_update(filters, refresh, update_type, source, None)
-                .await;
+                .await?;
+            return Ok(self.drop_known_null_time_rows(refresh, stored_from, update));
         };
 
         // A pinned read can be a bare provider. Use the dataset's indexes,
@@ -2867,6 +2886,9 @@ impl RefreshTask {
         let update = self
             .read_update(filters, refresh, update_type, source, deferred.clone())
             .await?;
+        // Before the selection, which passes on a row without a time as long as it has
+        // seen no other version of its key.
+        let update = self.drop_known_null_time_rows(refresh, stored_from, update);
         // Resolving conflicts inside the accelerator would send the losing
         // versions to the external index on full and first loads.
         let mut selected = self
@@ -5106,7 +5128,6 @@ mod tests {
     use data_components::arrow::write::MemTable;
     use datafusion::catalog::Session;
     use datafusion::physical_plan::ExecutionPlan;
-    use datafusion::physical_plan::SendableRecordBatchStream;
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::memory::MemoryStream;
     use datafusion::prelude::SessionContext;
@@ -6411,9 +6432,15 @@ mod tests {
     /// A source that sends a batch and then goes silent, as a connection the network
     /// stopped carrying does, fails the refresh once the stall timeout passes: retried,
     /// and counted on the attempt. Without the timeout the write waits for ever and
-    /// nothing is counted.
+    /// nothing is counted. So does an append whose batch lost all its rows, as stored
+    /// already, before the source went silent.
     #[tokio::test(start_paused = true)]
     async fn a_source_silent_mid_refresh_fails_retriably() {
+        silent_mid_refresh(3, UpdateType::Overwrite).await;
+        silent_mid_refresh(0, UpdateType::Append).await;
+    }
+
+    async fn silent_mid_refresh(rows: usize, update_type: UpdateType) {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let accelerator = Arc::new(
             MemTable::try_new(Arc::clone(&schema), vec![vec![]])
@@ -6439,11 +6466,12 @@ mod tests {
             Arc::clone(&schema),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
         )
-        .expect("batch should be created");
+        .expect("batch should be created")
+        .slice(0, rows);
         let sent = futures::stream::iter(vec![Ok(batch)]).chain(futures::stream::pending());
         let update_stream: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), sent));
-        let update = StreamingDataUpdate::new(update_stream, UpdateType::Overwrite);
+        let update = StreamingDataUpdate::new(update_stream, update_type);
 
         let timeout = super::super::source_stall::SOURCE_STALL_TIMEOUT;
         let started = tokio::time::Instant::now();

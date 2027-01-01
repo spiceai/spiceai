@@ -702,6 +702,38 @@ impl TimestampFilterConvert {
         self.and_partition_from(time_expr, timestamp_in_nanos, partition)
     }
 
+    /// [`convert_high_water_mark`](TimestampFilterConvert::convert_high_water_mark), also
+    /// selecting the rows whose `time_column` is NULL, which no comparison with a mark
+    /// selects. The partition bound applies to those rows as well, so a source still
+    /// skips the partitions before it.
+    #[must_use]
+    pub fn convert_high_water_mark_or_null_time(
+        &self,
+        timestamp_in_nanos: i128,
+        partition: PartitionMark,
+    ) -> Expr {
+        let after_mark = self.time_expr(high_water_mark_bound(
+            timestamp_in_nanos,
+            self.time_is_day_granular,
+            Some(&self.time_format),
+        ));
+        self.and_partition_from(self.or_null_time(after_mark), timestamp_in_nanos, partition)
+    }
+
+    /// `bound` on the time column, also selecting the rows whose `time_column` is NULL.
+    ///
+    /// Each conjunct of `bound` admits the NULL time on its own, so a source that runs
+    /// only some of them still runs those.
+    #[must_use]
+    pub fn or_null_time(&self, bound: Expr) -> Expr {
+        let null_time = ident(&self.time_column).is_null();
+        split_conjunction_owned(bound)
+            .into_iter()
+            .map(|bound| bound.or(null_time.clone()))
+            .reduce(and)
+            .unwrap_or(null_time)
+    }
+
     /// The converter for the same time column read as the string type `data_type`, which
     /// the literals compared with it take. Without effect on a column that is not ISO
     /// 8601 text.
@@ -1383,6 +1415,43 @@ mod tests {
                 .convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::Unbounded)
                 .to_string(),
             "CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None)",
+        );
+    }
+
+    /// The rows with a NULL time are read besides those after the mark, and only from the
+    /// partitions those are in.
+    #[test]
+    fn a_mark_that_admits_a_null_time_keeps_the_partition_bound() {
+        assert_eq!(
+            sub_day_time_with_day_partition()
+                .convert_high_water_mark_or_null_time(TS_MIDDAY_NANOS, PartitionMark::At(TS_NANOS))
+                .to_string(),
+            "(CAST(ts AS Timestamp(ns)) > TimestampNanosecond(1620043200000000000, None) OR ts IS NULL) AND (CAST(day AS Timestamp(ns)) >= TimestampNanosecond(1620000000000000000, None) OR day IS NULL)",
+        );
+    }
+
+    /// The text half of an ISO 8601 bound stays a conjunct a source can run when it
+    /// admits a NULL time.
+    #[test]
+    fn an_iso_text_mark_that_admits_a_null_time_keeps_a_conjunct_a_source_can_run() {
+        let format =
+            data_type_to_timestamp_format(&DataType::Utf8, None).expect("text format resolves");
+        let converter = TimestampFilterConvert::new("ts".to_string(), format, None, None);
+        let after_mark =
+            converter.convert_high_water_mark(TS_MIDDAY_NANOS, PartitionMark::Unbounded);
+        let or_null_time = converter
+            .convert_high_water_mark_or_null_time(TS_MIDDAY_NANOS, PartitionMark::Unbounded);
+        let expected: Vec<String> = split_conjunction_owned(after_mark)
+            .iter()
+            .map(|bound| format!("{bound} OR ts IS NULL"))
+            .collect();
+        assert!(expected.len() > 1, "{expected:?}");
+        assert_eq!(
+            split_conjunction_owned(or_null_time)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            expected
         );
     }
 

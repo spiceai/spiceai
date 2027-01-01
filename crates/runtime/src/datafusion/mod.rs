@@ -5691,6 +5691,7 @@ impl DataFusion {
             }
             None => None,
         };
+        refresh = refresh.retention_delete_expr(retention_delete_expr.clone());
 
         // Create the accelerator write mutex early so it can be shared between the DataConnector, Refresher and the AcceleratedTable.
         let accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock> =
