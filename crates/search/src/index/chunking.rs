@@ -28,6 +28,7 @@ use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use chunking::Chunker;
 use datafusion::{
+    catalog::{Session, TableProvider},
     common::Column,
     common::TableReference,
     error::{DataFusionError, Result as DataFusionResult},
@@ -38,7 +39,9 @@ use datafusion::{
 use datafusion_expr::ident;
 use itertools::Itertools;
 use snafu::{ResultExt, Snafu};
-use spice_table::{GroupPruning, Index, WriteWindow, build_key_match_predicate};
+use spice_table::{
+    GroupPruning, Index, WriteWindow, build_key_match_predicate, resolve_keys_matching_predicate,
+};
 use util::{arrow::repeat, convert_string_arrow_to_iterator};
 
 /// Additional primary key column to uniquely identify chunks within a single database row.
@@ -96,7 +99,17 @@ pub struct ChunkedSearchIndex {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl Index for ChunkedSearchIndex {
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        self.inner.prepare_publish().await
+    }
+
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        self.inner.publication(window)
+    }
     fn name(&self) -> &'static str {
         "ChunkedSearchIndex"
     }
@@ -215,6 +228,32 @@ impl Index for ChunkedSearchIndex {
         self.inner.group_pruning()
     }
 
+    /// Resolves on this index's own (pre-chunk) columns, not the inner index's: the inner key
+    /// carries a chunk id the source table does not have, and [`Self::delete_by_keys`] expands
+    /// each row key to its chunks.
+    async fn resolve_delete_keys(
+        &self,
+        table: &Arc<dyn TableProvider>,
+        session: &dyn Session,
+        filters: Vec<Expr>,
+    ) -> DataFusionResult<Option<RecordBatch>> {
+        resolve_row_keys(table, session, filters, &self.required_columns()).await
+    }
+
+    /// Goes through this index's own resolve and delete, which expand row keys to chunks;
+    /// handing the predicate to the inner index would match it against chunk entries.
+    async fn delete_by_predicate(
+        &self,
+        table: &Arc<dyn TableProvider>,
+        session: &dyn Session,
+        filters: Vec<Expr>,
+    ) -> DataFusionResult<()> {
+        let Some(keys) = self.resolve_delete_keys(table, session, filters).await? else {
+            return Ok(());
+        };
+        self.delete_by_keys(keys).await
+    }
+
     fn write_start_failure_is_fatal(&self) -> bool {
         self.inner.write_start_failure_is_fatal()
     }
@@ -239,6 +278,22 @@ impl Index for ChunkedSearchIndex {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// The rows of `table` matching `filters`, projected to `columns`, or `None` when nothing matched:
+/// what a chunked index hands its own [`Index::delete_by_keys`], which expands each row to its
+/// chunks.
+async fn resolve_row_keys(
+    table: &Arc<dyn TableProvider>,
+    session: &dyn Session,
+    filters: Vec<Expr>,
+    columns: &[String],
+) -> DataFusionResult<Option<RecordBatch>> {
+    let keys = resolve_keys_matching_predicate(table, session, filters, columns).await?;
+    if keys.num_rows() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(keys))
 }
 
 /// Deletes every entry in `inner` whose primary-key columns match a row of `outer_keys` (which
@@ -888,6 +943,7 @@ fn attach_list_column(
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl SearchIndex for ChunkedSearchIndex {
     fn search_column(&self) -> String {
         self.inner.search_column()
@@ -1178,6 +1234,7 @@ impl std::fmt::Debug for ChunkedVectorIndex {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl VectorIndex for ChunkedVectorIndex {
     fn derived_columns(&self) -> Vec<String> {
         vec![
@@ -1279,7 +1336,17 @@ impl VectorIndex for ChunkedVectorIndex {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl Index for ChunkedVectorIndex {
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        self.delegate.prepare_publish().await
+    }
+
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        self.inner.publication(window)
+    }
     fn name(&self) -> &'static str {
         "ChunkedVectorIndex"
     }
@@ -1353,6 +1420,32 @@ impl Index for ChunkedVectorIndex {
         self.inner.group_pruning()
     }
 
+    /// Resolves on this index's own (pre-chunk) columns, not the inner index's: the inner key
+    /// carries a chunk id the source table does not have, and [`Self::delete_by_keys`] expands
+    /// each row key to its chunks.
+    async fn resolve_delete_keys(
+        &self,
+        table: &Arc<dyn TableProvider>,
+        session: &dyn Session,
+        filters: Vec<Expr>,
+    ) -> DataFusionResult<Option<RecordBatch>> {
+        resolve_row_keys(table, session, filters, &self.required_columns()).await
+    }
+
+    /// Goes through this index's own resolve and delete, which expand row keys to chunks;
+    /// handing the predicate to the inner index would match it against chunk entries.
+    async fn delete_by_predicate(
+        &self,
+        table: &Arc<dyn TableProvider>,
+        session: &dyn Session,
+        filters: Vec<Expr>,
+    ) -> DataFusionResult<()> {
+        let Some(keys) = self.resolve_delete_keys(table, session, filters).await? else {
+            return Ok(());
+        };
+        self.delete_by_keys(keys).await
+    }
+
     fn write_start_failure_is_fatal(&self) -> bool {
         self.inner.write_start_failure_is_fatal()
     }
@@ -1380,6 +1473,7 @@ impl Index for ChunkedVectorIndex {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl SearchIndex for ChunkedVectorIndex {
     fn search_column(&self) -> String {
         self.inner.search_column()
@@ -1755,6 +1849,15 @@ mod tests {
 
     #[async_trait]
     impl Index for RecordingInner {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "RecordingInner"
         }
@@ -2678,6 +2781,15 @@ mod tests {
 
     #[async_trait]
     impl Index for StatefulChunkInner {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "StatefulChunkInner"
         }

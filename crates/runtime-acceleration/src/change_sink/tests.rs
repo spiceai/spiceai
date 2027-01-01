@@ -1305,3 +1305,199 @@ async fn coalesced_burst_keeps_arrival_order_outcomes() {
         assert_eq!(stored_rows(&table).await, expected, "writes {writes:?}");
     }
 }
+
+const STILL_WAITING: Duration = Duration::from_millis(200);
+
+fn another_append() -> ChangeBatch {
+    let schema = scope_schema();
+    ChangeBatch::append(Arc::clone(&schema), vec![scope_row(&schema, "A", "B", 7)])
+        .expect("valid append")
+}
+
+#[tokio::test]
+async fn settled_waits_for_every_write_admitted_before_it_without_flushing() {
+    let (backend, sink, batch) = gated_sink();
+    let submission = sink
+        .reserve()
+        .await
+        .expect("reserve")
+        .submit(batch, WriteOptions::default())
+        .expect("submit");
+    drop(submission);
+    tokio::time::timeout(WAIT, backend.started.notified())
+        .await
+        .expect("finalizer must start");
+
+    let mut settled = tokio::spawn(sink.settled());
+    assert!(
+        tokio::time::timeout(STILL_WAITING, &mut settled)
+            .await
+            .is_err(),
+        "settled ended while an admitted write was still publishing"
+    );
+    backend.release.add_permits(1);
+    tokio::time::timeout(WAIT, settled)
+        .await
+        .expect("settled must end once the write has published")
+        .expect("settled must not panic");
+    assert_eq!(backend.finalized.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.flushed.load(Ordering::SeqCst),
+        0,
+        "settling does not flush"
+    );
+
+    backend.release.add_permits(1);
+    sink.submit(another_append(), WriteOptions::default())
+        .await
+        .expect("the sink still admits writes after settling")
+        .published()
+        .await
+        .expect("the later write publishes");
+}
+
+/// A [`GatedBackend`] whose second apply panics, which ends the owner's task while
+/// the first write's finalizer is still running.
+struct PanicsOnSecondApply {
+    inner: Arc<GatedBackend>,
+    applies: AtomicUsize,
+}
+
+#[async_trait]
+impl ChangeSinkBackend for PanicsOnSecondApply {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn capabilities(&self) -> ChangeCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn apply(
+        &self,
+        write: ChangeWrite,
+        options: WriteOptions,
+        context: &SessionContext,
+        positions: Vec<super::PositionWrite>,
+    ) -> Result<BackendWrite> {
+        assert!(
+            self.applies.fetch_add(1, Ordering::SeqCst) != 1,
+            "the second apply fails"
+        );
+        self.inner.apply(write, options, context, positions).await
+    }
+
+    fn set_durability_observer(&self, observer: Arc<dyn DurabilityObserver>) {
+        self.inner.set_durability_observer(observer);
+    }
+
+    async fn flush(&self) -> Result<()> {
+        self.inner.flush().await
+    }
+
+    async fn evolve_schema(&self, plan: &WideningPlan) -> Result<()> {
+        self.inner.evolve_schema(plan).await
+    }
+}
+
+/// One CDC upsert of a [`scope_schema`] row, which the owner may apply while the
+/// previous write's finalizer is still running.
+fn upsert(ingress: &Arc<CdcIngress>, id: i64) -> ChangeBatch {
+    let schema = scope_schema();
+    let keys = ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        OffsetBuffer::new(vec![0_i32, 1].into()),
+        Arc::new(StringArray::from(vec!["id"])),
+        None,
+    )
+    .expect("one single-column primary key");
+    let record = RecordBatch::try_new(
+        Arc::new(changes_schema(&schema)),
+        vec![
+            Arc::new(StringArray::from(vec!["u"])),
+            Arc::new(keys),
+            Arc::new(StructArray::from(scope_row(&schema, "A", "B", id))),
+        ],
+    )
+    .expect("CDC record must match its transport schema");
+    ChangeBatch::cdc_rows(
+        data_components::cdc::LazyChangeBatch::ready(
+            SourceBatch::try_new(record).expect("valid CDC batch"),
+        ),
+        Arc::clone(ingress),
+    )
+}
+
+#[tokio::test]
+async fn settled_waits_for_the_write_an_owner_was_publishing_when_its_task_ended() {
+    let (backend, _, _) = gated_sink();
+    let panicking = Arc::new(PanicsOnSecondApply {
+        inner: Arc::clone(&backend),
+        applies: AtomicUsize::new(0),
+    });
+    let sink = ChangeSink::new(
+        Arc::<PanicsOnSecondApply>::clone(&panicking),
+        SessionContext::new(),
+        &Handle::current(),
+        2,
+    );
+    let ingress = Arc::new(CdcIngress::new(
+        &TableReference::bare("cdc"),
+        Arc::new(UnchangedSchema),
+        CoalescingLimits {
+            max_inputs: 1,
+            max_bytes: usize::MAX,
+            max_age: Duration::ZERO,
+        },
+    ));
+    let first = sink
+        .reserve()
+        .await
+        .expect("reserve")
+        .submit(upsert(&ingress, 1), WriteOptions::default())
+        .expect("submit");
+    drop(first);
+    tokio::time::timeout(WAIT, backend.started.notified())
+        .await
+        .expect("finalizer must start");
+    let mut second = sink
+        .reserve()
+        .await
+        .expect("reserve")
+        .submit(upsert(&ingress, 2), WriteOptions::default())
+        .expect("submit");
+    let Err(error) = tokio::time::timeout(WAIT, second.wait())
+        .await
+        .expect("the second write must end")
+    else {
+        panic!("the owner's task ended while applying the second write");
+    };
+    assert!(
+        error.to_string().contains("Change ingestion is closed"),
+        "the second write ends because the owner stopped: {error}"
+    );
+    assert_eq!(
+        panicking.applies.load(Ordering::SeqCst),
+        2,
+        "the owner applied the second write while the first was publishing"
+    );
+    assert_eq!(
+        backend.finalized.load(Ordering::SeqCst),
+        0,
+        "the first write is still publishing"
+    );
+
+    let mut settled = tokio::spawn(sink.settled());
+    assert!(
+        tokio::time::timeout(STILL_WAITING, &mut settled)
+            .await
+            .is_err(),
+        "settled ended while the first write could still publish"
+    );
+    backend.release.add_permits(1);
+    tokio::time::timeout(WAIT, settled)
+        .await
+        .expect("settled must end once the first write has published")
+        .expect("settled must not panic");
+    assert_eq!(backend.finalized.load(Ordering::SeqCst), 1);
+}

@@ -80,6 +80,14 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   against the exact state it follows.
 - **Every read sees a consistent snapshot** of committed state, and a node's
   view only moves forward.
+- **SQL and full-text search answer the same commit** (designed, not built).
+  Each Tantivy segment is an index run, uploaded first and recorded with
+  `AddIndexRun` in the commit that makes its rows live, as a native full-text
+  run is. Deletion vectors decide which documents are visible. A replica loads a
+  version's runs in its version switch and publishes the scan view and searcher
+  together. It indexes rows that no run covers from the data
+  (model: `index-runs*`, `search-runs*`;
+  [Tantivy segments as index runs](object-native-metastore-technical.md#tantivy-segments-as-index-runs)).
 - **A replica's query sees every commit acknowledged at least S (the view
   lag) before it started, except while a lookup index load is in progress.**
   Loading the lookup index is part of switching to a new version. A bounded

@@ -646,7 +646,17 @@ mod tests {
     #[derive(Debug)]
     pub(super) struct TestIndex(pub(super) &'static str);
 
+    #[async_trait::async_trait]
     impl Index for TestIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn crate::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        fn publication(&self, _window: crate::WriteWindow) -> crate::IndexPublication {
+            crate::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             self.0
         }

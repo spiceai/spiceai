@@ -352,6 +352,17 @@ pub(super) fn metadata_columns_to_exprs(metadata_columns: &MetadataColumns) -> V
 
 #[async_trait]
 impl Index for S3Vector {
+    // S3 Vectors serves each vector as soon as it is put: nothing is held back.
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        Ok(None)
+    }
+
+    fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // S3 Vectors serves each vector as soon as it is put.
+        spice_table::IndexPublication::AsItWrites
+    }
     fn name(&self) -> &'static str {
         "s3_vector_index"
     }

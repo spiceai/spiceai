@@ -42,6 +42,7 @@ mod replicas;
 mod retention;
 mod rewrite_statistics;
 mod schema;
+mod search_runs;
 mod seq_order;
 mod snapshot_deltas;
 mod source_positions;
@@ -786,6 +787,38 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "query includes every commit completed more than S before it started",
+        },
+        Run {
+            name: "search-runs",
+            family: "search-runs",
+            mode: "search-runs",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "search-runs-view-before-load",
+            family: "search-runs",
+            mode: "search-runs-view-before-load",
+            bound: 0,
+            seed: None,
+            failure: "a query's scan and search answer one version",
+        },
+        Run {
+            name: "search-runs-skip-unloadable",
+            family: "search-runs",
+            mode: "search-runs-skip-unloadable",
+            bound: 0,
+            seed: None,
+            failure: "search finds every file the scan reads",
+        },
+        Run {
+            name: "search-runs-cache-not-told",
+            family: "search-runs",
+            mode: "search-runs-cache-not-told",
+            bound: 0,
+            seed: None,
+            failure: "a query's scan and search answer one version",
         },
         Run {
             name: "standby",
@@ -4698,6 +4731,10 @@ fn additional_runs() -> Vec<Run> {
             "index-runs-in-flight-unseen",
             "registered run's file exists",
         ),
+        (
+            "index-runs-register-before-upload",
+            "registered run's file exists",
+        ),
     ] {
         runs.push(Run {
             name,
@@ -5612,6 +5649,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         }
         "retention" => v.visit(retention::Protocol::new(r.mode), r, None),
         "replicas" => v.visit(replicas::Protocol::new(r.mode), r, None),
+        "search-runs" => v.visit(search_runs::Protocol::new(r.mode), r, None),
         "commits" => v.visit(commits::Protocol::new(r.mode, r.bound), r, None),
         "transactions" => v.visit(
             transactions::Protocol::new(r.mode, r.bound),
@@ -5987,7 +6025,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 23] = [
+    const TEXT_ONLY: [&str; 24] = [
         "held-update",
         "action-compatibility",
         "checkpoint-packs",
@@ -6009,6 +6047,7 @@ mod explorer_tests {
         "replace-in-place-keyed",
         "rewrite-statistics",
         "schema",
+        "search-runs",
         "state-rules",
         "unknown-outcome",
     ];
@@ -6112,7 +6151,8 @@ mod explorer_tests {
         assert!(render.families.contains("ingest-log"));
         assert!(render.families.contains("ingest-update"));
         assert!(render.families.contains("held-update"));
-        assert_eq!(render.families.len(), 51, "{:?}", render.families);
+        assert!(render.families.contains("search-runs"));
+        assert_eq!(render.families.len(), 52, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

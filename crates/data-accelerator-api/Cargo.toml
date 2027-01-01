@@ -15,6 +15,7 @@ runtime-cluster = { path = "../runtime-cluster" }
 runtime-request-context = { path = "../runtime-request-context" }
 datafusion-ddl = { path = "../datafusion-ddl" }
 datafusion-dml = { path = "../datafusion-dml" }
+data-publication-api = { path = "../data-publication-api" }
 app = { path = "../app" }
 spicepod = { path = "../spicepod" }
 util = { path = "../util" }

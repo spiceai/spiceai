@@ -2422,6 +2422,15 @@ impl spice_table::Index for DeletedIds {
         vec!["id".to_string()]
     }
 
+    // It records each delete as soon as it is handed one.
+    fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        spice_table::IndexPublication::AsItWrites
+    }
+
+    async fn prepare_publish(&self) -> Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        Ok(None)
+    }
+
     async fn delete_by_keys(&self, keys: RecordBatch) -> Result<()> {
         let ids = keys.column(0).as_primitive::<arrow::datatypes::Int64Type>();
         self.0.lock().extend(ids.values());

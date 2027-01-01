@@ -118,8 +118,8 @@ impl PreparedResolvedAppend {
             .sync_local_snapshot_dir(&self.snapshot_id)
             .await
             .map_err(Failure::discard)?;
-        #[cfg(test)]
-        if let Some(pause) = test_seams::take_pause(self.table.table_id()) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = commit_pause::take(self.table.table_id()) {
             pause().await;
         }
         // The commit names the new snapshot's files with their digests; hash
@@ -134,6 +134,12 @@ impl PreparedResolvedAppend {
                 &self.snapshot_id,
                 &self.table.uncommitted_files().files(&self.snapshot_id),
             )
+            .await
+            .map_err(Failure::discard)?;
+        // Before the locks: the slow part of the index's commit must not hold
+        // readers or this table's other writers back. Dropped, and so abandoned,
+        // on every return below that does not publish the write.
+        let publication = super::publication::prepare(self.table.publication_slot())
             .await
             .map_err(Failure::discard)?;
         let lock_start = Instant::now();
@@ -210,6 +216,9 @@ impl PreparedResolvedAppend {
         let cas_start = Instant::now();
         self.table.publish_prepared_on_conflict_deletions(prepared);
         self.table.feed_staged_ivm_under_fence(None);
+        // Still under the fence: no scan sees the new snapshot before the state
+        // the write filled outside the table is published with it.
+        super::publication::publish(self.table.table_name(), publication).await;
         let published_delta = reserved_delta.published(self.table.statistics_epoch());
         let retention = self.table.has_retention_delete_filters();
         let delta = i64::try_from(self.rows)
@@ -464,20 +473,13 @@ pub(crate) mod test_seams {
         RolledBack,
     }
 
-    pub(crate) type Pause = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+    pub(crate) use super::commit_pause::pause_before_commit;
 
     static FAULTS: LazyLock<Mutex<HashMap<String, CommitFault>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
     pub(crate) fn inject(table_id: &str, fault: CommitFault) {
         FAULTS.lock().insert(table_id.to_string(), fault);
-    }
-
-    /// Run `pause` in the next commit, before it takes the visibility locks.
-    pub(crate) fn pause_before_commit(table_id: &str, pause: Pause) {
-        PAUSES.lock().insert(table_id.to_string(), pause);
     }
 
     pub(super) fn commit_fault(table_id: &str) -> Option<CommitFault> {
@@ -487,8 +489,31 @@ pub(crate) mod test_seams {
     pub(super) fn read_back_fails(table_id: &str) -> bool {
         FAULTS.lock().remove(table_id) == Some(CommitFault::CommittedUnreadable)
     }
+}
 
-    pub(super) fn take_pause(table_id: &str) -> Option<Pause> {
+/// A pause in one table's next append publication, resolved or plain, after its
+/// files are written and before it takes the locks that publish them. The tests
+/// of the crates above Cayenne reach it through `cayenne::test_support`.
+#[cfg(any(test, feature = "test-support"))]
+pub mod commit_pause {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    use parking_lot::Mutex;
+
+    /// What a paused commit runs before it goes on.
+    pub type Pause = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+
+    static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// Run `pause` in the next append publication of the table `table_id`, before
+    /// it takes the visibility locks.
+    pub fn pause_before_commit(table_id: &str, pause: Pause) {
+        PAUSES.lock().insert(table_id.to_string(), pause);
+    }
+
+    pub(crate) fn take(table_id: &str) -> Option<Pause> {
         PAUSES.lock().remove(table_id)
     }
 }

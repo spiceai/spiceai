@@ -225,6 +225,17 @@ pub fn search_function_dependency(table: &TableReference) -> TableReference {
     )
 }
 
+/// `table` with the default catalog and schema filled in: the one spelling a table
+/// has, however a query wrote it.
+#[must_use]
+pub fn resolved_table(table: &TableReference) -> TableReference {
+    TableReference::full(
+        table.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
+        table.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+        table.table(),
+    )
+}
+
 /// Whether `table` is a [`search_function_dependency`] rather than a table.
 #[must_use]
 pub fn is_search_function_dependency(table: &TableReference) -> bool {
@@ -363,6 +374,86 @@ pub trait TabledCacheProvider<V: AsTableRefs + Clone + Send + Sync + 'static>:
         tables: &HashSet<TableReference>,
         since: std::time::Instant,
     ) -> bool;
+
+    /// Marks `table_ref` as changing until the matching
+    /// [`Self::end_table_change`]. Meanwhile [`Self::tables_changed_since`]
+    /// answers `true` for any result that reads it, whenever that result was
+    /// read, so a result read before the change is neither served nor stored
+    /// while the change is being published.
+    ///
+    /// Deliberately has no default, for the reason
+    /// [`Self::tables_changed_since`] has none: a no-op here serves the result
+    /// the mark exists to hold back.
+    fn begin_table_change(&self, table_ref: &TableReference);
+
+    /// Ends one [`Self::begin_table_change`] of `table_ref`, and records that the
+    /// table changed at `changed_at` when it did; a change that published nothing
+    /// passes `None`. A table begun more than once stays marked until every begin
+    /// has ended.
+    fn end_table_change(&self, table_ref: &TableReference, changed_at: Option<std::time::Instant>);
+
+    /// Tells the cache how long after a change of `table_ref` is published a read
+    /// of it can still be answered from before the change (see [`ReadLag`]). Every
+    /// change of the table recorded from then on counts as made that much later,
+    /// so a result read inside the lag is not served. A table told of more than
+    /// once (a dataset whose table is being replaced) counts the longest lag any of
+    /// them still answers.
+    ///
+    /// Deliberately has no default, for the reason
+    /// [`Self::tables_changed_since`] has none: a no-op here serves a result read
+    /// from before a change as if it had been read after it.
+    fn add_table_read_lag(&self, table_ref: &TableReference, lag: ReadLag);
+}
+
+/// How long after a change of a table is published a read of the table can still
+/// be answered from before it: the age up to which the table's engine reuses a
+/// view of the table across writes. Asked each time a change is recorded, so it
+/// is the engine's value at that moment, and zero when a published change is in
+/// every read that starts after it.
+///
+/// The table is held weakly. Whether it is gone is read from its reference
+/// count, which never calls into the table.
+#[derive(Clone)]
+pub struct ReadLag(Arc<dyn TableLag>);
+
+impl ReadLag {
+    /// The lag `lag` reads from `table`, for as long as the table is alive.
+    pub fn of<T>(
+        table: &Arc<T>,
+        lag: impl Fn(&T) -> std::time::Duration + Send + Sync + 'static,
+    ) -> Self
+    where
+        T: ?Sized + Send + Sync + 'static,
+    {
+        Self(Arc::new(LagOf {
+            table: Arc::downgrade(table),
+            lag,
+        }))
+    }
+}
+
+trait TableLag: Send + Sync {
+    fn table_is_alive(&self) -> bool;
+    fn lag(&self) -> Option<std::time::Duration>;
+}
+
+struct LagOf<T: ?Sized, F> {
+    table: std::sync::Weak<T>,
+    lag: F,
+}
+
+impl<T, F> TableLag for LagOf<T, F>
+where
+    T: ?Sized + Send + Sync,
+    F: Fn(&T) -> std::time::Duration + Send + Sync,
+{
+    fn table_is_alive(&self) -> bool {
+        self.table.strong_count() > 0
+    }
+
+    fn lag(&self) -> Option<std::time::Duration> {
+        self.table.upgrade().map(|table| (self.lag)(&table))
+    }
 }
 
 #[derive(Clone)]
@@ -595,6 +686,60 @@ fn first_error<const N: usize>(outcomes: [Result<()>; N]) -> Result<()> {
     outcomes.into_iter().find(Result::is_err).unwrap_or(Ok(()))
 }
 
+/// A refresh of some tables being published, from
+/// [`Caching::begin_refresh_publication`].
+///
+/// Dropping it ends the publication: each table is recorded as changed at that
+/// instant and its mark is cleared in one step, so no result read before the drop
+/// is served afterwards. It ends the same way whether the refresh succeeded,
+/// failed, or was cancelled, because a write that ended any way may have published
+/// rows, and recording a change that did not happen only costs a cache entry.
+#[must_use = "the tables stay out of the caches only while this is held"]
+pub struct RefreshPublication {
+    search: Option<Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>>,
+    results: Option<Arc<QueryResultsCacheProvider>>,
+    tables: Vec<TableReference>,
+    changed: bool,
+}
+
+impl RefreshPublication {
+    #[must_use]
+    pub fn tables(&self) -> &[TableReference] {
+        &self.tables
+    }
+
+    /// Ends the publication without recording a change: for a write that is known
+    /// to have published nothing, such as a group of change batches that changed no
+    /// row. The caches keep what they had.
+    pub fn abandon(mut self) {
+        self.changed = false;
+    }
+}
+
+impl std::fmt::Debug for RefreshPublication {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshPublication")
+            .field("tables", &self.tables)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RefreshPublication {
+    fn drop(&mut self) {
+        let changed_at = self.changed.then(std::time::Instant::now);
+        if let Some(search) = &self.search {
+            for table in &self.tables {
+                search.end_table_change(table, changed_at);
+            }
+        }
+        if let Some(results) = &self.results {
+            for table in &self.tables {
+                results.end_search_function_change(table, changed_at);
+            }
+        }
+    }
+}
+
 impl Caching {
     #[must_use]
     pub fn new() -> Self {
@@ -678,6 +823,59 @@ impl Caching {
         first_error([plans, search_function_results, search])
     }
 
+    /// Starts publishing a refresh of `tables`: until the returned
+    /// [`RefreshPublication`] is dropped, the search cache neither serves nor
+    /// stores a result that reads one of them, nor does the SQL results cache a
+    /// result read through a search table function over one of them, and
+    /// dropping it records that they changed at that instant.
+    ///
+    /// [`Self::invalidate_for_refresh`] can only run once the refreshed rows are
+    /// readable, and a search cached before the refresh would be served until it
+    /// does. Begin this before the first refreshed row becomes readable and drop it
+    /// once every row and index is, and no search read before the refresh is
+    /// served after the refresh starts to show.
+    ///
+    /// The plans cache is not marked: a plan is checked against the tables it
+    /// scans, not against when they changed, so a refresh that keeps the schema
+    /// leaves it valid.
+    /// Tells the caches that validate a result against when its tables changed how
+    /// long after a change of `table` a read can still be answered from before it:
+    /// the search cache, and the results cache for results read through a search
+    /// table function. They then count every change of `table` as made that much
+    /// later, whichever write, publication or invalidation records it, so a result
+    /// read inside the lag is not served as one read after the change.
+    ///
+    /// Called for each table built for a dataset. While a dataset's table is being
+    /// replaced two of them answer, and the longest lag counts; one whose table is
+    /// gone answers nothing.
+    pub fn add_table_read_lag(&self, table: &TableReference, lag: ReadLag) {
+        if let Some(search) = &self.search {
+            search.add_table_read_lag(table, lag.clone());
+        }
+        if let Some(results) = &self.results {
+            results.add_search_function_read_lag(table, lag);
+        }
+    }
+
+    pub fn begin_refresh_publication(&self, tables: Vec<TableReference>) -> RefreshPublication {
+        if let Some(search) = &self.search {
+            for table in &tables {
+                search.begin_table_change(table);
+            }
+        }
+        if let Some(results) = &self.results {
+            for table in &tables {
+                results.begin_search_function_change(table);
+            }
+        }
+        RefreshPublication {
+            search: self.search.clone(),
+            results: self.results.clone(),
+            tables,
+            changed: true,
+        }
+    }
+
     /// Drives housekeeping on every configured cache. SQL results expire stale
     /// entries via `run_pending_tasks` (Spice shard walk on the blocking pool)
     /// and then refresh size gauges. Plans, search, and embeddings run
@@ -713,12 +911,17 @@ impl Caching {
     }
 }
 
-/// Records, per table, when that table's contents last changed.
+/// Records, per table, when that table's contents last changed, and which tables
+/// are changing now.
 ///
 /// Client writes (DML and Flight `do_put`), dataset reload and unload stamp
-/// this clock. Accelerated refresh, CDC and retention stamp only a table's
-/// [`search_function_dependency`], which only results read through a search
-/// table function record.
+/// the SQL results cache's clock. Accelerated refresh, CDC and retention stamp
+/// only a table's [`search_function_dependency`] there, which only results read
+/// through a search table function record. They stamp the search cache's clock
+/// once they have written, and a refresh or a change stream also marks its tables
+/// as changing while it publishes ([`Caching::begin_refresh_publication`]): the
+/// rows are readable before the write is done, and the mark is what keeps a search
+/// read before them out of the cache meanwhile.
 ///
 /// Eviction removes resident entries, but an in-flight query can publish after
 /// eviction completes. Every hit therefore consults the clock: an entry whose
@@ -727,7 +930,7 @@ impl Caching {
 /// check and publication. Reads outnumber changes, so an `RwLock` keeps table
 /// lookups allocation-free without a lock-free map.
 ///
-/// Memory is bounded at [`MAX_TRACKED_TABLES`] regardless of how many distinct
+/// Memory is bounded at [`MOST_TRACKED_TABLES`] regardless of how many distinct
 /// tables change over a process lifetime. Table identities are not
 /// bounded by configuration — where DDL is enabled a client can create and
 /// write to arbitrarily many tables, and dataset names also churn across
@@ -738,17 +941,41 @@ impl Caching {
 /// a single conservative `discarded_floor`, which rejects *every* write whose
 /// read began before that point. That is sound (it can only over-reject) and
 /// self-healing (later changes repopulate per-table entries), at the cost
-/// of some lost cache entries in the moments after a collapse.
+/// of some lost cache entries in the moments after a collapse. A stamp still
+/// ahead of now, the end of one table's read lag, stays with its table while
+/// [`MAX_TRACKED_TABLES`] more fit beside the ones kept.
 #[derive(Default)]
 pub(crate) struct TableChangeClock {
     state: parking_lot::RwLock<TableChangeState>,
+    /// Kept apart from `state`: a lag is asked of the table's engine, and never
+    /// under the lock every cache lookup takes.
+    read_lags: parking_lot::RwLock<ReadLags>,
 }
 
-/// Upper bound on individually-tracked tables. Each entry is a `u64` hash of
-/// the resolved table name plus an `Instant`, so the clock stays in the tens of
-/// kilobytes while the bound sits far above the table count of any ordinary
-/// deployment — a collapse should be reachable only under deliberate churn.
+/// What answers for the read lag of each table, by
+/// [`TableChangeClock::resolved_key`]: one for every table built under that name.
+/// Holds at most twice the registrations whose table was alive when the gone
+/// ones were last dropped.
+#[derive(Default)]
+struct ReadLags {
+    of_table: std::collections::HashMap<u64, Vec<ReadLag>>,
+    held: usize,
+    /// The `held` at which the registrations whose table is gone are dropped next.
+    sweep_at: usize,
+    #[cfg(test)]
+    liveness_reads: usize,
+}
+
+/// How many tables' stamps are added between collapses. It sits far above the
+/// table count of any ordinary deployment — a collapse should be reachable only
+/// under deliberate churn.
 const MAX_TRACKED_TABLES: usize = 4096;
+
+/// The most stamps the clock holds: those a collapse kept because they were
+/// ahead of now, and [`MAX_TRACKED_TABLES`] added since. Each entry is a `u64`
+/// hash of the resolved table name plus an `Instant`, so the map of stamps stays
+/// under half a megabyte.
+const MOST_TRACKED_TABLES: usize = 2 * MAX_TRACKED_TABLES;
 
 #[derive(Default)]
 pub(crate) struct TableChangeState {
@@ -761,39 +988,57 @@ pub(crate) struct TableChangeState {
     /// change instant of each of them, so treating it as their stamp can
     /// only reject writes that a per-table entry would have allowed.
     discarded_floor: Option<std::time::Instant>,
-}
-
-impl TableChangeState {
-    fn record_change(&mut self, table_ref: &TableReference, at: std::time::Instant) {
-        let key = TableChangeClock::resolved_key(table_ref);
-        if self.changed_at.len() >= MAX_TRACKED_TABLES && !self.changed_at.contains_key(&key) {
-            let newest = self.changed_at.values().copied().max();
-            self.discarded_floor = self.discarded_floor.max(newest);
-            self.changed_at.clear();
-        }
-
-        // Callers sample `at` before this lock. An earlier invalidation can
-        // therefore land last and must not rewind a newer mark — that would
-        // let a read started between the two stamps pass `changed_since`.
-        self.changed_at
-            .entry(key)
-            .and_modify(|recorded| *recorded = (*recorded).max(at))
-            .or_insert(at);
-    }
+    /// Tables whose change is being published, with how many publications of
+    /// each are open. Kept apart from `changed_at` so the collapse above never
+    /// drops a mark: it holds only the tables changing right now, which the
+    /// writers bound.
+    changing: std::collections::HashMap<u64, usize>,
+    /// The stamps the last collapse kept. They do not count toward the next one,
+    /// which comes after [`MAX_TRACKED_TABLES`] more tables are added.
+    kept_at_collapse: usize,
+    #[cfg(test)]
+    overflows: usize,
 }
 
 impl TableChangeClock {
     fn set_external_writer(&self, table: &TableReference, external: bool) {
-        let table = TableReference::full(
-            table.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
-            table.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
-            table.table(),
-        );
-        let mut state = self.state.write();
+        self.set_external_writers(std::slice::from_ref(table), external);
+    }
+
+    /// Sets or clears the flag of each of `tables` under one lock. Clearing a
+    /// flag that was set records a change of its table now, as any change is
+    /// recorded: counted from the end of the table's read lag.
+    fn set_external_writers(&self, tables: &[TableReference], external: bool) {
+        let tables = tables.iter().map(|table| {
+            TableReference::full(
+                table.catalog().unwrap_or(SPICE_DEFAULT_CATALOG),
+                table.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+                table.table(),
+            )
+        });
         if external {
-            state.external.insert(table);
-        } else if state.external.remove(&table) {
-            state.record_change(&table, std::time::Instant::now());
+            self.state.write().external.extend(tables);
+            return;
+        }
+        // The lag is asked of the table's engine before the lock every lookup takes.
+        let asked = std::time::Instant::now();
+        let cleared: Vec<_> = tables
+            .map(|table| {
+                let key = Self::resolved_key(&table);
+                let readable = self.readable_from(key, asked);
+                (table, key, readable)
+            })
+            .collect();
+        let mut state = self.state.write();
+        // Stamped under the lock, so every read that began while a flag was
+        // still set began before the change it is measured against.
+        let now = std::time::Instant::now();
+        for (table, key, readable) in cleared {
+            if state.external.remove(&table) {
+                let lag = readable.saturating_duration_since(asked);
+                let at = now.checked_add(lag).unwrap_or(readable);
+                Self::record_change_locked(&mut state, key, at);
+            }
         }
     }
 
@@ -825,7 +1070,168 @@ impl TableChangeClock {
     }
 
     pub(crate) fn record_change(&self, table_ref: &TableReference, at: std::time::Instant) {
-        self.state.write().record_change(table_ref, at);
+        let key = Self::resolved_key(table_ref);
+        let at = self.readable_from(key, at);
+        Self::record_change_locked(&mut self.state.write(), key, at);
+    }
+
+    /// Adds what answers how long after a change of `table_ref` a read of it can
+    /// still be answered from before the change. It is kept beside the ones added
+    /// before for the same table: a dataset whose table is being replaced has two
+    /// tables for a time, and the one that is dropped, whichever it is, must not
+    /// take the other's lag with it.
+    ///
+    /// Registrations whose table is gone are dropped, under whatever name they
+    /// were added, each time the registry has doubled since they were last
+    /// dropped. No table is asked for its lag here.
+    pub(crate) fn add_read_lag(&self, table_ref: &TableReference, lag: ReadLag) {
+        let mut read_lags = self.read_lags.write();
+        let read_lags = &mut *read_lags;
+        read_lags
+            .of_table
+            .entry(Self::resolved_key(table_ref))
+            .or_default()
+            .push(lag);
+        read_lags.held += 1;
+        if read_lags.held >= read_lags.sweep_at {
+            let mut alive = 0;
+            #[cfg(test)]
+            {
+                read_lags.liveness_reads += read_lags.held;
+            }
+            read_lags.of_table.retain(|_, of_table| {
+                of_table.retain(|known| known.0.table_is_alive());
+                if of_table.capacity() > 4 * of_table.len() {
+                    of_table.shrink_to_fit();
+                }
+                alive += of_table.len();
+                !of_table.is_empty()
+            });
+            if read_lags.of_table.capacity() > 4 * read_lags.of_table.len() {
+                read_lags.of_table.shrink_to_fit();
+            }
+            read_lags.held = alive;
+            read_lags.sweep_at = alive.saturating_mul(2).max(1);
+        }
+    }
+
+    #[cfg(test)]
+    fn read_lag_registrations(&self) -> usize {
+        self.read_lags.read().held
+    }
+
+    #[cfg(test)]
+    fn read_lag_liveness_reads(&self) -> usize {
+        self.read_lags.read().liveness_reads
+    }
+
+    /// The names the registry holds, the slots its map has for names, and the
+    /// slots the names' vectors have for registrations.
+    #[cfg(test)]
+    fn read_lag_slots(&self) -> (usize, usize, usize) {
+        let read_lags = self.read_lags.read();
+        (
+            read_lags.of_table.len(),
+            read_lags.of_table.capacity(),
+            read_lags.of_table.values().map(Vec::capacity).sum(),
+        )
+    }
+
+    /// The instant from which every read of the table sees a change published at
+    /// `at`: `at` plus the table's read lag, the longest any table built under
+    /// its name answers. A result is measured against this instant, so one read
+    /// inside the lag, which the engine may have answered from before the change,
+    /// is neither served nor kept.
+    fn readable_from(&self, key: u64, at: std::time::Instant) -> std::time::Instant {
+        // A lag too long to add to an instant counts as the longest that can be:
+        // falling back to `at` would count it as no lag at all.
+        const LONGEST: std::time::Duration = std::time::Duration::from_hours(876_000);
+        let of_table = self.read_lags.read().of_table.get(&key).cloned();
+        let lag = of_table
+            .into_iter()
+            .flatten()
+            .filter_map(|lag| lag.0.lag())
+            .max();
+        lag.and_then(|lag| at.checked_add(lag).or_else(|| at.checked_add(LONGEST)))
+            .unwrap_or(at)
+    }
+
+    /// Marks `table_ref` as changing until the matching [`Self::end_change`].
+    /// Meanwhile [`Self::changed_since`] answers `true` for it whatever `since`
+    /// is, so a result reading it is neither served nor stored while its change
+    /// is being published.
+    pub(crate) fn begin_change(&self, table_ref: &TableReference) {
+        let key = Self::resolved_key(table_ref);
+        *self.state.write().changing.entry(key).or_insert(0) += 1;
+    }
+
+    /// Ends one [`Self::begin_change`] of `table_ref` and records the change at
+    /// `changed_at`, if any, under one lock: no reader can see the mark gone and
+    /// the stamp not yet there, which would let a result read before the change
+    /// through.
+    pub(crate) fn end_change(
+        &self,
+        table_ref: &TableReference,
+        changed_at: Option<std::time::Instant>,
+    ) {
+        let key = Self::resolved_key(table_ref);
+        let changed_at = changed_at.map(|at| self.readable_from(key, at));
+        let mut state = self.state.write();
+        if let Some(at) = changed_at {
+            Self::record_change_locked(&mut state, key, at);
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut open) = state.changing.entry(key) {
+            if *open.get() > 1 {
+                *open.get_mut() -= 1;
+            } else {
+                open.remove();
+            }
+        }
+    }
+
+    fn record_change_locked(state: &mut TableChangeState, key: u64, at: std::time::Instant) {
+        if state.changed_at.len() >= state.kept_at_collapse + MAX_TRACKED_TABLES
+            && !state.changed_at.contains_key(&key)
+        {
+            // A stamp ahead of now is the end of a table's read lag, and belongs to
+            // that table alone: folded into the floor it would reject every table's
+            // results until it passed. The floor takes the stamps that are not ahead
+            // and stays at or above every stamp it replaces. It takes the stamps
+            // ahead too only when keeping them would leave no room for
+            // `MAX_TRACKED_TABLES` more within `MOST_TRACKED_TABLES`.
+            #[cfg(test)]
+            {
+                state.overflows += 1;
+            }
+            let now = std::time::Instant::now();
+            Self::collapse(state, |stamp| stamp <= now);
+            if state.changed_at.len() + MAX_TRACKED_TABLES > MOST_TRACKED_TABLES {
+                Self::collapse(state, |_| true);
+            }
+            state.kept_at_collapse = state.changed_at.len();
+        }
+
+        // Callers sample `at` before this lock. An earlier invalidation can
+        // therefore land last and must not rewind a newer mark — that would
+        // let a read started between the two stamps pass `changed_since`.
+        state
+            .changed_at
+            .entry(key)
+            .and_modify(|recorded| *recorded = (*recorded).max(at))
+            .or_insert(at);
+    }
+
+    /// Drops the stamps `folded` accepts and raises the floor to the newest of them,
+    /// so the floor is at or above every stamp it stands in for.
+    fn collapse(state: &mut TableChangeState, folded: impl Fn(std::time::Instant) -> bool) {
+        let newest = state
+            .changed_at
+            .values()
+            .copied()
+            .filter(|stamp| folded(*stamp))
+            .max();
+        state.discarded_floor = state.discarded_floor.max(newest);
+        state.changed_at.retain(|_, stamp| !folded(*stamp));
     }
 
     /// Records a change to every table, so a result whose read began at or before
@@ -841,20 +1247,23 @@ impl TableChangeClock {
     /// The newest is what a result reading all of them is measured against: any
     /// one of its tables moving on is enough to leave the result behind, so the
     /// most recent such move is the one that matters.
+    #[cfg(test)]
     fn latest_change<S: std::hash::BuildHasher>(
         &self,
         tables: &HashSet<TableReference, S>,
     ) -> Option<std::time::Instant> {
-        let state = self.state.read();
+        Self::latest_change_locked(&self.state.read(), tables)
+    }
 
+    fn latest_change_locked<S: std::hash::BuildHasher>(
+        state: &TableChangeState,
+        tables: &HashSet<TableReference, S>,
+    ) -> Option<std::time::Instant> {
         // Any table whose own entry was collapsed away is covered by the floor,
         // which is `>=` the true instant of every entry it replaced. A result that
         // read no table depends only on definitions, which the floor also covers.
         let mut latest = state.discarded_floor;
         for table_ref in tables {
-            if !state.external.is_empty() && resolved_table_match(&state.external, table_ref) {
-                return Some(std::time::Instant::now());
-            }
             latest = latest.max(
                 state
                     .changed_at
@@ -865,7 +1274,9 @@ impl TableChangeClock {
         latest
     }
 
-    /// Returns `true` if any of `tables` changed at or after `since`.
+    /// Returns `true` if any of `tables` changed at or after `since`, is
+    /// changing now (between [`Self::begin_change`] and [`Self::end_change`]),
+    /// or is written by another instance ([`Self::set_external_writer`]).
     ///
     /// Ties count as changed: a change recorded in the same instant
     /// as the read began must be assumed to have happened first, since serving
@@ -875,12 +1286,32 @@ impl TableChangeClock {
         tables: &HashSet<TableReference, S>,
         since: std::time::Instant,
     ) -> bool {
-        self.latest_change(tables).is_some_and(|at| at >= since)
+        let state = self.state.read();
+        if !state.changing.is_empty()
+            && tables
+                .iter()
+                .any(|table_ref| state.changing.contains_key(&Self::resolved_key(table_ref)))
+        {
+            return true;
+        }
+        if !state.external.is_empty()
+            && tables
+                .iter()
+                .any(|table_ref| resolved_table_match(&state.external, table_ref))
+        {
+            return true;
+        }
+        Self::latest_change_locked(&state, tables).is_some_and(|at| at >= since)
     }
 
     #[cfg(test)]
     fn tracked_tables(&self) -> usize {
         self.state.read().changed_at.len()
+    }
+
+    #[cfg(test)]
+    fn overflows(&self) -> usize {
+        self.state.read().overflows
     }
 }
 
@@ -1275,18 +1706,10 @@ impl QueryResultsCacheProvider {
             table.table(),
         );
         let dependency = search_function_dependency(&table);
-        let mut state = self.table_changes.state.write();
-        if external {
-            state.external.insert(table);
-            state.external.insert(dependency);
-        } else if state.external.remove(&table) {
-            state.external.remove(&dependency);
-            // Invalidate reads that overlapped the transition back to local
-            // changes before releasing the clock to cache hits.
-            let now = std::time::Instant::now();
-            state.record_change(&table, now);
-            state.record_change(&dependency, now);
-        }
+        // Clearing invalidates reads that overlapped the transition back to
+        // local changes before releasing the clock to cache hits.
+        self.table_changes
+            .set_external_writers(&[table, dependency], external);
     }
 
     /// Evicts the results read through a search table function over `table`, the
@@ -1315,6 +1738,30 @@ impl QueryResultsCacheProvider {
             return Ok(());
         }
         self.cache.invalidate_for_table(dependency).await
+    }
+
+    /// Marks the results read through a search table function over `table` as
+    /// changing until the matching [`Self::end_search_function_change`]: none is
+    /// served or stored meanwhile, as the search cache does for the table itself.
+    /// Other results that read `table` are left alone: they age out (see
+    /// [`Caching::invalidate_for_refresh`]).
+    fn begin_search_function_change(&self, table: &TableReference) {
+        self.table_changes
+            .begin_change(&search_function_dependency(table));
+    }
+
+    fn end_search_function_change(
+        &self,
+        table: &TableReference,
+        changed_at: Option<std::time::Instant>,
+    ) {
+        self.table_changes
+            .end_change(&search_function_dependency(table), changed_at);
+    }
+
+    fn add_search_function_read_lag(&self, table: &TableReference, lag: ReadLag) {
+        self.table_changes
+            .add_read_lag(&search_function_dependency(table), lag);
     }
 
     /// Records, before `result` is stored, whether it was read through a search
@@ -1702,6 +2149,67 @@ mod tests {
         assert!(!clock.changed_since(&remote_only, after));
     }
 
+    /// A table written by another instance and under a publication mark at once
+    /// stays out of the caches until both have ended, whichever ends first. The
+    /// flag's end is a change of the table like any other: a read is kept again
+    /// only from that instant plus the table's read lag.
+    #[test]
+    fn an_external_writer_and_a_publication_mark_keep_a_table_out_until_both_end() {
+        use std::time::Duration;
+
+        const LAG: Duration = Duration::from_secs(10);
+        const LONG_AFTER: Duration = Duration::from_hours(1);
+
+        for flag_ends_first in [true, false] {
+            let clock = TableChangeClock::default();
+            let docs = TableReference::bare("docs");
+            let read_docs: HashSet<TableReference> = [docs.clone()].into();
+            let other: HashSet<TableReference> = [TableReference::bare("other")].into();
+            let table = Arc::new(LAG);
+            clock.add_read_lag(&docs, lag_of(&table));
+            let before = Instant::now();
+
+            clock.set_external_writer(&docs, true);
+            clock.begin_change(&docs);
+            assert!(clock.changed_since(&read_docs, before + LONG_AFTER));
+            assert!(!clock.changed_since(&other, before));
+
+            // The mark ends at `before`: what keeps the table out from here on,
+            // and what decides when it is kept again, is the flag alone.
+            let (cleared_after, cleared_by);
+            if flag_ends_first {
+                cleared_after = Instant::now();
+                clock.set_external_writer(&docs, false);
+                cleared_by = Instant::now();
+                assert!(
+                    clock.changed_since(&read_docs, before + LONG_AFTER),
+                    "the mark is still open"
+                );
+                clock.end_change(&docs, Some(before));
+            } else {
+                clock.end_change(&docs, Some(before));
+                assert!(
+                    clock.changed_since(&read_docs, before + LONG_AFTER),
+                    "the flag is still set"
+                );
+                cleared_after = Instant::now();
+                clock.set_external_writer(&docs, false);
+                cleared_by = Instant::now();
+            }
+
+            let counted_from = clock
+                .latest_change(&read_docs)
+                .expect("the flag's end is recorded");
+            assert!(
+                cleared_after + LAG <= counted_from && counted_from <= cleared_by + LAG,
+                "flag_ends_first={flag_ends_first}: the change counts from the cleared instant plus the read lag"
+            );
+            assert!(clock.changed_since(&read_docs, counted_from));
+            assert!(!clock.changed_since(&read_docs, counted_from + Duration::from_nanos(1)));
+            assert!(!clock.changed_since(&other, before));
+        }
+    }
+
     #[test]
     fn resolved_table_match_bare_vs_fully_qualified() {
         let stored: HashSet<TableReference> = HashSet::from([TableReference::bare("customer")]);
@@ -1927,6 +2435,721 @@ mod tests {
 
         let empty: HashSet<TableReference> = HashSet::new();
         assert!(!clock.changed_since(&empty, base));
+    }
+
+    /// A refresh's rows are readable before the refresh can stamp the clock, so
+    /// it marks the table first. While marked, a result that read the table is
+    /// refused however late its read began, since it may have read either side of
+    /// the change. Ending the mark stamps the change in the same step: a read that
+    /// began before the end stays refused, and one after it is served again.
+    #[test]
+    fn table_change_clock_refuses_every_read_while_a_change_is_published() {
+        let clock = TableChangeClock::default();
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let other: HashSet<TableReference> = HashSet::from([TableReference::bare("other")]);
+        let before = std::time::Instant::now();
+        let far_later = before + std::time::Duration::from_secs(3600);
+
+        clock.begin_change(&TableReference::bare("docs"));
+        assert!(clock.changed_since(&docs, before));
+        assert!(
+            clock.changed_since(&docs, far_later),
+            "a read of a table being changed is refused whenever it began"
+        );
+        assert!(
+            !clock.changed_since(&other, before),
+            "a mark on one table leaves the others cacheable"
+        );
+
+        let ended = before + std::time::Duration::from_millis(5);
+        clock.end_change(&TableReference::bare("docs"), Some(ended));
+        assert!(
+            clock.changed_since(&docs, before),
+            "a read that began before the change ended is refused after the mark is gone"
+        );
+        assert!(clock.changed_since(&docs, ended), "a tie counts as changed");
+        assert!(
+            !clock.changed_since(&docs, ended + std::time::Duration::from_millis(1)),
+            "a read that began after the change ended is cacheable again"
+        );
+    }
+
+    /// Two publications of one table at once (a refresh and a synchronized
+    /// child's, say) keep it marked until both have ended.
+    #[test]
+    fn table_change_clock_keeps_a_table_marked_until_every_change_ends() {
+        let clock = TableChangeClock::default();
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let start = std::time::Instant::now();
+        let probe = start + std::time::Duration::from_secs(3600);
+
+        clock.begin_change(&TableReference::bare("docs"));
+        clock.begin_change(&TableReference::bare("docs"));
+        clock.end_change(&TableReference::bare("docs"), Some(start));
+        assert!(
+            clock.changed_since(&docs, probe),
+            "one change has ended, the other is still being published"
+        );
+        clock.end_change(&TableReference::bare("docs"), Some(start));
+        assert!(
+            !clock.changed_since(&docs, probe),
+            "both changes ended before the probe's read began"
+        );
+    }
+
+    /// A table with a read lag counts each change as made that much later, however the
+    /// change is recorded: a result read inside the lag may have been answered from before
+    /// the change. The lag is asked for each change, and a table without one is unaffected.
+    #[test]
+    fn a_change_of_a_table_with_a_read_lag_counts_from_the_end_of_the_lag() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let docs = TableReference::bare("docs");
+        let read_docs: HashSet<TableReference> = [TableReference::partial("public", "docs")].into();
+        let read_other: HashSet<TableReference> = [TableReference::bare("other")].into();
+        let lag_ms = Arc::new(std::sync::atomic::AtomicU64::new(5_000));
+        clock.add_read_lag(
+            &docs,
+            ReadLag::of(&lag_ms, |ms| {
+                Duration::from_millis(ms.load(std::sync::atomic::Ordering::Relaxed))
+            }),
+        );
+
+        let published = std::time::Instant::now();
+        clock.begin_change(&docs);
+        clock.end_change(&docs, Some(published));
+        clock.record_change(&TableReference::bare("other"), published);
+        assert!(clock.changed_since(&read_docs, published + Duration::from_millis(4_999)));
+        assert!(
+            clock.changed_since(&read_docs, published + Duration::from_secs(5)),
+            "a read that began as the lag ended counts as inside it"
+        );
+        assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(5_001)));
+        assert!(!clock.changed_since(&read_other, published + Duration::from_millis(1)));
+
+        lag_ms.store(20_000, std::sync::atomic::Ordering::Relaxed);
+        clock.record_change(&docs, published + Duration::from_secs(10));
+        assert!(clock.changed_since(&read_docs, published + Duration::from_secs(30)));
+        assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(30_001)));
+
+        lag_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+        let later = published + Duration::from_secs(60);
+        clock.record_change(&docs, later);
+        assert!(clock.changed_since(&read_docs, later));
+        assert!(!clock.changed_since(&read_docs, later + Duration::from_millis(1)));
+    }
+
+    /// A lag too long to add to an instant counts as the longest there is, not as
+    /// none: the change is not read past for as long as anyone waits.
+    #[test]
+    fn a_read_lag_too_long_to_add_to_an_instant_is_not_counted_as_none() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let docs = TableReference::bare("docs");
+        let read_docs: HashSet<TableReference> = [docs.clone()].into();
+        let table = Arc::new(Duration::MAX);
+        clock.add_read_lag(&docs, lag_of(&table));
+        let published = std::time::Instant::now();
+        clock.record_change(&docs, published);
+        assert!(clock.changed_since(&read_docs, published + Duration::from_hours(8760)));
+    }
+
+    /// The read-lag registry holds a registration for each table alive, whatever its
+    /// lag, and none for a table that is gone, whether or not its name is ever
+    /// registered again. A table that stays keeps its lag.
+    #[test]
+    fn read_lag_registrations_of_tables_that_are_gone_are_reclaimed() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let lagged = Arc::new(Duration::from_secs(5));
+        let plain = Arc::new(Duration::ZERO);
+        let kept = TableReference::bare("kept_lagged");
+        clock.add_read_lag(&kept, lag_of(&lagged));
+        clock.add_read_lag(&TableReference::bare("kept_plain"), lag_of(&plain));
+        for i in 0..8_200 {
+            let transient = Arc::new(Duration::from_secs(if i % 2 == 0 { 5 } else { 0 }));
+            clock.add_read_lag(
+                &TableReference::bare(format!("transient_{i}")),
+                lag_of(&transient),
+            );
+        }
+        let last = Arc::new(Duration::ZERO);
+        clock.add_read_lag(&TableReference::bare("last"), lag_of(&last));
+        assert!(
+            clock.read_lag_registrations() <= 2 * 3,
+            "8,200 tables registered and dropped under names never used again leave {} registrations where three tables are alive",
+            clock.read_lag_registrations()
+        );
+
+        let read_kept: HashSet<TableReference> = [kept.clone()].into();
+        let published = std::time::Instant::now();
+        clock.record_change(&kept, published);
+        assert!(clock.changed_since(&read_kept, published + Duration::from_secs(5)));
+        assert!(!clock.changed_since(&read_kept, published + Duration::from_millis(5_001)));
+    }
+
+    /// When the clock overflows, the end of one table's read lag, which is ahead of
+    /// now, does not become the floor of every table: an unrelated table read a
+    /// second after the overflow is as cacheable as it was before a stamp could be
+    /// ahead. The lagged table still counts from the end of its lag, and a table
+    /// whose stamp was dropped is still covered.
+    #[test]
+    fn a_read_lag_ahead_of_now_is_not_every_tables_floor_when_the_clock_overflows() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let lagged = TableReference::bare("lagged");
+        let table = Arc::new(Duration::from_secs(3_600));
+        clock.add_read_lag(&lagged, lag_of(&table));
+        let published = std::time::Instant::now();
+        clock.record_change(&lagged, published);
+        for i in 0..MAX_TRACKED_TABLES {
+            clock.record_change(&TableReference::bare(format!("other_{i}")), published);
+        }
+        assert!(clock.tracked_tables() <= MAX_TRACKED_TABLES);
+
+        let unrelated: HashSet<TableReference> = [TableReference::bare("unrelated")].into();
+        assert!(
+            !clock.changed_since(&unrelated, published + Duration::from_secs(1)),
+            "a table that never changed must not wait for another table's read lag"
+        );
+        let read_lagged: HashSet<TableReference> = [lagged].into();
+        assert!(clock.changed_since(&read_lagged, published + Duration::from_secs(3_600)));
+        assert!(!clock.changed_since(&read_lagged, published + Duration::from_millis(3_600_001)));
+        let dropped: HashSet<TableReference> = [TableReference::bare("other_0")].into();
+        assert!(
+            clock.changed_since(&dropped, published),
+            "a table whose stamp was dropped is still covered by the floor"
+        );
+    }
+
+    /// Whatever is recorded, and however often the clock overflows, the clock never
+    /// answers an earlier change for a table than the newest one recorded for it:
+    /// the floor is at or above every stamp it replaced. Stamps behind now, at now
+    /// and an hour ahead are recorded for more tables than the clock tracks, in a
+    /// seeded order, then more stamps ahead than it tracks.
+    #[test]
+    fn the_floor_covers_every_stamp_the_clock_drops() {
+        use std::time::Duration;
+
+        let seed: u64 = 0x5eed_17466;
+        println!("seed {seed:#x}");
+        let mut next = {
+            let mut state = seed;
+            move || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                state >> 33
+            }
+        };
+        let clock = TableChangeClock::default();
+        let base = std::time::Instant::now();
+        let mut newest: std::collections::HashMap<String, std::time::Instant> =
+            std::collections::HashMap::new();
+        let check =
+            |clock: &TableChangeClock,
+             newest: &std::collections::HashMap<String, std::time::Instant>| {
+                for (name, stamp) in newest {
+                    let read: HashSet<TableReference> = [TableReference::bare(name.clone())].into();
+                    assert!(
+                        clock.latest_change(&read) >= Some(*stamp),
+                        "the clock answers a change of {name} earlier than the one recorded"
+                    );
+                }
+                assert!(clock.tracked_tables() <= MOST_TRACKED_TABLES);
+            };
+        let tables = (MAX_TRACKED_TABLES + MAX_TRACKED_TABLES / 2) as u64;
+        for step in 0..MAX_TRACKED_TABLES * 3 {
+            let name = format!("t{}", next() % tables);
+            let stamp = match next() % 8 {
+                0 => base + Duration::from_secs(3_600),
+                1 => std::time::Instant::now(),
+                behind => base
+                    .checked_sub(Duration::from_millis(behind * 100))
+                    .unwrap_or(base),
+            };
+            clock.record_change(&TableReference::bare(name.clone()), stamp);
+            newest
+                .entry(name)
+                .and_modify(|recorded| *recorded = (*recorded).max(stamp))
+                .or_insert(stamp);
+            if step % 512 == 0 {
+                check(&clock, &newest);
+            }
+        }
+        check(&clock, &newest);
+        for i in 0..MAX_TRACKED_TABLES + 10 {
+            let name = format!("ahead_{i}");
+            let stamp = base + Duration::from_secs(7_200);
+            clock.record_change(&TableReference::bare(name.clone()), stamp);
+            newest.insert(name, stamp);
+        }
+        check(&clock, &newest);
+    }
+
+    /// The read lag of a table that is the lag itself: gone once dropped.
+    fn lag_of(table: &Arc<std::time::Duration>) -> ReadLag {
+        ReadLag::of(table, |lag| *lag)
+    }
+
+    /// The clock never holds more than `MOST_TRACKED_TABLES` stamps. Stamps still
+    /// ahead are kept at a collapse for as long as `MAX_TRACKED_TABLES` more fit
+    /// beside them; past that every stamp folds into the floor, which covers the
+    /// latest of them. The collapse after that comes `MAX_TRACKED_TABLES` tables
+    /// later, as from an empty clock.
+    #[test]
+    fn stamps_ahead_fold_into_the_floor_at_the_most_the_clock_holds() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let now = std::time::Instant::now();
+        let ahead = now + Duration::from_secs(3_600);
+        let latest = ahead + Duration::from_secs(60);
+        let unrelated: HashSet<TableReference> = [TableReference::bare("unrelated")].into();
+        for i in 0..MOST_TRACKED_TABLES {
+            let stamp = if i == 7 { latest } else { ahead };
+            clock.record_change(&TableReference::bare(format!("lagged_{i}")), stamp);
+            assert!(clock.tracked_tables() <= MOST_TRACKED_TABLES);
+        }
+        assert_eq!(clock.tracked_tables(), MOST_TRACKED_TABLES);
+        assert!(
+            !clock.changed_since(&unrelated, now + Duration::from_secs(1)),
+            "stamps ahead that fit are kept with their tables"
+        );
+
+        clock.record_change(&TableReference::bare("one_more"), ahead);
+        assert_eq!(clock.tracked_tables(), 1);
+        assert!(clock.changed_since(&unrelated, latest));
+        assert!(!clock.changed_since(&unrelated, latest + Duration::from_millis(1)));
+        let first: HashSet<TableReference> = [TableReference::bare("lagged_0")].into();
+        assert!(clock.changed_since(&first, latest));
+
+        let folded = clock.overflows();
+        for i in 0..MAX_TRACKED_TABLES - 1 {
+            clock.record_change(&TableReference::bare(format!("after_{i}")), now);
+        }
+        clock.record_change(&TableReference::bare("after_0"), now);
+        assert_eq!(clock.overflows(), folded);
+        clock.record_change(&TableReference::bare("the_next"), now);
+        assert_eq!(clock.overflows(), folded + 1);
+    }
+
+    /// The registry's allocations follow the registrations it holds: tables
+    /// replaced over and over under a few names leave no room behind for the
+    /// replacements that are gone, and a registry that held many names and holds
+    /// one keeps no room for the many. Every table still alive keeps its own lag.
+    #[test]
+    fn the_read_lag_registry_gives_back_the_room_of_registrations_that_are_gone() {
+        use std::time::Duration;
+
+        let lag_counts =
+            |clock: &TableChangeClock, name: &str, lag: Duration, published: std::time::Instant| {
+                let table = TableReference::bare(name.to_string());
+                let read: HashSet<TableReference> = [table.clone()].into();
+                clock.record_change(&table, published);
+                assert!(clock.changed_since(&read, published + lag), "{name}");
+                assert!(
+                    !clock.changed_since(&read, published + lag + Duration::from_millis(1)),
+                    "{name}"
+                );
+            };
+
+        let clock = TableChangeClock::default();
+        let permanent: Vec<Arc<Duration>> = (1..=256)
+            .map(|seconds| Arc::new(Duration::from_secs(seconds)))
+            .collect();
+        for (i, table) in permanent.iter().enumerate() {
+            clock.add_read_lag(&TableReference::bare(format!("name_{i}")), lag_of(table));
+        }
+        for name in 0..8 {
+            for _ in 0..600 {
+                let replacement = Arc::new(Duration::ZERO);
+                clock.add_read_lag(
+                    &TableReference::bare(format!("name_{name}")),
+                    lag_of(&replacement),
+                );
+            }
+        }
+        // Live registrations ahead of the longer one in its name's list.
+        let ahead: Vec<Arc<Duration>> = (0..3).map(|_| Arc::new(Duration::ZERO)).collect();
+        for table in &ahead {
+            clock.add_read_lag(&TableReference::bare("name_8"), lag_of(table));
+        }
+        let longer = Arc::new(Duration::from_secs(1_000));
+        clock.add_read_lag(&TableReference::bare("name_8"), lag_of(&longer));
+        for _ in 0..600 {
+            let replacement = Arc::new(Duration::ZERO);
+            clock.add_read_lag(&TableReference::bare("name_8"), lag_of(&replacement));
+        }
+        let (names, _, registration_slots) = clock.read_lag_slots();
+        let held = clock.read_lag_registrations();
+        println!(
+            "same-name churn: {registration_slots} registration slots for {held} registrations held"
+        );
+        assert_eq!(names, permanent.len());
+        assert!(registration_slots <= 4 * held);
+        let lag_now = |name: &str| {
+            let at = std::time::Instant::now();
+            let key = TableChangeClock::resolved_key(&TableReference::bare(name.to_string()));
+            clock.readable_from(key, at) - at
+        };
+        // A change of the name while the longer registration lives counts from the
+        // end of that lag, to the nanosecond, whether it is published or recorded.
+        let name_8 = TableReference::bare("name_8");
+        let read_8: HashSet<TableReference> = [name_8.clone()].into();
+        let published = std::time::Instant::now();
+        clock.begin_change(&name_8);
+        assert!(clock.changed_since(&read_8, published + *longer + Duration::from_secs(1)));
+        clock.end_change(&name_8, Some(published));
+        assert_eq!(clock.latest_change(&read_8), Some(published + *longer));
+        assert!(clock.changed_since(&read_8, published));
+        assert!(clock.changed_since(&read_8, published + *longer));
+        assert!(!clock.changed_since(&read_8, published + *longer + Duration::from_nanos(1)));
+        let recorded = published + Duration::from_secs(1);
+        clock.record_change(&name_8, recorded);
+        assert_eq!(clock.latest_change(&read_8), Some(recorded + *longer));
+        assert_eq!(lag_now("name_8"), *longer);
+        drop(longer);
+        assert_eq!(lag_now("name_8"), *permanent[8]);
+        // Published after the longer lag's stamp, which a later change does not rewind.
+        let later = published + Duration::from_secs(2_000);
+        for (i, table) in permanent.iter().enumerate() {
+            lag_counts(&clock, &format!("name_{i}"), **table, later);
+        }
+
+        let clock = TableChangeClock::default();
+        let mut many: Vec<Arc<Duration>> = (0..4_096)
+            .map(|_| Arc::new(Duration::from_secs(7)))
+            .collect();
+        for (i, table) in many.iter().enumerate() {
+            clock.add_read_lag(&TableReference::bare(format!("many_{i}")), lag_of(table));
+        }
+        many.truncate(1);
+        let mut transient = 0;
+        while clock.read_lag_registrations() > 2 && transient <= 4_096 {
+            let gone = Arc::new(Duration::ZERO);
+            clock.add_read_lag(
+                &TableReference::bare(format!("gone_{transient}")),
+                lag_of(&gone),
+            );
+            transient += 1;
+        }
+        let (names, name_slots, _) = clock.read_lag_slots();
+        println!(
+            "4,096 live names dropped to one: {name_slots} name slots for {names} names, after {transient} more registrations"
+        );
+        assert_eq!((names, clock.read_lag_registrations()), (2, 2));
+        assert!(name_slots <= 4 * names);
+        lag_counts(
+            &clock,
+            "many_0",
+            Duration::from_secs(7),
+            std::time::Instant::now(),
+        );
+    }
+
+    /// Registering a table asks no table for its lag, however many are alive.
+    #[test]
+    fn registering_live_tables_asks_no_table_for_its_lag() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let mut asked = Vec::new();
+        for live in [1_024_usize, 2_048, 4_096] {
+            let clock = TableChangeClock::default();
+            let evaluations = Arc::new(AtomicUsize::new(0));
+            let tables: Vec<Arc<()>> = (0..live).map(|_| Arc::new(())).collect();
+            for (i, table) in tables.iter().enumerate() {
+                let evaluations = Arc::clone(&evaluations);
+                clock.add_read_lag(
+                    &TableReference::bare(format!("live_{i}")),
+                    ReadLag::of(table, move |()| {
+                        evaluations.fetch_add(1, Ordering::Relaxed);
+                        Duration::from_secs(1)
+                    }),
+                );
+            }
+            assert_eq!(clock.read_lag_registrations(), live);
+            let evaluated = evaluations.load(Ordering::Relaxed);
+            println!(
+                "{live} live registrations: {evaluated} lag closure evaluations, {} liveness reads",
+                clock.read_lag_liveness_reads()
+            );
+            assert!(
+                clock.read_lag_liveness_reads() <= 2 * live,
+                "the registrations are read for liveness a bounded number of times each"
+            );
+            asked.push(evaluated);
+
+            let published = std::time::Instant::now();
+            clock.record_change(&TableReference::bare("live_7"), published);
+            assert_eq!(evaluations.load(Ordering::Relaxed), evaluated + 1);
+            let read: HashSet<TableReference> = [TableReference::bare("live_7")].into();
+            assert!(clock.changed_since(&read, published + Duration::from_secs(1)));
+        }
+        assert_eq!(asked, [0, 0, 0]);
+    }
+
+    /// With the clock one short of full of stamps still ahead, two tables changing
+    /// in turn overflow it once: the stamps kept at an overflow do not count toward
+    /// the next. A table that never changed stays cacheable, as it did before a
+    /// stamp could be ahead.
+    #[test]
+    fn stamps_ahead_at_capacity_do_not_overflow_the_clock_at_every_change() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let now = std::time::Instant::now();
+        let base = now
+            .checked_sub(Duration::from_secs(10))
+            .expect("an instant ten seconds back");
+        for i in 0..MAX_TRACKED_TABLES - 1 {
+            clock.record_change(
+                &TableReference::bare(format!("lagged_{i}")),
+                now + Duration::from_secs(3_600),
+            );
+        }
+        let (x, y) = (TableReference::bare("x"), TableReference::bare("y"));
+        let unrelated: HashSet<TableReference> = [TableReference::bare("unrelated")].into();
+        let read_began = base + Duration::from_secs(1);
+        clock.record_change(&x, base);
+        clock.record_change(&y, base);
+        assert_eq!(clock.overflows(), 1);
+        assert!(!clock.changed_since(&unrelated, read_began));
+
+        let mut last = base;
+        for pair in 0..1_000 {
+            last = base + Duration::from_secs(2) + Duration::from_millis(pair);
+            clock.record_change(&x, last);
+            clock.record_change(&y, last);
+        }
+        println!(
+            "{} overflows in 1,001 pairs of changes; the unrelated table changed since its read: {}",
+            clock.overflows(),
+            clock.changed_since(&unrelated, read_began)
+        );
+        assert_eq!(clock.overflows(), 1);
+        assert!(
+            !clock.changed_since(&unrelated, read_began),
+            "a table that never changed is rejected again at every change of two others"
+        );
+        for changed in [x, y] {
+            let read: HashSet<TableReference> = [changed].into();
+            assert!(clock.changed_since(&read, last));
+            assert!(!clock.changed_since(&read, last + Duration::from_millis(1)));
+        }
+    }
+
+    /// While two tables answer for one name, a change counts from the end of the
+    /// longer lag, whichever of them was registered last.
+    #[test]
+    fn the_longer_lag_counts_while_two_tables_answer_whichever_registered_last() {
+        use std::time::Duration;
+
+        for longer_first in [true, false] {
+            let clock = TableChangeClock::default();
+            let docs = TableReference::bare("docs");
+            let read_docs: HashSet<TableReference> = [docs.clone()].into();
+            let longer = Arc::new(Duration::from_secs(5));
+            let shorter = Arc::new(Duration::ZERO);
+            let (first, second) = if longer_first {
+                (&longer, &shorter)
+            } else {
+                (&shorter, &longer)
+            };
+            clock.add_read_lag(&docs, lag_of(first));
+            clock.add_read_lag(&docs, lag_of(second));
+            let published = std::time::Instant::now();
+            clock.record_change(&docs, published);
+            assert!(
+                clock.changed_since(&read_docs, published + Duration::from_secs(5)),
+                "longer registered first: {longer_first}"
+            );
+            assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(5_001)));
+        }
+    }
+
+    /// A dataset whose table is being replaced has two tables under one name. Each
+    /// answers for its own lag while it lives, and the longest counts: a table built
+    /// and then dropped takes no lag away from the one still serving.
+    #[test]
+    fn a_dropped_table_takes_no_read_lag_from_the_one_still_serving() {
+        use std::time::Duration;
+
+        let clock = TableChangeClock::default();
+        let docs = TableReference::bare("docs");
+        let read_docs: HashSet<TableReference> = [docs.clone()].into();
+        let serving = Arc::new(Duration::from_secs(5));
+        let replacement = Arc::new(Duration::ZERO);
+        clock.add_read_lag(&docs, lag_of(&serving));
+        clock.add_read_lag(&docs, lag_of(&replacement));
+
+        drop(replacement);
+        let published = std::time::Instant::now();
+        clock.record_change(&docs, published);
+        assert!(
+            clock.changed_since(&read_docs, published + Duration::from_secs(4)),
+            "the serving table's lag still counts"
+        );
+        assert!(!clock.changed_since(&read_docs, published + Duration::from_millis(5_001)));
+
+        let longer = Arc::new(Duration::from_secs(9));
+        clock.add_read_lag(&docs, lag_of(&longer));
+        let second = published + Duration::from_secs(20);
+        clock.record_change(&docs, second);
+        assert!(clock.changed_since(&read_docs, second + Duration::from_secs(9)));
+        assert!(!clock.changed_since(&read_docs, second + Duration::from_millis(9_001)));
+        drop(serving);
+        let third = second + Duration::from_secs(20);
+        clock.record_change(&docs, third);
+        assert!(clock.changed_since(&read_docs, third + Duration::from_secs(9)));
+
+        drop(longer);
+        let last = third + Duration::from_secs(20);
+        clock.record_change(&docs, last);
+        assert!(clock.changed_since(&read_docs, last));
+        assert!(!clock.changed_since(&read_docs, last + Duration::from_millis(1)));
+    }
+
+    /// A mark names the table the way every reader does: by its resolved name.
+    #[test]
+    fn table_change_clock_marks_a_table_however_it_is_qualified() {
+        let clock = TableChangeClock::default();
+        let probe = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+
+        clock.begin_change(&TableReference::full(
+            SPICE_DEFAULT_CATALOG,
+            SPICE_DEFAULT_SCHEMA,
+            "docs",
+        ));
+        let bare: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        assert!(clock.changed_since(&bare, probe));
+    }
+
+    /// Going over capacity collapses the per-table stamps into one floor. A mark
+    /// must survive it: dropping one would serve a pre-refresh result while the
+    /// refresh is still publishing.
+    #[test]
+    fn table_change_clock_keeps_a_mark_across_a_collapse() {
+        let clock = TableChangeClock::default();
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let start = std::time::Instant::now();
+
+        clock.begin_change(&TableReference::bare("docs"));
+        for i in 0..=MAX_TRACKED_TABLES {
+            clock.record_change(&TableReference::bare(format!("churn_{i}")), start);
+        }
+        assert!(clock.tracked_tables() <= MAX_TRACKED_TABLES);
+        assert!(
+            clock.changed_since(&docs, start + std::time::Duration::from_secs(3600)),
+            "the collapse dropped the stamps, not the mark"
+        );
+    }
+
+    /// The guard the refresh holds: the search cache refuses the table while the
+    /// guard lives, and dropping it stamps the change, so the cache serves reads
+    /// begun after the drop and refuses those begun before.
+    #[test]
+    fn a_refresh_publication_keeps_its_tables_out_of_the_search_cache_until_dropped() {
+        let search = lru_cache::build_from_config::<CachedSearchResult>(
+            &spicepod::component::caching::CacheConfig::default(),
+        )
+        .expect("valid search cache")
+        .as_tabled_provider();
+        let caching = Caching::new().with_search_cache(Arc::clone(&search));
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let before = std::time::Instant::now();
+
+        let publication = caching.begin_refresh_publication(vec![TableReference::bare("docs")]);
+        let during = std::time::Instant::now();
+        assert!(search.tables_changed_since(&docs, before));
+        assert!(
+            search.tables_changed_since(&docs, during),
+            "a search read while the refresh publishes may have read either side of it"
+        );
+
+        drop(publication);
+        let after = std::time::Instant::now() + std::time::Duration::from_millis(1);
+        assert!(
+            search.tables_changed_since(&docs, before),
+            "a search read before the refresh stays refused"
+        );
+        assert!(
+            !search.tables_changed_since(&docs, after),
+            "a search read after the refresh is served"
+        );
+    }
+
+    /// The guard also covers the SQL results read through a search table function
+    /// over its tables, and only those: a result that reads the table without
+    /// searching it ages out instead.
+    #[tokio::test]
+    async fn a_refresh_publication_keeps_search_function_results_out_of_the_results_cache_until_dropped()
+     {
+        let results = Arc::new(
+            crate::QueryResultsCacheProvider::try_new(
+                &spicepod::component::caching::SQLResultsCacheConfig::default(),
+                Box::new([]),
+            )
+            .expect("valid results cache"),
+        );
+        let caching = Caching::new().with_results_cache(Arc::clone(&results));
+        let docs = TableReference::bare("docs");
+        let searched: HashSet<TableReference> =
+            HashSet::from([crate::search_function_dependency(&docs), docs.clone()]);
+        let scanned: HashSet<TableReference> = HashSet::from([docs.clone()]);
+        let before = std::time::Instant::now();
+
+        let publication = caching.begin_refresh_publication(vec![docs]);
+        let during = std::time::Instant::now();
+        assert!(results.tables_changed_since(&searched, before));
+        assert!(
+            results.tables_changed_since(&searched, during),
+            "a search read while the refresh publishes may have read either side of it"
+        );
+        assert!(
+            !results.tables_changed_since(&scanned, before),
+            "a result that does not search the table is left to age out"
+        );
+
+        drop(publication);
+        let after = std::time::Instant::now() + std::time::Duration::from_millis(1);
+        assert!(
+            results.tables_changed_since(&searched, before),
+            "a search read before the refresh stays refused"
+        );
+        assert!(
+            !results.tables_changed_since(&searched, after),
+            "a search read after the refresh is served"
+        );
+        assert!(!results.tables_changed_since(&scanned, before));
+    }
+
+    /// A publication known to have changed nothing (a group of change batches that
+    /// changed no row) lets the table back in without recording a change, so the cache
+    /// keeps serving what it had.
+    #[test]
+    fn an_abandoned_refresh_publication_leaves_the_search_cache_as_it_was() {
+        let search = lru_cache::build_from_config::<CachedSearchResult>(
+            &spicepod::component::caching::CacheConfig::default(),
+        )
+        .expect("valid search cache")
+        .as_tabled_provider();
+        let caching = Caching::new().with_search_cache(Arc::clone(&search));
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let before = std::time::Instant::now();
+
+        let publication = caching.begin_refresh_publication(vec![TableReference::bare("docs")]);
+        assert!(search.tables_changed_since(&docs, before));
+        publication.abandon();
+        assert!(
+            !search.tables_changed_since(&docs, before),
+            "a search read before an abandoned publication is still served"
+        );
     }
 
     async fn cached_result_for(table: &str, read_started_at: Instant) -> CachedQueryResult {
@@ -2791,6 +4014,79 @@ mod tests {
         }
     }
 
+    /// What a table function bound to the rows of a `LATERAL` input returns.
+    #[derive(Debug)]
+    struct BoundRows(arrow::datatypes::SchemaRef);
+
+    impl datafusion::logical_expr::table_function::TableFunctionSource for BoundRows {
+        fn schema(&self) -> arrow::datatypes::SchemaRef {
+            Arc::clone(&self.0)
+        }
+    }
+
+    /// `input` under a `LIMIT`, with the table function `function` bound to each of its
+    /// rows, as `FROM input CROSS JOIN LATERAL function(arguments) LIMIT 1` is planned.
+    fn lateral_call_under_a_limit(
+        function: &str,
+        arguments: Vec<datafusion::logical_expr::Expr>,
+        input: LogicalPlan,
+    ) -> LogicalPlan {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::table_function::{BoundTableFunction, TableFunctionApply};
+
+        let rows = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let call = TableFunctionApply {
+            function_name: function.to_string(),
+            call_arguments: arguments,
+            schema: Arc::clone(input.schema()),
+            input: Arc::new(input),
+            function: BoundTableFunction {
+                source: Arc::new(BoundRows(rows)),
+                arguments: Vec::new(),
+                is_volatile: false,
+            },
+            preserve_unmatched: false,
+            predicate: None,
+            projection: Vec::new(),
+        }
+        .into_plan();
+        datafusion::logical_expr::LogicalPlanBuilder::from(call)
+            .limit(0, Some(1))
+            .expect("limit")
+            .build()
+            .expect("plan")
+    }
+
+    /// The rule for a `LATERAL` call holds wherever the call is in the plan, not only at
+    /// its root: under a `LIMIT` over a cached input, a search call and a function that
+    /// is not known keep the plan out of the cache, and a function of its arguments
+    /// alone leaves it in.
+    #[tokio::test]
+    async fn test_a_lateral_call_under_another_node_is_cached_by_the_same_rule() {
+        let cache_provider =
+            QueryResultsCacheProvider::try_new(&SQLResultsCacheConfig::default(), Box::new([]))
+                .expect("valid cache provider");
+        let customers = parse_sql_to_logical_plan("SELECT * FROM customer").await;
+        assert!(
+            cache_provider.cache_is_enabled_for_plan(&customers),
+            "premise: the input alone is cached"
+        );
+
+        let search = lateral_call_under_a_limit(
+            "text_search",
+            vec![
+                datafusion::prelude::col("docs"),
+                datafusion::prelude::lit("zulu"),
+            ],
+            customers.clone(),
+        );
+        assert!(!cache_provider.cache_is_enabled_for_plan(&search));
+        let unknown = lateral_call_under_a_limit("read_rows", Vec::new(), customers.clone());
+        assert!(!cache_provider.cache_is_enabled_for_plan(&unknown));
+        let of_its_arguments = lateral_call_under_a_limit("flatten_json", Vec::new(), customers);
+        assert!(cache_provider.cache_is_enabled_for_plan(&of_its_arguments));
+    }
+
     /// A recursive CTE's work table is a `Temporary` scan of the rows the query
     /// derives itself, so it leaves a recursive query cacheable; a volatile
     /// function or a `Temporary` table function inside the recursion still
@@ -3253,6 +4549,9 @@ mod tests {
                 .iter()
                 .any(|table| self.external.lock().contains(table))
         }
+        fn begin_table_change(&self, _table_ref: &TableReference) {}
+        fn end_table_change(&self, _table_ref: &TableReference, _changed_at: Option<Instant>) {}
+        fn add_table_read_lag(&self, _table_ref: &TableReference, _lag: ReadLag) {}
     }
 
     /// spiceai/spiceai#14251 review: the caches invalidated for one table each keep

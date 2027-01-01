@@ -154,6 +154,15 @@ impl TableProvider for PushdownMemTable {
 
 #[async_trait]
 impl Index for MockIndex {
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        Ok(None)
+    }
+
+    fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        spice_table::IndexPublication::AsItWrites
+    }
     fn name(&self) -> &'static str {
         "MockIndex"
     }

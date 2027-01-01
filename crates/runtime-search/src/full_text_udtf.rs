@@ -28,7 +28,7 @@ limitations under the License.
 //!  - `score` (f32): The similarity score of the row with the request `query`.
 
 use arrow_schema::DataType;
-use datafusion::common::{DFSchema, TableReference, exec_err};
+use datafusion::common::{DFSchema, exec_err};
 use datafusion::logical_expr::{ColumnarValue, DocSection, Documentation, Signature, Volatility};
 use datafusion::physical_plan::table_function::TableFunctionBinding;
 use datafusion::{
@@ -140,23 +140,6 @@ fn suggest_column(target: &str, candidates: &[String]) -> Option<String> {
     crate::udtf::closest_column(target, candidates)
 }
 
-/// The native index builds its own provider. Retain the resolved argument
-/// on that scan so result invalidation sees the same dependency as it does
-/// for a search built with `SearchQueryProvider`.
-#[derive(Debug)]
-struct NativeSearchSource(TableReference);
-
-impl spice_table::TableLayer for NativeSearchSource {}
-
-/// Return the dataset searched by a native `text_search` table function.
-#[must_use]
-pub fn native_search_source(provider: &dyn TableProvider) -> Option<TableReference> {
-    provider
-        .downcast_ref::<spice_table::SpiceTable>()?
-        .layer_as::<NativeSearchSource>()
-        .map(|source| source.0.clone())
-}
-
 #[derive(Debug, Clone)]
 pub struct TextSearchTableFunc<E: TableProviderExplorer> {
     df: Weak<dyn QueryEngine>,
@@ -266,7 +249,7 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
                 args.query.as_str(),
                 args.limit,
             )?
-            .with_udtf_source(udtf_source)
+            .with_udtf_source(udtf_source, args.tbl.clone())
             .with_include_score(args.include_score.unwrap_or(true))
             .call_on_scan(Arc::new(|| {
                 async {
@@ -479,7 +462,15 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
 
     fn call(&self, args: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let args = Self::parse_args(args)?;
+        // Every provider a call returns leaves through here, so each names the table
+        // the call searches, whichever index answers it.
+        let provider = self.search(&args)?;
+        Ok(search::provider::naming_searched_table(provider, &args.tbl))
+    }
+}
 
+impl<E: TableProviderExplorer + Clone + 'static> TextSearchTableFunc<E> {
+    fn search(&self, args: &TextSearchTableFuncArgs) -> DataFusionResult<Arc<dyn TableProvider>> {
         let df = self.df.upgrade().ok_or_else(|| {
             DataFusionError::Plan("An unexpected error occurred when calling text_search(). Report an issue on GitHub: https://github.com/spiceai/spiceai/issues.\nDetails: DataFusion instance has been dropped.".to_string())
         })?;
@@ -508,11 +499,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                     index.column()
                 )));
             }
-            let query = index.query(&args.query, args.limit, args.include_score.unwrap_or(true))?;
-            return Ok(spice_table::SpiceTable::over(
-                Arc::new(NativeSearchSource(args.tbl)),
-                query,
-            ));
+            return index.query(&args.query, args.limit, args.include_score.unwrap_or(true));
         }
 
         // Phase 0: compound (write-through) full-text index — a warm Tantivy primary paired
@@ -584,7 +571,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                         args.query.as_str(),
                         args.limit,
                     )?
-                    .with_udtf_source(udtf_source)
+                    .with_udtf_source(udtf_source, args.tbl.clone())
                     .with_include_score(args.include_score.unwrap_or(true))
                     .call_on_scan(Arc::new(|| {
                         async {
@@ -609,7 +596,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                 .find_index::<ElasticsearchTextIndex>(&table_provider)
             && !es_indexes.is_empty()
         {
-            return Self::call_with_es_indexes(&es_indexes, &args, Arc::clone(&table_provider));
+            return Self::call_with_es_indexes(&es_indexes, args, Arc::clone(&table_provider));
         }
 
         let Some((fts_indexes, _)) = fts_indexes else {
@@ -705,7 +692,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                 args.query.as_str(),
                 args.limit,
             )?
-            .with_udtf_source(udtf_source)
+            .with_udtf_source(udtf_source, args.tbl.clone())
             .with_include_score(args.include_score.unwrap_or(true))
             .call_on_scan(Arc::new(|| {
                 async {

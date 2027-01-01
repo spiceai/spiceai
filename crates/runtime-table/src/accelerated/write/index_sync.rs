@@ -1012,6 +1012,17 @@ mod tests {
 
     #[async_trait]
     impl Index for TrackingIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        // `compute_index` records each row as soon as it is handed one.
+        fn publication(&self, _window: WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
+
         fn name(&self) -> &'static str {
             "tracking"
         }

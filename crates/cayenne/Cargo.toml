@@ -16,6 +16,7 @@ prost.workspace = true
 cayenne-metastore-actions = { path = "../cayenne-metastore-actions" }
 cayenne-text-search = { path = "../cayenne-text-search" }
 cpu-budget = { path = "../cpu-budget" }
+data-publication-api = { path = "../data-publication-api" }
 arc-swap = { workspace = true }
 arrow = { workspace = true }
 arrow_tools = { path = "../arrow_tools" }
@@ -129,6 +130,9 @@ chdb-bench = ["dep:chdb-rust"]
 # the perf matrix in docs/dev/cayenne_vs_duckdb_benchmarks.md.
 result-correctness-duckdb = []
 result-correctness-chdb = ["dep:chdb-rust"]
+# Seams the tests of the crates above Cayenne use to hold a write at a chosen
+# point (`cayenne::test_support`). Production builds never enable it.
+test-support = []
 
 [dev-dependencies]
 # The `Scheme` estimate types, for a test scheme that counts encoding searches.

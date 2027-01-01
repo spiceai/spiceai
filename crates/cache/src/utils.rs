@@ -529,7 +529,9 @@ pub fn with_search_function_dependencies(
     let mut tables = HashSet::clone(input_tables);
     for table in searched {
         tables.insert(crate::search_function_dependency(&table));
-        tables.insert(table);
+        // Under its full name, so the datasets a query reports name the table once,
+        // however the call wrote it.
+        tables.insert(crate::resolved_table(&table));
     }
     Arc::new(tables)
 }
@@ -1078,7 +1080,7 @@ pub(crate) mod tests {
 
         let tables = with_search_function_dependencies(&plan, &input_tables, search_provider_table);
 
-        let docs = TableReference::bare("docs");
+        let docs = TableReference::full("spice", "public", "docs");
         assert!(tables.contains(&docs), "sql={sql}");
         assert!(
             tables.contains(&crate::search_function_dependency(&docs)),

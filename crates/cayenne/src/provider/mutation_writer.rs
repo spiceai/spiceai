@@ -2368,6 +2368,12 @@ impl<'a> AppendMutationWriter<'a> {
             rows,
         )
         .holding_final_key_write(final_key_write);
+        #[cfg(any(test, feature = "test-support"))]
+        if rows > 0
+            && let Some(pause) = super::append_commit::commit_pause::take(self.table.table_id())
+        {
+            pause().await;
+        }
         let publish_start = Instant::now();
         staged_append.finalize_staged_write().await?;
         record_cayenne_write_phase(self.table.table_name(), "publish", publish_start);

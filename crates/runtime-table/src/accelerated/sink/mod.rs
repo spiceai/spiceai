@@ -17,7 +17,10 @@ limitations under the License.
 use datafusion::{error::DataFusionError, logical_expr::dml::InsertOp};
 pub(crate) use multi::MultiSink as AccelerationSink;
 use runtime_table_partition::provider::PartitionTableProvider;
-use spice_table::{Index, WriteWindow};
+use spice_table::data_publication_api::{
+    Attached, BoxError, PreparedPublication, PublicationParticipant,
+};
+use spice_table::{Index, IndexPublication, WriteWindow};
 use std::sync::Arc;
 use table::TableSink;
 
@@ -139,6 +142,61 @@ pub(crate) async fn prepare_indexes<'a>(
     }
 
     Ok(())
+}
+
+/// Attaches the indexes that hold a write's entries until its input ends to the table's
+/// publication slot, so the table publishes them inside the flip that makes the write's rows
+/// visible: a query that sees the rows through SQL then finds them through search. Keep the
+/// guard for the write, and drop it before [`finalize_indexes`], which still closes every
+/// window and commits whatever the table did not publish.
+///
+/// Answers `None`, leaving every index to publish when [`finalize_indexes`] commits it, when
+/// the table is partitioned (each partition commits on its own, so no one flip covers the
+/// write), when it is not an engine table, or when every index shows its entries as it
+/// writes. An index whose entries show with the table's rows is attached too: it prepares
+/// nothing itself, but one that composes it with another may.
+pub(crate) fn attach_publication<'a>(
+    table_provider: &Arc<dyn datafusion::datasource::TableProvider>,
+    indexes: impl Iterator<Item = &'a Arc<dyn Index + Send + Sync>>,
+    window: WriteWindow,
+) -> Option<Attached> {
+    if spice_table::find_concrete::<PartitionTableProvider>(
+        table_provider.as_ref(),
+        spice_table::LayerWalk::Write,
+    )
+    .is_some()
+    {
+        return None;
+    }
+    let store = data_accelerator_api::find_engine_store(
+        table_provider.as_ref(),
+        spice_table::LayerWalk::Write,
+    )?;
+    let participants: Vec<Arc<dyn PublicationParticipant>> = indexes
+        .filter(|index| index.publication(window) != IndexPublication::AsItWrites)
+        .map(|index| {
+            Arc::new(IndexParticipant(Arc::clone(index))) as Arc<dyn PublicationParticipant>
+        })
+        .collect();
+    store.publication_slot().attach(participants)
+}
+
+#[derive(Debug)]
+struct IndexParticipant(Arc<dyn Index + Send + Sync>);
+
+#[async_trait::async_trait]
+#[deny(clippy::missing_trait_methods)]
+impl PublicationParticipant for IndexParticipant {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    async fn prepare(&self) -> Result<Option<Box<dyn PreparedPublication>>, BoxError> {
+        self.0
+            .prepare_publish()
+            .await
+            .map_err(|error| Box::new(error) as BoxError)
+    }
 }
 
 /// Runs [`Index::on_write_failed`] for every index given, so an index that opened a write
@@ -284,6 +342,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Index for FinalizeIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             self.name
         }
@@ -467,6 +534,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Index for StartIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             self.name
         }

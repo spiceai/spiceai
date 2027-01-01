@@ -37,6 +37,7 @@ static CAYENNE_HOOKS: EngineHooks = EngineHooks {
     is_engine_table,
     append_keeps_duplicates,
     is_engine_partition_creator,
+    partition_read_lag,
     optimizer_table_statistics,
     is_engine_catalog,
     metadata_schema,
@@ -69,6 +70,12 @@ fn append_keeps_duplicates(provider: &dyn TableProvider) -> bool {
 
 fn is_engine_partition_creator(creator: &dyn Any) -> bool {
     creator.is::<CayennePartitionCreator>()
+}
+
+fn partition_read_lag(creator: &dyn Any) -> Option<std::time::Duration> {
+    creator
+        .downcast_ref::<CayennePartitionCreator>()
+        .map(CayennePartitionCreator::read_lag)
 }
 
 fn optimizer_table_statistics(provider: &dyn TableProvider) -> Option<Statistics> {

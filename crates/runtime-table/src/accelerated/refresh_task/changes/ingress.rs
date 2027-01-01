@@ -123,6 +123,12 @@ struct PendingSource {
 }
 
 impl PendingSource {
+    /// The write's observers, without its source acknowledgement: dropping the
+    /// committer here leaves the source unacknowledged, as dropping the whole entry did.
+    fn into_write(self) -> (Submission, Option<WriteReceipt>) {
+        (self.submission, self.receipt)
+    }
+
     async fn published(&mut self) -> Result<()> {
         if self.receipt.is_none() {
             self.receipt = Some(self.submission.wait().await?);
@@ -187,6 +193,9 @@ impl RefreshTask {
         self.set_refresh_status(sql.as_deref(), status::ComponentStatus::Refreshing)
             .await;
         let sink = self.change_sink().await;
+        // A stream dropped part-way keeps its dataset out of the search cache until
+        // the writes its sink admitted have settled.
+        let _publication_end = super::super::publication::ChangeStreamEnd { task: self, sink };
         let ingress = Arc::new(CdcIngress::new(
             &dataset_name,
             Arc::new(self.cdc_policy()),
@@ -373,6 +382,7 @@ impl RefreshTask {
                         let Some(envelope) = held.take() else {
                             continue;
                         };
+                        self.change_submitted(context.caching);
                         match self
                             .consume_snapshot(
                                 envelope,
@@ -384,6 +394,7 @@ impl RefreshTask {
                             .await
                         {
                             Ok((boundary, rows)) => {
+                                self.change_published(context.caching, rows > 0, false);
                                 if rows > 0 {
                                     self.update_last_updated_at();
                                     if let Some(cache) = context.caching.and_then(Weak::upgrade)
@@ -504,6 +515,7 @@ impl RefreshTask {
                         },
                         delete_batch_size: config.delete_subbatch_max.max(1),
                     };
+                    self.change_submitted(context.caching);
                     match permit.submit_with_position(
                         ChangeBatch::cdc_rows(rows, Arc::clone(&ingress)),
                         options,
@@ -611,8 +623,31 @@ impl RefreshTask {
             }
         }
         // Dropped metadata is never acknowledged. Accepted storage work still
-        // belongs to the sink and does not depend on these observers.
-        drop(pending);
+        // belongs to the sink and does not depend on these observers. It can
+        // still publish, as can a snapshot append that is still running, so the
+        // dataset stays out of the search cache until each of them has ended.
+        let in_flight: Vec<_> = pending.into_iter().map(PendingSource::into_write).collect();
+        let outside = self.outside_writes.take();
+        let publication = self.take_change_publication();
+        if in_flight.is_empty() && outside.is_empty() {
+            drop(publication);
+        } else if let Some(publication) = publication {
+            tokio::spawn(async move {
+                super::super::publication::outside_writes_ended(outside).await;
+                for (mut submission, receipt) in in_flight {
+                    let receipt = match receipt {
+                        Some(receipt) => Ok(receipt),
+                        None => submission.wait().await,
+                    };
+                    if let Ok(receipt) = receipt {
+                        // A failed publication published nothing more; either way
+                        // this write is done.
+                        let _ = receipt.published().await;
+                    }
+                }
+                drop(publication);
+            });
+        }
         drop(held);
         drop(built);
         drop(carried);
@@ -748,6 +783,7 @@ impl RefreshTask {
             return Ok(true);
         }
         let group = std::mem::take(group);
+        self.change_published(context.caching, group.changed, !pending.is_empty());
         if group.changed {
             self.update_last_updated_at();
         }
@@ -853,6 +889,7 @@ impl RefreshTask {
                 return false;
             }
         };
+        self.change_submitted(context.caching);
         let submission = match permit.submit_with_position(
             ChangeBatch::cdc_rows(cdc::LazyChangeBatch::ready(batch), Arc::clone(ingress)),
             options,

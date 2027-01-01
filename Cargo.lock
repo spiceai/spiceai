@@ -33,6 +33,7 @@ dependencies = [
  "cpu-budget",
  "criterion 0.7.0",
  "data-accelerator-api",
+ "data-publication-api",
  "data_components",
  "datafusion",
  "datafusion-datasource",
@@ -3739,6 +3740,7 @@ dependencies = [
  "chrono",
  "cpu-budget",
  "criterion 0.7.0",
+ "data-publication-api",
  "data_components",
  "datafusion",
  "datafusion-catalog",
@@ -6412,6 +6414,7 @@ dependencies = [
  "arrow-schema",
  "arrow_tools",
  "async-trait",
+ "data-publication-api",
  "data_components",
  "datafusion",
  "datafusion-ddl",
@@ -6535,6 +6538,15 @@ dependencies = [
  "url",
  "util",
  "uuid 1.23.2",
+]
+
+[[package]]
+name = "data-publication-api"
+version = "2.5.0-unstable"
+dependencies = [
+ "async-trait",
+ "parking_lot 0.12.5",
+ "tokio",
 ]
 
 [[package]]
@@ -20402,6 +20414,7 @@ dependencies = [
  "snafu",
  "spice-table",
  "tantivy",
+ "tantivy-common",
  "tantivy_datafusion_filter",
  "tempfile",
  "tokio",
@@ -21438,6 +21451,7 @@ name = "spice-table"
 version = "2.5.0-unstable"
 dependencies = [
  "async-trait",
+ "data-publication-api",
  "datafusion",
  "datafusion-federation",
  "tokio",

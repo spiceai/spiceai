@@ -435,6 +435,18 @@ impl<
     ) -> bool {
         self.table_changes.changed_since(tables, since)
     }
+
+    fn begin_table_change(&self, table_ref: &TableReference) {
+        self.table_changes.begin_change(table_ref);
+    }
+
+    fn end_table_change(&self, table_ref: &TableReference, changed_at: Option<Instant>) {
+        self.table_changes.end_change(table_ref, changed_at);
+    }
+
+    fn add_table_read_lag(&self, table_ref: &TableReference, lag: crate::ReadLag) {
+        self.table_changes.add_read_lag(table_ref, lag);
+    }
 }
 
 #[cfg(test)]

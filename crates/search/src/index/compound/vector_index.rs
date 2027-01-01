@@ -104,6 +104,7 @@ impl CompoundVectorIndex {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl VectorIndex for CompoundVectorIndex {
     fn list_table_provider(&self) -> Result<LogicalPlan, DataFusionError> {
         match self.read_mode {
@@ -161,6 +162,27 @@ impl VectorIndex for CompoundVectorIndex {
 #[async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl Index for CompoundVectorIndex {
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        if let Some(tier) = self.replica.tier(&self.primary, &self.secondary) {
+            return tier.prepare_publish().await;
+        }
+        // A failure from the secondary drops the primary's answer, which abandons it.
+        let primary = self.primary.prepare_publish().await?;
+        let secondary = self.secondary.prepare_publish().await?;
+        Ok(spice_table::data_publication_api::combine(
+            "CompoundVectorIndex",
+            primary.into_iter().chain(secondary).collect(),
+        ))
+    }
+
+    fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        // The write reaches both tiers, so the compound shows it as early as either does.
+        self.primary
+            .publication(window)
+            .with(self.secondary.publication(window))
+    }
     fn name(&self) -> &'static str {
         "CompoundVectorIndex"
     }
@@ -316,6 +338,7 @@ impl Index for CompoundVectorIndex {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl SearchIndex for CompoundVectorIndex {
     fn search_column(&self) -> String {
         self.primary.search_column()

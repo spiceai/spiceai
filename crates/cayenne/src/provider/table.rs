@@ -4010,6 +4010,10 @@ pub struct CayenneTableProvider {
     /// do *not* take the fence — they read a snapshot of the listing table
     /// atomically via [`Self::listing_table`] and never observe partial state.
     listing_fence: Arc<tokio::sync::RwLock<()>>,
+    /// The state a write fills outside this table (a full-text index), attached
+    /// for the write's duration. A write's flip publishes it with the write's rows
+    /// (see [`super::publication`]). Shared by every handle on the table.
+    publication_slot: Arc<data_publication_api::PublicationSlot>,
     /// File statistics cache used by the direct snapshot scan planner. This
     /// replaces the per-scan `ListingTable` cache while preserving repeated
     /// scan behavior when `collect_statistics` asks us to read Vortex footers.
@@ -12137,6 +12141,21 @@ impl CayenneTableProvider {
         &self.publication_outcome_unknown
     }
 
+    /// Where a write attaches the state it fills outside this table (a full-text
+    /// index), so the write's flip publishes that state with its rows. Every
+    /// handle on the table answers the same slot.
+    #[must_use]
+    pub fn publication_slot(&self) -> &Arc<data_publication_api::PublicationSlot> {
+        &self.publication_slot
+    }
+
+    /// Whether a writer holds (or waits for) the listing fence, so a scan
+    /// started now would wait for it.
+    #[cfg(test)]
+    pub(crate) fn listing_fence_held_by_writer(&self) -> bool {
+        self.listing_fence.try_read().is_err()
+    }
+
     /// The gate that admits this table's writes: whether this instance writes
     /// the table now, and whether its writes are suspended for a late lease
     /// renewal.
@@ -12787,6 +12806,7 @@ impl CayenneTableProvider {
         new_snapshot_id: &str,
         inlined_rows: Option<InlinedOverwritePublish>,
         position_deletions: &HashMap<String, Vec<u32>>,
+        publication: Option<data_publication_api::PreparedSet>,
     ) -> Result<Option<u64>> {
         // Build the new listing table BEFORE acquiring the fence (synchronous, no
         // I/O), then flip every visibility-affecting pointer atomically below.
@@ -12835,6 +12855,11 @@ impl CayenneTableProvider {
                 inlined_rows,
                 position_deletions,
             );
+            // Still under the fence: no scan sees the new snapshot before the state
+            // the write filled outside the table is published with it.
+            if let Some(prepared) = publication {
+                super::publication::publish(self.table_name(), prepared).await;
+            }
             discarded_epoch
         };
         Ok(discarded_epoch)
@@ -19743,6 +19768,7 @@ impl CayenneTableProvider {
             catalog,
             listing_table: Arc::new(ArcSwap::new(listing_table)),
             listing_fence: Arc::new(tokio::sync::RwLock::new(())),
+            publication_slot: Arc::default(),
             scan_file_statistics: Arc::new(
                 DefaultCache::<TableScopedPath, CachedFileMetadata>::new(
                     DEFAULT_FILE_STATISTICS_MEMORY_LIMIT,
@@ -22855,6 +22881,7 @@ impl CayenneTableProvider {
             catalog: Arc::clone(&self.catalog),
             listing_table: Arc::clone(&self.listing_table),
             listing_fence: Arc::clone(&self.listing_fence),
+            publication_slot: Arc::clone(&self.publication_slot),
             scan_file_statistics: Arc::clone(&self.scan_file_statistics),
             scan_file_statistics_flights: Arc::clone(&self.scan_file_statistics_flights),
             json_key_stored_reads: Arc::clone(&self.json_key_stored_reads),
@@ -52138,6 +52165,10 @@ impl CayenneTableProvider {
         followed: crate::catalog::FollowedCommits,
         runs: Option<super::lookup_index::PreparedFollowedRuns>,
     ) -> Result<()> {
+        // What this instance keeps outside the table about the version it shows
+        // moves with the switch: its followers are held from before a reader can
+        // see the followed version until it can, or the reload has failed.
+        let _switching = self.publication_slot.switching();
         // A table that may write again changes its caches itself.
         let kept_view = view.filter(|_| self.only_follows());
         let _structural_guard = self.structural_version.begin_mutation();
@@ -55464,6 +55495,10 @@ impl CayenneTableProvider {
         // background statistics record, or another write's record) can carry
         // the rows without them, and a crash then leaves both copies of each
         // replaced key, which replaying the change cannot repair.
+        // Before anything is uploaded or committed: a participant that cannot prepare
+        // keeps the write from committing. Dropped, and so abandoned, if the commit
+        // below fails or the publish never runs.
+        let publication = super::publication::prepare(&self.publication_slot).await?;
         let delete_files = match delete_seq {
             Some(delete_seq) => self
                 .write_file_deletions_for_inlined_insert(
@@ -55528,6 +55563,7 @@ impl CayenneTableProvider {
             _unpublished_deletes: unpublished_deletes,
             append_slot: Some(append_slot),
             own_append,
+            publication,
         }))
     }
 
@@ -59219,6 +59255,9 @@ impl CayenneTableProvider {
         let mut tombstones = self.prepare_segment_tombstones(
             &crate::provider::on_conflict::OnConflictDeletions::default(),
         );
+        // Prepared before the publish lock: the slow part of the index's commit
+        // must not hold back this table's other writers.
+        let publication = super::publication::prepare(&self.publication_slot).await?;
 
         {
             let _publish = self.mem_tier_publish_locks[0].lock().await;
@@ -59244,25 +59283,34 @@ impl CayenneTableProvider {
                     None,
                     segment_index,
                 );
+            // A memory-mode scan reads the tier without a lock, so nothing holds a
+            // reader back while the index publishes, and the rows and the index's
+            // entries cannot flip together. The rows are stored first, and the
+            // commit the index prepared before this lock is published straight
+            // after: until it is, a search can miss a row a scan returns, and it
+            // never shows a row, or drops one, ahead of a scan. Every step that
+            // can fail is behind us.
             self.mem_tier.shard(0).store(Arc::new(next));
             // Memory-mode overwrite swaps the entire tier without a structural-epoch
             // bump, so advance the scan-input version (the next capture re-keys over the new tier).
             self.notify_scan_input_change();
+            // The replaced tier's keys are gone and the replacement's are not recorded,
+            // so any cached primary-key index now describes rows that no longer exist and
+            // omits every row that does. Drop it; the next append rebuilds it from the
+            // live tier. Dropped with the store, before anything is awaited: a write
+            // cancelled while its participants publish must not leave it behind.
+            //
+            // A stale entry is not symmetric. A key the overwrite REMOVED that the cache
+            // still lists only costs a redundant tombstone on re-insert, which masks
+            // nothing — the documented `PkBloom` false-positive invariant. A key the
+            // overwrite INTRODUCED that the cache does not list is the damaging
+            // direction: an upsert reads it as new, supersedes nothing, and leaves two
+            // live rows under one primary key. This path could not produce that before
+            // the memory append started recording keys at all.
+            self.clear_cached_pk_keyset();
+            super::publication::publish(self.table_name(), publication).await;
         }
 
-        // The replaced tier's keys are gone and the replacement's are not recorded,
-        // so any cached primary-key index now describes rows that no longer exist and
-        // omits every row that does. Drop it; the next append rebuilds it from the
-        // live tier.
-        //
-        // A stale entry is not symmetric. A key the overwrite REMOVED that the cache
-        // still lists only costs a redundant tombstone on re-insert, which masks
-        // nothing — the documented `PkBloom` false-positive invariant. A key the
-        // overwrite INTRODUCED that the cache does not list is the damaging
-        // direction: an upsert reads it as new, supersedes nothing, and leaves two
-        // live rows under one primary key. This path could not produce that before
-        // the memory append started recording keys at all.
-        self.clear_cached_pk_keyset();
         Ok(incoming_rows)
     }
 
@@ -70128,6 +70176,13 @@ impl CayenneTableProvider {
         // as of now, never a replica's lagged view.
         let current =
             state.config().get_extension::<CurrentScanView>().is_some() || in_transaction.is_some();
+        Ok(self.scan_view_reuse_now(current))
+    }
+
+    /// How a scan reuses a cached view now, and whether it reuses one only at the
+    /// table's current input (a table that serves another instance's writes).
+    /// `current` is a scan that asked for the table as it is now.
+    fn scan_view_reuse_now(&self, current: bool) -> (ScanViewReuse, bool) {
         let follows = self.serves_from_writer();
         let reuse = if follows {
             // No write of this instance invalidates a replica's view: it is
@@ -70142,7 +70197,29 @@ impl CayenneTableProvider {
         } else {
             self.scan_view_reuse
         };
-        Ok((reuse, follows))
+        (reuse, follows)
+    }
+
+    /// How long after a write to this table has published a query can still be
+    /// answered from a view captured before it: the lag the table's scans reuse a
+    /// view within whenever the table may write. Zero when a published write is in
+    /// every scan that starts after it: a view reused until a write invalidates
+    /// it, and a table that never writes again, which reuses a view only at its
+    /// current input.
+    ///
+    /// A writer whose gate has lapsed for a late lease renewal reuses a view only
+    /// at its current input for now, and its own lag again as soon as the renewal
+    /// lands. A change recorded during the lapse is read through that lag
+    /// afterwards, so the lag reported is the writer's, not the lapse's.
+    #[must_use]
+    pub fn read_lag(&self) -> Duration {
+        if self.only_follows() {
+            return Duration::ZERO;
+        }
+        match self.scan_view_reuse {
+            ScanViewReuse::WithinLag(lag) => lag,
+            ScanViewReuse::UntilInvalidated => Duration::ZERO,
+        }
     }
 
     /// A scan's plan over `scan_view`. Everything the plan reads descends from that
@@ -72067,6 +72144,9 @@ pub(crate) struct InlinedWritePublish {
     /// The readers' view of the appended entry, for a pure append whose entry
     /// the inline cache may take at the publish.
     own_append: Option<DecodedInlinedEntry>,
+    /// What the write filled outside the table (its indexes), published under the
+    /// listing fence before the rows become visible.
+    publication: data_publication_api::PreparedSet,
 }
 
 impl InlinedWritePublish {
@@ -72088,6 +72168,7 @@ impl InlinedWritePublish {
             _unpublished_deletes: None,
             append_slot: None,
             own_append: None,
+            publication: data_publication_api::PreparedSet::default(),
         }
     }
 
@@ -72111,6 +72192,8 @@ impl InlinedWritePublish {
             // ([`Self::run_under_publish_fences`]) they are already held.
             let _visibility = table.visibility_for_publish().await;
             let _fence = table.listing_fence_for_publish().await;
+            // The fence holds scans back, so search shows the rows no later than SQL.
+            super::publication::publish(table.table_name(), self.publication).await;
             let _view_guard = table.scan_state_for_publish().await;
             statistics_epoch = table.statistics_epoch();
             self.awaiting_publish.release();
@@ -80861,7 +80944,7 @@ mod tests {
             *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
                 Box::pin(async move {
                     provider_in_hook
-                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new(), None)
                         .await
                         .expect("mid-pass overwrite publish");
                     fired.store(true, Ordering::SeqCst);
@@ -95790,7 +95873,7 @@ mod tests {
             *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
                 Box::pin(async move {
                     provider_in_hook
-                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new(), None)
                         .await
                         .expect("mid-pass overwrite publish");
                     fired.store(true, Ordering::SeqCst);
@@ -95905,7 +95988,7 @@ mod tests {
         std::fs::create_dir_all(reopened.snapshot_dir_path_for(&overwrite_snapshot_id))
             .expect("create empty overwrite snapshot dir");
         reopened
-            .publish_overwrite_snapshot(&overwrite_snapshot_id, None, &HashMap::new())
+            .publish_overwrite_snapshot(&overwrite_snapshot_id, None, &HashMap::new(), None)
             .await
             .expect("publish the overwrite");
         assert_eq!(
@@ -96498,7 +96581,7 @@ mod tests {
             *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
                 Box::pin(async move {
                     provider_in_hook
-                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new(), None)
                         .await
                         .expect("mid-pass overwrite publish");
                     fired.store(true, Ordering::SeqCst);

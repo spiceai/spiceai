@@ -24,6 +24,7 @@ limitations under the License.
 use async_trait::async_trait;
 use std::{any::Any, fmt::Debug, sync::Arc};
 
+pub use data_publication_api::{self, PreparedPublication};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::error::Result;
@@ -62,6 +63,39 @@ pub enum WriteWindow {
     /// stage the whole window and commit it once — a replay that fails part-way then leaves the
     /// index as empty as it started, and the next startup replays it again.
     Rebuild,
+}
+
+/// When an index makes the entries a write gives it searchable, relative to that write.
+///
+/// A refresh keeps its dataset out of the search cache only from the end of a write's input
+/// when nothing the write does can be read or searched before then; otherwise from before the
+/// write starts. See [`Index::publication`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexPublication {
+    /// Entries can become searchable while the write is still reading its input: each
+    /// [`Index::compute_index`] commits, or the store serves what it has been sent.
+    AsItWrites,
+    /// Entries become searchable only after the write's input has ended: when
+    /// [`Index::on_write_complete`] commits them, or when the table publishes what the index
+    /// prepared ([`Index::prepare_publish`]).
+    AfterInputEnds,
+    /// Entries live in the accelerated table's rows, or ride its commit, so they become
+    /// searchable exactly when the table shows the write's rows. Whoever asks knows when its
+    /// table does that.
+    WithTheTable,
+}
+
+impl IndexPublication {
+    /// The answer of an index that sends a write to this index and to `other`: the write
+    /// shows as early as either shows it.
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::AsItWrites, _) | (_, Self::AsItWrites) => Self::AsItWrites,
+            (Self::WithTheTable, _) | (_, Self::WithTheTable) => Self::WithTheTable,
+            (Self::AfterInputEnds, Self::AfterInputEnds) => Self::AfterInputEnds,
+        }
+    }
 }
 
 impl From<InsertOp> for WriteWindow {
@@ -413,6 +447,44 @@ pub trait Index: Debug + Send + Sync + 'static {
         false
     }
 
+    /// When the entries a write of `window` gives this index become searchable.
+    ///
+    /// A refresh keeps its dataset out of the search cache from before a write starts when
+    /// any index of the dataset answers [`IndexPublication::AsItWrites`], or when one answers
+    /// [`IndexPublication::WithTheTable`] and the table can show the write's rows before its
+    /// input ends; otherwise from the end of the write's input. Answering `AfterInputEnds`
+    /// for an index that shows entries earlier lets the search cache serve a result the
+    /// write has already overtaken.
+    ///
+    /// Deliberately has no default: every index says, and a wrapper answers for every index
+    /// it wraps ([`IndexPublication::with`]).
+    fn publication(&self, window: WriteWindow) -> IndexPublication;
+
+    /// Prepares the entries the open write gave this index to become searchable with the
+    /// table's rows, without making them searchable yet.
+    ///
+    /// The table asks once the write's input has ended and before it commits the write, then
+    /// publishes the answer inside its visibility flip (see [`data_publication_api`]), so a
+    /// query that sees the write's rows through SQL finds them through search. Only asked of
+    /// an index whose [`Self::publication`] for the write's window is
+    /// [`IndexPublication::AfterInputEnds`].
+    ///
+    /// Answers `None` when the index holds nothing back: its entries live in the accelerated
+    /// table row, its store serves what it is sent, or no write window is open. An index that
+    /// composes others combines their answers with [`data_publication_api::combine`].
+    ///
+    /// Dropping the answer abandons it; the write then fails, and [`Self::on_write_failed`]
+    /// runs. After a successful publish, [`Self::on_write_complete`] still runs, and commits
+    /// whatever the window staged after the prepare.
+    ///
+    /// Deliberately has no default: a wrapper that inherited one would leave the indexes it
+    /// composes publishing after the table's rows, the gap this method closes.
+    ///
+    /// # Errors
+    ///
+    /// A failure fails the write before the table commits it.
+    async fn prepare_publish(&self) -> Result<Option<Box<dyn PreparedPublication>>>;
+
     /// A replica never starts this dataset's change stream. Indexes that skip a replacing
     /// window while a stream is attached (so they would not drop the stream's documents) must
     /// clear that attachment here, so a replay of the committed acceleration can wipe and
@@ -433,14 +505,50 @@ pub trait Index: Debug + Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupPruning, Index, InsertOp, WriteWindow};
+    use super::{GroupPruning, Index, IndexPublication, InsertOp, WriteWindow};
     use std::any::Any;
+
+    /// Two indexes fed by one write show it as early as either does: as it writes if
+    /// either does, else with the table if either does, else after the input ends.
+    #[test]
+    fn two_indexes_publish_a_write_as_early_as_either_does() {
+        use IndexPublication::{AfterInputEnds, AsItWrites, WithTheTable};
+        let all = [AsItWrites, AfterInputEnds, WithTheTable];
+        let combined: Vec<IndexPublication> = all
+            .iter()
+            .flat_map(|a| all.iter().map(|b| a.with(*b)))
+            .collect();
+        assert_eq!(
+            combined,
+            [
+                AsItWrites,
+                AsItWrites,
+                AsItWrites,
+                AsItWrites,
+                AfterInputEnds,
+                WithTheTable,
+                AsItWrites,
+                WithTheTable,
+                WithTheTable,
+            ]
+        );
+    }
 
     /// An index this crate knows nothing about: no store declared, nothing overridden.
     #[derive(Debug)]
     struct UnknownIndex;
 
+    #[async_trait::async_trait]
     impl Index for UnknownIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn crate::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        fn publication(&self, _window: crate::WriteWindow) -> crate::IndexPublication {
+            crate::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "unknown"
         }

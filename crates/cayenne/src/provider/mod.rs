@@ -126,6 +126,7 @@ pub(crate) mod predicate_cache;
 pub(crate) mod predicate_stats;
 pub mod prepared_append;
 pub(crate) mod protected_merge_claims;
+pub(crate) mod publication;
 pub(crate) mod query_admission;
 pub(crate) mod retention;
 pub(crate) mod runtime_restricted_scan;

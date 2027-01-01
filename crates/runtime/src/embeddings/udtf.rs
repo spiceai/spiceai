@@ -512,14 +512,17 @@ impl VectorSearchTableFunc {
                 args.query.as_str(),
                 args.limit,
             )?
-            .with_udtf_source(UdtfSource::VectorSearch {
-                table: args.tbl.to_string(),
-                query: args.query.clone(),
-                column: args.column.clone(),
-                limit: args.limit,
-                include_score: args.include_score,
-                distance_metric: args.distance_metric.map(|m| m.as_str().to_string()),
-            })
+            .with_udtf_source(
+                UdtfSource::VectorSearch {
+                    table: args.tbl.to_string(),
+                    query: args.query.clone(),
+                    column: args.column.clone(),
+                    limit: args.limit,
+                    include_score: args.include_score,
+                    distance_metric: args.distance_metric.map(|m| m.as_str().to_string()),
+                },
+                args.tbl.clone(),
+            )
             .with_include_score(args.include_score.unwrap_or(true))
             .call_on_scan(Arc::new(|| {
                 async {
@@ -558,6 +561,19 @@ impl TableFunctionImpl for VectorSearchTableFunc {
 
     fn call(&self, args: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let args = Self::parse_args(args)?;
+        let table = args.tbl.clone();
+        // Every provider a call returns leaves through here, so each names the table
+        // the call searches, whichever index answers it.
+        let provider = self.search(args)?;
+        if searched_table(provider.as_ref()).is_some() {
+            return Ok(provider);
+        }
+        Ok(search::provider::naming_searched_table(provider, &table))
+    }
+}
+
+impl VectorSearchTableFunc {
+    fn search(&self, args: VectorSearchTableFuncArgs) -> DataFusionResult<Arc<dyn TableProvider>> {
         let df = self.df.upgrade().ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "An unexpected error occurred when calling {VECTOR_SEARCH_UDTF_NAME}(). Report an issue on GitHub: https://github.com/spiceai/spiceai/issues.\nDetails: DataFusion instance has been dropped."
@@ -1087,9 +1103,9 @@ fn alias_value_to_match(
     Ok(Arc::new(ViewTable::new(bldr.project(cols)?.build()?, None)))
 }
 
-/// The table a provider built by [`VectorSearchTableFunc`] searches, or `None` for any
-/// other provider. The index-backed providers are [`search::provider::SearchQueryProvider`]s,
-/// which carry the table in their `udtf_source`.
+/// The table a provider this module defines searches for [`VectorSearchTableFunc`], or
+/// `None` for any other provider. [`search::provider::searched_table`] reads the table of
+/// the others a call returns.
 pub(crate) fn searched_table(
     provider: &dyn TableProvider,
 ) -> Option<datafusion::common::TableReference> {

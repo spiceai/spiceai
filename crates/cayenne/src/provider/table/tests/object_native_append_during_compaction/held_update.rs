@@ -19,6 +19,8 @@ limitations under the License.
 
 use super::*;
 
+mod publication;
+
 /// Run `UPDATE <placed> SET v = -1 WHERE id < 10` on `placed`'s provider.
 async fn update_first_ten(placed: &Placed) -> datafusion::error::Result<Vec<RecordBatch>> {
     let ctx = SessionContext::new();

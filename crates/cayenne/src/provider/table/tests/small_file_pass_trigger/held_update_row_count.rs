@@ -19,6 +19,8 @@ limitations under the License.
 
 use super::*;
 
+mod publication;
+
 /// The single `Int64` value `sql` answers over `provider`, registered as
 /// `counted`.
 async fn count_with(provider: &CayenneTableProvider, sql: &str) -> i64 {

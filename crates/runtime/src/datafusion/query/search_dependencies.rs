@@ -28,15 +28,11 @@ use std::sync::Arc;
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
 use datafusion::logical_expr::LogicalPlan;
-use search::provider::SearchQueryProvider;
 
 /// The table a `text_search` or `vector_search` provider searches, or `None` for
 /// any other provider.
 fn searched_table(provider: &dyn TableProvider) -> Option<TableReference> {
-    if let Some(provider) = provider.downcast_ref::<SearchQueryProvider>() {
-        return provider.searched_table();
-    }
-    runtime_search::full_text_udtf::native_search_source(provider)
+    search::provider::searched_table(provider)
         .or_else(|| crate::embeddings::udtf::searched_table(provider))
 }
 

@@ -324,6 +324,9 @@ runtime-cloud-connect = "foundation"
 runtime-datafusion-index = "foundation"
 runtime-tls = "foundation"
 spice-table = "foundation"
+# The contract a table's write publishes outside state (a search index) through, with its
+# rows: Cayenne calls it, indexes implement it, and neither names the other.
+data-publication-api = "foundation"
 runtime-metrics = "foundation"
 # shared-utility, not foundation: `state` resolves the state store's params through
 # runtime-parameters and runtime-secrets (both shared-utility).

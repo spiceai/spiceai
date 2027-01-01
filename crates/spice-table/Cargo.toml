@@ -12,6 +12,7 @@ version.workspace = true
 async-trait.workspace = true
 datafusion.workspace = true
 datafusion-federation.workspace = true
+data-publication-api = { path = "../data-publication-api" }
 tracing.workspace = true
 
 [dev-dependencies]

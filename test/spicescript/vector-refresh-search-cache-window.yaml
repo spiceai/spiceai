@@ -1,0 +1,83 @@
+name: vector-refresh-search-cache-window
+duration: 1s
+description: >
+  A refresh of a dataset whose vector index lives in its table rows never lets
+  the search results cache answer with a result read before the refresh. The
+  index is the table, so a refreshed row is searchable the moment SQL can read
+  it. Once it can, the `/v1/search` cached before the refresh returns the
+  refreshed row, as an uncached search does.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: vector-refresh-search-cache-window
+  runtime:
+    caching:
+      search_results: { enabled: true, item_ttl: 10m }
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+  datasets:
+    - from: 'file://${sources.lake.path}/docs/'
+      name: vdocs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          embeddings: [{ from: potion, row_id: [id] }]
+
+steps:
+  # Enough rows that publishing the refresh takes long enough to query in the
+  # middle of it.
+  - generate:
+      lake:
+        table: docs
+        rows: 200000
+        seed: 7
+        format: csv
+        files: 4
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: body, text: [5, 40] }
+  - source-exec:
+      lake: |
+        docs/marker.csv: |
+          id,body
+          9000001,marker before the refresh
+  - start: { ready-timeout: 300s }
+  - query: SELECT count(*) AS n FROM vdocs
+    expect: { rows: [['200001']] }
+    eventually: 120s
+
+  # Cache the nearest document to `zuluzulu`. It is one of the generated rows
+  # (ids 1 to 200000), not the marker, so serving this answer after the refresh
+  # fails the checks below.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 1}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, below: 9000001 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 1}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, below: 9000001 }] }
+
+  # Start a refresh that makes the marker the exact match and don't wait for it:
+  # wait only until that row is readable, then ask the cached search at once.
+  - source-exec:
+      lake: |
+        docs/marker.csv: |
+          id,body
+          9000001,zuluzulu
+  - refresh: { dataset: vdocs, wait: false }
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM vdocs WHERE id = 9000001 AND body = 'zuluzulu'" }
+    expect: { status: 200, body-contains: '"n":1' }
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 1}' }
+    expect: { status: 200, json: [{ pointer: /results/0/primary_key/id, equals: 9000001 }] }
+  # Right after, an uncached search (another cache key) finds the marker: the
+  # index had it, so a cached answer without it was stale.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, cache-control: no-cache }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 2}' }
+    expect: { status: 200, json: [{ pointer: /results/0/primary_key/id, equals: 9000001 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["vdocs"], "text": "zuluzulu", "limit": 1}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results/0/primary_key/id, equals: 9000001 }] }
+    eventually: 60s

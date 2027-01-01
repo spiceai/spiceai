@@ -200,6 +200,18 @@ impl CayennePartitionCreator {
         self
     }
 
+    /// How long after a write to a partition has published a query can still be
+    /// answered from a view of the partition captured before it: the lag of the
+    /// [`ScanViewReuse`] every partition this creates is given. A partition that
+    /// reuses a view only at its current input lags by less, never by more.
+    #[must_use]
+    pub fn read_lag(&self) -> std::time::Duration {
+        match self.scan_view_reuse {
+            ScanViewReuse::WithinLag(lag) => lag,
+            ScanViewReuse::UntilInvalidated => std::time::Duration::ZERO,
+        }
+    }
+
     /// Give every partition the parent dataset's replica view lag. See
     /// [`crate::CayenneTableProviderBuilder::with_replica_view_lag`].
     #[must_use]

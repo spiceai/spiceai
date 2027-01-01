@@ -66,6 +66,46 @@ pub enum UdtfSource {
     },
 }
 
+/// Names the table a `text_search` or `vector_search` call searches, on a provider the
+/// call returns that does not name it itself (see [`naming_searched_table`]). It changes
+/// nothing a scan or a write of the provider does.
+#[derive(Debug)]
+struct SearchedTable(TableReference);
+
+impl spice_table::TableLayer for SearchedTable {}
+
+/// `provider`, which a `text_search` or `vector_search` call over `table` returns, as a
+/// provider [`searched_table`] reads `table` from.
+///
+/// A [`SearchQueryProvider`] built for a table function names its table and is returned
+/// as it is. Any other provider, such as an accelerator's native index query or a search
+/// another runtime runs, is returned under a layer that names `table`. The results cache
+/// records the table a cached query searches from this name, so every provider a search
+/// table function returns passes through here.
+#[must_use]
+pub fn naming_searched_table(
+    provider: Arc<dyn TableProvider>,
+    table: &TableReference,
+) -> Arc<dyn TableProvider> {
+    if searched_table(provider.as_ref()).is_some() {
+        return provider;
+    }
+    spice_table::SpiceTable::over(Arc::new(SearchedTable(table.clone())), provider)
+}
+
+/// The table the `text_search` or `vector_search` call that returned `provider` searches,
+/// or `None` for a provider [`naming_searched_table`] did not return.
+#[must_use]
+pub fn searched_table(provider: &dyn TableProvider) -> Option<TableReference> {
+    if let Some(provider) = provider.downcast_ref::<SearchQueryProvider>() {
+        return provider.searched_table();
+    }
+    provider
+        .downcast_ref::<spice_table::SpiceTable>()?
+        .layer_as::<SearchedTable>()
+        .map(|searched| searched.0.clone())
+}
+
 /// Performs a search on a given [`SearchIndex`] and combine with the underlying [`TableProvider`]
 /// if required by filters or additional columns in the projection.
 #[derive(Clone)]
@@ -91,6 +131,10 @@ pub struct SearchQueryProvider {
     /// This is set when the provider is created via a UDTF like `text_search()` or `vector_search()`.
     /// It enables `SpiceLogicalCodec` to serialize and reconstruct this provider on remote executors.
     pub udtf_source: Option<UdtfSource>,
+    /// The table the call that built this provider searches, as the table function
+    /// holds it. Not read back from `udtf_source`, whose table is a display string:
+    /// a part of a reference may itself hold a dot.
+    searched: Option<TableReference>,
 }
 
 impl std::fmt::Debug for SearchQueryProvider {
@@ -124,6 +168,7 @@ impl SearchQueryProvider {
             scan_callback: None,
             constraints: None,
             udtf_source: None,
+            searched: None,
         };
 
         // Create `constraints` based on [`Self::schema`]
@@ -158,17 +203,15 @@ impl SearchQueryProvider {
     /// searches, or `None` for a provider no table function built.
     #[must_use]
     pub fn searched_table(&self) -> Option<TableReference> {
-        let (UdtfSource::TextSearch { table, .. } | UdtfSource::VectorSearch { table, .. }) =
-            self.udtf_source.as_ref()?;
-        // `table` is the call's table reference as displayed, unquoted, so its
-        // parts keep their case.
-        Some(TableReference::parse_str_normalized(table, true))
+        self.searched.clone()
     }
 
-    /// Sets the UDTF source for distributed serialization.
+    /// Sets the UDTF source for distributed serialization, and the table the call
+    /// searches as the table function holds it.
     #[must_use]
-    pub fn with_udtf_source(mut self, source: UdtfSource) -> Self {
+    pub fn with_udtf_source(mut self, source: UdtfSource, searched: TableReference) -> Self {
         self.udtf_source = Some(source);
+        self.searched = Some(searched);
         self
     }
 
@@ -1144,6 +1187,43 @@ mod tests {
             "the top-scoring hit must keep its slot; the surplus row of the lower-scoring key is the one dropped"
         );
 
+        Ok(())
+    }
+
+    /// A search provider names the table its call searches by the reference the table
+    /// function holds, part for part: an identifier that holds a dot is one name.
+    #[test]
+    fn a_provider_names_the_searched_table_as_the_call_holds_it() -> Result<(), DataFusionError> {
+        let mut named_otherwise = Vec::new();
+        for table in [
+            TableReference::bare("a.b"),
+            TableReference::bare("MixedDocs"),
+            TableReference::partial("s.a", "b"),
+            TableReference::full("spice", "public", "docs"),
+        ] {
+            let provider = SearchQueryProvider::new(
+                search_index_plan(&[(1, 0.9)])?,
+                base_table()?,
+                "content".to_string(),
+                vec!["id".to_string()],
+                None,
+            )
+            .with_udtf_source(
+                UdtfSource::TextSearch {
+                    table: table.to_string(),
+                    query: "fox".to_string(),
+                    column: None,
+                    limit: None,
+                    include_score: None,
+                },
+                table.clone(),
+            );
+            let named = searched_table(naming_searched_table(Arc::new(provider), &table).as_ref());
+            if named.as_ref() != Some(&table) {
+                named_otherwise.push((table, named));
+            }
+        }
+        assert!(named_otherwise.is_empty(), "{named_otherwise:?}");
         Ok(())
     }
 

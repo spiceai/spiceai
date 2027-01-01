@@ -1,0 +1,178 @@
+name: cdc-search-cache-window
+duration: 68s
+description: >
+  Once a row changed at the source is readable through SQL, the search results
+  cache does not answer `/v1/search` from before the change: for a large
+  transaction applied as many change batches, for one small change, and for a
+  rebuild from the source after the replication slot is lost. After the small
+  change the same is required of SQL through `text_search`. A
+  `refresh_mode: changes` acceleration answers a read from a view of the table
+  it reuses for a time (1 s unless `CAYENNE_SCAN_VIEW_FRESHNESS_MS` says
+  otherwise), so a search asked just after a change has published can still be
+  answered from before it. That answer is not kept: the search is a HIT again
+  only once no read can be given such a view. The variants run with the default
+  reuse, with a 10 s reuse, where from the first search answered uncached
+  after the change, three seconds of searches and then three seconds of SQL
+  through `text_search`, each asked every quarter second, must all be answered
+  uncached (about the first six and a half of the ten seconds when that first
+  search follows the change within a poll), and with none, where a search
+  asked after the change returns the row at once and is a HIT from then on.
+
+variants:
+  default-view: {}
+  long-view: { env: { CAYENNE_SCAN_VIEW_FRESHNESS_MS: '10000' } }
+  no-view-reuse: { env: { CAYENNE_SCAN_VIEW_FRESHNESS_MS: '0' } }
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-search-cache-window
+  runtime:
+    caching:
+      search_results: { enabled: true, item_ttl: 10m }
+      sql_results: { enabled: true, item_ttl: 10m }
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE docs (id int PRIMARY KEY, body text NOT NULL, note text NOT NULL DEFAULT 'n');
+        INSERT INTO docs (id, body) SELECT i, 'stone ' || i FROM generate_series(1, 1000) i;
+  - start: { ready-timeout: 300s }
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['1000']] }
+    eventually: 60s
+
+  # Cache a search that matches nothing yet.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 0 }] }
+  # The first load is a change of the dataset too: the search is kept once no
+  # read can be answered from before it.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 0 }] }
+    eventually: 60s
+
+  # One large transaction, applied as many change batches, that ends with the
+  # row the search finds. Wait only until that row is readable, then ask the
+  # cached search at once.
+  - source-exec:
+      src: |
+        BEGIN;
+        INSERT INTO docs (id, body) SELECT i, 'stone ' || i || ' added' FROM generate_series(1001, 200000) i;
+        INSERT INTO docs (id, body) VALUES (9000001, 'zuluzulu marker');
+        COMMIT;
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM docs WHERE id = 9000001" }
+    expect: { status: 200, body-contains: '"n":1' }
+    eventually: 120s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000001 }] }
+    eventually: 60s
+
+  # One small change. Cache a search that matches nothing yet, change one row,
+  # and ask the search again until it is not a HIT: the change has published,
+  # and this read may have been answered from before it.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS }, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 0 }] }
+  # The same through SQL, with a column the index does not hold, so the answer
+  # is read from the table.
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, note FROM text_search(docs, 'yankeeyankee') ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, note FROM text_search(docs, 'yankeeyankee') ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+  - source-exec:
+      src: INSERT INTO docs (id, body) VALUES (9000002, 'yankeeyankee marker');
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS } }
+    eventually: 60s
+  # With a 10 s reuse, the six seconds from here end about six and a half
+  # seconds after the change, inside the ten in which the table can still
+  # answer from before it: every search and every SQL read asked in them is
+  # answered uncached. A HIT here would be an answer from before the change,
+  # or one kept while the table could still answer from before it.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: MISS } }
+    consistently: 3s
+    only: long-view
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, note FROM text_search(docs, 'yankeeyankee') ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: MISS } }
+    consistently: 3s
+    only: long-view
+  # Once SQL returns the row, the cached search returns it, as the uncached one
+  # does, and it is then a HIT with the row.
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM docs WHERE id = 9000002" }
+    expect: { status: 200, body-contains: '"n":1' }
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000002 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, cache-control: no-cache }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000002 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 9000002 }] }
+    eventually: 60s
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, note FROM text_search(docs, 'yankeeyankee') ORDER BY id" }
+    expect: { status: 200, body-contains: '[{"id":9000002,"note":"n"}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id, note FROM text_search(docs, 'yankeeyankee') ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"id":9000002,"note":"n"}]' }
+    eventually: 60s
+
+  # The replication slot is dropped under the stream, and a row both cached
+  # searches hold is deleted where no slot records it. The acceleration is
+  # rebuilt from the source. Once SQL no longer returns the row, neither cached
+  # search returns it.
+  - source-exec:
+      src: |
+        DO $$
+        DECLARE
+          slot record;
+          remaining int;
+        BEGIN
+          FOR attempt IN 1..400 LOOP
+            FOR slot IN SELECT slot_name, active_pid FROM pg_replication_slots WHERE database = current_database() LOOP
+              BEGIN
+                IF slot.active_pid IS NOT NULL THEN
+                  PERFORM pg_terminate_backend(slot.active_pid);
+                  PERFORM pg_sleep(0.05);
+                END IF;
+                PERFORM pg_drop_replication_slot(slot.slot_name);
+              EXCEPTION WHEN OTHERS THEN
+                NULL;
+              END;
+            END LOOP;
+            SELECT count(*) INTO remaining FROM pg_replication_slots WHERE database = current_database();
+            EXIT WHEN remaining = 0;
+          END LOOP;
+          IF remaining > 0 THEN
+            RAISE EXCEPTION 'the replication slot is still there';
+          END IF;
+          DELETE FROM docs WHERE id IN (9000001, 9000002);
+        END $$;
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM docs WHERE id IN (9000001, 9000002)" }
+    expect: { status: 200, body-contains: '"n":0' }
+    eventually: 180s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, cache-control: no-cache }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zuluzulu", "keywords": ["zuluzulu"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 0 }] }
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "yankeeyankee", "keywords": ["yankeeyankee"], "limit": 5}' }
+    expect: { status: 200, headers: { search-results-cache-status: HIT }, json: [{ pointer: /results, length: 0 }] }
+    eventually: 60s
+  - assert-log: { contains: ['rebuilt the acceleration from the source'] }

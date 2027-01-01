@@ -80,6 +80,7 @@ pub struct RefreshTaskRunnerBuilder {
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
+    caching: Option<std::sync::Weak<cache::Caching>>,
     /// Lets a full refresh take a source schema change the dataset's
     /// `on_schema_change` policy evolves.
     source_schema_evolution: Option<super::refresh_task::SourceSchemaEvolution>,
@@ -123,6 +124,7 @@ impl RefreshTaskRunnerBuilder {
             in_flight_revalidations: None,
             append_cursor_store: None,
             data_update_publisher: None,
+            caching: None,
             source_schema_evolution: None,
         }
     }
@@ -146,6 +148,13 @@ impl RefreshTaskRunnerBuilder {
         publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
     ) -> Self {
         self.data_update_publisher = publisher;
+        self
+    }
+
+    /// The caches each refresh keeps its tables out of while it publishes them.
+    #[must_use]
+    pub fn with_caching(mut self, caching: Option<std::sync::Weak<cache::Caching>>) -> Self {
+        self.caching = caching;
         self
     }
 
@@ -289,6 +298,7 @@ impl RefreshTaskRunnerBuilder {
         .with_last_updated_at(Arc::clone(&self.last_updated_at))
         .with_metrics(self.metrics)
         .with_data_update_publisher(self.data_update_publisher)
+        .with_caching(self.caching)
         .with_source_schema_evolution(self.source_schema_evolution);
 
         if let Some(semaphore) = self.semaphore {

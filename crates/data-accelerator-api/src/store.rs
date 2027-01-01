@@ -420,6 +420,19 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// view of the table.
     fn retire_scan_views(&self);
 
+    /// The table's publication slot. A write attaches the state it fills outside the
+    /// table there (a full-text index), and the table publishes that state inside its
+    /// visibility flip, so a reader that sees the write's rows also sees the state.
+    /// Every handle on one table answers the same slot.
+    fn publication_slot(&self) -> Arc<data_publication_api::PublicationSlot>;
+
+    /// How long after a write to the table has published a query can still be
+    /// answered from the table as it was before the write, as the table applies it
+    /// now. Zero when a published write is in every query that starts after it. A
+    /// cache that validates a result against when the table changed counts each
+    /// change as made this much later.
+    fn read_lag(&self) -> std::time::Duration;
+
     /// Confirms the table's committed head and returns the catalog revision the
     /// table now holds. A replica calls it to learn when the writer committed, so
     /// it can rebuild search indexes kept outside the table.

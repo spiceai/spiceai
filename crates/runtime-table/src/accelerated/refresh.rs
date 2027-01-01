@@ -1132,6 +1132,37 @@ impl Refresher {
 
     pub fn caching(&mut self, caching: &Option<Arc<Caching>>) -> &mut Self {
         self.caching = caching.as_ref().map(Arc::downgrade);
+        // The engine may answer a query from the table as it was up to a lag before
+        // (a view it reuses across writes). The caches ask the table for that lag
+        // each time they record a change of it, whichever write made the change,
+        // for as long as this table lives: a table built to replace it answers
+        // beside it, not in its place.
+        if let Some(caching) = caching {
+            caching.add_table_read_lag(
+                &self.dataset_name,
+                cache::ReadLag::of(&self.accelerator, |table| {
+                    data_accelerator_api::read_lag(table, spice_table::LayerWalk::Write)
+                }),
+            );
+        }
+        // On an instance that follows this dataset instead of writing it, the engine
+        // table switches to each committed version on its own. The caches hear of
+        // each switch through the table.
+        if let (Some(caching), Some(store)) = (
+            &self.caching,
+            data_accelerator_api::find_engine_store(
+                self.accelerator.as_ref(),
+                spice_table::LayerWalk::Write,
+            ),
+        ) {
+            store.publication_slot().follow(
+                "caches",
+                Arc::new(super::refresh_task::FollowedVersions::new(
+                    Weak::clone(caching),
+                    self.dataset_name.clone(),
+                )),
+            );
+        }
         self
     }
 
@@ -1507,6 +1538,15 @@ impl Refresher {
         if indexes.is_empty() {
             return Ok(());
         }
+        // Until this replay ends the index answers from before the version the
+        // table already shows, so a result read through it must not be kept as one
+        // read after that version. Dropped, and the change recorded, however the
+        // replay ends.
+        let _replayed = self
+            .caching
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|caching| caching.begin_refresh_publication(vec![self.dataset_name.clone()]));
         // Only replicas replay here. An index that attached since the last look
         // (over a source that resolved late) is put in replica mode before its
         // first window, so it never reaches a shared tier or re-embeds.
@@ -1764,7 +1804,8 @@ impl Refresher {
 
         refresh_task_runner = refresh_task_runner
             .with_cpu_runtime(self.cpu_runtime.clone())
-            .with_data_update_publisher(self.data_update_publisher.clone());
+            .with_data_update_publisher(self.data_update_publisher.clone())
+            .with_caching(self.caching.clone());
 
         if let Some(ref resource_monitor) = self.resource_monitor {
             refresh_task_runner =
@@ -2225,7 +2266,8 @@ impl Refresher {
         .with_cdc_param_overrides(self.cdc_param_overrides.clone())
         .with_reload_requests(reload_requests)
         .with_change_sink(self.change_sink.clone())
-        .with_cache_write_sender(self.cache_write_sender.clone());
+        .with_cache_write_sender(self.cache_write_sender.clone())
+        .with_caching(self.caching.clone());
 
         let caching = self.caching.clone();
         let refresh = Arc::clone(&self.refresh);
@@ -4132,6 +4174,15 @@ mod tests {
 
     #[async_trait]
     impl spice_table::Index for StatusProbeIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
         fn name(&self) -> &'static str {
             "status_probe"
         }
@@ -4223,6 +4274,150 @@ mod tests {
             status.get_dataset_status(&dataset),
             Some(status::ComponentStatus::Ready),
             "once rebuilt, the existing acceleration reports its initial status"
+        );
+    }
+
+    /// Follows the committed acceleration, and holds the end of its replay
+    /// until released, saying when the replay has reached it.
+    #[derive(Debug)]
+    struct HeldReplayIndex {
+        finalizing: watch::Sender<bool>,
+        release: watch::Sender<bool>,
+    }
+
+    #[async_trait]
+    impl spice_table::Index for HeldReplayIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
+        fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+            spice_table::IndexPublication::AsItWrites
+        }
+
+        fn name(&self) -> &'static str {
+            "held_replay"
+        }
+
+        fn required_columns(&self) -> Vec<String> {
+            vec!["time_in_string".to_string()]
+        }
+
+        async fn compute_index(
+            &self,
+            batches: Vec<RecordBatch>,
+        ) -> Result<Vec<RecordBatch>, datafusion::error::DataFusionError> {
+            Ok(batches)
+        }
+
+        async fn on_write_complete(&self) -> Result<(), datafusion::error::DataFusionError> {
+            self.finalizing.send_replace(true);
+            self.release
+                .subscribe()
+                .wait_for(|released| *released)
+                .await
+                .map(drop)
+                .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))
+        }
+
+        fn follows_committed_accelerator(&self) -> bool {
+            true
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A replica's replay of its search index keeps the results read through a
+    /// search function over the dataset out of the results cache for as long as
+    /// it runs, and records a change as it ends: until then the index answers
+    /// from before the version the table shows.
+    #[tokio::test]
+    async fn a_replicas_index_replay_holds_the_results_cache_until_it_ends() {
+        let dataset = TableReference::bare("notes");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "time_in_string",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec!["1970-01-01"]))],
+        )
+        .expect("data should be created");
+        let finalizing = watch::Sender::new(false);
+        let release = watch::Sender::new(false);
+        let accelerator = spice_table::SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![
+                Arc::new(HeldReplayIndex {
+                    finalizing: finalizing.clone(),
+                    release: release.clone(),
+                }) as Arc<dyn spice_table::Index + Send + Sync>,
+            ])),
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])
+                    .expect("mem table should be created"),
+            ),
+        );
+        let federated = Arc::new(FederatedTable::new_unchecked(Arc::new(
+            MemTable::try_new(schema, vec![]).expect("mem table should be created"),
+        )));
+        let cache = results_cache();
+        let caching = Arc::new(Caching::new().with_results_cache(Arc::clone(&cache)));
+        let mut refresher = Refresher::new(
+            status::RuntimeStatus::new(),
+            dataset.clone(),
+            federated,
+            Some("mem_table".to_string()),
+            Arc::new(RwLock::new(Refresh::new(RefreshMode::Full))),
+            accelerator,
+            None,
+            None,
+            Handle::current(),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+        );
+        refresher.caching(&Some(Arc::clone(&caching)));
+        let refresher = Arc::new(refresher);
+
+        let read = std::collections::HashSet::from([cache::search_function_dependency(&dataset)]);
+        let before = std::time::Instant::now();
+        let an_hour_on = before + Duration::from_secs(3_600);
+        assert!(!cache.tables_changed_since(&read, before));
+
+        let mut reached = finalizing.subscribe();
+        let replay = tokio::spawn({
+            let refresher = Arc::clone(&refresher);
+            async move { refresher.replace_sidecar_indexes_from_accelerator().await }
+        });
+        timeout(
+            Duration::from_secs(30),
+            reached.wait_for(|reached| *reached),
+        )
+        .await
+        .expect("the replay reaches the end of the index's window")
+        .expect("the index outlives the replay");
+        assert!(
+            cache.tables_changed_since(&read, an_hour_on),
+            "while the replay runs, a result read through the index is neither served nor kept, whenever its read began"
+        );
+        let during = std::time::Instant::now();
+
+        release.send_replace(true);
+        timeout(Duration::from_secs(30), replay)
+            .await
+            .expect("the replay ends once the index is released")
+            .expect("the replay does not panic")
+            .expect("the replay succeeds");
+        assert!(
+            cache.tables_changed_since(&read, during),
+            "a result whose read began while the replay ran is not kept after it"
+        );
+        assert!(
+            !cache.tables_changed_since(&read, an_hour_on),
+            "the replay's hold on the cache ends with it"
         );
     }
 

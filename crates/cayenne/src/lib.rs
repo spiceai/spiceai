@@ -352,3 +352,10 @@ mod object_key_tests {
         }
     }
 }
+
+/// Seams for the tests of the crates above Cayenne. Nothing here exists in a
+/// build without the `test-support` feature.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use crate::provider::append_commit::commit_pause::{Pause, pause_before_commit};
+}

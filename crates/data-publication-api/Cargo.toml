@@ -1,0 +1,19 @@
+[package]
+description = "The contract a table's write uses to make state kept outside the table, such as a search index, visible with its rows"
+edition.workspace = true
+homepage.workspace = true
+license-file.workspace = true
+name = "data-publication-api"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

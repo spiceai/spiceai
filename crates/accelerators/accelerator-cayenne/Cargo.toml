@@ -32,6 +32,7 @@ datafusion-dml = { path = "../../datafusion-dml" }
 runtime-proto = { path = "../../runtime-proto" }
 prost.workspace = true
 data-accelerator-api = { path = "../../data-accelerator-api" }
+data-publication-api = { path = "../../data-publication-api" }
 app = { path = "../../app" }
 cayenne = { path = "../../cayenne" }
 object-store-cache = { path = "../../object-store-cache" }

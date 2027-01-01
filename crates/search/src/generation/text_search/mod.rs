@@ -72,6 +72,7 @@ pub mod exec;
 pub mod index;
 mod negative_query;
 pub mod query;
+pub mod run;
 pub mod text_match;
 mod tie_break;
 mod util;

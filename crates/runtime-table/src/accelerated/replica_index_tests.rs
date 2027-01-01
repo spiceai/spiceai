@@ -62,6 +62,16 @@ struct FollowingIndex {
 
 #[async_trait::async_trait]
 impl Index for FollowingIndex {
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        Ok(None)
+    }
+
+    fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
+        spice_table::IndexPublication::AsItWrites
+    }
+
     fn name(&self) -> &'static str {
         "following"
     }
