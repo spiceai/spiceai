@@ -1,0 +1,87 @@
+# Regression test for the `unsupported_type_action` part of #12865.
+name: reload-unsupported-type-action
+duration: 30s
+description: >
+  An edit to a watched spicepod that changes only `unsupported_type_action`
+  takes effect without a restart: a PostgreSQL `jsonb` column joins the table
+  with `string` and leaves it with `ignore`, as when Spice starts with that
+  setting, whether the dataset is federated or accelerated in memory or in a
+  file. A dataset whose connector refuses the setting loads once the setting is
+  removed, and a loaded one keeps its rows when the setting is added.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: files }
+
+variants:
+  federated: {}
+  memory: cayenne-memory
+  file: cayenne-file
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: reload-unsupported-type-action
+  runtime: { caching: { sql_results: { enabled: false } } }
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      unsupported_type_action: ignore
+      params: ${sources.src.params}
+    # The file connector refuses the setting.
+    - from: 'file://${sources.lake.path}/f.csv'
+      name: refused
+      unsupported_type_action: ignore
+      params: { file_format: csv }
+    - from: 'file://${sources.lake.path}/f.csv'
+      name: loaded
+      params: { file_format: csv }
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE docs (id int PRIMARY KEY, doc jsonb, note text);
+        INSERT INTO docs VALUES (1, '{"k": 1}', 'a'), (2, NULL, 'b'), (3, '[]', NULL);
+  - source-exec:
+      lake: |
+        f.csv: "id,v\n1,a\n2,b\n"
+  - start: { ready: false }
+  - query: SELECT * FROM docs ORDER BY id
+    expect: { rows: [['1', a], ['2', b], ['3', null]] }
+    eventually: 60s
+  - query: SELECT * FROM loaded ORDER BY id
+    expect: { rows: [['1', a], ['2', b]] }
+    eventually: 60s
+  - query: SELECT * FROM refused
+    expect-error: "table 'spice.public.refused' not found"
+
+  # A column the table did not have.
+  - edit-spicepod:
+      datasets: { docs: { unsupported_type_action: string } }
+  - query: SELECT * FROM docs ORDER BY id
+    expect: { rows: [['1', '{"k": 1}', a], ['2', null, b], ['3', '[]', null]] }
+    eventually: 60s
+
+  # And back out again.
+  - edit-spicepod:
+      datasets: { docs: { unsupported_type_action: ignore } }
+  - query: SELECT * FROM docs ORDER BY id
+    expect: { rows: [['1', a], ['2', b], ['3', null]] }
+    eventually: 60s
+
+  - edit-spicepod:
+      datasets: { refused: { unsupported_type_action: null } }
+  - query: SELECT * FROM refused ORDER BY id
+    expect: { rows: [['1', a], ['2', b]] }
+    eventually: 60s
+
+  # The refused edit is reported, and the loaded table stays.
+  - edit-spicepod:
+      datasets: { loaded: { unsupported_type_action: ignore } }
+  - assert-log: { contains: ['dataset loaded \(file\)\. Unsupported type action is not enabled'] }
+    eventually: 60s
+  - query: SELECT * FROM loaded ORDER BY id
+    expect: { rows: [['1', a], ['2', b]] }

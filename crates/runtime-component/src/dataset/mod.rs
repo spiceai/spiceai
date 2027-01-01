@@ -224,7 +224,7 @@ impl std::fmt::Display for TimeFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsupportedTypeAction {
     Error,
     Warn,
@@ -408,8 +408,8 @@ impl std::fmt::Debug for DatasetSpec {
 
 // Two specs are equal when their identity-defining configuration matches, which
 // lets the runtime compare datasets like-for-like across App reloads. `schema`
-// (derived from `columns`), `metadata`, `unsupported_type_action`, and
-// `ready_state` are deliberately excluded from the comparison.
+// (derived from `columns`), `metadata`, and `ready_state` are deliberately
+// excluded from the comparison.
 impl PartialEq for DatasetSpec {
     fn eq(&self, other: &Self) -> bool {
         self.from == other.from
@@ -425,6 +425,7 @@ impl PartialEq for DatasetSpec {
             && self.acceleration == other.acceleration
             && self.embeddings == other.embeddings
             && self.columns == other.columns
+            && self.unsupported_type_action == other.unsupported_type_action
             && self.metrics == other.metrics
             && self.on_schema_change == other.on_schema_change
             && self.vectors == other.vectors
