@@ -1,0 +1,120 @@
+name: cayenne-fts-source-unreadable
+duration: 51s
+description: >
+  An instance started while the source table is missing, or while a change of
+  its schema is held back, serves the rows of its acceleration. It refuses to
+  search a full-text index it could not fill, and fills it once the table can
+  be read with the schema the acceleration holds, without a restart.
+
+sources:
+  src: { kind: postgres }
+  state: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-fts-source-unreadable
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching: { search_results: { enabled: true, item_ttl: 10m } }
+  datasets:
+    - from: postgres:public.logs
+      name: logs
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 1s, primary_key: id }
+      columns: &columns
+        - name: body
+          full_text_search: { enabled: true, index_store: file, row_id: [id] }
+        - name: title
+          full_text_search: { enabled: true, index_store: file, row_id: [id] }
+    # An engine name other than `elasticsearch` selects the local index. The name keeps its
+    # upper case.
+    - from: postgres:public.logs
+      name: '"NamedEngine"'
+      params: ${sources.src.params}
+      full_text_search: { enabled: true, engine: tantivy }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 1s, primary_key: id }
+      time_column: ts
+      time_format: timestamptz
+      columns: *columns
+    # Stays searchable throughout.
+    - from: postgres:public.other
+      name: other
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      columns: *columns
+  views:
+    - name: apples
+      sql: SELECT id FROM text_search(logs, 'apple', body, 10000)
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE logs (id bigint PRIMARY KEY, ts timestamptz NOT NULL, title text, body text);
+        INSERT INTO logs SELECT g, timestamptz '2026-12-01 00:00:00+00' + g * interval '1 second', 'title ' || g, CASE WHEN g % 2 = 0 THEN 'apple ' || g ELSE 'pear ' || g END FROM generate_series(1, 20) g;
+        CREATE TABLE other AS SELECT id, title, body FROM logs WHERE id <= 2;
+        ALTER TABLE other ADD PRIMARY KEY (id);
+  - start: {}
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    oracle-sql: &apples SELECT id FROM logs WHERE body LIKE '%apple%' ORDER BY id
+    eventually: 60s
+
+  # The table is missing at start.
+  - stop: {}
+  - source-exec: { src: ALTER TABLE logs RENAME TO logs_away }
+  # Not ready while the view cannot be planned.
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM logs
+    expect: { rows: [['20']] }
+    eventually: 60s
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    expect-error: 'its full-text index is built once its source can be read'
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain }, body: "SELECT id FROM text_search(logs, 'apple', body, 100)" }
+    expect: { status: 503, body-contains: 'its full-text index is built once its source can be read' }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "apple", "datasets": ["logs"], "limit": 100}' }
+    expect: { status: 500, body-contains: 'its full-text index is built once its source can be read' }
+  - query: SELECT id FROM text_search(other, 'apple', body, 10000) ORDER BY id
+    oracle-sql: SELECT id FROM other WHERE body LIKE '%apple%' ORDER BY id
+    eventually: 60s
+  # A search of every dataset leaves `logs` out, and that answer must not outlive the outage.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "apple", "limit": 100}' }
+    expect: { status: 200, body-contains: 'spice.public.other' }
+  - source-exec: { src: ALTER TABLE logs_away RENAME TO logs }
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    oracle-sql: *apples
+    eventually: 90s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "apple", "limit": 100}' }
+    expect: { status: 200, body-contains: 'spice.public.logs' }
+  - query: SELECT id FROM text_search("NamedEngine", 'apple', body, 10000) ORDER BY id
+    oracle-sql: *apples
+    eventually: 90s
+  # The view that could not be planned registers.
+  - query: SELECT id FROM apples ORDER BY id
+    oracle-sql: *apples
+    eventually: 90s
+
+  # The refresh and the index both resume with the source.
+  - source-exec: { src: "INSERT INTO logs VALUES (21, '2026-12-01 01:00:00+00', 'title 21', 'apple 21')" }
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    oracle-sql: *apples
+    eventually: 60s
+
+  # The table has a column the acceleration does not hold.
+  - stop: {}
+  - source-exec: { src: ALTER TABLE logs ADD COLUMN extra bigint }
+  - start: { ready: false }
+  - query: SELECT count(*) AS n FROM logs
+    expect: { rows: [['21']] }
+    eventually: 60s
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    expect-error: 'its full-text index is built once its source can be read'
+  - source-exec: { src: ALTER TABLE logs DROP COLUMN extra }
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    oracle-sql: *apples
+    eventually: 90s

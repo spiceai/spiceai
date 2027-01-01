@@ -53,12 +53,13 @@ use tantivy_datafusion_filter::{
 use tokio::sync::Mutex;
 
 use crate::aggregation::write_to_json_string;
+use crate::generation::text_search::instance_directory::InstanceDirectory;
 use crate::generation::text_search::query::FullTextSearchQuery;
 use crate::generation::text_search::util::{with_json_subset_column, without_columns};
 use crate::generation::text_search::{
     FailedToInsertDataIntoIndexSnafu, FullTextSearchFieldIndex, IndexCreationSnafu,
-    InvalidIndexingSnafu, PersistedIndexColumnChangedSnafu, PersistedIndexMissingColumnsSnafu,
-    TextSearchIndexingSnafu,
+    InstanceDirectorySnafu, InvalidIndexingSnafu, PersistedIndexColumnChangedSnafu,
+    PersistedIndexMissingColumnsSnafu, TextSearchIndexingSnafu,
 };
 use crate::generation::util::get_primary_keys;
 use crate::index::SearchIndex;
@@ -419,6 +420,27 @@ fn last_row_per_key(
         .collect()
 }
 
+/// How long an index keeps the documents it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexLifetime {
+    /// Only this process writes the table, so the documents an earlier process left in the
+    /// index's directory are still the table's.
+    Durable,
+    /// Other instances can write the table, so what an earlier process indexed says nothing about
+    /// the rows it holds now. The index starts empty, in a directory of its own that is removed
+    /// with it, and answers no search until the table's rows were replayed into it once
+    /// ([`Index::is_filled`]).
+    TableInstance,
+}
+
+/// Whether an [`IndexLifetime::TableInstance`] index was filled, shared by its handles.
+#[derive(Debug, Default)]
+struct FillState {
+    filled: AtomicBool,
+    /// Whether the open write window writes every row of the table.
+    window_fills: AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct FullTextDatabaseIndex {
     pub search_fields: Vec<String>,
@@ -454,6 +476,9 @@ pub struct FullTextDatabaseIndex {
     /// written only while holding [`Self::writer`]'s lock (lock order: `writer`, then this), and
     /// shared with every handle `with_new_base` derives.
     pending_null_key_doc: Arc<parking_lot::Mutex<PendingNullKeyDoc>>,
+
+    /// Set for an [`IndexLifetime::TableInstance`] index.
+    fill: Option<Arc<FillState>>,
 }
 
 impl std::fmt::Debug for FullTextDatabaseIndex {
@@ -546,7 +571,16 @@ impl Index for FullTextDatabaseIndex {
         // An in-memory index starts every process empty, and a file-backed one is empty when
         // its directory was not carried over. Either way it holds none of the accelerator's
         // rows until they are replayed through `compute_index` (#14618).
-        self.reader.searcher().num_docs() == 0
+        match &self.fill {
+            Some(fill) => !fill.filled.load(Ordering::Acquire),
+            None => self.reader.searcher().num_docs() == 0,
+        }
+    }
+
+    fn is_filled(&self) -> bool {
+        self.fill
+            .as_ref()
+            .is_none_or(|fill| fill.filled.load(Ordering::Acquire))
     }
 
     fn follows_committed_accelerator(&self) -> bool {
@@ -605,6 +639,7 @@ impl Index for FullTextDatabaseIndex {
         let defer_commit = Arc::clone(&self.defer_commit);
         let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         let is_replace_all = window == WriteWindow::ReplaceAll;
+        let fill = self.fill.clone();
         tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
             rollback_writer(&mut index_writer).context(TextSearchIndexingSnafu)?;
@@ -626,6 +661,10 @@ impl Index for FullTextDatabaseIndex {
                     .context(TextSearchIndexingSnafu)?;
             }
 
+            if let Some(fill) = fill {
+                fill.window_fills
+                    .store(window != WriteWindow::Append, Ordering::Release);
+            }
             defer_commit.store(true, Ordering::Release);
             Ok(())
         })
@@ -649,9 +688,13 @@ impl Index for FullTextDatabaseIndex {
         let defer_commit = Arc::clone(&self.defer_commit);
         let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         let reader = self.reader.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
+        let fill = self.fill.clone();
+        let completed = tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
             defer_commit.store(false, Ordering::Release);
+            let window_fills = fill
+                .as_ref()
+                .is_some_and(|fill| fill.window_fills.swap(false, Ordering::AcqRel));
 
             // The window's last document for a NULL key replaces the one committed before.
             let pending = pending_null_key_doc.lock().take();
@@ -677,11 +720,22 @@ impl Index for FullTextDatabaseIndex {
                 .boxed()
                 .context(InvalidIndexingSnafu {
                     context: "Full-text index committed, but failed to reload the reader to the latest revision. Queries will be served from the previous revision until the next update.".to_string(),
-                })
+                })?;
+            if window_fills && let Some(fill) = fill {
+                fill.filled.store(true, Ordering::Release);
+            }
+            Ok(())
         })
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
         .map_err(|e| DataFusionError::External(Box::new(e)))
+        .and_then(|completed| completed.map_err(|e| DataFusionError::External(Box::new(e))));
+        // The table already holds the rows this index missed.
+        if completed.is_err()
+            && let Some(fill) = &self.fill
+        {
+            fill.filled.store(false, Ordering::Release);
+        }
+        completed
     }
 
     async fn on_write_failed(&self) -> Result<(), DataFusionError> {
@@ -696,10 +750,14 @@ impl Index for FullTextDatabaseIndex {
         let writer = Arc::clone(&self.writer);
         let defer_commit = Arc::clone(&self.defer_commit);
         let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
+        let fill = self.fill.clone();
         tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
             defer_commit.store(false, Ordering::Release);
             pending_null_key_doc.lock().take();
+            if let Some(fill) = fill {
+                fill.window_fills.store(false, Ordering::Release);
+            }
 
             // A rollback failure must reach the caller: staged operations that could not
             // be discarded may leak into a later commit and make a partial refresh
@@ -721,11 +779,11 @@ impl FullTextDatabaseIndex {
         store_field: &[String],
         stream_attached: bool,
     ) -> Result<Self, super::Error> {
-        Self::try_new_with_analyzers(
+        Self::open(
             inner,
             search_fields,
             primary_key_override,
-            directory,
+            (directory, IndexLifetime::Durable),
             store_field,
             stream_attached,
             &BTreeMap::new(),
@@ -738,6 +796,48 @@ impl FullTextDatabaseIndex {
         search_fields: Vec<String>,
         primary_key_override: Option<Vec<String>>,
         directory: Option<PathBuf>,
+        store_field: &[String],
+        stream_attached: bool,
+        analyzers: &BTreeMap<String, Analyzer>,
+    ) -> Result<Self, super::Error> {
+        Self::open(
+            inner,
+            search_fields,
+            primary_key_override,
+            (directory, IndexLifetime::Durable),
+            store_field,
+            stream_attached,
+            analyzers,
+        )
+    }
+
+    /// `directory` holds the index itself when `lifetime` is [`IndexLifetime::Durable`], and
+    /// the directory created for it otherwise. `None` keeps the index in memory.
+    pub fn try_new_with_lifetime(
+        inner: Arc<dyn TableProvider>,
+        search_fields: Vec<String>,
+        primary_key_override: Option<Vec<String>>,
+        directory: Option<PathBuf>,
+        store_field: &[String],
+        stream_attached: bool,
+        lifetime: IndexLifetime,
+    ) -> Result<Self, super::Error> {
+        Self::open(
+            inner,
+            search_fields,
+            primary_key_override,
+            (directory, lifetime),
+            store_field,
+            stream_attached,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn open(
+        inner: Arc<dyn TableProvider>,
+        search_fields: Vec<String>,
+        primary_key_override: Option<Vec<String>>,
+        (directory, lifetime): (Option<PathBuf>, IndexLifetime),
         store_field: &[String],
         stream_attached: bool,
         analyzers: &BTreeMap<String, Analyzer>,
@@ -757,7 +857,19 @@ impl FullTextDatabaseIndex {
             analyzers,
         )?;
 
-        let index = if let Some(path) = directory {
+        let index = if let Some(path) = &directory
+            && lifetime == IndexLifetime::TableInstance
+        {
+            let in_path = || InstanceDirectorySnafu {
+                path: path.display().to_string(),
+            };
+            let directory = InstanceDirectory::create_in(path)
+                .boxed()
+                .with_context(|_| in_path())?;
+            tantivy::Index::create(directory, tantivy_schema, tantivy::IndexSettings::default())
+                .boxed()
+                .with_context(|_| in_path())?
+        } else if let Some(path) = directory {
             match tantivy::Index::create_in_dir(&path, tantivy_schema.clone()) {
                 Ok(idx) => idx,
                 Err(TantivyError::IndexAlreadyExists) => {
@@ -801,6 +913,7 @@ impl FullTextDatabaseIndex {
             defer_commit: Arc::new(AtomicBool::new(false)),
             stream_attached: Arc::new(AtomicBool::new(stream_attached)),
             pending_null_key_doc: Arc::new(parking_lot::Mutex::new(None)),
+            fill: (lifetime == IndexLifetime::TableInstance).then(Arc::default),
         })
     }
 
@@ -1224,6 +1337,8 @@ impl FullTextDatabaseIndex {
             stream_attached: Arc::clone(&self.stream_attached),
             // Shared for the same reason: it holds what this writer's open window staged.
             pending_null_key_doc: Arc::clone(&self.pending_null_key_doc),
+            // Shared for the same reason: a fill through one handle is a fill of the index.
+            fill: self.fill.clone(),
         }
     }
 
@@ -1749,6 +1864,142 @@ mod tests {
             !reopened.requires_rebuild(),
             "a completed rebuild window commits the replayed documents"
         );
+    }
+
+    fn per_instance_index(directory: Option<&Path>) -> FullTextDatabaseIndex {
+        FullTextDatabaseIndex::try_new_with_lifetime(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            directory.map(Path::to_path_buf),
+            &["content".to_string()],
+            false,
+            IndexLifetime::TableInstance,
+        )
+        .expect("Failed to create FullTextDatabaseIndex")
+    }
+
+    /// Documents an earlier table instance left on disk say nothing about the table another
+    /// instance may have written since, so a new one starts empty and asks to be filled
+    /// (spiceai/spiceai#17498). Both are open at once here, as during a reload.
+    #[tokio::test]
+    async fn a_per_instance_index_never_opens_what_an_earlier_one_left() {
+        let dir = tempfile::tempdir().expect("Failed to create index directory");
+        let first = per_instance_index(Some(dir.path()));
+        write_window(&first, WriteWindow::Rebuild, batch(&[1], &["alpha"])).await;
+        assert_eq!(search_ids(&first, "alpha").await, vec![1]);
+
+        let second = per_instance_index(Some(dir.path()));
+        assert!(second.requires_rebuild());
+        write_window(&second, WriteWindow::Rebuild, batch(&[2], &["alpha"])).await;
+
+        assert_eq!(search_ids(&second, "alpha").await, vec![2]);
+        assert_eq!(
+            search_ids(&first, "alpha").await,
+            vec![1],
+            "the table being replaced keeps serving its own index"
+        );
+    }
+
+    /// The files stay while a field reader is still held, and go with the last handle.
+    #[tokio::test]
+    async fn a_per_instance_index_is_readable_until_its_last_reader_is_dropped() {
+        let dir = tempfile::tempdir().expect("Failed to create index directory");
+        let index = per_instance_index(Some(dir.path()));
+        write_window(&index, WriteWindow::Rebuild, batch(&[1], &["alpha"])).await;
+        let reader = index
+            .full_text_search_field_index("content")
+            .expect("field index");
+        drop(index);
+
+        let other = per_instance_index(Some(dir.path()));
+        assert!(
+            search_and_format(&reader, "alpha").await.contains("alpha"),
+            "another open must not remove the files a reader still uses"
+        );
+        drop((reader, other));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::fs::read_dir(dir.path())
+            .expect("read directory")
+            .any(|entry| entry.expect("entry").path().is_dir())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the index directories are removed with their last handle"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Only a completed window that wrote every row fills the index: an append covers the rows
+    /// it carries, and a rolled-back rebuild none. A fill of zero rows is a fill, because the
+    /// table then holds none.
+    #[tokio::test]
+    async fn a_per_instance_index_is_filled_by_a_completed_replay_only() {
+        for directory in [None, Some(tempfile::tempdir().expect("tempdir"))] {
+            let index = per_instance_index(directory.as_ref().map(tempfile::TempDir::path));
+            assert!(!index.is_filled());
+
+            write_window(&index, WriteWindow::Append, batch(&[1], &["alpha"])).await;
+            assert!(!index.is_filled(), "an append is not a fill");
+
+            index
+                .on_write_start(WriteWindow::Rebuild)
+                .await
+                .expect("start");
+            index.on_write_failed().await.expect("roll back");
+            assert!(!index.is_filled(), "a rolled-back rebuild is not a fill");
+            assert!(index.requires_rebuild());
+
+            // The rolled-back window must not count for the append that follows it.
+            write_window(&index, WriteWindow::Append, batch(&[1], &["alpha"])).await;
+            assert!(!index.is_filled());
+
+            let handle = index.with_new_base(create_test_table());
+            index
+                .on_write_start(WriteWindow::ReplaceAll)
+                .await
+                .expect("start");
+            index.on_write_complete().await.expect("complete");
+            assert!(index.is_filled());
+            assert!(!index.requires_rebuild());
+            assert!(handle.is_filled(), "handles share the index's state");
+        }
+    }
+
+    /// The table keeps the rows of a write whose index commit failed, so the index no longer
+    /// covers it until every row is written again.
+    #[tokio::test]
+    async fn a_per_instance_index_that_missed_a_write_is_not_filled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let away = tempfile::tempdir().expect("tempdir");
+        let index = per_instance_index(Some(dir.path()));
+        write_window(&index, WriteWindow::Rebuild, batch(&[1], &["alpha"])).await;
+        assert!(index.is_filled());
+
+        index
+            .on_write_start(WriteWindow::Append)
+            .await
+            .expect("start");
+        index
+            .compute_index(vec![batch(&[2], &["alpha"])])
+            .await
+            .expect("staged");
+        for entry in std::fs::read_dir(dir.path()).expect("read directory") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                let name = path.file_name().expect("name").to_owned();
+                std::fs::rename(path, away.path().join(name)).expect("move the index files");
+            }
+        }
+        index
+            .on_write_complete()
+            .await
+            .expect_err("the commit has nowhere to write");
+
+        assert!(!index.is_filled());
+        assert!(index.requires_rebuild());
     }
 
     const EXPUNGE_FIXTURE_IDS: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];

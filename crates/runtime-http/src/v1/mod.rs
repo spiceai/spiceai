@@ -152,7 +152,8 @@ use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
 use runtime::datafusion::request_context_extension::attach_results_cache_headers;
 use runtime_datafusion::error::{
-    is_ingest_log_unreadable, is_partitions_unavailable, is_schema_changed_during_planning,
+    is_full_text_index_awaiting_source, is_ingest_log_unreadable, is_partitions_unavailable,
+    is_schema_changed_during_planning,
 };
 #[cfg(feature = "openapi")]
 use utoipa::{
@@ -494,7 +495,8 @@ impl SqlErrorKind {
             | QueryError::UnableToCollectResults { source }
                 if is_partitions_unavailable(source)
                     || is_ingest_log_unreadable(source)
-                    || is_schema_changed_during_planning(source) =>
+                    || is_schema_changed_during_planning(source)
+                    || is_full_text_index_awaiting_source(source) =>
             {
                 Self::Unavailable
             }
@@ -516,6 +518,7 @@ impl SqlErrorKind {
         } else if is_partitions_unavailable(e)
             || is_ingest_log_unreadable(e)
             || is_schema_changed_during_planning(e)
+            || is_full_text_index_awaiting_source(e)
         {
             Self::Unavailable
         } else {

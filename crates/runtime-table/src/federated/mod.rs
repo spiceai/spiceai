@@ -216,6 +216,40 @@ impl DeferredTableProvider {
     }
 }
 
+/// How [`FederatedTable::new`] registers a source's provider.
+enum Registration {
+    /// At once. `evolves` describes the widening change that registration then applies to
+    /// the acceleration in place.
+    Immediate { evolves: Option<String> },
+    /// On the schema of the acceleration's checkpoint, which `difference` separates from
+    /// the source's.
+    Deferred {
+        accelerated_schema: SchemaRef,
+        difference: Difference,
+    },
+}
+
+/// A difference from the acceleration's schema that keeps a source's provider deferred.
+enum Difference {
+    /// Any, under `on_schema_change: block`.
+    Blocked,
+    Widening {
+        kind: &'static str,
+        change: String,
+        refusal: WideningRefusal,
+    },
+    Incompatible {
+        reason: String,
+    },
+}
+
+/// Why a widening change is not applied in place.
+enum WideningRefusal {
+    Policy,
+    CachingMode,
+    Engine,
+}
+
 /// Indicates why [`FederatedTable::try_wait_table_provider`] could not return a
 /// successfully resolved federated [`TableProvider`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,198 +310,272 @@ impl FederatedTable {
             &dataset.metadata,
             &dataset.columns,
         );
+        match Self::registration(&dataset, &table_provider, &source, allow_schema_mismatch).await {
+            Registration::Immediate { evolves } => {
+                // Detection + applied metrics for this path are emitted by
+                // `handle_schema_difference`, which re-classifies with the same
+                // classifier and applies the engine evolution at registration.
+                if let Some(change) = evolves {
+                    tracing::info!(
+                        dataset = %dataset.name,
+                        "Widening schema change detected ({change}); registering with the new source schema for in-place evolution",
+                    );
+                }
+                Self::new_unchecked(table_provider)
+            }
+            Registration::Deferred {
+                accelerated_schema,
+                difference,
+            } => Self::defer(
+                dataset,
+                source,
+                accelerated_schema,
+                shutdown_token,
+                difference,
+            ),
+        }
+    }
 
+    /// Whether [`Self::new`] would register `table_provider` at once and unchanged: its
+    /// schema is the acceleration's, so nothing is evolved. `false` when the acceleration's
+    /// schema cannot be read. Reports nothing and starts nothing.
+    pub async fn registers_unchanged(
+        dataset: &DatasetSpec,
+        table_provider: &Arc<dyn TableProvider>,
+        source: &Arc<dyn RefreshSource>,
+        allow_schema_mismatch: bool,
+    ) -> bool {
+        // `registration` takes an unreadable checkpoint for a first registration.
+        let Some(accelerated_schema) = Self::checkpoint_schema(source).await else {
+            return false;
+        };
+        let table_provider = table_provider_with_spicepod_metadata(
+            Arc::clone(table_provider),
+            &dataset.metadata,
+            &dataset.columns,
+        );
+        matches!(
+            Self::registration_over(
+                dataset,
+                &table_provider,
+                source,
+                accelerated_schema,
+                allow_schema_mismatch
+            ),
+            Registration::Immediate { evolves: None }
+        )
+    }
+
+    /// The schema the acceleration was loaded with. `None` when it is not accelerated, when
+    /// no refresh loaded it (the source's schema is the one a refresh will load), or when
+    /// its checkpoint cannot be read.
+    async fn checkpoint_schema(source: &Arc<dyn RefreshSource>) -> Option<SchemaRef> {
+        let checkpoint = source.checkpointer().await?;
+        if !checkpoint.exists().await {
+            return None;
+        }
+        checkpoint.get_schema().await.ok().flatten()
+    }
+
+    /// Decides how [`Self::new`] registers `table_provider`, with no effect of its own.
+    ///
+    /// Under a non-`block` policy, a widening change inside the policy's evolution set
+    /// registers Immediately with the new source provider — a Deferred provider would
+    /// report the OLD schema and hide the change from the registration path that applies
+    /// the engine evolution. Everything else is block-equivalent: it defers on the
+    /// checkpoint's schema and retries the source.
+    async fn registration(
+        dataset: &DatasetSpec,
+        table_provider: &Arc<dyn TableProvider>,
+        source: &Arc<dyn RefreshSource>,
+        allow_schema_mismatch: bool,
+    ) -> Registration {
         // When `allow_schema_mismatch` is `true`, schema differences are ignored and the
         // table provider is returned immediately. The caller is responsible for handling
         // schema evolution (e.g. `file_update` mode detects changes and recreates the acceleration).
         if allow_schema_mismatch {
-            return Self::new_unchecked(table_provider);
+            return Registration::Immediate { evolves: None };
         }
+        match Self::checkpoint_schema(source).await {
+            Some(accelerated_schema) => Self::registration_over(
+                dataset,
+                table_provider,
+                source,
+                accelerated_schema,
+                allow_schema_mismatch,
+            ),
+            None => Registration::Immediate { evolves: None },
+        }
+    }
 
-        let Some(checkpoint) = source.checkpointer().await else {
-            // Either this is not an accelerated table or the checkpoint does not exist.
-            return Self::new_unchecked(table_provider);
-        };
-        // A schema recorded for an acceleration no refresh loads is not a load to keep
-        // serving: the source's schema is the one a refresh will load.
-        if !checkpoint.exists().await {
-            return Self::new_unchecked(table_provider);
+    /// [`Self::registration`] over an acceleration loaded with `accelerated_schema`.
+    fn registration_over(
+        dataset: &DatasetSpec,
+        table_provider: &Arc<dyn TableProvider>,
+        source: &Arc<dyn RefreshSource>,
+        accelerated_schema: SchemaRef,
+        allow_schema_mismatch: bool,
+    ) -> Registration {
+        let unchanged = Registration::Immediate { evolves: None };
+        if allow_schema_mismatch {
+            return unchanged;
         }
-        let Ok(Some(accelerated_schema)) = checkpoint.get_schema().await else {
-            // The checkpoint exists but the schema is not available.
-            return Self::new_unchecked(table_provider);
-        };
 
         let federated_schema = table_provider.schema();
+        let policy = dataset.on_schema_change;
 
-        if dataset.on_schema_change == OnSchemaChange::Block {
+        if policy == OnSchemaChange::Block {
             // `on_schema_change: block` (default): today's behavior verbatim.
             // `schema_difference` is nullability-insensitive, so a no-op (or a
             // nullability-only change) registers immediately and any other
             // difference defers on the checkpoint schema, retrying the source.
-            if schema_difference(&accelerated_schema, &federated_schema).is_none() {
-                return Self::new_unchecked(table_provider);
-            }
-            return Self::Deferred(Self::new_deferred_with_schema(
-                Arc::clone(&dataset),
-                source,
-                accelerated_schema,
-                shutdown_token,
-            ));
+            return if schema_difference(&accelerated_schema, &federated_schema).is_none() {
+                unchanged
+            } else {
+                Registration::Deferred {
+                    accelerated_schema,
+                    difference: Difference::Blocked,
+                }
+            };
         }
 
         // Non-`block` policies use the widening-aware classifier so nullability
         // relaxations (which `schema_difference` ignores) are detected and routed
         // through the policy consistently. `classify` returns `Identical` for a
         // true no-op, so this still registers immediately when nothing changed.
-        Self::new_with_schema_change_policy(
-            dataset,
-            table_provider,
-            source,
-            shutdown_token,
-            accelerated_schema,
-        )
-    }
-
-    /// Applies the dataset's non-`block` `on_schema_change` policy to a detected
-    /// difference between the acceleration checkpoint schema and the source schema.
-    ///
-    /// A widening change inside the policy's evolution set registers Immediately
-    /// with the new source provider — a Deferred provider would report the OLD
-    /// schema and hide the change from the registration path that applies the
-    /// engine evolution. Everything else is block-equivalent (Deferred + loud
-    /// warn), and `fail` additionally records the actionable message for the
-    /// dataset's error status while keeping the deferred retry so a source
-    /// revert self-heals.
-    fn new_with_schema_change_policy(
-        dataset: Arc<DatasetSpec>,
-        table_provider: Arc<dyn TableProvider>,
-        source: Arc<dyn RefreshSource>,
-        shutdown_token: CancellationToken,
-        accelerated_schema: SchemaRef,
-    ) -> Self {
-        let policy = dataset.on_schema_change;
-        let federated_schema = table_provider.schema();
         let constraint_columns =
-            dataset_constraint_columns(&dataset, table_provider.constraints(), &federated_schema);
+            dataset_constraint_columns(dataset, table_provider.constraints(), &federated_schema);
         let ctx = EvolutionContext {
             constraint_columns: &constraint_columns,
         };
-        let dataset_name = dataset.name.to_string();
         let acceleration = dataset.acceleration.as_ref();
         let refresh_mode = source.resolve_refresh_mode(acceleration.and_then(|a| a.refresh_mode));
-        let engine = acceleration.map(|a| a.engine);
-
-        match schema_evolution::classify(&accelerated_schema, &federated_schema, &ctx) {
-            SchemaEvolution::Identical => Self::new_unchecked(table_provider),
-            SchemaEvolution::Widening(plan) => {
-                let kind = widening_plan_kind(&plan);
-                let change = plan.describe();
-                if !evolution_allowed(policy, &plan) {
-                    if policy == OnSchemaChange::Fail {
-                        return Self::deferred_schema_change_failure(
-                            dataset,
-                            source,
-                            accelerated_schema,
-                            shutdown_token,
-                            kind,
-                            &change,
-                        );
+        let difference =
+            match schema_evolution::classify(&accelerated_schema, &federated_schema, &ctx) {
+                SchemaEvolution::Identical => return unchanged,
+                SchemaEvolution::Widening(plan) => {
+                    let change = plan.describe();
+                    let refusal = if !evolution_allowed(policy, &plan) {
+                        WideningRefusal::Policy
+                    } else if refresh_mode == RefreshMode::Caching {
+                        WideningRefusal::CachingMode
+                    } else if !acceleration
+                        .is_some_and(|a| engine_supports_in_place_evolution(a.engine))
+                    {
+                        WideningRefusal::Engine
+                    } else {
+                        return Registration::Immediate {
+                            evolves: Some(change),
+                        };
+                    };
+                    Difference::Widening {
+                        kind: widening_plan_kind(&plan),
+                        change,
+                        refusal,
                     }
-                    SCHEMA_EVOLUTION_DETECTED
-                        .add(1, &schema_evolution_labels(&dataset_name, kind, "startup"));
-                    SCHEMA_EVOLUTION_FAILED.add(
-                        1,
-                        &schema_evolution_labels(&dataset_name, kind, "blocked_by_policy"),
-                    );
-                    tracing::warn!(
-                        dataset = %dataset.name,
-                        "Schema change detected ({change}), but `on_schema_change: {policy}` only evolves added columns. Serving the existing acceleration and retrying the source; revert the change or set `on_schema_change: sync_all_columns` to evolve it",
-                    );
-                    return Self::Deferred(Self::new_deferred_with_schema(
-                        Arc::clone(&dataset),
-                        source,
-                        accelerated_schema,
-                        shutdown_token,
-                    ));
                 }
-                if refresh_mode == RefreshMode::Caching {
-                    SCHEMA_EVOLUTION_DETECTED
-                        .add(1, &schema_evolution_labels(&dataset_name, kind, "startup"));
-                    SCHEMA_EVOLUTION_FAILED.add(
-                        1,
-                        &schema_evolution_labels(&dataset_name, kind, "caching_mode"),
-                    );
-                    tracing::warn!(
-                        dataset = %dataset.name,
-                        "Schema change detected ({change}), but `refresh_mode: caching` does not support in-place schema evolution. Serving the existing acceleration; delete the acceleration data to adopt the new schema",
-                    );
-                    return Self::Deferred(Self::new_deferred_with_schema(
-                        Arc::clone(&dataset),
-                        source,
-                        accelerated_schema,
-                        shutdown_token,
-                    ));
-                }
-                if !engine.is_some_and(engine_supports_in_place_evolution) {
-                    SCHEMA_EVOLUTION_DETECTED
-                        .add(1, &schema_evolution_labels(&dataset_name, kind, "startup"));
-                    SCHEMA_EVOLUTION_FAILED.add(
-                        1,
-                        &schema_evolution_labels(&dataset_name, kind, "engine_unsupported"),
-                    );
-                    tracing::warn!(
-                        dataset = %dataset.name,
-                        "Schema change detected ({change}), but the '{engine}' acceleration engine does not support in-place schema evolution. Serving the existing acceleration and retrying the source until its schema matches",
-                        engine = engine.map_or_default(|e| e.to_string()),
-                    );
-                    return Self::Deferred(Self::new_deferred_with_schema(
-                        Arc::clone(&dataset),
-                        source,
-                        accelerated_schema,
-                        shutdown_token,
-                    ));
-                }
-                // Detection + applied metrics for this path are emitted by
-                // `handle_schema_difference`, which re-classifies with the same
-                // classifier and applies the engine evolution at registration.
-                tracing::info!(
-                    dataset = %dataset.name,
-                    "Widening schema change detected ({change}); registering with the new source schema for in-place evolution",
+                SchemaEvolution::Incompatible { reason } => Difference::Incompatible { reason },
+            };
+        Registration::Deferred {
+            accelerated_schema,
+            difference,
+        }
+    }
+
+    /// Defers on the checkpoint's schema and reports `difference` (metrics and a loud
+    /// warn). `fail` additionally records the actionable message for the dataset's error
+    /// status while keeping the deferred retry so a source revert self-heals.
+    fn defer(
+        dataset: Arc<DatasetSpec>,
+        source: Arc<dyn RefreshSource>,
+        accelerated_schema: SchemaRef,
+        shutdown_token: CancellationToken,
+        difference: Difference,
+    ) -> Self {
+        let policy = dataset.on_schema_change;
+        let dataset_name = dataset.name.to_string();
+        let report = |kind, outcome| {
+            SCHEMA_EVOLUTION_DETECTED
+                .add(1, &schema_evolution_labels(&dataset_name, kind, "startup"));
+            SCHEMA_EVOLUTION_FAILED.add(1, &schema_evolution_labels(&dataset_name, kind, outcome));
+        };
+        match difference {
+            Difference::Blocked => {}
+            Difference::Widening {
+                kind,
+                change,
+                refusal: WideningRefusal::Policy,
+            } if policy == OnSchemaChange::Fail => {
+                return Self::deferred_schema_change_failure(
+                    dataset,
+                    source,
+                    accelerated_schema,
+                    shutdown_token,
+                    kind,
+                    &change,
                 );
-                Self::new_unchecked(table_provider)
             }
-            SchemaEvolution::Incompatible { reason } => {
-                if policy == OnSchemaChange::Fail {
-                    return Self::deferred_schema_change_failure(
-                        dataset,
-                        source,
-                        accelerated_schema,
-                        shutdown_token,
-                        "incompatible",
-                        &reason,
-                    );
-                }
-                SCHEMA_EVOLUTION_DETECTED.add(
-                    1,
-                    &schema_evolution_labels(&dataset_name, "incompatible", "startup"),
+            Difference::Incompatible { reason } if policy == OnSchemaChange::Fail => {
+                return Self::deferred_schema_change_failure(
+                    dataset,
+                    source,
+                    accelerated_schema,
+                    shutdown_token,
+                    "incompatible",
+                    &reason,
                 );
-                SCHEMA_EVOLUTION_FAILED.add(
-                    1,
-                    &schema_evolution_labels(&dataset_name, "incompatible", "incompatible"),
+            }
+            Difference::Widening {
+                kind,
+                change,
+                refusal: WideningRefusal::Policy,
+            } => {
+                report(kind, "blocked_by_policy");
+                tracing::warn!(
+                    dataset = %dataset.name,
+                    "Schema change detected ({change}), but `on_schema_change: {policy}` only evolves added columns. Serving the existing acceleration and retrying the source; revert the change or set `on_schema_change: sync_all_columns` to evolve it",
                 );
+            }
+            Difference::Widening {
+                kind,
+                change,
+                refusal: WideningRefusal::CachingMode,
+            } => {
+                report(kind, "caching_mode");
+                tracing::warn!(
+                    dataset = %dataset.name,
+                    "Schema change detected ({change}), but `refresh_mode: caching` does not support in-place schema evolution. Serving the existing acceleration; delete the acceleration data to adopt the new schema",
+                );
+            }
+            Difference::Widening {
+                kind,
+                change,
+                refusal: WideningRefusal::Engine,
+            } => {
+                report(kind, "engine_unsupported");
+                tracing::warn!(
+                    dataset = %dataset.name,
+                    "Schema change detected ({change}), but the '{engine}' acceleration engine does not support in-place schema evolution. Serving the existing acceleration and retrying the source until its schema matches",
+                    engine = dataset
+                        .acceleration
+                        .as_ref()
+                        .map_or_default(|a| a.engine.to_string()),
+                );
+            }
+            Difference::Incompatible { reason } => {
+                report("incompatible", "incompatible");
                 tracing::warn!(
                     dataset = %dataset.name,
                     "Schema change detected that cannot be evolved under `on_schema_change: {policy}`: {reason}. Serving the existing acceleration and retrying the source; revert the source schema change to recover",
                 );
-                Self::Deferred(Self::new_deferred_with_schema(
-                    Arc::clone(&dataset),
-                    source,
-                    accelerated_schema,
-                    shutdown_token,
-                ))
             }
         }
+        Self::Deferred(Self::new_deferred_with_schema(
+            dataset,
+            source,
+            accelerated_schema,
+            shutdown_token,
+        ))
     }
 
     /// `on_schema_change: fail`: defer with the checkpoint schema (so a source
@@ -553,6 +661,22 @@ impl FederatedTable {
     #[must_use]
     pub fn holds_schema_change(&self) -> bool {
         matches!(self, Self::Deferred(deferred) if !deferred.awaits_source)
+    }
+
+    /// Why this table is deferred, for an error about something only its source provides.
+    #[must_use]
+    pub fn deferral_cause(&self) -> String {
+        let Self::Deferred(deferred) = self else {
+            return String::new();
+        };
+        if let Some(message) = &deferred.schema_change_failure {
+            return message.clone();
+        }
+        match &deferred.failed_attempts.borrow().last {
+            Some((_, cause)) => cause.clone(),
+            None if deferred.awaits_source => "the source could not be reached".to_string(),
+            None => "the source's schema differs from the acceleration's".to_string(),
+        }
     }
 
     /// The source's constraints. While the source is unreachable (a deferred
@@ -826,6 +950,7 @@ impl FederatedTable {
             // refresh may be due), so a provider that only sat in the channel would
             // leave fallbacks answering with the last failed attempt.
             let _ = task_table.set(Arc::clone(&table_provider));
+            runtime_datafusion::schema_provider::table_changed_in_place();
             if tx.send(table_provider).is_err() {
                 tracing::error!(
                     "Failed to send deferred table provider for dataset '{}': Channel closed.",
@@ -865,17 +990,119 @@ impl FederatedTableProvider for FederatedTable {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, OnceLock, atomic::AtomicBool};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use async_trait::async_trait;
+    use datafusion::common::TableReference;
     use datafusion::datasource::{TableProvider, empty::EmptyTable};
     use datafusion::prelude::SessionContext;
+    use runtime_acceleration::dataset_checkpoint::{
+        DatasetCheckpointer, Result as CheckpointResult,
+    };
+    use runtime_component::dataset::{DatasetSpec, acceleration::RefreshMode};
     use tokio::sync::{Mutex, Notify, oneshot, watch};
 
     use super::{DeferredTableProvider, FailedAttempts, FederatedTable};
+    use crate::refresh_source::{RefreshSource, RefreshSourceError};
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]))
+    }
+
+    /// What reading the schema an acceleration was built with gives.
+    #[derive(Debug, Clone)]
+    enum Recorded {
+        Schema(SchemaRef),
+        Missing,
+        Unreadable,
+    }
+
+    #[async_trait]
+    impl DatasetCheckpointer for Recorded {
+        async fn exists(&self) -> bool {
+            true
+        }
+
+        async fn checkpoint(&self, _: &SchemaRef, _: Option<&str>) -> CheckpointResult<()> {
+            Ok(())
+        }
+
+        async fn get_schema(&self) -> CheckpointResult<Option<SchemaRef>> {
+            match self {
+                Self::Schema(schema) => Ok(Some(Arc::clone(schema))),
+                Self::Missing => Ok(None),
+                Self::Unreadable => Err("the checkpoint cannot be read".into()),
+            }
+        }
+
+        async fn set_schema(&self, _: &SchemaRef) -> CheckpointResult<()> {
+            Ok(())
+        }
+
+        async fn record_schema(&self, _: &SchemaRef) -> CheckpointResult<()> {
+            Ok(())
+        }
+
+        async fn last_checkpoint_time(&self) -> CheckpointResult<Option<SystemTime>> {
+            Ok(None)
+        }
+
+        async fn get_refresh_sql(&self) -> CheckpointResult<Option<String>> {
+            Ok(None)
+        }
+
+        async fn delete(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    /// A source whose acceleration recorded its schema as given, or has no checkpoint.
+    #[derive(Debug)]
+    struct CheckpointedSource(Option<Recorded>);
+
+    #[async_trait]
+    impl RefreshSource for CheckpointedSource {
+        fn resolve_refresh_mode(&self, requested: Option<RefreshMode>) -> RefreshMode {
+            requested.unwrap_or(RefreshMode::Full)
+        }
+
+        async fn read_provider(&self) -> Result<Arc<dyn TableProvider>, RefreshSourceError> {
+            Err("not read by the test".into())
+        }
+
+        async fn checkpointer(&self) -> Option<Arc<dyn DatasetCheckpointer>> {
+            let recorded = self.0.clone()?;
+            Some(Arc::new(recorded))
+        }
+    }
+
+    /// A served table is replaced on the strength of this answer, so only a schema that was
+    /// read and is the same counts: not one that could not be read, which a first
+    /// registration takes for none.
+    #[tokio::test]
+    async fn only_a_recorded_schema_that_matches_registers_unchanged() {
+        let dataset = DatasetSpec::new("test:docs", TableReference::bare("docs"));
+        let provider: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(schema()));
+        let other = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("extra", DataType::Int64, true),
+        ]));
+        for (recorded, expected) in [
+            (Some(Recorded::Schema(schema())), true),
+            (Some(Recorded::Schema(other)), false),
+            (Some(Recorded::Missing), false),
+            (Some(Recorded::Unreadable), false),
+            (None, false),
+        ] {
+            let case = format!("{recorded:?}");
+            let source: Arc<dyn RefreshSource> = Arc::new(CheckpointedSource(recorded));
+            assert_eq!(
+                FederatedTable::registers_unchanged(&dataset, &provider, &source, false).await,
+                expected,
+                "{case}"
+            );
+        }
     }
 
     /// A deferred table whose resolution the test controls through the returned sender.

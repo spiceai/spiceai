@@ -525,6 +525,7 @@ impl VectorSearchTableFunc {
                 async {
                     let request_context = RequestContext::current(AsyncMarker::new().await);
                     telemetry::track_vector_search(&request_context.to_dimensions());
+                    Ok(())
                 }
                 .boxed()
             })),

@@ -513,7 +513,7 @@ mod tests {
         );
 
         let full_text =
-            crate::search::full_text::connector::FullTextConnector::new(Arc::clone(&inner));
+            crate::search::full_text::connector::FullTextConnector::new(Arc::clone(&inner), false);
         assert!(
             full_text.supports_durable_write_back_delivery(),
             "FullTextConnector must forward the source's delivery capability"

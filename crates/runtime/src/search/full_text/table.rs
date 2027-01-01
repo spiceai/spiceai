@@ -29,7 +29,8 @@ use crate::component::dataset::{
 use crate::dataconnector::DataConnector;
 use crate::make_spice_data_sub_directory;
 
-use search::generation::text_search::index::FullTextDatabaseIndex;
+use search::generation::text_search::Error as TextSearchError;
+use search::generation::text_search::index::{FullTextDatabaseIndex, IndexLifetime};
 
 /// Whether registering `dataset` on `connector` will attach a CDC change stream or an append
 /// stream to a full-text index built for it — i.e. whether that index must be constructed so that
@@ -57,6 +58,27 @@ pub(crate) fn dataset_attaches_stream(
     }
 }
 
+/// How long the full-text index of `dataset` keeps its documents; see
+/// [`DatasetSpec::keeps_full_text_per_instance`]. `object_native` is
+/// `runtime.params.cayenne_vnext`.
+pub(crate) fn dataset_index_lifetime(
+    connector: &Arc<dyn DataConnector>,
+    dataset: &DatasetSpec,
+    object_native: bool,
+) -> IndexLifetime {
+    let refresh_mode = connector.resolve_refresh_mode(
+        dataset
+            .acceleration
+            .as_ref()
+            .and_then(|acceleration| acceleration.refresh_mode),
+    );
+    if dataset.keeps_full_text_per_instance(refresh_mode, object_native) {
+        IndexLifetime::TableInstance
+    } else {
+        IndexLifetime::Durable
+    }
+}
+
 /// Builds (but does not register) a [`FullTextDatabaseIndex`] over `inner_table_provider`.
 ///
 /// `store_fields_override` replaces the store-fields set derived from the columns' vector
@@ -71,6 +93,7 @@ pub(crate) fn build_full_text_database_index(
     tbl: &TableReference,
     store_fields_override: Option<&[String]>,
     stream_attached: bool,
+    lifetime: IndexLifetime,
 ) -> Result<FullTextDatabaseIndex, Box<dyn std::error::Error + Send + Sync>> {
     let schema = inner_table_provider.schema();
     for c in columns {
@@ -99,12 +122,17 @@ pub(crate) fn build_full_text_database_index(
             Some(PathBuf::from_str(path.as_str()).boxed()?)
         } else {
             // Default case. Example `.spice/data/fts/catalog/schema/table/`.
-            Some(
-                make_spice_data_sub_directory(
-                    [vec!["fts".to_string()], tbl.to_vec()].concat().as_slice(),
-                )
-                .boxed()?,
-            )
+            let parts = [vec!["fts".to_string()], tbl.to_vec()].concat();
+            let created = make_spice_data_sub_directory(&parts).boxed();
+            Some(match lifetime {
+                IndexLifetime::TableInstance => {
+                    created.map_err(|source| TextSearchError::InstanceDirectoryError {
+                        source,
+                        path: parts.join("/"),
+                    })?
+                }
+                IndexLifetime::Durable => created?,
+            })
         }
     } else {
         None
@@ -141,13 +169,14 @@ pub(crate) fn build_full_text_database_index(
         derived_store_fields.as_slice()
     };
 
-    FullTextDatabaseIndex::try_new(
+    FullTextDatabaseIndex::try_new_with_lifetime(
         inner_table_provider,
         search_fields,
         Some(primary_key),
         directory,
         store_fields,
         stream_attached,
+        lifetime,
     )
     .boxed()
 }
@@ -184,6 +213,7 @@ pub(crate) fn add_full_text_search_to_table(
     columns: &[Column],
     tbl: &TableReference,
     stream_attached: bool,
+    lifetime: IndexLifetime,
 ) -> Result<Arc<SpiceTable>, Box<dyn std::error::Error + Send + Sync>> {
     let index = build_full_text_database_index(
         Arc::clone(inner_table_provider),
@@ -191,6 +221,7 @@ pub(crate) fn add_full_text_search_to_table(
         tbl,
         None,
         stream_attached,
+        lifetime,
     )?;
     Ok(register_index(
         inner_table_provider,
@@ -251,6 +282,7 @@ pub(crate) async fn add_compound_fts_to_table(
     fts_params: &runtime_search::store_params::elasticsearch::ElasticsearchFtsConfig,
     on_zero_results: &crate::component::dataset::acceleration::ZeroResultsAction,
     stream_attached: bool,
+    lifetime: IndexLifetime,
 ) -> Result<Arc<SpiceTable>, Box<dyn std::error::Error + Send + Sync>> {
     use crate::component::dataset::acceleration::ZeroResultsAction;
     use search::index::SearchIndex;
@@ -283,6 +315,7 @@ pub(crate) async fn add_compound_fts_to_table(
         tbl,
         Some(&[] as &[String]),
         stream_attached,
+        lifetime,
     ) {
         Ok(index) => index,
         Err(source) => {
@@ -308,6 +341,9 @@ pub(crate) async fn add_compound_fts_to_table(
         Arc::clone(&es_index) as Arc<dyn SearchIndex>,
         read_mode,
     ) {
+        Ok(compound) if lifetime == IndexLifetime::TableInstance => {
+            compound.with_separate_rebuilds()
+        }
         Ok(compound) => compound,
         Err(source) => {
             tracing::warn!(
@@ -490,6 +526,45 @@ pub(crate) async fn build_elasticsearch_text_index(
     }))
 }
 
+#[cfg(test)]
+mod index_directory_tests {
+    use super::*;
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::catalog::MemTable;
+    use spicepod::semantic::FullTextSearchConfig;
+
+    /// A view waits for the default directory of its index as it does for a configured one.
+    #[tokio::test]
+    async fn a_default_index_directory_that_cannot_be_created_can_be_later() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+        ]));
+        let table: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema, vec![vec![]]).expect("mem table should be created"));
+        let columns = [
+            Column::new("body").with_full_text_search(FullTextSearchConfig {
+                index_store: Some(IndexStore::File),
+                ..FullTextSearchConfig::enabled().with_row_id("id")
+            }),
+        ];
+        let error = build_full_text_database_index(
+            table,
+            &columns,
+            // No file system takes a NUL in a name.
+            &TableReference::bare("docs\0"),
+            None,
+            false,
+            IndexLifetime::TableInstance,
+        )
+        .expect_err("the directory cannot be created");
+        assert!(
+            crate::view::can_be_prepared_later(error.as_ref()),
+            "{error}"
+        );
+    }
+}
+
 #[cfg(all(test, feature = "elasticsearch"))]
 mod tests {
     use super::*;
@@ -573,6 +648,7 @@ mod tests {
             &table_ref,
             Some(&[] as &[String]),
             false,
+            IndexLifetime::Durable,
         )
         .expect("warm index builds");
 

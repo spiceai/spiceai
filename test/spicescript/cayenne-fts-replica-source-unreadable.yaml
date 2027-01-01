@@ -1,0 +1,67 @@
+name: cayenne-fts-replica-source-unreadable
+duration: 14s
+description: >
+  A replica started while the source table is missing serves the rows the other
+  instance wrote. It refuses to search the full-text index it could not build,
+  and builds it once the table can be read, without a restart.
+sources:
+  src: { kind: postgres, shared: true }
+  state: { kind: files, shared: true }
+variants: { a: {}, b: {} }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-fts-replica-source-unreadable
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+    caching: { search_results: { enabled: true, item_ttl: 10m } }
+  datasets:
+    - from: postgres:public.logs
+      name: logs
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 1s, primary_key: id }
+      columns: &columns
+        - { name: body, full_text_search: { enabled: true, row_id: [id] } }
+        - { name: title, full_text_search: { enabled: true, row_id: [id] } }
+    - from: postgres:public.other
+      name: other
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      columns: *columns
+defaults: { run-variants: side-by-side, compare-variants: false, expect: { oracle: src } }
+steps:
+  - source-exec: { src: "CREATE TABLE logs (id bigint PRIMARY KEY, ts timestamptz NOT NULL, title text, body text); INSERT INTO logs SELECT g, timestamptz '2026-12-01 00:00:00+00' + g * interval '1 second', 't ' || g, 'apple ' || g FROM generate_series(1, 5) g; CREATE TABLE other AS SELECT id, title, body FROM logs WHERE id <= 2; ALTER TABLE other ADD PRIMARY KEY (id);" }
+    only: a
+  - start: {}
+    only: a
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    oracle-sql: SELECT id FROM logs ORDER BY id
+    only: a
+    eventually: 60s
+  - source-exec: { src: ALTER TABLE logs RENAME TO logs_away }
+    only: a
+  - start: { ready: false }
+    only: b
+  - query: SELECT count(*) AS n FROM logs
+    expect: { rows: [['5']] }
+    only: b
+    eventually: 60s
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    expect-error: 'its full-text index is built once its source can be read'
+    only: b
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "apple", "limit": 50}' }
+    expect: { status: 200, body-contains: 'spice.public.other' }
+    only: b
+    eventually: 30s
+  - source-exec: { src: ALTER TABLE logs_away RENAME TO logs }
+    only: a
+  - query: SELECT id FROM text_search(logs, 'apple', body, 10000) ORDER BY id
+    oracle-sql: SELECT id FROM logs ORDER BY id
+    only: b
+    eventually: 90s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"text": "apple", "limit": 50}' }
+    expect: { status: 200, body-contains: 'spice.public.logs' }
+    only: b

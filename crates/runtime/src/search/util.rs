@@ -17,7 +17,7 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use crate::accelerated::AcceleratedTable;
+use crate::accelerated::{AcceleratedTable, ScanReadiness};
 use datafusion::datasource::TableProvider;
 use datafusion::error::DataFusionError;
 use runtime_search::table_provider_explorer::TableProviderExplorer;
@@ -69,6 +69,26 @@ impl TableProviderExplorer for RuntimeTableProviderExplorer {
     fn not_ready_error(&self, tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
         spice_table::find_layer::<AcceleratedTable>(tbl.as_ref(), spice_table::LayerWalk::Read)?
             .not_ready_error()
+    }
+
+    fn full_text_unavailable_error(&self, tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
+        spice_table::find_layer::<AcceleratedTable>(tbl.as_ref(), spice_table::LayerWalk::Read)?
+            .full_text_unavailable_error()
+    }
+
+    fn text_match_unavailable_error(
+        &self,
+        tbl: &Arc<dyn TableProvider>,
+    ) -> Option<DataFusionError> {
+        let table = spice_table::find_layer::<AcceleratedTable>(
+            tbl.as_ref(),
+            spice_table::LayerWalk::Read,
+        )?;
+        if table.scan_readiness() == ScanReadiness::ReadyStateFallback {
+            table.full_text_unavailable_error()
+        } else {
+            None
+        }
     }
 
     fn search_not_ready_error(&self, tbl: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
@@ -307,5 +327,328 @@ mod tests {
             ),
             "CDC detection must stop at the index layer it is looking for"
         );
+    }
+
+    /// Finds everything searchable, except that check number `fails_at` of `late` fails.
+    #[derive(Debug, Clone)]
+    struct UnavailableOnce {
+        late: Arc<dyn TableProvider>,
+        checks: Arc<std::sync::atomic::AtomicUsize>,
+        fails_at: usize,
+    }
+
+    impl TableProviderExplorer for UnavailableOnce {
+        fn find_concrete<'a, T: TableProvider + 'static>(
+            &self,
+            tbl: &'a Arc<dyn TableProvider>,
+        ) -> Option<&'a T> {
+            RuntimeTableProviderExplorer.find_concrete(tbl)
+        }
+
+        fn find_index<'a, T: Index + 'static>(
+            &self,
+            tbl: &'a Arc<dyn TableProvider>,
+        ) -> Option<(Vec<&'a T>, Arc<dyn TableProvider>)> {
+            RuntimeTableProviderExplorer.find_index(tbl)
+        }
+
+        fn not_ready_error(&self, _: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
+            None
+        }
+
+        fn search_not_ready_error(&self, _: &Arc<dyn TableProvider>) -> Option<DataFusionError> {
+            None
+        }
+
+        fn full_text_unavailable_error(
+            &self,
+            tbl: &Arc<dyn TableProvider>,
+        ) -> Option<DataFusionError> {
+            if !Arc::ptr_eq(tbl, &self.late) {
+                return None;
+            }
+            let check = self
+                .checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (check == self.fails_at)
+                .then(|| DataFusionError::Execution("index not filled".to_string()))
+        }
+
+        fn text_match_unavailable_error(
+            &self,
+            _: &Arc<dyn TableProvider>,
+        ) -> Option<DataFusionError> {
+            None
+        }
+    }
+
+    /// A table of one document, with a full-text index that holds it.
+    async fn searchable() -> Arc<dyn TableProvider> {
+        let batch = arrow::array::record_batch!(("id", Int64, [1]), ("body", Utf8, ["apple"]))
+            .expect("valid batch");
+        let base: Arc<dyn TableProvider> = Arc::new(
+            MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).expect("valid table"),
+        );
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::clone(&base),
+            vec!["body".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &[],
+            false,
+        )
+        .expect("valid index");
+        index.compute_index(vec![batch]).await.expect("indexed");
+        SpiceTable::over(
+            Arc::new(IndexLayer::with_indexes(vec![Arc::new(index)])),
+            base,
+        ) as Arc<dyn TableProvider>
+    }
+
+    fn searching(
+        df: &Arc<crate::datafusion::DataFusion>,
+        late: &Arc<dyn TableProvider>,
+        fails_at: usize,
+    ) -> runtime_search::search_engine::SearchEngine<UnavailableOnce> {
+        runtime_search::search_engine::SearchEngine::new(
+            Arc::clone(df) as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
+            std::collections::HashMap::new().into(),
+            UnavailableOnce {
+                late: Arc::clone(late),
+                checks: Arc::default(),
+                fails_at,
+            },
+        )
+    }
+
+    /// An index that awaits its source is not attached, so the dataset looks as if it had
+    /// none. The search says why it cannot run, with or without a search cache.
+    #[tokio::test]
+    async fn a_search_without_a_cache_says_that_the_index_is_unavailable() {
+        use runtime_request_context::{CacheControl, CacheKeyType, Protocol, RequestContext};
+        use runtime_search::{error::Error, request::SearchRequest};
+
+        let runtime = crate::Runtime::builder().build().await;
+        let df = runtime.datafusion();
+        let batch = arrow::array::record_batch!(("id", Int64, [1])).expect("valid batch");
+        let late: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).expect("valid table"));
+        df.ctx
+            .register_table("late", Arc::clone(&late))
+            .expect("registers");
+        let request = SearchRequest::new(
+            "apple".to_string(),
+            Some(vec!["late".to_string()]),
+            10,
+            None,
+            vec![],
+            vec![],
+        );
+        let search = |cached: bool, control: CacheControl| {
+            let engine = searching(&df, &late, 0);
+            let cache = cached.then(|| df.search_cache_provider().expect("the search cache is on"));
+            let context = Arc::new(
+                RequestContext::builder(Protocol::Internal)
+                    .with_cache_control(control)
+                    .build(),
+            );
+            let request = &request;
+            async move {
+                Arc::clone(&context)
+                    .scope(engine.search_with_cache(request, cache, Arc::clone(&context)))
+                    .await
+                    .expect_err("the search is refused")
+            }
+        };
+        let plain = CacheControl::Cache(CacheKeyType::Default);
+        let error = search(false, plain).await;
+        assert!(matches!(error, Error::DataFusionError { .. }), "{error}");
+        let refused = search(true, CacheControl::OnlyIfCached(CacheKeyType::Default)).await;
+        assert!(matches!(refused, Error::NotCached {}), "{refused}");
+    }
+
+    /// The answer to a search of every dataset is not reused once another can be searched.
+    #[tokio::test]
+    async fn a_cached_answer_is_not_reused_once_another_dataset_is_searchable() {
+        use futures::TryStreamExt;
+        use runtime_request_context::{Protocol, RequestContext};
+        use runtime_search::request::SearchRequest;
+
+        let runtime = crate::Runtime::builder().build().await;
+        let df = runtime.datafusion();
+        df.ctx
+            .register_table("early", searchable().await)
+            .expect("registers");
+        let late = searchable().await;
+        let engine = searching(&df, &late, usize::MAX);
+        let context = Arc::new(RequestContext::builder(Protocol::Internal).build());
+        let request = SearchRequest::new("apple".to_string(), None, 10, None, vec![], vec![]);
+        let search = || async {
+            let (results, status) = Arc::clone(&context)
+                .scope(engine.search_with_cache(
+                    &request,
+                    Some(df.search_cache_provider().expect("the search cache is on")),
+                    Arc::clone(&context),
+                ))
+                .await
+                .expect("the search runs");
+            let mut names = Vec::new();
+            for (name, result) in results {
+                let _: Vec<_> = result.data.try_collect().await.expect("rows");
+                names.push(name.table().to_string());
+            }
+            names.sort();
+            // The answer is cached after its last row is read.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            (names, status == cache::result::CacheStatus::CacheHit)
+        };
+        let early = vec!["early".to_string()];
+        assert_eq!(search().await, (early.clone(), false));
+        assert_eq!(search().await, (early, true), "premise: it is cached");
+        df.ctx
+            .register_table("late", Arc::clone(&late))
+            .expect("registers");
+        let both = vec!["early".to_string(), "late".to_string()];
+        assert_eq!(search().await, (both.clone(), false));
+        assert_eq!(search().await, (both, true));
+        df.ctx.deregister_table("late").expect("deregisters");
+        assert_eq!(search().await, (vec!["early".to_string()], false));
+    }
+
+    /// A view and a cached plan keep the plan of a search for later queries.
+    #[tokio::test]
+    #[expect(deprecated)] // `TableFunctionImpl::call`, as the planner calls it
+    async fn a_planned_search_is_refused_while_its_index_misses_rows() {
+        use datafusion::{catalog::TableFunctionImpl, logical_expr::col, prelude::lit};
+        use runtime_search::full_text_udtf::TextSearchTableFunc;
+
+        let runtime = crate::Runtime::builder().build().await;
+        let df = runtime.datafusion();
+        let docs = searchable().await;
+        df.ctx
+            .register_table("docs", Arc::clone(&docs))
+            .expect("registers");
+        let engine: Arc<dyn runtime_query_engine::query_engine::QueryEngine> = Arc::clone(&df) as _;
+        let search = TextSearchTableFunc::new(
+            Arc::downgrade(&engine),
+            // The first check is the planner's.
+            UnavailableOnce {
+                late: docs,
+                checks: Arc::default(),
+                fails_at: 1,
+            },
+        )
+        .call(&[col("docs"), lit("apple")])
+        .expect("the index is complete when the search is planned");
+
+        let rows = || async { df.ctx.read_table(Arc::clone(&search))?.count().await };
+        let error = rows().await.expect_err("the index misses rows now");
+        assert!(error.to_string().contains("index not filled"), "{error}");
+        assert_eq!(rows().await.expect("it was filled again"), 1);
+    }
+
+    /// An answer that leaves a dataset out is never cached, so `only-if-cached` refuses it
+    /// instead of running the search.
+    #[tokio::test]
+    async fn only_if_cached_refuses_a_search_that_leaves_a_dataset_out() {
+        use runtime_request_context::{CacheControl, CacheKeyType, Protocol, RequestContext};
+        use runtime_search::{error::Error, request::SearchRequest, search_engine::SearchEngine};
+
+        let runtime = crate::Runtime::builder().build().await;
+        let df = runtime.datafusion();
+        let late = searchable().await;
+        for (name, table) in [("early", searchable().await), ("late", Arc::clone(&late))] {
+            df.ctx.register_table(name, table).expect("registers");
+        }
+        let engine = SearchEngine::new(
+            Arc::clone(&df) as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
+            std::collections::HashMap::new().into(),
+            UnavailableOnce {
+                late,
+                checks: Arc::default(),
+                fails_at: 0,
+            },
+        );
+        let context = Arc::new(
+            RequestContext::builder(Protocol::Internal)
+                .with_cache_control(CacheControl::OnlyIfCached(CacheKeyType::Default))
+                .build(),
+        );
+        let request = SearchRequest::new("apple".to_string(), None, 10, None, vec![], vec![]);
+        let outcome = Arc::clone(&context)
+            .scope(engine.search_with_cache(
+                &request,
+                Some(df.search_cache_provider().expect("the search cache is on")),
+                Arc::clone(&context),
+            ))
+            .await;
+        assert!(matches!(outcome, Err(Error::NotCached {})));
+    }
+
+    /// A search of every dataset checks each one more than once. Whichever check finds one
+    /// unavailable, the answer without it must not be served to a later search.
+    #[tokio::test]
+    async fn an_answer_that_left_a_dataset_out_is_not_cached() {
+        use futures::TryStreamExt;
+        use runtime_request_context::{Protocol, RequestContext};
+        use runtime_search::{request::SearchRequest, search_engine::SearchEngine};
+
+        for fails_at in [2, 1, 0] {
+            let runtime = crate::Runtime::builder().build().await;
+            let df = runtime.datafusion();
+            let late = searchable().await;
+            for (name, table) in [("early", searchable().await), ("late", Arc::clone(&late))] {
+                df.ctx.register_table(name, table).expect("registers");
+            }
+            let engine = SearchEngine::new(
+                Arc::clone(&df) as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
+                std::collections::HashMap::new().into(),
+                UnavailableOnce {
+                    late,
+                    checks: Arc::default(),
+                    fails_at,
+                },
+            );
+            let context = Arc::new(RequestContext::builder(Protocol::Internal).build());
+            let request = SearchRequest::new("apple".to_string(), None, 10, None, vec![], vec![]);
+            let search = || async {
+                let (results, status) = Arc::clone(&context)
+                    .scope(engine.search_with_cache(
+                        &request,
+                        Some(df.search_cache_provider().expect("the search cache is on")),
+                        Arc::clone(&context),
+                    ))
+                    .await
+                    .expect("the search runs");
+                let mut names = Vec::new();
+                for (name, result) in results {
+                    let rows: Vec<_> = result.data.try_collect().await.expect("rows");
+                    assert_eq!(
+                        rows.iter()
+                            .map(arrow::array::RecordBatch::num_rows)
+                            .sum::<usize>(),
+                        1,
+                        "{name}"
+                    );
+                    names.push(name.table().to_string());
+                }
+                names.sort();
+                // The answer is cached after its last row is read.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                (names, status == cache::result::CacheStatus::CacheHit)
+            };
+            let both = vec!["early".to_string(), "late".to_string()];
+            let first = search().await;
+            assert!(!first.1, "fails_at={fails_at}");
+            // Only the last check decides what the answer holds.
+            let answered = if fails_at == 2 { &both[..1] } else { &both[..] };
+            assert_eq!(first.0, answered, "fails_at={fails_at}");
+            assert_eq!(search().await, (both.clone(), false), "fails_at={fails_at}");
+            assert_eq!(
+                search().await,
+                (both, true),
+                "premise: a full answer is cached, fails_at={fails_at}"
+            );
+        }
     }
 }

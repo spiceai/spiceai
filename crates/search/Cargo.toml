@@ -41,13 +41,14 @@ tantivy_datafusion_filter = { path = "../tantivy_datafusion_filter", optional = 
 tokio.workspace = true
 tracing.workspace = true
 util = { path = "../util", features = ["datafusion"] }
+uuid = { workspace = true, features = ["v4"], optional = true }
 
 [features]
 default = ["text_search", "s3_vectors"]
 elasticsearch = ["data_components/elasticsearch", "dep:elasticsearch", "llms"]
 llms = ["dep:llms", "dep:runtime-datafusion-udfs"]
 s3_vectors = ["data_components/s3_vectors", "dep:s3_vectors", "llms"]
-text_search = ["dep:cayenne-text-search", "dep:tantivy", "dep:tantivy_datafusion_filter"]
+text_search = ["dep:cayenne-text-search", "dep:tantivy", "dep:tantivy_datafusion_filter", "dep:uuid"]
 
 [dev-dependencies]
 runtime-datafusion-index = { path = "../runtime-datafusion-index" }

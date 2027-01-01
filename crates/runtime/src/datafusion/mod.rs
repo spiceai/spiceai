@@ -1576,6 +1576,28 @@ fn construction_error(error: DataFusionError, dataset_name: String) -> Error {
     }
 }
 
+/// How a dataset registers over the acceleration it already has.
+enum SchemaDecision {
+    /// As it is: with this schema, or with the refresh schema when there is none.
+    Register(Option<SchemaRef>),
+    /// After its `on_schema_change` policy was applied to the difference.
+    Change(Box<SchemaChange>),
+}
+
+struct SchemaChange {
+    checkpoint: Arc<dyn DatasetCheckpointer>,
+    existing_schema: SchemaRef,
+    /// The part of `existing_schema` the refresh schema covers.
+    comparison_schema: SchemaRef,
+    /// The classified change; `None` under `on_schema_change: block`.
+    evolution: Option<SchemaEvolution>,
+    /// The difference that a recreate would resolve.
+    difference: Option<String>,
+    shared_copy: bool,
+    allow_recreate: bool,
+    is_file_update: bool,
+}
+
 struct AccelerationSetup {
     source_table_provider: Arc<FederatedTable>,
     source_schema: SchemaRef,
@@ -1765,6 +1787,9 @@ pub(crate) enum ViewRefreshSchedule {
 #[derive(Clone)]
 pub(crate) enum WriterRoleChange {
     Dataset(TableReference),
+    /// The source of a dataset registered without it can be read again
+    /// ([`request_reload_on_recovery`]).
+    SourceRecovered(TableReference, TableInstance),
     View(TableReference, Arc<OnceLock<TableInstance>>),
 }
 
@@ -5341,6 +5366,27 @@ impl DataFusion {
         })
     }
 
+    /// Whether `dataset` would register over its acceleration with nothing evolved,
+    /// recreated or refused if `source` returned `federated`. Changes nothing.
+    pub(crate) async fn registers_unchanged(
+        &self,
+        dataset: &Dataset,
+        source: &Arc<dyn DataConnector>,
+        federated: FederatedTable,
+    ) -> Result<bool> {
+        let setup = self.acceleration_setup(dataset, source, federated).await?;
+        let decision = self
+            .schema_decision(
+                dataset,
+                &setup.acceleration_settings,
+                &setup.refresh_schema,
+                setup.refresh_mode,
+                &setup.constraint_columns,
+            )
+            .await?;
+        Ok(matches!(decision, SchemaDecision::Register(_)))
+    }
+
     #[expect(clippy::too_many_arguments)]
     async fn build_accelerated_table(
         &self,
@@ -6060,6 +6106,7 @@ impl DataFusion {
             accelerated_table_builder.metrics(metrics.clone());
         }
 
+        let federated = Arc::clone(&source_table_provider);
         let writer_change = WriterRoleChange::Dataset(dataset.name.clone());
         let (writer_role, replica) = self
             .configure_shared_acceleration(
@@ -6250,6 +6297,20 @@ impl DataFusion {
         accelerated_table_builder.change_sink_engine(change_sink_engine);
         accelerated_table_builder.cache_memory_pool(Arc::clone(self.ctx.task_ctx().memory_pool()));
 
+        accelerated_table_builder.replaces_served_table(self.table_exists(&dataset.name));
+        let per_instance =
+            has_per_instance_full_text(dataset, refresh_mode, dataset.runtime().cayenne_vnext());
+        if per_instance {
+            accelerated_table_builder.full_text_per_instance();
+        }
+        let awaits_source = per_instance
+            && !replica
+            && !accelerated_table_builder.loaded_by_executors()
+            && matches!(&*federated, FederatedTable::Deferred(_));
+        if awaits_source {
+            accelerated_table_builder.full_text_awaits_source();
+        }
+
         source
             .on_accelerator_setup(dataset, &mut accelerated_table_builder)
             .await
@@ -6260,6 +6321,14 @@ impl DataFusion {
                 dataset_name: dataset.name.to_string(),
             },
         )?;
+        if awaits_source {
+            accelerated_table.attach_task(self.io_runtime.spawn(request_reload_on_recovery(
+                Arc::new(dataset.clone()),
+                Arc::clone(&source),
+                installed.clone(),
+                self.writer_role_changes.clone(),
+            )));
+        }
         if let Some(role) = writer_role {
             let watch = watch_writer_role(
                 role,
@@ -6369,17 +6438,17 @@ impl DataFusion {
     // Schema-evolution comparisons restrict the (canonical, possibly fuller) checkpoint
     // schema to the materialized refresh-schema columns via `restrict_schema_to` so that
     // non-materialized `refresh_sql` columns are not mis-classified as removed.
-    async fn handle_schema_difference(
+    async fn schema_decision(
         &self,
         dataset: &Dataset,
         acceleration_settings: &Acceleration,
         refresh_schema: &Arc<Schema>,
         refresh_mode: RefreshMode,
         constraint_columns: &[String],
-    ) -> Result<Option<SchemaRef>, Error> {
+    ) -> Result<SchemaDecision, Error> {
         // An instance that holds no acceleration has no stored schema to reconcile.
         if self.holds_no_acceleration() {
-            return Ok(None);
+            return Ok(SchemaDecision::Register(None));
         }
         let policy = dataset.on_schema_change;
         let is_file_update =
@@ -6397,7 +6466,7 @@ impl DataFusion {
         // `block` consults no classifier and reads the checkpoint only on the
         // file_update path — today's code paths verbatim.
         if policy == OnSchemaChange::Block && !is_file_update {
-            return Ok(None);
+            return Ok(SchemaDecision::Register(None));
         }
 
         let Ok(cp) = dataset_checkpointer(
@@ -6408,15 +6477,15 @@ impl DataFusion {
         )
         .await
         else {
-            return Ok(None);
+            return Ok(SchemaDecision::Register(None));
         };
         // A schema recorded for an acceleration no refresh loaded (a `sink`) is not a load
         // to reconcile with: the source's schema is the one the refresh loads.
         if !cp.exists().await {
-            return Ok(None);
+            return Ok(SchemaDecision::Register(None));
         }
         let Some(existing_schema) = cp.get_schema().await.ok().flatten() else {
-            return Ok(None);
+            return Ok(SchemaDecision::Register(None));
         };
 
         // For `refresh_sql` datasets the canonical checkpoint schema carries
@@ -6468,8 +6537,90 @@ impl DataFusion {
                 dataset = %dataset.name,
                 "Registering with the schema the copy's writer stored; this instance does not write the copy",
             );
-            return Ok(Some(Arc::clone(&comparison_schema)));
+            return Ok(SchemaDecision::Register(Some(comparison_schema)));
         }
+
+        let evolution = if policy == OnSchemaChange::Block {
+            None
+        } else {
+            let ctx = EvolutionContext { constraint_columns };
+            match arrow_tools::schema_evolution::classify(&comparison_schema, refresh_schema, &ctx)
+            {
+                SchemaEvolution::Identical => {
+                    // Name-sets match: register with the checkpoint field order (not
+                    // source order) so positional engine paths stay aligned with the
+                    // stored table across restarts. Field definitions (including any
+                    // dictionary types) are kept from the refresh schema.
+                    return Ok(SchemaDecision::Register(reorder_to_checkpoint_order(
+                        &existing_schema,
+                        refresh_schema,
+                    )));
+                }
+                evolution => Some(evolution),
+            }
+        };
+
+        // A changed type parameter (a vector's length, a decimal's scale) counts only when a
+        // full refresh reloads every row. The other modes can hold rows the source no longer
+        // has, or resume a change stream from a saved position the drop does not clear, so a
+        // rebuild would lose rows the table can still serve.
+        let difference = if refresh_mode == RefreshMode::Full {
+            arrow_tools::schema::stored_schema_difference(
+                &comparison_schema,
+                refresh_schema,
+                accelerator.type_rewrite_rules(),
+            )
+        } else {
+            arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
+        };
+        if evolution.is_none() && !(allow_recreate && difference.is_some()) {
+            return Ok(SchemaDecision::Register(None));
+        }
+        Ok(SchemaDecision::Change(Box::new(SchemaChange {
+            checkpoint: cp,
+            existing_schema,
+            comparison_schema,
+            evolution,
+            difference,
+            shared_copy,
+            allow_recreate,
+            is_file_update,
+        })))
+    }
+
+    /// Carries out what [`Self::schema_decision`] decided, returning the schema to register
+    /// with when it is not the refresh schema.
+    async fn handle_schema_difference(
+        &self,
+        dataset: &Dataset,
+        acceleration_settings: &Acceleration,
+        refresh_schema: &Arc<Schema>,
+        refresh_mode: RefreshMode,
+        constraint_columns: &[String],
+    ) -> Result<Option<SchemaRef>, Error> {
+        let policy = dataset.on_schema_change;
+        let SchemaChange {
+            checkpoint: cp,
+            existing_schema,
+            comparison_schema,
+            evolution,
+            difference,
+            shared_copy,
+            allow_recreate,
+            is_file_update,
+        } = match self
+            .schema_decision(
+                dataset,
+                acceleration_settings,
+                refresh_schema,
+                refresh_mode,
+                constraint_columns,
+            )
+            .await?
+        {
+            SchemaDecision::Register(schema) => return Ok(schema),
+            SchemaDecision::Change(change) => *change,
+        };
         // Refuses only what would drop the copy: a recreate on a shared copy. When
         // another policy would evolve the change in place, the refusal names it.
         let in_place_supported = refresh_mode != RefreshMode::Caching
@@ -6494,21 +6645,10 @@ impl DataFusion {
             }
         };
 
-        if policy != OnSchemaChange::Block {
+        if let Some(evolution) = evolution {
             let dataset_name = dataset.name.to_string();
-            let ctx = EvolutionContext { constraint_columns };
-            match arrow_tools::schema_evolution::classify(&comparison_schema, refresh_schema, &ctx)
-            {
-                SchemaEvolution::Identical => {
-                    // Name-sets match: register with the checkpoint field order (not
-                    // source order) so positional engine paths stay aligned with the
-                    // stored table across restarts. Field definitions (including any
-                    // dictionary types) are kept from the refresh schema.
-                    return Ok(reorder_to_checkpoint_order(
-                        &existing_schema,
-                        refresh_schema,
-                    ));
-                }
+            match evolution {
+                SchemaEvolution::Identical => {}
                 SchemaEvolution::Widening(plan) => {
                     let kind = widening_plan_kind(&plan);
                     let change = plan.describe();
@@ -6697,20 +6837,6 @@ impl DataFusion {
         // under `refresh_mode: full` (`allow_recreate`). Anything the in-place policy did
         // not evolve falls back to snapshot + drop + recreate with the new schema (under
         // `block`, this is `file_update`'s today's-behavior-verbatim contract).
-        //
-        // A changed type parameter (a vector's length, a decimal's scale) counts only when a
-        // full refresh reloads every row. The other modes can hold rows the source no longer
-        // has, or resume a change stream from a saved position the drop does not clear, so a
-        // rebuild would lose rows the table can still serve.
-        let difference = if refresh_mode == RefreshMode::Full {
-            arrow_tools::schema::stored_schema_difference(
-                &comparison_schema,
-                refresh_schema,
-                accelerator.type_rewrite_rules(),
-            )
-        } else {
-            arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
-        };
         if allow_recreate && let Some(diff) = difference {
             refuse_shared_recreate(&diff)?;
             let dataset_name = dataset.name.to_string();
@@ -8336,16 +8462,29 @@ impl DataFusion {
             // If view depends on other tables, wait until they are ready
             wait_until_dependent_tables_are_ready(&table, &dependent_table_names, &status).await;
 
-            let tbl_provider = match prepare_view(&ctx, &statements[0], &view).await {
-                Ok(tbl) => tbl,
-                Err(e) => {
-                    report_failure(e.to_string());
-                    return None;
+            let shutdown = status.shutdown_token();
+            let mut backoff = FibonacciBackoffBuilder::new()
+                .max_retries(None)
+                .max_duration(Some(Duration::from_mins(5)))
+                .build();
+            let tbl_provider = loop {
+                let tbl_provider = match prepare_view(&ctx, &statements[0], &view).await {
+                    Ok(tbl) => tbl,
+                    Err(e) => {
+                        report_failure(e.to_string());
+                        if writer_changed || !crate::view::can_be_prepared_later(&e) {
+                            return None;
+                        }
+                        let delay = backoff.next_duration()?;
+                        tokio::select! {
+                            () = sleep(delay) => continue,
+                            () = shutdown.cancelled() => return None,
+                        }
+                    }
+                };
+                if view.acceleration.as_ref().is_none_or(|a| !a.enabled) {
+                    break tbl_provider;
                 }
-            };
-            if let Some(acceleration) = &view.acceleration
-                && acceleration.enabled
-            {
                 let provider = table_provider_with_spicepod_metadata(
                     tbl_provider,
                     &view.metadata,
@@ -8357,7 +8496,7 @@ impl DataFusion {
                         FederatedTable::new_unchecked(Arc::clone(&provider)),
                         provider.schema(),
                         ViewPlan::Built(&provider),
-                        secrets,
+                        Arc::clone(&secrets),
                         start,
                     )
                     .await
@@ -8365,10 +8504,24 @@ impl DataFusion {
                     Ok(registration) => return Some(registration),
                     Err(e) => {
                         report_failure(e.to_string());
-                        return None;
+                        // Registered again with a fresh index. The registered view of a
+                        // changed writer keeps serving, and asks again itself.
+                        let rebuild_failed = matches!(
+                            &e,
+                            Error::UnableToBuildAcceleratedTable { source, .. }
+                                if source.is_index_rebuild_failure()
+                        );
+                        if writer_changed || !rebuild_failed {
+                            return None;
+                        }
+                        let delay = backoff.next_duration()?;
+                        tokio::select! {
+                            () = sleep(delay) => {}
+                            () = shutdown.cancelled() => return None,
+                        }
                     }
                 }
-            }
+            };
 
             // non-accelerated view
             let tbl_provider =
@@ -8478,7 +8631,7 @@ impl DataFusion {
         };
 
         let component = match change {
-            WriterRoleChange::Dataset(name) => {
+            WriterRoleChange::Dataset(name) | WriterRoleChange::SourceRecovered(name, _) => {
                 self.runtime_status()
                     .set_dataset_writer(name, role.writer.clone());
                 AcceleratedComponent::Dataset
@@ -8537,10 +8690,7 @@ impl DataFusion {
                 })?;
 
         let previous = if start == ViewStart::WriterChanged {
-            Some(
-                self.get_accelerated_table_provider(&table.to_string())
-                    .await?,
-            )
+            Some(self.get_accelerated_table_provider_of(table).await?)
         } else {
             None
         };
@@ -8628,6 +8778,14 @@ impl DataFusion {
         });
         builder.refresh_on_startup(acceleration.refresh_on_startup);
         builder.ready_state(view.ready_state);
+        if view.has_full_text_column()
+            && view.is_file_accelerated()
+            && view.runtime.cayenne_vnext()
+            && !view.uses_native_full_text(true)
+        {
+            builder.full_text_per_instance();
+        }
+        builder.replaces_served_table(self.table_exists(table));
         builder.zero_results_action(acceleration.on_zero_results.clone());
         if acceleration.disable_federation {
             builder.disable_federation();
@@ -8710,8 +8868,15 @@ impl DataFusion {
             .await
             .insert(view.name.clone());
 
-        // if initial load completed, mark view as ready; otherwise, ready status will be updated by acceleration
-        if initial_load_complete
+        // Ready if its initial load completed and its search index is filled; otherwise the
+        // acceleration reports it ready.
+        let ready = initial_load_complete && refresher.indexes_filled();
+        if start == ViewStart::WriterChanged && initial_load_complete && !ready {
+            self.runtime_status
+                .update_view(&view.name, status::ComponentStatus::Refreshing);
+        }
+        // Read again: an index filled since then has reported the view ready already.
+        if (initial_load_complete && refresher.indexes_filled())
             || matches!(
                 view.ready_state,
                 ReadyState::OnRegistration | ReadyState::OnSchemaResolved
@@ -9929,6 +10094,68 @@ async fn watch_writer_role<T: Clone>(
             () = tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY) => {}
         }
     }
+}
+
+/// Ask for `dataset`, registered without its source, to be reloaded once `source` can be
+/// read and its schema is the acceleration's, so that registering with it changes nothing
+/// stored. The reload checks both again. The task belongs to the table the reload
+/// replaces, so it asks until one does.
+async fn request_reload_on_recovery(
+    dataset: Arc<Dataset>,
+    source: Arc<dyn DataConnector>,
+    mut installed: tokio::sync::watch::Receiver<bool>,
+    reloads: tokio::sync::mpsc::UnboundedSender<WriterRoleChange>,
+) {
+    if installed.wait_for(|installed| *installed).await.is_err() {
+        return;
+    }
+    // Its index would be built only to be dropped.
+    let source = crate::search::full_text::without_full_text(&source);
+    let runtime = dataset.runtime();
+    let instance = runtime.df.capture_table_instance(&dataset.name).await;
+    let shutdown = runtime.status().shutdown_token();
+    loop {
+        // Holds the runtime, so it must not outlive the runtime's shutdown.
+        tokio::select! {
+            () = tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY) => {}
+            () = shutdown.cancelled() => return,
+        }
+        if runtime
+            .recovered_source(Arc::clone(&dataset), source)
+            .await
+            .is_some()
+            && reloads
+                .send(WriterRoleChange::SourceRecovered(
+                    dataset.name.clone(),
+                    instance.clone(),
+                ))
+                .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Whether this instance keeps a full-text index of `dataset` of its own that starts empty
+/// with each table: it is not the one Cayenne keeps beside the data, nor only
+/// Elasticsearch's, whose warm local tier covers a single column. Every other engine name
+/// selects the local index.
+fn has_per_instance_full_text(
+    dataset: &DatasetSpec,
+    refresh_mode: RefreshMode,
+    object_native: bool,
+) -> bool {
+    let columns = dataset
+        .columns
+        .iter()
+        .filter(|c| c.full_text_search.as_ref().is_some_and(|fts| fts.enabled))
+        .count();
+    dataset.keeps_full_text_per_instance(refresh_mode, object_native)
+        && !dataset.uses_native_full_text(object_native)
+        && (columns == 1
+            || (columns > 1
+                && !(cfg!(feature = "elasticsearch")
+                    && dataset.fts_engine() == Some("elasticsearch"))))
 }
 
 impl Drop for DataFusion {

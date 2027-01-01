@@ -1,0 +1,70 @@
+name: cayenne-fts-view-handoff
+duration: 17s
+description: >
+  A view over text_search, and a view over that view, find every row of the
+  dataset after the instance took over as its writer
+  (spiceai/spiceai#17498).
+sources: { src: { kind: postgres, shared: true }, state: { kind: files, shared: true } }
+variants: { a: {}, b: {} }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-fts-view-handoff
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1s, primary_key: id }
+      columns:
+        - { name: body, full_text_search: { enabled: true, index_store: file, row_id: [id] } }
+        - { name: title, full_text_search: { enabled: true, index_store: file, row_id: [id] } }
+  views:
+    - { name: apples, sql: "SELECT id, body FROM text_search(docs, 'apple', body, 10000)" }
+    - { name: apple_ids, sql: 'SELECT id FROM apples' }
+    - { name: fused, sql: "SELECT id FROM rrf(text_search(docs, 'apple', body, 10000), text_search(docs, 'title', title, 10000), join_key => 'id')" }
+defaults: { run-variants: side-by-side, compare-variants: false, expect: { oracle: src } }
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE docs (id bigint PRIMARY KEY, title text, body text);
+        INSERT INTO docs SELECT g, 'title ' || g, 'apple ' || g FROM generate_series(1, 10) g;
+    only: a
+  - { start: {}, only: a }
+  - { start: {}, only: b }
+  - query: &view SELECT id FROM apples ORDER BY id
+    oracle-sql: &apples SELECT id FROM docs WHERE body LIKE '%apple%' ORDER BY id
+    eventually: 30s
+  - query: &nested SELECT id FROM apple_ids ORDER BY id
+    oracle-sql: *apples
+    eventually: 30s
+  - query: &fused SELECT id FROM fused ORDER BY id
+    oracle-sql: &all SELECT id FROM docs ORDER BY id
+    eventually: 30s
+  - { stop: {}, only: a }
+  - source-exec:
+      src: |
+        INSERT INTO docs SELECT g, 'title ' || g, 'apple ' || g FROM generate_series(11, 15) g;
+        UPDATE docs SET body = 'plum' WHERE id = 1;
+    only: a
+  - assert-status: { dataset: docs, fields: { writer: '${instances.b.id}' } }
+    only: b
+    eventually: 60s
+  - query: SELECT id FROM text_search(docs, 'apple', body, 10000) ORDER BY id
+    oracle-sql: *apples
+    only: b
+    eventually: 60s
+  - query: *view
+    oracle-sql: *apples
+    only: b
+    eventually: 15s
+  - query: *nested
+    oracle-sql: *apples
+    only: b
+    eventually: 15s
+  - query: *fused
+    oracle-sql: *all
+    only: b
+    eventually: 15s

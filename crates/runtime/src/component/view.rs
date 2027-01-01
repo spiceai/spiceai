@@ -25,7 +25,7 @@ use super::dataset::acceleration::{self, Acceleration};
 
 // Config-only spec and its builder live in `runtime-component`; re-export for
 // path compatibility (`crate::component::view::{ViewBuilder, ViewSpec}`).
-pub use runtime_component::view::{Error, ViewBuilder, ViewSpec};
+pub use runtime_component::view::{Error, ViewBuilder, ViewSpec, parse_table_reference};
 
 impl From<Error> for crate::Error {
     /// Maps each view parse error to the runtime error that reported it before the

@@ -737,6 +737,22 @@ impl DatasetSpec {
         object_native && self.is_file_accelerated() && self.native_full_text_column().is_some()
     }
 
+    /// Whether a full-text index this instance keeps of its own starts empty with each table.
+    /// With `object_native` (`runtime.params.cayenne_vnext`), a file acceleration can be
+    /// written by another instance while this one does not run, so documents an earlier
+    /// process indexed are not the table's. A caching dataset is left out: its rows are
+    /// never replayed into an index.
+    #[must_use]
+    pub fn keeps_full_text_per_instance(
+        &self,
+        refresh_mode: acceleration::RefreshMode,
+        object_native: bool,
+    ) -> bool {
+        object_native
+            && self.is_file_accelerated()
+            && refresh_mode != acceleration::RefreshMode::Caching
+    }
+
     /// The column Cayenne's native full-text index would cover; see
     /// [`crate::column::native_full_text_column`].
     #[must_use]

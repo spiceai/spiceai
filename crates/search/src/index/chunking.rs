@@ -227,6 +227,10 @@ impl Index for ChunkedSearchIndex {
         self.inner.requires_rebuild()
     }
 
+    fn is_filled(&self) -> bool {
+        self.inner.is_filled()
+    }
+
     fn follows_committed_accelerator(&self) -> bool {
         self.inner.follows_committed_accelerator()
     }
@@ -1363,6 +1367,10 @@ impl Index for ChunkedVectorIndex {
 
     fn requires_rebuild(&self) -> bool {
         self.inner.requires_rebuild()
+    }
+
+    fn is_filled(&self) -> bool {
+        self.inner.is_filled()
     }
 
     fn follows_committed_accelerator(&self) -> bool {

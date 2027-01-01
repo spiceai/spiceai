@@ -49,7 +49,7 @@ use search::index::compound::CompoundSearchIndex;
 use search::index::elasticsearch::ElasticsearchTextIndex;
 use search::{
     index::SearchIndex,
-    provider::{SearchQueryProvider, UdtfSource},
+    provider::{ScanCallback, SearchQueryProvider, UdtfSource},
 };
 use std::sync::LazyLock;
 use std::sync::{Arc, Weak};
@@ -202,6 +202,7 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
         es_indexes: &[&ElasticsearchTextIndex],
         args: &TextSearchTableFuncArgs,
         table_provider: Arc<dyn datafusion::catalog::TableProvider>,
+        on_scan: ScanCallback,
     ) -> DataFusionResult<Arc<dyn datafusion::catalog::TableProvider>> {
         if es_indexes.is_empty() {
             return Err(DataFusionError::Plan(format!(
@@ -268,14 +269,30 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
             )?
             .with_udtf_source(udtf_source)
             .with_include_score(args.include_score.unwrap_or(true))
-            .call_on_scan(Arc::new(|| {
-                async {
-                    let request_context = RequestContext::current(AsyncMarker::new().await);
-                    telemetry::track_text_search(&request_context.to_dimensions());
-                }
-                .boxed()
-            })),
+            .call_on_scan(on_scan),
         ))
+    }
+}
+
+impl<E: TableProviderExplorer + Clone + 'static> TextSearchTableFunc<E> {
+    /// Runs before each scan of a search of `table`. A plan can outlive the query it was
+    /// made for, in a view or a cache, and the index can have missed rows since.
+    fn searchable_still(&self, table: Arc<dyn TableProvider>) -> ScanCallback {
+        let explorer = self.explorer.clone();
+        Arc::new(move || {
+            let error = explorer
+                .search_not_ready_error(&table)
+                .or_else(|| explorer.full_text_unavailable_error(&table));
+            async move {
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                let request_context = RequestContext::current(AsyncMarker::new().await);
+                telemetry::track_text_search(&request_context.to_dimensions());
+                Ok(())
+            }
+            .boxed()
+        })
     }
 }
 
@@ -515,6 +532,17 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
             ));
         }
 
+        // An attached local index is checked below, once the arguments are known to fit it.
+        let unavailable = self.explorer.full_text_unavailable_error(&table_provider);
+        let attached = self
+            .explorer
+            .find_index::<FullTextDatabaseIndex>(&table_provider)
+            .is_some_and(|(indexes, _)| !indexes.is_empty());
+        let unavailable = match unavailable {
+            Some(error) if !attached => return Err(error),
+            unavailable => unavailable,
+        };
+
         // Phase 0: compound (write-through) full-text index — a warm Tantivy primary paired
         // with an external Elasticsearch secondary. For single-column FTS datasets with an
         // external store, only the compound is registered, so this arm must precede the
@@ -586,13 +614,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                     )?
                     .with_udtf_source(udtf_source)
                     .with_include_score(args.include_score.unwrap_or(true))
-                    .call_on_scan(Arc::new(|| {
-                        async {
-                            let request_context = RequestContext::current(AsyncMarker::new().await);
-                            telemetry::track_text_search(&request_context.to_dimensions());
-                        }
-                        .boxed()
-                    })),
+                    .call_on_scan(self.searchable_still(Arc::clone(&table_provider))),
                 ));
             }
         }
@@ -609,7 +631,12 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                 .find_index::<ElasticsearchTextIndex>(&table_provider)
             && !es_indexes.is_empty()
         {
-            return Self::call_with_es_indexes(&es_indexes, &args, Arc::clone(&table_provider));
+            return Self::call_with_es_indexes(
+                &es_indexes,
+                &args,
+                Arc::clone(&table_provider),
+                self.searchable_still(Arc::clone(&table_provider)),
+            );
         }
 
         let Some((fts_indexes, _)) = fts_indexes else {
@@ -682,7 +709,11 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
 
         // A local index can return zero hits without ever scanning the table.
         // Honor the scan's readiness check while a replica builds its index.
-        if let Some(error) = self.explorer.search_not_ready_error(&table_provider) {
+        if let Some(error) = self
+            .explorer
+            .search_not_ready_error(&table_provider)
+            .or(unavailable)
+        {
             return Err(error);
         }
 
@@ -698,6 +729,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
             include_score: args.include_score,
         };
 
+        let searched = Arc::clone(&table_provider);
         Ok(Arc::new(
             SearchQueryProvider::try_from_index(
                 &(Arc::new(fts_index) as Arc<dyn SearchIndex>),
@@ -707,13 +739,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
             )?
             .with_udtf_source(udtf_source)
             .with_include_score(args.include_score.unwrap_or(true))
-            .call_on_scan(Arc::new(|| {
-                async {
-                    let request_context = RequestContext::current(AsyncMarker::new().await);
-                    telemetry::track_text_search(&request_context.to_dimensions());
-                }
-                .boxed()
-            })),
+            .call_on_scan(self.searchable_still(searched)),
         ))
     }
 }
@@ -784,6 +810,20 @@ mod tests {
         }
 
         fn search_not_ready_error(
+            &self,
+            _tbl: &Arc<dyn datafusion::datasource::TableProvider>,
+        ) -> Option<datafusion::error::DataFusionError> {
+            None
+        }
+
+        fn full_text_unavailable_error(
+            &self,
+            _tbl: &Arc<dyn datafusion::datasource::TableProvider>,
+        ) -> Option<datafusion::error::DataFusionError> {
+            None
+        }
+
+        fn text_match_unavailable_error(
             &self,
             _tbl: &Arc<dyn datafusion::datasource::TableProvider>,
         ) -> Option<datafusion::error::DataFusionError> {

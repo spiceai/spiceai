@@ -299,6 +299,10 @@ impl Index for CompoundVectorIndex {
         self.primary.requires_rebuild() || self.secondary.requires_rebuild()
     }
 
+    fn is_filled(&self) -> bool {
+        self.primary.is_filled() && self.secondary.is_filled()
+    }
+
     fn follows_committed_accelerator(&self) -> bool {
         self.primary.follows_committed_accelerator()
             || self.secondary.follows_committed_accelerator()

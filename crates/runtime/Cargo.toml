@@ -137,6 +137,7 @@ otel-arrow = { path = "../otel-arrow" }
 otlp-logs-decode = { path = "../otlp-logs-decode" }
 otlp-profiles = { path = "../otlp-profiles" }
 parking_lot.workspace = true
+parking_lot-0_13.workspace = true
 paste.workspace = true
 percent-encoding.workspace = true
 pin-project.workspace = true

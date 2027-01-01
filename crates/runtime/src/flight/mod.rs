@@ -1098,7 +1098,8 @@ pub(crate) fn handle_datafusion_error(e: &DataFusionError) -> Status {
                     | SpiceExternalError::IngestLogUnreadable { message } => {
                         Status::unavailable(message)
                     }
-                    SpiceExternalError::SchemaChangedDuringPlanning { .. } => {
+                    SpiceExternalError::SchemaChangedDuringPlanning { .. }
+                    | SpiceExternalError::FullTextIndexAwaitsSource { .. } => {
                         Status::unavailable(e.to_string())
                     }
                 }

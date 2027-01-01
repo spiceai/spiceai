@@ -18,7 +18,13 @@ limitations under the License.
 
 use std::collections::HashSet;
 use std::time::Instant;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use super::embeddings::table::EmbeddingTable;
 use crate::candidate::vector::ChunkedNonIndexVectorGeneration;
@@ -47,6 +53,8 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_expr::Expr;
 use futures::StreamExt;
 use itertools::Itertools;
+use parking_lot::Mutex;
+use runtime_datafusion::schema_provider::table_changes;
 #[cfg(feature = "models")]
 use runtime_datafusion_udfs::embed::EMBED_UDF_NAME;
 #[cfg(not(feature = "models"))]
@@ -79,6 +87,10 @@ pub struct SearchEngine<E: TableProviderExplorer> {
     search_cache: Option<Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>>,
 
     explorer: E,
+
+    /// The datasets a complete search of every dataset covers, and the [`table_changes`]
+    /// it holds for.
+    every_dataset: Mutex<Option<(u64, Arc<HashSet<TableReference>>)>>,
 }
 
 impl<E: TableProviderExplorer> SearchEngine<E> {
@@ -92,6 +104,7 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
             explicit_primary_keys,
             search_cache: None,
             explorer,
+            every_dataset: Mutex::new(None),
         }
     }
 
@@ -111,22 +124,84 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
         self.search_cache.clone()
     }
 
-    async fn user_tables_that_can_search(&self) -> Result<Vec<TableReference>> {
-        let mut searchable_tables = Vec::new();
-        for t in self.df.get_user_table_names() {
-            if self.table_can_search(&t).await {
-                searchable_tables.push(t);
+    /// The datasets a search that names none covers, and whether it leaves one out because it
+    /// cannot be searched yet. The answer must not be cached then: nothing would tell the
+    /// entry apart once the dataset can be searched.
+    async fn searchable_tables(&self) -> (Vec<TableReference>, bool) {
+        let mut searchable = Vec::new();
+        let mut leaves_one_out = false;
+        for tbl in self.df.get_user_table_names() {
+            let Some(table_provider) = self.df.get_table(&tbl).await else {
+                continue;
+            };
+            // Checked first: an index that attaches in between is then found by the other.
+            // One that awaits its source is not attached, so the dataset does not count as
+            // searchable.
+            leaves_one_out |= self
+                .explorer
+                .full_text_unavailable_error(&table_provider)
+                .is_some();
+            let can_search = self.table_can_search(&tbl).await;
+            leaves_one_out |= can_search
+                && self
+                    .explorer
+                    .search_not_ready_error(&table_provider)
+                    .is_some();
+            if can_search {
+                searchable.push(tbl);
             }
         }
-        Ok(searchable_tables)
+        (searchable, leaves_one_out)
     }
 
-    /// The error a scan of `tbl` would fail with because its data is not loaded
-    /// yet, or `None` when it can be searched. An unknown table is reported as
-    /// scannable so the existing not-found handling still owns that error.
-    async fn not_ready_error(&self, tbl: &TableReference) -> Option<DataFusionError> {
+    /// The datasets a search that names none covers, or `None` when it would leave one out.
+    /// Checks each table only after one was registered or removed: nothing else makes an
+    /// answer that was complete incomplete.
+    async fn every_dataset(&self, changes: u64) -> Option<Arc<HashSet<TableReference>>> {
+        let known = self.every_dataset.lock().clone();
+        if let Some((at, tables)) = known
+            && at == changes
+        {
+            return Some(tables);
+        }
+        let (tables, leaves_one_out) = self.searchable_tables().await;
+        (!leaves_one_out)
+            .then(|| self.remember_every_dataset(changes, tables.into_iter().collect()))
+    }
+
+    fn remember_every_dataset(
+        &self,
+        changes: u64,
+        tables: HashSet<TableReference>,
+    ) -> Arc<HashSet<TableReference>> {
+        let tables = Arc::new(tables);
+        *self.every_dataset.lock() = Some((changes, Arc::clone(&tables)));
+        tables
+    }
+
+    /// The error a search of `tbl` must fail with, asked before anything is embedded: its
+    /// data is not loaded yet, or its full-text index does not hold its rows. Without the
+    /// second check the search would silently answer from the dataset's other indexes. An
+    /// unknown table is reported as searchable so the not-found handling owns that error.
+    async fn search_unavailable_error(&self, tbl: &TableReference) -> Option<DataFusionError> {
         let table_provider = self.df.get_table(tbl).await?;
-        self.explorer.search_not_ready_error(&table_provider)
+        self.explorer
+            .search_not_ready_error(&table_provider)
+            .or_else(|| self.explorer.full_text_unavailable_error(&table_provider))
+    }
+
+    async fn full_text_unavailable_error(&self, tbl: &TableReference) -> Option<DataFusionError> {
+        let table_provider = self.df.get_table(tbl).await?;
+        self.explorer.full_text_unavailable_error(&table_provider)
+    }
+
+    async fn full_text_unavailable(&self, tables: &[TableReference]) -> bool {
+        for tbl in tables {
+            if self.full_text_unavailable_error(tbl).await.is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     async fn embedding_columns_from_table(&self, tbl: &TableReference) -> Option<Vec<String>> {
@@ -506,8 +581,24 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
     ) -> Result<(VectorSearchResult, CacheStatus)> {
         Ok(if let Some(cache_provider) = cache_provider {
             tracing::trace!("Search cache is enabled");
-            let search_key = SearchKey::from(req);
             let cache_control = request_context.cache_control();
+            let changes = table_changes();
+            let (every_dataset, unavailable) = if let Some(datasets) = &req.datasets {
+                let tables = distinct_tables(datasets.iter().map(TableReference::from));
+                (None, self.full_text_unavailable(&tables).await)
+            } else {
+                let every_dataset = self.every_dataset(changes).await;
+                let unavailable = every_dataset.is_none();
+                (every_dataset, unavailable)
+            };
+            if unavailable {
+                if matches!(cache_control, CacheControl::OnlyIfCached(_)) {
+                    return Err(Error::NotCached {});
+                }
+                return Ok((self.search(req).await?, CacheStatus::CacheDisabled));
+            }
+            // An answer of every dataset is only good for the datasets that can be searched now.
+            let search_key = SearchKey::from(req);
 
             let scoped_user_cache_key =
                 if cache_control.cache_key_type() == Some(CacheKeyType::ClientSupplied) {
@@ -537,10 +628,12 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
             } else {
                 cache_provider
                     .get_raw_key_validated(&raw_cache_key.as_u64(), &|value| {
-                        !cache_provider.tables_changed_since(
-                            value.as_table_refs().as_ref(),
-                            value.read_started_at(),
-                        )
+                        let searched = value.as_table_refs();
+                        every_dataset
+                            .as_ref()
+                            .is_none_or(|every| *searched == **every)
+                            && !cache_provider
+                                .tables_changed_since(searched.as_ref(), value.read_started_at())
                     })
                     .await
             };
@@ -548,14 +641,22 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                 (CacheControl::NoCache | CacheControl::Revalidate(_), _) => {
                     tracing::trace!("Search cache bypass");
                     let read_started_at = Instant::now();
-                    let results = self.search(req).await?;
+                    let (results, searched) = self.search_reporting_gaps(req).await?;
                     (
-                        wrap_cache_to_result(
-                            raw_cache_key,
-                            results,
-                            Arc::clone(&cache_provider),
-                            read_started_at,
-                        ),
+                        if let Some(searched) = searched {
+                            if req.datasets.is_none() {
+                                self.remember_every_dataset(changes, searched.clone());
+                            }
+                            wrap_cache_to_result(
+                                raw_cache_key,
+                                results,
+                                searched,
+                                Arc::clone(&cache_provider),
+                                read_started_at,
+                            )
+                        } else {
+                            results
+                        },
                         CacheStatus::CacheBypass,
                     )
                 }
@@ -572,14 +673,22 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                 ) => {
                     tracing::trace!("Search cache miss");
                     let read_started_at = Instant::now();
-                    let results = self.search(req).await?;
+                    let (results, searched) = self.search_reporting_gaps(req).await?;
                     (
-                        wrap_cache_to_result(
-                            raw_cache_key,
-                            results,
-                            Arc::clone(&cache_provider),
-                            read_started_at,
-                        ),
+                        if let Some(searched) = searched {
+                            if req.datasets.is_none() {
+                                self.remember_every_dataset(changes, searched.clone());
+                            }
+                            wrap_cache_to_result(
+                                raw_cache_key,
+                                results,
+                                searched,
+                                Arc::clone(&cache_provider),
+                                read_started_at,
+                            )
+                        } else {
+                            results
+                        },
                         CacheStatus::CacheMiss,
                     )
                 }
@@ -616,6 +725,17 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
     }
 
     pub async fn search(&self, req: &SearchRequest) -> Result<VectorSearchResult> {
+        self.search_reporting_gaps(req)
+            .await
+            .map(|(results, _searched)| results)
+    }
+
+    /// [`Self::search`], and the datasets it searched: `None` when a search that names no
+    /// datasets left one out because it could not be searched yet.
+    async fn search_reporting_gaps(
+        &self,
+        req: &SearchRequest,
+    ) -> Result<(VectorSearchResult, Option<HashSet<TableReference>>)> {
         let SearchRequest {
             text: query,
             datasets: data_source_opt,
@@ -626,17 +746,29 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
         } = req;
         let explicit_datasets_requested = data_source_opt.is_some();
 
-        let tables = match data_source_opt {
-            Some(ts) => distinct_tables(ts.iter().map(TableReference::from)),
-            None => self.user_tables_that_can_search().await?,
+        let (tables, leaves_one_out) = match data_source_opt {
+            Some(ts) => (distinct_tables(ts.iter().map(TableReference::from)), false),
+            None => self.searchable_tables().await,
         };
+        let skipped = AtomicBool::new(leaves_one_out);
+        let skipped = &skipped;
 
         if tables.is_empty() {
             return Err(Error::NoTablesWithSearchFound {});
         }
 
+        // Before the validation, which finds no index on a dataset whose index awaits its source.
+        if explicit_datasets_requested {
+            for tbl in &tables {
+                if let Some(source) = self.full_text_unavailable_error(tbl).await {
+                    return Err(Error::DataFusionError { source });
+                }
+            }
+        }
+
         self.validate_request(&tables, explicit_datasets_requested, additional_columns)
             .await?;
+        let searched: HashSet<TableReference> = tables.iter().cloned().collect();
 
         let span = match Span::current() {
             span if matches!(span.metadata(), Some(metadata) if metadata.name() == "search") => {
@@ -672,11 +804,12 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                     // requested dataset is an error; when searching every searchable dataset,
                     // skip it rather than failing the whole request — mirroring how an
                     // unsearchable dataset is handled below.
-                    if let Some(not_ready) = self.not_ready_error(&tbl).await {
+                    if let Some(not_ready) = self.search_unavailable_error(&tbl).await {
                         if explicit_datasets_requested {
                             return Err(Error::DataFusionError { source: not_ready });
                         }
                         tracing::debug!("Excluding dataset {tbl} from search: {not_ready}");
+                        skipped.store(true, Ordering::Relaxed);
                         return Ok((tbl.clone(), None));
                     }
 
@@ -745,7 +878,10 @@ impl<E: TableProviderExplorer> SearchEngine<E> {
                     .boxed()
                     .context(FormattingSnafu)?;
                 tracing::info!(target: "task_history", parent: &span, captured_output = %captured_output_json);
-                Ok(result)
+                Ok((
+                    result,
+                    (!skipped.load(Ordering::Relaxed)).then_some(searched),
+                ))
             }
             Err(e) => {
                 tracing::error!(target: "task_history", parent: &span, "{e}");
@@ -829,6 +965,7 @@ fn is_field_not_found_on_unrelated_table(tbl: &TableReference, e: &DataFusionErr
 fn wrap_cache_to_result(
     key: RawCacheKey,
     aggregation_result: HashMap<TableReference, AggregationResult>,
+    searched: HashSet<TableReference>,
     cache_provider: Arc<dyn TabledCacheProvider<CachedSearchResult> + Send + Sync>,
     read_started_at: Instant,
 ) -> HashMap<TableReference, AggregationResult> {
@@ -942,7 +1079,7 @@ fn wrap_cache_to_result(
 
         let result = CachedSearchResult::new(
             Arc::new(results),
-            Arc::new(expected_keys.clone()),
+            Arc::new(searched.clone()),
             read_started_at,
         );
 
@@ -954,7 +1091,7 @@ fn wrap_cache_to_result(
         // A table invalidation that landed after this search began must not
         // publish a stale result (the gate alone only orders concurrent inserts
         // against the scan, not work that started earlier and finishes later).
-        if cache_provider.tables_changed_since(&expected_keys, read_started_at) {
+        if cache_provider.tables_changed_since(&searched, read_started_at) {
             tracing::trace!("Skipping search cache put; a table changed since the search began");
             return;
         }

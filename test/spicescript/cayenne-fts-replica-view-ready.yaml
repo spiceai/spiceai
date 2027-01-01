@@ -1,0 +1,48 @@
+name: cayenne-fts-replica-view-ready
+duration: 9s
+description: >
+  A replica of an accelerated view is ready only once its full-text index is
+  filled, so a search right after it is ready finds every row.
+
+sources:
+  src: { kind: postgres, shared: true }
+  state: { kind: files, shared: true }
+
+variants: { a: {}, b: {} }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-fts-replica-view-ready
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+  views:
+    - name: v
+      sql: SELECT id, title, body FROM docs
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      columns:
+        - { name: body, full_text_search: { enabled: true, row_id: [id] } }
+        - { name: title, full_text_search: { enabled: true, row_id: [id] } }
+
+defaults: { run-variants: side-by-side, compare-variants: false, expect: { oracle: src } }
+
+steps:
+  # Enough rows that filling the index takes longer than a request.
+  - source-exec: { src: "CREATE TABLE docs AS SELECT g::bigint AS id, 'title ' || g AS title, CASE WHEN g % 50000 = 0 THEN 'apple ' || g ELSE 'pear ' || g END AS body FROM generate_series(1, 500000) g; ALTER TABLE docs ADD PRIMARY KEY (id);" }
+    only: a
+  - start: {}
+    only: a
+  - query: SELECT id FROM text_search(v, 'apple', body, 100) ORDER BY id
+    oracle-sql: &apples SELECT id FROM docs WHERE body LIKE 'apple%' ORDER BY id
+    only: a
+    eventually: 60s
+  - start: {}
+    only: b
+  - query: SELECT id FROM text_search(v, 'apple', body, 100) ORDER BY id
+    oracle-sql: *apples
+    only: b

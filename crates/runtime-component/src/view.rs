@@ -256,7 +256,7 @@ fn load_sql_ref(sql_ref: &str) -> Result<String, Error> {
 }
 
 /// A view name may name a schema but not a catalog.
-fn parse_table_reference(name: &str) -> Result<TableReference, Error> {
+pub fn parse_table_reference(name: &str) -> Result<TableReference, Error> {
     match TableReference::parse_str(name) {
         table_ref @ (TableReference::Bare { .. } | TableReference::Partial { .. }) => Ok(table_ref),
         TableReference::Full { catalog, .. } => ViewNameIncludesCatalogSnafu {

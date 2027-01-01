@@ -39,7 +39,9 @@ use crate::component::{
 };
 use crate::dataconnector::{DataConnector, DataConnectorError, DataConnectorResult};
 use crate::federated::FederatedTable;
-use crate::search::full_text::table::{add_compound_fts_to_table, dataset_attaches_stream};
+use crate::search::full_text::table::{
+    add_compound_fts_to_table, dataset_attaches_stream, dataset_index_lifetime,
+};
 use data_connector_api::accelerated::{AcceleratorSetup, RegisteredAcceleratedTable};
 use data_connector_api::federated::FederatedTableProvider;
 use runtime_metrics::component::MetricsProvider;
@@ -52,6 +54,8 @@ use runtime_secrets::{Secrets, get_params_with_secrets, secret_sources_from_temp
 pub struct ElasticsearchFullTextConnector {
     inner_connector: Arc<dyn DataConnector>,
     fts_params: ElasticsearchFtsConfig,
+    /// `runtime.params.cayenne_vnext`; see [`dataset_index_lifetime`].
+    object_native: bool,
 }
 
 impl std::fmt::Debug for ElasticsearchFullTextConnector {
@@ -63,6 +67,11 @@ impl std::fmt::Debug for ElasticsearchFullTextConnector {
 }
 
 impl ElasticsearchFullTextConnector {
+    /// The connector whose tables this one indexes.
+    pub(crate) fn source(&self) -> &Arc<dyn DataConnector> {
+        &self.inner_connector
+    }
+
     /// Construct the connector, resolving secrets from `dataset.full_text_search.params`.
     ///
     /// Required params (in `dataset.full_text_search.params`):
@@ -79,6 +88,7 @@ impl ElasticsearchFullTextConnector {
         inner_connector: Arc<dyn DataConnector>,
         dataset: &Dataset,
         secrets: Arc<RwLock<Secrets>>,
+        object_native: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let fts_store = dataset
             .full_text_search
@@ -117,6 +127,7 @@ impl ElasticsearchFullTextConnector {
         Ok(Self {
             inner_connector,
             fts_params: ElasticsearchFtsConfig { params, es_index },
+            object_native,
         })
     }
 
@@ -167,6 +178,7 @@ impl DataConnector for ElasticsearchFullTextConnector {
             &self.fts_params,
             &on_zero_results(dataset),
             dataset_attaches_stream(&self.inner_connector, dataset),
+            dataset_index_lifetime(&self.inner_connector, dataset, self.object_native),
         )
         .await
         .map(|idx| idx as Arc<dyn TableProvider>)
@@ -196,6 +208,7 @@ impl DataConnector for ElasticsearchFullTextConnector {
                     &self.fts_params,
                     &on_zero_results(dataset),
                     dataset_attaches_stream(&self.inner_connector, dataset),
+                    dataset_index_lifetime(&self.inner_connector, dataset, self.object_native),
                 )
                 .await
                 .map(|idx| idx as Arc<dyn TableProvider>)

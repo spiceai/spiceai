@@ -2,11 +2,12 @@
 # cache or refused: with no cached entry the search is not run and the status is
 # 504, as for `POST /v1/sql`.
 name: search-only-if-cached
-duration: 20s
+duration: 4s
 description: >
   A `/v1/search` request with `Cache-Control: only-if-cached` and no cached
   entry is a 504 and runs no search; once a plain request has made the entry,
-  the same request is served from it.
+  the same request is served from it. It is a 504 too for a dataset that is
+  still loading.
 
 sources:
   src: { kind: postgres }
@@ -26,13 +27,24 @@ spicepod:
       columns:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
+    - from: postgres:public.slow_docs
+      name: slow
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
 
 steps:
   - source-exec:
       src: |
         CREATE TABLE docs (id bigint PRIMARY KEY, body text);
         INSERT INTO docs VALUES (1, 'alpha beta'), (2, 'beta gamma'), (3, 'gamma delta'), (4, 'alpha delta');
-  - start: {}
+        CREATE VIEW slow_docs AS SELECT docs.* FROM docs, (SELECT pg_sleep(10)) s;
+  - start: { ready: false }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json, Cache-Control: only-if-cached }, body: '{"text": "delta", "datasets": ["slow"], "limit": 5}' }
+    expect: { status: 504 }
+  - assert-status: { dataset: slow, ready: false }
   - query: SELECT count(*) AS n FROM docs
     expect: { rows: [['4']] }
     eventually: 30s
