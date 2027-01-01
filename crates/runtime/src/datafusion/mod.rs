@@ -3454,6 +3454,17 @@ impl DataFusion {
                 .contains_key(dataset_name)
     }
 
+    /// Whether the table registered for `dataset_name` is the placeholder of a deferred
+    /// dataset. Unlike [`Self::awaits_initialization`], it is `false` as soon as a first
+    /// query has registered the loaded table, before that query clears the pending entry.
+    pub(crate) async fn registers_placeholder(&self, dataset_name: &TableReference) -> bool {
+        self.get_table(dataset_name).await.is_some_and(|table| {
+            table
+                .downcast_ref::<table::dataset_table_provider::DatasetTableProvider>()
+                .is_some()
+        })
+    }
+
     /// Whether `dataset_name` is registered with its loaded provider: registered,
     /// and not a placeholder still awaiting its first-reference initialization
     /// (which stays registered when that initialization fails).

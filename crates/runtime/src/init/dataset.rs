@@ -2481,7 +2481,8 @@ impl Runtime {
         bootstrap: &AcceleratorBootstrap,
     ) -> bool {
         // A dataset still waiting for its first query was never counted or monitored.
-        let was_registered = self.df.serves_loaded_dataset(&ds_name).await;
+        let was_registered =
+            self.df.table_exists(&ds_name) && !self.df.registers_placeholder(&ds_name).await;
         if was_registered && let Some(datasets_health_monitor) = &self.datasets_health_monitor {
             datasets_health_monitor
                 .deregister_dataset(&ds_name.to_string())
