@@ -857,6 +857,18 @@ impl Runtime {
         Ok(data_connector)
     }
 
+    /// Checks that `ds`'s connector can be built, before anything `ds`'s registered
+    /// table reads is deleted. Reports the failure as the reload itself would.
+    async fn check_connector_builds(&self, ds: &Arc<Dataset>) -> Result<()> {
+        self.dataset_loads.attempting(&ds.name);
+        if let Err(err) = self.get_dataconnector_from_dataset(Arc::clone(ds)).await {
+            let err = self.report_connector_failure(ds, err);
+            tracing::error!("Unable to update dataset {}: {err}", ds.name);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Reports a dataset's connector construction failure and returns the error to
     /// propagate.
     ///
@@ -1422,8 +1434,10 @@ impl Runtime {
                         // the store cannot be reached or another instance writes the
                         // acceleration. One the store's recovery reveals,
                         // such as a configuration error or refused credentials, is final.
-                        if matches!(err, Error::AcceleratorInitializationFailed { .. })
-                            && !retries_initialization(&err)
+                        // So is a connector the Spicepod's settings cannot build.
+                        if matches!(err, Error::PermanentDatasetFailure { .. })
+                            || (matches!(err, Error::AcceleratorInitializationFailed { .. })
+                                && !retries_initialization(&err))
                         {
                             return Err(RetryError::permanent(err));
                         }
@@ -4848,6 +4862,17 @@ impl Runtime {
                         );
                         return (ds.name.clone(), Ok(BootstrapStatus::None.into()));
                     }
+                }
+
+                // `init` deletes a `mode: file_create` acceleration, which the
+                // registered table still reads, and the edit replaces that table
+                // only once its connector is built.
+                if acceleration_settings.mode
+                    == crate::component::dataset::acceleration::Mode::FileCreate
+                    && df.table_exists(&ds.name)
+                    && let Err(err) = self.check_connector_builds(&ds).await
+                {
+                    return (ds.name.clone(), Err(err));
                 }
 
                 let initialized = match claim {
@@ -9219,6 +9244,60 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             accelerator.was_initialized(),
             "so `init` is reachable, and the refusal above is what stopped it"
         );
+    }
+
+    /// A replacement that retries its initialization keeps the registered table
+    /// serving, so a connector that cannot be built has to end the load before
+    /// `init` deletes the `mode: file_create` files that table reads.
+    #[tokio::test]
+    async fn a_retried_replacement_without_a_connector_never_initializes_its_accelerator() {
+        let (runtime, accelerator) = runtime_with_recording_accelerator().await;
+        let mut ds = Arc::unwrap_or_clone(unloadable_dataset(&runtime));
+        ds.acceleration = Some(crate::component::dataset::acceleration::Acceleration {
+            enabled: true,
+            engine: runtime_acceleration::Engine::Cayenne,
+            mode: crate::component::dataset::acceleration::Mode::FileCreate,
+            ..Default::default()
+        });
+        let ds = Arc::new(ds);
+        let replace = || async {
+            let load = runtime.dataset_loads.begin_replacing(&ds.name, None);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                runtime.load_dataset_with_retry(
+                    Arc::clone(&ds),
+                    runtime.df.awaiting_accelerator_reinitialization(&ds.name),
+                    Arc::new(tokio::sync::Semaphore::new(1)),
+                    &load,
+                ),
+            )
+            .await
+            .expect("a connector that can never be built must end the load");
+        };
+
+        runtime
+            .df
+            .ctx
+            .register_table(ds.name.clone(), empty_table())
+            .expect("to register the serving table");
+        replace().await;
+        assert!(
+            !accelerator.was_initialized(),
+            "init would have deleted the files the registered table reads"
+        );
+        assert!(
+            runtime.df.table_exists(&ds.name),
+            "and the table must go on serving"
+        );
+
+        // The control: with no table to protect, the same load reaches `init`.
+        runtime
+            .df
+            .ctx
+            .deregister_table(ds.name.clone())
+            .expect("to deregister the serving table");
+        replace().await;
+        assert!(accelerator.was_initialized(), "so `init` is reachable");
     }
 
     /// The same guard on the reload entry, exercised directly. `apply_dataset_diff`
