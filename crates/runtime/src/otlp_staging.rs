@@ -3967,11 +3967,11 @@ mod tests {
         let (export, answer) = awaited_export(&stager, 1);
         stager.queue(export);
         let (exports, turn) = take(&stager, 0, &mut VecDeque::new()).expect("queued export");
-        let staged = data_accelerator_api::StagedBatch {
+        let batch = data_accelerator_api::StagedBatch {
             bytes: b"declaration".to_vec(),
             form: StagedBatchForm::Files,
         };
-        let finished = staged.clone();
+        let finished = batch.clone();
         lane.staging = Some(Staging {
             generation: 0,
             number: 1,
@@ -3981,7 +3981,7 @@ mod tests {
             task: tokio::spawn(async move { Ok(finished) }),
             turn,
         });
-        lane.sent_staged(Ok(staged));
+        lane.sent_staged(Ok(batch));
         stager.stopping.cancel();
         let outcome = tokio::time::timeout(
             Duration::from_millis(100),
