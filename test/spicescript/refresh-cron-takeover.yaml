@@ -59,12 +59,6 @@ steps:
     expect: { rows: [['1000', '1000']] }
     eventually: 20s
     only: a
-  - start: {}
-    only: b
-  - query: *rows
-    expect: { rows: [['1000', '1000']] }
-    eventually: 60s
-    only: b
   # The next cron time starts both refreshes on the writer, and they wait at the gate.
   - source-exec: { src: [UPDATE versions SET ver = 2, INSERT INTO gate VALUES (1)] }
     only: a
@@ -74,7 +68,20 @@ steps:
     only: a
   - source-exec: { src: "INSERT INTO cut_off SELECT date_trunc('minute', now())" }
     only: a
+  # The other instance joins now: a while after it joins, it takes over one of the
+  # two to share the writing, and a refresh of that one would not be cut off.
+  - start: {}
+    only: b
+  - query: *rows
+    expect: { rows: [['1000', '1000']] }
+    eventually: 60s
+    only: b
   - kill-spiced: {}
+    only: a
+  # It wrote both and was refreshing both when it was killed.
+  - assert-log:
+      lacks: ['is now written by instance']
+      count: { 'Loading data for dataset items': 2, 'Loaded .* for dataset items ': 1, 'Loading data for view items_view': 2, 'Loaded .* for view items_view ': 1 }
     only: a
   - source-exec: { src: [INSERT INTO marks SELECT last_value FROM reads, DELETE FROM gate] }
     only: a
@@ -92,4 +99,6 @@ steps:
     only: b
   - source-query: { src: SELECT last_value - (SELECT reads FROM marks) FROM reads }
     expect: { rows: [['2']] }
+    only: b
+  - assert-log: { count: { 'Loading data for dataset items': 1, 'Loading data for view items_view': 1 } }
     only: b
