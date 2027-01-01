@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use crate::convert::CONVERSION_SESSION;
 use datafusion_common::ScalarValue;
-use vortex::arrow::ArrowSession;
+use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
@@ -119,6 +120,10 @@ impl TryToDataFusion<ScalarValue> for Scalar {
             DType::Binary(_) => {
                 ScalarValue::Binary(self.as_binary().value().map(|b| b.as_slice().to_vec()))
             }
+            DType::FixedSizeBinary(width, _) => ScalarValue::FixedSizeBinary(
+                i32::try_from(*width)?,
+                self.as_binary().value().map(|b| b.as_slice().to_vec()),
+            ),
             DType::Struct(..) => vortex_bail!("struct scalar conversion is not supported"),
             DType::List(..) => vortex_bail!("list scalar conversion is not supported"),
             DType::FixedSizeList(..) => {
@@ -163,6 +168,16 @@ impl TryToDataFusion<ScalarValue> for Scalar {
                         TimeUnit::Days => ScalarValue::Date32(pv.as_::<i32>()),
                         _ => vortex_bail!(
                             "unsupported date TimeUnit {unit} for extension {}",
+                            ext.id()
+                        ),
+                    },
+                    TemporalMetadata::Duration(unit) => match unit {
+                        TimeUnit::Nanoseconds => ScalarValue::DurationNanosecond(pv.as_::<i64>()),
+                        TimeUnit::Microseconds => ScalarValue::DurationMicrosecond(pv.as_::<i64>()),
+                        TimeUnit::Milliseconds => ScalarValue::DurationMillisecond(pv.as_::<i64>()),
+                        TimeUnit::Seconds => ScalarValue::DurationSecond(pv.as_::<i64>()),
+                        TimeUnit::Days => vortex_bail!(
+                            "unsupported duration TimeUnit {unit} for extension {}",
                             ext.id()
                         ),
                     },
@@ -250,7 +265,8 @@ impl FromDataFusion<ScalarValue> for Scalar {
             ScalarValue::Date32(v)
             | ScalarValue::Time32Second(v)
             | ScalarValue::Time32Millisecond(v) => {
-                let dtype = ArrowSession::default()
+                let dtype = CONVERSION_SESSION
+                    .arrow()
                     .from_arrow_datatype(&value.data_type(), Nullability::Nullable)?;
                 Scalar::try_new(dtype, v.map(vortex::scalar::ScalarValue::from))?
             }
@@ -260,8 +276,13 @@ impl FromDataFusion<ScalarValue> for Scalar {
             | ScalarValue::TimestampSecond(v, _)
             | ScalarValue::TimestampMillisecond(v, _)
             | ScalarValue::TimestampMicrosecond(v, _)
+            | ScalarValue::DurationSecond(v)
+            | ScalarValue::DurationMillisecond(v)
+            | ScalarValue::DurationMicrosecond(v)
+            | ScalarValue::DurationNanosecond(v)
             | ScalarValue::TimestampNanosecond(v, _) => {
-                let dtype = ArrowSession::default()
+                let dtype = CONVERSION_SESSION
+                    .arrow()
                     .from_arrow_datatype(&value.data_type(), Nullability::Nullable)?;
                 Scalar::try_new(dtype, v.map(vortex::scalar::ScalarValue::from))?
             }
@@ -431,6 +452,14 @@ mod tests {
     #[case::binary_null(
         Scalar::null(DType::Binary(Nullability::Nullable)),
         ScalarValue::Binary(None)
+    )]
+    #[case::fixed_binary(
+        Scalar::fixed_size_binary(ByteBuffer::from(vec![1u8, 2]), Nullability::NonNullable),
+        ScalarValue::FixedSizeBinary(2, Some(vec![1u8, 2]))
+    )]
+    #[case::fixed_binary_null(
+        Scalar::null(DType::FixedSizeBinary(2, Nullability::Nullable)),
+        ScalarValue::FixedSizeBinary(2, None)
     )]
     fn test_string_and_binary_to_datafusion(
         #[case] vortex_scalar: Scalar,
@@ -602,10 +631,18 @@ mod tests {
         Some(1609459200000000000),
         None
     ))]
+    #[case::duration_second(ScalarValue::DurationSecond(Some(-1)))]
+    #[case::duration_millisecond(ScalarValue::DurationMillisecond(Some(0)))]
+    #[case::duration_microsecond(ScalarValue::DurationMicrosecond(Some(1)))]
+    #[case::duration_nanosecond(ScalarValue::DurationNanosecond(Some(i64::MAX)))]
     fn test_from_datafusion_temporals(#[case] df_scalar: ScalarValue) {
         let result = Scalar::from_df(&df_scalar)
             .expect("supported temporal scalar should convert to Vortex scalar");
 
+        assert_eq!(
+            result.try_to_df().expect("export temporal scalar"),
+            df_scalar
+        );
         // All temporal types should convert to extension types
         if let DType::Extension(_) = result.dtype() {
             assert!(!result.is_null());

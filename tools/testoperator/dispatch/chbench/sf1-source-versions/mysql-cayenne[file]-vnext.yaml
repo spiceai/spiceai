@@ -6,5 +6,5 @@ tests:
     scale_factor: 1
     duration: 1800
     ready_wait: 60
-    rate: 9250
+    rate: 10000
     source_version: all
