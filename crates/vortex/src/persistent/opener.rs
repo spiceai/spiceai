@@ -553,14 +553,26 @@ impl FileOpener for VortexOpener {
                         expr_convertor.as_ref(),
                         &f,
                         &this_file_schema,
-                    ) {
+                    )
+                    .and_then(|conjuncts| {
+                        conjuncts.retain_bindable(|conjuncts| {
+                            let predicate = make_vortex_predicate(
+                                expr_convertor.as_ref(),
+                                conjuncts,
+                                &this_file_schema,
+                            )?;
+                            Ok(predicate.is_none_or(|predicate| {
+                                bound_filters.bind(predicate, vxf.dtype(), &session).is_ok()
+                            }))
+                        })
+                    }) {
                         Ok(conjuncts) => conjuncts,
                         Err(err) => return Some(Err(err)),
                     };
 
-                    // Schema adaptation can introduce a cast that Vortex cannot
-                    // evaluate, e.g. a stored integer read as a string. DataFusion
-                    // already removed the filter, so evaluate it on this file's batches.
+                    // A file can store a type Vortex cannot evaluate the filter on, e.g. an
+                    // integer or JSON read as a string. DataFusion already removed the
+                    // filter, so evaluate it on this file's batches.
                     if !unpushed.is_empty() {
                         tracing::debug!(filters = ?unpushed, "VortexSource accepted filters that could not be pushed down");
                         residual = Some(conjunction(unpushed));
@@ -631,32 +643,40 @@ impl FileOpener for VortexOpener {
             } else {
                 projection.clone()
             };
-            let ProcessedProjection {
-                scan_projection,
-                leftover_projection,
-                pushed_down: projection_pushdown,
-            } = if residual.is_some() {
-                ProcessedProjection {
-                    leftover_projection: projection,
+            // The scan takes the projection bound to the file's type; a point read
+            // optimizes the unbound projection against that type before binding it.
+            let no_pushdown = || {
+                Ok::<_, DataFusionError>(ProcessedProjection {
+                    leftover_projection: projection.clone(),
                     ..expr_convertor.no_pushdown_projection(inputs.clone(), &this_file_schema)?
-                }
-            } else if projection_pushdown {
+                })
+            };
+            let mut processed = if projection_pushdown && residual.is_none() {
                 expr_convertor.split_projection(
-                    projection,
+                    projection.clone(),
                     &this_file_schema,
                     &projected_physical_schema,
                 )?
             } else {
-                expr_convertor.no_pushdown_projection(projection, &this_file_schema)?
+                no_pushdown()?
             };
+            let mut bound = processed.scan_projection.bind(vxf.dtype());
+            if bound.is_err() && processed.pushed_down {
+                // As with a filter, the file's stored type can rule out an expression.
+                processed = no_pushdown()?;
+                bound = processed.scan_projection.bind(vxf.dtype());
+            }
+            let bound_scan_projection = bound.map_err(|e| {
+                exec_datafusion_err!("Couldn't get the dtype for the underlying Vortex scan: {e}")
+            })?;
+            let ProcessedProjection {
+                scan_projection,
+                leftover_projection,
+                pushed_down: projection_pushdown,
+            } = processed;
 
             // The schema of the stream returned from the vortex scan.
             // We use a reference schema for types that don't roundtrip (Dictionary, Utf8, etc.).
-            // The scan takes the projection bound to the file's type; a point read
-            // optimizes the unbound projection against that type before binding it.
-            let bound_scan_projection = scan_projection.bind(vxf.dtype()).map_err(|e| {
-                exec_datafusion_err!("Couldn't get the dtype for the underlying Vortex scan: {e}")
-            })?;
             let scan_dtype = bound_scan_projection.dtype().clone();
 
             // When projection pushdown is enabled, the scan outputs the projected columns.
@@ -1185,6 +1205,32 @@ struct PushdownConjuncts {
     dynamic_filters: Vec<PhysicalExprRef>,
 }
 
+impl PushdownConjuncts {
+    /// Keeps in `pushed` only what `binds` accepts for the types the file stores, which the
+    /// Arrow schema does not always show: JSON and binary can both read as plain strings.
+    fn retain_bindable(
+        mut self,
+        binds: impl Fn(&[PhysicalExprRef]) -> DFResult<bool>,
+    ) -> DFResult<Self> {
+        if binds(&self.pushed)? {
+            return Ok(self);
+        }
+        let pushed = std::mem::take(&mut self.pushed);
+        let from_dynamic = std::mem::take(&mut self.pushed_from_dynamic);
+        for (conjunct, from_dynamic) in pushed.into_iter().zip(from_dynamic) {
+            if binds(std::slice::from_ref(&conjunct))? {
+                self.pushed.push(conjunct);
+                self.pushed_from_dynamic.push(from_dynamic);
+            } else if from_dynamic {
+                self.skipped_dynamic.push(conjunct);
+            } else {
+                self.unpushed.push(conjunct);
+            }
+        }
+        Ok(self)
+    }
+}
+
 fn split_vortex_pushdown_conjuncts(
     expr_convertor: &dyn ExpressionConvertor,
     expr: &PhysicalExprRef,
@@ -1384,7 +1430,7 @@ fn split_midpoint_to_byte(split_range: &Range<u64>, row_count: u64, total_size: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
 
@@ -1615,6 +1661,11 @@ mod tests {
     pub(super) fn record_scan_built(filter: Option<&BoundExpression>) {
         SCANS_BUILT.with(|built| built.set(built.get() + 1));
         LAST_SCAN_FILTER.set(filter.cloned().map(ExactBoundExpr));
+    }
+
+    /// Whether the last scan this thread built had a filter of its own.
+    pub(in crate::persistent) fn last_scan_was_filtered() -> bool {
+        LAST_SCAN_FILTER.take().is_some()
     }
 
     thread_local! {

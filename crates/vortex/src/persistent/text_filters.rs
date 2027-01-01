@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray, StructArray};
 use datafusion::arrow::compute::{cast, concat_batches};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::listing::{
@@ -17,6 +17,7 @@ use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::session::VortexSession;
 
+use super::opener::tests::last_scan_was_filtered;
 use super::tests::physical_plan_display;
 use crate::common_tests::TestSessionContext;
 use crate::{ProjectionPushdown, VortexFormat, VortexTableOptions};
@@ -55,7 +56,10 @@ async fn rows(session: &SessionContext, sql: &str) -> anyhow::Result<RecordBatch
 
 #[derive(PartialEq)]
 enum Placement {
+    /// Vortex evaluates it.
     Scan,
+    /// The scan accepts it, and DataFusion evaluates it on a file whose stored type Vortex rejects.
+    PerFile,
     Above,
     Both,
 }
@@ -74,7 +78,7 @@ async fn compare(
     );
     assert_eq!(
         plan.contains("FilterExec"),
-        placement != Placement::Scan,
+        matches!(placement, Placement::Above | Placement::Both),
         "{sql}\n{plan}"
     );
     let expected = rows(session, &sql.replace("file_rows", "memory_rows")).await?;
@@ -83,7 +87,13 @@ async fn compare(
         assert!(plan.contains("FilterExec: ends_with("), "{plan}");
     }
     assert!(expected.num_rows() > 0, "empty oracle: {sql}");
+    last_scan_was_filtered();
     assert_eq!(rows(session, &sql).await?, expected, "{sql}\n{plan}");
+    assert_eq!(
+        last_scan_was_filtered(),
+        matches!(placement, Placement::Scan | Placement::Both),
+        "{sql}"
+    );
     Ok(())
 }
 
@@ -301,31 +311,66 @@ async fn text_adapted_from_integer() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn json_columns_are_filtered_above_the_scan() -> anyhow::Result<()> {
-    let body = Field::new("Body", DataType::Utf8View, true)
-        .with_metadata([("ARROW:extension:name".to_owned(), "arrow.json".to_owned())]);
+async fn stored_types_vortex_rejects_are_filtered_after_decoding() -> anyhow::Result<()> {
+    let json = |name: &str| {
+        Field::new(name, DataType::Utf8View, true)
+            .with_metadata([("ARROW:extension:name".to_owned(), "arrow.json".to_owned())])
+    };
+    let docs = cast(
+        &StringArray::from(vec![Some(r#"{"a":"X"}"#), None, Some(r#"{"a":"y"}"#)]),
+        &DataType::Utf8View,
+    )?;
+    let nested = StructArray::try_new(vec![json("doc")].into(), vec![Arc::clone(&docs)], None)?;
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("RowId", DataType::Int64, false),
-            body,
+            json("Body"),
+            Field::new("Nested", nested.data_type().clone(), false),
+            Field::new("Raw", DataType::Utf8, true),
         ])),
         vec![
             Arc::new(Int64Array::from_iter_values(0..3)),
-            cast(
-                &StringArray::from(vec![Some(r#"{"a":"X"}"#), None, Some(r#"{"a":"y"}"#)]),
-                &DataType::Utf8View,
-            )?,
+            docs,
+            Arc::new(nested),
+            Arc::new(StringArray::from(vec![Some("X"), None, Some("abc")])),
         ],
     )?;
-    let session = tables(batch, "COPY memory_rows TO '/text/' STORED AS vortex").await?;
+    let session = tables(
+        batch,
+        r#"COPY (SELECT "RowId", "Body", "Nested", arrow_cast("Raw", 'Binary') AS "Raw"
+            FROM memory_rows) TO '/text/' STORED AS vortex"#,
+    )
+    .await?;
     for filter in [
+        r#""Body" LIKE '%X%'"#,
         r#"lower("Body") LIKE '%x%'"#,
         r#"lower(coalesce("Body", '')) LIKE '%x%'"#,
         r#"contains("Body", 'X')"#,
         r#"ends_with("Body", 'X"}')"#,
         r#"strpos("Body", 'X') = 7"#,
+        r#"CAST(strpos("Nested"['doc'], 'X') AS BIGINT) + 1 = 8"#,
+        r#"(CASE WHEN "RowId" = 0 THEN "Body" ELSE lower("Raw") END) LIKE '%X%'"#,
+        r#"lower("Raw") = 'x'"#,
+        r#"contains("Raw", 'b')"#,
     ] {
-        compare(&session, filter, Placement::Above).await?;
+        compare(&session, filter, Placement::PerFile).await?;
+    }
+    // The rest of the filter still runs in Vortex.
+    compare(
+        &session,
+        r#"lower("Body") LIKE '%x%' AND "RowId" < 2"#,
+        Placement::Scan,
+    )
+    .await?;
+    for sql in [
+        r#"SELECT "RowId", lower("Body") AS l, contains("Raw", 'b') AS c,
+            CAST(strpos("Nested"['doc'], 'X') AS BIGINT) + 1 AS p FROM file_rows ORDER BY "RowId""#,
+        r#"SELECT count(*) FROM file_rows WHERE lower("Body") LIKE '%x%'"#,
+    ] {
+        assert_eq!(
+            rows(&session, sql).await?,
+            rows(&session, &sql.replace("file_rows", "memory_rows")).await?
+        );
     }
     Ok(())
 }
