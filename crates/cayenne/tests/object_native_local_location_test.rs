@@ -2421,6 +2421,87 @@ async fn a_text_search_filters_rows_before_its_limit() {
     }
 }
 
+/// A function that is evaluated asynchronously filters the hits of a search.
+#[tokio::test]
+async fn a_text_search_is_filtered_by_an_asynchronous_function() {
+    use arrow::array::{ArrayRef, AsArray, BooleanArray};
+    use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    };
+    use datafusion::prelude::col;
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct IsCart(Signature);
+
+    impl ScalarUDFImpl for IsCart {
+        fn name(&self) -> &'static str {
+            "is_cart"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+
+        fn return_type(&self, _: &[DataType]) -> datafusion::error::Result<DataType> {
+            Ok(DataType::Boolean)
+        }
+
+        fn invoke_with_args(
+            &self,
+            _: ScalarFunctionArgs,
+        ) -> datafusion::error::Result<ColumnarValue> {
+            datafusion::common::not_impl_err!("is_cart is asynchronous")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncScalarUDFImpl for IsCart {
+        async fn invoke_async_with_args(
+            &self,
+            args: ScalarFunctionArgs,
+        ) -> datafusion::error::Result<ColumnarValue> {
+            let services = args.args[0].to_array(args.number_rows)?;
+            let services = arrow::compute::cast(&services, &DataType::Utf8)?;
+            let found: BooleanArray = services
+                .as_string::<i32>()
+                .iter()
+                .map(|service| Some(service == Some("cart")))
+                .collect();
+            Ok(ColumnarValue::Array(Arc::new(found) as ArrayRef))
+        }
+    }
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let (ctx, table) = indexed_logs(
+        directory.path(),
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+            Field::new("service", DataType::Utf8, true),
+        ]),
+    )
+    .await;
+    run(
+        &ctx,
+        "INSERT INTO logs VALUES (1, 'connection refused', 'web'), (2, 'connection refused', 'cart')",
+    )
+    .await;
+    let is_cart = AsyncScalarUDF::new(Arc::new(IsCart(Signature::exact(
+        vec![DataType::Utf8],
+        Volatility::Stable,
+    ))))
+    .into_scalar_udf();
+    let found = refused(
+        &ctx,
+        &table,
+        Some(10),
+        Some(is_cart.call(vec![col("service")])),
+    )
+    .await;
+    assert_eq!(found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![2]);
+}
+
 /// A search reads a column that its data files were written without as NULL, and a column
 /// that was widened since at its new type.
 #[tokio::test]
@@ -2428,8 +2509,13 @@ async fn a_text_search_filters_on_added_and_widened_columns() {
     use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
     use datafusion::arrow::datatypes::TimeUnit;
     use datafusion::common::ScalarValue;
+    use datafusion::functions::core::expr_ext::FieldAccessor;
     use datafusion::prelude::{col, lit};
 
+    let meta = |unit| {
+        let at = Field::new("at", DataType::Timestamp(unit, None), true);
+        Field::new("meta", DataType::Struct(vec![at].into()), true)
+    };
     let directory = tempfile::tempdir().expect("temporary state directory");
     let before = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -2437,6 +2523,7 @@ async fn a_text_search_filters_on_added_and_widened_columns() {
         Field::new("size", DataType::Int32, true),
         Field::new("at", DataType::Timestamp(TimeUnit::Second, None), true),
         Field::new("cost", DataType::Decimal128(10, 2), true),
+        meta(TimeUnit::Second),
     ]);
     let after = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -2444,16 +2531,22 @@ async fn a_text_search_filters_on_added_and_widened_columns() {
         Field::new("size", DataType::Int64, true),
         Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, None), true),
         Field::new("cost", DataType::Decimal128(14, 4), true),
+        meta(TimeUnit::Microsecond),
         Field::new("region", DataType::Utf8, true),
     ]));
     let (ctx, table) = indexed_logs(directory.path(), before.clone()).await;
     run(
         &ctx,
         "INSERT INTO logs VALUES \
-         (1, 'connection refused', 1, '2026-01-01T00:00:01', 1.25), \
-         (2, 'connection refused', 2, '2026-01-01T00:00:02', 2.50)",
+         (1, 'connection refused', 1, '2026-01-01T00:00:01', 1.25, \
+          named_struct('at', TIMESTAMP '2026-01-01T00:00:01')), \
+         (2, 'connection refused', 2, '2026-01-01T00:00:02', 2.50, \
+          named_struct('at', TIMESTAMP '2026-01-01T00:00:02'))",
     )
     .await;
+    let planned_before = table
+        .local_text_search("refused", Some(1), false)
+        .expect("plan text search");
     let plan = match classify(
         &before,
         &after,
@@ -2471,9 +2564,26 @@ async fn a_text_search_filters_on_added_and_widened_columns() {
     run(
         &ctx,
         "INSERT INTO logs VALUES \
-         (3, 'connection refused', 5000000000, '2026-01-01T00:00:03.5', 3.1234, 'west')",
+         (3, 'connection refused', 5000000000, '2026-01-01T00:00:03.5', 3.1234, \
+          named_struct('at', TIMESTAMP '2026-01-01T00:00:03.5'), 'west')",
     )
     .await;
+
+    // Row 3 is at 3.5 s, which the schema this search was planned with can't hold.
+    let error = ctx
+        .read_table(planned_before)
+        .expect("read search")
+        .filter(col("at").eq(lit(ScalarValue::TimestampSecond(Some(1_767_225_603), None))))
+        .expect("filter")
+        .collect()
+        .await
+        .expect_err("a search planned before the column was widened");
+    assert!(
+        error
+            .to_string()
+            .contains("Column 'at' of table 'logs' changed"),
+        "{error}"
+    );
 
     for (filter, expected) in [
         (col("region").is_null(), vec![1, 2]),
@@ -2484,6 +2594,15 @@ async fn a_text_search_filters_on_added_and_widened_columns() {
                 Some(1_767_225_602_000_000),
                 None,
             ))),
+            vec![2, 3],
+        ),
+        (
+            col("meta")
+                .field("at")
+                .gt_eq(lit(ScalarValue::TimestampMicrosecond(
+                    Some(1_767_225_602_000_000),
+                    None,
+                ))),
             vec![2, 3],
         ),
         (
@@ -2508,6 +2627,8 @@ async fn a_text_search_filters_on_added_and_widened_columns() {
     let rows = ctx
         .read_table(found)
         .expect("read search")
+        .drop_columns(&["meta"])
+        .expect("drop meta")
         .sort(vec![col("id").sort(true, false)])
         .expect("sort")
         .collect()

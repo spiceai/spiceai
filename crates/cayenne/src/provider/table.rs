@@ -69498,6 +69498,61 @@ impl CayenneTableProvider {
     }
 }
 
+/// Whether a scan can present every value of a `from` column as `to` unchanged, or fail on
+/// the values it can't.
+fn reshapes_exactly(from: &DataType, to: &DataType) -> bool {
+    from == to
+        || (from.is_integer() && to.is_integer())
+        || (!from.is_nested()
+            && !to.is_nested()
+            && arrow_tools::schema_evolution::is_widening_cast(from, to))
+        || matches!(
+            (from, to),
+            (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+                | (
+                    DataType::Binary | DataType::LargeBinary,
+                    DataType::BinaryView
+                )
+        )
+}
+
+/// The error of a scan planned with `field`, whose column has since changed.
+fn scan_schema_changed(
+    provider: &CayenneTableProvider,
+    planned: &SchemaRef,
+    captured: &SchemaRef,
+    field: &Field,
+    new_type: &DataType,
+    new_nullable: bool,
+) -> DataFusionError {
+    let origin = provider.weak_self.get().map(|weak| {
+        let erased: std::sync::Weak<dyn TableProvider> =
+            std::sync::Weak::<CayenneTableProvider>::clone(weak);
+        erased
+    });
+    DataFusionError::External(Box::new(runtime_datafusion::error::ScanSchemaChanged {
+        table: provider.table_metadata.table_name.clone(),
+        column: field.name().clone(),
+        old_type: field.data_type().clone(),
+        new_type: new_type.clone(),
+        old_nullable: field.is_nullable(),
+        new_nullable,
+        planned: Arc::clone(planned),
+        captured: Arc::new(arrow_schema::Schema::new(
+            planned
+                .fields()
+                .iter()
+                .map(|planned| {
+                    captured
+                        .field_with_name(planned.name())
+                        .map_or_else(|_| planned.as_ref().clone(), Clone::clone)
+                })
+                .collect::<Vec<_>>(),
+        )),
+        origin,
+    }))
+}
+
 /// A scan built after its table took up a wider schema, projected back to the
 /// schema the query was planned against: each planned column by name, cast to
 /// its planned type. A value the planned type cannot hold fails the query
@@ -69523,19 +69578,7 @@ fn conform_scan_to_planned_schema(
         // Precision-reducing casts must never reshape a newly committed value.
         let from = built.data_type();
         let to = field.data_type();
-        let exact_type = from == to
-            || (from.is_integer() && to.is_integer())
-            || (!from.is_nested()
-                && !to.is_nested()
-                && arrow_tools::schema_evolution::is_widening_cast(from, to))
-            || matches!(
-                (from, to),
-                (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
-                    | (
-                        DataType::Binary | DataType::LargeBinary,
-                        DataType::BinaryView
-                    )
-            );
+        let exact_type = reshapes_exactly(from, to);
         // A JSON key column the scan appends after the table's columns is not
         // in the table's schema, and widening the table does not change it.
         let captured_nullable = captured
@@ -69543,34 +69586,14 @@ fn conform_scan_to_planned_schema(
             .map_or(field.is_nullable(), Field::is_nullable);
         let check_decimals = !exact_type && from.is_decimal() && to.is_decimal();
         if (!exact_type && !check_decimals) || (captured_nullable && !field.is_nullable()) {
-            let origin = provider.weak_self.get().map(|weak| {
-                let erased: std::sync::Weak<dyn TableProvider> =
-                    std::sync::Weak::<CayenneTableProvider>::clone(weak);
-                erased
-            });
-            return Err(DataFusionError::External(Box::new(
-                runtime_datafusion::error::ScanSchemaChanged {
-                    table: provider.table_metadata.table_name.clone(),
-                    column: field.name().clone(),
-                    old_type: to.clone(),
-                    new_type: from.clone(),
-                    old_nullable: field.is_nullable(),
-                    new_nullable: captured_nullable,
-                    planned: Arc::clone(planned),
-                    captured: Arc::new(arrow_schema::Schema::new(
-                        planned
-                            .fields()
-                            .iter()
-                            .map(|planned| {
-                                captured
-                                    .field_with_name(planned.name())
-                                    .map_or_else(|_| planned.as_ref().clone(), Clone::clone)
-                            })
-                            .collect::<Vec<_>>(),
-                    )),
-                    origin,
-                },
-            )));
+            return Err(scan_schema_changed(
+                provider,
+                planned,
+                captured,
+                field,
+                from,
+                captured_nullable,
+            ));
         }
         let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
         let expr: Arc<dyn PhysicalExpr> = if built.data_type() == field.data_type() {

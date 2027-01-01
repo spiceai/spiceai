@@ -272,26 +272,29 @@ impl RunFile {
                 sum_lengths(&read_range(store, path, self.row_lengths_bytes.clone()).await?)
             })
             .await?;
-        let start = self.row_lengths_bytes.start;
-        let ranges = row_length_ranges(start, deleted_rows.iter().copied());
-        let lengths = if ranges.len() <= MAX_DELETED_RANGES {
-            read_ranges(store, path, &ranges).await?
+        let scattered = deleted_rows
+            .windows(2)
+            .filter(|pair| pair[1] != pair[0] + 1)
+            .nth(MAX_DELETED_RANGES - 1)
+            .is_some();
+        let deleted = if scattered {
+            let bytes = read_range(store, path, self.row_lengths_bytes.clone()).await?;
+            let lengths = bytes.as_chunks::<{ size_of::<u64>() }>().0;
+            deleted_rows.iter().try_fold(0_u64, |sum, &row| {
+                let length = lengths.get(usize::try_from(row).ok()?)?;
+                sum.checked_add(u64::from_le_bytes(*length))
+            })
         } else {
-            let lengths = read_range(store, path, self.row_lengths_bytes.clone()).await?;
-            ranges
-                .iter()
-                .map(|range| {
-                    let from = usize::try_from(range.start - start).ok()?;
-                    let to = usize::try_from(range.end - start).ok()?;
-                    lengths.get(from..to).map(|slice| lengths.slice_ref(slice))
-                })
-                .collect::<Option<Vec<_>>>()
-                .context(OverflowSnafu)?
-        };
-        let deleted = lengths.iter().try_fold(0_u64, |sum, lengths| {
-            sum.checked_add(sum_lengths(lengths)?)
-                .context(OverflowSnafu)
-        })?;
+            let ranges =
+                row_length_ranges(self.row_lengths_bytes.start, deleted_rows.iter().copied());
+            let mut sum = Some(0_u64);
+            for lengths in read_ranges(store, path, &ranges).await? {
+                let lengths = sum_lengths(&lengths)?;
+                sum = sum.and_then(|sum| sum.checked_add(lengths));
+            }
+            sum
+        }
+        .context(OverflowSnafu)?;
         total.checked_sub(deleted).context(OverflowSnafu)
     }
 }

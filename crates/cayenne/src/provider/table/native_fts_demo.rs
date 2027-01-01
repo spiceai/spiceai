@@ -591,6 +591,25 @@ impl NativeTextQuery {
         data.held =
             held::HeldIndex::prepare(table, input.held, Arc::clone(store), &mut live, &mut runs)
                 .await?;
+        // A hit must not be filtered or returned at less precision than it was written with.
+        let captured = table.table_schema();
+        for field in self.table_schema.fields() {
+            let Ok(current) = captured.field_with_name(field.name()) else {
+                continue;
+            };
+            if !super::reshapes_exactly(current.data_type(), field.data_type())
+                || (current.is_nullable() && !field.is_nullable())
+            {
+                return Err(super::scan_schema_changed(
+                    table,
+                    &self.table_schema,
+                    &captured,
+                    field,
+                    current.data_type(),
+                    current.is_nullable(),
+                ));
+            }
+        }
         Ok(Prepared {
             data,
             live,
@@ -1320,6 +1339,8 @@ fn row_filter(filter: &Expr, schema: &Schema) -> bool {
     let _ = filter.apply(|expr| {
         row_only &= match expr {
             Expr::Column(column) => schema.field_with_name(&column.name).is_ok(),
+            // An asynchronous function runs only in a plan of its own, above the scan.
+            Expr::ScalarFunction(function) => function.func.as_async().is_none(),
             Expr::ScalarSubquery(_)
             | Expr::InSubquery(_)
             | Expr::Exists(_)
@@ -1895,6 +1916,21 @@ async fn live_field_bytes(
         .ok_or_else(|| invalid("Native text length overflow"))
 }
 
+fn holds_time_or_decimal(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| holds_time_or_decimal(field.data_type())),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => holds_time_or_decimal(field.data_type()),
+        data_type => data_type.is_temporal() || data_type.is_decimal(),
+    }
+}
+
 /// The rows `rows` of `fields` of the Vortex file `object`, in row order. Vortex reads only
 /// the segments that hold those rows. A column that the file does not hold is NULL.
 async fn read_file_rows(
@@ -1991,7 +2027,7 @@ async fn read_file_rows(
     // Vortex exports a time or a decimal only at the precision it is stored with. A column
     // widened since the file was written is read as stored, then cast.
     let widened = fields.iter().any(|field| {
-        (field.data_type().is_temporal() || field.data_type().is_decimal())
+        holds_time_or_decimal(field.data_type())
             && crate::stats::ARROW_SESSION
                 .from_arrow_field(field)
                 .ok()
