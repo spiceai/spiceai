@@ -2510,8 +2510,8 @@ impl DataFusion {
                             false,
                         )
                         .await?;
-                    // A file acceleration is only swapped for a prepared table when its writer
-                    // changes.
+                    // A file acceleration is only swapped for a prepared table that reopens the
+                    // same committed state, as after a change of writer.
                     if let Some(recovery) = &recovery {
                         ready_after_replay = self
                             .replay_ingest_log(&dataset_table_ref, recovery, true)

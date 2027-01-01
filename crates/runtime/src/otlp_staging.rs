@@ -103,10 +103,11 @@ limitations under the License.
 //! sending later batches and starts a new slice, in which the exports of a
 //! batch it was staging then are staged again. Once a lane observes dataset
 //! retirement, it starts no retry, stops waiting for uncertain sends already
-//! underway, and refuses definitely uncommitted batches. A table reopened
-//! because the dataset's writer changed retires no lane: its batches wait for
-//! the new writer. A batch that cannot be staged fails its exports, and the
-//! lane's next batch takes its number.
+//! underway, and refuses definitely uncommitted batches. A table
+//! swapped for one that reopens the same committed state, as after a change of
+//! writer, retires no lane: its batches wait for the writer. A batch that
+//! cannot be staged fails its exports, and the lane's next batch takes its
+//! number.
 //!
 //! Each stager is observed at every metrics collection, labelled by
 //! `dataset` and `signal`: `otlp_staging_lanes_active` (lanes holding a
@@ -457,9 +458,9 @@ pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
 /// when it stopped. Called once the dataset's table is registered and before the dataset is
 /// ready.
 ///
-/// `writer_changed` says that the table reopens the committed state of the one before it in
-/// the other role. A batch sent again is then still known by its slice and number, so the
-/// dataset's lanes go on, and their exports wait for the writer, which may be this instance now.
+/// `writer_changed` says that the table reopens the committed state of the one before it, as
+/// after a change of writer. A batch sent again is then still known by its slice and number, so
+/// the dataset's lanes go on, and their exports wait for the writer, which may be this instance.
 ///
 /// # Errors
 ///
