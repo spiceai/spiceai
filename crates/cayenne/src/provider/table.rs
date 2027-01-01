@@ -52454,6 +52454,28 @@ impl CayenneTableProvider {
         Some(publication.read_owned().await)
     }
 
+    /// Fence this table's deferred publishes once its log serves another
+    /// writer's state, and say whether they are fenced. A closed gate can still
+    /// have a last commit on the way. Only after the log itself has become a
+    /// replica is its head decisive: a deferred publish is either already in
+    /// that head or never lands.
+    fn fence_publishes_after_takeover(&self) -> bool {
+        if self.held_publishes.borrow().fenced {
+            return true;
+        }
+        let taken_over = self.table_writes.ended()
+            && self
+                .catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                .is_some_and(|native| native.serves_replica_state(&self.table_metadata.table_id));
+        if taken_over {
+            self.held_publishes
+                .send_modify(|scopes| scopes.fenced = true);
+        }
+        taken_over
+    }
+
     /// `write_lock`, for a follow of the dataset head. Once another instance may
     /// write the dataset ([`Self::may_have_been_taken_over`]), the follow can
     /// reload the table only when no local publish can change the reloaded
@@ -52494,19 +52516,8 @@ impl CayenneTableProvider {
             if !self.may_have_been_taken_over() && !self.reload_incomplete() {
                 return Ok(guard);
             }
-            // A closed gate can still have a last commit on the way. Only
-            // after the log itself has become a replica is its head decisive:
-            // a deferred publish is either already in that head or fenced.
-            if self.table_writes.ended()
-                && self.has_held_publishes()
-                && let Some(native) =
-                    self.catalog
-                        .as_any()
-                        .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
-                && native.serves_replica_state(&self.table_metadata.table_id)
-            {
-                self.held_publishes
-                    .send_modify(|scopes| scopes.fenced = true);
+            if self.has_held_publishes() {
+                self.fence_publishes_after_takeover();
             }
             if self.scope_delays_reload() {
                 return Err(Error::Internal {
@@ -55074,7 +55085,7 @@ impl CayenneTableProvider {
             // The scope still learns of a refused commit from the log.
             // Once the log has switched to replica state, that state's
             // reload also settles what this table must serve.
-            if !table.held_publishes.borrow().fenced {
+            if !table.fence_publishes_after_takeover() {
                 table.mark_publication_outcome_unknown();
             }
             table.clear_cached_pk_keyset();

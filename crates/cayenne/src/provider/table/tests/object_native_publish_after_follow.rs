@@ -567,6 +567,44 @@ async fn a_takeover_settles_a_deferred_inline_write_before_it_publishes(#[case] 
     table.holds_inline(count).await;
 }
 
+/// At a takeover the log refuses the old writer's last commit, and its scope is
+/// dropped before any query reads the new head. A query must not be refused.
+#[rstest::rstest]
+#[case::committed(true)]
+#[case::refused(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_abandoned_at_a_takeover_refuses_no_query(#[case] committed: bool) {
+    let table = Table::create(false).await;
+    insert(&table.ctx, 1, 10).await;
+    let write = table.buffer(11, 20, true).await;
+    if committed {
+        table.commit(&write).await;
+    }
+    table.provider.table_writes.hold_until_boot_ns(0);
+    let (_, next) = table.reopen(true).await;
+    insert(&next, 21, 30).await;
+    if committed {
+        table
+            .catalog
+            .follow_replica_view(table.provider.table_id(), 0)
+            .await
+            .expect("the log reads the new head");
+    } else {
+        write
+            .commit_pending_for(table.catalog.as_ref(), table.provider.table_id())
+            .await
+            .expect_err("the old commit cannot land after the takeover");
+    }
+    drop(write);
+    assert!(!table.provider.refuses_work_until_reload());
+    let expected: Vec<i64> = (1..=30)
+        .filter(|id| committed || !(11..=20).contains(id))
+        .collect();
+    assert_eq!(served_ids(&table.ctx).await, expected);
+    let count = i64::try_from(expected.len()).expect("row count");
+    table.holds_inline(count).await;
+}
+
 async fn served_ids(ctx: &SessionContext) -> Vec<i64> {
     let batches = ctx
         .sql("SELECT id FROM logs ORDER BY id")
