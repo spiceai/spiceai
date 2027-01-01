@@ -10,7 +10,7 @@ sources:
   lake: { kind: rustfs }
 
 matrix:
-  reload: [replace, cancel, remove]
+  reload: [replace, cancel, reopen, remove]
 
 spicepod:
   version: v1
@@ -57,6 +57,11 @@ steps:
   - assert-log: { contains: 'check_availability_interval' }
     eventually: 20s
   - stop-source: lake
+  # Let the writer lease lapse only in the reopen case. The same two edits
+  # must leave the same rows whether a reopen is pending or not.
+  - assert-log: { contains: "Failed to reopen dataset 'items'" }
+    eventually: 120s
+    when: { reload: reopen }
   - edit-spicepod:
       spicepod:
         name: retrying
@@ -86,7 +91,7 @@ steps:
             acceleration: { <<: *full, mode: memory, write_mode: write_back }
           - *invalid
           - *child
-    when: { reload: cancel }
+    when: { reload: [cancel, reopen] }
   - edit-spicepod:
       spicepod:
         name: cancelled
@@ -95,12 +100,18 @@ steps:
     when: { reload: remove }
   - assert-log: { contains: 'acceleration.write_mode: write_back' }
     eventually: 20s
-    when: { reload: [cancel, remove] }
+    when: { reload: [cancel, reopen, remove] }
   - http: { path: /v1/spicepods }
     expect: { status: 200, body-contains: cancelled }
     eventually: 60s
-    when: { reload: [cancel, remove] }
+    when: { reload: [cancel, reopen, remove] }
   - start-source: lake
+  # A query can still read the old registration before the writer reopens.
+  - assert-log: { count: { 'Dataset items registered': '>=2' } }
+    eventually: 60s
+    when: { reload: reopen }
+  - refresh: items
+    when: { reload: reopen }
   - &replacement
     query: SELECT * FROM items
     oracle-sql: SELECT * FROM items WHERE id <= 100
@@ -113,12 +124,28 @@ steps:
     query: SELECT * FROM items
     oracle-sql: SELECT * FROM items
     eventually: 60s
-    when: { reload: cancel }
+    when: { reload: [cancel, reopen] }
   - { <<: *original, query: SELECT * FROM reader, eventually: 20s }
   - { <<: *original, query: SELECT * FROM indirect, eventually: 20s }
   - { <<: *original, query: SELECT * FROM reader_view, eventually: 20s }
   - assert-log: { count: { 'Unloaded dataset reader': 0 } }
     when: { reload: cancel }
+  # A subsequent valid edit must replace the retained definition.
+  - edit-spicepod:
+      spicepod:
+        name: corrected
+        datasets:
+          - <<: *parent
+            acceleration: { <<: *full, refresh_sql: 'SELECT * FROM items WHERE id > 750' }
+          - { from: 'localpod:items', name: reader }
+          - *child
+    when: { reload: [cancel, reopen] }
+  - &corrected
+    query: SELECT * FROM items
+    oracle-sql: SELECT * FROM items WHERE id > 750
+    eventually: 60s
+    when: { reload: [cancel, reopen] }
+  - { <<: *corrected, query: SELECT * FROM indirect, eventually: 20s }
   - { <<: *original, when: { reload: remove } }
   - query: SELECT * FROM reader
     expect-error: "table 'spice.public.reader' not found"
