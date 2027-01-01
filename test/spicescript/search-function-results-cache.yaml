@@ -169,6 +169,8 @@ steps:
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
   - http: { method: POST, path: /v1/sql, body: "SELECT t.id FROM (VALUES (5)) AS q(n) CROSS JOIN LATERAL rrf(text_search(docs, 'zulu'), text_search(docs, 'zulu unique'), limit => q.n) AS t ORDER BY t.id" }
     expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM named_hits ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
 
   # Then `docs`: the results that search it are evicted, and the ones that
   # search `vdocs` stay.
