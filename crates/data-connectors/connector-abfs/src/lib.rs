@@ -203,7 +203,11 @@ impl AzureBlobFS {
             return Ok(());
         };
         let names_account = |url: &str| Url::parse(url).is_ok_and(|url| !url.username().is_empty());
-        if !self.is_set("account") && names_account(&dataset.from) && !names_account(schema_source)
+        // The emulator has an account of its own.
+        if !self.is_set("account")
+            && !self.is_true("use_emulator")
+            && names_account(&dataset.from)
+            && !names_account(schema_source)
         {
             return Err(self.refused(
                 dataset,
@@ -967,5 +971,20 @@ mod tests {
             let checked = connector.check_store_settings(&dataset);
             assert_eq!(checked.is_ok(), accepted, "{schema_source}: {checked:?}");
         }
+
+        let emulator = create_test_connector(
+            create_test_parameters(vec![(
+                "abfs_use_emulator".to_string(),
+                "true".to_string().into(),
+            )])
+            .await,
+        );
+        dataset.params.insert(
+            "schema_source_path".to_string(),
+            "abfs://container/path/a.csv".to_string(),
+        );
+        emulator
+            .check_store_settings(&dataset)
+            .expect("the emulator has an account of its own");
     }
 }
