@@ -1019,9 +1019,7 @@ fn postgres_can_translate(
 ) -> bool {
     let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
     let operand_is = |operand: &Expr, accepts: fn(&DataType) -> bool| {
-        operand
-            .get_type(scope)
-            .is_ok_and(|data_type| accepts(&data_type))
+        operand_type(operand, scope).is_some_and(|data_type| accepts(&data_type))
     };
     match (call.func.name(), call.args.as_slice()) {
         ("date_bin", [stride, source, _]) => {
@@ -1037,13 +1035,11 @@ fn postgres_can_translate(
         ("date_part", [Expr::Literal(field, _), source]) => {
             field.try_as_str().flatten().is_some_and(|field| {
                 names_one_of(field, POSTGRES_DATE_PART_FIELDS)
-                    && source
-                        .get_type(scope)
-                        .is_ok_and(|data_type| match data_type {
-                            DataType::Duration(_) => false,
-                            DataType::Interval(_) => !field.eq_ignore_ascii_case("epoch"),
-                            _ => true,
-                        })
+                    && operand_type(source, scope).is_some_and(|data_type| match data_type {
+                        DataType::Duration(_) => false,
+                        DataType::Interval(_) => !field.eq_ignore_ascii_case("epoch"),
+                        _ => true,
+                    })
             })
         }
         ("log", args) => args.len() == 1,
@@ -2690,6 +2686,29 @@ mod tests {
                 datafusion::functions::math::expr_fn::abs(col("t.missing")).eq(lit(1)),
                 false,
             ),
+        ] {
+            assert_eq!(support.supports(&filter, Some(&scope)), sent, "{filter}");
+        }
+    }
+
+    /// The same for `PostgreSQL`.
+    #[test]
+    fn postgres_reads_the_type_of_a_qualified_column_in_a_scan_filter() {
+        use datafusion::functions::datetime::expr_fn::date_part;
+        use datafusion::functions::expr_fn::round;
+
+        let scope = DFSchema::try_from(Schema::new(vec![
+            Field::new("i", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+        ]))
+        .expect("schema");
+        let support = deny_spice_functions_for_postgres_table_providers();
+        for (filter, sent) in [
+            (date_part(lit("year"), col("t.ts")).eq(lit(2024)), true),
+            (round(vec![col("t.i"), lit(2)]).eq(lit(1)), true),
+            (round(vec![col("t.f"), lit(2)]).eq(lit(1)), false),
+            (date_part(lit("year"), col("t.missing")).eq(lit(1)), false),
         ] {
             assert_eq!(support.supports(&filter, Some(&scope)), sent, "{filter}");
         }
