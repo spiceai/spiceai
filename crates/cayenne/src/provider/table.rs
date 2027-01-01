@@ -15605,6 +15605,7 @@ impl CayenneTableProvider {
                         .unwrap_or_else(|_| {
                             Err("Full-text index encoding task panicked".to_owned().into())
                         });
+                        drop(group);
                         let _ = send.send(result);
                     });
                     let (run, run_memory) = receive
