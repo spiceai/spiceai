@@ -24,7 +24,6 @@ use arrow_schema::SchemaRef;
 use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, WideningPlan, classify};
 use async_trait::async_trait;
 use cayenne::CayenneTransaction;
-use cayenne::catalog::CatalogError;
 use cayenne::{CayenneStagedAppend, CayenneTableProvider, transform_schema_for_vortex};
 use data_accelerator_api::store::BoxError;
 use data_accelerator_api::{
@@ -37,78 +36,8 @@ use datafusion::common::Statistics;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use runtime_acceleration::{error_causes, is_transient_object_store_failure};
-use vortex_datafusion::FileUploadError;
 
 use crate::CayenneAccelerator;
-
-/// Whether `error` stopped a write to a Cayenne table before it committed, for a cause
-/// that can pass. Only the table's own storage counts: the source may read an object
-/// store too, and its errors are classified where the source is read.
-fn is_interrupted_write(error: &DataFusionError) -> bool {
-    error_causes(error).any(|cause| match cause.downcast_ref::<CatalogError>() {
-        Some(CatalogError::WriteStopped { .. }) => true,
-        Some(CatalogError::NotSaved { source, .. }) => can_pass(source.as_ref()),
-        Some(
-            CatalogError::LocationUnreachable { source, .. } | CatalogError::ObjectStore { source },
-        ) => can_pass(source),
-        Some(CatalogError::InvalidOperationCausedBy { source }) => {
-            source.is::<object_store::Error>() && can_pass(source.as_ref())
-        }
-        Some(_) => false,
-        None => {
-            use cayenne::provider::Error;
-            cause.is::<FileUploadError>() && can_pass(cause)
-                || match cause.downcast_ref::<Error>() {
-                    Some(Error::IndexNotUploaded { source, .. }) => can_pass(source.as_ref()),
-                    // A deletion vector's upload.
-                    Some(Error::IoError { source }) => can_pass(source),
-                    _ => false,
-                }
-        }
-    })
-}
-
-/// Whether `error` is a request to a remote store that got no whole answer, or an answer
-/// that sending it again can change. A local disk's failure is neither.
-fn can_pass(error: &(dyn std::error::Error + 'static)) -> bool {
-    use object_store::RetryError;
-    use object_store::client::{HttpError, HttpErrorKind};
-
-    if !is_transient_object_store_failure(error) {
-        return false;
-    }
-    let answered = error_causes(error)
-        .filter_map(|cause| cause.downcast_ref::<RetryError>())
-        .find_map(|request| Some((request.status()?, request.body().unwrap_or_default())));
-    if let Some((status, body)) = answered {
-        return match status.as_u16() {
-            501 => false,
-            408 | 429 | 500.. => true,
-            // S3 also reports a passing failure in the body of a 400 or a 200.
-            _ => body
-                .split_once("<Code>")
-                .and_then(|(_, rest)| rest.split_once("</Code>"))
-                .is_some_and(|(code, _)| {
-                    matches!(
-                        code.trim(),
-                        "InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout"
-                    )
-                }),
-        };
-    }
-    error_causes(error)
-        .filter_map(|cause| cause.downcast_ref::<HttpError>())
-        .any(|request| {
-            matches!(
-                request.kind(),
-                HttpErrorKind::Connect
-                    | HttpErrorKind::Request
-                    | HttpErrorKind::Timeout
-                    | HttpErrorKind::Interrupted
-            )
-        })
-}
 
 #[derive(Debug)]
 pub struct CayenneStore(pub Arc<CayenneTableProvider>);
@@ -282,16 +211,16 @@ impl AcceleratedStore for CayenneStore {
         self.0.refused_until_renewal(error)
     }
 
-    fn overwrite_interrupted(&self, error: &DataFusionError) -> bool {
-        self.0.may_write_again() && is_interrupted_write(error)
-    }
-
     async fn takes_versioned_append(&self) -> bool {
         self.0.takes_versioned_append().await
     }
 
     async fn prepare_scan_view_for_reads(&self) {
         self.0.prepare_scan_view_for_reads().await;
+    }
+
+    fn retire_scan_views(&self) {
+        self.0.retire_scan_views();
     }
 
     async fn follow_committed_revision(&self) -> Result<u64, BoxError> {
@@ -602,263 +531,5 @@ mod tests {
             .is_err(),
             "a commit that stopped mid-way leaves its outcome unknown"
         );
-    }
-}
-
-#[cfg(test)]
-mod interrupted_write_tests {
-    use super::*;
-
-    fn catalog(error: CatalogError) -> DataFusionError {
-        DataFusionError::External(Box::new(error))
-    }
-
-    fn not_saved(source: object_store::Error) -> DataFusionError {
-        catalog(CatalogError::NotSaved {
-            message: "not saved".to_string(),
-            source: Arc::new(source),
-        })
-    }
-
-    fn index_not_uploaded(source: object_store::Error) -> cayenne::provider::Error {
-        cayenne::provider::Error::IndexNotUploaded {
-            operation: "write an index",
-            table: "t".to_string(),
-            source: Box::new(source),
-        }
-    }
-
-    /// An S3 store that answers every request with `answer` and closes the connection.
-    async fn store_answering(answer: String) -> object_store::aws::AmazonS3 {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a free port");
-        let address = listener.local_addr().expect("the listener's address");
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = [0; 8192];
-                let _ = stream.read(&mut request).await;
-                let _ = stream.write_all(answer.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        });
-        object_store::aws::AmazonS3Builder::new()
-            .with_bucket_name("b")
-            .with_region("us-east-1")
-            .with_endpoint(format!("http://{address}"))
-            .with_allow_http(true)
-            .with_access_key_id("k")
-            .with_secret_access_key("s")
-            .with_retry(object_store::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            })
-            .build()
-            .expect("a store")
-    }
-
-    /// The error of an upload that the store answers with `status` and `body`.
-    async fn answered(status: &str, body: &str) -> object_store::Error {
-        use object_store::ObjectStoreExt;
-
-        store_answering(format!(
-            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        ))
-        .await
-        .put(&object_store::path::Path::from("p"), "x".into())
-        .await
-        .expect_err("the store answers with an error")
-    }
-
-    async fn unavailable() -> object_store::Error {
-        answered("503 Service Unavailable", "").await
-    }
-
-    #[tokio::test]
-    async fn a_request_the_store_refuses_is_not_an_interruption() {
-        for (status, body, interrupted) in [
-            ("503 Service Unavailable", "", true),
-            ("500 Internal Server Error", "", true),
-            ("429 Too Many Requests", "", true),
-            (
-                "400 Bad Request",
-                "<Error><Code>RequestTimeout</Code></Error>",
-                true,
-            ),
-            (
-                "400 Bad Request",
-                "<Error><Code>InvalidRequest</Code></Error>",
-                false,
-            ),
-            (
-                "400 Bad Request",
-                "<Error><Code> RequestTimeout </Code></Error>",
-                true,
-            ),
-            ("413 Content Too Large", "", false),
-            ("501 Not Implemented", "", false),
-            ("403 Forbidden", "", false),
-        ] {
-            let error = answered(status, body).await;
-            let text = error.to_string();
-            assert!(text.contains(&status[..3]), "{status}: {text}");
-            assert_eq!(
-                is_interrupted_write(&not_saved(error)),
-                interrupted,
-                "{status} {body}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_failure_reported_with_a_200_is_judged_by_its_code() {
-        use object_store::ObjectStoreExt;
-
-        for (code, interrupted) in [("SlowDown", true), ("AccessDenied", false)] {
-            let body = format!("<Error><Code>{code}</Code></Error>");
-            let path = object_store::path::Path::from("p");
-            let error = store_answering(format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            ))
-            .await
-            .copy(&path, &path)
-            .await
-            .expect_err("the body is an error");
-            assert!(error.to_string().contains(code), "{code}: {error}");
-            assert_eq!(
-                is_interrupted_write(&not_saved(error)),
-                interrupted,
-                "{code}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn an_answer_that_is_cut_off_is_an_interruption() {
-        use object_store::ObjectStoreExt;
-
-        let error = store_answering(
-            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n<Init".to_string(),
-        )
-        .await
-        .put_multipart(&object_store::path::Path::from("p"))
-        .await
-        .expect_err("the answer ends early");
-        assert!(
-            !error_causes(&error).any(<dyn std::error::Error>::is::<object_store::RetryError>),
-            "the request itself succeeded: {error:?}"
-        );
-        assert!(is_interrupted_write(&not_saved(error)));
-    }
-
-    #[tokio::test]
-    async fn a_request_with_no_answer_is_an_interruption() {
-        use object_store::ObjectStoreExt;
-
-        let error = store_answering(String::new())
-            .await
-            .put(&object_store::path::Path::from("p"), "x".into())
-            .await
-            .expect_err("the connection closes unanswered");
-        assert!(is_interrupted_write(&not_saved(error)));
-    }
-
-    #[tokio::test]
-    async fn a_redirect_to_nowhere_is_not_an_interruption() {
-        let error = answered("301 Moved Permanently", "").await;
-        assert!(!is_interrupted_write(&not_saved(error)));
-    }
-
-    #[tokio::test]
-    async fn a_local_disk_failure_is_not_an_interruption() {
-        use object_store::ObjectStoreExt;
-
-        let dir = tempfile::tempdir().expect("a directory");
-        std::fs::write(dir.path().join("file"), "x").expect("a file");
-        let error = object_store::local::LocalFileSystem::new_with_prefix(dir.path())
-            .expect("a store")
-            .put(&object_store::path::Path::from("file/p"), "x".into())
-            .await
-            .expect_err("a file is not a directory");
-        assert!(
-            is_transient_object_store_failure(&error),
-            "the store reports it as a generic error: {error:?}"
-        );
-        assert!(!is_interrupted_write(&not_saved(error)));
-    }
-
-    #[tokio::test]
-    async fn only_a_passing_failure_of_the_tables_own_storage_is_an_interruption() {
-        for (description, error, interrupted) in [
-            ("commit not saved", not_saved(unavailable().await), true),
-            (
-                "write stopped by a late lease",
-                catalog(CatalogError::WriteStopped {
-                    message: "stopped".to_string(),
-                }),
-                true,
-            ),
-            (
-                "statistics not uploaded",
-                catalog(CatalogError::InvalidOperationCausedBy {
-                    source: Box::new(unavailable().await),
-                }),
-                true,
-            ),
-            (
-                "an invalid change that names a store error further down",
-                catalog(CatalogError::InvalidOperationCausedBy {
-                    source: Box::new(DataFusionError::ObjectStore(Box::new(unavailable().await))),
-                }),
-                false,
-            ),
-            (
-                "lookup index not uploaded",
-                catalog(CatalogError::InvalidOperation {
-                    message: "index".to_string(),
-                    source: Box::new(index_not_uploaded(unavailable().await)),
-                }),
-                true,
-            ),
-            (
-                "full-text index not uploaded",
-                index_not_uploaded(unavailable().await).into(),
-                true,
-            ),
-            (
-                "deletion vector not uploaded",
-                cayenne::provider::Error::IoError {
-                    source: std::io::Error::other(unavailable().await),
-                }
-                .into(),
-                true,
-            ),
-            (
-                "deletion vector not written to a full disk",
-                cayenne::provider::Error::IoError {
-                    source: std::io::ErrorKind::StorageFull.into(),
-                }
-                .into(),
-                false,
-            ),
-            (
-                "any other refused change",
-                catalog(CatalogError::InvalidOperationNoSource {
-                    message: "refused".to_string(),
-                }),
-                false,
-            ),
-            (
-                "a store the source reads",
-                DataFusionError::ObjectStore(Box::new(unavailable().await)),
-                false,
-            ),
-        ] {
-            assert_eq!(is_interrupted_write(&error), interrupted, "{description}");
-        }
     }
 }

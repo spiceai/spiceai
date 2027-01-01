@@ -859,6 +859,15 @@ async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
         false
     });
 
+    let started = a
+        .ctx
+        .sql(&format!("INSERT OVERWRITE {TABLE} VALUES (1, 10)"))
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("A starts a write while its lease is good");
+
     // The renewal's read of the lease waits, so the renewal is late, not failed.
     a.requests
         .gate_reads(|path| path.as_ref().ends_with("/leases/writer.json"));
@@ -880,6 +889,13 @@ async fn a_late_renewal_at_the_same_generation_is_not_a_change_of_writer() {
     assert!(
         table.refused_until_renewal(&refused),
         "a write the late renewal refused is sent again"
+    );
+    let stopped_while_running = datafusion::physical_plan::collect(started, a.ctx.task_ctx())
+        .await
+        .expect_err("past its lease's deadline, A commits no write it had started");
+    assert!(
+        table.refused_until_renewal(&stopped_while_running),
+        "a write the late renewal stopped is sent again: {stopped_while_running}"
     );
 
     a.requests.open_reads();
@@ -5232,6 +5248,7 @@ async fn a_run_over_a_file_of_a_snapshot_not_yet_live_is_not_retired() {
                 recorded_statistics: None,
                 partition_values: None,
                 sketch_pending: false,
+                layout: None,
             }],
         )
         .await

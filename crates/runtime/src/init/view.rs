@@ -168,6 +168,33 @@ fn order_views_by_dependencies(validated_views: &[ValidatedView]) -> Option<Vec<
 /// The tables a view's SQL reads: each resolved name, with the name as written.
 type TablesRead = HashMap<ResolvedTableReference, TableReference>;
 
+/// Whether `view` reads one of `tables`, directly or through other views, by what each
+/// view reads itself (`reads`).
+fn reads_any_of(
+    view: &ResolvedTableReference,
+    reads: &HashMap<ResolvedTableReference, Option<TablesRead>>,
+    tables: &HashSet<ResolvedTableReference>,
+) -> bool {
+    let mut seen = HashSet::from([view]);
+    let mut queue = vec![view];
+    while let Some(reader) = queue.pop() {
+        for table in reads
+            .get(reader)
+            .into_iter()
+            .flatten()
+            .flat_map(HashMap::keys)
+        {
+            if tables.contains(table) {
+                return true;
+            }
+            if seen.insert(table) {
+                queue.push(table);
+            }
+        }
+    }
+    false
+}
+
 /// The tables a view's SQL reads: every table the planner looks up to plan it,
 /// including tables only a subquery reads, and the tables its table functions
 /// search, and no CTEs. `None` when the SQL
@@ -381,16 +408,19 @@ impl Runtime {
     /// catalog table, a dataset that is not loading (it failed accelerator
     /// initialization, waits on a snapshot, or is chained deeper behind another
     /// dataset), or a view in or behind a cycle of views — waits for every startup dataset instead,
-    /// which is what every view did before. A view a Spicepod change has already
+    /// except those in `awaiting_writer`. A view a Spicepod change has already
     /// taken over is left to that change. An accelerated view with an existing
     /// acceleration to serve from waits for nothing: it registers from that
     /// acceleration, and refreshes once what it reads is ready.
     ///
-    /// Returns the tasks loading the views.
+    /// Returns the tasks loading the views, without those of views that read one of
+    /// `awaiting_writer`: startup datasets whose loads can wait for another instance
+    /// for as long as both run. These views wait too, and startup does not wait for them.
     pub(crate) fn load_views(
         self: Arc<Self>,
         app: &Arc<App>,
         dataset_done: &HashMap<ResolvedTableReference, CancellationToken>,
+        awaiting_writer: &HashSet<ResolvedTableReference>,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         // `LogErrors(false)`: `load_datasets` is this function's only caller and it has
         // already validated the same views with `LogErrors(true)` before its snapshot
@@ -473,16 +503,22 @@ impl Runtime {
                 waits_for_every_dataset = true;
             }
             if waits_for_every_dataset {
-                waits.extend(dataset_done.iter().map(|(name, token)| {
-                    let name = dataset_names
-                        .get(name)
-                        .map_or_else(|| name.to_string(), ToString::to_string);
-                    (name, token.clone())
-                }));
+                waits.extend(
+                    dataset_done
+                        .iter()
+                        .filter(|(name, _)| !awaiting_writer.contains(name))
+                        .map(|(name, token)| {
+                            let name = dataset_names
+                                .get(name)
+                                .map_or_else(|| name.to_string(), ToString::to_string);
+                            (name, token.clone())
+                        }),
+                );
             }
+            let awaits_writer = reads_any_of(&resolved, &reads, awaiting_writer);
 
             let runtime = Arc::clone(&self);
-            tasks.push(tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let done = done.drop_guard();
                 let superseded = view_load.token();
                 let shutdown = runtime.status.shutdown_token();
@@ -545,7 +581,10 @@ impl Runtime {
                     let view_name = &view.name;
                     tracing::error!("Unable to load view {view_name}: {e}");
                 }
-            }));
+            });
+            if !awaits_writer {
+                tasks.push(task);
+            }
         }
 
         tasks

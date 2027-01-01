@@ -351,15 +351,17 @@ impl TableSink {
             );
             run_on_write_failed(&providers_before_write, &self.sink_indexes).await;
             // An overwrite is one commit, so making it again replaces the same rows. An
-            // append may have committed part of its rows, and would store them twice.
-            let interrupted = overwrite == InsertOp::Overwrite
-                && crate::accelerated::write::dual_write::cayenne_overwrite_interrupted(
+            // append may have committed part of its rows before the lease was late.
+            let refused_until_renewal = overwrite == InsertOp::Overwrite
+                && crate::accelerated::write::dual_write::cayenne_refused_until_renewal(
                     &self.table_provider,
                     &e,
                 )
                 .await;
             return Err(match retry_from_df_error(e) {
-                RetryError::Permanent(error) if interrupted => RetryError::transient(error),
+                RetryError::Permanent(error) if refused_until_renewal => {
+                    RetryError::transient(error)
+                }
                 error => error,
             });
         }

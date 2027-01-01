@@ -291,18 +291,19 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     fn ensure_writes_allowed(&self) -> datafusion::error::Result<()>;
 
     /// Whether `error` is this table's refusal of a write while the renewal of
-    /// this instance's writer lease is late: the write changed nothing, and
-    /// succeeds if sent again once the renewal lands.
+    /// this instance's writer lease is late, before it started or while it ran.
+    /// It succeeds if sent again once the renewal lands, and then stores rows
+    /// twice if it is an append that had committed some of them.
     fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool;
-
-    /// Whether an overwrite of this table that failed with `error` committed nothing and
-    /// may succeed if made again: its storage failed for a while, or the renewal of this
-    /// instance's writer lease is late.
-    fn overwrite_interrupted(&self, error: &datafusion::error::DataFusionError) -> bool;
 
     async fn takes_versioned_append(&self) -> bool;
 
     async fn prepare_scan_view_for_reads(&self);
+
+    /// Makes every scan that starts after this call read at least the writes
+    /// visible now, even where the store lets a scan reuse a slightly older
+    /// view of the table.
+    fn retire_scan_views(&self);
 
     /// Confirms the table's committed head and returns the catalog revision the
     /// table now holds. A replica calls it to learn when the writer committed, so

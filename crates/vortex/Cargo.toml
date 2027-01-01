@@ -40,7 +40,6 @@ object_store = { workspace = true }
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
 roaring = { workspace = true }
-snafu = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "time"] }
 tokio-stream = { workspace = true }
 tracing = { workspace = true, features = ["std", "attributes"] }

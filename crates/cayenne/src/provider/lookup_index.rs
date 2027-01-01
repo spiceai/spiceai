@@ -2896,10 +2896,10 @@ impl LookupIndexState {
                 };
                 let path = persisted.path(key, &record.run_name);
                 persisted.upload_run(&path, bytes).await.map_err(|source| {
-                    super::Error::IndexNotUploaded {
+                    super::Error::ObjectStore {
                         operation: "write a lookup index run",
                         table: self.table_name.clone(),
-                        source: Box::new(source),
+                        source,
                     }
                 })?;
                 if trim {

@@ -43,22 +43,6 @@ pub use schema_change::OnSchemaChange;
 pub use sidecar::{AcceleratorSidecar, OpenOption};
 pub use snapshot::{SnapshotDownloadInfo, SnapshotPoll, SnapshotPollOutcome};
 
-/// `error` and each error that caused it, including the error an [`std::io::Error`]
-/// holds, which its `source` skips.
-pub fn error_causes<'a>(
-    error: &'a (dyn std::error::Error + 'static),
-) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
-    std::iter::successors(Some(error), |&error| {
-        match error
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-        {
-            Some(held) => Some(held as &(dyn std::error::Error + 'static)),
-            None => error.source(),
-        }
-    })
-}
-
 /// Whether `error`, or an error that caused it, is an object store request that a
 /// retry can clear: the store could not be reached, timed out, or answered with a
 /// server error. A store that refused the credentials, the request, or the
@@ -66,7 +50,7 @@ pub fn error_causes<'a>(
 #[must_use]
 pub fn is_transient_object_store_failure(error: &(dyn std::error::Error + 'static)) -> bool {
     !is_denied_io(error)
-        && error_causes(error)
+        && std::iter::successors(Some(error), |error| error.source())
             .find_map(|error| error.downcast_ref::<object_store::Error>())
             .is_some_and(|error| {
                 matches!(
@@ -80,7 +64,7 @@ pub fn is_transient_object_store_failure(error: &(dyn std::error::Error + 'stati
 /// filesystem refused: a directory without write permission, or a read-only
 /// filesystem. A local store reports one as a generic store error.
 fn is_denied_io(error: &(dyn std::error::Error + 'static)) -> bool {
-    error_causes(error)
+    std::iter::successors(Some(error), |error| error.source())
         .filter_map(|error| error.downcast_ref::<std::io::Error>())
         .any(|error| {
             matches!(

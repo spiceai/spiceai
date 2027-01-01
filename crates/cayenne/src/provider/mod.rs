@@ -249,14 +249,6 @@ pub enum Error {
     #[snafu(transparent)]
     IoError { source: std::io::Error },
 
-    /// An index file of a write that has not started to commit could not be uploaded.
-    #[snafu(display("Failed to {operation} for table '{table}': {source}"))]
-    IndexNotUploaded {
-        operation: &'static str,
-        table: String,
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-
     /// Object store operation failure (list, delete, put).
     #[snafu(display("Failed to {operation} for table '{table}': {source}"))]
     ObjectStore {
@@ -361,6 +353,17 @@ pub enum Error {
     /// table can be used.
     #[snafu(display("Table '{table}' may be in an inconsistent state: {message}"))]
     IncompleteWrite { table: String, message: String },
+
+    /// An UPDATE whose change committed, after which making it visible on
+    /// this instance failed. The table refuses work until it is reloaded from
+    /// its catalog, and the statement must not run again.
+    #[snafu(display(
+        "Failed to show the committed UPDATE of dataset '{table}' to queries: {source}. The UPDATE committed, so do not run it again. The dataset reloads before it serves queries again. Report this at https://github.com/spiceai/spiceai/issues"
+    ))]
+    UpdateCommittedUnpublished {
+        table: String,
+        source: tokio::task::JoinError,
+    },
 
     /// A transaction across datasets whose outcome Spice could not learn: it
     /// committed on all of them or on none. The message names the datasets,

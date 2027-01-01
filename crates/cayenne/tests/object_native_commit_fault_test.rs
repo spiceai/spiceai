@@ -1341,8 +1341,12 @@ async fn a_change_whose_record_never_uploads_is_not_saved_and_the_log_goes_on() 
         let failed = log
             .set(CHECKPOINT, &[b'x'; 1024], grouped)
             .await
-            .expect_err("the record was never uploaded")
-            .to_string();
+            .expect_err("the record was never uploaded");
+        assert!(
+            matches!(failed, cayenne::CatalogError::NotSaved { .. }),
+            "grouped {grouped}: the error keeps the store failure: {failed:?}"
+        );
+        let failed = failed.to_string();
         assert!(
             failed.contains("Dataset 'orders' (cayenne) did not save this change")
                 && !failed.contains("unknown"),
