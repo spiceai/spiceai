@@ -961,14 +961,22 @@ impl Runtime {
     /// [`Self::initialize_datasets_accelerators`] for the edits of a Spicepod change. No
     /// acceleration is deleted before every connector is built, in Spicepod order, so a
     /// source that is slow to answer does not keep another dataset without its files.
+    ///
+    /// Those in `still_loading` replace a load that had not finished. They load like added
+    /// datasets, which unregisters their table and retries until the source answers.
     async fn initialize_edited_accelerators(
         &self,
         edits: &[Arc<Dataset>],
+        still_loading: &HashSet<TableReference>,
     ) -> HashMap<TableReference, Result<AcceleratorBootstrap>> {
         let mut results = HashMap::with_capacity(edits.len());
         let mut connectors = HashMap::new();
         let mut accepted = Vec::with_capacity(edits.len());
         for ds in edits {
+            if still_loading.contains(&ds.name) {
+                accepted.push(Arc::clone(ds));
+                continue;
+            }
             match self.connector_before_recreate(ds).await {
                 Ok(connector) => {
                     accepted.push(Arc::clone(ds));
@@ -4327,7 +4335,9 @@ impl Runtime {
         // the edits before walking dependencies: a refused parent must not
         // recreate a child's `file_create` acceleration, and a refused child
         // may still have to follow a parent replaced by this same apply.
-        let mut init_results = self.initialize_edited_accelerators(&edits).await;
+        let mut init_results = self
+            .initialize_edited_accelerators(&edits, &still_loading)
+            .await;
         let changed_embeddings = crate::init::embedding::changed_embeddings(current_app, new_app);
         let mut changed_datasets = Vec::new();
         let mut dependents = Vec::with_capacity(new_app.datasets.len());
@@ -9561,7 +9571,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             runtime
-                .initialize_edited_accelerators(std::slice::from_ref(&ds))
+                .initialize_edited_accelerators(std::slice::from_ref(&ds), &HashSet::new())
                 .await
                 .remove(&ds.name)
                 .expect("a result for the edit")
@@ -9571,7 +9581,7 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         assert_eq!(builds.available_permits(), 1, "and no connector was built");
 
         let bootstrap = runtime
-            .initialize_edited_accelerators(std::slice::from_ref(&ds))
+            .initialize_edited_accelerators(std::slice::from_ref(&ds), &HashSet::new())
             .await
             .remove(&ds.name)
             .expect("a result for the edit")
