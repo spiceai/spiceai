@@ -21500,19 +21500,21 @@ impl CayenneTableProvider {
             let commit_key = (lookup_runs == super::delta_encoding::LookupRunCommit::WithData)
                 .then_some(snapshot_id);
             state.finish_write(&observer, commit_key).await;
-            // A provider that was never registered has no weak handle.
-            let registered = self.weak_self.get().cloned();
-            let unregistered = registered.is_none().then(|| self.shared_handle());
-            state.settle_later(move || {
-                let provider = (registered.as_ref())
-                    .and_then(std::sync::Weak::upgrade)
-                    .or_else(|| unregistered.clone());
-                async move {
-                    if let Some(provider) = provider {
-                        provider.reconcile_lookup_index_now(true).await;
+            if state.settling_due() {
+                // A provider that was never registered has no weak handle.
+                let registered = self.weak_self.get().cloned();
+                let unregistered = registered.is_none().then(|| self.shared_handle());
+                state.settle_later(move || {
+                    let provider = (registered.as_ref())
+                        .and_then(std::sync::Weak::upgrade)
+                        .or_else(|| unregistered.clone());
+                    async move {
+                        if let Some(provider) = provider {
+                            provider.reconcile_lookup_index_now(true).await;
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
         Ok((total_rows, writer_ops, stats_accumulator))

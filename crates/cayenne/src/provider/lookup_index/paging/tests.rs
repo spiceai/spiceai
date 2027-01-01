@@ -63,6 +63,10 @@ impl Fixture {
     }
 
     async fn on_pool(name: &str, bytes: usize) -> Self {
+        Self::sharing(name, Arc::new(GreedyMemoryPool::new(bytes))).await
+    }
+
+    async fn sharing(name: &str, pool: Arc<dyn MemoryPool>) -> Self {
         let directory = tempfile::tempdir().expect("directory");
         let database = format!("sqlite://{}/catalog.db", directory.path().display());
         let catalog = Arc::new(CayenneCatalog::new(database).expect("catalog"));
@@ -77,7 +81,6 @@ impl Fixture {
             vortex_config: crate::metadata::VortexConfig::default(),
         };
         let table_id = catalog.create_table(table).await.expect("table");
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
         let files = directory.path().join("files");
         std::fs::create_dir(&files).expect("files");
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
@@ -194,7 +197,11 @@ impl Fixture {
 
     /// An index of [`FILES`], each in a paged run of its own.
     async fn paged(name: &str) -> Self {
-        let fixture = Self::new(name).await;
+        Self::paged_sharing(name, Arc::new(GreedyMemoryPool::new(POOL))).await
+    }
+
+    async fn paged_sharing(name: &str, pool: Arc<dyn MemoryPool>) -> Self {
+        let fixture = Self::sharing(name, pool).await;
         for (file, prefix) in FILES[1..].iter().zip(["b", "c", "d"]) {
             fixture.write(file, prefix).await;
         }
@@ -364,6 +371,33 @@ async fn a_key_that_changes_lets_go_of_its_cached_pages() {
     let shapes = fixture.state.shapes_for(&schema(DataType::LargeUtf8));
     fixture.state.adopt_shapes(shapes.expect("indexable"));
     assert_eq!(fixture.state.account.index_pages().bytes(), 0);
+}
+
+/// A dropped table's pages, and the memory held for them, go with it, and those
+/// of another table on the pool stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_table_lets_go_of_its_cached_pages() {
+    let dropped = Fixture::paged("dropped_pages").await;
+    let pool = Arc::clone(&dropped.pool);
+    let kept = Fixture::paged_sharing("kept_pages_of_other", Arc::clone(&pool)).await;
+    let account = Arc::new(CayenneMemoryAccount::new("other", &pool));
+    let cached = || account.index_pages().bytes();
+    assert_eq!(kept.lookup("b7").await, (vec![7], true));
+    let of_kept = cached();
+    assert_eq!(dropped.lookup("b7").await, (vec![7], true));
+    assert!(of_kept > 0 && cached() > of_kept);
+
+    drop(dropped);
+    assert!(kept.until(|_| cached() == of_kept).await, "{}", cached());
+    assert_eq!(kept.lookup("b7").await, (vec![7], true));
+    drop(kept);
+    for _ in 0..100 {
+        if pool.reserved() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!((cached(), pool.reserved()), (0, 0));
 }
 
 /// A provider that a newer one replaced publishes and registers nothing.
