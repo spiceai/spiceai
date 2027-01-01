@@ -13711,6 +13711,77 @@ mod text_runs {
         assert!(table.writer.ensure_publication_outcome_known().is_err());
     }
 
+    /// A filter picks the rows a search ranks, in data files and in writes that
+    /// are acknowledged but not committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_text_search_filters_acknowledged_rows_before_its_limit() {
+        use crate::provider::held_rows::{HeldRows, TableHeldRows};
+
+        let ctx = SessionContext::new();
+        let table = Indexed::new("indexed_held_filter", &ctx).await;
+        let staged = table
+            .stage(&[(1, "red red red"), (2, "red apple pie")], "s", 1)
+            .await;
+        table.commit(&staged).await.expect("commit");
+        let dir = tempfile::tempdir().expect("a unique log directory");
+        let rows = HeldRows::of(dir.path(), || table.writer.inline_cache_memory.new_empty());
+        table
+            .writer
+            .held_rows
+            .set(Some(Arc::new(TableHeldRows::new(
+                Arc::clone(&rows),
+                0,
+                None,
+            ))))
+            .expect("attach the log to the indexed fixture");
+        rows.hold(
+            1,
+            vec![
+                RecordBatch::try_new(
+                    text_schema(),
+                    vec![
+                        Arc::new(arrow::array::Int64Array::from(vec![3, 4])),
+                        Arc::new(arrow::array::StringArray::from(vec![
+                            "red red rose",
+                            "red sky at night",
+                        ])),
+                    ],
+                )
+                .expect("a batch of documents"),
+            ],
+        );
+        for id in 1..=4_i64 {
+            let found = ctx
+                .read_table(
+                    table
+                        .writer
+                        .local_text_search("red", Some(1), false)
+                        .expect("plan a native text search"),
+                )
+                .expect("read the hits")
+                .filter(datafusion::prelude::col("id").eq(datafusion::prelude::lit(id)))
+                .expect("filter on id")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run the search");
+            let ids: Vec<i64> = found
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("id is Int64")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(ids, vec![id]);
+        }
+    }
+
     /// A replica's declaration carries the text runs and source position
     /// together. A retry or a gap must never publish another run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
