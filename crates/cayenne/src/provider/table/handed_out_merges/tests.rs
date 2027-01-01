@@ -1258,6 +1258,42 @@ async fn the_writers_bake_settles_inline_rows_beside_returned_merges() {
     pair.assert_rows().await;
 }
 
+/// The writer's bake of a few snapshots that have all aged out settles the inline rows
+/// too, so it prunes the deletes a row written inline before them would keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bake_of_an_aged_tail_settles_the_inline_rows() {
+    let age = Duration::from_secs(3);
+    let config = VortexConfig {
+        compaction_background_interval_ms: 600_000,
+        compaction_trigger_protected_snapshots: 100,
+        compaction_trigger_snapshot_age_ms: 3_000,
+        bake_deletion_index_trigger: 100_000,
+        inline_max_rows: 20,
+        inline_max_bytes: 1 << 20,
+        ..VortexConfig::default()
+    };
+    let mut pair = Pair::laid_out("aged_tail_settles", 2, config).await;
+    pair.upsert(10_000, 10_005, 1).await;
+    pair.upsert(100, 199, 2).await;
+    pair.key_delete(10_000..10_002).await;
+    pair.upsert(150, 249, 3).await;
+    pair.drain_writes_maintenance().await;
+    let table = Arc::clone(&pair.writer.table);
+    let held = pair.deletes_held();
+    assert!(held > 0, "the bake has deletes to prune");
+    tokio::time::sleep(age + Duration::from_millis(200)).await;
+    let snapshots = table.protected_snapshots.load().len();
+    assert!(
+        (2..table.bake_keep_recent_snapshots() + 2).contains(&snapshots),
+        "{snapshots} snapshots are too few for a bake that keeps recent ones"
+    );
+    let baked = table.bake_seq_prefix_protected_snapshots().await;
+    assert!(baked.expect("bake"), "the bake commits");
+    assert_eq!(pair.inline_rows().await, 4, "the deleted rows left");
+    assert_eq!(pair.deletes_held(), 0, "of {held}");
+    pair.assert_rows().await;
+}
+
 /// An update staged once a bake is handed out, and overtaken by a later write, still
 /// replaces its rows in the bake: staged while the other instance merges, or while the
 /// returned bake waits to settle the inline rows (#18647).

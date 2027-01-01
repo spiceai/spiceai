@@ -9220,3 +9220,115 @@ async fn a_new_file_is_read_several_ranges_at_a_time(new_files: u64, edge: bool)
         "the new file was read one split at a time: at most {most} bytes were asked for at once"
     );
 }
+
+/// INSERTs that stay inline, UPDATEs and DELETEs of the same rows of a table
+/// without a key all run at once, in a store whose head writes take a few
+/// milliseconds. An acknowledged INSERT's row that no DELETE names is there
+/// once, changed at most once by each UPDATE that ran beside it; every UPDATE
+/// of a row that is there throughout counts; and a reopened table holds the
+/// same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_inserts_beside_updates_and_deletes_keep_their_rows() {
+    const ROUNDS: i64 = 20;
+    const INSERTS: i64 = 4;
+    const UPDATES: i64 = 2;
+    let (fixture, _) = crate::common::TestFixture::object_native_through(|store| {
+        Arc::new(LatencyStore::new(
+            store,
+            LatencyProfile::default().with(
+                Op::Cas,
+                Delay::new(Duration::from_millis(5), Duration::from_millis(15)),
+            ),
+            1,
+        )) as Arc<dyn ObjectStore>
+    })
+    .await
+    .expect("object-native fixture");
+    let name = "ledger";
+    // As the runtime inserts rows it holds in full: one write per statement.
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new()
+            .with_extension(Arc::new(datafusion_dml::InsertAsOneWrite)),
+    );
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+            fixture
+                .data_store
+                .config
+                .clone()
+                .expect("an object-native data store"),
+        )
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: fixture.data_store.base_path(name),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the keyless table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    run(&ctx, "INSERT INTO ledger VALUES (0, 0)").await;
+    let catalog = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    assert_eq!(
+        inline_row_count(&catalog, table.table_id()).await,
+        1,
+        "premise: a single-row INSERT stays inline"
+    );
+
+    for round in 0..ROUNDS {
+        let first = 1 + round * INSERTS;
+        let mut statements = vec![format!("DELETE FROM ledger WHERE id = {first}")];
+        for id in first..first + INSERTS {
+            statements.push(format!("INSERT INTO ledger VALUES ({id}, {})", id * 10));
+        }
+        for _ in 0..UPDATES {
+            statements.push(format!("UPDATE ledger SET v = v + 1 WHERE id >= {first}"));
+            statements.push("UPDATE ledger SET v = v + 1 WHERE id = 0".to_string());
+        }
+        // Each kind of statement starts at another moment of the others' commits
+        // from round to round.
+        let mut after = round * 3;
+        let mut running = tokio::task::JoinSet::new();
+        for sql in statements {
+            after = (after + 7) % 20;
+            let delay = Duration::from_millis(after.unsigned_abs());
+            let ctx = ctx.clone();
+            running.spawn(async move {
+                tokio::time::sleep(delay).await;
+                run(&ctx, &sql).await;
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(60), running.join_all())
+            .await
+            .expect("every statement ends");
+    }
+
+    let rows = sorted_rows(&ctx, name).await;
+    let deleted = |id: i64| id > 0 && (id - 1) % INSERTS == 0;
+    let kept: Vec<i64> = rows
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !deleted(*id))
+        .collect();
+    let expected: Vec<i64> = (0..=ROUNDS * INSERTS).filter(|id| !deleted(*id)).collect();
+    assert_eq!(kept, expected, "every row no DELETE names is there, once");
+    assert_eq!(rows[0], (0, ROUNDS * UPDATES), "every UPDATE counts");
+    for (id, v) in &rows[1..] {
+        assert!(
+            (0..=UPDATES).contains(&(v - id * 10)),
+            "row {id} holds {v}: changed more than once by an UPDATE"
+        );
+    }
+    let (_reopened, reopened_ctx) = open_cold(&fixture, name).await;
+    assert_eq!(sorted_rows(&reopened_ctx, name).await, rows, "reopened");
+}
