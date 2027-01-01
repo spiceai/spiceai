@@ -59,6 +59,7 @@ fn main() -> Result<(), String> {
                 "read-progress",
                 "read-same-key",
                 "source-positions",
+                "ingest-update-design-1-exhaust",
                 "dataset-create",
                 "dataset-drop",
                 "registry-create",
