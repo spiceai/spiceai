@@ -23,13 +23,14 @@ limitations under the License.
 //! the bake.
 
 use super::*;
-use crate::full_text_index::{FullTextWrite, NativeTextSearchConfig};
+use crate::full_text_index::{FullTextWrite, NativeTextSearchConfig, observed_rows_for_test};
 use crate::metadata::{DeletionMode, ObjectStoreConfig};
 use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use crate::provider::partition_key::PartitionKeyField;
+use crate::provider::uncommitted_files::WrittenFileRecord;
 use arrow::array::{AsArray, Int64Array, StringArray};
 use arrow::datatypes::Int64Type;
-use datafusion::execution::memory_pool::GreedyMemoryPool;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::prelude::lit;
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 use datafusion_table_providers::util::column_reference::ColumnReference;
@@ -63,9 +64,9 @@ enum BakeMemory {
     TextIndex,
 }
 
-fn runtime_env(pool_bytes: usize) -> Arc<RuntimeEnv> {
+fn runtime_env(pool: Arc<dyn MemoryPool>) -> Arc<RuntimeEnv> {
     RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_bytes)))
+        .with_memory_pool(pool)
         .build_arc()
         .expect("a runtime with a finite memory pool")
 }
@@ -194,6 +195,7 @@ fn padding(id: i64) -> String {
 /// compaction runs unprompted.
 struct Table {
     bake_memory: BakeMemory,
+    name: String,
     search_config: NativeTextSearchConfig,
     bucket: Arc<dyn ObjectStore>,
     data_url: String,
@@ -218,10 +220,10 @@ impl Table {
         catalog: ObjectNativeCatalog,
         bucket: &Arc<dyn ObjectStore>,
         data_url: &str,
-        pool_bytes: usize,
+        pool: Arc<dyn MemoryPool>,
         search_config: NativeTextSearchConfig,
     ) -> CayenneTableProviderBuilder {
-        let builder = CayenneTableProviderBuilder::new(Arc::new(catalog), runtime_env(pool_bytes))
+        let builder = CayenneTableProviderBuilder::new(Arc::new(catalog), runtime_env(pool))
             .with_object_store(ObjectStoreConfig {
                 url: url::Url::parse(data_url).expect("data url"),
                 store: Arc::clone(bucket),
@@ -267,23 +269,40 @@ impl Table {
         search_config: NativeTextSearchConfig,
         bucket: Arc<dyn ObjectStore>,
     ) -> Self {
+        Self::create_with_pool(
+            bake_memory,
+            Arc::new(GreedyMemoryPool::new(pool_bytes)),
+            search_config,
+            bucket,
+            NAME,
+        )
+        .await
+    }
+
+    async fn create_with_pool(
+        bake_memory: BakeMemory,
+        pool: Arc<dyn MemoryPool>,
+        search_config: NativeTextSearchConfig,
+        bucket: Arc<dyn ObjectStore>,
+        name: &str,
+    ) -> Self {
         let catalog = Self::catalog(&bucket).await;
         catalog.init().await.expect("init the catalog");
         let data_url = format!(
             "s3://bucket/{}/{}/data",
             catalog.datasets_prefix(),
-            new_dataset_folder(NAME)
+            new_dataset_folder(name)
         );
         let provider = Self::builder(
             bake_memory,
             catalog,
             &bucket,
             &data_url,
-            pool_bytes,
+            pool,
             search_config,
         )
         .create(CreateTableOptions {
-            table_name: NAME.to_string(),
+            table_name: name.to_string(),
             schema: Arc::new(Schema::new(vec![
                 Field::new("id", DataType::Int64, false),
                 Field::new("v", DataType::Int64, false),
@@ -316,6 +335,7 @@ impl Table {
         Self::give_own_bake_slot(&provider);
         Self {
             bake_memory,
+            name: name.to_string(),
             search_config,
             bucket,
             data_url,
@@ -331,6 +351,24 @@ impl Table {
             Some(Arc::new(tokio::sync::Semaphore::new(1)));
     }
 
+    fn observe_text_file(&self, write_key: &str, name: &str, text: &[&str]) -> usize {
+        self.provider
+            .uncommitted_files
+            .note(write_key, name, 1, WrittenFileRecord::default());
+        let config = self
+            .provider
+            .full_text_write
+            .as_ref()
+            .expect("the provider indexes pad");
+        let pool = &self.provider.context.runtime_env().memory_pool;
+        let (observed, bytes) = observed_rows_for_test(config, pool, text)
+            .expect("observe one file in the provider pool");
+        self.provider
+            .uncommitted_files
+            .note_full_text(write_key, name, Ok(observed));
+        bytes
+    }
+
     /// The table opened again from what it committed, over another memory pool.
     async fn reopen(self, pool_bytes: usize) -> Self {
         self.provider
@@ -343,10 +381,10 @@ impl Table {
             catalog,
             &self.bucket,
             &self.data_url,
-            pool_bytes,
+            Arc::new(GreedyMemoryPool::new(pool_bytes)),
             self.search_config,
         )
-        .open(NAME)
+        .open(&self.name)
         .await
         .expect("reopen the table");
         provider
@@ -601,9 +639,8 @@ async fn a_bake_whose_text_index_runs_out_of_memory_leaves_the_merges_running() 
 /// observations held for the publication, and releases the runs afterward.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_text_publication_waits_for_prior_run_upload() {
-    use crate::full_text_index::{object_path, observed_rows_for_test};
-    use crate::provider::uncommitted_files::WrittenFileRecord;
-    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+    use crate::full_text_index::object_path;
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
     use futures::TryStreamExt as _;
     use std::num::NonZeroUsize;
 
@@ -624,32 +661,70 @@ async fn full_text_publication_waits_for_prior_run_upload() {
         observed_rows_for_test(&config, &sizing_pool, &text).expect("estimate one observed run");
     drop(sized);
     assert_eq!(sizing_pool.reserved(), 0);
-    let pool_bytes = run_bytes * 4 + run_bytes / 2;
+    let pool_bytes = run_bytes * 5 + run_bytes / 2;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
+    let independent_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
     let held_store = Arc::new(HeldFullTextPut::new(Arc::new(InMemory::new())));
-    let bucket = Arc::clone(&held_store);
-    let table = Table::create_with_store(BakeMemory::TextIndex, pool_bytes, search, bucket).await;
-    let pool = Arc::clone(&table.provider.context.runtime_env().memory_pool);
+    let bucket: Arc<dyn ObjectStore> = Arc::<HeldFullTextPut>::clone(&held_store);
+    let table = Table::create_with_pool(
+        BakeMemory::TextIndex,
+        Arc::clone(&pool),
+        search,
+        Arc::clone(&bucket),
+        "fts_shared_a",
+    )
+    .await;
+    let shared = Table::create_with_pool(
+        BakeMemory::TextIndex,
+        Arc::clone(&pool),
+        search,
+        Arc::clone(&bucket),
+        "fts_shared_b",
+    )
+    .await;
+    let independent = Table::create_with_pool(
+        BakeMemory::TextIndex,
+        Arc::clone(&independent_pool),
+        search,
+        bucket,
+        "fts_independent",
+    )
+    .await;
+    assert!(Arc::ptr_eq(
+        &table.provider.context.runtime_env().memory_pool,
+        &shared.provider.context.runtime_env().memory_pool
+    ));
+    assert!(!Arc::ptr_eq(
+        &table.provider.context.runtime_env().memory_pool,
+        &independent.provider.context.runtime_env().memory_pool
+    ));
+    assert_ne!(table.provider.table_id(), shared.provider.table_id());
+    assert_ne!(table.provider.table_id(), independent.provider.table_id());
     assert_eq!(pool.reserved(), 0, "the provider starts with pool headroom");
+    assert_eq!(independent_pool.reserved(), 0);
 
     let write_key = "full-text-admission";
     let snapshot_id = "full-text-admission";
     let mut files = Vec::new();
     for index in 0..3 {
         let name = format!("file{index}.vortex");
-        table
-            .provider
-            .uncommitted_files
-            .note(write_key, &name, 1, WrittenFileRecord::default());
-        let (observed, bytes) = observed_rows_for_test(&config, &pool, &text)
-            .expect("observe one file in the provider pool");
-        assert_eq!(bytes, run_bytes);
-        table
-            .provider
-            .uncommitted_files
-            .note_full_text(write_key, &name, Ok(observed));
+        assert_eq!(table.observe_text_file(write_key, &name, &text), run_bytes);
         files.push((name, 1));
     }
-    assert_eq!(pool.reserved(), run_bytes * 3);
+    let shared_key = "full-text-shared";
+    let shared_files = vec![("shared.vortex".to_string(), 1)];
+    assert_eq!(
+        shared.observe_text_file(shared_key, &shared_files[0].0, &text),
+        run_bytes
+    );
+    let independent_key = "full-text-independent";
+    let independent_files = vec![("independent.vortex".to_string(), 1)];
+    assert_eq!(
+        independent.observe_text_file(independent_key, &independent_files[0].0, &text),
+        run_bytes
+    );
+    assert_eq!(pool.reserved(), run_bytes * 4);
+    assert_eq!(independent_pool.reserved(), run_bytes);
 
     held_store.hold_next();
     let provider = Arc::clone(&table.provider);
@@ -681,16 +756,106 @@ async fn full_text_publication_waits_for_prior_run_upload() {
     .forget();
     assert_eq!(
         pool.reserved(),
-        run_bytes * 4,
-        "the observed files and the uploading run remain reserved"
+        run_bytes * 5,
+        "both tables' observations and the uploading run remain reserved"
     );
     assert!(
         !staged_task.is_finished(),
         "the publication waits for upload"
     );
+    let shared_config = shared
+        .provider
+        .full_text_write
+        .as_ref()
+        .expect("the shared provider indexes pad");
+    let Err(shared_error) = shared
+        .provider
+        .stage_observed_full_text_runs_with_parallelism(
+            shared_config,
+            shared_key,
+            shared_key,
+            &shared_files,
+            2,
+        )
+        .await
+    else {
+        panic!("another publication cannot exceed the shared pool");
+    };
+    match shared_error {
+        Error::DataFusion {
+            source: DataFusionError::ResourcesExhausted(message),
+        } => assert!(
+            message.starts_with(
+                "Index the text of table 'fts_shared_b': Failed to allocate additional "
+            ) && message.contains(" for CayenneFullTextRun with 0.0 B already allocated"),
+            "unexpected memory error: {message}"
+        ),
+        error => panic!("expected a full-text reservation error, got {error}"),
+    }
+    assert_eq!(pool.reserved(), run_bytes * 5);
+    let independent_config = independent
+        .provider
+        .full_text_write
+        .as_ref()
+        .expect("the independent provider indexes pad");
+    let independent_runs = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        independent
+            .provider
+            .stage_observed_full_text_runs_with_parallelism(
+                independent_config,
+                independent_key,
+                independent_key,
+                &independent_files,
+                2,
+            ),
+    )
+    .await
+    .expect("the independent pool completes while the first upload waits")
+    .expect("the independent provider uploads its run");
+    assert_eq!(independent_runs.len(), 1);
+    assert_eq!(
+        independent_runs[0].files,
+        vec![(
+            independent
+                .provider
+                .data_file_key(independent_key, &independent_files[0].0),
+            64
+        )]
+    );
+    assert_eq!(independent_runs[0].record.row_count, 64);
+    let independent_url = ListingTableUrl::parse(CayenneTableProvider::snapshot_dir_url(
+        independent.provider.data_root(),
+        independent.provider.table_id(),
+        independent_key,
+    ))
+    .expect("the independent publication directory");
+    let independent_bytes = independent
+        .bucket
+        .get(&object_path(
+            independent_url.prefix(),
+            &independent_runs[0].record,
+        ))
+        .await
+        .expect("the independent run was uploaded")
+        .bytes()
+        .await
+        .expect("read the independent run");
+    assert_eq!(
+        independent_runs[0].record.size_bytes,
+        u64::try_from(independent_bytes.len()).expect("run size fits in u64")
+    );
+    assert_eq!(independent_pool.reserved(), run_bytes);
+    assert!(!staged_task.is_finished());
+    let url = ListingTableUrl::parse(CayenneTableProvider::snapshot_dir_url(
+        table.provider.data_root(),
+        table.provider.table_id(),
+        snapshot_id,
+    ))
+    .expect("the publication directory");
     let uploaded: Vec<_> = table
         .bucket
-        .list(None)
+        .list(Some(url.prefix()))
         .try_collect()
         .await
         .expect("list uploaded objects");
@@ -709,12 +874,6 @@ async fn full_text_publication_waits_for_prior_run_upload() {
         .expect("the publication task finishes")
         .expect("the provider uploads every run");
     assert_eq!(staged.len(), 3);
-    let url = ListingTableUrl::parse(CayenneTableProvider::snapshot_dir_url(
-        table.provider.data_root(),
-        table.provider.table_id(),
-        snapshot_id,
-    ))
-    .expect("the publication directory");
     for (index, run) in staged.iter().enumerate() {
         assert_eq!(
             run.files,
@@ -737,9 +896,56 @@ async fn full_text_publication_waits_for_prior_run_upload() {
             u64::try_from(bytes.len()).expect("run size fits in u64")
         );
     }
-    assert_eq!(pool.reserved(), run_bytes * 3, "only observations remain");
+    assert_eq!(pool.reserved(), run_bytes * 4, "only observations remain");
+    let shared_runs = shared
+        .provider
+        .stage_observed_full_text_runs_with_parallelism(
+            shared_config,
+            shared_key,
+            shared_key,
+            &shared_files,
+            2,
+        )
+        .await
+        .expect("the shared pool can admit the second run after upload");
+    assert_eq!(shared_runs.len(), 1);
+    assert_eq!(
+        shared_runs[0].files,
+        vec![(
+            shared
+                .provider
+                .data_file_key(shared_key, &shared_files[0].0),
+            64
+        )]
+    );
+    assert_eq!(shared_runs[0].record.row_count, 64);
+    let shared_url = ListingTableUrl::parse(CayenneTableProvider::snapshot_dir_url(
+        shared.provider.data_root(),
+        shared.provider.table_id(),
+        shared_key,
+    ))
+    .expect("the shared publication directory");
+    let shared_bytes = shared
+        .bucket
+        .get(&object_path(shared_url.prefix(), &shared_runs[0].record))
+        .await
+        .expect("the shared run was uploaded")
+        .bytes()
+        .await
+        .expect("read the shared run");
+    assert_eq!(
+        shared_runs[0].record.size_bytes,
+        u64::try_from(shared_bytes.len()).expect("run size fits in u64")
+    );
+    assert_eq!(pool.reserved(), run_bytes * 4);
     table.provider.uncommitted_files.forget(write_key);
+    shared.provider.uncommitted_files.forget(shared_key);
     assert_eq!(pool.reserved(), 0, "publication releases every run");
+    independent
+        .provider
+        .uncommitted_files
+        .forget(independent_key);
+    assert_eq!(independent_pool.reserved(), 0);
 }
 
 /// A bake that fails for another reason than memory ends its trigger with the
