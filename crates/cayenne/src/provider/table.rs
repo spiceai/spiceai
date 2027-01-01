@@ -84060,6 +84060,7 @@ mod tests {
         // The fused (multi-table transaction) path takes the same directory
         // barrier the non-transactional publish takes, so it must accept the
         // zero-row staged snapshot too.
+        let _write_guard = provider.write_lock_arc().lock_owned().await;
         let prepared = staged
             .prepare_commit()
             .await
