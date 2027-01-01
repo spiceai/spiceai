@@ -1,0 +1,93 @@
+name: debezium-tombstones
+duration: 60s
+description: >
+  A row whose delete reaches Spice only as a Kafka tombstone, a message with a
+  key and no value, is deleted from a Debezium dataset's acceleration. Log
+  compaction leaves that: it removes the event of a delete and keeps its
+  tombstone. The tombstones are produced directly. They arrive while Spice is
+  stopped and while it runs, before and after another row of the same key, and
+  with a key that is not the table's, which deletes nothing.
+
+sources:
+  kafka:
+    kind: docker
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [19092]
+    command: [redpanda, start, --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092',
+      --advertise-kafka-addr, 'internal://127.0.0.1:9092,external://127.0.0.1:${port.19092}']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: debezium-tombstones
+  datasets:
+    - from: debezium:t_${sources.kafka.namespace}
+      name: t
+      params:
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: plaintext
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+steps:
+  # `v` is a required column, which a tombstone does not carry.
+  - source-exec:
+      kafka: |
+        set -e
+        cat > /tmp/ev.sh <<'EOF'
+        T=t_${sources.kafka.namespace}
+        key() { printf '{"schema":{"type":"struct","optional":false,"fields":[{"type":"int64","optional":false,"field":"%s"}]},"payload":{"%s":%s}}' $1 $1 $2; }
+        row='{"type":"struct","optional":true,"fields":[{"type":"int64","optional":false,"field":"id"},{"type":"string","optional":false,"field":"v"}]'
+        put() {
+          printf '%s\t{"schema":{"type":"struct","optional":false,"fields":[%s,"field":"before"},%s,"field":"after"},{"type":"string","optional":false,"field":"op"}]},"payload":{"before":null,"after":{"id":%s,"v":"%s"},"op":"c"}}\n' "$(key id $1)" "$row" "$row" $1 $2 |
+            rpk topic produce $T -f '%k\t%v\n' >/dev/null
+        }
+        tombstone() { echo | rpk topic produce $T -k "$(key $1 $2)" --tombstone >/dev/null; }
+        EOF
+        . /tmp/ev.sh
+        rpk topic create $T -p 1
+        for i in 1 2 3 4; do put $i one; done
+  - start: { ready-timeout: 120s }
+  - query: SELECT id, v FROM t ORDER BY id
+    expect: { rows: [['1', one], ['2', one], ['3', one], ['4', one]] }
+    eventually: 60s
+
+  # While Spice is stopped: 1 is deleted, 2 is deleted and inserted again, and
+  # a tombstone names 3 by a field that is not the table's key.
+  - stop: {}
+  - source-exec:
+      kafka: |
+        set -e
+        . /tmp/ev.sh
+        tombstone id 1
+        tombstone id 2
+        put 2 two
+        tombstone other 3
+        put 5 five
+  # The three tombstones are among the nine messages on the topic.
+  - source-query: { kafka: "timeout 10 rpk topic consume t_${sources.kafka.namespace} -o start -n 9 -f '%k KEY-OF %v\\n' | grep -c 'KEY-OF $'" }
+    expect: { rows: [['3']] }
+  - start: { ready-timeout: 120s }
+  - query: SELECT id, v FROM t ORDER BY id
+    expect: { rows: [['2', two], ['3', one], ['4', one], ['5', five]] }
+    eventually: 60s
+
+  # While Spice runs, with the tombstone as the last message of the topic.
+  - source-exec:
+      kafka: |
+        set -e
+        . /tmp/ev.sh
+        tombstone id 4
+  - source-query: { kafka: "timeout 10 rpk topic consume t_${sources.kafka.namespace} -o start -n 10 -f '%k KEY-OF %v\\n' | grep -c 'KEY-OF $'" }
+    expect: { rows: [['4']] }
+  - query: SELECT id, v FROM t ORDER BY id
+    expect: { rows: [['2', two], ['3', one], ['5', five]] }
+    eventually: 60s
+  - assert-status: { dataset: t, status: Ready }
+
+  # The deletes are stored, and the topic is not read again from its start.
+  - restart: {}
+  - query: SELECT id, v FROM t ORDER BY id
+    expect: { rows: [['2', two], ['3', one], ['5', five]] }
+    eventually: 60s

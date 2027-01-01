@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::kafka::{
@@ -22,10 +23,12 @@ use crate::kafka::{
     rdkafka::error::KafkaError,
 };
 use crate::{
-    cdc::{self, ChangeBatch, ChangeEnvelope, ChangesStream},
+    cdc::{
+        self, ChangeBatch, ChangeEnvelope, ChangesStream, changes_schema, nullable_table_schema,
+    },
     debezium::{
         arrow::{ColumnDefaults, changes},
-        change_event::{ChangeEvent, ChangeEventKey},
+        change_event::{ChangeEvent, ChangeEventKey, Op},
     },
     kafka::{Error, KafkaConsumer},
     schema_projection::SchemaProjection,
@@ -152,7 +155,7 @@ impl DebeziumKafka {
     }
 
     pub fn stream_changes(&self) -> ChangesStream {
-        let schema = Arc::clone(&self.schema);
+        let schemas = ChunkSchemas::new(&self.schema);
         let primary_keys = self.primary_keys.clone();
         let consumer = self.consumer;
         let offset_commit_hook = self.offset_commit_hook.clone();
@@ -163,9 +166,10 @@ impl DebeziumKafka {
         let runtime_status = self.runtime_status.clone();
         runtime_metrics::acceleration::seed_cdc_decode_errors(&dataset_name);
         changes_after_catch_up(consumer, Arc::clone(&self.schema), move |mut catch_up| {
-            let signal_schema = Arc::clone(&schema);
+            let signal_schema = Arc::clone(&schemas.table);
+            let mut deletes = LastDeletes::new();
             let batches = consumer
-                .stream_json::<ChangeEventKey, ChangeEvent>()
+                .stream_json_and_tombstones::<ChangeEventKey, ChangeEvent>()
                 .chunks_timeout(batching.0, batching.1);
             // The consumer's fetch position has moved past every message in a batch,
             // so each one is delivered here or never again. Receive errors go out
@@ -209,7 +213,7 @@ impl DebeziumKafka {
                                 items.push(decode_debezium_chunk(
                                     DecodeChunk {
                                         dataset_name: dataset_name.as_str(),
-                                        schema: &schema,
+                                        schemas: &schemas,
                                         primary_keys: &primary_keys,
                                         projection: projection.as_ref(),
                                         column_defaults: &column_defaults,
@@ -220,6 +224,7 @@ impl DebeziumKafka {
                                     &messages,
                                     &extra_offsets,
                                     &mut catch_up,
+                                    &mut deletes,
                                 ));
                                 messages.clear();
                                 extra_offsets.clear();
@@ -232,7 +237,7 @@ impl DebeziumKafka {
                     items.push(decode_debezium_chunk(
                         DecodeChunk {
                             dataset_name: dataset_name.as_str(),
-                            schema: &schema,
+                            schemas: &schemas,
                             primary_keys: &primary_keys,
                             projection: projection.as_ref(),
                             column_defaults: &column_defaults,
@@ -243,6 +248,7 @@ impl DebeziumKafka {
                         &messages,
                         &extra_offsets,
                         &mut catch_up,
+                        &mut deletes,
                     ));
                 }
                 items.extend(catch_up.ready_signal(&signal_schema));
@@ -252,9 +258,46 @@ impl DebeziumKafka {
     }
 }
 
+/// The schemas a change stream decodes with. A tombstone gives a deleted row's key and
+/// no other column, so every batch of the stream declares its columns nullable: batches
+/// are concatenated downstream, which needs one schema.
+struct ChunkSchemas {
+    /// The dataset's schema, which every event with a row is checked against.
+    table: SchemaRef,
+    nullable_table: SchemaRef,
+    /// The change-event schema of `nullable_table`.
+    changes: SchemaRef,
+}
+
+impl ChunkSchemas {
+    fn new(table: &SchemaRef) -> Self {
+        let nullable_table = Arc::new(nullable_table_schema(table));
+        Self {
+            table: Arc::clone(table),
+            changes: Arc::new(changes_schema(&nullable_table)),
+            nullable_table,
+        }
+    }
+}
+
+/// The message read last from each partition, where that is a delete event.
+///
+/// Debezium follows a delete event with a tombstone for the same key, which has nothing
+/// to add: the event deleted the row, or was refused. A refused one can name, by its key,
+/// another row than the one the source deleted, so its tombstone must not delete either.
+type LastDeletes = HashMap<i32, LastDelete>;
+
+struct LastDelete {
+    key: serde_json::Value,
+    offset: i64,
+    /// A refused delete is acknowledged only with the partition's next message, so that a
+    /// restart between it and its tombstone reads both again.
+    refused: bool,
+}
+
 struct DecodeChunk<'a> {
     dataset_name: &'a str,
-    schema: &'a SchemaRef,
+    schemas: &'a ChunkSchemas,
     primary_keys: &'a [String],
     projection: Option<&'a SchemaProjection>,
     column_defaults: &'a ColumnDefaults,
@@ -325,6 +368,33 @@ fn decode_one_change(
     .map_err(|e| e.skip_cause())
 }
 
+/// Whether the fields of `key` are exactly the `primary_keys` rows are stored by. Only
+/// then does a tombstone name the rows to delete: a key with fewer or other fields can
+/// match rows the source still has.
+fn key_identifies_rows(key: &ChangeEventKey, primary_keys: &[String]) -> bool {
+    let fields = key.get_primary_key();
+    !primary_keys.is_empty()
+        && fields.len() == primary_keys.len()
+        && primary_keys.iter().all(|column| fields.contains(column))
+}
+
+/// Decodes the delete a tombstone for `key` stands for, as [`decode_one_change`] decodes
+/// an event.
+fn decode_tombstone(
+    schemas: &ChunkSchemas,
+    primary_keys: &[String],
+    key: &ChangeEventKey,
+    projection: Option<&SchemaProjection>,
+) -> Result<ChangeBatch, Cow<'static, str>> {
+    changes::to_change_batch(
+        &schemas.nullable_table,
+        primary_keys,
+        &ChangeEvent::delete_of_key(key),
+        projection,
+    )
+    .map_err(|e| e.skip_cause())
+}
+
 fn concat_decoded_change_batches(
     schema: &SchemaRef,
     primary_keys: &[String],
@@ -357,19 +427,46 @@ fn concat_decoded_change_batches(
 
 fn decode_debezium_chunk(
     ctx: DecodeChunk<'_>,
-    messages: &[KafkaMessage<'static, ChangeEventKey, ChangeEvent>],
+    messages: &[KafkaMessage<'static, ChangeEventKey, Option<ChangeEvent>>],
     extra_offsets: &[(String, i32, i64)],
     catch_up: &mut CatchUp,
+    deletes: &mut LastDeletes,
 ) -> Result<ChangeEnvelope, cdc::StreamError> {
     let mut decoded = Vec::with_capacity(messages.len());
+    let mut holds_tombstones = false;
     for message in messages {
-        match decode_one_change(
-            ctx.schema,
-            ctx.primary_keys,
-            message.value(),
-            ctx.projection,
-            ctx.column_defaults,
-        ) {
+        let previous = deletes.remove(&message.partition());
+        let batch = match (message.value(), message.key()) {
+            (Some(change), key) => {
+                let batch = decode_one_change(
+                    &ctx.schemas.table,
+                    ctx.primary_keys,
+                    change,
+                    ctx.projection,
+                    ctx.column_defaults,
+                );
+                if let (Op::Delete, Some(key)) = (change.payload.op, key) {
+                    deletes.insert(
+                        message.partition(),
+                        LastDelete {
+                            key: key.payload.clone(),
+                            offset: message.offset(),
+                            refused: batch.is_err(),
+                        },
+                    );
+                }
+                batch
+            }
+            (None, Some(key))
+                if previous.is_none_or(|delete| delete.key != key.payload)
+                    && key_identifies_rows(key, ctx.primary_keys) =>
+            {
+                holds_tombstones = true;
+                decode_tombstone(ctx.schemas, ctx.primary_keys, key, ctx.projection)
+            }
+            (None, _) => continue,
+        };
+        match batch {
             Ok(batch) => decoded.push(batch),
             Err(cause) => report_skipped_change_event(
                 ctx.dataset_name,
@@ -382,10 +479,33 @@ fn decode_debezium_chunk(
         }
     }
 
-    let change_batch =
-        concat_decoded_change_batches(ctx.schema, ctx.primary_keys, ctx.projection, decoded)?;
+    let nullable = |batch: ChangeBatch| {
+        batch
+            .with_nullable_data(&ctx.schemas.changes)
+            .map_err(|e| cdc::StreamError::Arrow(e.to_string()))
+    };
+    // A tombstone's batch is nullable already, and only batches of one schema can be
+    // concatenated.
+    if holds_tombstones {
+        decoded = decoded
+            .into_iter()
+            .map(nullable)
+            .collect::<Result<_, _>>()?;
+    }
+    let change_batch = nullable(concat_decoded_change_batches(
+        &ctx.schemas.nullable_table,
+        ctx.primary_keys,
+        ctx.projection,
+        decoded,
+    )?)?;
+    let awaits_its_tombstone = |partition: i32, offset: i64| {
+        deletes
+            .get(&partition)
+            .is_some_and(|delete| delete.refused && delete.offset == offset)
+    };
     let positions = messages
         .iter()
+        .filter(|message| !awaits_its_tombstone(message.partition(), message.offset()))
         .map(|message| {
             (
                 message.topic().to_string(),
@@ -434,12 +554,266 @@ impl TableProvider for DebeziumKafka {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_one_change, skipped_change_event_log};
+    use super::{DebeziumKafka, decode_one_change, skipped_change_event_log};
+    use crate::cdc::CommitError;
     use crate::debezium::{arrow::ColumnDefaults, change_event::ChangeEvent};
-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use crate::kafka::{
+        KafkaConsumer, KafkaOffset, KafkaOffsetCommitHook,
+        tests::{cluster_holding_messages, mock_cluster_config},
+    };
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use std::sync::Arc;
+    use tokio::time::Duration;
+    use tokio_stream::StreamExt;
 
     const SECRET: &str = "s3cr3t-token-value";
+
+    /// The columns of the test table: a key, and a required column a key does not hold.
+    fn orders_schema(key_type: DataType) -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", key_type, false),
+            Field::new("v", DataType::Utf8, false),
+        ]))
+    }
+
+    /// A Debezium message key whose one field is `field`, declared as `declared`.
+    fn key(field: &str, declared: &serde_json::Value, value: i64) -> String {
+        let mut declared = declared.clone();
+        declared["field"] = field.into();
+        declared["optional"] = false.into();
+        serde_json::json!({
+            "schema": {"type": "struct", "optional": false, "name": "s.t.Key", "fields": [declared]},
+            "payload": {field: value}
+        })
+        .to_string()
+    }
+
+    fn event(op: &str, declared: &serde_json::Value, id: i64) -> String {
+        let mut declared = declared.clone();
+        declared["field"] = "id".into();
+        let row = |image: &str| {
+            serde_json::json!({"type": "struct", "optional": true, "field": image, "fields": [
+                declared, {"type": "string", "optional": false, "field": "v"}
+            ]})
+        };
+        let image = serde_json::json!({"id": id, "v": "x"});
+        let (before, after) = match op {
+            "d" => (image, serde_json::Value::Null),
+            _ => (serde_json::Value::Null, image),
+        };
+        serde_json::json!({
+            "schema": {"type": "struct", "optional": false, "name": "s.t.Envelope",
+                "fields": [row("before"), row("after")]},
+            "payload": {"before": before, "after": after, "op": op, "ts_ms": 5, "transaction": null}
+        })
+        .to_string()
+    }
+
+    /// Reads a topic holding `messages` until the dataset is ready, `batch_size` messages
+    /// at a time. Returns each change as `op id v`.
+    async fn changes_of(
+        id_type: DataType,
+        batch_size: usize,
+        messages: &[(String, Option<String>)],
+    ) -> Vec<String> {
+        use arrow::util::display::{ArrayFormatter, FormatOptions};
+
+        let messages: Vec<_> = messages
+            .iter()
+            .map(|(key, payload)| (Some(key.as_str()), payload.as_deref()))
+            .collect();
+        let cluster = cluster_holding_messages(&messages);
+        let consumer = KafkaConsumer::create_for_dataset("t", None, &mock_cluster_config(&cluster))
+            .expect("consumer");
+        consumer.subscribe("t").expect("subscribe");
+        let table = DebeziumKafka::new(
+            orders_schema(id_type),
+            vec!["id".to_string()],
+            consumer,
+            (batch_size, Duration::from_millis(500)),
+            None,
+        );
+        let mut stream = table.stream_changes();
+        let mut changes = Vec::new();
+        loop {
+            let envelope = tokio::time::timeout(Duration::from_secs(60), stream.next())
+                .await
+                .expect("the dataset is ready within a minute")
+                .expect("the stream stays open")
+                .expect("no stream error");
+            let batch = envelope.change_batch().expect("change batch");
+            let data = batch.data_batch();
+            let options = FormatOptions::default().with_null("NULL");
+            let columns: Vec<_> = data
+                .columns()
+                .iter()
+                .map(|c| ArrayFormatter::try_new(c.as_ref(), &options).expect("formatter"))
+                .collect();
+            for row in 0..batch.record.num_rows() {
+                assert_eq!(batch.primary_keys(row), ["id"]);
+                changes.push(format!(
+                    "{} {} {}",
+                    batch.op(row),
+                    columns[0].value(row),
+                    columns[1].value(row)
+                ));
+            }
+            if envelope.is_dataset_ready() {
+                return changes;
+            }
+        }
+    }
+
+    /// Compaction removes the event of a delete and keeps its tombstone, so a tombstone
+    /// alone deletes the row of its key. One that follows the event of the same delete
+    /// adds nothing, and one whose key is not the table's key names no row to delete.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tombstone_deletes_the_row_of_its_key() {
+        let int64 = serde_json::json!({"type": "int64"});
+        let messages = [
+            (key("id", &int64, 1), Some(event("c", &int64, 1))),
+            (key("id", &int64, 2), Some(event("c", &int64, 2))),
+            (key("id", &int64, 1), None),
+            (key("id", &int64, 2), Some(event("d", &int64, 2))),
+            (key("id", &int64, 2), None),
+            (key("other", &int64, 3), None),
+            (key("id", &int64, 3), Some(event("c", &int64, 3))),
+        ];
+        for batch_size in [1, 100] {
+            assert_eq!(
+                changes_of(DataType::Int64, batch_size, &messages).await,
+                ["c 1 x", "c 2 x", "d 1 NULL", "d 2 x", "c 3 x"],
+                "batches of {batch_size}"
+            );
+        }
+    }
+
+    /// The tombstone after a delete event that is refused does not delete by the key
+    /// alone what the event was refused for: by its key, the event can name another row
+    /// than the one the source deleted (see
+    /// `a_delete_whose_before_image_cannot_be_read_is_skipped_with_its_cause`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tombstone_after_a_refused_delete_deletes_nothing() {
+        let int64 = serde_json::json!({"type": "int64"});
+        let refused = event("d", &int64, 1).replace(r#""v":"x""#, r#""v":5"#);
+        let messages = [
+            (key("id", &int64, 1), Some(event("c", &int64, 1))),
+            (key("id", &int64, 1), Some(refused)),
+            (key("id", &int64, 1), None),
+            (key("id", &int64, 2), Some(event("c", &int64, 2))),
+        ];
+        for batch_size in [1, 100] {
+            assert_eq!(
+                changes_of(DataType::Int64, batch_size, &messages).await,
+                ["c 1 x", "c 2 x"],
+                "batches of {batch_size}"
+            );
+        }
+    }
+
+    /// Records the offsets each commit acknowledges.
+    #[derive(Default)]
+    struct RecordedCommits(parking_lot::Mutex<Vec<Vec<i64>>>);
+
+    #[async_trait::async_trait]
+    impl KafkaOffsetCommitHook for RecordedCommits {
+        async fn commit_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CommitError> {
+            self.0
+                .lock()
+                .push(offsets.iter().map(|o| o.offset).collect());
+            Ok(())
+        }
+    }
+
+    /// A refused delete is acknowledged with the partition's next message, so a restart
+    /// between it and its tombstone reads both again and the tombstone still deletes
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_delete_is_acknowledged_with_the_message_after_it() {
+        let int64 = serde_json::json!({"type": "int64"});
+        let refused = |id| event("d", &int64, id).replace(r#""v":"x""#, r#""v":5"#);
+        let messages = [
+            (key("id", &int64, 1), Some(refused(1))),
+            (key("id", &int64, 1), None),
+            (key("id", &int64, 2), Some(event("c", &int64, 2))),
+            (key("id", &int64, 2), Some(event("d", &int64, 2))),
+            (key("id", &int64, 3), Some(refused(3))),
+        ];
+        let messages: Vec<_> = messages
+            .iter()
+            .map(|(key, payload)| (Some(key.as_str()), payload.as_deref()))
+            .collect();
+        let cluster = cluster_holding_messages(&messages);
+        let consumer = KafkaConsumer::create_for_dataset("t", None, &mock_cluster_config(&cluster))
+            .expect("consumer");
+        consumer.subscribe("t").expect("subscribe");
+        let commits = Arc::new(RecordedCommits::default());
+        let table = DebeziumKafka::new(
+            orders_schema(DataType::Int64),
+            vec!["id".to_string()],
+            consumer,
+            (1, Duration::from_millis(500)),
+            None,
+        )
+        .with_offset_commit_hook(Arc::clone(&commits) as Arc<dyn KafkaOffsetCommitHook>);
+        let mut stream = table.stream_changes();
+        loop {
+            let envelope = tokio::time::timeout(Duration::from_secs(60), stream.next())
+                .await
+                .expect("the dataset is ready within a minute")
+                .expect("the stream stays open")
+                .expect("no stream error");
+            let ready = envelope.is_dataset_ready();
+            envelope.commit().await.expect("commit");
+            if ready {
+                break;
+            }
+        }
+        assert_eq!(
+            *commits.0.lock(),
+            [vec![], vec![1], vec![2], vec![3], vec![]]
+        );
+    }
+
+    /// A key inserted again after its delete is stored: the tombstone applies in the
+    /// order of the topic.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_inserted_after_its_tombstone_is_kept() {
+        let int64 = serde_json::json!({"type": "int64"});
+        let messages = [
+            (key("id", &int64, 1), None),
+            (key("id", &int64, 1), Some(event("c", &int64, 1))),
+        ];
+        assert_eq!(
+            changes_of(DataType::Int64, 100, &messages).await,
+            ["d 1 NULL", "c 1 x"]
+        );
+    }
+
+    /// A tombstone's key is read in the unit its schema gives, as an event's row is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tombstone_reads_a_timestamp_key_as_an_event_does() {
+        let micros = serde_json::json!(
+            {"type": "int64", "name": "io.debezium.time.MicroTimestamp", "version": 1}
+        );
+        let at = 1_700_000_000_123_456;
+        let messages = [
+            (key("id", &micros, at), Some(event("c", &micros, at))),
+            (key("id", &micros, at), None),
+        ];
+        assert_eq!(
+            changes_of(
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                100,
+                &messages
+            )
+            .await,
+            [
+                "c 2023-11-14T22:13:20.123456 x",
+                "d 2023-11-14T22:13:20.123456 NULL"
+            ]
+        );
+    }
 
     /// Regression test for #17751 on the Kafka path: an event whose value its
     /// column cannot hold decodes to no batch, so it is skipped and reported,

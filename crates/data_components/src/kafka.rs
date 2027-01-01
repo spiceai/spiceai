@@ -745,43 +745,41 @@ fn merge_latest_by_timestamp<K, V>(
 
 fn deserialize_kafka_json<K: DeserializeOwned, V: DeserializeOwned>(
     key: Option<&[u8]>,
-    payload: &[u8],
+    payload: Option<&[u8]>,
     topic: &str,
     partition: i32,
     offset: i64,
-) -> Result<(Option<K>, V)> {
-    let key = match key {
-        Some(key_bytes) => Some(serde_json::from_slice(key_bytes).context(
-            UnableToDeserializeJsonMessageSnafu {
-                topic,
-                partition,
-                offset,
-            },
-        )?),
-        None => None,
-    };
-    let value = serde_json::from_slice(payload).context(UnableToDeserializeJsonMessageSnafu {
+) -> Result<(Option<K>, Option<V>)> {
+    let not_json = UnableToDeserializeJsonMessageSnafu {
         topic,
         partition,
         offset,
-    })?;
+    };
+    let key = key
+        .map(serde_json::from_slice)
+        .transpose()
+        .context(not_json)?;
+    let value = payload
+        .map(serde_json::from_slice)
+        .transpose()
+        .context(not_json)?;
     Ok((key, value))
 }
 
 fn parse_non_tombstone_message<K: DeserializeOwned, V: DeserializeOwned>(
     msg: &rdkafka::message::OwnedMessage,
 ) -> Result<Option<(Option<K>, V, i64)>> {
-    let Some(payload) = msg.payload() else {
+    if msg.payload().is_none() {
         return Ok(None);
-    };
+    }
     let (key, value) = deserialize_kafka_json(
         msg.key(),
-        payload,
+        msg.payload(),
         msg.topic(),
         msg.partition(),
         msg.offset(),
     )?;
-    Ok(Some((key, value, kafka_record_timestamp(msg.timestamp()))))
+    Ok(value.map(|value| (key, value, kafka_record_timestamp(msg.timestamp()))))
 }
 
 impl KafkaConsumer {
@@ -1086,49 +1084,35 @@ impl KafkaConsumer {
         }
     }
 
-    /// Stream JSON messages from the Kafka topic.
+    /// Stream JSON messages from the Kafka topic, without its tombstones.
     pub fn stream_json<K: DeserializeOwned, V: DeserializeOwned>(
         &self,
     ) -> impl Stream<Item = Result<KafkaMessage<'_, K, V>>> {
-        self.consumer.stream().filter_map(move |msg| {
-            let msg = match msg {
-                Ok(msg) => msg,
-                Err(e) => return Some(Err(Error::UnableToReceiveMessage { source: e })),
-            };
-
-            let topic = msg.topic().to_string();
-            let partition = msg.partition();
-            let offset = msg.offset();
-
-            let key = match msg.key() {
-                Some(key_bytes) => match serde_json::from_slice(key_bytes) {
-                    Ok(key) => Some(key),
-                    Err(e) => {
-                        return Some(Err(Error::UnableToDeserializeJsonMessage {
-                            topic,
-                            partition,
-                            offset,
-                            source: e,
-                        }));
-                    }
-                },
-                None => None,
-            };
-
-            let payload = msg.payload()?;
-            let value = match serde_json::from_slice(payload) {
-                Ok(value) => value,
-                Err(e) => {
-                    return Some(Err(Error::UnableToDeserializeJsonMessage {
-                        topic,
-                        partition,
-                        offset,
-                        source: e,
-                    }));
+        self.stream_json_and_tombstones::<K, V>()
+            .filter_map(|message| match message {
+                Ok(KafkaMessage { msg, key, value }) => {
+                    value.map(|value| Ok(KafkaMessage::new(msg, key, value)))
                 }
-            };
+                Err(e) => Some(Err(e)),
+            })
+    }
 
-            Some(Ok(KafkaMessage::new(msg, key, value)))
+    /// Stream JSON messages from the Kafka topic. A tombstone, which is a message
+    /// with a key and no payload, has the value `None`.
+    pub fn stream_json_and_tombstones<K: DeserializeOwned, V: DeserializeOwned>(
+        &self,
+    ) -> impl Stream<Item = Result<KafkaMessage<'_, K, Option<V>>>> {
+        self.consumer.stream().map(move |msg| {
+            let msg = msg.context(UnableToReceiveMessageSnafu)?;
+
+            let (key, value) = deserialize_kafka_json(
+                msg.key(),
+                msg.payload(),
+                msg.topic(),
+                msg.partition(),
+                msg.offset(),
+            )?;
+            Ok(KafkaMessage::new(msg, key, value))
         })
     }
 
@@ -2431,7 +2415,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
     use serde_json::json;
@@ -2907,23 +2891,28 @@ mod tests {
 
     #[test]
     fn deserialize_kafka_json_parses_key_and_value() {
-        let (key, value): (Option<String>, serde_json::Value) =
-            deserialize_kafka_json(Some(br#""pk""#), br#"{"id":1}"#, "t", 0, 1)
+        let (key, value): (Option<String>, Option<serde_json::Value>) =
+            deserialize_kafka_json(Some(br#""pk""#), Some(br#"{"id":1}"#), "t", 0, 1)
                 .expect("deserialize");
         assert_eq!(key.as_deref(), Some("pk"));
-        assert_eq!(value, json!({"id": 1}));
+        assert_eq!(value, Some(json!({"id": 1})));
 
-        let (no_key, value): (Option<String>, serde_json::Value) =
-            deserialize_kafka_json(None, br#"{"id":2}"#, "t", 0, 2).expect("deserialize");
+        let (no_key, value): (Option<String>, Option<serde_json::Value>) =
+            deserialize_kafka_json(None, Some(br#"{"id":2}"#), "t", 0, 2).expect("deserialize");
         assert!(no_key.is_none());
-        assert_eq!(value, json!({"id": 2}));
+        assert_eq!(value, Some(json!({"id": 2})));
+
+        let (key, tombstone): (Option<String>, Option<serde_json::Value>) =
+            deserialize_kafka_json(Some(br#""pk""#), None, "t", 0, 3).expect("deserialize");
+        assert_eq!(key.as_deref(), Some("pk"));
+        assert_eq!(tombstone, None);
     }
 
     #[test]
     fn deserialize_kafka_json_rejects_invalid_payload() {
         let err = deserialize_kafka_json::<String, serde_json::Value>(
             None,
-            b"s3cr3t-token-value not json",
+            Some(b"s3cr3t-token-value not json"),
             "t",
             0,
             7,
@@ -2978,6 +2967,15 @@ mod tests {
     fn cluster_holding_payloads(
         payloads: &[&str],
     ) -> rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext> {
+        let messages: Vec<_> = payloads.iter().map(|p| (None, Some(*p))).collect();
+        cluster_holding_messages(&messages)
+    }
+
+    /// A one-broker mock cluster holding messages of these keys and payloads, in order,
+    /// on topic `t`. A message without a payload is a tombstone.
+    pub(crate) fn cluster_holding_messages(
+        messages: &[(Option<&str>, Option<&str>)],
+    ) -> rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext> {
         use rdkafka::mocking::MockCluster;
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 
@@ -2987,9 +2985,12 @@ mod tests {
             .set("bootstrap.servers", cluster.bootstrap_servers())
             .create()
             .expect("producer");
-        for payload in payloads {
+        for (key, payload) in messages {
+            let mut record = BaseRecord::<str, str>::to("t");
+            record.key = *key;
+            record.payload = *payload;
             producer
-                .send(BaseRecord::<(), str>::to("t").payload(*payload))
+                .send(record)
                 .map_err(|(e, _)| e)
                 .expect("enqueue message");
         }
@@ -3022,7 +3023,7 @@ mod tests {
             .expect("flush messages");
     }
 
-    fn mock_cluster_config(
+    pub(crate) fn mock_cluster_config(
         cluster: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
     ) -> KafkaConfig {
         KafkaConfig {
