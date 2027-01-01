@@ -139,6 +139,9 @@ const MAX_BATCH_CONTENT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 const DEFAULT_BATCH_ROWS: usize = 8192;
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// Where a fetch keeps the commit of the remote's `HEAD`. It is not `refs/remotes/origin/HEAD`, which
+/// a clone makes a link to the branch that was the default then.
+const FETCHED_HEAD: &str = "refs/spice/HEAD";
 /// The hexadecimal digits of a full commit SHA.
 const FULL_SHA_LEN: usize = 40;
 const RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
@@ -1124,9 +1127,8 @@ impl GitClient {
         let credentials = self.credentials.clone();
         let enable_lfs = self.enable_lfs;
         let reference = self.reference.clone();
-        let reference_for_task = reference.clone();
 
-        let repo = task::spawn_blocking(move || -> Result<Repository> {
+        let (repo, lfs_commit) = task::spawn_blocking(move || -> Result<_> {
             let make_callbacks = || {
                 let mut callbacks = RemoteCallbacks::new();
                 let creds = credentials.clone();
@@ -1164,6 +1166,9 @@ impl GitClient {
                             &[
                                 "+refs/heads/*:refs/remotes/origin/*",
                                 "+refs/tags/*:refs/tags/*",
+                                // A pattern, because libgit2 reads a plain `HEAD` as a tag or
+                                // branch of that name when the remote has one.
+                                &format!("+HEAD*:{FETCHED_HEAD}*"),
                             ],
                             Some(&mut fetch_options),
                             None,
@@ -1193,9 +1198,9 @@ impl GitClient {
             // reference; otherwise queries against non-HEAD refs (or
             // concurrent queries against different refs sharing the same
             // cache) would surface whatever happens to be checked out.
+            let mut lfs_commit = None;
             if enable_lfs {
-                let commit_oid =
-                    Self::resolve_reference_blocking(&repo, reference_for_task.as_deref())?;
+                let commit_oid = Self::resolve_reference_blocking(&repo, reference.as_deref())?;
                 let commit = repo.find_commit(commit_oid).context(GitSnafu)?;
                 let object = commit.as_object().clone();
                 let mut checkout = git2::build::CheckoutBuilder::new();
@@ -1203,21 +1208,16 @@ impl GitClient {
                 repo.checkout_tree(&object, Some(&mut checkout))
                     .context(GitSnafu)?;
                 repo.set_head_detached(commit_oid).context(GitSnafu)?;
+                lfs_commit = Some(commit_oid);
             }
 
-            Ok(repo)
+            Ok((repo, lfs_commit))
         })
         .await
         .context(SpawnBlockingSnafu)??;
 
-        if enable_lfs {
-            run_git_lfs(
-                &self.cache_path,
-                reference.as_deref(),
-                &self.repo_url,
-                &self.credentials,
-            )
-            .await?;
+        if let Some(commit) = lfs_commit {
+            run_git_lfs(&self.cache_path, commit, &self.repo_url, &self.credentials).await?;
         }
 
         Ok(repo)
@@ -1565,16 +1565,28 @@ impl GitClient {
         Ok(())
     }
 
-    /// Blocking version of `resolve_reference` for use in `spawn_blocking`
+    /// The commit `reference` names on the remote as of the last fetch, or that the remote's `HEAD`
+    /// does when it is `None`.
+    ///
+    /// The clone has a `HEAD` and a local default branch of its own, which stay at the commit it was
+    /// made at, so what the last fetch wrote comes before them.
     fn resolve_reference_blocking(repo: &Repository, reference: Option<&str>) -> Result<Oid> {
         let reference = reference.unwrap_or("HEAD");
+        let commit_of = |name: &str| {
+            let found = repo.find_reference(name).ok()?;
+            Some(found.peel_to_commit().context(GitSnafu).map(|c| c.id()))
+        };
+        let fetched_branch = |name: &str| commit_of(&format!("refs/remotes/origin/{name}"));
 
-        // Try to resolve as a reference (branch or tag)
-        if let Ok(reference_obj) = repo.find_reference(reference) {
-            return reference_obj
-                .peel_to_commit()
-                .context(GitSnafu)
-                .map(|c| c.id());
+        let fetched = match reference.strip_prefix("refs/heads/") {
+            // `refs/remotes/origin/HEAD` is a link that a clone makes, not a branch.
+            Some("HEAD") => None,
+            Some(branch) => fetched_branch(branch),
+            None if reference == "HEAD" => commit_of(FETCHED_HEAD),
+            None => None,
+        };
+        if let Some(commit) = fetched.or_else(|| commit_of(reference)) {
+            return commit;
         }
 
         // Only a full SHA names a commit. `Oid::from_str` also takes fewer digits and pads them with
@@ -1585,36 +1597,16 @@ impl GitClient {
             return Ok(oid);
         }
 
-        // Try with refs/heads/ prefix for branches
-        let branch_ref = format!("refs/heads/{reference}");
-        if let Ok(reference_obj) = repo.find_reference(&branch_ref) {
-            return reference_obj
-                .peel_to_commit()
-                .context(GitSnafu)
-                .map(|c| c.id());
-        }
-
-        // Try with refs/tags/ prefix for tags
-        let tag_ref = format!("refs/tags/{reference}");
-        if let Ok(reference_obj) = repo.find_reference(&tag_ref) {
-            return reference_obj
-                .peel_to_commit()
-                .context(GitSnafu)
-                .map(|c| c.id());
-        }
-
-        // Try with refs/remotes/origin/ prefix for remote branches
-        let remote_ref = format!("refs/remotes/origin/{reference}");
-        if let Ok(reference_obj) = repo.find_reference(&remote_ref) {
-            return reference_obj
-                .peel_to_commit()
-                .context(GitSnafu)
-                .map(|c| c.id());
-        }
-
-        Err(Error::InvalidConfiguration {
-            message: format!("Could not resolve reference '{reference}' to a commit"),
-        })
+        // The default branch comes before a tag of the same name, and a tag before any other branch.
+        commit_of(&format!("refs/heads/{reference}"))
+            .map(|local| fetched_branch(reference).unwrap_or(local))
+            .or_else(|| commit_of(&format!("refs/tags/{reference}")))
+            .or_else(|| fetched_branch(reference))
+            .unwrap_or_else(|| {
+                Err(Error::InvalidConfiguration {
+                    message: format!("Could not resolve reference '{reference}' to a commit"),
+                })
+            })
     }
 
     /// Get timestamps for a file by walking its commit history, until `stopped` returns `true`
@@ -1919,12 +1911,11 @@ fn classify_remote_error(err: git2::Error, repo_url: &str) -> Error {
 
 async fn run_git_lfs(
     cache_path: &Path,
-    reference: Option<&str>,
+    commit: Oid,
     repo_url: &str,
     credentials: &GitCredentials,
 ) -> Result<()> {
     let cache_path = cache_path.to_path_buf();
-    let reference = reference.map(ToString::to_string);
     let credentials = LfsCredentials {
         remote: CredentialOrigin::of_remote(repo_url),
         credentials: credentials.clone(),
@@ -1941,24 +1932,17 @@ async fn run_git_lfs(
             &credentials,
         )?;
 
-        // Pull LFS objects only for the ref we intend to check out. We never
+        // Pull LFS objects only for the commit that is checked out. We never
         // run `git lfs fetch --all` — that can pull the repository's entire
         // LFS history, which is expensive for large repos. Users who need the
         // full LFS history can run `git lfs fetch --all` manually against the
         // cache directory.
-        match reference.as_deref() {
-            Some(ref_name) => {
-                run_git_lfs_command(
-                    &cache_path,
-                    &["fetch", "origin", ref_name],
-                    "fetch",
-                    &credentials,
-                )?;
-            }
-            None => {
-                run_git_lfs_command(&cache_path, &["fetch", "origin"], "fetch", &credentials)?;
-            }
-        }
+        run_git_lfs_command(
+            &cache_path,
+            &["fetch", "origin", &commit.to_string()],
+            "fetch",
+            &credentials,
+        )?;
 
         run_git_lfs_command(&cache_path, &["checkout"], "checkout", &credentials)?;
         Ok(())
@@ -3825,6 +3809,141 @@ mod tests {
                 assert_eq!(strings(&batch, "path"), [file], "{name}");
             }
         }
+    }
+
+    /// However a dataset names the default branch, a clone made before a commit returns what a new
+    /// clone does.
+    #[tokio::test]
+    async fn the_default_branch_is_read_at_its_new_commit() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let clone = cache.path().join("clone");
+        repo.set_head("refs/heads/main").expect("set HEAD");
+
+        for file in ["old.txt", "new.txt"] {
+            let commit = commit_files(&repo, &[(file.as_bytes(), b"")]);
+            repo.reference("refs/heads/main", commit, true, "test")
+                .expect("write the reference");
+            assert_eq!(
+                load_paths(&remote, &clone).await.expect("load HEAD"),
+                [file],
+                "no reference"
+            );
+            for name in [
+                "HEAD",
+                "main",
+                "refs/heads/main",
+                "refs/remotes/origin/main",
+            ] {
+                let batch = load_reference(&remote, &clone, name)
+                    .await
+                    .expect("the reference exists");
+                assert_eq!(strings(&batch, "path"), [file], "{name}");
+            }
+        }
+        // `refs/remotes/origin/HEAD` is a link that the clone makes, not a branch of the remote.
+        let error = load_reference(&remote, &clone, "refs/heads/HEAD")
+            .await
+            .expect_err("no such branch")
+            .to_string();
+        assert!(
+            error.contains("Could not resolve reference 'refs/heads/HEAD' to a commit"),
+            "{error}"
+        );
+    }
+
+    /// A dataset with no reference reads the remote's `HEAD`, whatever it points at now.
+    #[tokio::test]
+    async fn no_reference_follows_the_head_of_the_remote() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let main = commit_files(&repo, &[(b"main.txt", b"")]);
+        let next = commit_files(&repo, &[(b"next.txt", b"")]);
+        let detached = commit_files(&repo, &[(b"detached.txt", b"")]);
+        for (name, commit) in [("refs/heads/main", main), ("refs/heads/next", next)] {
+            repo.reference(name, commit, true, "test")
+                .expect("write the reference");
+        }
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let clone = cache.path().join("clone");
+
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        assert_eq!(
+            load_paths(&remote, &clone).await.expect("clone"),
+            ["main.txt"]
+        );
+        repo.set_head("refs/heads/next").expect("move HEAD");
+        assert_eq!(
+            load_paths(&remote, &clone).await.expect("fetch"),
+            ["next.txt"]
+        );
+        repo.set_head_detached(detached).expect("detach HEAD");
+        assert_eq!(
+            load_paths(&remote, &clone).await.expect("fetch"),
+            ["detached.txt"]
+        );
+        // A tag or branch of that name is not the remote's `HEAD`.
+        repo.set_head("refs/heads/main").expect("attach HEAD");
+        for (name, file) in [
+            ("refs/tags/HEAD", "after_tag.txt"),
+            ("refs/heads/HEAD", "after_branch.txt"),
+        ] {
+            repo.reference(name, next, true, "test")
+                .expect("write the reference");
+            assert_eq!(
+                load_paths(&remote, &clone).await.expect("fetch"),
+                ["main.txt"],
+                "{name}"
+            );
+            // Nor when `HEAD` is on no branch, at a commit the clone does not have.
+            let detached = commit_files(&repo, &[(file.as_bytes(), b"")]);
+            repo.set_head_detached(detached).expect("detach HEAD");
+            assert_eq!(
+                load_paths(&remote, &clone).await.expect("fetch"),
+                [file],
+                "{name}"
+            );
+            repo.set_head("refs/heads/main").expect("attach HEAD");
+        }
+        // The branches keep their own commits.
+        for (name, file) in [("main", "main.txt"), ("next", "next.txt")] {
+            let batch = load_reference(&remote, &clone, name)
+                .await
+                .expect("the reference exists");
+            assert_eq!(strings(&batch, "path"), [file], "{name}");
+        }
+    }
+
+    /// Two datasets that share a clone and read different references do not change each other's.
+    #[tokio::test]
+    async fn datasets_that_share_a_clone_keep_their_own_reference() {
+        let remote = LocalRemote::missing();
+        let repo = Repository::init_bare(remote.path()).expect("create the remote repository");
+        let first = commit_files(&repo, &[(b"first.txt", b"")]);
+        let second = commit_files(&repo, &[(b"second.txt", b"")]);
+        repo.reference("refs/heads/main", first, true, "test")
+            .expect("write the branch");
+        repo.reference("refs/tags/pinned", first, true, "test")
+            .expect("write the tag");
+        repo.set_head("refs/heads/main").expect("set HEAD");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let clone = cache.path().join("clone");
+        load_paths(&remote, &clone).await.expect("clone");
+
+        repo.reference("refs/heads/main", second, true, "test")
+            .expect("move the branch");
+        let (head, main, pinned) = tokio::join!(
+            load_paths(&remote, &clone),
+            load_reference(&remote, &clone, "main"),
+            load_reference(&remote, &clone, "pinned"),
+        );
+        assert_eq!(head.expect("load HEAD"), ["second.txt"]);
+        assert_eq!(strings(&main.expect("load main"), "path"), ["second.txt"]);
+        assert_eq!(
+            strings(&pinned.expect("load pinned"), "path"),
+            ["first.txt"]
+        );
     }
 
     /// The order is the one `git ls-tree -r` lists.
