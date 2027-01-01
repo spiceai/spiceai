@@ -19,7 +19,7 @@ description: >
   rows. All three take exports at once, and each answers an export only once
   the batch carrying it is committed, so once every export is answered each
   instance reads exactly the records acknowledged: no record lost, none
-  twice. A then restarts keeping small batches inline, with a flush due as
+  twice. A is then killed and starts again keeping small batches inline, with a flush due as
   soon as one entry waits (`cayenne_inline_flush_max_bytes: '1'`), so its
   write buffer is behind its flushes whenever it holds an entry. C alone
   sends exports, one at a time: A's answers return C to batches that carry
@@ -146,8 +146,11 @@ steps:
 
   # A restarts keeping small batches inline, with a flush due at one stored
   # byte: its buffer is behind while an entry waits, and caught up when none
-  # does. Its first export has it write the dataset again.
-  - restart: { patch: { datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: null, cayenne_inline_flush_max_bytes: '1' } } } } } }
+  # does. It is killed, not stopped: a stopped writer releases its lease, which
+  # B or C may take before A is back, while a killed one's stays A's for 30 s.
+  - kill-spiced: {}
+    only: a
+  - start: { patch: { datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: null, cayenne_inline_flush_max_bytes: '1' } } } } } }
     only: a
   - background: { id: again, otlp-logs: { exports: 1, records: 10 } }
     only: a
