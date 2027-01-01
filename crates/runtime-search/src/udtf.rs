@@ -121,10 +121,10 @@ fn call_names_its_tables(function: &str, args: &[Expr], tables: &mut Vec<TableRe
 /// Whether `arg` reads no table, or only the tables of the calls it holds, which it
 /// adds to `tables`.
 fn argument_names_its_tables(arg: &Expr, tables: &mut Vec<TableReference>) -> bool {
-    let mut named = true;
+    let mut proved = true;
     // The closure is infallible, so the returned Result cannot be an error.
     let _ = arg.apply(|expr| {
-        let (walk, names) = match expr {
+        let (walk, holds) = match expr {
             // Values of the input row, and a table's name as a search takes it.
             Expr::Literal(..)
             | Expr::Column(_)
@@ -145,10 +145,10 @@ fn argument_names_its_tables(arg: &Expr, tables: &mut Vec<TableReference>) -> bo
             ),
             _ => (TreeNodeRecursion::Stop, false),
         };
-        named &= names;
-        Ok(if names { walk } else { TreeNodeRecursion::Stop })
+        proved &= holds;
+        Ok(if holds { walk } else { TreeNodeRecursion::Stop })
     });
-    named
+    proved
 }
 
 /// Whether `name` is `text_search` or `vector_search`, the table functions that search
@@ -575,20 +575,18 @@ mod tests {
         }
     }
 
-    fn named_tables(names: &[&str]) -> Option<Vec<TableReference>> {
-        Some(
-            names
-                .iter()
-                .map(|name| TableReference::bare(*name))
-                .collect(),
-        )
+    fn tables(names: &[&str]) -> Vec<TableReference> {
+        names
+            .iter()
+            .map(|name| TableReference::bare(*name))
+            .collect()
     }
 
     #[test]
     fn a_search_call_names_the_table_it_searches() {
         assert_eq!(
             tables_named_by_call("text_search", &[table("docs"), of_the_row("term")]),
-            named_tables(&["docs"])
+            Some(tables(&["docs"]))
         );
         assert_eq!(
             tables_named_by_call(
@@ -599,7 +597,7 @@ mod tests {
                     of_the_row("term"),
                 ]
             ),
-            named_tables(&["docs"]),
+            Some(tables(&["docs"])),
             "a named argument first"
         );
         assert_eq!(
@@ -610,7 +608,7 @@ mod tests {
                     call("make_array", vec![text("a"), of_the_row("term")]),
                 ]
             ),
-            named_tables(&["vdocs"]),
+            Some(tables(&["vdocs"])),
             "several queries"
         );
     }
@@ -624,11 +622,11 @@ mod tests {
         ];
         assert_eq!(
             tables_named_by_call("rrf", &fused),
-            named_tables(&["docs", "vdocs"])
+            Some(tables(&["docs", "vdocs"]))
         );
         assert_eq!(
             tables_named_by_call("rerank", &[call("rrf", fused), text("zulu")]),
-            named_tables(&["docs", "vdocs"])
+            Some(tables(&["docs", "vdocs"]))
         );
     }
 

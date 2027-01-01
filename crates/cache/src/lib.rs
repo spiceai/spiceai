@@ -998,7 +998,7 @@ pub(crate) struct TableChangeState {
 
 impl TableChangeClock {
     fn set_external_writer(&self, table: &TableReference, external: bool) {
-        self.set_external_writers(&[table.clone()], external);
+        self.set_external_writers(std::slice::from_ref(table), external);
     }
 
     /// Sets or clears the flag of each of `tables` under one lock. Clearing a
@@ -4038,10 +4038,10 @@ mod tests {
             );
             assert!(cache_provider.cache_is_enabled_for_plan_naming(plan, &|_| true));
         }
-        let named = lateral_call("names_its_table", customers.clone());
-        assert!(!cache_provider.cache_is_enabled_for_plan(&named));
-        assert!(cache_provider.cache_is_enabled_for_plan_naming(&named, &names));
-        let both = lateral_call("read_rows", named);
+        let search = lateral_call("names_its_table", customers);
+        assert!(!cache_provider.cache_is_enabled_for_plan(&search));
+        assert!(cache_provider.cache_is_enabled_for_plan_naming(&search, &names));
+        let both = lateral_call("read_rows", search);
         assert!(
             !cache_provider.cache_is_enabled_for_plan_naming(&both, &names),
             "one call of two names its tables"
