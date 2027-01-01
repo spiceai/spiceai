@@ -510,12 +510,34 @@ impl Runtime {
             dataset_futures.insert(resolved, (ds.name.clone(), future));
         }
 
+        // The startup datasets whose loads can wait for another instance to stop writing the
+        // acceleration, for as long as both run: component startup does not wait for these
+        // either. A `localpod` chain with one of them runs in the background whole.
+        let mut awaiting_writer: HashSet<ResolvedTableReference> = init_results
+            .iter()
+            .filter(|(_, result)| result.as_ref().is_err_and(awaits_writer))
+            .map(|(name, _)| resolve_table_reference(name.clone()))
+            .collect();
+        for (parent, children) in &localpod_by_parent {
+            if !dataset_futures.contains_key(parent) {
+                continue;
+            }
+            for (child, _, _) in children {
+                let chain = localpod_chain(child, &localpod_by_parent);
+                if awaiting_writer.contains(parent)
+                    || chain.iter().any(|name| awaiting_writer.contains(name))
+                {
+                    awaiting_writer.extend(chain);
+                }
+            }
+        }
+
         // Each `localpod` dataset loads after the dataset it reads from, and a `localpod`
         // dataset reading from another `localpod` dataset loads after that one, so every chain
         // hangs off the load of a non-`localpod` dataset.
         // The done-token of each startup dataset that loads in a chain: the parent of
-        // each chain, and every `localpod` dataset in a chain component startup waits
-        // for. Each is cancelled when that dataset's own load ends, not when the
+        // each chain, and every `localpod` dataset in it, unless the chain waits on a
+        // snapshot. Each is cancelled when that dataset's own load ends, not when the
         // chain does, so a view waits only for the datasets it reads.
         let mut chain_done: HashMap<ResolvedTableReference, CancellationToken> = HashMap::new();
         let roots: Vec<_> = localpod_by_parent
@@ -534,6 +556,8 @@ impl Runtime {
                 let background = parent_background
                     || localpod_chain_pending(&ds, &bootstrap_status, &localpod_by_parent);
                 let name = ds.name.clone();
+                let awaits_writer =
+                    awaiting_writer.contains(&resolve_table_reference(name.clone()));
                 let chain = Arc::clone(&self).localpod_load_chain(
                     ds,
                     bootstrap_status,
@@ -542,7 +566,7 @@ impl Runtime {
                     registration,
                     (!background).then_some(&mut chain_done),
                 );
-                if background {
+                if background || awaits_writer {
                     let parent_done = parent_done.clone();
                     let chain: PendingDatasetLoad = Box::pin(async move {
                         parent_done.cancelled().await;
@@ -595,6 +619,7 @@ impl Runtime {
         let mut dataset_done = chain_done;
         for (resolved, (ds, dataset_load_future)) in dataset_futures {
             let background = background_roots.contains(&resolved);
+            let joined = !background && !awaiting_writer.contains(&resolved);
             let done = if background {
                 None
             } else {
@@ -606,8 +631,9 @@ impl Runtime {
                 tracing::info!("Dataset {ds} initializing...");
                 dataset_load_future.await;
             });
-            // A reader's first publication is independent of component startup.
-            if !background {
+            // A reader's first publication, and another instance that writes the
+            // acceleration, are independent of component startup.
+            if joined {
                 spawned_tasks.push(handle);
             }
         }
@@ -675,7 +701,7 @@ impl Runtime {
         // Views are loaded as soon as the datasets each one reads from have loaded,
         // not after every dataset has: a dataset that keeps failing must only hold
         // back the views that depend on it.
-        let view_tasks = Arc::clone(&self).load_views(&app, &dataset_done);
+        let view_tasks = Arc::clone(&self).load_views(&app, &dataset_done, &awaiting_writer);
         drop(startup_apply);
 
         let _ = join_all(spawned_tasks).await;
@@ -1327,7 +1353,14 @@ impl Runtime {
         let replacement_pending =
             bootstrap_status.needs_reinitialization() && self.df.table_exists(&ds.name);
         let bootstrap_status = tokio::sync::Mutex::new((bootstrap_status, replacement_pending));
+        // Set while the load waits for this instance to write the acceleration.
+        let awaited_writer = parking_lot::Mutex::new(None);
+        let writer_backoff = parking_lot::Mutex::new(retry_strategy.clone());
         let outcome = retry(retry_strategy, || async {
+            let awaited = awaited_writer.lock().take();
+            if let Some((writes, at_most)) = awaited {
+                writes_or_elapsed(writes, at_most).await;
+            }
             if self.status.is_shutdown() {
                 return Err(RetryError::permanent(
                     crate::Error::UnableToInitializeDataConnector {
@@ -1386,7 +1419,8 @@ impl Runtime {
                     }
                     Err(err) => {
                         // An initialization failure is retried as at startup: only while
-                        // the store cannot be reached. One the store's recovery reveals,
+                        // the store cannot be reached or another instance writes the
+                        // acceleration. One the store's recovery reveals,
                         // such as a configuration error or refused credentials, is final.
                         if matches!(err, Error::AcceleratorInitializationFailed { .. })
                             && !retries_initialization(&err)
@@ -1399,6 +1433,17 @@ impl Runtime {
                         // revoked bootstrap.
                         if !bootstrap.needs_reinitialization() {
                             *bootstrap = self.df.awaiting_accelerator_reinitialization(&ds.name);
+                        }
+                        if awaits_writer(&err)
+                            && let Some(writes) = self.awaited_writer(&ds).await
+                            && let Some(at_most) = writer_backoff.lock().next_duration()
+                        {
+                            // The next attempt does its own waiting, which a takeover ends.
+                            *awaited_writer.lock() = Some((writes, at_most));
+                            return Err(RetryError::Transient {
+                                err,
+                                retry_after: Some(Duration::ZERO),
+                            });
                         }
                         return Err(RetryError::transient(err));
                     }
@@ -2898,6 +2943,19 @@ impl Runtime {
                 .await
                 .is_some_and(|role| *role.writes.borrow()))
         .then_some(engine)
+    }
+
+    /// Turns `true` once this instance writes `ds`'s shared acceleration. `None`
+    /// when it already does, or no other instance can.
+    async fn awaited_writer(&self, ds: &Dataset) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let engine = self
+            .df
+            .accelerator_engine_registry()
+            .get_accelerator_engine(ds.acceleration.as_ref()?.engine)
+            .await?;
+        let writes = engine.writer_role(ds).await?.writes;
+        let writing = *writes.borrow();
+        (!writing).then_some(writes)
     }
 
     /// Returns how to load the dataset, retrying, when the full reload unregistered
@@ -5097,13 +5155,35 @@ fn retrying_state_location(err: &Error) -> bool {
     )
 }
 
+/// Waits until `writes` turns `true`, but no longer than `at_most`: the instance that
+/// writes an acceleration can also drop it, which hands nothing over.
+async fn writes_or_elapsed(mut writes: tokio::sync::watch::Receiver<bool>, at_most: Duration) {
+    tokio::select! {
+        Ok(_) = writes.wait_for(|writes| *writes) => {}
+        () = tokio::time::sleep(at_most) => {}
+    }
+}
+
+/// Whether `err` is a `mode: file_create` that waits for this instance to write the
+/// acceleration, because another instance writes it.
+fn awaits_writer(err: &Error) -> bool {
+    std::iter::successors(Some(err as &dyn std::error::Error), |error| error.source()).any(
+        |error| {
+            error
+                .downcast_ref::<data_accelerator_api::RecreateAwaitsWriter>()
+                .is_some()
+        },
+    )
+}
+
 /// Whether a dataset whose accelerator failed to initialize with `err` retries the
 /// initialization: the failure is an object store request a retry can clear, such
-/// as `runtime.state.location` being unreachable at startup, or a read waiting
+/// as `runtime.state.location` being unreachable at startup, a `mode: file_create`
+/// while another instance writes the acceleration, or a read waiting
 /// for reconciliation of a write whose outcome is unknown. The latter retries
 /// initialization, never the original write.
 pub(super) fn retries_initialization(err: &Error) -> bool {
-    if retrying_state_location(err) {
+    if retrying_state_location(err) || awaits_writer(err) {
         return true;
     }
     matches!(err, Error::AcceleratorInitializationFailed { .. })
@@ -5613,6 +5693,21 @@ fn localpod_chain_pending(
             })
 }
 
+/// `ds` and every `localpod` dataset queued anywhere below it.
+fn localpod_chain(
+    ds: &Dataset,
+    localpod_by_parent: &LocalpodLoadsByParent,
+) -> Vec<ResolvedTableReference> {
+    let name = resolve_table_reference(ds.name.clone());
+    let below: Vec<_> = localpod_by_parent
+        .get(&name)
+        .into_iter()
+        .flatten()
+        .flat_map(|(child, _, _)| localpod_chain(child, localpod_by_parent))
+        .collect();
+    std::iter::once(name).chain(below).collect()
+}
+
 /// The dataset a `localpod` dataset reads through, resolved as the query engine resolves it (so
 /// `parent`, `public.parent`, and `spice.public.parent` name one dataset), or `None` for any
 /// other connector.
@@ -5946,6 +6041,30 @@ mod tests {
             source: "The outcome of this change is unknown; check before retrying".into(),
         };
         assert!(!retries_initialization(&ambiguous));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_the_writer_ends_with_the_takeover_or_after_its_limit() {
+        const LIMIT: Duration = Duration::from_mins(5);
+        let waited = |writes: tokio::sync::watch::Receiver<bool>| async move {
+            let started = tokio::time::Instant::now();
+            writes_or_elapsed(writes, LIMIT).await;
+            started.elapsed()
+        };
+
+        let (lease, writes) = tokio::sync::watch::channel(false);
+        let takeover = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            lease.send_replace(true);
+        };
+        let (until_takeover, ()) = tokio::join!(waited(writes), takeover);
+        assert_eq!(until_takeover.as_secs(), 10);
+
+        let (lease, writes) = tokio::sync::watch::channel(false);
+        assert_eq!(waited(writes).await.as_secs(), LIMIT.as_secs());
+        let writes = lease.subscribe();
+        drop(lease);
+        assert_eq!(waited(writes).await.as_secs(), LIMIT.as_secs());
     }
 
     mod key_rule {
@@ -11233,6 +11352,123 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 .await;
             assert!(loaded, "{:?}", status_of_orders(&runtime));
             assert_eq!(accelerator.init_calls(), 1);
+            runtime.status.mark_shutdown();
+        }
+
+        /// A `mode: file_create` is refused while another instance writes the acceleration.
+        /// The dataset says so for as long as that lasts, and loads once this one writes it.
+        #[tokio::test]
+        async fn a_dataset_another_instance_writes_loads_once_this_instance_writes_it() {
+            let (runtime, reopening) = serving_orders().await;
+            unregister_orders(&runtime).await;
+            let accelerator = count_initializations(&runtime).await;
+            let writes = accelerator.written_by_another_instance();
+            let edit = app_with_orders(&reopening.source_at("other"), None);
+            assert!(Arc::clone(&runtime).apply_app(edit).await);
+
+            // Enough attempts that the next one is more than a minute away.
+            for _ in 0..12 {
+                pass_an_attempt(&accelerator).await;
+            }
+            assert!(!runtime.df.table_exists(&orders()));
+            assert!(
+                orders_await_their_writer(&runtime),
+                "{:?}",
+                status_of_orders(&runtime)
+            );
+
+            writes.send_replace(true);
+            let loaded =
+                test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                    ids(&runtime).await == Ok(vec![1, 2, 3])
+                })
+                .await;
+            assert!(loaded, "{:?}", status_of_orders(&runtime));
+            runtime.status.mark_shutdown();
+        }
+
+        /// Moves the clock past the next attempt to initialize an acceleration another
+        /// instance writes, and waits for that attempt.
+        async fn pass_an_attempt(accelerator: &FlakyInitAccelerator) {
+            let attempts = accelerator.init_calls();
+            let started = std::time::Instant::now();
+            while accelerator.init_calls() == attempts {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "{attempts} attempts"
+                );
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_mins(10)).await;
+                tokio::time::resume();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        fn orders_await_their_writer(runtime: &crate::Runtime) -> bool {
+            matches!(status_of_orders(runtime), Some(status::ComponentStatus::Error(Some(message)))
+                if message.contains("is written by another Spice instance, so `mode: file_create`"))
+        }
+
+        /// The other instance can write the acceleration for as long as both run, so startup
+        /// ends without the dataset, and without a `localpod` chain that has a waiting
+        /// dataset, but not before the dataset that chain reads. What reads a waiting
+        /// dataset loads after it.
+        #[tokio::test]
+        async fn startup_does_not_wait_for_a_dataset_another_instance_writes() {
+            register_connector_factory("schema_only", Arc::new(SchemaOnlyConnectorFactory)).await;
+            let mut accelerated = spicepod_dataset("schema_only:any", "orders");
+            accelerated.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            let view = |name: &str, table: &str| {
+                let mut view = spicepod::component::view::View::new(name.to_string());
+                view.sql = Some(format!("SELECT id FROM {table}"));
+                view
+            };
+            let mut accelerated_pod = spicepod_dataset("localpod:customers_pod", "customers_copy");
+            accelerated_pod.acceleration = accelerated.acceleration.clone();
+            let app = app::AppBuilder::new("writer_change_reload")
+                .with_dataset(accelerated)
+                .with_dataset(spicepod_dataset("schema_only:any", "customers"))
+                .with_dataset(spicepod_dataset("localpod:customers", "customers_pod"))
+                .with_dataset(accelerated_pod)
+                .with_dataset(spicepod_dataset("localpod:orders", "orders_pod"))
+                .with_view(view("orders_view", "orders_pod"))
+                .with_view(view("customers_view", "customers"))
+                .build();
+            let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
+            let accelerator = count_initializations(&runtime).await;
+            let writes = accelerator.written_by_another_instance();
+            Arc::clone(&runtime).set_components_initializing().await;
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                Arc::clone(&runtime).load_datasets(),
+            )
+            .await
+            .expect("startup ends while the other instance writes orders");
+            let exists = |table: &str| runtime.df.table_exists(&TableReference::bare(table));
+            assert!(exists("customers"), "startup waits for customers");
+            assert!(!exists("customers_copy"));
+            assert!(!runtime.df.table_exists(&orders()));
+            assert!(
+                orders_await_their_writer(&runtime),
+                "{:?}",
+                status_of_orders(&runtime)
+            );
+
+            let registered = async |tables: &[&str]| {
+                let registered =
+                    test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                        tables.iter().all(|table| exists(table))
+                    })
+                    .await;
+                assert!(registered, "{tables:?} must load");
+            };
+            registered(&["customers_view", "customers_pod"]).await;
+            pass_an_attempt(&accelerator).await;
+            writes.send_replace(true);
+            registered(&["orders", "orders_pod", "orders_view", "customers_copy"]).await;
             runtime.status.mark_shutdown();
         }
 

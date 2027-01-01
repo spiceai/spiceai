@@ -35,8 +35,8 @@ use object_store::path::Path;
 use twox_hash::XxHash3_64;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
-use vortex::array::expr::col;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
+use vortex::expr::col;
 use vortex::layout::LayoutReader;
 use vortex::session::VortexSession;
 
@@ -250,11 +250,7 @@ async fn build(
             .await
             .map_err(vortex_error)?;
         let mut ctx = session.create_execution_ctx();
-        let arrow_session = ctx.session().clone();
-        let values = arrow_session
-            .arrow()
-            .execute_arrow(values, None, &mut ctx)
-            .map_err(vortex_error)?;
+        let values = values.execute_arrow(None, &mut ctx).map_err(vortex_error)?;
         let values = compute::cast(&values, &DataType::Int64)?;
         let values = values
             .as_primitive_opt::<Int64Type>()

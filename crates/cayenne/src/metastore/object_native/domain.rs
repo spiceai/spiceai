@@ -322,6 +322,11 @@ impl Domain {
         unit.end_alone(self, &prefix).await;
     }
 
+    /// `Err` when this log accepts no change from this instance.
+    pub(super) async fn ensure_accepting(&self) -> CatalogResult<()> {
+        self.inner.take().await.ensure_accepting()
+    }
+
     /// Take this log's unit again when its lease is free: this instance's
     /// Spicepod defines the dataset as its copy records it.
     pub(super) fn accept_lease(&self) {
@@ -3102,8 +3107,10 @@ impl Inner {
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {
-        CatalogError::InvalidOperationNoSource {
-            message: self.stop_message(stop),
+        let message = self.stop_message(stop);
+        match stop {
+            Stop::Replica | Stop::Fenced => CatalogError::WrittenByAnotherInstance { message },
+            Stop::Unresolved | Stop::Refused => CatalogError::InvalidOperationNoSource { message },
         }
     }
     /// What [`Self::stopped`] says.
@@ -3607,7 +3614,7 @@ fn lent_error(dataset: &str) -> CatalogError {
 }
 
 fn replica_error(dataset: &str) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
+    CatalogError::WrittenByAnotherInstance {
         message: replica_change_message(dataset),
     }
 }
@@ -3675,12 +3682,13 @@ fn first_named_file(
     }) {
         return Some(retired.file_path.clone());
     }
-    let declared: std::collections::HashSet<&str> =
-        files.iter().map(|file| file.file_path.as_str()).collect();
-    table
-        .files
-        .keys()
-        .find(|(_, path)| declared.contains(path.as_ref()))
+    files
+        .iter()
+        .filter_map(|file| {
+            let path = file.file_path.as_str();
+            Some((table.files.first_snapshot_with(path)?, path))
+        })
+        .min()
         .map(|(_, path)| path.to_string())
 }
 
@@ -6090,6 +6098,122 @@ mod tests {
         );
     }
 
+    /// Over seeded tables and batches, the lookup of a batch's files answers as
+    /// a walk of every file the table names does, and names the same file.
+    #[test]
+    fn the_first_named_file_is_the_one_a_walk_of_every_file_finds() {
+        use crate::metadata::SnapshotFile;
+        use cayenne_metastore_actions::{TableState, proto};
+
+        fn walk(table: &TableState, files: &[SnapshotFile]) -> Option<String> {
+            if let Some(retired) = files.iter().find(|file| {
+                table
+                    .retired
+                    .contains_key(&TableState::file_key(&file.file_path))
+            }) {
+                return Some(retired.file_path.clone());
+            }
+            let declared: std::collections::HashSet<&str> =
+                files.iter().map(|file| file.file_path.as_str()).collect();
+            table
+                .files
+                .keys()
+                .find(|(_, path)| declared.contains(path.as_ref()))
+                .map(|(_, path)| path.to_string())
+        }
+
+        let file = |snapshot: u64, path: u64| SnapshotFile {
+            table_id: ROWS_TABLE.to_string(),
+            snapshot_id: format!("s{snapshot}"),
+            file_path: format!("data/f{path}.vortex"),
+            row_count: 1,
+            file_size_bytes: 10,
+            min_sequence: 1,
+            max_sequence: 1,
+            digest: None,
+            e_tag: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
+            layout: None,
+        };
+        // How often each case came up, so none is missed unnoticed.
+        let (mut empty, mut unnamed, mut retired, mut several, mut in_two) = (0, 0, 0, 0, 0);
+        for seed in 1..=5_000_u64 {
+            let mut state = seed;
+            let mut next = |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let mut table = TableState::default();
+            for _ in 0..next(30) {
+                let file = file(next(4), next(30));
+                table.files.insert(
+                    (
+                        file.snapshot_id.as_str().into(),
+                        file.file_path.as_str().into(),
+                    ),
+                    Arc::new(proto::FileEntry::default()),
+                );
+            }
+            // A retired file keeps its entry while a replaced snapshot names it.
+            for _ in 0..next(4) {
+                let path = file(0, next(30)).file_path;
+                table.retired.insert(TableState::file_key(&path), 10);
+            }
+            for _ in 0..next(6) {
+                let gone = file(next(4), next(30));
+                table
+                    .files
+                    .remove(&(gone.snapshot_id.into(), gone.file_path.into()));
+            }
+            let batch: Vec<SnapshotFile> = (0..next(5)).map(|_| file(next(5), next(30))).collect();
+
+            let expected = walk(&table, &batch);
+            assert_eq!(
+                super::first_named_file(&table, &batch),
+                expected,
+                "seed {seed}: batch {batch:?} of {table:?}"
+            );
+
+            let snapshots_with = |path: &str| {
+                table
+                    .files
+                    .keys()
+                    .filter(|(_, held)| held.as_ref() == path)
+                    .count()
+            };
+            let is_retired = |file: &SnapshotFile| {
+                table
+                    .retired
+                    .contains_key(&TableState::file_key(&file.file_path))
+            };
+            let named = batch
+                .iter()
+                .filter(|file| snapshots_with(&file.file_path) > 0)
+                .count();
+            empty += usize::from(batch.is_empty());
+            unnamed += usize::from(!batch.is_empty() && expected.is_none());
+            if batch.iter().any(is_retired) {
+                retired += 1;
+            } else {
+                several += usize::from(named > 1);
+                in_two += usize::from(batch.iter().any(|file| snapshots_with(&file.file_path) > 1));
+            }
+        }
+        for (case, count) in [
+            ("an empty batch", empty),
+            ("a batch the table names no file of", unnamed),
+            ("a retired file", retired),
+            ("several named files", several),
+            ("a file two snapshots name", in_two),
+        ] {
+            assert!(count >= 100, "{case} came up {count} times");
+        }
+    }
+
     /// Files whose record the store refused are not answered as files the
     /// table names. The refused record stays applied to the log's own state
     /// until the log has read its state back, so a second call made at once
@@ -6495,7 +6619,7 @@ mod tests {
         );
         assert!(matches!(
             fenced,
-            crate::CatalogError::InvalidOperationNoSource { .. }
+            crate::CatalogError::WrittenByAnotherInstance { .. }
         ));
     }
 

@@ -46,6 +46,7 @@ limitations under the License.
 //! the run does not recognize, and a run that finds nothing to take from or
 //! put into the cache, execute the wrapped aggregate unchanged.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::pin::Pin;
@@ -1383,8 +1384,9 @@ fn take_from_cache(
         .resolved_scan_concurrency_reading(&matched.config, planned_reads)
         .max(in_flight);
     let mut fills: Vec<Item> = Vec::new();
+    let file_config = LazyCell::new(|| file_config(matched, concurrency));
     for (file, fill) in misses {
-        let Ok(plan) = file_plan(input, matched, &file.splits, concurrency) else {
+        let Ok(plan) = file_plan(input, matched, &file_config, &file.splits) else {
             continue;
         };
         if plan.schema() != schema {
@@ -1515,26 +1517,35 @@ fn splits_in_flight(matched: &Matched, context: &TaskContext, streams: usize) ->
     (share / split_bytes / streams.max(1)).min(SPLITS_IN_FLIGHT)
 }
 
-/// `input` with its file scan listing only `splits`, one per partition, and its
-/// in-memory rows left out: the plan that aggregates one file. Each split
-/// decodes `concurrency` ranges at once.
-fn file_plan(
-    input: &Arc<dyn ExecutionPlan>,
-    matched: &Matched,
-    splits: &[PartitionedFile],
-    concurrency: usize,
-) -> Result<Arc<dyn ExecutionPlan>> {
+/// The scan each file's own plan starts from (see [`file_plan`]): `matched`'s,
+/// decoding `concurrency` ranges of a split at once. It lists no files, because
+/// every file's plan copies it.
+fn file_config(matched: &Matched, concurrency: usize) -> FileScanConfig {
     let mut config = matched.config.clone();
-    config.file_groups = splits
-        .iter()
-        .map(|split| FileGroup::new(vec![split.clone()]))
-        .collect();
+    config.file_groups = Vec::new();
     config.file_source = Arc::new(
         matched
             .source
             .clone()
             .with_scan_concurrency(ScanConcurrency::Explicit(concurrency)),
     );
+    config
+}
+
+/// `input` with its file scan replaced by `file_config` listing only `splits`,
+/// one per partition, and its in-memory rows left out: the plan that aggregates
+/// one file.
+fn file_plan(
+    input: &Arc<dyn ExecutionPlan>,
+    matched: &Matched,
+    file_config: &FileScanConfig,
+    splits: &[PartitionedFile],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut config = file_config.clone();
+    config.file_groups = splits
+        .iter()
+        .map(|split| FileGroup::new(vec![split.clone()]))
+        .collect();
     let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
     let plan = replace_scan(input, &matched.scan, &scan, &matched.memory)?;
     // The file's own plan runs one partition per split, each taken by
@@ -1757,7 +1768,8 @@ mod tests {
         let input: Arc<dyn ExecutionPlan> = Arc::new(CayenneAccelerationExec::new(union));
         let matched = matched(scan, config, vec![memory]);
 
-        let plan = file_plan(&input, &matched, &[file], 8).expect("the file's plan");
+        let plan = file_plan(&input, &matched, &file_config(&matched, 8), &[file])
+            .expect("the file's plan");
 
         let scan = plan
             .downcast_ref::<CayenneAccelerationExec>()
@@ -1765,6 +1777,117 @@ mod tests {
         assert_eq!(scan.decode_fan_out(0), Some(8));
         assert_eq!(plan.output_partitioning().partition_count(), 1);
     }
+
+    /// Counts, per thread, the bytes requested from the allocator, freed ones
+    /// included. A reallocation adds only its growth.
+    mod heap {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn add(bytes: usize) {
+            // `try_with`: the allocator runs while thread-locals are torn down.
+            let _ = ALLOCATED.try_with(|allocated| allocated.set(allocated.get() + bytes));
+        }
+
+        pub(super) fn allocated() -> usize {
+            ALLOCATED.with(Cell::get)
+        }
+
+        struct Counting;
+
+        // SAFETY: delegates every call to `System` and only adds bookkeeping.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                add(layout.size());
+                // SAFETY: forwarded unchanged.
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: forwarded unchanged.
+                unsafe { System.dealloc(ptr, layout) }
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                add(layout.size());
+                // SAFETY: forwarded unchanged.
+                unsafe { System.alloc_zeroed(layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                add(new_size.saturating_sub(layout.size()));
+                // SAFETY: forwarded unchanged.
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: Counting = Counting;
+    }
+
+    /// Planning the fill of a file costs the same however many files the scan
+    /// lists: copying the list for each fill would cost files times files.
+    #[test]
+    fn planning_a_fill_does_not_copy_the_list_of_files() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let allocated = |files: usize, fills: usize| {
+            let source = VortexSource::new(
+                TableSchema::from(Arc::clone(&schema)),
+                crate::provider::delta_encoding::write_session(),
+            );
+            let group = (0..files)
+                .map(|file| PartitionedFile::new(format!("{file}.vortex"), 100))
+                .collect();
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file_group(FileGroup::new(group))
+                    .build();
+            let input: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config.clone());
+            let matched = matched(Arc::clone(&input), config, vec![]);
+            let shape = Admission::of(&matched).expect("a shape").shape;
+            let tracked = matched
+                .cache
+                .consult(&shape, &schema, || None, &[], |_| false)
+                .expect("a small state is kept from the first run on");
+            let classified = Classified {
+                files: scan_files(&matched.config).expect("the files"),
+                plans: (0..files)
+                    .map(|file| {
+                        if file < fills {
+                            Plan::Cacheable {
+                                deletions: DeletedRows::Nothing,
+                            }
+                        } else {
+                            Plan::Ordinary { unproven: false }
+                        }
+                    })
+                    .collect(),
+            };
+            let context = TaskContext::default();
+
+            let before = heap::allocated();
+            let run = take_from_cache(&input, &matched, classified, &context, &tracked)
+                .expect("the run's plans")
+                .expect("files to fill");
+            let bytes = heap::allocated() - before;
+            assert_eq!(run.queue.lock().len(), fills);
+            bytes
+        };
+        let bytes_per_fill = |files| (allocated(files, 9) - allocated(files, 1)) / 8;
+
+        let (few, many) = (bytes_per_fill(30), bytes_per_fill(2_400));
+
+        assert!(
+            many < 2 * few,
+            "planning one fill allocates {few} bytes in a scan of 30 files and {many} in one of \
+             2,400"
+        );
+    }
+
     /// A pool that does not say how much it can hold.
     #[derive(Debug)]
     struct NoLimitKnown;
