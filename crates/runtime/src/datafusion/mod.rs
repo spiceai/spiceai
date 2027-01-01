@@ -2487,7 +2487,7 @@ impl DataFusion {
                 .clear_dataset_recovery(&dataset_table_ref);
         }
 
-        let mut ready_after_replay = false;
+        let mut replay_outcome = crate::otlp_staging::ReplayOutcome::default();
         let is_ready = match table {
             Table::Accelerated {
                 source,
@@ -2511,7 +2511,7 @@ impl DataFusion {
                         )
                         .await?;
                     if let Some(recovery) = &recovery {
-                        ready_after_replay =
+                        replay_outcome =
                             self.replay_ingest_log(&dataset_table_ref, recovery).await?;
                     }
                     notifier
@@ -2573,7 +2573,7 @@ impl DataFusion {
                         )
                         .await?;
                     if let Some(recovery) = &recovery {
-                        ready_after_replay =
+                        replay_outcome =
                             self.replay_ingest_log(&dataset_table_ref, recovery).await?;
                     }
                     notifier
@@ -2616,10 +2616,11 @@ impl DataFusion {
         };
 
         if let Some(recovery) = recovery {
-            if ready_after_replay {
-                recovery.finish_ready(error::unrecovered_ingest_log_message(
-                    &dataset_table_ref.to_string(),
-                ));
+            if replay_outcome.ready_after_replay {
+                recovery.finish_ready_clearing(
+                    error::unrecovered_ingest_log_message(&dataset_table_ref.to_string()),
+                    replay_outcome.cleared_read_errors,
+                );
             } else {
                 recovery.finish();
             }
@@ -2805,7 +2806,7 @@ impl DataFusion {
         &self,
         table: &TableReference,
         recovery: &status::DatasetRecovery<'_>,
-    ) -> Result<bool> {
+    ) -> Result<crate::otlp_staging::ReplayOutcome> {
         // A planner may have copied the old provider before publication
         // and still be preparing its cache entry. Advance the generation
         // even when opening the new log fails.

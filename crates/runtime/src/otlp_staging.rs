@@ -451,6 +451,12 @@ pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
     staged_ingest::commits_staged_batches(df, &staged_name(table)).await
 }
 
+#[derive(Default)]
+pub(crate) struct ReplayOutcome {
+    pub(crate) ready_after_replay: bool,
+    pub(crate) cleared_read_errors: Vec<String>,
+}
+
 /// Opens the ingest log of `table`, when it is a dataset of OTLP exports that keeps one, and
 /// replays it: queries then read the exports this instance acknowledged and had not committed
 /// when it stopped. Called once the dataset's table is registered and before the dataset is
@@ -462,18 +468,18 @@ pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
 pub(crate) async fn replay_ingest_log(
     df: &Arc<DataFusion>,
     table: &TableReference,
-) -> Result<bool, String> {
+) -> Result<ReplayOutcome, String> {
     let provider = df
         .get_accelerated_table_provider(&staged_name(table))
         .await
         .map_err(|error| error.to_string())?;
     let Some(store) = crate::otlp_datasets::connector_store(&provider) else {
         df.fence_ingest_cache(table, false);
-        return Ok(false);
+        return Ok(ReplayOutcome::default());
     };
     if !stages(df, table).await {
         df.fence_ingest_cache(table, false);
-        return Ok(false);
+        return Ok(ReplayOutcome::default());
     }
     // The table is new: a log that an export opened while the table before it was going
     // away is closed, and opened for this one.
@@ -489,7 +495,7 @@ pub(crate) async fn replay_ingest_log(
         ingest_log::read_replica(home.clone(), after, name.clone()).await?;
         staged_ingest::forget_cached_reads(df, &name).await;
         held.finish_inspection(None);
-        return Ok(false);
+        return Ok(ReplayOutcome::default());
     }
     let stager = stager(df, table, store.signal);
     // A follower may have just refused an export. Its cached absence of
@@ -498,6 +504,17 @@ pub(crate) async fn replay_ingest_log(
         let mut state = stager.log.write().await;
         if matches!(*state, LogState::None { .. } | LogState::Failed { .. }) {
             *state = LogState::Unknown;
+        }
+    }
+    let mut cleared_read_errors = Vec::new();
+    if let Some(home) = &home {
+        for error in [home.held.prior_read_error(), home.held.inspection_error()]
+            .into_iter()
+            .flatten()
+        {
+            if !cleared_read_errors.contains(&error) {
+                cleared_read_errors.push(error);
+            }
         }
     }
     let attached = stager.ingest_log(df, store.signal).await?;
@@ -526,7 +543,14 @@ pub(crate) async fn replay_ingest_log(
         false
     };
     df.fence_ingest_cache(table, false);
-    Ok(ready)
+    Ok(if ready {
+        ReplayOutcome {
+            ready_after_replay: true,
+            cleared_read_errors,
+        }
+    } else {
+        ReplayOutcome::default()
+    })
 }
 
 /// The stagers this runtime has started for `table`, including signals without a log.
@@ -933,6 +957,19 @@ pub(crate) async fn store_export(
         ))
     };
     let recovery_status = async || {
+        // An attached unreadable log supplies the export refusal; the
+        // table's inspection error describes why queries are refused.
+        match &*stager.log.read().await {
+            LogState::Attached(log) if let Some(error) = log.unreadable() => {
+                return Status::unavailable(error);
+            }
+            // A failed lookup may have raced an unloaded table. The current
+            // table's inspection, below, decides whether recovery has failed.
+            LogState::Unknown
+            | LogState::None { .. }
+            | LogState::Failed { .. }
+            | LogState::Attached(_) => {}
+        }
         // A former writer can retain a failed-open answer across a change of
         // ownership. The current table's inspection gives the specific error.
         if matches!(
@@ -943,17 +980,6 @@ pub(crate) async fn store_export(
             && let Some(cause) = home.held.inspection_error()
         {
             return not_stored(cause);
-        }
-        match &*stager.log.read().await {
-            LogState::Attached(log) if let Some(error) = log.unreadable() => {
-                return Status::unavailable(error);
-            }
-            // A failed lookup may have raced an unloaded table. The current
-            // table's inspection, above, decides whether recovery has failed.
-            LogState::Unknown
-            | LogState::None { .. }
-            | LogState::Failed { .. }
-            | LogState::Attached(_) => {}
         }
         Status::unavailable(crate::otlp_datasets::recovery_pending_export_message(
             signal, table,

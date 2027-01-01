@@ -426,6 +426,10 @@ impl HeldRows for Held {
         self.table.inspection_error()
     }
 
+    fn prior_read_error(&self) -> Option<String> {
+        self.table.prior_read_error()
+    }
+
     fn acknowledgement_permits(&self) -> Arc<tokio::sync::Semaphore> {
         self.table.rows().acknowledgement_permits()
     }

@@ -197,6 +197,7 @@ pub struct DatasetRecovery<'a> {
     owner: Arc<()>,
     finished: bool,
     replay_gate_error: Option<String>,
+    cleared_read_errors: Vec<String>,
     prior_recovery_error: Option<String>,
 }
 
@@ -208,8 +209,19 @@ impl DatasetRecovery<'_> {
 
     /// Publish `Ready` after replay when the visible error came from the
     /// recovery gate or a failed prior recovery. Preserve a new refresh error.
-    pub fn finish_ready(mut self, replay_gate_error: String) {
+    pub fn finish_ready(self, replay_gate_error: String) {
+        self.finish_ready_clearing(replay_gate_error, Vec::new());
+    }
+
+    /// Publish `Ready` after replay, also clearing the exact read errors that
+    /// replay resolved, including their latest-timestamp refresh wrappers.
+    pub fn finish_ready_clearing(
+        mut self,
+        replay_gate_error: String,
+        cleared_read_errors: Vec<String>,
+    ) {
         self.replay_gate_error = Some(replay_gate_error);
+        self.cleared_read_errors = cleared_read_errors;
         self.finished = true;
     }
 
@@ -253,6 +265,10 @@ impl Drop for DatasetRecovery<'_> {
                 Some(ComponentStatus::Initializing | ComponentStatus::Refreshing) => true,
                 Some(ComponentStatus::Error(Some(message))) => {
                     is_recovery_gate_error(&message, gate_error)
+                        || self
+                            .cleared_read_errors
+                            .iter()
+                            .any(|cleared| is_recovery_gate_error(&message, cleared))
                         || (!current.error_during_recovery
                             && self.prior_recovery_error.as_deref() == Some(message.as_str()))
                 }
@@ -781,6 +797,7 @@ impl RuntimeStatus {
             owner,
             finished: false,
             replay_gate_error: None,
+            cleared_read_errors: Vec::new(),
             prior_recovery_error,
         }
     }
@@ -2707,6 +2724,67 @@ mod tests {
             status.get_dataset_status(&logs),
             Some(ComponentStatus::error_with_message(error))
         );
+    }
+
+    #[test]
+    fn successful_replay_clears_an_explicitly_cleared_read_error_reissued_during_retry() {
+        let status = RuntimeStatus::new();
+        let logs = TableReference::bare("logs");
+        let read_error = "Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        let refresh_error = format!(
+            "Failed to find latest timestamp in accelerated table: External error: {read_error}. Is the 'time_column' parameter correct?"
+        );
+        let failed = status.begin_dataset_recovery(&logs);
+        failed.record_failed_replay("Unable to register table: record 2 unreadable");
+        drop(failed);
+        status.update_dataset(
+            &logs,
+            ComponentStatus::error_with_message(refresh_error.clone()),
+        );
+
+        let retry = status.begin_dataset_recovery(&logs);
+        status.update_dataset(&logs, ComponentStatus::error_with_message(refresh_error));
+        retry.finish_ready_clearing(
+            "acknowledged ingest log has not been recovered".to_string(),
+            vec![read_error.to_string()],
+        );
+
+        assert_eq!(
+            status.get_dataset_status(&logs),
+            Some(ComponentStatus::Ready)
+        );
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn successful_replay_preserves_errors_other_than_the_explicitly_cleared_read_error() {
+        let read_error = "Failed to query dataset 'logs' (cayenne): acknowledged ingest log record 2 of '/state/000000.seg' is unreadable, so a complete result cannot be returned. Restore the file from backup; new exports remain unavailable until recovery. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        let different_read_error = read_error.replace("record 2", "record 3");
+        for error in [
+            different_read_error.clone(),
+            format!(
+                "Failed to find latest timestamp in accelerated table: External error: {different_read_error}. Is the 'time_column' parameter correct?"
+            ),
+            format!("accelerator file unreadable; earlier error: {read_error}"),
+            format!(
+                "Failed to find latest timestamp in accelerated table: External error: accelerator file unreadable; earlier error: {read_error}. Is the 'time_column' parameter correct?"
+            ),
+        ] {
+            let status = RuntimeStatus::new();
+            let logs = TableReference::bare("logs");
+            let retry = status.begin_dataset_recovery(&logs);
+            status.update_dataset(&logs, ComponentStatus::error_with_message(error.clone()));
+            retry.finish_ready_clearing(
+                "acknowledged ingest log has not been recovered".to_string(),
+                vec![read_error.to_string()],
+            );
+
+            assert_eq!(
+                status.get_dataset_status(&logs),
+                Some(ComponentStatus::error_with_message(error))
+            );
+            assert!(!status.is_ready());
+        }
     }
 
     #[test]

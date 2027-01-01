@@ -181,6 +181,11 @@ pub trait HeldRows: std::fmt::Debug + Send + Sync {
     /// awaiting its first replay has no inspection error yet.
     fn inspection_error(&self) -> Option<String>;
 
+    /// The read error captured when this table opened. Wrappers must forward it.
+    fn prior_read_error(&self) -> Option<String> {
+        None
+    }
+
     /// One permit covers an append through its durable acknowledgement and
     /// held-row publication. An UPDATE reserves all permits before draining
     /// acknowledged rows and keeps them until its write completes.

@@ -468,6 +468,12 @@ impl TableHeldRows {
             })
     }
 
+    /// The shared read error captured when this table opened.
+    #[must_use]
+    pub fn prior_read_error(&self) -> Option<String> {
+        self.prior_error.as_deref().map(str::to_owned)
+    }
+
     /// A completed failed inspection or replay, excluding a table's initial
     /// refusal while it still awaits its first log inspection.
     #[must_use]
