@@ -2267,3 +2267,298 @@ async fn native_text_match_applies_exact_filters_and_limits() {
     assert_eq!(pushed, [vec![9, 7], vec![1, 3], vec![9, 7, 6]]);
     set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = true").await;
 }
+
+/// A table "logs" indexed on `body`, where every insert stays its own file.
+async fn indexed_logs(
+    directory: &std::path::Path,
+    schema: Schema,
+) -> (SessionContext, Arc<CayenneTableProvider>) {
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let location = Location::Local(directory.join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let datasets = native.datasets_prefix().to_string();
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let data_url = format!("{root}/{datasets}/{}/data", new_dataset_folder("logs"));
+    let mut options = placed_options("logs", &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(schema);
+    options.vortex_config.compaction_trigger_files = 1_000;
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table("logs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+    (ctx, table)
+}
+
+/// `(id, score)` of each hit of `"connection refused"` in `table`, best first.
+async fn refused(
+    ctx: &SessionContext,
+    table: &Arc<CayenneTableProvider>,
+    limit: Option<usize>,
+    filter: Option<datafusion::prelude::Expr>,
+) -> Vec<(i64, f64)> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Float64Type, Int64Type};
+
+    let found = table
+        .local_text_search("\"connection refused\"", limit, true)
+        .expect("plan text search");
+    let mut frame = ctx.read_table(found).expect("read search");
+    if let Some(filter) = filter {
+        frame = frame.filter(filter).expect("filter");
+    }
+    frame
+        .select_columns(&["id", "_score"])
+        .expect("select")
+        .collect()
+        .await
+        .expect("run text search")
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch.column(0).as_primitive::<Int64Type>().values();
+            let scores = batch.column(1).as_primitive::<Float64Type>().values();
+            ids.iter()
+                .copied()
+                .zip(scores.iter().copied())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `text_search` ranks only the rows that pass the query's filters on table columns, so its
+/// limit does not hide them behind better hits that the filters drop. A filter on `_score`
+/// applies to the ranked hits.
+#[tokio::test]
+async fn a_text_search_filters_rows_before_its_limit() {
+    use datafusion::prelude::{cast, col, lit};
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let (ctx, table) = indexed_logs(
+        directory.path(),
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+            Field::new("service", DataType::Utf8, true),
+            Field::new("code", DataType::Utf8, true),
+        ]),
+    )
+    .await;
+    // "cart" rows are longer, so every "web" row outranks them.
+    for file in 0..3_i64 {
+        let rows = (0..20_i64)
+            .map(|row| {
+                let id = file * 100 + row;
+                if row < 15 {
+                    format!("({id}, 'connection refused', 'web', '{row}')")
+                } else {
+                    format!(
+                        "({id}, 'connection refused{}', 'cart', '{row}')",
+                        " by peer".repeat(usize::try_from(row).expect("row"))
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        run(&ctx, &format!("INSERT INTO logs VALUES {rows}")).await;
+    }
+    // Row 1000 has both words, but not the phrase.
+    run(
+        &ctx,
+        "INSERT INTO logs VALUES (999, 'connection refused', NULL, '0'), \
+         (1000, 'refused connection', 'cart', 'not a number')",
+    )
+    .await;
+
+    let all = refused(&ctx, &table, None, None).await;
+    assert_eq!(all.len(), 61);
+    let cart = |id: i64| id < 999 && id % 100 >= 15;
+    let best = |keep: &dyn Fn(i64) -> bool| {
+        all.iter()
+            .copied()
+            .filter(|(id, _)| keep(*id))
+            .take(10)
+            .collect::<Vec<_>>()
+    };
+    let service = || col("service").eq(lit("cart"));
+    assert_eq!(best(&cart).len(), 10);
+    for (filter, expected) in [
+        (service(), best(&cart)),
+        // One file, by its statistics, and some of its rows.
+        (
+            service().and(col("id").gt_eq(lit(217_i64))),
+            best(&|id| cart(id) && id >= 217),
+        ),
+        (col("service").is_null(), best(&|id| id == 999)),
+        (col("id").gt(lit(5_000_i64)), Vec::new()),
+        // The cast fails on row 1000, which the search does not return.
+        (
+            cast(col("code"), DataType::Int64).gt_eq(lit(16_i64)),
+            best(&|id| id < 999 && id % 100 >= 16),
+        ),
+        // The best 10 hits are all "web", so none scores as low as the last "cart" row.
+        (
+            col("_score").lt_eq(lit(all.last().expect("hits").1)),
+            Vec::new(),
+        ),
+    ] {
+        assert_eq!(
+            refused(&ctx, &table, Some(10), Some(filter.clone())).await,
+            expected,
+            "{filter}"
+        );
+    }
+}
+
+/// A search reads a column that its data files were written without as NULL, and a column
+/// that was widened since at its new type.
+#[tokio::test]
+async fn a_text_search_filters_on_added_and_widened_columns() {
+    use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+    use datafusion::arrow::datatypes::TimeUnit;
+    use datafusion::common::ScalarValue;
+    use datafusion::prelude::{col, lit};
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let before = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("size", DataType::Int32, true),
+        Field::new("at", DataType::Timestamp(TimeUnit::Second, None), true),
+        Field::new("cost", DataType::Decimal128(10, 2), true),
+    ]);
+    let after = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("size", DataType::Int64, true),
+        Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+        Field::new("cost", DataType::Decimal128(14, 4), true),
+        Field::new("region", DataType::Utf8, true),
+    ]));
+    let (ctx, table) = indexed_logs(directory.path(), before.clone()).await;
+    run(
+        &ctx,
+        "INSERT INTO logs VALUES \
+         (1, 'connection refused', 1, '2026-01-01T00:00:01', 1.25), \
+         (2, 'connection refused', 2, '2026-01-01T00:00:02', 2.50)",
+    )
+    .await;
+    let plan = match classify(
+        &before,
+        &after,
+        &EvolutionContext {
+            constraint_columns: &[],
+        },
+    ) {
+        SchemaEvolution::Widening(plan) => plan,
+        other => panic!("expected a widening, got {other:?}"),
+    };
+    table
+        .evolve_schema_live(&plan)
+        .await
+        .expect("widen the schema");
+    run(
+        &ctx,
+        "INSERT INTO logs VALUES \
+         (3, 'connection refused', 5000000000, '2026-01-01T00:00:03.5', 3.1234, 'west')",
+    )
+    .await;
+
+    for (filter, expected) in [
+        (col("region").is_null(), vec![1, 2]),
+        (col("region").eq(lit("west")), vec![3]),
+        (col("size").gt(lit(1_i64)), vec![2, 3]),
+        (
+            col("at").gt_eq(lit(ScalarValue::TimestampMicrosecond(
+                Some(1_767_225_602_000_000),
+                None,
+            ))),
+            vec![2, 3],
+        ),
+        (
+            col("cost").lt(lit(ScalarValue::Decimal128(Some(25_001), 14, 4))),
+            vec![1, 2],
+        ),
+        (
+            col("region").is_null().and(col("size").gt(lit(1_i64))),
+            vec![2],
+        ),
+    ] {
+        let ids = refused(&ctx, &table, Some(10), Some(filter.clone()))
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{filter}");
+    }
+    let found = table
+        .local_text_search("refused", None, false)
+        .expect("plan text search");
+    let rows = ctx
+        .read_table(found)
+        .expect("read search")
+        .sort(vec![col("id").sort(true, false)])
+        .expect("sort")
+        .collect()
+        .await
+        .expect("read every column of every hit");
+    datafusion::assert_batches_eq!(
+        [
+            "+----+--------------------+------------+-------------------------+--------+--------+",
+            "| id | body               | size       | at                      | cost   | region |",
+            "+----+--------------------+------------+-------------------------+--------+--------+",
+            "| 1  | connection refused | 1          | 2026-01-01T00:00:01     | 1.2500 |        |",
+            "| 2  | connection refused | 2          | 2026-01-01T00:00:02     | 2.5000 |        |",
+            "| 3  | connection refused | 5000000000 | 2026-01-01T00:00:03.500 | 3.1234 | west   |",
+            "+----+--------------------+------------+-------------------------+--------+--------+",
+        ],
+        &rows
+    );
+
+    // `_score` is the search's score, not a column of that name added after it was planned.
+    let found = table
+        .local_text_search("refused", None, true)
+        .expect("plan text search");
+    let scored = Arc::new(Schema::new(
+        after
+            .fields()
+            .iter()
+            .cloned()
+            .chain([Arc::new(Field::new("_score", DataType::Float64, true))])
+            .collect::<Vec<_>>(),
+    ));
+    let plan = match classify(
+        &after,
+        &scored,
+        &EvolutionContext {
+            constraint_columns: &[],
+        },
+    ) {
+        SchemaEvolution::Widening(plan) => plan,
+        other => panic!("expected a widening, got {other:?}"),
+    };
+    table.evolve_schema_live(&plan).await.expect("add _score");
+    let count = ctx
+        .read_table(found)
+        .expect("read search")
+        .filter(col("_score").gt(lit(0.0)))
+        .expect("filter")
+        .select_columns(&["id"])
+        .expect("select")
+        .count()
+        .await
+        .expect("count hits");
+    assert_eq!(count, 3);
+}

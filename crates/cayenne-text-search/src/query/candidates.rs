@@ -86,9 +86,6 @@ pub(super) enum PhraseCounts {
     First,
 }
 
-// Bound the number of candidate rows held while reading positions and lengths.
-pub(super) const ROW_BATCH_SIZE: usize = 128;
-
 pub(super) async fn find_candidates(
     store: &dyn ObjectStore,
     path: &Path,

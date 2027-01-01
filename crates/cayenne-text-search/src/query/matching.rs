@@ -25,6 +25,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use roaring::RoaringBitmap;
+use snafu::ensure;
 use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::{PhraseCounts, find_candidates};
@@ -32,7 +33,8 @@ use super::plan::Plan;
 use super::postings::{DecodeShape, FilePostings, FileRead, Scoring, load_file_then, plan_reads};
 use super::row_sets::{Matched, evaluate};
 use super::{
-    Error, Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
+    Error, Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, UnsupportedSnafu,
+    count_live_rows, plan,
 };
 
 /// The rows of one data file that match a query.
@@ -47,6 +49,11 @@ pub struct FileMatches {
 const DEFAULT_MATCH_BATCH_SIZE: NonZeroUsize = match NonZeroUsize::new(16_384) {
     Some(size) => size,
     None => panic!("the default match batch size is nonzero"),
+};
+
+const DEFAULT_SEARCH_BATCH_SIZE: NonZeroUsize = match NonZeroUsize::new(4_096) {
+    Some(size) => size,
+    None => panic!("the default search batch size is nonzero"),
 };
 
 const DEFAULT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
@@ -68,12 +75,15 @@ const DEFAULT_EAGER_POSITIONS_BYTES: NonZeroUsize = match NonZeroUsize::new(1 <<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSearchConfig {
     /// Rows per position read in [`matches`], among the rows that only phrase positions can
-    /// decide. Larger than the scored search's batch because [`matches`] reads no row
-    /// lengths, so each batch costs one round trip, for the positions of its rows.
+    /// decide. Each batch costs one round trip, for the positions of its rows.
     pub match_batch_size: NonZeroUsize,
+    /// Candidate rows of a file that [`search`](super::search) scores at once. Each batch costs
+    /// up to two round trips, for the positions and the row lengths of its rows, and holds the
+    /// decoded positions in memory, for each of the files scored at once.
+    pub search_batch_size: NonZeroUsize,
     /// Object reads in flight at once while run headers, dictionary blocks and postings are
     /// read. [`matches`] also reads and decodes up to this many files ahead of the file it
-    /// matches.
+    /// matches, and [`search`](super::search) scores up to this many files at once.
     pub read_concurrency: NonZeroUsize,
     /// A phrase term's POSITIONS slice up to this size is read in the same request as its
     /// ROWS slice. A larger slice is read later, only for the blocks that hold candidates.
@@ -87,6 +97,7 @@ impl Default for TextSearchConfig {
     fn default() -> Self {
         Self {
             match_batch_size: DEFAULT_MATCH_BATCH_SIZE,
+            search_batch_size: DEFAULT_SEARCH_BATCH_SIZE,
             read_concurrency: DEFAULT_READ_CONCURRENCY,
             eager_positions_bytes: DEFAULT_EAGER_POSITIONS_BYTES,
             index_read_bytes: DEFAULT_INDEX_READ_BYTES,
@@ -162,6 +173,12 @@ pub async fn plan_matches(
     else {
         return Ok(None);
     };
+    ensure!(
+        request.filter.is_none(),
+        UnsupportedSnafu {
+            syntax: "row filter of an unscored match"
+        }
+    );
     count_live_rows(snapshot)?;
     let (reads, shape) = plan_reads(
         store,

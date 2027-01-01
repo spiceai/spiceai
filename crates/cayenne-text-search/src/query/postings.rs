@@ -422,6 +422,7 @@ pub(super) async fn plan_reads(
 
     // Terms with phrases read positions. A listing whose POSITIONS slice is small is read
     // whole with its ROWS slice; others read only the blocks that hold candidates.
+    let phrase_terms = phrase_terms(plan);
     let uses = TermUses::new(plan, scoring);
     let eager_positions_bytes = config.eager_positions_bytes.get() as u64;
     // An unscored search uses the terms that every match has to skip files and blocks. A
@@ -453,7 +454,7 @@ pub(super) async fn plan_reads(
                     let lists = &entry.as_ref()?.listings;
                     let list = &lists[lists.binary_search_by_key(&id, |list| list.file_id).ok()?];
                     let positions = &list.positions_bytes;
-                    let eager = uses.uses[term] == TermUse::Postings
+                    let eager = phrase_terms.contains(&term)
                         && positions.end - positions.start <= eager_positions_bytes;
                     Some(ListingRead {
                         term,
@@ -517,6 +518,13 @@ impl FileRead {
 
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Leave every POSITIONS slice to be read only for the blocks that hold candidates.
+    pub(super) fn skip_eager_positions(&mut self) {
+        for listing in &mut self.listings {
+            listing.eager = false;
+        }
     }
 }
 

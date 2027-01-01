@@ -29,12 +29,14 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
 
-/// The real file store with a count of bytes requested from row-length sections.
+/// The real file store with a count of bytes requested from row-length sections, and of
+/// read requests.
 #[derive(Debug)]
 pub(super) struct ReadStore {
     inner: LocalFileSystem,
     sections: BTreeMap<Path, Range<u64>>,
     length_bytes: AtomicU64,
+    requests: AtomicU64,
 }
 
 impl ReadStore {
@@ -43,6 +45,7 @@ impl ReadStore {
             inner,
             sections,
             length_bytes: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
         }
     }
 
@@ -50,7 +53,12 @@ impl ReadStore {
         self.length_bytes.swap(0, Ordering::Relaxed)
     }
 
+    pub(super) fn take_requests(&self) -> u64 {
+        self.requests.swap(0, Ordering::Relaxed)
+    }
+
     fn account(&self, path: &Path, ranges: impl IntoIterator<Item = Range<u64>>) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
         if let Some(section) = self.sections.get(path) {
             let bytes = ranges
                 .into_iter()
