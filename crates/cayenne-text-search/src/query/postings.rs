@@ -35,7 +35,7 @@ use super::plan::Plan;
 use super::row_sets::{LeafRows, Universe};
 use super::{
     CancelledSnafu, FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result,
-    RunObject, Snapshot, TextSearchConfig, invalid_payload, read_ranges,
+    RunObject, Snapshot, TextSearchConfig, invalid_payload, read_range, read_ranges,
 };
 use crate::listing::{ListingReader, POSTING_BLOCK, decode_listing, decode_positions_block};
 
@@ -353,21 +353,16 @@ pub(super) async fn plan_reads(
     );
 
     // The dictionary blocks each run needs: one per term, and those of each expansion.
+    let terms = plan.terms.iter().map(String::as_str).collect::<Vec<_>>();
+    let ranges = plan
+        .expansions
+        .iter()
+        .flat_map(|expansion| expansion.pattern.term_ranges())
+        .collect::<Vec<_>>();
     let reads = headers
         .iter()
         .map(|(run_id, header, _)| {
-            let mut needed = BTreeSet::new();
-            needed.extend(
-                plan.terms
-                    .iter()
-                    .filter_map(|term| header.dictionary.block_of(term)),
-            );
-            for expansion in &plan.expansions {
-                for range in expansion.pattern.blocks(&header.dictionary) {
-                    needed.extend(range);
-                }
-            }
-            cache.read_blocks(store, &runs[*run_id], header, needed)
+            cache.read_blocks(store, &runs[*run_id], header, &terms, &ranges)
         })
         .collect::<Vec<_>>();
     let mut blocks: Vec<LoadedBlocks> = futures::stream::iter(reads)
@@ -404,16 +399,12 @@ pub(super) async fn plan_reads(
         // A term selected in one run lies in the blocks of its pattern in every run, so this
         // usually reads nothing.
         for ((run_id, header, _), blocks) in headers.iter().zip(&mut blocks) {
-            let needed = plan
-                .terms
-                .iter()
-                .filter(|term| !blocks.covers(header, term))
-                .filter_map(|term| header.dictionary.block_of(term))
-                .collect::<BTreeSet<_>>();
+            let names = plan.terms.iter().map(String::as_str).collect::<Vec<_>>();
+            let needed = blocks.uncovered(header, &names);
             if !needed.is_empty() {
                 blocks.extend(
                     cache
-                        .read_blocks(store, &runs[*run_id], header, needed)
+                        .read_blocks(store, &runs[*run_id], header, &needed, &[])
                         .await?,
                 );
             }
@@ -457,6 +448,7 @@ pub(super) async fn plan_reads(
                         && positions.end - positions.start <= eager_positions_bytes;
                     Some(ListingRead {
                         term,
+                        count: list.posting_count,
                         rows: list.rows_bytes.clone(),
                         positions: list.positions_bytes.clone(),
                         eager,
@@ -518,12 +510,39 @@ impl FileRead {
     pub(super) fn name(&self) -> &str {
         &self.name
     }
+
+    /// Live postings of `term` in this file: the dictionary's posting count when no row is
+    /// deleted, else the term's ROWS slice read and decoded without the deleted rows.
+    pub(super) async fn live_count(
+        &self,
+        store: &dyn ObjectStore,
+        path: &Path,
+        term: usize,
+    ) -> Result<u64> {
+        let Some(listing) = self.listings.iter().find(|listing| listing.term == term) else {
+            return Ok(0);
+        };
+        if listing.count == 0 || listing.count > self.row_count {
+            return Err(invalid_payload("invalid posting count"));
+        }
+        if self.deleted.is_empty() {
+            return Ok(listing.count);
+        }
+        let bytes = read_range(store, path, listing.rows.clone()).await?;
+        let visible = FileVisibility {
+            row_count: self.row_count,
+            deleted_rows: &self.deleted,
+        };
+        Ok(decode_rows(&bytes, listing.count, &visible)?.len())
+    }
 }
 
 /// One listing of a [`FileRead`].
 #[derive(Clone)]
 struct ListingRead {
     term: usize,
+    /// Postings in the listing, deleted rows included.
+    count: u64,
     rows: Range<u64>,
     positions: Range<u64>,
     /// Whether the POSITIONS slice is read with the ROWS slice.
@@ -651,8 +670,14 @@ fn decode_file(read: FileRead, buffers: &[Bytes], shape: &DecodeShape) -> Result
                 } else {
                     None
                 };
-                let decoded =
-                    decode_postings(bytes, visible, term, &listing.positions, eager_positions)?;
+                let decoded = decode_postings(
+                    bytes,
+                    listing.count,
+                    visible,
+                    term,
+                    &listing.positions,
+                    eager_positions,
+                )?;
                 postings[term] = decoded.postings;
                 listings[term] = Some(decoded.blocks);
                 (decoded.rows, decoded.uniform_frequency)
@@ -662,10 +687,13 @@ fn decode_file(read: FileRead, buffers: &[Bytes], shape: &DecodeShape) -> Result
             {
                 // Rows outside the filter cannot match, so only the blocks that can hold a row
                 // of the filter are decoded.
-                (decode_rows_in(bytes, visible, filter)?.rows, true)
+                (
+                    decode_rows_in(bytes, listing.count, visible, filter)?.rows,
+                    true,
+                )
             } else {
                 // Only expansions, which score a constant, use these frequencies.
-                (decode_rows(bytes, visible)?, true)
+                (decode_rows(bytes, listing.count, visible)?, true)
             };
             if Some(index) == driver {
                 filter = Some(rows.clone());
@@ -740,8 +768,8 @@ fn push_live(bitmap: &mut RoaringBitmap, rows: &[u64], live: &mut LiveRows<'_>) 
 }
 
 /// Decode one listing's ROWS slice into its live rows, skipping frequencies.
-fn decode_rows(bytes: &[u8], file: &FileVisibility<'_>) -> Result<RoaringBitmap> {
-    let reader = ListingReader::new(bytes, file.row_count).context(FormatSnafu)?;
+fn decode_rows(bytes: &[u8], count: u64, file: &FileVisibility<'_>) -> Result<RoaringBitmap> {
+    let reader = ListingReader::new(bytes, count, file.row_count).context(FormatSnafu)?;
     let mut live = LiveRows {
         deleted: file.deleted_rows,
     };
@@ -770,10 +798,11 @@ struct PartialRows {
 /// listing's live rows.
 fn decode_rows_in(
     bytes: &[u8],
+    count: u64,
     file: &FileVisibility<'_>,
     candidates: &RoaringBitmap,
 ) -> Result<PartialRows> {
-    let reader = ListingReader::new(bytes, file.row_count).context(FormatSnafu)?;
+    let reader = ListingReader::new(bytes, count, file.row_count).context(FormatSnafu)?;
     let mut live = LiveRows {
         deleted: file.deleted_rows,
     };
@@ -820,12 +849,13 @@ struct DecodedPostings {
 /// whether every live posting has the same frequency.
 fn decode_postings(
     bytes: &[u8],
+    count: u64,
     file: &FileVisibility<'_>,
     term: usize,
     positions_bytes: &Range<u64>,
     eager_positions: Option<(u64, Bytes)>,
 ) -> Result<DecodedPostings> {
-    let listing = decode_listing(bytes, file.row_count).context(FormatSnafu)?;
+    let listing = decode_listing(bytes, count, file.row_count).context(FormatSnafu)?;
     let positions_len = positions_bytes.end - positions_bytes.start;
     let mut postings = Vec::new();
     let mut rows = RoaringBitmap::new();
@@ -901,14 +931,15 @@ mod tests {
             row_count: 2560,
             deleted_rows: &[4, 1282],
         };
-        let all = decode_rows(&encoded.rows, &file).expect("decode every block");
+        let count = docs.len() as u64;
+        let all = decode_rows(&encoded.rows, count, &file).expect("decode every block");
         assert_eq!(all.len(), 1278);
 
         // Candidates in blocks 0 and 5, one in the gap of block 5, and one past the last row.
         let candidates = [5_u32, 1281, 1282, 1283, 3000]
             .into_iter()
             .collect::<RoaringBitmap>();
-        let decoded = decode_rows_in(&encoded.rows, &file, &candidates).expect("decode");
+        let decoded = decode_rows_in(&encoded.rows, count, &file, &candidates).expect("decode");
         assert_eq!(decoded.blocks, 2);
         let expected = (0..256_u32)
             .chain(1280..1536)
@@ -918,7 +949,8 @@ mod tests {
         // Inside the candidates, the limited rows equal the full rows.
         assert_eq!(&decoded.rows & &candidates, &all & &candidates);
 
-        let none = decode_rows_in(&encoded.rows, &file, &RoaringBitmap::new()).expect("decode");
+        let none =
+            decode_rows_in(&encoded.rows, count, &file, &RoaringBitmap::new()).expect("decode");
         assert_eq!(none.blocks, 0);
         assert!(none.rows.is_empty());
     }

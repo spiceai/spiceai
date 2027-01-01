@@ -52,8 +52,10 @@ impl ReadStore {
 
     fn account(&self, path: &Path, ranges: impl IntoIterator<Item = Range<u64>>) {
         if let Some(section) = self.sections.get(path) {
+            // A read from offset zero is the header read, which can cover a small run whole.
             let bytes = ranges
                 .into_iter()
+                .filter(|range| range.start > 0)
                 .map(|range| {
                     section
                         .end

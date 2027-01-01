@@ -21,7 +21,7 @@ use std::num::NonZeroU64;
 use cayenne_text_search::analyzer::Analyzer;
 use cayenne_text_search::query::{
     Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
-    TextSearchConfig, matches, search,
+    TextSearchConfig, matches, plan_matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, RunHeader, Token, encode_run};
 use object_store::{
@@ -530,8 +530,9 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
         files: &files,
         total_field_bytes: rows.iter().map(|row| row.len() as u64).sum(),
     };
-    // "red" is at positions 0 and 1 of every row: two one-byte varints per posting. Only
-    // row 200 has "blue", so only the second block of 128 postings is read.
+    // "red" is at positions 0 and 1 of every row: the values 0 and 0 per posting. A full block
+    // of 128 postings packs them at width zero, one byte; the last 44 postings are two
+    // one-byte varints each. Only row 200 has "blue", so only the second block is read.
     assert_eq!(
         match_rows(
             &store,
@@ -543,7 +544,7 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
         .await,
         [200]
     );
-    assert_eq!(store.take_length_bytes(), 2 * 128);
+    assert_eq!(store.take_length_bytes(), 1);
     // Read with its rows, the whole slice is read once.
     assert_eq!(
         match_rows(
@@ -556,7 +557,7 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
         .await,
         [200]
     );
-    assert_eq!(store.take_length_bytes(), 2 * 300);
+    assert_eq!(store.take_length_bytes(), 1 + 1 + 2 * 44);
 }
 
 #[tokio::test]
@@ -706,8 +707,9 @@ async fn truncated_file_run_disagrees_with_published_size() {
 async fn malformed_fetched_row_length_returns_format_error() {
     let store = InMemory::new();
     let mut bytes = build_run(&[("a", &["red"])]);
-    let length_start = bytes.len() - size_of::<u64>();
-    bytes[length_start..].fill(0);
+    // The row's length is the last packed byte of its row-lengths block.
+    let last = bytes.len() - 1;
+    bytes[last] = 0;
     let run = upload(&store, "bad-length", bytes).await;
     let files = BTreeMap::from([(
         "a".to_owned(),
@@ -843,8 +845,8 @@ async fn maxscore_keeps_exact_top_k_and_skips_file_length_reads() {
                     .collect::<Vec<_>>(),
                 [("b", 200), ("a", 1), ("a", 2)]
             );
-            assert_eq!(exhaustive_bytes, 4_248);
-            assert_eq!(limited_bytes, 1_040);
+            // Each file's block offset index, then whole blocks of 128 packed lengths.
+            assert_eq!((exhaustive_bytes, limited_bytes), (413, 205));
         }
     }
 }
@@ -1337,9 +1339,11 @@ async fn match_limits_cut_across_files_in_path_order() {
 }
 
 #[tokio::test]
-async fn a_term_lookup_reads_one_dictionary_block() {
-    // 100 rows, each with its own term: four dictionary blocks.
-    let texts = (0..100).map(|row| format!("t{row:03}")).collect::<Vec<_>>();
+async fn a_term_lookup_reads_one_dictionary_page() {
+    // 20,000 rows, each with its own term: 625 dictionary blocks over several pages.
+    let texts = (0..20_000)
+        .map(|row| format!("t{row:05}"))
+        .collect::<Vec<_>>();
     let texts = texts.iter().map(String::as_str).collect::<Vec<_>>();
     let bytes = build_run(&[("a", &texts)]);
     let size = bytes.len() as u64;
@@ -1348,47 +1352,59 @@ async fn a_term_lookup_reads_one_dictionary_block() {
         .expect("whole run");
     let header = RunHeader::decode(&bytes, size).expect("decode");
     let dictionary = &header.dictionary;
-    assert_eq!(dictionary.block_count(), 4);
-    let blocks = dictionary.block_bytes(0).start..dictionary.block_bytes(3).end;
-    let one_block = dictionary.block_bytes(dictionary.block_of("t050").expect("a block"));
+    assert!(dictionary.page_count() > 4);
+    let pages = dictionary.pages_bytes();
+    let page_of = |term: &str| dictionary.page_bytes(dictionary.page_of(term).expect("a page"));
+    let one_page = page_of("t07777");
+    assert!(one_page.end - one_page.start <= 32 << 10);
 
     let root = tempfile::tempdir().expect("create file store directory");
     let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
     let run = upload(&local, "run", bytes).await;
-    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), blocks)]));
+    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), pages)]));
     let runs = [run];
     let files = BTreeMap::from([(
         "a".to_owned(),
         FileVisibility {
-            row_count: 100,
+            row_count: 20_000,
             deleted_rows: &[],
         },
     )]);
     let snapshot = Snapshot {
         files: &files,
-        total_field_bytes: 400,
+        total_field_bytes: 6 * 20_000,
     };
-    // The first read ends at the end of the dictionary index, so it reads no block.
+    // The first read ends at the end of the dictionary root, so it reads no page.
     let config = TextSearchConfig {
         index_read_bytes: std::num::NonZeroUsize::new(usize::try_from(end).expect("end"))
             .expect("nonzero"),
         ..TextSearchConfig::default()
     };
     assert_eq!(
-        match_rows(&store, &runs, &snapshot, "t050", &config).await,
-        [50]
+        match_rows(&store, &runs, &snapshot, "t07777", &config).await,
+        [7777]
     );
     assert_eq!(
         store.take_length_bytes(),
-        one_block.end - one_block.start,
-        "exactly the bytes of the term's block"
+        one_page.end - one_page.start,
+        "exactly the bytes of the term's page"
     );
-    // A regex with a literal prefix reads only the blocks of that prefix.
+    // A regex with a literal prefix reads only the pages of that prefix.
     assert_eq!(
-        match_rows(&store, &runs, &snapshot, "body:/t05.*/", &config).await,
-        (50..60).collect::<Vec<u64>>()
+        match_rows(&store, &runs, &snapshot, "body:/t0777.*/", &config).await,
+        (7770..7780).collect::<Vec<u64>>()
     );
-    assert_eq!(store.take_length_bytes(), one_block.end - one_block.start);
+    assert_eq!(store.take_length_bytes(), one_page.end - one_page.start);
+    // Terms in two pages read both pages, as one range when the pages are adjacent.
+    let other = page_of("t15000");
+    assert_eq!(
+        match_rows(&store, &runs, &snapshot, "t07777 t15000", &config).await,
+        [7777, 15000]
+    );
+    assert_eq!(
+        store.take_length_bytes(),
+        (one_page.end - one_page.start) + (other.end - other.start)
+    );
 }
 
 #[tokio::test]
@@ -1431,6 +1447,149 @@ async fn rows_with_every_phrase_term_out_of_order_do_not_match_the_phrase() {
                 expected,
                 "{query}"
             );
+        }
+    }
+}
+
+/// The single-term count of `query`, or `None` when the shortcut does not apply.
+async fn single_term_count(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    query: &str,
+) -> Option<u64> {
+    let mut request = SearchRequest::new(query, "body", usize::MAX);
+    request.allow_regexes();
+    // A small first header read, so a count of the bytes read from ROWS sees only postings.
+    let config = TextSearchConfig {
+        index_read_bytes: std::num::NonZeroUsize::MIN,
+        ..TextSearchConfig::default()
+    };
+    let plan = plan_matches(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &config,
+    )
+    .await
+    .expect("plan query")?;
+    plan.single_term_count(store, runs, 4)
+        .await
+        .expect("count query")
+}
+
+#[tokio::test]
+async fn single_term_counts_read_rows_only_for_files_with_deletes() {
+    // "red" is in every row of "a" (300 rows, two full posting blocks and a partial one) and in
+    // the even rows of "b". Deletes hit rows with and without "red".
+    let a = red_rows(300, &[5, 200]);
+    let b = (0..50)
+        .map(|row| if row % 2 == 0 { "red car" } else { "blue car" })
+        .collect::<Vec<_>>();
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let a_rows = a.iter().map(String::as_str).collect::<Vec<_>>();
+    let bytes = build_run(&[("a", &a_rows), ("b", &b)]);
+    let header = Header::decode(&bytes, bytes.len() as u64).expect("decode fixture header");
+    let rows_section = header.rows_bytes.clone();
+    let run = upload(&local, "run", bytes).await;
+    let store =
+        read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), rows_section)]));
+    let runs = [run];
+    let deletes_b: &[u64] = &[0, 1, 2, 48];
+    for (deleted_a, deleted_b) in [
+        (&[][..], &[][..]),
+        (&[][..], deletes_b),
+        (&[0_u64, 5, 299][..], deletes_b),
+    ] {
+        let files = BTreeMap::from([
+            (
+                "a".to_owned(),
+                FileVisibility {
+                    row_count: 300,
+                    deleted_rows: deleted_a,
+                },
+            ),
+            (
+                "b".to_owned(),
+                FileVisibility {
+                    row_count: 50,
+                    deleted_rows: deleted_b,
+                },
+            ),
+        ]);
+        let snapshot = Snapshot {
+            files: &files,
+            total_field_bytes: 1,
+        };
+        for query in ["red", "+red", "red^2", "(red)", "blue", "car"] {
+            store.take_length_bytes();
+            let count = single_term_count(&store, &runs, &snapshot, query)
+                .await
+                .unwrap_or_else(|| panic!("{query} takes the single-term count"));
+            let shortcut_rows_bytes = store.take_length_bytes();
+            let expected = match_rows(
+                &store,
+                &runs,
+                &snapshot,
+                query,
+                &TextSearchConfig::default(),
+            )
+            .await
+            .len() as u64;
+            assert_eq!(count, expected, "{query} {deleted_a:?} {deleted_b:?}");
+            // Without deletes the count reads no ROWS slice at all.
+            if deleted_a.is_empty() && deleted_b.is_empty() {
+                assert_eq!(shortcut_rows_bytes, 0, "{query}");
+            }
+        }
+        assert_eq!(
+            single_term_count(&store, &runs, &snapshot, "absent").await,
+            Some(0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn queries_that_are_not_one_term_do_not_take_the_single_term_count() {
+    let store = InMemory::new();
+    let run = upload(
+        &store,
+        "run",
+        build_run(&[("a", &["red fox", "red", "blue fox"])]),
+    )
+    .await;
+    let runs = [run];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 3,
+            deleted_rows: &[1],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 1,
+    };
+    for query in [
+        "red fox",
+        "+red +fox",
+        "+red -fox",
+        "-red",
+        "\"red fox\"",
+        "body:/re.*/",
+        "red OR *",
+        "red red",
+    ] {
+        let count = single_term_count(&store, &runs, &snapshot, query).await;
+        // "red red" names one term twice; it is still one term.
+        if query == "red red" {
+            assert_eq!(count, Some(1), "{query}");
+        } else {
+            assert_eq!(count, None, "{query}");
         }
     }
 }

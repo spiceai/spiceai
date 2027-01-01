@@ -53,7 +53,7 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
 };
 use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
-use datafusion::physical_plan::stream::RecordBatchReceiverStream;
+use datafusion::physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
@@ -657,6 +657,18 @@ impl NativeTextQuery {
         let files: Arc<[String]> = plan.as_ref().map_or_else(Arc::default, |plan| {
             plan.files().map(str::to_owned).collect()
         });
+        // A count of one term with no filter comes from the dictionary's posting counts.
+        let count = match &plan {
+            Some(plan) if schema.fields().is_empty() && predicate.is_none() => plan
+                .single_term_count(
+                    data.index_store(),
+                    &runs,
+                    self.config.text_search.read_concurrency.get(),
+                )
+                .await
+                .map_err(external)?,
+            _ => None,
+        };
         let partitions = state
             .config()
             .target_partitions()
@@ -664,6 +676,7 @@ impl NativeTextQuery {
         let inputs = MatchInputs {
             text: self.text.clone(),
             plan,
+            count,
             data,
             table_schema,
             live,
@@ -1283,6 +1296,9 @@ struct MatchInputs {
     /// The posting reads of every live file, planned once for all partitions. `None` when
     /// the query matches nothing.
     plan: Option<MatchPlan>,
+    /// The number of matching rows, when it is known without reading the matches. Used only
+    /// when the scan returns no column and applies no filter.
+    count: Option<u64>,
     data: DataFiles,
     table_schema: SchemaRef,
     live: BTreeMap<String, LiveFile>,
@@ -1466,7 +1482,7 @@ impl DisplayAs for NativeMatchExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "NativeMatchExec: query={:?}, files={}, with_statistics={}, runs={}, limit={:?}, pushed={}",
+            "NativeMatchExec: query={:?}, files={}, with_statistics={}, runs={}, limit={:?}, pushed={}, count={:?}",
             self.inputs.text,
             self.files.len(),
             self.inputs
@@ -1476,7 +1492,8 @@ impl DisplayAs for NativeMatchExec {
                 .count(),
             self.inputs.runs.len(),
             self.inputs.limit,
-            self.pushed.len()
+            self.pushed.len(),
+            self.inputs.count
         )
     }
 }
@@ -1570,6 +1587,29 @@ impl ExecutionPlan for NativeMatchExec {
             .step_by(inputs.partitions)
             .cloned()
             .collect();
+        if let (Some(count), None, true) = (inputs.count, &check, schema.fields().is_empty()) {
+            // The first partition returns every row, without columns.
+            let rows = if partition == 0 {
+                let count = usize::try_from(count).map_err(external)?;
+                inputs.limit.map_or(count, |limit| limit.min(count))
+            } else {
+                0
+            };
+            let batches = row_ranges(rows, inputs.output_batch_rows)
+                .map(|range| {
+                    RecordBatch::try_new_with_options(
+                        Arc::clone(&schema),
+                        Vec::new(),
+                        &RecordBatchOptions::new().with_row_count(Some(range.len())),
+                    )
+                    .map_err(DataFusionError::from)
+                })
+                .collect::<Vec<_>>();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(batches),
+            )));
+        }
         let keep = self.keep_check();
         let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
         let tx = builder.tx();
@@ -1786,12 +1826,14 @@ async fn live_field_bytes(
                 .get_range(&run.path, file.row_lengths_bytes.clone())
                 .await
                 .map_err(external)?;
-            for (row, word) in (0_u64..).zip(lengths.as_chunks::<8>().0) {
+            let lengths = cayenne_text_search::decode_row_lengths(&lengths, file.row_count)
+                .map_err(external)?;
+            for (row, length) in (0_u64..).zip(lengths) {
                 if live.deleted_rows.binary_search(&row).is_ok() {
                     continue;
                 }
                 sum = sum
-                    .checked_add(u64::from_le_bytes(*word))
+                    .checked_add(length)
                     .ok_or_else(|| invalid("Native text length overflow"))?;
             }
         }

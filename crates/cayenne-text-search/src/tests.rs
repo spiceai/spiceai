@@ -29,46 +29,56 @@ fn fixture() -> Vec<u8> {
     let words =
         |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|word| word.to_le_bytes()).collect() };
     [
-        // Prefix: encoding 1, header_bytes 77.
-        &words(&[1, 77])[..],
-        // Sizes: rows_bytes 12, positions_bytes 5.
-        &[12, 5],
-        // Files: 2, then (path, row count).
+        // Prefix: encoding 4, header_bytes 90.
+        &words(&[4, 90])[..],
+        // Sizes: rows_bytes 8, positions_bytes 5.
+        &[8, 5],
+        // Files: 2, then (path, row count, row lengths bytes).
         &[2, 8],
         b"a.vortex",
-        &[2, 8],
+        &[2, 10, 8],
         b"b.vortex",
-        &[1],
-        // Dictionary index: 3 terms, 1 block, 28 block bytes; block 0 starts with "fox" at
-        // offset 0 of the blocks, ROWS and POSITIONS.
-        &[3, 1, 28, 3],
+        &[1, 10],
+        // Dictionary root: 3 terms, 1 page, 41 page bytes; page 0 starts with "fox" at offset
+        // 0 of the pages.
+        &[3, 1, 41, 3],
+        b"fox",
+        &[0],
+        // Page 0: a 7-byte block index of 1 block; block 0 starts with "fox" at offset 0 of
+        // the page's blocks, ROWS and POSITIONS. Then the block.
+        &[7, 1, 3],
         b"fox",
         &[0, 0, 0],
-        // "fox": shared 0, suffix "fox", 1 listing: file 0, rows 3 bytes, positions 2 bytes.
+        // "fox": shared 0, suffix "fox", 1 listing: file 0, 1 posting, rows 2 bytes,
+        // positions 2 bytes.
         &[0, 3],
         b"fox",
-        &[1, 0, 3, 2],
-        // "red": shared 0, suffix "red", 2 listings: file 0 (3, 1), file 0 + 1 (3, 1).
+        &[1, 0, 1, 2, 2],
+        // "red": shared 0, suffix "red", 2 listings: file 0 (1, 2, 1), file 0 + 1 (1, 2, 1).
         &[0, 3],
         b"red",
-        &[2, 0, 3, 1, 1, 3, 1],
-        // "reds": shared 3 ("red"), suffix "s", 1 listing: file 1 (3, 1).
+        &[2, 0, 1, 2, 1, 1, 1, 2, 1],
+        // "reds": shared 3 ("red"), suffix "s", 1 listing: file 1 (1, 2, 1).
         &[3, 1],
         b"s",
-        &[1, 1, 3, 1],
-        // ROWS, at 77. Each slice: count 1, no skip table, then (row gap, frequency - 1).
+        &[1, 1, 1, 2, 1],
+        // ROWS, at 90. Each slice: no skip table, then (row gap, frequency - 1).
         // fox/a: row 1, frequency 2. red/a: row 1, frequency 1. red/b and reds/b: row 0.
-        &[1, 1, 1],
-        &[1, 1, 0],
-        &[1, 0, 0],
-        &[1, 0, 0],
-        // POSITIONS, at 89. fox/a: 0 and 3 (gap 3 - 0 - 1 = 2). red/a: 1. red/b: 0. reds/b: 1.
+        &[1, 1],
+        &[1, 0],
+        &[0, 0],
+        &[0, 0],
+        // POSITIONS, at 98. fox/a: 0 and 3 (gap 3 - 0 - 1 = 2). red/a: 1. red/b: 0. reds/b: 1.
         &[0, 2],
         &[1],
         &[0],
         &[1],
-        // Row lengths, at 94: a.vortex 0 and 14, b.vortex 8.
-        &words(&[0, 14, 8]),
+        // Row lengths, at 103. a.vortex: one block at offset 8, width 4, 0 and 14 packed as
+        // 0 | 14 << 4. b.vortex: one block at offset 8, width 4, 8.
+        &words(&[8]),
+        &[4, 224],
+        &words(&[8]),
+        &[4, 8],
     ]
     .concat()
 }
@@ -121,12 +131,12 @@ fn encoding_matches_v1_fixture() {
     let expected = fixture();
     assert_eq!(run.bytes, expected);
     assert_eq!(run.row_count, 3);
-    assert_eq!(run.bytes.len() as u64, 118);
+    assert_eq!(run.bytes.len() as u64, 123);
     let digest = blake3::hash(&expected).to_hex();
     assert_eq!(run.run_name(), format!("{digest}.fts"));
     let key = BODY.index_key();
     let key_bytes =
-        b"cayenne:full-text-index\x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
+        b"cayenne:full-text-index\x04\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
     assert_eq!(key, format!("fts-v1-{}", blake3::hash(key_bytes).to_hex()));
     assert_eq!(
         object_path(&Path::from("root/table-id"), &key, &run.run_name()).as_ref(),
@@ -153,15 +163,15 @@ fn encoding_matches_v1_fixture() {
 #[test]
 fn header_decodes_from_an_object_store_prefix() {
     let bytes = fixture();
-    assert_eq!(Header::byte_len(&bytes[..16], 118), Ok(77));
-    let header = Header::decode(&bytes[..77], 118).expect("decode header only");
+    assert_eq!(Header::byte_len(&bytes[..16], 123), Ok(90));
+    let header = Header::decode(&bytes[..90], 123).expect("decode header only");
     assert_eq!(
         header
             .files
             .iter()
             .map(|file| (file.name, file.row_count, file.row_lengths_bytes.clone()))
             .collect::<Vec<_>>(),
-        [("a.vortex", 2, 94..110), ("b.vortex", 1, 110..118)]
+        [("a.vortex", 2, 103..113), ("b.vortex", 1, 113..123)]
     );
     assert_eq!(
         header
@@ -178,19 +188,20 @@ fn header_decodes_from_an_object_store_prefix() {
             .flat_map(|entry| &entry.listings)
             .map(|list| (
                 list.file_id,
+                list.posting_count,
                 list.rows_bytes.clone(),
                 list.positions_bytes.clone()
             ))
             .collect::<Vec<_>>(),
         [
-            (0, 77..80, 89..91),
-            (0, 80..83, 91..92),
-            (1, 83..86, 92..93),
-            (1, 86..89, 93..94)
+            (0, 1, 90..92, 98..100),
+            (0, 1, 92..94, 100..101),
+            (1, 1, 94..96, 101..102),
+            (1, 1, 96..98, 102..103)
         ]
     );
-    assert_eq!(header.rows_bytes, 77..89);
-    assert_eq!(header.positions_bytes, 89..94);
+    assert_eq!(header.rows_bytes, 90..98);
+    assert_eq!(header.positions_bytes, 98..103);
 }
 
 #[test]
@@ -198,35 +209,47 @@ fn malformed_headers_fail_before_requesting_body_ranges() {
     let invalid = |reason| Some(Error::InvalidRun { reason });
     let bytes = fixture();
     assert_eq!(
-        Header::decode(&bytes[..76], 118).err(),
+        Header::decode(&bytes[..89], 123).err(),
         invalid("truncated header")
     );
     let corrupt = |index: usize, value: u8| {
         let mut bytes = fixture();
         bytes[index] = value;
-        Header::decode(&bytes, 118).err()
+        Header::decode(&bytes, 123).err()
     };
     assert_eq!(
-        corrupt(0, 2),
-        Some(Error::UnsupportedEncoding { encoding: 2 })
+        corrupt(0, 1),
+        Some(Error::UnsupportedEncoding { encoding: 1 })
     );
-    // a.vortex with 3 rows puts the row lengths past the end of the run.
+    // 11 row-length bytes for a.vortex put the row lengths past the end of the run.
     assert_eq!(
-        corrupt(28, 3),
+        corrupt(29, 11),
         invalid("row lengths must end at the end of the run")
     );
-    // The index names ROWS offset 1 for the first block.
+    // 8 bytes cannot hold the index and a block for a.vortex.
     assert_eq!(
-        corrupt(47, 1),
+        corrupt(29, 8),
+        invalid("row lengths too short for the file's rows")
+    );
+    // The page's block index names ROWS offset 1 for the first block.
+    assert_eq!(
+        corrupt(56, 1),
         invalid("dictionary index disagrees with its blocks")
+    );
+    // The root names pages larger than the header.
+    assert_eq!(
+        corrupt(43, 42),
+        invalid("dictionary pages size disagrees with the header size")
     );
     // The second "red" listing repeats file 0.
     assert_eq!(
-        corrupt(67, 0),
+        corrupt(78, 0),
         invalid("unknown or out-of-order posting file ID")
     );
+    // The first "red" listing has no postings.
+    assert_eq!(corrupt(75, 0), invalid("empty posting list"));
     // "reds" shares 4 bytes with the 3-byte "red".
-    assert_eq!(corrupt(70, 4), invalid("invalid shared term prefix"));
+    assert_eq!(corrupt(82, 4), invalid("invalid shared term prefix"));
 }
 
 #[test]
@@ -247,13 +270,11 @@ fn file_without_tokens_still_has_one_length_per_row() {
     .expect("encode file with no tokens");
     let header = Header::decode(&run.bytes, run.bytes.len() as u64).expect("decode header");
     assert_eq!(header.terms.len(), 0);
-    assert_eq!(header.rows_bytes, 32..32);
-    assert_eq!(header.positions_bytes, 32..32);
-    assert_eq!(header.files[0].row_lengths_bytes, 32..48);
-    assert_eq!(
-        &run.bytes[32..48],
-        &[0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]
-    );
+    assert_eq!(header.rows_bytes, 33..33);
+    assert_eq!(header.positions_bytes, 33..33);
+    assert_eq!(header.files[0].row_lengths_bytes, 33..43);
+    // One block at offset 8: width 3, then 0 | 5 << 3.
+    assert_eq!(&run.bytes[33..43], &[8, 0, 0, 0, 0, 0, 0, 0, 3, 40]);
 }
 
 #[test]
@@ -382,25 +403,28 @@ fn the_index_end_is_found_from_the_first_bytes() {
 }
 
 #[test]
-fn a_run_header_decodes_without_its_blocks_and_blocks_decode_alone() {
+fn a_run_header_decodes_without_its_pages_and_pages_decode_alone() {
     let run = hundred_terms();
     let size = run.bytes.len() as u64;
     let end = RunHeader::index_end(&run.bytes, size)
         .expect("index end")
         .expect("whole run");
     let header = RunHeader::decode(&run.bytes[..usize::try_from(end).expect("end")], size)
-        .expect("decode without blocks");
+        .expect("decode without pages");
     let dictionary = &header.dictionary;
     assert_eq!(header.files.len(), 1);
     assert_eq!(dictionary.term_count(), 100);
-    assert_eq!(dictionary.block_count(), 4);
+    // Four blocks fit one page.
+    assert_eq!(dictionary.page_count(), 1);
 
-    // One block, decoded from its own bytes, equals the same terms of a full decode.
+    // One page, decoded from its own bytes, equals the same terms of a full decode.
     let full = Header::decode(&run.bytes, size).expect("full decode");
-    let range = dictionary.block_bytes(2);
+    let range = dictionary.page_bytes(0);
     let bytes = &run.bytes
         [usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end")];
-    let block = dictionary.decode_block(2, bytes).expect("decode block 2");
+    let page = dictionary.decode_page(0, bytes).expect("decode page 0");
+    assert_eq!(page.block_count(), 4);
+    let block = page.decode_block(2).expect("decode block 2");
     assert_eq!(block.len(), 32);
     for (decoded, expected) in block.iter().zip(&full.terms[64..96]) {
         assert_eq!(decoded.term, expected.term);
@@ -413,35 +437,102 @@ fn a_run_header_decodes_without_its_blocks_and_blocks_decode_alone() {
             expected.listings[0].positions_bytes
         );
     }
-    // A block's bytes do not decode as another block.
-    assert!(dictionary.decode_block(1, bytes).is_err());
+    assert_eq!(page.decode_block(3).expect("last block").len(), 4);
     assert_eq!(
-        dictionary.decode_block(9, bytes).err(),
+        page.decode_block(9).err(),
         Some(Error::BlockNotLoaded { block: 9 })
     );
+    // A page cut short loses part of its last block.
+    let short = dictionary
+        .decode_page(0, &bytes[..bytes.len() - 1])
+        .expect("the block index is whole");
+    assert!(short.decode_block(3).is_err());
 }
 
 #[test]
-fn a_term_needs_one_block_and_a_range_needs_its_blocks() {
+fn a_term_needs_one_page_and_one_block() {
     use std::ops::Bound;
 
     let run = hundred_terms();
     let header = RunHeader::decode(&run.bytes, run.bytes.len() as u64).expect("decode");
     let dictionary = &header.dictionary;
-    assert_eq!(dictionary.block_of("t050"), Some(1));
-    assert_eq!(dictionary.block_of("t000"), Some(0));
-    // Before the first term no block can hold a term.
-    assert_eq!(dictionary.block_of("a"), None);
-    assert_eq!(dictionary.block_of("zzz"), Some(3));
+    assert_eq!(dictionary.page_of("t050"), Some(0));
+    // Before the first term no page can hold a term.
+    assert_eq!(dictionary.page_of("a"), None);
+    let range = dictionary.page_bytes(0);
+    let page = dictionary
+        .decode_page(
+            0,
+            &run.bytes[usize::try_from(range.start).expect("start")
+                ..usize::try_from(range.end).expect("end")],
+        )
+        .expect("decode page");
+    assert_eq!(page.block_of("t050"), Some(1));
+    assert_eq!(page.block_of("t000"), Some(0));
+    assert_eq!(page.block_of("zzz"), Some(3));
     assert_eq!(
-        dictionary.blocks_between(
+        page.blocks_between(
             Bound::Included(b"t030".as_slice()),
             Bound::Excluded(b"t070".as_slice())
         ),
         0..3
     );
     assert_eq!(
-        dictionary.blocks_between(Bound::Unbounded, Bound::Unbounded),
+        page.blocks_between(Bound::Unbounded, Bound::Unbounded),
         0..4
     );
+}
+
+#[test]
+fn pages_hold_at_most_64_blocks_and_32_kib() {
+    use std::ops::Bound;
+
+    // 20,000 terms: 625 blocks. Short terms fill pages by block count, long ones by size.
+    for width in [8, 400] {
+        let words = (0..20_000)
+            .map(|word| format!("{word:0width$}"))
+            .collect::<Vec<_>>();
+        let mut builder = RunBuilder::default();
+        builder.start_file("a.vortex").expect("start file");
+        for word in &words {
+            builder.add_token(word, 0).expect("add token");
+            builder.end_row(4).expect("end row");
+        }
+        let run = builder.finish().expect("encode");
+        let size = run.bytes.len() as u64;
+        let header = RunHeader::decode(&run.bytes, size).expect("decode");
+        let dictionary = &header.dictionary;
+        assert!(dictionary.page_count() > 1, "{width}");
+        let mut terms = Vec::new();
+        let mut blocks_per_page = Vec::new();
+        for index in 0..dictionary.page_count() {
+            let range = dictionary.page_bytes(index);
+            let bytes = &run.bytes[usize::try_from(range.start).expect("start")
+                ..usize::try_from(range.end).expect("end")];
+            let page = dictionary.decode_page(index, bytes).expect("decode page");
+            blocks_per_page.push(page.block_count());
+            // A page of two blocks or more stays within the target.
+            assert!(page.block_count() <= 64);
+            assert!(page.block_count() == 1 || range.end - range.start <= 32 << 10);
+            let first = terms.len();
+            for block in 0..page.block_count() {
+                terms.extend(page.decode_block(block).expect("decode block"));
+            }
+            assert_eq!(dictionary.page_of(&terms[first].term), Some(index));
+        }
+        // Short terms: full pages of 64 blocks. Long terms: about 2.5 blocks of 13 KiB each.
+        if width == 8 {
+            assert_eq!(blocks_per_page[0], 64);
+        } else {
+            assert!(blocks_per_page[0] < 64);
+        }
+        assert_eq!(
+            terms.iter().map(|entry| &entry.term).collect::<Vec<_>>(),
+            words.iter().collect::<Vec<_>>()
+        );
+        let bound = Bound::Included(words[7_777].as_bytes());
+        assert_eq!(dictionary.pages_between(bound, bound).len(), 1);
+        let full = Header::decode(&run.bytes, size).expect("full decode");
+        assert_eq!(full.terms.len(), 20_000);
+    }
 }

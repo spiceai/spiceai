@@ -54,7 +54,7 @@ const DEFAULT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
     None => panic!("the default read concurrency is nonzero"),
 };
 
-const DEFAULT_INDEX_READ_BYTES: NonZeroUsize = match NonZeroUsize::new(1 << 20) {
+const DEFAULT_INDEX_READ_BYTES: NonZeroUsize = match NonZeroUsize::new(64 << 10) {
     Some(bytes) => bytes,
     None => panic!("the default index read size is nonzero"),
 };
@@ -78,8 +78,9 @@ pub struct TextSearchConfig {
     /// A phrase term's POSITIONS slice up to this size is read in the same request as its
     /// ROWS slice. A larger slice is read later, only for the blocks that hold candidates.
     pub eager_positions_bytes: NonZeroUsize,
-    /// Bytes of a run read first to find the end of its dictionary index. Most indexes end
-    /// within this read; a longer one takes a second read.
+    /// Bytes of a run read first to find the end of its dictionary root. The root holds one
+    /// entry per dictionary page, so most roots end within this read; a longer one takes a
+    /// second read.
     pub index_read_bytes: NonZeroUsize,
 }
 
@@ -240,6 +241,36 @@ impl MatchPlan {
             .buffered(concurrency.max(1))
             .try_filter_map(|file| std::future::ready(Ok(file)))
             .boxed()
+    }
+
+    /// The number of matching rows when the query is a single term, from the posting counts
+    /// in the dictionary: a file without deleted rows reads nothing more, and a file with
+    /// deleted rows reads only that term's ROWS slice. `None` when the query is not a single
+    /// term, so the count needs the matches.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid posting count or ROWS slice, or a failed read.
+    pub async fn single_term_count(
+        &self,
+        store: &dyn ObjectStore,
+        runs: &[RunObject],
+        concurrency: usize,
+    ) -> Result<Option<u64>> {
+        let Some(term) = self.plan.single_term() else {
+            return Ok(None);
+        };
+        let counts = self
+            .reads
+            .values()
+            .map(|read| read.live_count(store, &runs[read.run_id()].path, term))
+            .collect::<Vec<_>>();
+        let total = futures::stream::iter(counts)
+            .buffer_unordered(concurrency.max(1))
+            .try_fold(0_u64, |sum, count| {
+                std::future::ready(sum.checked_add(count).ok_or(Error::Overflow))
+            })
+            .await?;
+        Ok(Some(total))
     }
 
     /// A file's matching rows: the decided rows, and the unsure rows whose phrases match.

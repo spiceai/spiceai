@@ -918,11 +918,13 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
             .collect::<Vec<_>>(),
         vec![(file.file_path.as_str(), 1)]
     );
-    let word = |offset: u64| {
-        let offset = usize::try_from(offset).expect("test offset");
-        u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 word"))
-    };
-    assert_eq!(word(header.files[0].row_lengths_bytes.start), 12);
+    let lengths = &header.files[0].row_lengths_bytes;
+    let lengths = &bytes[usize::try_from(lengths.start).expect("test offset")
+        ..usize::try_from(lengths.end).expect("test offset")];
+    assert_eq!(
+        cayenne_text_search::decode_row_lengths(lengths, 1).expect("row lengths"),
+        [12]
+    );
     assert_eq!(
         header
             .terms
@@ -942,10 +944,11 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     assert_eq!(
         (
             posting.file_id,
+            posting.posting_count,
             slice(&posting.rows_bytes),
             slice(&posting.positions_bytes)
         ),
-        (0, vec![1, 0, 1], vec![0, 1])
+        (0, 1, vec![0, 1], vec![0, 1])
     );
 
     store.fail_while(Op::Create, |path: &Path| {
@@ -1118,9 +1121,13 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     assert_eq!(replacement.row_count, 1);
     assert!(header.terms.is_empty(), "NULL produces no postings");
     assert_eq!(
-        &bytes[usize::try_from(header.files[0].row_lengths_bytes.start)
-            .expect("row length offset")..],
-        &0_u64.to_le_bytes()
+        cayenne_text_search::decode_row_lengths(
+            &bytes[usize::try_from(header.files[0].row_lengths_bytes.start)
+                .expect("row length offset")..],
+            1
+        )
+        .expect("row lengths"),
+        [0]
     );
 
     drop(ctx);
@@ -2265,4 +2272,52 @@ async fn native_text_match_applies_exact_filters_and_limits() {
     }
     assert_eq!(pushed, [vec![9, 7], vec![1, 3], vec![9, 7, 6]]);
     set("SET datafusion.optimizer.enable_topk_dynamic_filter_pushdown = true").await;
+    // A count of one term with no filter comes from the dictionary's posting counts; with a
+    // filter it reads the matches. After a delete, the count stays exact.
+    let explain = |sql: String| {
+        let ctx = &ctx;
+        async move {
+            let plan = ctx
+                .sql(&format!("EXPLAIN {sql}"))
+                .await
+                .expect("plan explain")
+                .collect()
+                .await
+                .expect("run explain");
+            arrow::util::pretty::pretty_format_batches(&plan)
+                .expect("format plan")
+                .to_string()
+        }
+    };
+    let count_of = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan count")
+                .collect()
+                .await
+                .expect("run count")[0]
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0)
+        }
+    };
+    let all = "SELECT count(*) FROM red_notes";
+    let filtered = "SELECT count(*) FROM red_notes WHERE id > 3";
+    let plan = explain(all.to_owned()).await;
+    assert!(plan.contains("count=Some(6)"), "{plan}");
+    let plan = explain(filtered.to_owned()).await;
+    assert!(plan.contains("count=None"), "{plan}");
+    ctx.sql("DELETE FROM notes WHERE id = 3 OR id = 5")
+        .await
+        .expect("plan delete")
+        .collect()
+        .await
+        .expect("delete");
+    let plan = explain(all.to_owned()).await;
+    assert!(plan.contains("count=Some(5)"), "{plan}");
+    assert_eq!(count_of(all).await, 5);
+    assert_eq!(count_of(filtered).await, 4);
+    assert_eq!(ids("SELECT id FROM red_notes").await, vec![1, 4, 6, 7, 9]);
 }
