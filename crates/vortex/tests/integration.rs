@@ -35,6 +35,7 @@ limitations under the License.
 mod disabled_segment_cache;
 mod footer_cache_on_read;
 mod footer_cache_reuse;
+mod footer_store_identity;
 mod process_segment_cache;
 
 /// Fails the calling test unless it runs in a process of its own.

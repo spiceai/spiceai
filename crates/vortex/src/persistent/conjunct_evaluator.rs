@@ -17,7 +17,6 @@ use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
 use datafusion_common::exec_datafusion_err;
 use datafusion_datasource::PartitionedFile;
-use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
@@ -54,6 +53,7 @@ use crate::VortexConjunctEvaluator;
 use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
+use crate::persistent::cache::StoreFooters;
 use crate::persistent::opener::NaturalSplits;
 use crate::persistent::opener::bound_conjuncts;
 use crate::persistent::opener::contains_dynamic_filter;
@@ -387,7 +387,7 @@ pub(crate) struct FileConjunctEvaluator {
     pub file: PartitionedFile,
     pub metrics_registry: Arc<dyn MetricsRegistry>,
     pub labels: Vec<Label>,
-    pub file_metadata_cache: Option<Arc<FileMetadataCache>>,
+    pub footers: Option<StoreFooters>,
     pub segment_cache: Option<Arc<SharedSegmentCache>>,
     pub object_store_url: Arc<str>,
     pub layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
@@ -432,7 +432,7 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
             self.labels.clone(),
             self.segment_cache.as_ref(),
             &self.object_store_url,
-            self.file_metadata_cache.as_ref(),
+            self.footers.as_ref(),
         )
         .await?;
 

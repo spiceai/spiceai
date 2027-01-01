@@ -78,7 +78,7 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::persistent::cache::CachedVortexMetadata;
-use crate::persistent::cache::cache_footer;
+use crate::persistent::cache::StoreFooters;
 use crate::persistent::cache::synthetic_object_meta;
 use crate::persistent::encode_lease::EncodeLease;
 use crate::persistent::encode_lease::ShardEncoding;
@@ -1026,7 +1026,7 @@ impl DataSink for VortexSink {
 
         let summaries = write_record_batch_stream_to_files(
             self.writer.clone(),
-            object_store,
+            Arc::clone(&object_store),
             dtype,
             data,
             &WriteOutputOptions {
@@ -1045,10 +1045,13 @@ impl DataSink for VortexSink {
         .await?;
 
         let mut row_count = 0_u64;
-        let file_metadata_cache = context
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
+        let footers = StoreFooters::new(
+            context
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache(),
+            object_store,
+        );
         for WrittenFile {
             path,
             summary,
@@ -1083,10 +1086,9 @@ impl DataSink for VortexSink {
             if self.writer.expected_etags {
                 meta.e_tag = e_tag;
             }
-            cache_footer(
-                &file_metadata_cache,
+            footers.put(
                 meta,
-                Arc::new(CachedVortexMetadata::from_footer(summary.footer().clone())),
+                CachedVortexMetadata::from_footer(summary.footer().clone()),
                 "write",
             );
             tracing::debug!(path = %path, "Successfully written file");

@@ -83,7 +83,7 @@ use vortex::session::VortexSession;
 use super::access_plan::VortexAccessPlanProvider;
 use super::access_plan::VortexRuntimeAccessPlanProvider;
 use super::cache::CachedVortexMetadata;
-use super::cache::cache_footer;
+use super::cache::StoreFooters;
 use super::encode_lease::EncodeLease;
 use super::reader::{DefaultVortexReaderFactory, VortexReaderFactory as _, object_store_reader};
 use super::segment_cache;
@@ -600,17 +600,12 @@ impl VortexFormat {
         store: &Arc<dyn ObjectStore>,
         object: &ObjectMeta,
     ) -> DFResult<CachedVortexMetadata> {
-        if let Some(entry) = runtime_env
-            .cache_manager
-            .get_file_metadata_cache()
-            .get(&object.location)
-            && entry.is_valid_for(object)
-            && let Some(cached) = entry
-                .file_metadata
-                .as_any()
-                .downcast_ref::<CachedVortexMetadata>()
-        {
-            return Ok(cached.clone());
+        let footers = StoreFooters::new(
+            runtime_env.cache_manager.get_file_metadata_cache(),
+            Arc::clone(store),
+        );
+        if let Some(cached) = footers.get(object) {
+            return Ok(cached);
         }
         let reader = object_store_reader(
             Arc::clone(store),
@@ -812,7 +807,10 @@ impl VortexFormat {
             Vec::new(),
             self.segment_cache.as_ref(),
             &Arc::from(object_store_url.as_str()),
-            Some(&runtime_env.cache_manager.get_file_metadata_cache()),
+            Some(&StoreFooters::new(
+                runtime_env.cache_manager.get_file_metadata_cache(),
+                Arc::clone(store),
+            )),
         )
         .await
     }
@@ -882,27 +880,20 @@ impl VortexFormat {
         files: Vec<ObjectMeta>,
         order: &SortedFileOrder,
     ) -> DFResult<bool> {
-        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let footers = StoreFooters::new(
+            state.runtime_env().cache_manager.get_file_metadata_cache(),
+            Arc::clone(store),
+        );
         let mut any = false;
         let mut checks = stream::iter(files.into_iter().map(|object| {
             let store = Arc::clone(store);
             let session = self.session.clone();
             let footer_initial_read_size = self.opts.footer_initial_read_size_bytes;
-            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let footers = footers.clone();
             let order = order.clone();
             async move {
-                let cached = file_metadata_cache
-                    .get(&object.location)
-                    .filter(|entry| entry.is_valid_for(&object))
-                    .and_then(|entry| {
-                        entry
-                            .file_metadata
-                            .as_any()
-                            .downcast_ref::<CachedVortexMetadata>()
-                            .map(|m| order.attested_by(m.footer()))
-                    });
-                if let Some(attested) = cached {
-                    return Ok(attested);
+                if let Some(cached) = footers.get(&object) {
+                    return Ok(order.attested_by(cached.footer()));
                 }
                 let reader = object_store_reader(store, &object, &session, self.expected_etags);
                 let vxf = session
@@ -917,10 +908,12 @@ impl VortexFormat {
                             object.location
                         ))
                     })?;
-                let cached = Arc::new(CachedVortexMetadata::new(&vxf));
-                let attested = order.attested_by(cached.footer());
-                cache_footer(&file_metadata_cache, object, cached, "files_attest_sorted");
-                Ok::<_, DataFusionError>(attested)
+                let cached = footers.put(
+                    object,
+                    CachedVortexMetadata::new(&vxf),
+                    "files_attest_sorted",
+                );
+                Ok::<_, DataFusionError>(order.attested_by(cached.footer()))
             }
         }))
         .buffer_unordered(SORTED_ATTESTATION_READ_CONCURRENCY);
@@ -1200,7 +1193,10 @@ impl FileFormat for VortexFormat {
         store: &Arc<dyn ObjectStore>,
         objects: &[ObjectMeta],
     ) -> DFResult<SchemaRef> {
-        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let footers = StoreFooters::new(
+            state.runtime_env().cache_manager.get_file_metadata_cache(),
+            Arc::clone(store),
+        );
 
         let mut file_schemas = stream::iter(objects.iter().cloned())
             .map(|object| {
@@ -1208,17 +1204,11 @@ impl FileFormat for VortexFormat {
                 let session = self.session.clone();
                 let opts = self.opts.clone();
                 let expected_etags = self.expected_etags;
-                let cache = Arc::clone(&file_metadata_cache);
+                let footers = footers.clone();
 
                 SpawnedTask::spawn(async move {
                     // Check if we have cached metadata for this file
-                    if let Some(entry) = cache.get(&object.location)
-                        && entry.is_valid_for(&object)
-                        && let Some(cached_vortex) = entry
-                            .file_metadata
-                            .as_any()
-                            .downcast_ref::<CachedVortexMetadata>()
-                    {
+                    if let Some(cached_vortex) = footers.get(&object) {
                         let inferred_schema = session
                             .arrow()
                             .to_arrow_schema(cached_vortex.footer().dtype())?;
@@ -1236,8 +1226,11 @@ impl FileFormat for VortexFormat {
                         .await?;
 
                     // Cache the metadata
-                    let cached_metadata = Arc::new(CachedVortexMetadata::new(&vxf));
-                    cache_footer(&cache, object.clone(), cached_metadata, "infer_schema");
+                    footers.put(
+                        object.clone(),
+                        CachedVortexMetadata::new(&vxf),
+                        "infer_schema",
+                    );
 
                     let inferred_schema = session.arrow().to_arrow_schema(vxf.dtype())?;
                     VortexResult::Ok((object.location, inferred_schema))
@@ -1280,25 +1273,21 @@ impl FileFormat for VortexFormat {
         let store = Arc::clone(store);
         let session = self.session.clone();
         let opts = self.opts.clone();
-        let file_metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let footers = StoreFooters::new(
+            state.runtime_env().cache_manager.get_file_metadata_cache(),
+            Arc::clone(&store),
+        );
 
         let expected_etags = self.expected_etags;
         let statistics = SpawnedTask::spawn(async move {
             // The cached footer, if any; otherwise open the file and cache it.
-            let cached = file_metadata_cache
-                .get(&object.location)
-                .filter(|entry| entry.is_valid_for(&object))
-                .and_then(|entry| {
-                    entry
-                        .file_metadata
-                        .as_any()
-                        .downcast_ref::<CachedVortexMetadata>()
-                        .map(|m| {
-                            footer_statistics(&session, &object.location, m.footer(), &table_schema)
-                        })
-                });
-            if let Some(statistics) = cached {
-                return statistics;
+            if let Some(cached) = footers.get(&object) {
+                return footer_statistics(
+                    &session,
+                    &object.location,
+                    cached.footer(),
+                    &table_schema,
+                );
             }
             let reader = object_store_reader(store, &object, &session, expected_etags);
             let vxf = session
@@ -1313,11 +1302,12 @@ impl FileFormat for VortexFormat {
                         object.location
                     ))
                 })?;
-            let cached = Arc::new(CachedVortexMetadata::new(&vxf));
-            let statistics =
-                footer_statistics(&session, &object.location, cached.footer(), &table_schema);
-            cache_footer(&file_metadata_cache, object.clone(), cached, "infer_stats");
-            statistics
+            let cached = footers.put(
+                object.clone(),
+                CachedVortexMetadata::new(&vxf),
+                "infer_stats",
+            );
+            footer_statistics(&session, &object.location, cached.footer(), &table_schema)
         })
         .await
         .map_err(|e| {

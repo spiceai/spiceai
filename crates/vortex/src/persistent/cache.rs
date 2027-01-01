@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
+use std::sync::Weak;
 
 use datafusion_execution::cache::cache_manager::CachedFileMetadataEntry;
 use datafusion_execution::cache::cache_manager::FileMetadata;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use object_store::ObjectMeta;
+use object_store::ObjectStore;
 use object_store::path::Path;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::StructFields;
@@ -26,6 +28,9 @@ pub struct CachedVortexMetadata {
     footer: Footer,
     // Lazy layout children hold a weak session. Written footers already own all their children.
     session: Option<VortexSession>,
+    /// The store that holds the file, once the footer is cached. Weak, so a cached footer does
+    /// not keep the store open; the address stays taken while the entry lives.
+    store: Option<Weak<dyn ObjectStore>>,
     /// Fixed at construction: the cache adds this on insert and subtracts it
     /// on eviction by calling [`FileMetadata::memory_size`] each time, so a
     /// value that changed in between would corrupt its running total.
@@ -150,6 +155,7 @@ impl CachedVortexMetadata {
         Self {
             footer,
             session: None,
+            store: None,
             memory_size,
         }
     }
@@ -243,22 +249,63 @@ pub(super) fn can_cache_footer_after_open(footer: &Footer, file_size: u64) -> bo
     true
 }
 
-/// Insert a footer into the file-metadata cache, emitting the footer-cache
-/// right-sizing telemetry (the accounted footer size is what fills the cache
-/// budget) shared by every population site.
-pub(crate) fn cache_footer(
-    cache: &Arc<FileMetadataCache>,
-    meta: ObjectMeta,
-    cached: Arc<CachedVortexMetadata>,
-    src: &'static str,
-) {
-    tracing::debug!(
-        target: "vortex::footer_cache",
-        path = %meta.location,
-        footer_bytes = cached.memory_size(),
-        src,
-        "footer cached",
-    );
-    let location = meta.location.clone();
-    cache.put(&location, CachedFileMetadataEntry::new(meta, cached));
+/// The footers of one object store's files in the file-metadata cache every store shares.
+///
+/// The cache keys a footer by its path within the store, and no file attribute it validates tells
+/// two stores apart: both can hold a file of the same size, time and `ETag`. A footer therefore
+/// carries the store it describes and serves only that store.
+///
+/// The store object is the identity, not its URL: [`FileFormat::infer_schema`] and `infer_stats`
+/// receive no URL. A store that is rebuilt reads its footers again.
+///
+/// [`FileFormat::infer_schema`]: datafusion_datasource::file_format::FileFormat::infer_schema
+#[derive(Clone)]
+pub(crate) struct StoreFooters {
+    cache: Arc<FileMetadataCache>,
+    store: Arc<dyn ObjectStore>,
+}
+
+impl StoreFooters {
+    pub(crate) fn new(cache: Arc<FileMetadataCache>, store: Arc<dyn ObjectStore>) -> Self {
+        Self { cache, store }
+    }
+
+    /// The cached footer of the file `meta` describes.
+    pub(crate) fn get(&self, meta: &ObjectMeta) -> Option<CachedVortexMetadata> {
+        let entry = self.cache.get(&meta.location)?;
+        if !entry.is_valid_for(meta) {
+            return None;
+        }
+        let cached = entry
+            .file_metadata
+            .as_any()
+            .downcast_ref::<CachedVortexMetadata>()?;
+        let store = cached.store.as_ref()?;
+        std::ptr::addr_eq(store.as_ptr(), Arc::as_ptr(&self.store)).then(|| cached.clone())
+    }
+
+    /// Caches the footer of a file in this store. The accounted size it logs is what fills the
+    /// cache budget; `src` names the caller.
+    pub(crate) fn put(
+        &self,
+        meta: ObjectMeta,
+        cached: CachedVortexMetadata,
+        src: &'static str,
+    ) -> CachedVortexMetadata {
+        let cached = CachedVortexMetadata {
+            store: Some(Arc::downgrade(&self.store)),
+            ..cached
+        };
+        tracing::debug!(
+            target: "vortex::footer_cache",
+            path = %meta.location,
+            footer_bytes = cached.memory_size(),
+            src,
+            "footer cached",
+        );
+        let location = meta.location.clone();
+        let entry = CachedFileMetadataEntry::new(meta, Arc::new(cached.clone()));
+        self.cache.put(&location, entry);
+        cached
+    }
 }

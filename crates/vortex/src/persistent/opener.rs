@@ -19,7 +19,6 @@ use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file_stream::FileOpenFuture;
 use datafusion_datasource::file_stream::FileOpener;
-use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::DynamicFilterTracking;
 use datafusion_physical_expr::PhysicalExprRef;
@@ -90,7 +89,7 @@ use crate::convert::schema::calculate_physical_schema;
 use crate::metrics::PARTITION_LABEL;
 use crate::metrics::PATH_LABEL;
 use crate::persistent::cache::CachedVortexMetadata;
-use crate::persistent::cache::cache_footer;
+use crate::persistent::cache::StoreFooters;
 use crate::persistent::cache::can_cache_footer_after_open;
 use crate::persistent::conjunct_evaluator::ConjunctCaches;
 use crate::persistent::conjunct_evaluator::FileConjunctEvaluator;
@@ -202,7 +201,7 @@ pub(crate) struct VortexOpener {
     pub has_output_ordering: bool,
 
     pub expression_convertor: Arc<dyn ExpressionConvertor>,
-    pub file_metadata_cache: Option<Arc<FileMetadataCache>>,
+    pub footers: Option<StoreFooters>,
     pub segment_cache: Option<Arc<SharedSegmentCache>>,
     /// URL of the object store this scan reads from. Part of every segment-cache
     /// key: `ObjectMeta::location` is store-relative, and the cache is shared by
@@ -249,7 +248,7 @@ impl FileOpener for VortexOpener {
 
         let mut file_pruning_predicate = self.file_pruning_predicate.as_ref().map(Arc::clone);
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
-        let file_metadata_cache = self.file_metadata_cache.as_ref().map(Arc::clone);
+        let footers = self.footers.clone();
         let segment_cache = self.segment_cache.as_ref().map(Arc::clone);
         let object_store_url = Arc::clone(&self.object_store_url);
 
@@ -302,7 +301,7 @@ impl FileOpener for VortexOpener {
                     file: file.clone(),
                     metrics_registry: Arc::clone(&metrics_registry),
                     labels: labels.clone(),
-                    file_metadata_cache: file_metadata_cache.as_ref().map(Arc::clone),
+                    footers: footers.clone(),
                     segment_cache: segment_cache.as_ref().map(Arc::clone),
                     object_store_url: Arc::clone(&object_store_url),
                     layout_readers: Arc::clone(&layout_reader),
@@ -437,7 +436,7 @@ impl FileOpener for VortexOpener {
                 labels,
                 segment_cache.as_ref(),
                 &object_store_url,
-                file_metadata_cache.as_ref(),
+                footers.as_ref(),
             )
             .await?;
 
@@ -958,7 +957,7 @@ pub(super) async fn open_vortex_file<R: VortexReadAt + Clone>(
     labels: Vec<Label>,
     segment_cache: Option<&Arc<SharedSegmentCache>>,
     object_store_url: &Arc<str>,
-    file_metadata_cache: Option<&Arc<FileMetadataCache>>,
+    footers: Option<&StoreFooters>,
 ) -> DFResult<VortexFile> {
     let mut open_opts = session
         .open_options()
@@ -974,14 +973,7 @@ pub(super) async fn open_vortex_file<R: VortexReadAt + Clone>(
     });
 
     let mut footer_cached = false;
-    if let Some(file_metadata_cache) = file_metadata_cache
-        && let Some(entry) = file_metadata_cache.get(file.path())
-        && entry.is_valid_for(&file.object_meta)
-        && let Some(vortex_metadata) = entry
-            .file_metadata
-            .as_any()
-            .downcast_ref::<CachedVortexMetadata>()
-    {
+    if let Some(vortex_metadata) = footers.and_then(|footers| footers.get(&file.object_meta)) {
         path_cache = vortex_metadata.retain_session(path_cache);
         open_opts = open_opts.with_footer(vortex_metadata.footer().clone());
         footer_cached = true;
@@ -1008,14 +1000,13 @@ pub(super) async fn open_vortex_file<R: VortexReadAt + Clone>(
     // preserve the uncached open when its initial read also supplies
     // row data that a footer-only cache entry would leave out.
     if !footer_cached
-        && let Some(file_metadata_cache) = file_metadata_cache
+        && let Some(footers) = footers
         && (segment_cache.is_some()
             || can_cache_footer_after_open(vxf.footer(), file.object_meta.size))
     {
-        cache_footer(
-            file_metadata_cache,
+        footers.put(
             file.object_meta.clone(),
-            Arc::new(CachedVortexMetadata::new(&vxf)),
+            CachedVortexMetadata::new(&vxf),
             "open",
         );
     }
@@ -1648,7 +1639,7 @@ mod tests {
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
-            file_metadata_cache: None,
+            footers: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
             projection_pushdown: false,
@@ -3200,7 +3191,7 @@ mod tests {
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
-            file_metadata_cache: None,
+            footers: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
             projection_pushdown: false,
@@ -3283,7 +3274,7 @@ mod tests {
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
-            file_metadata_cache: None,
+            footers: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
             projection_pushdown: false,
@@ -3440,7 +3431,7 @@ mod tests {
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
-            file_metadata_cache: None,
+            footers: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
             projection_pushdown: false,
@@ -3504,7 +3495,7 @@ mod tests {
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
-            file_metadata_cache: None,
+            footers: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
             projection_pushdown: false,
@@ -3791,7 +3782,7 @@ mod tests {
             natural_split_ranges: Default::default(),
             has_output_ordering: false,
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
-            file_metadata_cache: None,
+            footers: None,
             segment_cache: None,
             object_store_url: Arc::from("memory:///"),
             projection_pushdown: false,
@@ -5304,10 +5295,13 @@ mod tests {
         let size = write_arrow_to_vortex(Arc::clone(&object_store), path, batch).await?;
         let file = PartitionedFile::new(path.to_string(), size);
         let table_schema = TableSchema::from(Arc::clone(&file_schema));
-        let file_metadata_cache = datafusion::prelude::SessionContext::new()
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
+        let footers = StoreFooters::new(
+            datafusion::prelude::SessionContext::new()
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache(),
+            Arc::clone(&object_store),
+        );
 
         let collect_pairs = |batches: &[RecordBatch]| -> Vec<(i64, i64)> {
             let mut pairs = Vec::new();
@@ -5336,14 +5330,14 @@ mod tests {
         let run_scan = |filter: PhysicalExprRef| {
             let object_store = Arc::clone(&object_store);
             let table_schema = table_schema.clone();
-            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let footers = footers.clone();
             let shared_cache = Arc::clone(&shared_cache);
             let file = file.clone();
             async move {
                 let mut opener = make_opener(object_store, table_schema.clone(), Some(filter));
                 opener.projection =
                     ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
-                opener.file_metadata_cache = Some(file_metadata_cache);
+                opener.footers = Some(footers);
                 opener.segment_cache = Some(shared_cache);
 
                 let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
@@ -5383,7 +5377,7 @@ mod tests {
         let run_point_read = |filter: PhysicalExprRef| {
             let object_store = Arc::clone(&object_store);
             let table_schema = table_schema.clone();
-            let file_metadata_cache = Arc::clone(&file_metadata_cache);
+            let footers = footers.clone();
             let point_cache = Arc::clone(&point_cache);
             let file = file.clone();
             async move {
@@ -5391,7 +5385,7 @@ mod tests {
                 let mut opener = make_opener(object_store, table_schema.clone(), Some(filter));
                 opener.projection =
                     ProjectionExprs::from_indices(&[0, 1], table_schema.file_schema());
-                opener.file_metadata_cache = Some(file_metadata_cache);
+                opener.footers = Some(footers);
                 opener.segment_cache = Some(point_cache);
                 opener.key_column = Some(Arc::from("id"));
                 let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
@@ -5589,26 +5583,28 @@ mod tests {
         let session = VortexSession::default().with_handle(Handle::new(Arc::downgrade(&runtime)));
         let layout_readers = Arc::<DashMap<Path, Weak<dyn LayoutReader>>>::default();
         // Reading a footer also reads the end of the file, which can hold all of `a`.
-        let footers = datafusion::prelude::SessionContext::new()
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
-        cache_footer(
-            &footers,
+        let footers = StoreFooters::new(
+            datafusion::prelude::SessionContext::new()
+                .runtime_env()
+                .cache_manager
+                .get_file_metadata_cache(),
+            Arc::clone(&object_store),
+        );
+        footers.put(
             PartitionedFile::new(path.to_string(), size).object_meta,
-            Arc::new(CachedVortexMetadata::new(
+            CachedVortexMetadata::new(
                 &SESSION
                     .open_options()
                     .open_object_store(&object_store, Path::parse(path)?)
                     .await?,
-            )),
+            ),
             "test",
         );
         let open = |start: u64, end: u64| -> anyhow::Result<_> {
             let mut opener = make_opener(Arc::clone(&object_store), table_schema.clone(), None);
             opener.session = session.clone();
             opener.layout_readers = Arc::clone(&layout_readers);
-            opener.file_metadata_cache = Some(Arc::clone(&footers));
+            opener.footers = Some(footers.clone());
             let file = PartitionedFile::new(path.to_string(), size)
                 .with_range(i64::try_from(start)?, i64::try_from(end)?);
             executor.opening.store(true, Ordering::SeqCst);

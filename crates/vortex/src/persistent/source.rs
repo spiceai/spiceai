@@ -48,6 +48,7 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 
 use super::VortexRuntimeAccessPlanProvider;
+use super::cache::StoreFooters;
 use super::opener::BoundFilters;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
@@ -262,6 +263,11 @@ impl VortexSource {
             },
             Arc::clone,
         )
+    }
+
+    fn store_footers(&self, store: &Arc<dyn ObjectStore>) -> Option<StoreFooters> {
+        let cache = self.file_metadata_cache.as_ref()?;
+        Some(StoreFooters::new(Arc::clone(cache), Arc::clone(store)))
     }
 
     /// Returns the [`MetricsRegistry`] attached to this source.
@@ -490,6 +496,7 @@ impl VortexSource {
         if conjuncts.is_empty() || !self.table_schema.table_partition_cols().is_empty() {
             return Ok(proven);
         }
+        let footers = self.store_footers(&object_store);
         let reader_factory = self.reader_factory(object_store);
         let labels = vec![Label::new(PATH_LABEL, file.path().to_string())];
         let reader = InstrumentedReadAt::new_with_labels(
@@ -505,7 +512,7 @@ impl VortexSource {
             labels,
             self.segment_cache.as_ref(),
             &Arc::from(base_config.object_store_url.as_str()),
-            self.file_metadata_cache.as_ref(),
+            footers.as_ref(),
         )
         .await?;
         let Some(stats) = vxf.file_stats() else {
@@ -575,6 +582,7 @@ impl FileSource for VortexSource {
             .as_ref()
             .map_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory), Arc::clone);
 
+        let footers = self.store_footers(&object_store);
         let vortex_reader_factory = self.reader_factory(object_store);
 
         let planned_file_count = planned_file_count(&base_config.file_groups);
@@ -610,7 +618,7 @@ impl FileSource for VortexSource {
             natural_split_ranges: Arc::clone(&self.natural_split_ranges),
             has_output_ordering: !base_config.output_ordering.is_empty(),
             expression_convertor: Arc::clone(&self.expression_convertor),
-            file_metadata_cache: self.file_metadata_cache.as_ref().map(Arc::clone),
+            footers,
             segment_cache: self.segment_cache.as_ref().map(Arc::clone),
             object_store_url: Arc::from(base_config.object_store_url.as_str()),
             projection_pushdown: self.options.projection_pushdown.enabled(),
