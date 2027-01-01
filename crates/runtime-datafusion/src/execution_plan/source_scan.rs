@@ -30,8 +30,9 @@ use super::wrap_with_filter;
 /// Scans `source` in place of an accelerated table, whose planner has chosen the filters and limit
 /// for the accelerator and not for the source.
 ///
-/// The source gets the filters it accepts. The ones it does not apply exactly are applied to its
-/// rows here, and the limit after them. Columns are matched by name: `refresh_sql` can select a
+/// The source gets the filters it accepts, except those on a column whose values the accelerated
+/// table holds as another type: text compares differently from the interval it was made from. The
+/// filters the source does not apply exactly are applied to its rows here, and the limit after them. Columns are matched by name: `refresh_sql` can select a
 /// subset of the source's columns, in another order.
 ///
 /// `table_schema` is the accelerated table's, whose types the filters are written for, and
@@ -48,9 +49,13 @@ pub async fn scan_source(
     table_schema: &Schema,
     output_schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let source_schema = source.schema();
     let mut pushed = Vec::with_capacity(filters.len());
     let mut residual = Vec::new();
-    for (filter, support) in filters.iter().zip(filter_support(source, filters)?) {
+    for (filter, mut support) in filters.iter().zip(filter_support(source, filters)?) {
+        if !reads_the_same_values(filter, &source_schema, table_schema) {
+            support = TableProviderFilterPushDown::Unsupported;
+        }
         if support != TableProviderFilterPushDown::Unsupported {
             pushed.push(filter.clone());
         }
@@ -66,7 +71,6 @@ pub async fn scan_source(
             fields.push(Arc::clone(&table_schema.fields()[index]));
         }
     }
-    let source_schema = source.schema();
     let projection = fields
         .iter()
         .map(|field| {
@@ -95,6 +99,23 @@ pub async fn scan_source(
         plan
     };
     Ok(Arc::new(GlobalLimitExec::new(plan, 0, limit)))
+}
+
+/// Whether each column `filter` reads has one type in both schemas, or two that hold the same text
+/// or bytes.
+fn reads_the_same_values(filter: &Expr, source: &Schema, table: &Schema) -> bool {
+    filter.column_refs().iter().all(|column| {
+        let (Ok(source), Ok(table)) = (
+            source.field_with_name(&column.name),
+            table.field_with_name(&column.name),
+        ) else {
+            return false;
+        };
+        let (source, table) = (source.data_type(), table.data_type());
+        source == table
+            || (source.is_string() && table.is_string())
+            || (source.is_binary() && table.is_binary())
+    })
 }
 
 fn cast_to(plan: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
@@ -179,6 +200,7 @@ mod tests {
             Field::new("id", DataType::Int64, false),
             Field::new("city", DataType::Utf8, true),
             Field::new("status", DataType::Utf8, true),
+            Field::new("size", DataType::Int64, false),
         ]));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -191,6 +213,7 @@ mod tests {
                     None,
                     Some("open"),
                 ])),
+                Arc::new(Int64Array::from(vec![10, 9, 90, 11])),
             ],
         )
         .expect("batch builds");
@@ -264,6 +287,35 @@ mod tests {
         let source = source(TableProviderFilterPushDown::Exact);
         assert_eq!(ids(&source, &[open()], Some(9)).await, [1, 2, 3, 4]);
         assert_eq!(*source.handed.lock(), [(vec![open().to_string()], Some(9))]);
+    }
+
+    /// As text, "10" sorts before "9".
+    #[tokio::test]
+    async fn a_filter_on_a_retyped_column_is_applied_to_the_values_of_the_table() {
+        let source = source(TableProviderFilterPushDown::Exact);
+        let ctx = SessionContext::new();
+        let table = Schema::new(vec![Field::new("size", DataType::Utf8, false)]);
+        let filter = col("size").lt(lit("9"));
+        let plan = scan_source(
+            &source,
+            &ctx.state(),
+            &[filter],
+            None,
+            &table,
+            Arc::new(table.clone()),
+        )
+        .await
+        .expect("scan plans");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("scan runs");
+        let mut sizes: Vec<&str> = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_string::<i32>().iter().flatten())
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, ["10", "11"]);
+        assert_eq!(*source.handed.lock(), [(vec![], None)]);
     }
 
     #[tokio::test]
