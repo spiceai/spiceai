@@ -52457,8 +52457,8 @@ impl CayenneTableProvider {
     /// Fence this table's deferred publishes once its log serves another
     /// writer's state, and say whether they are fenced. A closed gate can still
     /// have a last commit on the way. Only after the log itself has become a
-    /// replica is its head decisive: a deferred publish is either already in
-    /// that head or never lands.
+    /// replica is its head decisive: this table follows it from then on, so a
+    /// deferred change is served once a head holds it, never from its publish.
     fn fence_publishes_after_takeover(&self) -> bool {
         if self.held_publishes.borrow().fenced {
             return true;

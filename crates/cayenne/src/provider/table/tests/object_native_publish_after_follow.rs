@@ -567,16 +567,19 @@ async fn a_takeover_settles_a_deferred_inline_write_before_it_publishes(#[case] 
     table.holds_inline(count).await;
 }
 
-/// At a takeover the log refuses the old writer's last commit, and its scope is
-/// dropped before any query reads the new head. A query must not be refused.
+/// The old writer's last scope is dropped unpublished after a takeover, before
+/// any query reads the new head. That head decides whether its rows, and the
+/// rows they replace in a keyed table, are served, and no query is refused.
 #[rstest::rstest]
-#[case::committed(true)]
-#[case::refused(false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_write_abandoned_at_a_takeover_refuses_no_query(#[case] committed: bool) {
-    let table = Table::create(false).await;
+async fn a_write_abandoned_at_a_takeover_refuses_no_query(
+    #[values(true, false)] committed: bool,
+    #[values(true, false)] keyed: bool,
+) {
+    let table = Table::create(keyed).await;
     insert(&table.ctx, 1, 10).await;
-    let write = table.buffer(11, 20, true).await;
+    let first = if keyed { 6 } else { 11 };
+    let write = table.buffer(first, 20, true).await;
     if committed {
         table.commit(&write).await;
     }
