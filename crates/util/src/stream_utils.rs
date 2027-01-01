@@ -430,7 +430,7 @@ impl ReservedMemoryPool {
     /// # Errors
     ///
     /// As [`Self::try_new`].
-    fn try_new_within_parent(
+    pub(crate) fn try_new_within_parent(
         parent: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
         name: &str,
         bytes: usize,
@@ -564,7 +564,7 @@ impl datafusion::execution::memory_pool::MemoryPool for ReservedMemoryPool {
 }
 
 /// `context` with `pool` as its memory pool.
-fn context_with_pool(
+pub(crate) fn context_with_pool(
     context: &TaskContext,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<Arc<TaskContext>> {
@@ -762,9 +762,33 @@ impl ReservedSort {
         stream: SendableRecordBatchStream,
         sort_columns: &[String],
     ) -> Result<SendableRecordBatchStream> {
+        let (stream, context) = self.watch(stream);
+        sort_stream(stream, sort_columns, &context)
+    }
+
+    /// [`sort_stream_by`] `stream` by `ordering` in the reserved memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sort cannot be planned.
+    pub fn sort_stream_by(
+        self,
+        stream: SendableRecordBatchStream,
+        ordering: LexOrdering,
+    ) -> Result<SendableRecordBatchStream> {
+        let (stream, context) = self.watch(stream);
+        sort_stream_by(stream, ordering, &context)
+    }
+
+    /// `stream`, raising the ceiling for each batch before a sort reads it, and
+    /// the context to sort it in.
+    fn watch(
+        self,
+        stream: SendableRecordBatchStream,
+    ) -> (SendableRecordBatchStream, Arc<TaskContext>) {
         use futures::StreamExt;
         let Some(pool) = self.pool else {
-            return sort_stream(stream, sort_columns, &self.context);
+            return (stream, self.context);
         };
         let merge_bytes = self
             .context
@@ -773,7 +797,6 @@ impl ReservedSort {
             .execution
             .sort_spill_reservation_bytes;
         let schema = stream.schema();
-        // Raise the ceiling for each batch before the sort reads it.
         let watched = stream.map(move |batch| {
             let batch = batch?;
             let width = datafusion::physical_plan::spill::get_record_batch_memory_size(&batch);
@@ -784,12 +807,11 @@ impl ReservedSort {
             );
             Ok(batch)
         });
-        sort_stream(
+        (
             Box::pin(
                 datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, watched),
             ),
-            sort_columns,
-            &self.context,
+            self.context,
         )
     }
 }

@@ -77,6 +77,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 write-retry = { workspace = true }
 url = { workspace = true }
+twox-hash = { workspace = true }
 util = { path = "../util", features = ["datafusion"] }
 uuid = { workspace = true, features = ["v7"] }
 # The footer decoder must use the FlatBuffers version of Vortex's generated bindings.

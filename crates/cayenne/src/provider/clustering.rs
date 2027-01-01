@@ -70,7 +70,14 @@ limitations under the License.
 //!    jumps across the domain at every quadrant boundary, and each jump is a
 //!    zone map stretched over the whole range it jumped.
 //!
-//! The key is a pure kernel ([`cluster_keys`]), wrapped as a physical
+//! Datalake promotion rescales by the bounds as above. Compaction measures each
+//! column in cells instead ([`ClusterFunction`]): powers of two just wide enough
+//! for the column's range, at fixed places in its key space. Every column's
+//! first varying bit is again near the top, and the function changes only when
+//! a column's width crosses a power of two, so the files one pass writes can be
+//! merged by the next instead of sorted again.
+//!
+//! The key is a pure kernel ([`cluster_keys`], [`KeyScale`]), wrapped as a physical
 //! expression ([`ClusterKeyExpr`]). A rewrite projects it as a transient column
 //! over its scan ([`with_cluster_key`]), so the key is computed in every scan
 //! partition concurrently, sorts on it, then projects it away again
@@ -497,11 +504,6 @@ pub fn cluster_keys(columns: &[ArrayRef], bounds: &[ColumnBounds]) -> DFResult<B
     // Per-column normalized coordinates, column-major (`[dim][row]`).
     let mut coords: Vec<Vec<u64>> = Vec::with_capacity(k);
     for (dim, c) in columns.iter().enumerate() {
-        if c.len() != n {
-            return Err(DataFusionError::Internal(
-                "cluster_keys columns must all have the same length".to_string(),
-            ));
-        }
         let keys = column_order_keys(c.as_ref())?;
         let (lo, hi) = bounds
             .get(dim)
@@ -514,7 +516,18 @@ pub fn cluster_keys(columns: &[ArrayRef], bounds: &[ColumnBounds]) -> DFResult<B
         let rescaler = Rescaler::new(lo, hi);
         coords.push(keys.iter().map(|&key| rescaler.rescale(key)).collect());
     }
+    curve_keys(coords, n)
+}
 
+/// The Hilbert keys of `n` rows whose coordinates, one column per dimension,
+/// are `coords`.
+fn curve_keys(mut coords: Vec<Vec<u64>>, n: usize) -> DFResult<BinaryArray> {
+    let k = coords.len();
+    if coords.iter().any(|axis| axis.len() != n) {
+        return Err(DataFusionError::Internal(
+            "clustering columns must all have the same length".to_string(),
+        ));
+    }
     let width = BYTES_PER_COLUMN * k;
     let mut flat = vec![0u8; width * n];
 
@@ -568,14 +581,14 @@ pub fn cluster_key_column_name(base: &Schema) -> String {
 /// The Hilbert clustering key of the columns `columns` evaluate to, as the
 /// `Binary` array [`cluster_keys`] computes.
 ///
-/// `bounds` is resolved once, by whoever builds the expression, and shared by
+/// `scale` is resolved once, by whoever builds the expression, and shared by
 /// every batch — in every partition — the expression evaluates: per-batch
 /// bounds would put each batch on its own coordinate scale, and keys from
 /// different scales do not order against each other.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ClusterKeyExpr {
     columns: Vec<Arc<dyn PhysicalExpr>>,
-    bounds: Arc<[ColumnBounds]>,
+    scale: KeyScale,
 }
 
 impl std::fmt::Display for ClusterKeyExpr {
@@ -608,7 +621,7 @@ impl PhysicalExpr for ClusterKeyExpr {
             .map(|c| c.evaluate(batch)?.into_array(rows))
             .collect::<DFResult<Vec<_>>>()?;
         Ok(ColumnarValue::Array(
-            Arc::new(cluster_keys(&columns, &self.bounds)?) as ArrayRef,
+            Arc::new(self.scale.keys(&columns)?) as ArrayRef
         ))
     }
 
@@ -629,12 +642,253 @@ impl PhysicalExpr for ClusterKeyExpr {
         }
         Ok(Arc::new(Self {
             columns: children,
-            bounds: Arc::clone(&self.bounds),
+            scale: self.scale.clone(),
         }))
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self}")
+    }
+}
+
+/// Version of what a clustered file's footer key attests: the key encoding of
+/// each type ([`column_order_keys`]), its coordinate, and the curve.
+/// A change to any of them needs a new version, which leaves files written
+/// under the old one to be sorted.
+const CLUSTERED_FILE_KEY_PREFIX: &str = "spice.clustered.v1.";
+
+/// Bits of a coordinate above its cell ([`cell_coordinate`]).
+const CELL_INDEX_BITS: u32 = 2;
+
+/// The number of low key bits a column's coordinate starts at: those of its
+/// cell, the smallest power of two that is at least the width of `bounds`, and
+/// [`CELL_INDEX_BITS`] above it where the keys of `data_type` have them.
+/// Without usable bounds, all the bits of its keys.
+fn cell_bits(bounds: ColumnBounds, data_type: &DataType) -> u32 {
+    let domain = key_domain_max(data_type).bit_width();
+    bounds
+        .and_then(|(lo, hi)| hi.checked_sub(lo))
+        .map_or(domain, |width| {
+            // The ceiling of the width's binary logarithm.
+            let cell = width.saturating_sub(1).bit_width();
+            (cell + CELL_INDEX_BITS).min(domain)
+        })
+}
+
+/// The coordinate of `key`: its low `bits` bits, moved to the top.
+///
+/// `bits` holds a cell and the low [`CELL_INDEX_BITS`] bits of the cell's index
+/// ([`cell_bits`]). A column's data is at most one cell wide, so it spans at
+/// most two, which those bits tell apart. The coordinate depends on no bound
+/// but the cell's width, so a range that moves without growing keeps every key
+/// it had. Rows far outside the bounds share coordinates with rows inside them,
+/// which costs pruning on their files only.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the bits above the kept cell index are dropped on purpose"
+)]
+fn cell_coordinate(key: u128, bits: u32) -> u64 {
+    if bits >= u64::BITS {
+        (key >> (bits - u64::BITS)) as u64
+    } else {
+        (key as u64).checked_shl(u64::BITS - bits).unwrap_or(0)
+    }
+}
+
+/// One column of a [`ClusterFunction`], spelled out as
+/// `<name length>:<name> <type length>:<type> <cell bits>;`.
+fn describe_column(name: &str, data_type: &DataType, cell: u32) -> String {
+    let data_type = data_type.to_string();
+    format!(
+        "{}:{name} {}:{data_type} {cell};",
+        name.len(),
+        data_type.len()
+    )
+}
+
+/// The function that maps a row to its place on the curve: the clustering
+/// columns and the cell each is measured in ([`cell_coordinate`]). Rows keyed by
+/// one function order against each other; rows keyed by two do not.
+///
+/// A rewrite fixes one for all it reads and writes, and each file it writes
+/// records it, so that a later rewrite by the same function merges the file. It
+/// follows from the width of each column's range to the next power of two, not
+/// from where the range lies, so it stays the same as time advances, whether or
+/// not old rows are deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClusterFunction {
+    indices: Vec<usize>,
+    cells: Arc<[u32]>,
+    /// The columns' names and types and their cells, spelled out.
+    description: Arc<str>,
+    metadata_key: Arc<str>,
+}
+
+impl ClusterFunction {
+    /// The function over the columns of `schema` at `indices`, whose values
+    /// span `bounds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an index is outside `schema` or `bounds` does not
+    /// hold a range for each of `indices`.
+    pub(crate) fn try_new(
+        schema: &Schema,
+        indices: Vec<usize>,
+        bounds: &[ColumnBounds],
+    ) -> DFResult<Self> {
+        if bounds.len() != indices.len() {
+            return Err(DataFusionError::Internal(format!(
+                "a clustering function got {} ranges for {} columns",
+                bounds.len(),
+                indices.len()
+            )));
+        }
+        let mut cells = Vec::with_capacity(indices.len());
+        let mut description = String::new();
+        for (&index, bound) in indices.iter().zip(bounds) {
+            let field = schema.fields().get(index).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "clustering column index {index} is outside a {}-column schema",
+                    schema.fields().len()
+                ))
+            })?;
+            let cell = cell_bits(*bound, field.data_type());
+            description.push_str(&describe_column(field.name(), field.data_type(), cell));
+            cells.push(cell);
+        }
+        let hash = twox_hash::XxHash3_64::oneshot(description.as_bytes());
+        Ok(Self {
+            indices,
+            cells: cells.into(),
+            description: description.into(),
+            metadata_key: format!("{CLUSTERED_FILE_KEY_PREFIX}{hash:016x}").into(),
+        })
+    }
+
+    pub(crate) fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+
+    /// Whether this function's columns have the names and types they were given
+    /// with in `schema` too. A column widened since can encode a value as another
+    /// key, so rows of the new type are not in the order of the old one's.
+    pub(crate) fn describes(&self, schema: &Schema) -> bool {
+        let same = self
+            .indices
+            .iter()
+            .zip(self.cells.iter())
+            .map(|(&index, &cell)| {
+                let field = schema.fields().get(index)?;
+                Some(describe_column(field.name(), field.data_type(), cell))
+            })
+            .collect::<Option<String>>();
+        same.as_deref() == Some(&*self.description)
+    }
+
+    /// The scale of this function's keys, for [`with_cluster_key`].
+    pub(crate) fn scale(&self) -> KeyScale {
+        KeyScale::Cells(Arc::clone(&self.cells))
+    }
+}
+
+/// How a clustering column's keys become coordinates on the curve.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum KeyScale {
+    /// Each column rescaled from its range onto the whole coordinate space.
+    Ranges(Arc<[ColumnBounds]>),
+    /// Each column in cells of a power of two of its keys ([`cell_coordinate`]).
+    Cells(Arc<[u32]>),
+}
+
+impl KeyScale {
+    /// The curve keys of the rows of `columns`.
+    pub(crate) fn keys(&self, columns: &[ArrayRef]) -> DFResult<BinaryArray> {
+        match self {
+            Self::Ranges(bounds) => cluster_keys(columns, bounds),
+            Self::Cells(cells) => {
+                if columns.is_empty() || cells.len() != columns.len() {
+                    return Err(DataFusionError::Internal(format!(
+                        "a clustering function of {} columns got {}",
+                        cells.len(),
+                        columns.len()
+                    )));
+                }
+                let coords = columns
+                    .iter()
+                    .zip(cells.iter())
+                    .map(|(column, &cell)| {
+                        Ok(column_order_keys(column.as_ref())?
+                            .into_iter()
+                            .map(|key| cell_coordinate(key, cell))
+                            .collect())
+                    })
+                    .collect::<DFResult<Vec<_>>>()?;
+                curve_keys(coords, columns[0].len())
+            }
+        }
+    }
+}
+
+impl vortex_datafusion::FileRowOrder for ClusterFunction {
+    fn metadata_key(&self) -> &str {
+        &self.metadata_key
+    }
+
+    fn describe(&self) -> String {
+        self.description.to_string()
+    }
+
+    fn checker(&self, schema: &Schema) -> DFResult<Box<dyn vortex_datafusion::RowOrderChecker>> {
+        if let Some(index) = self
+            .indices
+            .iter()
+            .find(|&&index| index >= schema.fields().len())
+        {
+            return Err(DataFusionError::Internal(format!(
+                "clustering column index {index} is outside a {}-column schema",
+                schema.fields().len()
+            )));
+        }
+        Ok(Box::new(ClusterOrderChecker {
+            function: self.clone(),
+            last: Vec::new(),
+        }))
+    }
+}
+
+/// Checks that rows arrive in the order of their [`ClusterFunction`] keys.
+struct ClusterOrderChecker {
+    function: ClusterFunction,
+    /// The key of the last row checked; empty before the first.
+    last: Vec<u8>,
+}
+
+impl vortex_datafusion::RowOrderChecker for ClusterOrderChecker {
+    fn check(&mut self, batch: &RecordBatch) -> DFResult<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let columns: Vec<ArrayRef> = self
+            .function
+            .indices
+            .iter()
+            .map(|&index| Arc::clone(batch.column(index)))
+            .collect();
+        let keys = self.function.scale().keys(&columns)?;
+        let mut previous = self.last.as_slice();
+        for row in 0..keys.len() {
+            let key = keys.value(row);
+            if key < previous {
+                return Err(DataFusionError::Execution(format!(
+                    "Failed to write a clustered file: row {row} of a batch is before the row it follows on the clustering curve"
+                )));
+            }
+            previous = key;
+        }
+        self.last = previous.to_vec();
+        Ok(())
     }
 }
 
@@ -668,8 +922,7 @@ pub(crate) fn single_column_ordering(schema: &Schema, index: usize) -> DFResult<
 /// column ascending clusters its rows along the curve.
 ///
 /// A projection runs in each of `input`'s partitions, so the key is computed in
-/// all of them concurrently. `bounds` positionally matches
-/// `clustering_indices`; see [`cluster_keys`].
+/// all of them concurrently. `scale` positionally matches `clustering_indices`.
 ///
 /// # Errors
 ///
@@ -678,7 +931,7 @@ pub(crate) fn single_column_ordering(schema: &Schema, index: usize) -> DFResult<
 pub(crate) fn with_cluster_key(
     input: Arc<dyn ExecutionPlan>,
     clustering_indices: &[usize],
-    bounds: Vec<ColumnBounds>,
+    scale: KeyScale,
 ) -> DFResult<(Arc<dyn ExecutionPlan>, String)> {
     let schema = input.schema();
     let key_name = cluster_key_column_name(&schema);
@@ -696,7 +949,7 @@ pub(crate) fn with_cluster_key(
             .iter()
             .map(|&i| column(i))
             .collect::<DFResult<_>>()?,
-        bounds: bounds.into(),
+        scale,
     };
     let mut exprs = (0..schema.fields().len())
         .map(|i| Ok(ProjectionExpr::new(column(i)?, schema.field(i).name())))
@@ -750,6 +1003,8 @@ pub fn strip_cluster_key_column(
 mod tests {
     use super::*;
     use arrow::array::{Decimal128Array, Int64Array, StringArray, UInt64Array};
+    use arrow_schema::Field;
+    use std::collections::HashSet;
 
     const DIFFERENTIAL_SEED: u64 = 0x69e2_113a_b47d_908f;
 
@@ -1377,8 +1632,211 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_is_the_smallest_power_of_two_that_holds_the_range() {
+        let bits = |lo: u128, width: u128, data_type: DataType| {
+            cell_bits(Some((lo, lo + width)), &data_type)
+        };
+        for (width, exponent) in [(0, 0), (1, 0), (2, 1), (3, 2), (4, 2), (5, 3), (1024, 10)] {
+            assert_eq!(bits(0, width, DataType::Int64), exponent + 2, "{width}");
+            assert_eq!(
+                bits(1 << 60, width, DataType::Int64),
+                exponent + 2,
+                "{width}"
+            );
+        }
+        assert_eq!(bits(0, 1025, DataType::Int64), 13);
+        // No more bits than the type's keys have.
+        assert_eq!(bits(0, 1 << 63, DataType::Int64), 64);
+        assert_eq!(bits(0, 1 << 63, DataType::Utf8), 65);
+        assert_eq!(bits(0, u128::MAX, DataType::Utf8), 128);
+        assert_eq!(cell_bits(None, &DataType::Int64), 64);
+        assert_eq!(cell_bits(None, &DataType::Utf8), 128);
+    }
+
+    /// Without bounds, a 64-bit key keeps every bit it has.
+    #[test]
+    fn a_column_without_bounds_keeps_its_whole_key() {
+        for key in 0..4_u64 {
+            assert_eq!(cell_coordinate(u128::from(key), 64), key);
+        }
+    }
+
+    /// Keys of two neighbouring cells keep their order in coordinates, except
+    /// where the kept cell index wraps to zero.
+    #[test]
+    fn cell_coordinates_keep_the_order_of_keys_in_neighbouring_cells() {
+        for cell in [3_u32, 10, 60, 61, 62, 63, 64, 100, 124] {
+            let width = 1_u128 << cell;
+            for index in 0..4_u128 {
+                for start in [0, width / 2, width - 1] {
+                    let start = (4 + index) * width + start;
+                    let keys: Vec<u128> = (0..=8).map(|step| start + width / 8 * step).collect();
+                    let coordinates: Vec<u64> = keys
+                        .iter()
+                        .map(|&key| cell_coordinate(key, cell + 2))
+                        .collect();
+                    let wraps = index == 3 && start % (4 * width) + width >= 4 * width;
+                    let drops = coordinates
+                        .windows(2)
+                        .filter(|pair| pair[0] > pair[1])
+                        .count();
+                    let case = format!("cell {cell}, index {index}, start {start}");
+                    assert_eq!(drops, usize::from(wraps), "{case}");
+                    let distinct: HashSet<u64> = coordinates.iter().copied().collect();
+                    assert_eq!(distinct.len(), 9, "{case}: none share a coordinate");
+                }
+            }
+        }
+    }
+
+    fn two_column_schema() -> Schema {
+        Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+        ])
+    }
+
+    /// A day of microseconds that advances an hour at a time keeps one function,
+    /// and so does a tenant range that stays as wide. A column that outgrows its
+    /// cell, and a column of another name or type, give another.
+    #[test]
+    fn the_function_changes_only_when_a_column_outgrows_its_cell() {
+        use vortex_datafusion::FileRowOrder;
+        let schema = two_column_schema();
+        let hour = 3_600_000_000_i64;
+        let at = |start: i64, width: i64, tenants: i64| {
+            let bounds = [
+                i64_bounds(&[0, tenants]),
+                i64_bounds(&[start, start + width]),
+            ];
+            ClusterFunction::try_new(&schema, vec![0, 1], &bounds).expect("function")
+        };
+        let start = 1_798_000_000_000_000_i64;
+        let first = at(start, 24 * hour, 1000);
+        for hours in 1..2_000 {
+            let later = at(start + hours * hour, 24 * hour, 1000);
+            assert_eq!(first, later, "after {hours} hours");
+        }
+        assert_eq!(first, at(start, 24 * hour, 1024), "the cell still holds it");
+        let wider = at(start, 24 * hour, 1025);
+        assert_ne!(first.metadata_key(), wider.metadata_key());
+
+        let bounds = [
+            i64_bounds(&[0, 1000]),
+            i64_bounds(&[start, start + 24 * hour]),
+        ];
+        let renamed = Schema::new(vec![
+            Field::new("z", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+        ]);
+        let retyped = Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("y", DataType::Int64, false),
+        ]);
+        for other in [renamed, retyped] {
+            let other = ClusterFunction::try_new(&other, vec![0, 1], &bounds).expect("function");
+            assert_ne!(first.metadata_key(), other.metadata_key());
+        }
+        assert!(first.describes(&schema));
+        assert!(!first.describes(&Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Decimal128(38, 0), false),
+        ])));
+        let swapped = ClusterFunction::try_new(&schema, vec![1, 0], &[bounds[1], bounds[0]])
+            .expect("function");
+        assert_ne!(first.metadata_key(), swapped.metadata_key());
+    }
+
+    /// Sorted by its keys, a full grid is one walk of unit steps where it fills
+    /// a cell, wherever that cell lies. Where it lies across the corner of four
+    /// cells it is one such walk in each.
+    #[test]
+    fn rows_in_cells_follow_the_curve() {
+        let side = 32_i64;
+        for (offset, walks) in [
+            (0, 1),
+            (320, 1),
+            (-32, 1),
+            (16, 4),
+            (-16, 4),
+            (1_000_016, 4),
+        ] {
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            for x in 0..side {
+                for y in 0..side {
+                    xs.push(offset + x);
+                    ys.push(offset + y);
+                }
+            }
+            let bounds = [i64_bounds(&xs), i64_bounds(&ys)];
+            let function = ClusterFunction::try_new(&two_column_schema(), vec![0, 1], &bounds)
+                .expect("function");
+            let keys = function
+                .scale()
+                .keys(&[
+                    Arc::new(Int64Array::from(xs.clone())) as ArrayRef,
+                    Arc::new(Int64Array::from(ys.clone())),
+                ])
+                .expect("keys");
+            let jumps = argsort(&keys)
+                .windows(2)
+                .filter(|pair| {
+                    let (a, b) = (pair[0], pair[1]);
+                    xs[a].abs_diff(xs[b]) + ys[a].abs_diff(ys[b]) != 1
+                })
+                .count();
+            assert!(
+                jumps < walks,
+                "offset {offset}: {jumps} jumps, {walks} walks"
+            );
+        }
+    }
+
+    /// The write's check refuses a row before the last one, in its own batch or
+    /// the batch before it.
+    #[test]
+    fn the_order_check_refuses_rows_out_of_curve_order() {
+        use vortex_datafusion::FileRowOrder;
+        let schema = Arc::new(two_column_schema());
+        let xs: Vec<i64> = (0..64).map(|i| i % 8).collect();
+        let ys: Vec<i64> = (0..64).map(|i| i / 8).collect();
+        let bounds = [i64_bounds(&xs), i64_bounds(&ys)];
+        let function = ClusterFunction::try_new(&schema, vec![0, 1], &bounds).expect("function");
+        let batch = |rows: &[usize]| {
+            let pick = |values: &[i64]| -> ArrayRef {
+                Arc::new(Int64Array::from_iter_values(
+                    rows.iter().map(|&row| values[row]),
+                ))
+            };
+            RecordBatch::try_new(Arc::clone(&schema), vec![pick(&xs), pick(&ys)]).expect("batch")
+        };
+        let all: Vec<usize> = (0..64).collect();
+        let keys = function.scale().keys(batch(&all).columns()).expect("keys");
+        let order = argsort(&keys);
+        let (first, second) = order.split_at(40);
+
+        let mut checker = function.checker(&schema).expect("checker");
+        checker.check(&batch(first)).expect("in order");
+        checker.check(&batch(&[])).expect("no rows");
+        checker.check(&batch(second)).expect("in order");
+
+        let mut checker = function.checker(&schema).expect("checker");
+        checker.check(&batch(second)).expect("in order");
+        checker
+            .check(&batch(first))
+            .expect_err("before the batch it follows");
+
+        let mut swapped = first.to_vec();
+        swapped.swap(10, 11);
+        let mut checker = function.checker(&schema).expect("checker");
+        checker
+            .check(&batch(&swapped))
+            .expect_err("before the row it follows");
+    }
+
+    #[test]
     fn cluster_key_expr_clusters_and_strip_roundtrips() {
-        use arrow::datatypes::{DataType, Field, Schema};
         let schema = Arc::new(Schema::new(vec![
             Field::new("x", DataType::Int64, false),
             Field::new("y", DataType::Int64, false),
@@ -1400,7 +1858,7 @@ mod tests {
                 Arc::new(Column::new("x", 0)) as Arc<dyn PhysicalExpr>,
                 Arc::new(Column::new("y", 1)),
             ],
-            bounds: bounds.clone().into(),
+            scale: KeyScale::Ranges(bounds.clone().into()),
         };
         assert_eq!(expr.to_string(), "cluster_key(x@0, y@1)");
         let key = expr

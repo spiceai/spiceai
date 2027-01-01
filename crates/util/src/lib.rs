@@ -48,6 +48,8 @@ pub mod execution_plan;
 #[cfg(feature = "datafusion")]
 pub mod expr;
 #[cfg(feature = "datafusion")]
+pub mod merge_runs;
+#[cfg(feature = "datafusion")]
 pub mod session_state;
 #[cfg(feature = "datafusion")]
 pub mod stream_utils;

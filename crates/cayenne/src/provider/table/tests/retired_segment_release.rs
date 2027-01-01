@@ -1118,7 +1118,7 @@ async fn a_merge_reads_files_replaced_after_it_listed_them() {
             &ctx.state(),
             &snapshot,
             &SortedScanOrdering::None,
-            &provider.subset_rewrite_order(),
+            &provider.subset_rewrite_order().expect("order"),
             &[picked],
         )
         .await

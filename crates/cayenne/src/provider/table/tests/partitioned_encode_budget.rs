@@ -238,6 +238,7 @@ async fn peak_open_files_sized(
             None,
             Some(Arc::clone(&observer) as Arc<dyn VortexWriteObserver>),
             provider.table_schema(),
+            None,
         )
         .await
         .expect("write the snapshot");

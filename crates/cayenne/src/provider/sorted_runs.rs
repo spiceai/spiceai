@@ -66,6 +66,10 @@ pub(crate) enum SortedScanOrdering {
     /// The caller proved the snapshot was written as one globally sorted
     /// sequence of files, with no unsorted branch beside it.
     GlobalSnapshot,
+    /// Advertise no order, but read each file alone in a partition, its rows
+    /// as the file holds them. For a caller that knows the files' order and
+    /// merges the partitions itself.
+    InFileOrder,
     /// Advertise each partition's order when every listed file is a sorted run
     /// in `order`, over at most `max_partitions` partitions (or the scan's
     /// `target_partitions`, if more).

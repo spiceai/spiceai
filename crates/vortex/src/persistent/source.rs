@@ -608,7 +608,8 @@ impl FileSource for VortexSource {
             layout_readers: Arc::clone(&self.layout_readers),
             bound_filters: Arc::clone(&self.bound_filters),
             natural_split_ranges: Arc::clone(&self.natural_split_ranges),
-            has_output_ordering: !base_config.output_ordering.is_empty(),
+            has_output_ordering: base_config.preserve_order
+                || !base_config.output_ordering.is_empty(),
             expression_convertor: Arc::clone(&self.expression_convertor),
             file_metadata_cache: self.file_metadata_cache.as_ref().map(Arc::clone),
             segment_cache: self.segment_cache.as_ref().map(Arc::clone),

@@ -8522,18 +8522,39 @@ struct RewriteInput<'a> {
 
 /// How a rewrite reads its inputs (see [`CayenneTableProvider::plan_rewrite_read`]).
 enum RewriteRead {
-    /// A plan per input, read together as one union.
-    Union(Vec<Arc<dyn ExecutionPlan>>),
-    /// A plan per group of the inputs' partition keys, read one after another.
-    KeyGroups(Vec<Arc<dyn ExecutionPlan>>),
+    /// Every input, read together.
+    Union(MergeInputs),
+    /// Each group of the inputs' partition keys, read one after another.
+    KeyGroups(Vec<MergeInputs>),
+}
+
+/// The plans one merge reads.
+#[derive(Default)]
+struct MergeInputs {
+    /// Plans whose every partition holds one file's rows in the order of the
+    /// rewrite's clustering function.
+    runs: Vec<Arc<dyn ExecutionPlan>>,
+    /// Plans of the other rows: in order only where the plan says so.
+    rest: Vec<Arc<dyn ExecutionPlan>>,
+}
+
+impl MergeInputs {
+    fn plans(&self) -> impl Iterator<Item = &Arc<dyn ExecutionPlan>> {
+        self.runs.iter().chain(&self.rest)
+    }
 }
 
 impl RewriteRead {
     /// Every plan the rewrite reads, whose deletion filters report what they
     /// removed once it has.
-    fn plans(&self) -> &[Arc<dyn ExecutionPlan>] {
+    fn plans(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         match self {
-            Self::Union(plans) | Self::KeyGroups(plans) => plans,
+            Self::Union(inputs) => inputs.plans().cloned().collect(),
+            Self::KeyGroups(groups) => groups
+                .iter()
+                .flat_map(MergeInputs::plans)
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -8591,10 +8612,14 @@ fn merge_partition_key_groups<'a>(
     )
 }
 
-/// Whether `plan` sorts rows anywhere: a `SortExec` in it or below it.
+/// Whether `plan` sorts rows anywhere: a `SortExec`, or a merge that sorts the
+/// rows not in its runs, in it or below it.
 fn plan_sorts(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>()
         .is_some()
+        || plan
+            .downcast_ref::<util::merge_runs::MergeRunsExec>()
+            .is_some_and(util::merge_runs::MergeRunsExec::sorts_rest)
         || plan.children().into_iter().any(plan_sorts)
 }
 
@@ -9976,31 +10001,15 @@ pub(crate) enum RewriteOrder {
     /// By the values of the one clustering column at this schema index,
     /// ascending, NULLs last (see `clustering::single_column_ordering`).
     Column(usize),
-    /// Along the Hilbert curve over the clustering columns at these schema
-    /// indices.
-    Curve(Vec<usize>),
+    /// Along the Hilbert curve, by this function's keys.
+    Curve(Arc<super::clustering::ClusterFunction>),
 }
 
 impl RewriteOrder {
-    /// A clustering over `curve_indices` when there are any
-    /// ([`Self::clustered`]), else a sort by `sort_columns` when there are any,
-    /// else no order.
-    fn new(curve_indices: Vec<usize>, sort_columns: Vec<String>) -> Self {
-        if !curve_indices.is_empty() {
-            Self::clustered(curve_indices)
-        } else if !sort_columns.is_empty() {
-            Self::Sorted(sort_columns)
-        } else {
-            Self::Unordered
-        }
-    }
-
-    /// A clustering over the columns at `indices`: one column sorts on its own
-    /// values, more follow the Hilbert curve.
-    fn clustered(indices: Vec<usize>) -> Self {
-        match indices.as_slice() {
-            &[index] => Self::Column(index),
-            _ => Self::Curve(indices),
+    fn cluster_function(&self) -> Option<Arc<super::clustering::ClusterFunction>> {
+        match self {
+            Self::Curve(function) => Some(Arc::clone(function)),
+            Self::Unordered | Self::Sorted(_) | Self::Column(_) => None,
         }
     }
 
@@ -20711,6 +20720,7 @@ impl CayenneTableProvider {
             estimated_bytes,
             policy,
             None,
+            None,
         )
         .await
     }
@@ -20806,6 +20816,9 @@ impl CayenneTableProvider {
         estimated_bytes: Option<u64>,
         policy: super::delta_encoding::WritePolicy,
         range: Option<RangePartitioning<'_>>,
+        // The clustering function `stream`'s rows are in the order of, which
+        // each file then records.
+        clustered_by: Option<Arc<super::clustering::ClusterFunction>>,
     ) -> Result<(u64, usize, Arc<ColumnStatsAccumulator>)> {
         self.write_to_snapshot_with_schema(
             stream,
@@ -20817,6 +20830,7 @@ impl CayenneTableProvider {
             range,
             None,
             self.table_schema(),
+            clustered_by,
         )
         .await
     }
@@ -20836,6 +20850,7 @@ impl CayenneTableProvider {
         range: Option<RangePartitioning<'_>>,
         write_observer: Option<Arc<dyn VortexWriteObserver>>,
         write_schema: SchemaRef,
+        clustered_by: Option<Arc<super::clustering::ClusterFunction>>,
     ) -> Result<(u64, usize, Arc<ColumnStatsAccumulator>)> {
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
         use std::time::Instant;
@@ -21243,12 +21258,28 @@ impl CayenneTableProvider {
                     self.context.sort_columns(),
                 )
                 .map_err(|source| Error::DataFusion { source })?;
-            (sorted, Arc::new(write_format.with_sorted_files(order)))
+            (
+                sorted,
+                Arc::new(write_format.with_sorted_files(Arc::new(order))),
+            )
+        } else if let Some(function) = clustered_by {
+            if !function.describes(&write_schema) {
+                return Err(Error::DataFusion {
+                    source: DataFusionError::Execution(format!(
+                        "Failed to compact table '{}': a clustering column changed its type meanwhile",
+                        self.table_name()
+                    )),
+                });
+            }
+            (stream, Arc::new(write_format.with_sorted_files(function)))
         } else if sorted_input
             && !is_delta
             && let Some(order) = self.sorted_file_order(&write_schema)
         {
-            (stream, Arc::new(write_format.with_sorted_files(order)))
+            (
+                stream,
+                Arc::new(write_format.with_sorted_files(Arc::new(order))),
+            )
         } else {
             (stream, write_format)
         };
@@ -31287,7 +31318,7 @@ impl CayenneTableProvider {
         super::delta_encoding::WritePolicy,
     )> {
         let order = if self.context.has_cluster_by() {
-            RewriteOrder::clustered(self.configured_clustering_indices())
+            self.clustered_order(self.configured_clustering_indices())?
         } else if self.context.sort_columns_are_authoritative() {
             RewriteOrder::Sorted(self.context.sort_columns().to_vec())
         } else {
@@ -34509,37 +34540,52 @@ impl CayenneTableProvider {
             .map_err(|source| Error::Catalog { source })?;
         Ok(table_layout_of(files.into_iter().map(|file| {
             (
-                file.layout
-                    .filter(|layout| self.rewrite_order_of(layout).is_some()),
+                file.layout.filter(|layout| self.can_write_layout(layout)),
                 u64::try_from(file.file_size_bytes).unwrap_or(0),
             )
         })))
     }
 
-    /// The order that writes rows in `layout`; `None` when the table's schema no longer
-    /// has a column of it, or no longer sorts or clusters by one.
-    fn rewrite_order_of(&self, layout: &FileLayout) -> Option<RewriteOrder> {
-        let schema = self.table_schema();
+    /// Whether the table can still be written in `layout`: its schema has every column of
+    /// it, and sorts or clusters by them.
+    fn can_write_layout(&self, layout: &FileLayout) -> bool {
         match layout.order {
-            FileOrder::Sort => sorts_by_named_columns(&schema, &layout.columns)
-                .then(|| RewriteOrder::Sorted(layout.columns.clone())),
-            FileOrder::Hilbert => {
-                let indices: Vec<usize> = layout
-                    .columns
-                    .iter()
-                    .map(|name| schema.index_of(name).ok())
-                    .collect::<Option<_>>()?;
-                (indices.len() > 1
-                    && indices.iter().all(|index| {
-                        super::clustering::is_clusterable(schema.field(*index).data_type())
-                    }))
-                .then_some(RewriteOrder::Curve(indices))
-            }
+            FileOrder::Sort => sorts_by_named_columns(&self.table_schema(), &layout.columns),
+            FileOrder::Hilbert => self.curve_indices_of(&layout.columns).is_some(),
+        }
+    }
+
+    /// The schema indices of a curve's `columns`; `None` for fewer than two, or when the
+    /// schema lacks one or cannot cluster by it.
+    fn curve_indices_of(&self, columns: &[String]) -> Option<Vec<usize>> {
+        let schema = self.table_schema();
+        let indices: Vec<usize> = columns
+            .iter()
+            .map(|name| schema.index_of(name).ok())
+            .collect::<Option<_>>()?;
+        (indices.len() > 1
+            && indices
+                .iter()
+                .all(|index| super::clustering::is_clusterable(schema.field(*index).data_type())))
+        .then_some(indices)
+    }
+
+    /// The order that writes rows in `layout`; `None` when the table can no longer be
+    /// written in it ([`Self::can_write_layout`]).
+    fn rewrite_order_of(&self, layout: &FileLayout) -> Result<Option<RewriteOrder>> {
+        match layout.order {
+            FileOrder::Sort => Ok(self
+                .can_write_layout(layout)
+                .then(|| RewriteOrder::Sorted(layout.columns.clone()))),
+            FileOrder::Hilbert => self
+                .curve_indices_of(&layout.columns)
+                .map(|indices| self.clustered_order(indices))
+                .transpose(),
         }
     }
 
     /// `order` as the files written in it record it; `None` for rows in no order, and for
-    /// a layout [`Self::rewrite_order_of`] would not write again.
+    /// a layout the table would not be written in again ([`Self::can_write_layout`]).
     fn file_layout_of(&self, order: &RewriteOrder) -> Option<FileLayout> {
         let schema = self.table_schema();
         let name = |index: &usize| Some(schema.fields().get(*index)?.name().clone());
@@ -34547,30 +34593,39 @@ impl CayenneTableProvider {
             RewriteOrder::Unordered => return None,
             RewriteOrder::Sorted(columns) => (columns.clone(), FileOrder::Sort),
             RewriteOrder::Column(index) => (vec![name(index)?], FileOrder::Sort),
-            RewriteOrder::Curve(indices) => (
-                indices.iter().map(name).collect::<Option<Vec<_>>>()?,
+            RewriteOrder::Curve(function) => (
+                function
+                    .indices()
+                    .iter()
+                    .map(name)
+                    .collect::<Option<Vec<_>>>()?,
                 FileOrder::Hilbert,
             ),
         };
         let layout = FileLayout { columns, order };
-        self.rewrite_order_of(&layout).is_some().then_some(layout)
+        self.can_write_layout(&layout).then_some(layout)
     }
 
     /// The layout by observed filter columns that should replace `current`, the one most of
     /// the table is in ([`layout_leads`]); `None` when `current` should stay.
-    fn observed_layout_replacing(&self, current: Option<&FileLayout>) -> Option<FileLayout> {
+    fn observed_layout_replacing(
+        &self,
+        current: Option<&FileLayout>,
+    ) -> Result<Option<FileLayout>> {
         let wanted = self.effective_rewrite_layout();
         if wanted.source != RewriteKeySource::ObservedFilters {
-            return None;
+            return Ok(None);
         }
         let curve = self.adaptive_curve_indices(wanted.source, &wanted.columns);
-        let wanted = self.file_layout_of(&RewriteOrder::new(curve, wanted.columns))?;
+        let Some(wanted) = self.file_layout_of(&self.rewrite_order(curve, wanted.columns)?) else {
+            return Ok(None);
+        };
         let replaces = current.is_none_or(|current| {
             layout_leads(current, &wanted, |column| {
                 self.filter_column_observations.hits(column)
             })
         });
-        replaces.then_some(wanted)
+        Ok(replaces.then_some(wanted))
     }
 
     /// The layout an in-place pass is due to write every file of `snapshot_id` in: one by
@@ -34578,7 +34633,7 @@ impl CayenneTableProvider {
     /// Never the inferred order, which is a guess.
     async fn in_place_layout_due(&self, snapshot_id: &str) -> Result<Option<FileLayout>> {
         let table = self.table_layout(snapshot_id).await?;
-        let replacement = self.observed_layout_replacing(table.as_ref().map(|t| &t.layout));
+        let replacement = self.observed_layout_replacing(table.as_ref().map(|t| &t.layout))?;
         Ok(replacement.or_else(|| {
             table
                 .filter(|table| {
@@ -34601,21 +34656,22 @@ impl CayenneTableProvider {
             return Ok(None);
         };
         let layout = self
-            .observed_layout_replacing(Some(&table.layout))
+            .observed_layout_replacing(Some(&table.layout))?
             .unwrap_or(table.layout);
         Ok(self
-            .rewrite_order_of(&layout)
+            .rewrite_order_of(&layout)?
             .map(|order| (order, layout.columns)))
     }
 
     /// The order a pass writes `layout` in where [`Self::lays_out_in_place`]: the inferred
     /// one when no file records a layout.
-    fn in_place_layout_order(&self, layout: Option<&FileLayout>) -> RewriteOrder {
-        layout
-            .and_then(|layout| self.rewrite_order_of(layout))
-            .unwrap_or_else(|| {
-                RewriteOrder::new(Vec::new(), self.context.inferred_sort_columns().to_vec())
-            })
+    fn in_place_layout_order(&self, layout: Option<&FileLayout>) -> Result<RewriteOrder> {
+        if let Some(layout) = layout
+            && let Some(order) = self.rewrite_order_of(layout)?
+        {
+            return Ok(order);
+        }
+        self.rewrite_order(Vec::new(), self.context.inferred_sort_columns().to_vec())
     }
 
     /// The order the subset rewrite writes the rows it merges in.
@@ -34624,15 +34680,15 @@ impl CayenneTableProvider {
     /// columns, if any, from the spicepod ([`Self::subset_rewrite_breaks_the_table_order`]),
     /// so it orders by those or not at all. A partitioned table orders by its clustering or
     /// sort, so each file it writes is in that order.
-    fn subset_rewrite_order(&self) -> RewriteOrder {
+    fn subset_rewrite_order(&self) -> Result<RewriteOrder> {
         if self.partition_key.is_none() {
-            return if self.context.sort_columns_are_authoritative() {
+            return Ok(if self.context.sort_columns_are_authoritative() {
                 RewriteOrder::Sorted(self.context.sort_columns().to_vec())
             } else {
                 RewriteOrder::Unordered
-            };
+            });
         }
-        RewriteOrder::new(
+        self.rewrite_order(
             self.configured_clustering_indices(),
             self.context.sort_columns().to_vec(),
         )
@@ -34654,7 +34710,8 @@ impl CayenneTableProvider {
     fn passes_stay_within_one_merge(&self) -> bool {
         self.pk_deletion_strategy.is_position_based()
             && !self.subset_rewrite_breaks_the_table_order()
-            && self.rewrite_writes_sorted_runs(&self.subset_rewrite_order())
+            && self.context.sort_columns_are_authoritative()
+            && !self.context.has_cluster_by()
             && self.sorted_file_order(&self.table_schema()).is_some()
     }
 
@@ -35113,9 +35170,9 @@ impl CayenneTableProvider {
                     .await?
                     .map(|table| table.layout),
             };
-            self.in_place_layout_order(layout.as_ref())
+            self.in_place_layout_order(layout.as_ref())?
         } else {
-            self.subset_rewrite_order()
+            self.subset_rewrite_order()?
         };
         let sorted_run_output = self.rewrite_writes_sorted_runs(&order);
         let scan_ordering = match sorted_run_output
@@ -35140,8 +35197,10 @@ impl CayenneTableProvider {
         // writer, which keeps the sorted stream in order across the files it rolls. A
         // partitioned table's merge keeps its order under either shape: its write splits rows
         // by key in one sink, which keeps each key's rows in arrival order.
+        let clustered_by = order.cluster_function();
         let one_writer = append_only
             || sorted_run_output
+            || clustered_by.is_some()
             || (self.partition_key.is_none() && order.is_ordered());
         // One writer encodes about a core's worth of input a second, whatever the pass
         // picked, so a large pick is split into groups of whole files, each merged and
@@ -35349,16 +35408,19 @@ impl CayenneTableProvider {
         let write_results = futures::future::join_all(to_write.iter().map(|plan| {
             let task_ctx = Arc::clone(&task_ctx);
             let new_snapshot_id = new_snapshot_id.as_str();
+            let clustered_by = clustered_by.clone();
             async move {
                 let stream = datafusion_physical_plan::execute_stream(Arc::clone(plan), task_ctx)
                     .map_err(|source| Error::DataFusion { source })?;
-                self.write_to_snapshot(
+                self.write_to_snapshot_range_partitioned(
                     stream,
                     target_file_size,
                     new_snapshot_id,
                     target_partitions,
                     estimated_bytes,
                     write_policy,
+                    None,
+                    clustered_by,
                 )
                 .await
             }
@@ -36907,40 +36969,59 @@ impl CayenneTableProvider {
         let scan_config = state.config().clone().with_target_partitions(
             (state.config().target_partitions() / groups.len().max(1)).max(1),
         );
+        // A live schema change can land between two plans, and a merge reads its
+        // inputs in one schema.
+        let table_schema = self.table_schema();
         let mut to_write = Vec::with_capacity(groups.len());
         let mut deletion_plans = Vec::with_capacity(groups.len());
         for group in groups {
-            let plan = self
-                .create_snapshot_scan_plan_with_config(
-                    state,
-                    scan_snapshot_id,
-                    None,
-                    &[],
-                    None,
-                    &scan_config,
-                    scan_ordering.clone(),
-                    None,
-                    self.table_schema(),
-                    false,
-                    Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
-                    Some(group),
-                    None,
-                    None,
-                    None,
-                    &[],
-                    None,
-                )
+            let mut inputs = MergeInputs::default();
+            let split = self
+                .split_clustered_runs(state, &[(scan_snapshot_id, group)], order, groups.len())
                 .await
                 .map_err(|source| Error::DataFusion { source })?;
-            let with_deletes = self
-                .apply_deletion_filter(plan, &pk_indices, &deletion_snapshot)
-                .map_err(|source| Error::DataFusion { source })?;
-            deletion_plans.push(Arc::clone(&with_deletes));
+            for (runs, rest) in &split {
+                for (files, ordering, plans) in [
+                    (runs, SortedScanOrdering::InFileOrder, &mut inputs.runs),
+                    (rest, scan_ordering.clone(), &mut inputs.rest),
+                ] {
+                    if files.files.is_empty() {
+                        continue;
+                    }
+                    let plan = self
+                        .create_snapshot_scan_plan_with_config(
+                            state,
+                            scan_snapshot_id,
+                            None,
+                            &[],
+                            None,
+                            &scan_config,
+                            ordering,
+                            None,
+                            Arc::clone(&table_schema),
+                            false,
+                            Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+                            Some(files),
+                            None,
+                            None,
+                            None,
+                            &[],
+                            None,
+                        )
+                        .await
+                        .map_err(|source| Error::DataFusion { source })?;
+                    let with_deletes = self
+                        .apply_deletion_filter(plan, &pk_indices, &deletion_snapshot)
+                        .map_err(|source| Error::DataFusion { source })?;
+                    deletion_plans.push(Arc::clone(&with_deletes));
+                    plans.push(with_deletes);
+                }
+            }
             // The merged rows are put in the order the table's files keep (see
             // `Self::subset_rewrite_order`): in the spicepod's sort order each file
             // this pass writes is a sorted run, and a partitioned table's clustering
             // keeps each key's files in its order.
-            to_write.push(self.order_rewrite_plan(with_deletes, order, &state.task_ctx())?);
+            to_write.push(self.order_merge_inputs(inputs, order, &state.task_ctx())?);
         }
         Ok((to_write, deletion_plans, deletion_snapshot.has_deletions()))
     }
@@ -42653,7 +42734,7 @@ impl CayenneTableProvider {
         } else {
             explicit_curve_indices
         };
-        let order = RewriteOrder::new(curve_indices, rewrite_sort_columns.clone());
+        let order = self.rewrite_order(curve_indices, rewrite_sort_columns.clone())?;
         let (order, rewrite_sort_columns) = self
             .layout_kept_by_full_rewrite()
             .await?
@@ -43854,20 +43935,60 @@ impl CayenneTableProvider {
                 let ordering = super::clustering::single_column_ordering(&plan.schema(), *index)?;
                 Ok(util::stream_utils::sort_plan_by(plan, ordering, task_ctx)?)
             }
-            RewriteOrder::Curve(indices) => {
+            RewriteOrder::Curve(function) => {
                 let columns = plan.schema().fields().len();
-                // One set of bounds for every partition, so all keys share one
-                // coordinate scale and order against each other.
                 let (keyed, key) = super::clustering::with_cluster_key(
                     plan,
-                    indices,
-                    self.cluster_column_bounds(indices),
+                    function.indices(),
+                    function.scale(),
                 )?;
                 let sorted =
                     util::stream_utils::sort_plan(keyed, std::slice::from_ref(&key), task_ctx)?;
                 Ok(super::clustering::without_cluster_key(sorted, columns)?)
             }
         }
+    }
+
+    /// `inputs` in `order`, as one output partition when ordered: along a curve,
+    /// the runs are merged as they are, with the rest sorted beside them.
+    ///
+    /// A run is not proven in order here. The write checks every row against
+    /// the same function, so a file that recorded an order it does not hold
+    /// fails the pass, which then commits nothing.
+    fn order_merge_inputs(
+        &self,
+        inputs: MergeInputs,
+        order: &RewriteOrder,
+        task_ctx: &datafusion_execution::TaskContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let RewriteOrder::Curve(function) = order else {
+            return self.order_rewrite_plan(
+                union_of(inputs.plans().cloned().collect())?,
+                order,
+                task_ctx,
+            );
+        };
+        if inputs.runs.is_empty() {
+            return self.order_rewrite_plan(union_of(inputs.rest)?, order, task_ctx);
+        }
+        let with_key = |plans| {
+            super::clustering::with_cluster_key(
+                union_of(plans)?,
+                function.indices(),
+                function.scale(),
+            )
+        };
+        let (runs, key) = with_key(inputs.runs)?;
+        let rest = if inputs.rest.is_empty() {
+            None
+        } else {
+            Some(with_key(inputs.rest)?.0)
+        };
+        let schema = runs.schema();
+        let ordering = super::clustering::single_column_ordering(&schema, schema.index_of(&key)?)?;
+        let columns = schema.fields().len() - 1;
+        let merged = Arc::new(util::merge_runs::MergeRunsExec::new(ordering, runs, rest));
+        Ok(super::clustering::without_cluster_key(merged, columns)?)
     }
 
     /// Resolve the explicitly configured clustering columns to schema indices.
@@ -43880,6 +44001,37 @@ impl CayenneTableProvider {
             .iter()
             .filter_map(|name| schema.index_of(name).ok())
             .collect()
+    }
+
+    /// A clustering over the columns at `curve_indices` when there are any
+    /// ([`Self::clustered_order`]), else a sort by `sort_columns` when there are
+    /// any, else no order.
+    fn rewrite_order(
+        &self,
+        curve_indices: Vec<usize>,
+        sort_columns: Vec<String>,
+    ) -> Result<RewriteOrder> {
+        if !curve_indices.is_empty() {
+            self.clustered_order(curve_indices)
+        } else if !sort_columns.is_empty() {
+            Ok(RewriteOrder::Sorted(sort_columns))
+        } else {
+            Ok(RewriteOrder::Unordered)
+        }
+    }
+
+    /// A clustering over the columns at `indices`: one column sorts on its own
+    /// values, more follow the Hilbert curve, by the function the table's
+    /// statistics give now. A pass builds its order once, so that everything it
+    /// reads and writes is keyed by one function.
+    fn clustered_order(&self, indices: Vec<usize>) -> Result<RewriteOrder> {
+        if let &[index] = indices.as_slice() {
+            return Ok(RewriteOrder::Column(index));
+        }
+        let bounds = self.cluster_column_bounds(&indices);
+        let function =
+            super::clustering::ClusterFunction::try_new(&self.table_schema(), indices, &bounds)?;
+        Ok(RewriteOrder::Curve(Arc::new(function)))
     }
 
     /// Resolve the cold-tier clustering columns to schema indices:
@@ -44056,7 +44208,9 @@ impl CayenneTableProvider {
         let (keyed, key) = super::clustering::with_cluster_key(
             plan,
             clustering_indices,
-            self.cluster_column_bounds(clustering_indices),
+            super::clustering::KeyScale::Ranges(
+                self.cluster_column_bounds(clustering_indices).into(),
+            ),
         )?;
         let keyed = datafusion_physical_plan::execute_stream(keyed, Arc::clone(task_ctx))?;
         let sorted = super::streaming::bounded_sort_stream(
@@ -46185,7 +46339,7 @@ impl CayenneTableProvider {
             target_partitions_hint,
             total_input_bytes,
         );
-        let order = self.protected_rewrite_order();
+        let order = self.protected_rewrite_order()?;
         let write_policy = if keeps_positions_serial {
             super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL
         } else {
@@ -46224,19 +46378,20 @@ impl CayenneTableProvider {
             )
             .await?;
         // Read once the stream is drained: what the deletion filters removed.
-        let merged_plans = read.plans().to_vec();
+        let merged_plans = read.plans();
         let (stream, range_bounds) = match read {
             // A partitioned write cuts no range bounds for its encoders.
-            RewriteRead::KeyGroups(plans) => (
-                self.ordered_key_groups_stream(plans, &order, &state.task_ctx())?,
+            RewriteRead::KeyGroups(groups) => (
+                self.ordered_key_groups_stream(groups, &order, &state.task_ctx())?,
                 None,
             ),
-            RewriteRead::Union(plans) => {
-                // Captured before `UnionExec` consumes `plans`: the inputs' own
+            RewriteRead::Union(inputs) => {
+                // Captured before `UnionExec` consumes the plans: the inputs' own
                 // statistics are a histogram of the key, where the union's merged
                 // statistic is only its outer range. Cutting at equal row mass
                 // instead of equal width is what keeps every encoder fed when the
                 // key is skewed.
+                let plans: Vec<_> = inputs.plans().cloned().collect();
                 let input_statistics = merge_input_statistics(&plans);
                 let merged_plan = union_of(plans)?;
                 // Range-partition the merge on its shard key when the inputs can say
@@ -46247,7 +46402,7 @@ impl CayenneTableProvider {
                 // output file and leave a predicate on the key nothing to prune.
                 let range_bounds =
                     self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
-                let ordered = self.order_rewrite_plan(merged_plan, &order, &state.task_ctx())?;
+                let ordered = self.order_merge_inputs(inputs, &order, &state.task_ctx())?;
                 (
                     datafusion_physical_plan::execute_stream(ordered, state.task_ctx())?,
                     range_bounds,
@@ -46321,6 +46476,7 @@ impl CayenneTableProvider {
                     run_sort_bytes: None,
                     bounds_estimated: false,
                 }),
+                order.cluster_function(),
             )
             .await;
 
@@ -47598,7 +47754,7 @@ impl CayenneTableProvider {
             max_shards: super::write_budget::bake_encode_shard_cap(),
             ..super::delta_encoding::WritePolicy::MAINTENANCE
         };
-        let order = self.protected_rewrite_order();
+        let order = self.protected_rewrite_order()?;
         let bake_policy = if self.rewrite_writes_sorted_runs(&order) {
             bake_policy.with_sorted_input()
         } else {
@@ -47658,23 +47814,22 @@ impl CayenneTableProvider {
             )
             .await?;
         // Kept to read their deletion filters' counts once the stream is drained.
-        let bake_plans = read.plans().to_vec();
+        let bake_plans = read.plans();
         let key_groups = matches!(read, RewriteRead::KeyGroups(_));
         let bake_position_deletes = self.holds_position_deletes();
         let stream = match read {
-            RewriteRead::KeyGroups(plans) => {
-                self.ordered_key_groups_stream(plans, &order, &state.task_ctx())?
+            RewriteRead::KeyGroups(groups) => {
+                self.ordered_key_groups_stream(groups, &order, &state.task_ctx())?
             }
             // Every file is kept: the bake writes nothing and links them all.
-            RewriteRead::Union(plans) if plans.is_empty() => {
+            RewriteRead::Union(inputs) if inputs.plans().next().is_none() => {
                 datafusion_physical_plan::execute_stream(
                     Arc::new(EmptyExec::new(self.table_schema())),
                     state.task_ctx(),
                 )?
             }
-            RewriteRead::Union(plans) => {
-                let ordered =
-                    self.order_rewrite_plan(union_of(plans)?, &order, &state.task_ctx())?;
+            RewriteRead::Union(inputs) => {
+                let ordered = self.order_merge_inputs(inputs, &order, &state.task_ctx())?;
                 datafusion_physical_plan::execute_stream(ordered, state.task_ctx())?
             }
         };
@@ -47719,6 +47874,7 @@ impl CayenneTableProvider {
                 estimated_bytes,
                 bake_policy,
                 range_plan.as_ref().map(OverwriteRangePlan::partitioning),
+                order.cluster_function(),
             )
             .await;
         let (total_rows, _writer_ops, _stats_acc) = match write_result {
@@ -61108,6 +61264,7 @@ impl CayenneTableProvider {
                         estimated_bytes,
                         super::delta_encoding::WritePolicy::DELTA,
                         range_plan.as_ref().map(OverwriteRangePlan::partitioning),
+                        None,
                     )
                     .await?;
                 (files, stats)
@@ -66254,28 +66411,18 @@ impl CayenneTableProvider {
             None
         };
         let Some(groups) = groups else {
-            let files = inputs.iter().map(|input| input.files.files.len()).sum();
-            let ordering = self.rewrite_input_ordering(state, order, files);
-            let mut plans = Vec::with_capacity(inputs.len());
-            for input in inputs {
-                plans.push(
-                    self.rewrite_input_plan(
-                        state,
-                        input,
-                        input.files,
-                        scan,
-                        ordering.clone(),
-                        pk_indices,
-                        deletion_snapshot,
-                    )
+            let inputs: Vec<_> = inputs
+                .iter()
+                .map(|input| (input, input.files.clone()))
+                .collect();
+            return Ok(RewriteRead::Union(
+                self.plan_merge_inputs(state, &inputs, scan, pk_indices, deletion_snapshot, order)
                     .await?,
-                );
-            }
-            return Ok(RewriteRead::Union(plans));
+            ));
         };
         let mut group_plans = Vec::with_capacity(groups.len());
         for group in &groups {
-            let group_files: Vec<(&RewriteInput<'_>, Vec<PartitionedFile>)> = inputs
+            let group_files: Vec<(&RewriteInput<'_>, CapturedSnapshotFiles)> = inputs
                 .iter()
                 .map(|input| {
                     let files = input
@@ -66285,30 +66432,166 @@ impl CayenneTableProvider {
                         .filter(|file| group.contains(&file_partition_tags(file)))
                         .cloned()
                         .collect::<Vec<_>>();
-                    (input, files)
+                    (input, input.files.narrowed_to(files))
                 })
-                .filter(|(_, files)| !files.is_empty())
+                .filter(|(_, files)| !files.files.is_empty())
                 .collect();
-            let files = group_files.iter().map(|(_, files)| files.len()).sum();
-            let ordering = self.rewrite_input_ordering(state, order, files);
-            let mut plans = Vec::with_capacity(group_files.len());
-            for (input, files) in group_files {
+            group_plans.push(
+                self.plan_merge_inputs(
+                    state,
+                    &group_files,
+                    scan,
+                    pk_indices,
+                    deletion_snapshot,
+                    order,
+                )
+                .await?,
+            );
+        }
+        Ok(RewriteRead::KeyGroups(group_plans))
+    }
+
+    /// The plans of one merge in `order` over the files given with each of
+    /// `inputs`. Where the order is a curve, the files that record its function
+    /// are read apart from the others, as runs.
+    async fn plan_merge_inputs(
+        &self,
+        state: &dyn Session,
+        inputs: &[(&RewriteInput<'_>, CapturedSnapshotFiles)],
+        scan: RewriteScan,
+        pk_indices: &[usize],
+        deletion_snapshot: &PkDeletionSnapshot,
+        order: &RewriteOrder,
+    ) -> datafusion_common::Result<MergeInputs> {
+        let mut planned = MergeInputs::default();
+        let captures: Vec<_> = inputs
+            .iter()
+            .map(|(input, files)| (input.snapshot_id, files))
+            .collect();
+        let split = self
+            .split_clustered_runs(state, &captures, order, 1)
+            .await?;
+        let files = split.iter().map(|(_, rest)| rest.files.len()).sum();
+        let ordering = self.rewrite_input_ordering(state, order, files);
+        for ((input, _), (runs, rest)) in inputs.iter().zip(&split) {
+            for (files, ordering, plans) in [
+                (runs, SortedScanOrdering::InFileOrder, &mut planned.runs),
+                (rest, ordering.clone(), &mut planned.rest),
+            ] {
+                if files.files.is_empty() {
+                    continue;
+                }
                 plans.push(
                     self.rewrite_input_plan(
                         state,
                         input,
-                        &input.files.narrowed_to(files),
+                        files,
                         scan,
-                        ordering.clone(),
+                        ordering,
                         pk_indices,
                         deletion_snapshot,
                     )
                     .await?,
                 );
             }
-            group_plans.push(union_of(plans)?);
         }
-        Ok(RewriteRead::KeyGroups(group_plans))
+        // Snapshots without a file still need a plan that gives no rows.
+        if planned.runs.is_empty()
+            && planned.rest.is_empty()
+            && let Some((input, files)) = inputs.first()
+        {
+            planned.rest.push(
+                self.rewrite_input_plan(
+                    state,
+                    input,
+                    files,
+                    scan,
+                    SortedScanOrdering::None,
+                    pk_indices,
+                    deletion_snapshot,
+                )
+                .await?,
+            );
+        }
+        Ok(planned)
+    }
+
+    /// Each of `captures`, files of a snapshot, as the files one merge in
+    /// `order` reads as runs, since they record the order's clustering
+    /// function, and the rest, which it sorts. With any order but a curve,
+    /// every file is among the rest.
+    ///
+    /// A merge reads every run at once and cannot spill, so it takes no more
+    /// than [`super::sorted_runs::MAX_REWRITE_SORTED_RUNS`], nor than the
+    /// pool's free memory gives each of `side_by_side` such merges
+    /// ([`util::stream_utils::max_merge_runs`]). Past that, the smallest files
+    /// are sorted with the rest, as they cost the least to sort.
+    async fn split_clustered_runs(
+        &self,
+        state: &dyn Session,
+        captures: &[(&str, &CapturedSnapshotFiles)],
+        order: &RewriteOrder,
+        side_by_side: usize,
+    ) -> datafusion_common::Result<Vec<(CapturedSnapshotFiles, CapturedSnapshotFiles)>> {
+        let RewriteOrder::Curve(function) = order else {
+            return Ok(captures
+                .iter()
+                .map(|(_, files)| (files.narrowed_to(Vec::new()), (*files).clone()))
+                .collect());
+        };
+        let mut recorded = Vec::with_capacity(captures.len());
+        for (snapshot_id, files) in captures {
+            let table_url = Self::snapshot_listing_url(
+                self.data_root(),
+                &self.table_metadata.table_id,
+                snapshot_id,
+            )?;
+            let store = state.runtime_env().object_store(&table_url)?;
+            let metas = files
+                .files
+                .iter()
+                .map(|file| file.object_meta.clone())
+                .collect();
+            recorded.push(
+                self.snapshot_format
+                    .files_recording(state, &store, metas, function.as_ref())
+                    .await?,
+            );
+        }
+        let most_runs = super::sorted_runs::MAX_REWRITE_SORTED_RUNS.min(
+            util::stream_utils::max_merge_runs(state.runtime_env().memory_pool.as_ref())
+                / side_by_side.max(1),
+        );
+        let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+        for (input, (recorded, (_, files))) in recorded.iter().zip(captures).enumerate() {
+            for (index, file) in files.files.iter().enumerate() {
+                if recorded[index] {
+                    runs.push((file.object_meta.size, input, index));
+                }
+            }
+        }
+        runs.sort_unstable_by(|a, b| b.cmp(a));
+        for &(_, input, index) in runs.iter().skip(most_runs) {
+            recorded[input][index] = false;
+        }
+        Ok(recorded
+            .iter()
+            .zip(captures)
+            .map(|(recorded, (_, files))| {
+                let pick = |wanted: bool| {
+                    files.narrowed_to(
+                        files
+                            .files
+                            .iter()
+                            .zip(recorded)
+                            .filter(|(_, recorded)| **recorded == wanted)
+                            .map(|(file, _)| file.clone())
+                            .collect(),
+                    )
+                };
+                (pick(true), pick(false))
+            })
+            .collect())
     }
 
     /// The order a rewrite in `order` reads the `files` files of its inputs in:
@@ -66383,31 +66666,31 @@ impl CayenneTableProvider {
     /// one file in the order of the plan [`Self::order_rewrite_plan`] builds.
     /// Clustered on one column, the file is a sorted run, which the next of these
     /// passes merges; along a curve, it records no order.
-    fn protected_rewrite_order(&self) -> RewriteOrder {
+    fn protected_rewrite_order(&self) -> Result<RewriteOrder> {
         if self.partition_key.is_none() {
-            return RewriteOrder::Unordered;
+            return Ok(RewriteOrder::Unordered);
         }
         let sort_columns = if self.context.sorts_by_cluster_column() {
             self.context.sort_columns().to_vec()
         } else {
             Vec::new()
         };
-        RewriteOrder::new(self.configured_clustering_indices(), sort_columns)
+        self.rewrite_order(self.configured_clustering_indices(), sort_columns)
     }
 
-    /// The rows of `plans`, one group of partition keys each, read one after
+    /// The rows of `groups`, one group of partition keys each, read one after
     /// another (see [`Self::plan_rewrite_read`]), each group in `order`. Each
     /// group is ordered on its own, so a spilling sort holds at most one
     /// group's rows.
     fn ordered_key_groups_stream(
         &self,
-        plans: Vec<Arc<dyn ExecutionPlan>>,
+        groups: Vec<MergeInputs>,
         order: &RewriteOrder,
         task_ctx: &Arc<datafusion_execution::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let ordered = plans
+        let ordered = groups
             .into_iter()
-            .map(|plan| self.order_rewrite_plan(plan, order, task_ctx))
+            .map(|inputs| self.order_merge_inputs(inputs, order, task_ctx))
             .collect::<Result<Vec<_>>>()?;
         Ok(sequential_stream(ordered, Arc::clone(task_ctx)))
     }
@@ -66556,9 +66839,11 @@ impl CayenneTableProvider {
         // built from the SAME `parse_sort_entry` the writer used, so the advertised
         // direction/nulls placement is byte-identical to the physical order. If any
         // sort column is absent from the scan schema, advertise NOTHING.
-        if !matches!(sorted_ordering, SortedScanOrdering::None)
-            && let Some(file_sort_order) =
-                Self::sort_columns_to_file_sort_order(self.context.sort_columns(), &scan_schema)
+        if !matches!(
+            sorted_ordering,
+            SortedScanOrdering::None | SortedScanOrdering::InFileOrder
+        ) && let Some(file_sort_order) =
+            Self::sort_columns_to_file_sort_order(self.context.sort_columns(), &scan_schema)
         {
             options.listing.file_sort_order = file_sort_order;
         }
@@ -66770,6 +67055,14 @@ impl CayenneTableProvider {
                 }
             }
         }
+        let in_file_order = matches!(sorted_ordering, SortedScanOrdering::InFileOrder);
+        if in_file_order {
+            partitioned_file_lists = partitioned_file_lists
+                .iter()
+                .flat_map(FileGroup::iter)
+                .map(|file| FileGroup::new(vec![file.clone()]))
+                .collect();
+        }
         // Never advertise an ordering the grouping above did not prove sound.
         let output_ordering = if ordering_is_sound {
             output_ordering
@@ -66814,6 +67107,7 @@ impl CayenneTableProvider {
             .map(|file| file.object_meta.size)
             .sum();
         let disable_repartition = disable_repartition
+            || in_file_order
             || lookup_plan_provider.is_some()
             || (small_group_repartition_opt_out_bytes > 0
                 && group_bytes < small_group_repartition_opt_out_bytes);
@@ -66824,9 +67118,18 @@ impl CayenneTableProvider {
         // the physical optimizer honors; the partition count used at listing only
         // decides how whole files are grouped.
         if disable_repartition {
-            let replacement: Option<Arc<dyn FileSource>> = file_source
-                .downcast_ref::<VortexSource>()
-                .map(|vs| Arc::new(vs.clone().with_repartitioning(false)) as Arc<dyn FileSource>);
+            let replacement: Option<Arc<dyn FileSource>> =
+                file_source.downcast_ref::<VortexSource>().map(|vs| {
+                    let source = vs.clone().with_repartitioning(false);
+                    // A merge reads its runs side by side already, so each
+                    // decodes one split at a time.
+                    let source = if in_file_order {
+                        source.with_scan_concurrency(vortex_datafusion::ScanConcurrency::Off)
+                    } else {
+                        source
+                    };
+                    Arc::new(source) as Arc<dyn FileSource>
+                });
             if let Some(replacement) = replacement {
                 file_source = replacement;
             }
@@ -66905,7 +67208,7 @@ impl CayenneTableProvider {
         // Files grouped by partition value are read one group per partition, so the
         // scan declares range partitioning on the partition columns and the optimizer
         // can skip repartitioning for aggregates and joins on them.
-        let output_partitioning = if grouped_by_partition {
+        let output_partitioning = if grouped_by_partition && !in_file_order {
             let partition_fields: Fields = options
                 .listing
                 .table_partition_cols
@@ -66942,6 +67245,7 @@ impl CayenneTableProvider {
                     .with_projection_indices(projection_indices)?
                     .with_limit(scan_pushdown_limit)
                     .with_output_ordering(output_ordering)
+                    .with_preserve_order(in_file_order)
                     .with_output_partitioning(output_partitioning)
                     .with_expr_adapter(expr_adapter)
                     .build(),
@@ -104076,7 +104380,7 @@ mod tests {
             let sorted = provider
                 .order_rewrite_plan(
                     util::stream_utils::stream_plan(input),
-                    &RewriteOrder::Curve(vec![0, 1]),
+                    &provider.clustered_order(vec![0, 1]).expect("order"),
                     &task_ctx,
                 )
                 .expect("cluster sort");
@@ -104164,7 +104468,11 @@ mod tests {
 
         let task_ctx = ctx.task_ctx();
         let ordered = provider
-            .order_rewrite_plan(input, &RewriteOrder::Curve(vec![0, 1]), &task_ctx)
+            .order_rewrite_plan(
+                input,
+                &provider.clustered_order(vec![0, 1]).expect("order"),
+                &task_ctx,
+            )
             .expect("plan builds");
         assert_eq!(
             ordered.schema(),
@@ -104177,15 +104485,17 @@ mod tests {
             .await
             .expect("sort succeeds");
 
-        let bounds = provider.cluster_column_bounds(&[0, 1]);
+        let RewriteOrder::Curve(function) = provider.clustered_order(vec![0, 1]).expect("order")
+        else {
+            panic!("two columns follow a curve");
+        };
         let mut previous: Option<Vec<u8>> = None;
         let mut seen: Vec<i64> = Vec::with_capacity(rows);
         for batch in &out {
-            let keys: BinaryArray = super::super::clustering::cluster_keys(
-                &[Arc::clone(batch.column(0)), Arc::clone(batch.column(1))],
-                &bounds,
-            )
-            .expect("keys compute");
+            let keys: BinaryArray = function
+                .scale()
+                .keys(&[Arc::clone(batch.column(0)), Arc::clone(batch.column(1))])
+                .expect("keys compute");
             for key in keys.iter().flatten() {
                 if let Some(p) = &previous {
                     assert!(p.as_slice() <= key, "curve order broken across the merge");
