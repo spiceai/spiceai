@@ -2413,6 +2413,9 @@ struct FollowedRows {
     sequence: i64,
     inline_entries: Option<InlineEntryDigests>,
     extended_view: Option<InlinedCache>,
+    /// The position of the ingest log these rows hold every write through;
+    /// `None` for a table that keeps no such log.
+    held_through: Option<u64>,
 }
 
 /// Block size for the in-memory sequence allocator (lever B2). Each metastore
@@ -52364,7 +52367,13 @@ impl CayenneTableProvider {
             let _structural_guard = self.structural_version.begin_mutation();
             self.mark_maintained_aggregates_stale();
             self.install_catalog_reload(catalog)?;
+            let held_through = rows.held_through;
             self.install_followed_rows(rows);
+            // Another table of the dataset can have committed writes of the
+            // ingest log that this one did not publish itself.
+            if let Some(position) = held_through {
+                self.publish_held_rows_under_held_fence(position);
+            }
         }
         if let (Some(index), Some(runs)) = (&self.lookup_index, runs) {
             let index = Arc::clone(index);
@@ -52712,12 +52721,25 @@ impl CayenneTableProvider {
                 .map(|_| view),
             None => None,
         };
+        let held_through = if self.held_rows().is_some() {
+            // Boxed: inline, it nests the callers' futures past the compiler's
+            // recursion limit.
+            let position = Box::pin(self.staged_checkpoints())
+                .await?
+                .into_iter()
+                .find(|(name, _)| name == super::held_rows::INGEST_LOG_CHECKPOINT)
+                .map_or(0, |(_, position)| position);
+            Some(position)
+        } else {
+            None
+        };
         Ok(FollowedRows {
             persisted,
             inlined,
             sequence,
             inline_entries,
             extended_view,
+            held_through,
         })
     }
 
@@ -52740,6 +52762,7 @@ impl CayenneTableProvider {
             sequence,
             inline_entries,
             extended_view,
+            held_through: _,
         } = rows;
         // Only a record read and found not exact settles a distrusted count;
         // one that could not be read says nothing about it.
