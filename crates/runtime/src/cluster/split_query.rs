@@ -60,7 +60,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use tokio::runtime::Handle;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use twox_hash::XxHash3_64;
 use url::Url;
@@ -403,12 +403,16 @@ fn distributed(config: SessionConfig) -> Result<SessionConfig> {
 }
 
 /// The service that runs this server's part of other servers' queries, in the
-/// session its own queries have.
+/// session its own queries have. It runs as many parts at once as the server runs
+/// queries, and counts them apart: a query waits for its parts, so a part must
+/// not wait for a query to end.
 fn worker(rt: &Arc<Runtime>, build: HeaderValue) -> Worker {
     let runtime = Arc::downgrade(rt);
+    let at_once = rt.df.query_admission_limit();
+    let places = Arc::new(Semaphore::new(at_once.unwrap_or(Semaphore::MAX_PERMITS)));
     Worker::from_session_builder(move |query: WorkerQueryContext| {
-        let state =
-            from_same_build(&query.headers, &build).and_then(|()| part_session(&runtime, query));
+        let state = from_same_build(&query.headers, &build)
+            .and_then(|()| part_session(&runtime, &places, query));
         async move { state }
     })
     .with_runtime_env(rt.df.ctx.runtime_env())
@@ -424,7 +428,11 @@ fn from_same_build(headers: &HeaderMap, build: &HeaderValue) -> Result<()> {
     )
 }
 
-fn part_session(runtime: &Weak<Runtime>, query: WorkerQueryContext) -> Result<SessionState> {
+fn part_session(
+    runtime: &Weak<Runtime>,
+    places: &Arc<Semaphore>,
+    query: WorkerQueryContext,
+) -> Result<SessionState> {
     let Some(runtime) = runtime.upgrade() else {
         return exec_err!("This instance is shutting down. Retry the query.");
     };
@@ -435,6 +443,8 @@ fn part_session(runtime: &Weak<Runtime>, query: WorkerQueryContext) -> Result<Se
     options.execution = state.config_options().execution.clone();
     options.optimizer = state.config_options().optimizer.clone();
     let cpu_runtime = runtime.df.cpu_runtime().cloned();
+    let cpu_runtime = cpu_runtime.unwrap_or_else(Handle::current);
+    let places = Arc::clone(places);
     let engine = runtime.df.accelerator_engine.clone();
     let config = config
         .with_distributed_user_codec_arc(SpicePhysicalCodec::without_ballista(Arc::clone(&runtime)))
@@ -443,13 +453,11 @@ fn part_session(runtime: &Weak<Runtime>, query: WorkerQueryContext) -> Result<Se
                 Some(engine) => engine.run_part(event.plan)?,
                 None => event.plan,
             };
-            Ok(WorkerPlanRewriteEventResponse::new(match &cpu_runtime {
-                Some(cpu_runtime) => Arc::new(OnCpuRuntimeExec {
-                    input: part,
-                    cpu_runtime: cpu_runtime.clone(),
-                }),
-                None => part,
-            }))
+            Ok(WorkerPlanRewriteEventResponse::new(Arc::new(PartExec {
+                input: part,
+                cpu_runtime: cpu_runtime.clone(),
+                places: Arc::clone(&places),
+            })))
         });
     Ok(builder
         .with_config(config)
@@ -718,23 +726,25 @@ fn split_or_alone(
     Box::pin(RecordBatchStreamAdapter::new(schema, rows))
 }
 
-/// Runs `input` on the runtime of this server's own queries: its rows are read
-/// by the task that serves the connection, which must not scan or aggregate.
+/// Runs `input`, a part of a query, once it has one of `places`, and on the
+/// runtime of this server's own queries: its rows are read by the task that serves
+/// the connection, which must not scan or aggregate.
 #[derive(Debug)]
-struct OnCpuRuntimeExec {
+struct PartExec {
     input: Arc<dyn ExecutionPlan>,
     cpu_runtime: Handle,
+    places: Arc<Semaphore>,
 }
 
-impl DisplayAs for OnCpuRuntimeExec {
+impl DisplayAs for PartExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "OnCpuRuntimeExec")
+        write!(f, "PartExec")
     }
 }
 
-impl ExecutionPlan for OnCpuRuntimeExec {
+impl ExecutionPlan for PartExec {
     fn name(&self) -> &'static str {
-        "OnCpuRuntimeExec"
+        "PartExec"
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -766,11 +776,12 @@ impl ExecutionPlan for OnCpuRuntimeExec {
         _options: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (Some(input), true) = (children.pop(), children.is_empty()) else {
-            return internal_err!("OnCpuRuntimeExec takes one child");
+            return internal_err!("PartExec takes one child");
         };
         Ok(Arc::new(Self {
             input,
             cpu_runtime: self.cpu_runtime.clone(),
+            places: Arc::clone(&self.places),
         }))
     }
 
@@ -792,8 +803,11 @@ impl ExecutionPlan for OnCpuRuntimeExec {
         let mut stream = RecordBatchReceiverStreamBuilder::new(self.schema(), 2);
         let rows = stream.tx();
         let input = Arc::clone(&self.input);
+        let places = Arc::clone(&self.places);
         stream.spawn_on(
             async move {
+                // Only a closed semaphore gives none, and this one never closes.
+                let _place = places.acquire_owned().await.ok();
                 let mut input = input.execute(partition, context)?;
                 while let Some(batch) = input.next().await {
                     let failed = batch.is_err();
@@ -818,6 +832,7 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::limit::LocalLimitExec;
+    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 
     fn rows(answers: Vec<Result<i64>>) -> SendableRecordBatchStream {
         let batches: Vec<_> = answers
@@ -908,6 +923,24 @@ mod tests {
             assert_eq!(answers.collect::<Vec<_>>().await[0].is_ok(), at_fault);
             assert_eq!(failed.contains(&server("other")), at_fault);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_part_waits_for_a_place_and_gives_it_back() {
+        let places = Arc::new(Semaphore::new(1));
+        let part = PartExec {
+            input: Arc::new(PlaceholderRowExec::new(batch(0).schema())),
+            cpu_runtime: Handle::current(),
+            places: Arc::clone(&places),
+        };
+        let other_part = Arc::clone(&places).acquire_owned().await.expect("a place");
+        let mut rows = part.execute(0, Arc::default()).expect("the part runs");
+        let minute = Duration::from_mins(1);
+        assert!(tokio::time::timeout(minute, rows.next()).await.is_err());
+        drop(other_part);
+        assert!(matches!(rows.next().await, Some(Ok(rows)) if rows.num_rows() == 1));
+        assert!(rows.next().await.is_none());
+        assert_eq!(places.available_permits(), 1);
     }
 
     #[tokio::test]
