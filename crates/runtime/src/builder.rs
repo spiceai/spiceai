@@ -433,6 +433,7 @@ impl RuntimeBuilder {
         }
 
         let memory_limit = parse_memory_limit(query.memory_limit.clone());
+        let spill_limit = parse_spill_limit(query.spill_limit.as_deref());
         let target_partitions = query.target_partitions;
         let max_concurrent_queries = query.max_concurrent_queries;
 
@@ -748,6 +749,7 @@ impl RuntimeBuilder {
         .cte_materialization(query.cte_materialization)
         .temp_directory(query.temp_directory)
         .spill_compression(query.spill_compression)
+        .spill_limit(spill_limit)
         .with_task_history(task_history)
         .with_query_error_logging(query.log_errors)
         .with_output_preview(output_preview)
@@ -1050,6 +1052,20 @@ fn rate_control_refresh_interval(
             None
         }
     }
+}
+
+fn parse_spill_limit(spill_limit: Option<&str>) -> Option<u64> {
+    let spill_limit = spill_limit?;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bytes = byte_unit::Byte::from_str(spill_limit)
+        .ok()
+        .map(|v| v.get_adjusted_unit(byte_unit::Unit::B).get_value() as u64);
+    if bytes.is_none() {
+        tracing::warn!(
+            "An invalid runtime.query.spill_limit was specified: {spill_limit}. Specify a size such as 500GiB. Using the default spill limit."
+        );
+    }
+    bytes
 }
 
 fn parse_memory_limit(memory_limit: Option<String>) -> Option<u64> {
@@ -2277,6 +2293,18 @@ mod test {
             derived.is_multiple_of(MIB),
             "the budget is a whole number of MiB"
         );
+    }
+
+    #[test]
+    fn test_parse_spill_limit() {
+        assert_eq!(
+            parse_spill_limit(Some("500GiB")),
+            Some(500 * 1024_u64.pow(3))
+        );
+        assert_eq!(parse_spill_limit(Some("2TB")), Some(2_000_000_000_000));
+        assert_eq!(parse_spill_limit(Some("0")), Some(0));
+        assert_eq!(parse_spill_limit(Some("invalid")), None);
+        assert_eq!(parse_spill_limit(None), None);
     }
 
     #[test]

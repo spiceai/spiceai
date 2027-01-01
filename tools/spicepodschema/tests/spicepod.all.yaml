@@ -33,6 +33,7 @@ runtime:
     memory_limit: 4GiB
     temp_directory: /tmp/spice-query
     spill_compression: zstd # zstd, lz4_frame, uncompressed
+    spill_limit: 500GiB
 
   # Caching configuration (new style)
   caching:
