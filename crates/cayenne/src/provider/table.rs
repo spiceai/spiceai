@@ -15495,6 +15495,27 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
     ) -> Result<Vec<StagedFullTextRun>> {
+        let parallelism = cpu_budget::cpu_budget()
+            .cayenne_write_concurrency_ceiling()
+            .min(config.search_config().run_max_parallel.get());
+        self.stage_observed_full_text_runs_with_parallelism(
+            config,
+            write_key,
+            snapshot_id,
+            files,
+            parallelism,
+        )
+        .await
+    }
+
+    async fn stage_observed_full_text_runs_with_parallelism(
+        &self,
+        config: &Arc<crate::full_text_index::FullTextWrite>,
+        write_key: &str,
+        snapshot_id: &str,
+        files: &[(String, u64)],
+        parallelism: usize,
+    ) -> Result<Vec<StagedFullTextRun>> {
         let table = self.table_name();
         let inputs = files
             .iter()
@@ -15614,9 +15635,6 @@ impl CayenneTableProvider {
                     Ok::<_, Error>(StagedFullTextRun { record, files })
                 }
             };
-        let parallelism = cpu_budget::cpu_budget()
-            .cayenne_write_concurrency_ceiling()
-            .min(search_config.run_max_parallel.get());
         let grouped = admit_full_text_groups(
             groups,
             &self.context.runtime_env().memory_pool,

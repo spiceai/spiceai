@@ -491,10 +491,6 @@ async fn full_text_publication_waits_for_prior_run_upload() {
         run_target_rows: NonZeroUsize::new(64).expect("each file forms one run"),
         ..NativeTextSearchConfig::default()
     };
-    assert!(
-        cpu_budget::cpu_budget().cayenne_write_concurrency_ceiling() >= 2,
-        "the regression requires concurrent run encoding"
-    );
     let config = FullTextWrite::new(
         "pad".to_string(),
         "test-whole-text".to_string(),
@@ -537,7 +533,17 @@ async fn full_text_publication_waits_for_prior_run_upload() {
         std::time::Duration::from_secs(30),
         table
             .provider
-            .stage_covering_full_text_runs(write_key, snapshot_id, &files),
+            .stage_observed_full_text_runs_with_parallelism(
+                table
+                    .provider
+                    .full_text_write
+                    .as_ref()
+                    .expect("the provider indexes pad"),
+                write_key,
+                snapshot_id,
+                &files,
+                2,
+            ),
     )
     .await
     .expect("the full-text publication finishes")
