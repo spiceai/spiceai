@@ -32,13 +32,22 @@ request = Request(
     headers={"Content-Type": "application/json"},
     method="POST",
 )
+
+
+def http_outcome(response, status):
+    try:
+        return f"http:{status}:{response.read().decode()}"
+    except (TimeoutError, socket.timeout):
+        return f"http:{status}:body-timeout"
+
+
 try:
     with urlopen(request, timeout=1) as response:
-        outcome = f"http:{response.status}:{response.read().decode()}"
+        outcome = http_outcome(response, response.status)
 except (TimeoutError, socket.timeout):
     outcome = "timeout"
 except HTTPError as error:
-    outcome = f"http:{error.code}:{error.read().decode()}"
+    outcome = http_outcome(error, error.code)
 except URLError as error:
     outcome = f"transport:{error.reason}"
 except Exception as error:
