@@ -876,18 +876,16 @@ mod tests {
         .expect("batch");
         let path = dir.path().join("dictionary.vortex");
         let size = write_vortex(&path, &batch).await;
-        let footer_stores = {
+        let file = {
             use vortex::file::OpenOptionsSessionExt;
             let bytes = tokio::fs::read(&path).await.expect("read");
             vortex_session::VortexSession::default()
                 .open_options()
                 .open_buffer(vortex::buffer::ByteBuffer::from(bytes))
                 .expect("open")
-                .footer()
-                .clone()
         };
         assert!(
-            super::super::stores_dictionary(&footer_stores, &answer),
+            super::super::stores_dictionary(file.footer(), &answer),
             "precondition: the writer stores the paths as a dictionary layout"
         );
 
@@ -998,18 +996,16 @@ mod tests {
         .expect("batch");
         let path = dir.path().join("dictionary.vortex");
         let size = write_vortex(&path, &batch).await;
-        let footer = {
+        let file = {
             use vortex::file::OpenOptionsSessionExt;
             let bytes = tokio::fs::read(&path).await.expect("read");
             vortex_session::VortexSession::default()
                 .open_options()
                 .open_buffer(vortex::buffer::ByteBuffer::from(bytes))
                 .expect("open")
-                .footer()
-                .clone()
         };
         assert!(
-            super::super::stores_dictionary(&footer, "service"),
+            super::super::stores_dictionary(file.footer(), "service"),
             "precondition: the writer stores the services as a dictionary layout"
         );
 

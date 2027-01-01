@@ -62,7 +62,7 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use roaring::RoaringBitmap;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex_datafusion::VortexFormat;
 
 use super::CayenneTableProvider;
@@ -1862,10 +1862,8 @@ async fn read_file_rows(
     let mut batches = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(external)? {
         let mut execution = session.create_execution_ctx();
-        let arrow_session = execution.session().clone();
-        let array = arrow_session
-            .arrow()
-            .execute_arrow(chunk, Some(&target), &mut execution)
+        let array = chunk
+            .execute_arrow(Some(&target), &mut execution)
             .map_err(external)?;
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }
@@ -1905,10 +1903,8 @@ async fn read_file(
     let mut batches = Vec::new();
     while let Some(chunk) = stream.try_next().await.map_err(external)? {
         let mut execution = session.create_execution_ctx();
-        let arrow_session = execution.session().clone();
-        let array = arrow_session
-            .arrow()
-            .execute_arrow(chunk, Some(&target), &mut execution)
+        let array = chunk
+            .execute_arrow(Some(&target), &mut execution)
             .map_err(external)?;
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }

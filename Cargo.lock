@@ -349,11 +349,10 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "alp"
-version = "0.0.4"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b23203d5e87df8d8393c8021b53f9193b697ba13fc4ef653911dc1235e87bfd7"
+checksum = "2916af7a226350979de64665dc17a8b3f04568c00a1eb5485278aa1bcaa62591"
 dependencies = [
- "fastlanes 0.6.1",
  "itertools 0.15.0",
  "num-traits",
 ]
@@ -768,7 +767,7 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "arrow-select",
- "flatbuffers 26.12.11",
+ "flatbuffers",
  "lz4_flex 0.14.0",
  "zstd 0.14.3",
 ]
@@ -891,7 +890,7 @@ dependencies = [
  "base64 0.22.1",
  "criterion 0.7.0",
  "datafusion-common",
- "flatbuffers 26.12.11",
+ "flatbuffers",
  "insta",
  "serde_json",
  "snafu",
@@ -2860,6 +2859,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "binned"
+version = "0.1.0-unstable.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2c5aa9767b9451312860fe2461274572c42020f942aa0791826558926c54c7f"
+
+[[package]]
 name = "bit-set"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3755,7 +3760,7 @@ dependencies = [
  "datafusion-pruning",
  "datafusion-table-providers",
  "duckdb-oracle",
- "flatbuffers 25.12.19",
+ "flatbuffers",
  "futures",
  "globset",
  "hash-index",
@@ -4090,7 +4095,7 @@ name = "chrono-tz"
 version = "0.10.4"
 dependencies = [
  "chrono",
- "jiff",
+ "jiff 0.2.28",
  "parse-zoneinfo 0.4.1",
  "phf 0.13.1",
  "phf_codegen 0.13.1",
@@ -6194,18 +6199,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "custom-labels"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4121f4f539659ad975da5bc6702b7d7d6de59ff1bbaec328dfe7dd5058052ef2"
-dependencies = [
- "bindgen 0.72.1",
- "cc",
- "libc",
- "pin-project-lite",
 ]
 
 [[package]]
@@ -8648,7 +8641,7 @@ dependencies = [
  "anstream",
  "anstyle",
  "env_filter",
- "jiff",
+ "jiff 0.2.28",
  "log",
 ]
 
@@ -8828,39 +8821,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "ext-trait"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d772df1c1a777963712fb68e014235e80863d6a91a85c4e06ba2d16243a310e5"
-dependencies = [
- "ext-trait-proc_macros",
-]
-
-[[package]]
-name = "ext-trait-proc_macros"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ab7934152eaf26aa5aa9f7371408ad5af4c31357073c9e84c3b9d7f11ad639a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "extended"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365"
-
-[[package]]
-name = "extension-traits"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a296e5a895621edf9fa8329c83aa1cb69a964643e36cf54d8d7a69b789089537"
-dependencies = [
- "ext-trait",
-]
 
 [[package]]
 name = "fallible-iterator"
@@ -8947,21 +8911,9 @@ checksum = "9afc2bd4d5a73106dd53d10d73d3401c2f32730ba2c0b93ddb888a8983680471"
 
 [[package]]
 name = "fastlanes"
-version = "0.6.1"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a516528425408429de7661e7101f7e7ad54f7d3fab859a3a6de239f508d17e2"
-dependencies = [
- "const_for",
- "num-traits",
- "pastey 0.2.3",
- "seq-macro",
-]
-
-[[package]]
-name = "fastlanes"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fcb34a73abd2872401096bf65d13e8d26e0c9ca6166d5e2b11a314ba017cdef"
+checksum = "c966d9bb8e3cd79271b9700a056b645eb6aff63d2ae9a52b3f816edaa5288629"
 dependencies = [
  "const_for",
  "cpufeatures 0.3.0",
@@ -9087,16 +9039,6 @@ name = "fixedbitset"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
-
-[[package]]
-name = "flatbuffers"
-version = "25.12.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
-dependencies = [
- "bitflags 2.13.0",
- "rustc_version",
-]
 
 [[package]]
 name = "flatbuffers"
@@ -11575,8 +11517,8 @@ version = "0.2.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4603d3033e49e2b0e31229fcab20a5d40089c607d975cd9c80551dc69eed9102"
 dependencies = [
- "jiff-static",
- "jiff-tzdb-platform",
+ "jiff-static 0.2.28",
+ "jiff-tzdb-platform 0.1.3",
  "js-sys",
  "log",
  "portable-atomic",
@@ -11584,6 +11526,31 @@ dependencies = [
  "serde_core",
  "wasm-bindgen",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static 1.1.1",
+ "jiff-tzdb-platform 1.0.0",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -11598,10 +11565,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "jiff-tzdb"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c900ef84826f1338a557697dc8fc601df9ca9af4ac137c7fb61d4c6f2dfd3076"
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "jiff-tzdb-platform"
@@ -11609,7 +11594,16 @@ version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
 dependencies = [
- "jiff-tzdb",
+ "jiff-tzdb 0.1.6",
+]
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb 1.0.0",
 ]
 
 [[package]]
@@ -11941,31 +11935,6 @@ name = "lebe"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
-
-[[package]]
-name = "lending-iterator"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc07588c853b50689205fb5c00498aa681d89828e0ce8cbd965ebc7a5d8ae260"
-dependencies = [
- "extension-traits",
- "lending-iterator-proc_macros",
- "macro_rules_attribute 0.1.3",
- "never-say-never",
- "nougat",
- "polonius-the-crab",
-]
-
-[[package]]
-name = "lending-iterator-proc_macros"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5445dd1c0deb1e97b8a16561d17fc686ca83e8411128fb036e9668a72d51b1d"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
 
 [[package]]
 name = "levenshtein_automata"
@@ -12557,7 +12526,7 @@ dependencies = [
  "getrandom 0.4.2",
  "indexmap 2.15.0",
  "itoa",
- "jiff",
+ "jiff 0.2.28",
  "log",
  "md-5 0.10.6",
  "nom 8.0.0",
@@ -12590,7 +12559,7 @@ dependencies = [
  "image 0.25.10",
  "indexmap 2.15.0",
  "itoa",
- "jiff",
+ "jiff 0.2.28",
  "log",
  "md-5 0.11.0",
  "nom 8.0.0",
@@ -12777,29 +12746,13 @@ dependencies = [
 
 [[package]]
 name = "macro_rules_attribute"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf0c9b980bf4f3a37fd7b1c066941dd1b1d0152ce6ee6e8fe8c49b9f6810d862"
-dependencies = [
- "macro_rules_attribute-proc_macro 0.1.3",
- "paste",
-]
-
-[[package]]
-name = "macro_rules_attribute"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65049d7923698040cd0b1ddcced9b0eb14dd22c5f86ae59c3740eab64a676520"
 dependencies = [
- "macro_rules_attribute-proc_macro 0.2.2",
+ "macro_rules_attribute-proc_macro",
  "paste",
 ]
-
-[[package]]
-name = "macro_rules_attribute-proc_macro"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58093314a45e00c77d5c508f76e77c3396afbbc0d01506e7fae47b018bac2b1d"
 
 [[package]]
 name = "macro_rules_attribute-proc_macro"
@@ -13941,12 +13894,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "never-say-never"
-version = "6.6.666"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf5a574dadd7941adeaa71823ecba5e28331b8313fb2e1c6a5c7e5981ea53ad6"
-
-[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14087,27 +14034,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42b8cfee0e339a0337359f3c88165702ac6e600dc01c0cc9579a92d62b08477a"
 dependencies = [
  "bitflags 2.13.0",
-]
-
-[[package]]
-name = "nougat"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97b57b9ced431322f054fc673f1d3c7fa52d80efd9df74ad2fc759f044742510"
-dependencies = [
- "macro_rules_attribute 0.1.3",
- "nougat-proc_macros",
-]
-
-[[package]]
-name = "nougat-proc_macros"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c84f77a45e99a2f9b492695d99e1c23844619caa5f3e57647cffacad773ca257"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]
@@ -14964,7 +14890,7 @@ dependencies = [
  "bytes",
  "futures",
  "http 1.4.1",
- "jiff",
+ "jiff 0.2.28",
  "log",
  "md-5 0.11.0",
  "percent-encoding",
@@ -15882,9 +15808,9 @@ dependencies = [
 
 [[package]]
 name = "pco"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "553ccdc7f6999785559af4998c79712a5ab820e26b68bad9146609c19587ec82"
+checksum = "195dc59a2713f074331d6a5338b22d0795b9fc3f6e304f53b6aa24e3d8cb7d9e"
 dependencies = [
  "better_io",
  "dtype_dispatch",
@@ -16237,6 +16163,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pivco"
+version = "0.1.0-unstable.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15ee7bec576b6ce8f8cbcf6f73e595e6ff259917bdacf46ee58036b70e68c222"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "pkcs1"
 version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -16379,12 +16314,6 @@ dependencies = [
  "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "polonius-the-crab"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a69ee997a6282f8462abf1e0d8c38c965e968799e912b3bed8c9e8a28c2f9f"
 
 [[package]]
 name = "poly1305"
@@ -17909,7 +17838,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http 1.4.1",
- "jiff",
+ "jiff 0.2.28",
  "log",
  "percent-encoding",
  "rsa",
@@ -23408,7 +23337,7 @@ dependencies = [
  "indicatif 0.17.11",
  "itertools 0.14.0",
  "log",
- "macro_rules_attribute 0.2.2",
+ "macro_rules_attribute",
  "monostate",
  "onig",
  "paste",
@@ -23442,7 +23371,7 @@ dependencies = [
  "getrandom 0.3.4",
  "itertools 0.14.0",
  "log",
- "macro_rules_attribute 0.2.2",
+ "macro_rules_attribute",
  "monostate",
  "paste",
  "rand 0.9.4",
@@ -24891,22 +24820,27 @@ dependencies = [
 [[package]]
 name = "vortex"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
  "vortex-arrow",
+ "vortex-binned",
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-bytebool",
  "vortex-datetime-parts",
  "vortex-decimal-byte-parts",
  "vortex-edition",
+ "vortex-elias-fano",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-fastlanes",
  "vortex-file",
  "vortex-fsst",
+ "vortex-functions",
  "vortex-io",
  "vortex-ipc",
  "vortex-layout",
@@ -24914,10 +24848,12 @@ dependencies = [
  "vortex-metrics",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
  "vortex-utils",
  "vortex-uuid",
  "vortex-zigzag",
@@ -24925,18 +24861,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "vortex-alp"
+name = "vortex-aggregates"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
- "alp",
  "itertools 0.14.0",
  "num-traits",
  "prost 0.14.3",
+ "twox-hash",
  "vortex-array",
  "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-alp"
+version = "0.1.0"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
+dependencies = [
+ "alp",
+ "fearless_simd",
+ "fearless_simd_macros",
+ "itertools 0.14.0",
+ "num-traits",
+ "prost 0.14.3",
+ "vortex-aggregates",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
  "vortex-error",
  "vortex-fastlanes",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]
@@ -24944,23 +24903,21 @@ dependencies = [
 [[package]]
 name = "vortex-array"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
+ "arc-swap",
  "arcref",
  "arrow-buffer",
  "bytes",
- "cfg-if",
  "enum-iterator",
  "fearless_simd",
  "fearless_simd_macros",
- "flatbuffers 25.12.19",
+ "flatbuffers",
  "futures",
  "half",
  "humansize",
  "inventory",
  "itertools 0.14.0",
- "jiff",
- "memchr",
  "num-traits",
  "num_enum",
  "parking_lot 0.12.5",
@@ -24969,8 +24926,6 @@ dependencies = [
  "prost 0.14.3",
  "prost-types",
  "rand 0.10.4",
- "regex",
- "regex-syntax",
  "rustc-hash 2.1.2",
  "simdutf8",
  "smallvec 1.16.6",
@@ -24988,7 +24943,7 @@ dependencies = [
 [[package]]
 name = "vortex-array-macros"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -24998,7 +24953,7 @@ dependencies = [
 [[package]]
 name = "vortex-arrow"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -25006,40 +24961,68 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "base64 0.23.1",
+ "futures",
  "itertools 0.14.0",
  "num-traits",
  "simdutf8",
  "tracing",
  "vortex-array",
  "vortex-buffer",
+ "vortex-enum",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-scan",
+ "vortex-session",
+ "vortex-temporal",
+]
+
+[[package]]
+name = "vortex-binned"
+version = "0.1.0"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
+dependencies = [
+ "binned",
+ "prost 0.14.3",
+ "vortex-array",
+ "vortex-buffer",
  "vortex-error",
  "vortex-mask",
+ "vortex-pivco",
  "vortex-session",
 ]
 
 [[package]]
 name = "vortex-btrblocks"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "itertools 0.14.0",
+ "parking_lot 0.12.5",
  "pco",
  "rand 0.10.4",
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
+ "vortex-binned",
  "vortex-buffer",
  "vortex-compressor",
  "vortex-datetime-parts",
  "vortex-decimal-byte-parts",
  "vortex-edition",
+ "vortex-elias-fano",
  "vortex-error",
  "vortex-fastlanes",
  "vortex-fsst",
+ "vortex-mask",
  "vortex-onpair",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
+ "vortex-temporal",
  "vortex-utils",
  "vortex-zigzag",
  "vortex-zstd",
@@ -25048,11 +25031,10 @@ dependencies = [
 [[package]]
 name = "vortex-buffer"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "allocator-api2",
  "arrow-buffer",
- "bitvec",
  "bytes",
  "fearless_simd",
  "fearless_simd_macros",
@@ -25065,7 +25047,7 @@ dependencies = [
 [[package]]
 name = "vortex-bytebool"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -25079,16 +25061,17 @@ dependencies = [
 [[package]]
 name = "vortex-compressor"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
- "itertools 0.14.0",
  "num-traits",
  "parking_lot 0.12.5",
  "rand 0.10.4",
  "rustc-hash 2.1.2",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
+ "vortex-compute",
  "vortex-error",
  "vortex-mask",
  "vortex-utils",
@@ -25097,7 +25080,7 @@ dependencies = [
 [[package]]
 name = "vortex-compute"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "vortex-buffer",
 ]
@@ -25155,29 +25138,35 @@ dependencies = [
 [[package]]
 name = "vortex-datetime-parts"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
 name = "vortex-decimal-byte-parts"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
  "smallvec 1.16.6",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
+ "vortex-compute",
  "vortex-error",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]
@@ -25185,7 +25174,7 @@ dependencies = [
 [[package]]
 name = "vortex-edition"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "parking_lot 0.12.5",
  "vortex-error",
@@ -25193,13 +25182,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "vortex-elias-fano"
+version = "0.1.0"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
+dependencies = [
+ "num-traits",
+ "prost 0.14.3",
+ "vortex-aggregates",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-enum"
+version = "0.1.0"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
+dependencies = [
+ "prost 0.14.3",
+ "vortex-aggregates",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
 name = "vortex-error"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "arrow-schema",
- "flatbuffers 25.12.19",
- "jiff",
+ "flatbuffers",
+ "jiff 1.1.1",
  "object_store",
  "prost 0.14.3",
  "tokio",
@@ -25208,11 +25226,14 @@ dependencies = [
 [[package]]
 name = "vortex-expr"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
+ "prost 0.14.3",
+ "smallvec 1.16.6",
  "tracing",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-error",
  "vortex-session",
@@ -25222,17 +25243,19 @@ dependencies = [
 [[package]]
 name = "vortex-fastlanes"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
- "fastlanes 0.7.2",
+ "fastlanes",
+ "fearless_simd",
  "itertools 0.14.0",
- "lending-iterator",
  "num-traits",
  "prost 0.14.3",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]
@@ -25240,14 +25263,14 @@ dependencies = [
 [[package]]
 name = "vortex-file"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-channel",
  "async-trait",
  "bytes",
- "flatbuffers 25.12.19",
+ "flatbuffers",
  "futures",
  "itertools 0.14.0",
  "moka",
@@ -25258,9 +25281,11 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "vortex-aggregates",
  "vortex-alp",
  "vortex-array",
  "vortex-arrow",
+ "vortex-binned",
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-bytebool",
@@ -25271,12 +25296,14 @@ dependencies = [
  "vortex-expr",
  "vortex-fastlanes",
  "vortex-fsst",
+ "vortex-functions",
  "vortex-io",
  "vortex-layout",
  "vortex-mask",
  "vortex-metrics",
  "vortex-onpair",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -25289,22 +25316,52 @@ dependencies = [
 [[package]]
 name = "vortex-fsst"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "fsst-rs",
  "num-traits",
  "prost 0.14.3",
+ "simdutf8",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]
 
 [[package]]
+name = "vortex-functions"
+version = "0.1.0"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
+dependencies = [
+ "arrow-buffer",
+ "itertools 0.14.0",
+ "memchr",
+ "num-traits",
+ "parking_lot 0.12.5",
+ "prost 0.14.3",
+ "regex",
+ "regex-syntax",
+ "rustc-hash 2.1.2",
+ "tracing",
+ "vortex-aggregates",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
 name = "vortex-io"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "async-channel",
  "async-executor",
@@ -25313,12 +25370,13 @@ dependencies = [
  "async-trait",
  "bytes",
  "crossbeam-channel",
- "custom-labels",
  "futures",
  "glob",
+ "libc",
  "object_store",
  "parking_lot 0.12.5",
  "pin-project-lite",
+ "rustix 1.1.6",
  "smol",
  "tokio",
  "tracing",
@@ -25334,10 +25392,10 @@ dependencies = [
 [[package]]
 name = "vortex-ipc"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "bytes",
- "flatbuffers 25.12.19",
+ "flatbuffers",
  "futures",
  "itertools 0.14.0",
  "pin-project-lite",
@@ -25350,22 +25408,26 @@ dependencies = [
 [[package]]
 name = "vortex-json"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "arrow-array",
  "arrow-schema",
  "prost 0.14.3",
+ "serde",
+ "serde_json",
  "vortex-array",
  "vortex-arrow",
  "vortex-edition",
  "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
  "vortex-session",
 ]
 
 [[package]]
 name = "vortex-layout"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "arcref",
  "arrow-array",
@@ -25375,7 +25437,8 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bit-vec 0.10.2",
- "flatbuffers 25.12.19",
+ "fearless_simd",
+ "flatbuffers",
  "futures",
  "itertools 0.14.0",
  "moka",
@@ -25386,19 +25449,21 @@ dependencies = [
  "prost 0.14.3",
  "roaring",
  "rustc-hash 2.1.2",
- "sketches-ddsketch 0.4.0",
  "smallvec 1.16.6",
  "termtree 1.0.0",
  "tokio",
  "tracing",
  "twox-hash",
  "uuid 1.23.2",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-btrblocks",
  "vortex-buffer",
+ "vortex-decimal-byte-parts",
  "vortex-error",
  "vortex-expr",
+ "vortex-functions",
  "vortex-io",
  "vortex-mask",
  "vortex-metrics",
@@ -25411,7 +25476,7 @@ dependencies = [
 [[package]]
 name = "vortex-mask"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "itertools 0.14.0",
  "vortex-buffer",
@@ -25421,7 +25486,7 @@ dependencies = [
 [[package]]
 name = "vortex-metrics"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "parking_lot 0.12.5",
  "sketches-ddsketch 0.4.0",
@@ -25430,14 +25495,16 @@ dependencies = [
 [[package]]
 name = "vortex-onpair"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "num-traits",
  "onpair",
  "prost 0.14.3",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]
@@ -25445,28 +25512,32 @@ dependencies = [
 [[package]]
 name = "vortex-parquet-variant"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
+ "arrow-cast",
  "arrow-schema",
  "chrono",
  "parquet-variant",
  "parquet-variant-compute",
  "prost 0.14.3",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
+ "vortex-functions",
  "vortex-json",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
 name = "vortex-pco"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "pco",
  "prost 0.14.3",
@@ -25478,17 +25549,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "vortex-scan"
+name = "vortex-pivco"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
- "async-trait",
- "futures",
- "roaring",
- "tracing",
+ "pivco",
+ "prost 0.14.3",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-scan"
+version = "0.1.0"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "bit-vec 0.10.2",
+ "futures",
+ "itertools 0.14.0",
+ "once_cell",
+ "parking_lot 0.12.5",
+ "roaring",
+ "rustc-hash 2.1.2",
+ "sketches-ddsketch 0.4.0",
+ "smallvec 1.16.6",
+ "tracing",
+ "vortex-aggregates",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
  "vortex-io",
  "vortex-mask",
  "vortex-session",
@@ -25498,15 +25595,18 @@ dependencies = [
 [[package]]
 name = "vortex-sequence"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
  "smallvec 1.16.6",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
  "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]
@@ -25514,7 +25614,7 @@ dependencies = [
 [[package]]
 name = "vortex-session"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "arc-swap",
  "lasso",
@@ -25526,14 +25626,35 @@ dependencies = [
 [[package]]
 name = "vortex-sparse"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
  "prost 0.14.3",
+ "vortex-aggregates",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-temporal"
+version = "0.1.0"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
+dependencies = [
+ "jiff 1.1.1",
+ "num_enum",
+ "prost 0.14.3",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]
@@ -25541,7 +25662,7 @@ dependencies = [
 [[package]]
 name = "vortex-utils"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "dashmap",
  "hashbrown 0.17.1",
@@ -25550,23 +25671,26 @@ dependencies = [
 [[package]]
 name = "vortex-uuid"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "arrow-array",
  "arrow-schema",
  "uuid 1.23.2",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
+ "vortex-expr",
  "vortex-session",
 ]
 
 [[package]]
 name = "vortex-zigzag"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
+ "num-traits",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -25579,7 +25703,7 @@ dependencies = [
 [[package]]
 name = "vortex-zstd"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=9371b9add5acd87be62c747c1c9cc66b1fca492a#9371b9add5acd87be62c747c1c9cc66b1fca492a"
+source = "git+https://github.com/spiceai/vortex.git?rev=a4cf384628471b502b8a21f231203e29cdeaf51b#a4cf384628471b502b8a21f231203e29cdeaf51b"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
