@@ -234,10 +234,9 @@ steps:
     only: shop
 
   # Once shop stops and its lease lapses, store's `file_create` replaces the
-  # copy with its own; shop, started again, is refused the replacement.
+  # copy with its own; shop, started again, is refused the replacement. store
+  # starts while the killed shop's lease still runs, so it waits for the lapse.
   - kill-spiced: {}
-    only: shop
-  - sleep: 15s
     only: shop
   - restart: { ready: false }
     only: store

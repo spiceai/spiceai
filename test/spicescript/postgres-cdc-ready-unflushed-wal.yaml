@@ -1,0 +1,63 @@
+name: postgres-cdc-ready-unflushed-wal
+duration: 60s
+description: >
+  A PostgreSQL CDC dataset that restarts with nothing to catch up on is ready in
+  seconds, also while the source has WAL it is in no hurry to flush: an open
+  transaction leaves the last flushed page ending inside a record, which the
+  server cannot stream until something makes it flush the rest.
+sources:
+  src: { kind: postgres }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-ready-unflushed-wal
+  datasets:
+    - from: postgres:public.kv
+      name: kv
+      params:
+        $merge: ${sources.src.params}
+        pg_replication_slot: ${sources.src.namespace}_kv
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+defaults:
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE kv (id int PRIMARY KEY, v text);
+        INSERT INTO kv SELECT i, 'v' || i FROM generate_series(1, 1000) i;
+        CREATE TABLE unread (v text);
+  - start: {}
+  - query: SELECT * FROM kv
+  # PostgreSQL flushes such WAL by itself every 15 s at the latest, so one
+  # restart can be lucky; six in a row are not.
+  - background: { id: open-1, every: 100ms, source-exec: { src: "BEGIN; INSERT INTO unread SELECT repeat('y', 150) FROM generate_series(1, 103); SELECT pg_sleep(9); ROLLBACK" } }
+  - sleep: 500ms
+  - restart: { ready-timeout: 8s }
+  - query: SELECT * FROM kv
+  - stop-background: { id: open-1 }
+  - background: { id: open-2, every: 100ms, source-exec: { src: "BEGIN; INSERT INTO unread SELECT repeat('y', 150) FROM generate_series(1, 116); SELECT pg_sleep(9); ROLLBACK" } }
+  - sleep: 500ms
+  - restart: { ready-timeout: 8s }
+  - query: SELECT * FROM kv
+  - stop-background: { id: open-2 }
+  - background: { id: open-3, every: 100ms, source-exec: { src: "BEGIN; INSERT INTO unread SELECT repeat('y', 150) FROM generate_series(1, 129); SELECT pg_sleep(9); ROLLBACK" } }
+  - sleep: 500ms
+  - restart: { ready-timeout: 8s }
+  - query: SELECT * FROM kv
+  - stop-background: { id: open-3 }
+  - background: { id: open-4, every: 100ms, source-exec: { src: "BEGIN; INSERT INTO unread SELECT repeat('y', 150) FROM generate_series(1, 142); SELECT pg_sleep(9); ROLLBACK" } }
+  - sleep: 500ms
+  - restart: { ready-timeout: 8s }
+  - query: SELECT * FROM kv
+  - stop-background: { id: open-4 }
+  - background: { id: open-5, every: 100ms, source-exec: { src: "BEGIN; INSERT INTO unread SELECT repeat('y', 150) FROM generate_series(1, 155); SELECT pg_sleep(9); ROLLBACK" } }
+  - sleep: 500ms
+  - restart: { ready-timeout: 8s }
+  - query: SELECT * FROM kv
+  - stop-background: { id: open-5 }
+  - background: { id: open-6, every: 100ms, source-exec: { src: "BEGIN; INSERT INTO unread SELECT repeat('y', 150) FROM generate_series(1, 168); SELECT pg_sleep(9); ROLLBACK" } }
+  - sleep: 500ms
+  - restart: { ready-timeout: 8s }
+  - query: SELECT * FROM kv
+  - stop-background: { id: open-6 }

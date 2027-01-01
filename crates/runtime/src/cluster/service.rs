@@ -369,6 +369,14 @@ impl ClusterService for ClusterServiceImpl {
             request.executor_id
         );
 
+        if request.object_store_key_version != super::OBJECT_STORE_KEY_VERSION {
+            return Err(Status::failed_precondition(format!(
+                "Executor object-store key version {} does not match scheduler version {}. Run the same Spice release on all schedulers and executors before resuming object-store queries.",
+                request.object_store_key_version,
+                super::OBJECT_STORE_KEY_VERSION
+            )));
+        }
+
         let Some(app) = self.app.read().await.clone() else {
             return Err(Status::internal("App context not available"));
         };
@@ -382,6 +390,7 @@ impl ClusterService for ClusterServiceImpl {
             app_json,
             ddl_statements,
             ddl_version,
+            object_store_key_version: super::OBJECT_STORE_KEY_VERSION,
         }))
     }
 
@@ -2367,14 +2376,33 @@ mod tests {
         let service = make_test_service_with(Some(Arc::new(app)), Secrets::default()).await;
         let (mut client, shutdown) = serve_test_service(service).await;
 
-        let app_json = client
+        let legacy = client
+            .get_app_definition(GetAppDefinitionRequest {
+                executor_id: "legacy".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("a legacy executor cannot accept scoped file scans");
+        assert_eq!(legacy.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            legacy
+                .message()
+                .contains("Executor object-store key version 0 does not match scheduler version 1")
+        );
+
+        let response = client
             .get_app_definition(Request::new(GetAppDefinitionRequest {
                 executor_id: "executor-1".to_string(),
+                object_store_key_version: super::super::OBJECT_STORE_KEY_VERSION,
             }))
             .await
             .expect("GetAppDefinition should succeed")
-            .into_inner()
-            .app_json;
+            .into_inner();
+        assert_eq!(
+            response.object_store_key_version,
+            super::super::OBJECT_STORE_KEY_VERSION
+        );
+        let app_json = response.app_json;
 
         for credential in [
             "cluster-test-key",
