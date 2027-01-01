@@ -108,6 +108,19 @@ impl Fixture {
         catalog: &Arc<CayenneCatalog>,
         table_id: &str,
     ) -> Arc<LookupIndexState> {
+        let location = format!("file://{}/", files.display());
+        let store = Arc::new(LocalFileSystem::new());
+        Self::open_at(name, &location, store, pool, catalog, table_id).await
+    }
+
+    async fn open_at(
+        name: &str,
+        location: &str,
+        store: Arc<dyn ObjectStore>,
+        pool: &Arc<dyn MemoryPool>,
+        catalog: &Arc<CayenneCatalog>,
+        table_id: &str,
+    ) -> Arc<LookupIndexState> {
         let state = LookupIndexState::new(
             name,
             vec![KeySpec::new(vec!["service".to_string()]).expect("columns")],
@@ -126,9 +139,7 @@ impl Fixture {
             writes: DataWriteGate::open(),
             paging: Some(IndexPaging::UnderPressure),
         };
-        let location = format!("file://{}/", files.display());
         let location = ListingTableUrl::parse(location).expect("location");
-        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
         let live = FILES.map(str::to_string).to_vec();
         state
             .open_persisted_runs(store, table, &location, live, None)
@@ -397,6 +408,37 @@ async fn a_dropped_table_lets_go_of_its_cached_pages() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!((cached(), pool.reserved()), (0, 0));
+}
+
+/// Runs that leave the index, with the files they cover or because their key
+/// changed, take their pages and the memory for them along, while another table
+/// keeps the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_that_leave_take_their_cached_pages() {
+    for changed in [false, true] {
+        let table = Fixture::paged(&format!("leaving_{changed}")).await;
+        let pool = Arc::clone(&table.pool);
+        let other = Arc::new(CayenneMemoryAccount::new("other", &pool));
+        assert_eq!(table.lookup("b7").await, (vec![7], true));
+        assert!(other.index_pages().bytes() > 0);
+        if changed {
+            let shapes = table.state.shapes_for(&schema(DataType::LargeUtf8));
+            table.state.adopt_shapes(shapes.expect("indexable"));
+        } else {
+            table.reconcile(3, &["e.vortex"]);
+        }
+        assert_eq!(other.index_pages().bytes(), 0, "changed: {changed}");
+        drop(table);
+        let mut left = pool.reserved();
+        for _ in 0..100 {
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            left = pool.reserved();
+        }
+        assert_eq!(left, 0, "changed: {changed}");
+    }
 }
 
 /// A provider that a newer one replaced publishes and registers nothing.
@@ -725,4 +767,48 @@ async fn an_unfinished_upload_is_removed_at_open() {
     assert_eq!(state.shapes.load()[0].index.view().paged_runs().count(), 4);
     assert!(!staged.exists());
     assert!(path.exists());
+}
+
+/// Opening a table in an object store deletes nothing on the local disk, where
+/// its prefix may be the path of another table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_in_an_object_store_removes_no_local_file() {
+    let fixture = Fixture::paged("local_table").await;
+    let path = PagedRunFile::of(&fixture.paged_runs()[0]).expect("a file");
+    let staged = std::path::PathBuf::from(format!("/{}", path.path())).with_extension("prun#1");
+    std::fs::write(&staged, b"part").expect("write");
+    let location = format!("s3://bucket{}/", fixture.files.display());
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let (pool, catalog) = (&fixture.pool, &fixture.catalog);
+    let state = Fixture::open_at("remote", &location, store, pool, catalog, "remote").await;
+    let persisted = state.persisted_runs.get().expect("persisted");
+    assert!(persisted.loaded.load(Ordering::Acquire));
+    assert!(staged.exists());
+}
+
+/// A run that memory was refused to at open goes once its data files have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_refused_at_open_goes_with_its_files() {
+    let name = "refused_gone";
+    let fixture = Fixture::large(name, 4).await;
+    assert_eq!(fixture.runs().await.0.len(), 4);
+    let run = fixture.state.run_bytes() / fixture.large_runs();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL));
+    let account = Arc::new(CayenneMemoryAccount::new("others", &pool));
+    let mut others = account.try_reserve_lookup_index(0).expect("nothing");
+    while others.try_resize(others.bytes() + (64 << 10)) {}
+    assert!(others.try_resize(others.bytes() - run * 3 / 2));
+    let (files, catalog) = (&fixture.files, &fixture.catalog);
+    let state = Fixture::open(name, files, &pool, catalog, &fixture.table_id).await;
+    assert!(state.refused_runs());
+    state.reconcile("snapshot", FileSetVersion::default(), std::iter::once(FILE));
+    let mut registered = fixture.runs().await.0;
+    for _ in 0..100 {
+        if registered.len() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        registered = fixture.runs().await.0;
+    }
+    panic!("runs of files that are gone stay registered: {registered:?}");
 }

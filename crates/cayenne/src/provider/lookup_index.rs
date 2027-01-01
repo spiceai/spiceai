@@ -1801,9 +1801,6 @@ impl LookupIndexState {
                     if shape.encoder.word_identity() == old.encoder.word_identity() {
                         shape.index = Arc::clone(&old.index);
                     } else {
-                        for run in old.index.view().paged_runs() {
-                            self.account.index_pages().forget_run(run.id());
-                        }
                         rebuilt.push(shape.label.clone());
                     }
                     Arc::new(shape)
@@ -1834,12 +1831,14 @@ impl LookupIndexState {
             .snapshot(u64::try_from(index_bytes).unwrap_or(u64::MAX))
     }
 
-    /// Pins every key's current view as the published one. The caller holds
+    /// Pins every key's current view as the published one, and lets go of the
+    /// cached pages of the paged runs it no longer has. The caller holds
     /// `publish_lock`.
     fn repin(&self) {
         let view = LookupIndexView::of(self.shapes.load_full());
         let view = Arc::new(view);
-        self.index.store(Arc::clone(&view));
+        let replaced = self.index.swap(Arc::clone(&view));
+        self.forget_pages(&replaced, Some(&view));
         if let Some(persisted_runs) = self.persisted_runs.get() {
             persisted_runs.schedule(view.persisted_views());
         }
@@ -1916,6 +1915,7 @@ impl LookupIndexState {
             store,
             table,
             root,
+            location.as_str(),
             keys,
             (coordinator, owner),
         ));
@@ -2694,10 +2694,12 @@ impl LookupIndexState {
         *self.live_files.lock() = Some(Arc::new(
             live.iter().map(|&name| name.to_string()).collect(),
         ));
-        let followed = self
-            .persisted_runs
-            .get()
-            .is_some_and(|runs| runs.native_catalog().is_some() && !runs.writes.allows());
+        let persisted = self.persisted_runs.get();
+        if let Some(persisted) = persisted {
+            persisted.forget_refused_files(|file| live.contains(file));
+        }
+        let followed =
+            persisted.is_some_and(|runs| runs.native_catalog().is_some() && !runs.writes.allows());
         let publishing = self.publish_lock.lock();
         let mut changed = false;
         for shape in self.shapes.load().iter() {
@@ -3645,6 +3647,8 @@ pub(crate) struct PersistedRuns {
     paging: Option<IndexPaging>,
     /// The directory every key's run directory sits in.
     root: object_store::path::Path,
+    /// The same directory on the local disk, when that is where it is.
+    local_root: Option<std::path::PathBuf>,
     /// Per key, the name of the directory its runs persist in.
     keys: Vec<String>,
     /// Whether the persisted runs have been loaded. Until then a sync would
@@ -3783,6 +3787,7 @@ impl PersistedRuns {
         store: Arc<dyn ObjectStore>,
         table: PersistedTable,
         root: object_store::path::Path,
+        location: &str,
         keys: Vec<String>,
         ownership: (Arc<PersistenceCoordinator>, Arc<()>),
     ) -> Self {
@@ -3804,6 +3809,9 @@ impl PersistedRuns {
             writes,
             paging,
             root,
+            local_root: (url::Url::parse(location).ok())
+                .filter(|location| location.scheme() == "file")
+                .and_then(|location| location.to_file_path().ok()),
             keys,
             loaded: AtomicBool::new(false),
             pending: Mutex::new(None),
@@ -3826,7 +3834,7 @@ impl PersistedRuns {
         root: object_store::path::Path,
         location: String,
     ) {
-        let coordinator = PersistenceCoordinator::for_location(location);
+        let coordinator = PersistenceCoordinator::for_location(location.clone());
         let mut generation = Arc::clone(&coordinator.owner).lock_owned().await;
         if !table.writes.allows() {
             return;
@@ -3838,6 +3846,7 @@ impl PersistedRuns {
             store,
             table,
             root,
+            &location,
             Vec::new(),
             (coordinator, owner),
         );
@@ -7034,6 +7043,7 @@ mod tests {
                 paging: None,
             },
             data.join(super::super::constants::LOOKUP_INDEX_DIR_NAME),
+            TABLE,
             vec![key.clone()],
             (
                 PersistenceCoordinator::for_location(TABLE.to_owned()),

@@ -97,6 +97,11 @@ impl Shard {
     fn protect(&mut self, key: Key, page: &Arc<Page>, limit: usize) {
         self.protected_bytes += cost(page);
         self.protected.put(key, Arc::clone(page));
+        self.demote(limit);
+    }
+
+    /// Moves the protected pages past their part of `limit` to probation.
+    fn demote(&mut self, limit: usize) {
         while self.protected_bytes > protected_limit(limit) {
             let Some((key, page)) = self.protected.pop_lru() else {
                 break;
@@ -124,6 +129,7 @@ impl Shard {
     }
 
     fn shrink_to(&mut self, limit: usize) {
+        self.demote(limit);
         while self.probation_bytes + self.protected_bytes > limit {
             let key = if let Some((key, page)) = self.probation.pop_lru() {
                 self.probation_bytes -= cost(&page);

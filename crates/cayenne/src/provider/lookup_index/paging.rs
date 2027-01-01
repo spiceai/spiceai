@@ -66,8 +66,9 @@ const MAX_PAGED_MERGE_ROWS: usize = 1 << 26;
 /// The parts a paged run is uploaded in.
 const PART_BYTES: usize = 5 << 20;
 
-/// Parts of an upload in memory at once: one filling, one waiting, one sent.
-const PARTS_HELD: usize = 3;
+/// Parts of an upload in memory at once: one filling, one being handed over, one
+/// waiting, and two that the upload holds while it starts.
+const PARTS_HELD: usize = 5;
 
 /// What a merge reads of a source at once.
 const MERGE_READ_BYTES: u64 = 1 << 20;
@@ -169,16 +170,7 @@ impl Drop for Merging {
 
 impl Drop for LookupIndexState {
     fn drop(&mut self) {
-        let mut paged = false;
-        for shape in self.shapes.load().iter() {
-            for run in shape.index.view().paged_runs() {
-                self.account.index_pages().forget_run(run.id());
-                paged = true;
-            }
-        }
-        if paged {
-            self.account.release_index_pages();
-        }
+        self.forget_pages(&self.published(), None);
     }
 }
 
@@ -192,6 +184,30 @@ struct Written {
 }
 
 impl LookupIndexState {
+    /// Lets go of the cached pages of the paged runs in `old` that `new` does
+    /// not have, and of the memory held for them.
+    pub(super) fn forget_pages(&self, old: &LookupIndexView, new: Option<&LookupIndexView>) {
+        let ids = |view: &LookupIndexView| -> HashSet<u64> {
+            (view.views.iter())
+                .flat_map(|view| view.paged_runs().map(|run| run.id()))
+                .collect()
+        };
+        let mut gone = ids(old);
+        if gone.is_empty() {
+            return;
+        }
+        if let Some(new) = new {
+            let kept = ids(new);
+            gone.retain(|id| !kept.contains(id));
+        }
+        for run in &gone {
+            self.account.index_pages().forget_run(*run);
+        }
+        if !gone.is_empty() {
+            self.account.release_index_pages();
+        }
+    }
+
     fn pager(&self) -> Option<(Arc<PersistedRuns>, IndexPaging)> {
         let persisted = self.persisted_runs.get()?;
         if self.paging_replaced.load(Ordering::Acquire) {
@@ -481,11 +497,6 @@ impl LookupIndexState {
                 index.publish_paged_merge(&merge, paged)
             })
             .await?;
-        if merged {
-            for run in merge.runs() {
-                self.account.index_pages().forget_run(run.id());
-            }
-        }
         Ok(merged)
     }
 
@@ -626,7 +637,6 @@ impl LookupIndexState {
             if !index.drop_paged_run(run) {
                 return;
             }
-            self.account.index_pages().forget_run(run.id());
             self.charge_held();
             self.repin();
         }
@@ -862,11 +872,23 @@ async fn store_parts(
 }
 
 impl PersistedRuns {
+    /// Leaves the files that are not in `live` out of what the runs that memory
+    /// was refused to are kept for.
+    pub(super) fn forget_refused_files(&self, live: impl Fn(&str) -> bool) {
+        for files in self.refused.lock().values_mut() {
+            if !files.iter().all(|file| live(file)) {
+                *files = files.iter().filter(|file| live(file)).cloned().collect();
+            }
+        }
+    }
+
     /// Removes what an upload that a stopped process did not finish left in the
     /// directories of the paged runs. A local store stages it beside the file,
     /// as `<file>#<number>`, and does not list it.
     pub(super) async fn remove_unfinished(&self) {
-        let root = std::path::PathBuf::from(format!("/{}", self.root));
+        let Some(root) = &self.local_root else {
+            return;
+        };
         for key in &self.keys {
             let Ok(mut staged) = tokio::fs::read_dir(root.join(paged_dir(key))).await else {
                 continue;
