@@ -1,0 +1,62 @@
+name: text-match-several-scans
+duration: 5s
+description: >
+  One query reads a table several times, with different `text_match` searches or
+  with none, and each scan returns its own rows. The optimizer runs equal
+  subqueries once, and with `cte_materialization: auto` also equal subqueries in
+  `FROM` with one alias; it must not take these for equal. Both full-text
+  indexes.
+
+sources:
+  duck: { kind: duckdb }
+
+variants:
+  tantivy: {}
+  native: object-native
+  tantivy-cte:
+    spicepod: { runtime: { query: { cte_materialization: auto } } }
+  native-cte:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+        query: { cte_materialization: auto }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: text-match-several-scans
+  datasets:
+    - from: 'file:${instance.dir}/logs.parquet'
+      name: logs
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+
+steps:
+  - source-exec:
+      duck: |
+        COPY (SELECT * FROM (VALUES (1, 1, 'failed to start'), (2, 1, 'ok start'), (3, 1, 'ok then'), (4, 2, 'ok'), (5, 2, 'failed')) t(id, service, body)) TO '${instance.dir}/logs.parquet';
+  - start: {}
+  # With a search and without one.
+  - query: |
+      SELECT (SELECT count(*) FROM logs) AS total,
+             (SELECT count(*) FROM logs WHERE text_match(body, 'failed')) AS failed
+    expect: { rows: [['5', '2']] }
+  # Two searches.
+  - query: |
+      SELECT (SELECT count(*) FROM logs WHERE text_match(body, 'failed')) AS failed,
+             (SELECT count(*) FROM logs WHERE text_match(body, 'ok')) AS ok
+    expect: { rows: [['2', '3']] }
+  - query: |
+      SELECT 'all' AS search, max(n) AS most FROM (SELECT service, count(*) AS n FROM logs GROUP BY service) g
+      UNION ALL
+      SELECT 'failed', max(n) FROM (SELECT service, count(*) AS n FROM logs WHERE text_match(body, 'failed') GROUP BY service) g
+      UNION ALL
+      SELECT 'ok', max(n) FROM (SELECT service, count(*) AS n FROM logs WHERE text_match(body, 'ok') GROUP BY service) g
+    expect: { rows: [['all', '3'], ['failed', '1'], ['ok', '2']] }
+  # A search above a search keeps the rows that match both.
+  - query: |
+      SELECT id FROM (SELECT * FROM logs WHERE text_match(body, 'failed')) f WHERE text_match(body, 'start')
+    expect: { rows: [['1']] }

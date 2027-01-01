@@ -4,4 +4,4 @@ expression: plan.display_indent().to_string()
 ---
 Projection: l.id
   SubqueryAlias: l
-    TableScan: logs
+    TableScan: logs, full_filters=[text_match(logs.body, Utf8("failed"))]

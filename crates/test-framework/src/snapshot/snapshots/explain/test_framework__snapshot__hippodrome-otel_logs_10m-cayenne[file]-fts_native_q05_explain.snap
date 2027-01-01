@@ -7,7 +7,7 @@ description: "Query: q05"
 +---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | Projection: count(Int64(1)) AS count(*)                                                                                                                           |
 |               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                                                                               |
-|               |     TableScan: otel_logs projection=[]                                                                                                                            |
+|               |     TableScan: otel_logs projection=[], full_filters=[text_match(otel_logs.Body, Utf8("+failed +send +order +confirmation +email +service +expected +post"))]     |
 | physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                                                                              |
 |               |   AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]                                                                                                       |
 |               |     CoalescePartitionsExec                                                                                                                                        |

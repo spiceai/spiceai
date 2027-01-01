@@ -5286,10 +5286,9 @@ async fn count_table_rows(
     count_rows_within(client, endpoint, read_key, sql, ROW_COUNT_TIMEOUT).await
 }
 
-/// Fails unless the full-text index answers every `text_match` query of the mix. When it does,
-/// the optimizer removes the `text_match(...)` call from the plan and scans the index. When it
-/// does not, the call stays in a filter that builds an in-memory index for every batch: the
-/// results are the same, but the run would not measure the index.
+/// Fails unless the full-text index answers every `text_match` query of the mix. When it does not,
+/// the call stays in a filter that builds an in-memory index for every batch: the results are the
+/// same, but the run would not measure the index.
 async fn require_text_match_from_index(
     cfg: &ScenarioConfig,
     ring: &ScenarioCorpusRing,
@@ -5318,14 +5317,14 @@ async fn require_text_match_from_index(
         .await
         .with_context(|| format!("EXPLAIN of query {} failed: {sql}", spec.name))?;
         checked += 1;
-        if plan.contains(TEXT_MATCH_CALL) {
+        if !INDEX_MATCH_NODES.iter().any(|node| plan.contains(node)) {
             not_from_index.push(spec.name);
         }
     }
     anyhow::ensure!(
         not_from_index.is_empty(),
         "the full-text index of {} does not answer text_match in {} of {checked} queries ({}): \
-         their plans still call text_match, which builds an index per batch",
+         their plans do not read it, and text_match builds an index per batch",
         cfg.args.search_table,
         not_from_index.len(),
         not_from_index.join(", ")
@@ -5337,8 +5336,10 @@ async fn require_text_match_from_index(
     Ok(())
 }
 
-/// What a plan shows while `text_match` is still a filter call, not an index scan.
 const TEXT_MATCH_CALL: &str = "text_match(";
+
+/// The plan nodes that read a full-text index, Tantivy or object-native.
+const INDEX_MATCH_NODES: [&str; 2] = ["TextMatchExec", "NativeMatchExec"];
 
 /// The `EXPLAIN` output of `sql`, as the response body text.
 async fn explain_within(
@@ -6829,7 +6830,7 @@ mod tests {
             let plan = if sql.contains("_unindexed") {
                 "Filter: text_match(t.body, Utf8(\\\"q\\\"))"
             } else {
-                "TableScan: t"
+                "TableScan: t, full_filters=[text_match(t.body, Utf8(\\\"q\\\"))]\\nTextMatchExec q=\\\"q\\\""
             };
             return (
                 StatusCode::OK,

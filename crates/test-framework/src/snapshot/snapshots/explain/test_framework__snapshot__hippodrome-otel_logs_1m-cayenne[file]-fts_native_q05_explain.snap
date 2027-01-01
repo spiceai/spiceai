@@ -2,15 +2,15 @@
 source: crates/test-framework/src/snapshot/mod.rs
 description: "Query: q05"
 ---
-+---------------+------------------------------------------------------+
-| plan_type     | plan                                                 |
-+---------------+------------------------------------------------------+
-| logical_plan  | Projection: count(Int64(1)) AS count(*)              |
-|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]  |
-|               |     TableScan: otel_logs projection=[]               |
-| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)] |
-|               |   ProjectionExec: expr=[1071 as count(Int64(1))]     |
-|               |     BytesProcessedExec                               |
-|               |       PlaceholderRowExec                             |
-|               |                                                      |
-+---------------+------------------------------------------------------+
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                          |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: count(Int64(1)) AS count(*)                                                                                                                       |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                                                                           |
+|               |     TableScan: otel_logs projection=[], full_filters=[text_match(otel_logs.Body, Utf8("+failed +send +order +confirmation +email +service +expected +post"))] |
+| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                                                                          |
+|               |   ProjectionExec: expr=[1071 as count(Int64(1))]                                                                                                              |
+|               |     BytesProcessedExec                                                                                                                                        |
+|               |       PlaceholderRowExec                                                                                                                                      |
+|               |                                                                                                                                                               |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------+

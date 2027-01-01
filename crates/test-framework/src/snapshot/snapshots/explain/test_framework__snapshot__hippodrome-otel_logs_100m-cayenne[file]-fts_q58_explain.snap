@@ -8,7 +8,7 @@ description: "Query: q58"
 | logical_plan  | Sort: cnt DESC NULLS FIRST, fetch=20                                                                                                                          |
 |               |   Projection: otel_logs.ScopeName, count(Int64(1)) AS cnt                                                                                                     |
 |               |     Aggregate: groupBy=[[otel_logs.ScopeName]], aggr=[[count(Int64(1))]]                                                                                      |
-|               |       TableScan: otel_logs projection=[ScopeName]                                                                                                             |
+|               |       TableScan: otel_logs projection=[ScopeName], full_filters=[text_match(otel_logs.Body, Utf8("Body:/charg.*/"))]                                          |
 | physical_plan | SortPreservingMergeExec: [cnt@1 DESC], fetch=20                                                                                                               |
 |               |   ProjectionExec: expr=[ScopeName@0 as ScopeName, count(Int64(1))@1 as cnt]                                                                                   |
 |               |     SortExec: TopK(fetch=20), expr=[count(Int64(1))@1 DESC], preserve_partitioning=[true]                                                                     |
