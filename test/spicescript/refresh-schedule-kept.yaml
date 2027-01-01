@@ -49,7 +49,7 @@ steps:
     eventually: 25s
 
   - stop: {}
-  - source-exec: { src: [ALTER TABLE items ADD COLUMN extra int NOT NULL DEFAULT 7, UPDATE items SET ver = 2] }
+  - source-exec: { src: [ALTER TABLE items ADD COLUMN extra int, "UPDATE items SET ver = 2, extra = 7"] }
   - sleep: 42s
   - start: {}
   - query: SELECT sum(ver) AS ver, sum(extra) AS extra FROM items
