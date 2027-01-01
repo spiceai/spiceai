@@ -55,6 +55,7 @@ sources:
         for path, text in {'users/ann@example.com/root.txt': 'drive root', 'me/reports/a.csv': 'id,Name\n1,ann\n2,bob\n', 'me/reports/b.csv': 'id,Name\n3,cat\n',
                            'me/reports-old/z.csv': 'id,Name\n9,old\n', 'me/notes.v1-old/z.txt': 'another folder',
                            'me/50% #1/plan#1.txt': 'number sign', 'me/50% #1/plan%231.txt': 'percent sign',
+                           'me/50% #1/private/p.txt': 'not listed',
                            'me/pair/p.csv': 'x,y\n1,2\n', 'me/notes.v1/n.txt': 'first account', 'me-2/notes.v1/n.txt': 'second account', 'me-2/reports/a.csv': 'id,Name\n8,eve\n', 'drives/b!d1/reports/a.csv': 'id,Name\n7,dan\n'}.items():
             os.makedirs(os.path.dirname(f'{ROOT}/{path}'), exist_ok=True)
             with open(f'{ROOT}/{path}', 'w') as f: f.write(text)
@@ -101,6 +102,8 @@ sources:
                 token = self.headers['Authorization'].removeprefix('Bearer ')
                 target = f'{ROOT}/{"me-2" if token == "token-me-2" else drive}/{(m[2] or "").strip("/")}'.rstrip('/')
                 if not os.path.exists(target): return self.answer(404, {'error': {'code': 'itemNotFound', 'message': path}})
+                if m[3] == '/children' and os.path.basename(target) == 'private':
+                    return self.answer(403, {'error': {'code': 'accessDenied', 'message': path}})
                 if m[3] == '/children':
                     return self.answer(200, {'value': [item(f'{target}/{name}') for name in sorted(os.listdir(target))]})
                 if m[3] is None: return self.answer(200, item(target))
@@ -304,9 +307,14 @@ steps:
   - assert-log: { count: { 'already registered under': 1 } }
     eventually: 20s
     only: two-accounts
-  # The other one loads.
-  - query: SELECT count(*) AS loaded FROM information_schema.tables WHERE table_name IN ('first', 'second')
-    expect: { rows: [[1]] }
+  # The other one loads, with the rows of its own account. `files` can add a row with id 4.
+  - http: { path: /v1/sql, body: "SELECT min(table_name) AS loaded, count(*) AS n FROM information_schema.tables WHERE table_name IN ('first', 'second')" }
+    expect: { json: [{ pointer: /0/n, equals: 1 }] }
+    capture: { loaded: /0/loaded }
+    eventually: 20s
+    only: two-accounts
+  - http: { path: /v1/sql, body: "SELECT '${captured.loaded}' AS loaded, string_agg(concat(id, \"Name\"), ',' ORDER BY id) AS found FROM ${captured.loaded} WHERE id <> 4" }
+    expect: { body-matches: '"first","found":"1ann,2bob,3cat"|"second","found":"8eve"' }
     eventually: 20s
     only: two-accounts
   - query: SELECT content FROM text_first
@@ -317,6 +325,7 @@ steps:
     expect: { rows: [[second account]] }
     eventually: 20s
     only: two-accounts
+  # Graph refuses to list the folder beside these two files, so reading them must not walk it.
   - query: SELECT content FROM number_sign
     expect: { rows: [[number sign]] }
     eventually: 20s

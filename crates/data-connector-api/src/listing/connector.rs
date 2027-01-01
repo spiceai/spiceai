@@ -2556,7 +2556,7 @@ fn unusable_source_error(
     crate::DataConnectorError::InvalidConfiguration {
         dataconnector,
         connector_component: ConnectorComponent::from(dataset),
-        message: format!("Invalid `from` for dataset '{}'", dataset.name),
+        message: format!("Invalid `from` for dataset '{}': {source}", dataset.name),
         source,
     }
 }
@@ -4547,12 +4547,13 @@ mod tests {
                 .create_text_table(&dataset, &refused, &extension, format)
                 .await
                 .expect_err("a name SFTP would ask for in another spelling");
-            let chain = error_chain_text(&err);
+            let message = err.to_string();
             assert!(
-                chain.contains("Invalid `from` for dataset 'test'")
-                    && chain.contains("over FTP or SFTP"),
-                "{chain}"
+                message.contains("Invalid `from` for dataset 'test': ")
+                    && message.contains("over FTP or SFTP"),
+                "{message}"
             );
+            let chain = error_chain_text(&err);
             assert!(!chain.contains(CANARY), "{chain}");
             assert!(!format!("{err:?}").contains(CANARY), "{err:?}");
         }

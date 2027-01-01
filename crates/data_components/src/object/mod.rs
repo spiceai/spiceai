@@ -43,6 +43,10 @@ pub(crate) struct ObjectStoreContext {
 
     /// Whether the store lists folder markers without the slash that tells them from files.
     lists_markers: bool,
+
+    /// Whether listing under an object's own path finds that object, so a scan of one object
+    /// does not walk the folders beside it.
+    lists_objects_by_path: bool,
 }
 
 /// Which of the objects below the prefix a scan reads. [`ObjectStore::list`] does not filter
@@ -74,6 +78,8 @@ impl ObjectStoreContext {
                 runtime_object_store::registry::source_scheme(url.scheme()),
                 "file" | "ftp" | "sftp" | "http" | "https" | "sharepoint"
             ),
+            lists_objects_by_path: runtime_object_store::registry::source_scheme(url.scheme())
+                == "sharepoint",
         })
     }
 
@@ -83,7 +89,14 @@ impl ObjectStoreContext {
 
     /// The objects a scan reads.
     fn list(&self) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.read(self.store.list(self.list_prefix().as_ref()))
+        self.read(self.store.list(self.listed_path().as_ref()))
+    }
+
+    fn listed_path(&self) -> Option<Path> {
+        match &self.selection {
+            Selection::Object(path, _) if self.lists_objects_by_path => Some(path.clone()),
+            _ => self.list_prefix(),
+        }
     }
 
     fn read(
@@ -457,6 +470,29 @@ mod tests {
             select("sharepoint://users/ann@example.com/n.txt", None),
             expected("ann@example.com/", "object ann@example.com/n.txt")
         );
+    }
+
+    /// `SharePoint` walks each folder below the path it lists; most stores list nothing for the
+    /// path of an object itself.
+    #[test]
+    fn lists_one_object_by_its_own_path_on_sharepoint_only() {
+        use super::*;
+
+        for (url, expected) in [
+            ("sharepoint://me/notes/n.txt", "notes/n.txt"),
+            (
+                "sharepoint://users/ann@example.com/n.txt",
+                "ann@example.com/n.txt",
+            ),
+            ("sharepoint://me/notes/", "notes"),
+            ("s3://bucket/notes/n.txt", "notes"),
+            ("sftp://host/notes/n.txt", "notes"),
+        ] {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let url = Url::parse(url).expect("valid url");
+            let ctx = ObjectStoreContext::try_new(store, &url, None).expect("parses");
+            assert_eq!(ctx.listed_path(), Some(Path::from(expected)), "{url}");
+        }
     }
 
     #[tokio::test]
