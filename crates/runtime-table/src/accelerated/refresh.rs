@@ -53,7 +53,7 @@ use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -990,8 +990,9 @@ pub struct Refresher {
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
     accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
-    /// Shared with the drain so it waits only for this generation's refresh saves.
-    pub(super) refresh_write: Arc<Mutex<()>>,
+    /// Saves and the drain are exclusive. Sibling copies can take their
+    /// initial snapshots concurrently, ordered against this generation's saves.
+    pub(super) refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -1615,6 +1616,7 @@ impl Refresher {
         let checkpoint_schema =
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
+        let full_refresh = matches!(acceleration_refresh_mode, AccelerationRefreshMode::Full(_));
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
             (AccelerationRefreshMode::Disabled, _) => {
                 // No refresh will checkpoint this acceleration, so its schema is recorded
@@ -1745,8 +1747,21 @@ impl Refresher {
                 .with_in_flight_revalidations(Arc::clone(in_flight_revalidations));
         }
 
-        let mut refresh_task_runner =
-            refresh_task_runner.build_with_refresh_write(Arc::clone(&self.refresh_write));
+        // The completion loop owns the handoff. Cancelling the loop must
+        // release the parent even if the child provider is still referenced.
+        let initial_copy = self
+            .synchronize_with
+            .as_ref()
+            .filter(|_| full_refresh)
+            .map(|copy| {
+                Arc::new(super::refresh_task::InitialCopy::new(
+                    &copy.refresher().refresh_write,
+                ))
+            });
+        let mut refresh_task_runner = refresh_task_runner.build_with_refresh_write(
+            Arc::clone(&self.refresh_write),
+            initial_copy.as_ref().map(Arc::downgrade),
+        );
 
         let (start_refresh, mut on_refresh_complete) = refresh_task_runner.start()?;
         // Handle for the refresh-completion handler below: cache invalidation
@@ -1918,6 +1933,9 @@ impl Refresher {
                         tracing::debug!("Starting scheduled refresh");
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, None)).await {
+                            if refresh_status.is_shutdown() {
+                                return;
+                            }
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
@@ -1952,6 +1970,9 @@ impl Refresher {
                         // already running cannot claim.
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, overrides_opt)).await {
+                            if refresh_status.is_shutdown() {
+                                return;
+                            }
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
@@ -2048,6 +2069,8 @@ impl Refresher {
                                 .refresher()
                                 .add_synchronized_table(synchronize_with.clone())
                                 .await;
+                            // A later parent save will now select this copy.
+                            drop(initial_copy);
                             return;
                         }
 
@@ -2159,7 +2182,7 @@ impl Refresher {
         let refresh_completion = self.refresh_completion.clone();
         let refresh_write = Arc::clone(&self.refresh_write);
         let changes_task = async move {
-            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write);
+            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write, None);
             if let Err(err) = refresh_task
                 .start_changes_stream(
                     refresh,
@@ -3133,6 +3156,52 @@ mod tests {
         .expect("a trigger without jitter refreshes while earlier ones wait out theirs");
         if let Some(handle) = handle {
             handle.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_scheduler_stops_after_the_runner_drains_at_shutdown() {
+        for (manual, shutdown) in [(false, false), (true, false), (false, true), (true, true)] {
+            let status = status::RuntimeStatus::new();
+            let mut refresh = Refresh::new(RefreshMode::Full);
+            if !manual {
+                refresh = refresh.check_interval(Duration::from_secs(1));
+            }
+            let (mut refresher, completion, trigger, scheduler) =
+                started_refresher(Arc::clone(&status), refresh).await;
+            assert_eq!(
+                timeout(Duration::from_secs(5), completion.any().wait())
+                    .await
+                    .expect("initial load completes"),
+                crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered
+            );
+
+            if shutdown {
+                status.mark_shutdown();
+            }
+            let mut tasks = Arc::get_mut(&mut refresher)
+                .expect("unique refresher")
+                .take_background_tasks();
+            let runner = tasks.pop().expect("refresh runner");
+            runner.abort();
+            assert!(runner.await.expect_err("runner was aborted").is_cancelled());
+
+            if manual {
+                trigger.send(None).await.expect("trigger reaches scheduler");
+            }
+            let mut scheduler = scheduler.expect("scheduler");
+            let result = timeout(Duration::from_secs(2), &mut scheduler).await;
+            if shutdown {
+                result
+                    .expect("the scheduler stops when the runner has drained")
+                    .expect("the scheduler exits normally");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "a live scheduler must keep accepting triggers"
+                );
+                scheduler.abort();
+            }
         }
     }
 

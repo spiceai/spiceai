@@ -265,6 +265,7 @@ fn manifest(table_id: &str, snapshot_id: &str, n: usize) -> Vec<SnapshotFile> {
             recorded_statistics: None,
             partition_values: None,
             sketch_pending: false,
+            layout: None,
         })
         .collect()
 }

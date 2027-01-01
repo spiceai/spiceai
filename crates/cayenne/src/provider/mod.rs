@@ -97,9 +97,11 @@ mod finish_when_dropped;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
 pub(crate) mod hand_over;
+pub(crate) mod held_rows;
 pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
+pub(crate) mod key_vector_spans;
 pub(crate) mod left_keys;
 pub(crate) mod lookup_index;
 pub(crate) mod maintenance;
@@ -167,6 +169,7 @@ pub use compaction::{
 };
 pub use context::CayenneContext;
 pub use hand_over::WritePermit;
+pub use held_rows::{HeldRows, INGEST_LOG_CHECKPOINT, TableHeldRows};
 pub use inline_flush::{InlineFlushHold, InlineFlushStep};
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
@@ -192,8 +195,9 @@ pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
 pub use staged_files::merged_snapshot::{HandedOutMerge, MergedSnapshot};
 pub use staged_files::{
-    StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
-    StagedTextRun, StagedTextRunFile, check_test_settings as check_staged_test_settings,
+    StageAs, StagedBatch, StagedBatchId, StagedCheckpoint, StagedCommit, StagedFile, StagedRows,
+    StagedRowsBound, StagedTextRun, StagedTextRunFile,
+    check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
@@ -201,7 +205,7 @@ pub use table::{
     BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
     FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
     LookupIndexSnapshotHold, MergeCommitOutcome, PartlyVisibleBatch, PreparedAppendSnapshotPublish,
-    ScanViewReuse, SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
+    ScanViewReuse, SnapshotDirPins, TextQueryHold, commit_lags, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -352,6 +356,17 @@ pub enum Error {
     /// table can be used.
     #[snafu(display("Table '{table}' may be in an inconsistent state: {message}"))]
     IncompleteWrite { table: String, message: String },
+
+    /// An UPDATE whose change committed, after which making it visible on
+    /// this instance failed. The table refuses work until it is reloaded from
+    /// its catalog, and the statement must not run again.
+    #[snafu(display(
+        "Failed to show the committed UPDATE of dataset '{table}' to queries: {source}. The UPDATE committed, so do not run it again. The dataset reloads before it serves queries again. Report this at https://github.com/spiceai/spiceai/issues"
+    ))]
+    UpdateCommittedUnpublished {
+        table: String,
+        source: tokio::task::JoinError,
+    },
 
     /// A transaction across datasets whose outcome Spice could not learn: it
     /// committed on all of them or on none. The message names the datasets,

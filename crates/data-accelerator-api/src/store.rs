@@ -21,7 +21,7 @@ limitations under the License.
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
+use arrow::array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use arrow_tools::schema_evolution::WideningPlan;
 use async_trait::async_trait;
@@ -146,6 +146,88 @@ pub struct StagedRowsBound {
     pub max_bytes: usize,
 }
 
+/// Where a table keeps the log of the writes it acknowledges before it commits
+/// them. A stager appends a write to a log in `dir`, holds its rows in `held`
+/// by its position in the log, and acknowledges it; it then stages the write
+/// with a [`StagedCheckpoint`] named `checkpoint` that covers that position.
+#[derive(Debug, Clone)]
+pub struct IngestLogHome {
+    /// The committed head names a log whose segment must be present.
+    pub recovery_required: bool,
+    /// On a follower only, the position already in its committed listing.
+    /// It may inspect later records at registration, never open a writer.
+    pub follow_after: Option<u64>,
+    /// The log's local directory.
+    pub dir: std::path::PathBuf,
+    /// The name of the checkpoint the log's writes commit with.
+    pub checkpoint: String,
+    /// The rows of the writes acknowledged and not committed.
+    pub held: Arc<dyn HeldRows>,
+}
+
+/// The rows of the writes a table's stager acknowledged before the table
+/// committed them: a query reads them beside the table's committed rows, each
+/// row once, until a staged batch whose checkpoint covers them commits.
+pub trait HeldRows: std::fmt::Debug + Send + Sync {
+    /// Check the writer generation of the table the log was opened for. A
+    /// replacement table can have permission to write while this one has lost it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the table's refusal when it may no longer accept an export.
+    fn ensure_writes_allowed(&self) -> Result<(), String>;
+
+    /// A failed log inspection or replay, when one has completed. A table
+    /// awaiting its first replay has no inspection error yet.
+    fn inspection_error(&self) -> Option<String>;
+
+    /// One permit covers an append through its durable acknowledgement and
+    /// held-row publication. An UPDATE reserves all permits before draining
+    /// acknowledged rows and keeps them until its write completes.
+    fn acknowledgement_permits(&self) -> Arc<tokio::sync::Semaphore>;
+
+    /// Holds `rows`, acknowledged at `position` of the log.
+    fn hold(&self, position: u64, rows: Vec<RecordBatch>);
+
+    /// The table committed every write through `position` and reads it from
+    /// its own rows: the held rows give them up, if they have not already.
+    fn release_through(&self, position: u64);
+
+    /// The dataset's ingest log is open, and its writes are acknowledged there from now on:
+    /// the dataset reports how long the oldest held write has waited for its commit.
+    fn log_attached(&self);
+
+    /// Complete a replica inspection or report an unsuccessful writer
+    /// open. A failure here affects only the provider being installed.
+    fn finish_inspection(&self, error: Option<String>);
+
+    /// Publish the result of replay while holding the exclusive log lock.
+    /// Damage found by the writer prevents every provider serving partial rows.
+    /// `verified_through` bounds the readable prefix that the log owner may
+    /// commit before reopening a damaged file, starting at its checkpoint.
+    /// `replay_slice` is the prefix shared by that owner's staged batches; no other
+    /// writer may commit while replay reports damage.
+    fn finish_replay(
+        &self,
+        error: Option<String>,
+        verified_through: u64,
+        replay_slice: Option<&str>,
+    );
+}
+
+/// The part of a source that a staged batch holds
+/// ([`AcceleratedStore::stage_batch`]): the rows of the source named `name`
+/// past position `after`, through `position`. The dataset keeps the position
+/// it has committed for each name, `0` before any, and moves it to `position`
+/// in the commit that adds the batch's rows. A batch commits only while the
+/// dataset is at `after`, so a source's rows commit once each and in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedCheckpoint {
+    pub name: String,
+    pub after: u64,
+    pub position: u64,
+}
+
 /// A batch [`AcceleratedStore::stage_batch`] staged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedBatch {
@@ -231,6 +313,12 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// most `max_rows_bytes` as carried, the most its sender can send to the
     /// publisher in one message.
     ///
+    /// With `checkpoint`, the batch holds that part of a source: it commits
+    /// only while the dataset is at the position the part follows, and is
+    /// [`PublishOutcome::Refused`] otherwise. Its stager then reads the
+    /// dataset's position back ([`Self::staged_checkpoints`]) and stages
+    /// what lies past it.
+    ///
     /// # Errors
     /// Returns an error if the table cannot stage appends, the write fails,
     /// or the batch cannot be staged in the form asked for.
@@ -241,7 +329,35 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
         number: u64,
         stage_as: StageBatchAs,
         max_rows_bytes: usize,
+        checkpoint: Option<StagedCheckpoint>,
     ) -> Result<StagedBatch, BoxError>;
+
+    /// The table's ingest write-ahead log, when the table can keep one
+    /// ([`IngestLogHome`]). `None` when it keeps none (its data is not in a
+    /// local directory or it takes no staged batches). Followers only inspect
+    /// an inactive log and acknowledge at the dataset commit. No default,
+    /// so every implementation answers for itself.
+    async fn ingest_log(&self) -> Result<Option<IngestLogHome>, BoxError>;
+
+    /// Records in the table's location whether its ingest log may hold writes the table has
+    /// not committed, durably before this returns. While it may, a build that keeps no ingest
+    /// log refuses the location, and so does not serve the dataset without those writes. A
+    /// stager records `true` before its log takes a write, and `false` once the log holds
+    /// none. No default, so every implementation answers for itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table keeps no ingest log, or the record is not stored.
+    async fn set_ingest_log_open(&self, open: bool) -> Result<(), BoxError>;
+
+    /// The position the dataset has committed for each source its staged
+    /// batches named ([`StagedCheckpoint`]); a source no batch has committed
+    /// is absent. No default, so every implementation answers for itself.
+    ///
+    /// # Errors
+    /// Returns an error if the table keeps no such positions, or they cannot
+    /// be read.
+    async fn staged_checkpoints(&self) -> Result<Vec<(String, u64)>, BoxError>;
 
     /// Commits the staged batch `batch` ([`Self::stage_batch`]) exactly once:
     /// a resent batch is [`PublishOutcome::AlreadyCommitted`].
@@ -298,6 +414,11 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     async fn takes_versioned_append(&self) -> bool;
 
     async fn prepare_scan_view_for_reads(&self);
+
+    /// Makes every scan that starts after this call read at least the writes
+    /// visible now, even where the store lets a scan reuse a slightly older
+    /// view of the table.
+    fn retire_scan_views(&self);
 
     /// Confirms the table's committed head and returns the catalog revision the
     /// table now holds. A replica calls it to learn when the writer committed, so

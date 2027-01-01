@@ -104,3 +104,9 @@ path = "tests/integration.rs"
 [[test]]
 name = "footer_cache_accounting"
 path = "tests/footer_cache_accounting.rs"
+
+# Installs a counting `#[global_allocator]` to measure what a decimal column's
+# export to Arrow allocates.
+[[test]]
+name = "decimal_export_allocation"
+path = "tests/decimal_export_allocation.rs"
