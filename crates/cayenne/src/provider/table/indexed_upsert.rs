@@ -42,7 +42,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Weak};
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::Buffer;
 use vortex::dtype::Nullability;
 use vortex::expr::{get_item, pack, root};
@@ -606,9 +606,8 @@ impl IndexedUpsertValidation {
                     return Ok(None);
                 }
                 let mut ctx = session.create_execution_ctx();
-                let array = session
-                    .arrow()
-                    .execute_arrow(chunk, Some(&target), &mut ctx)
+                let array = chunk
+                    .execute_arrow(Some(&target), &mut ctx)
                     .map_err(external)?;
                 let decoded = RecordBatch::from(array.as_struct_opt().ok_or_else(|| {
                     internal_datafusion_err!("Indexed key verification did not return a struct")

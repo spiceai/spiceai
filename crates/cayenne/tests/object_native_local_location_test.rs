@@ -810,7 +810,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     use tantivy::tokenizer::{SimpleTokenizer, TextAnalyzer};
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
-    use vortex::arrow::ArrowSessionExt;
+    use vortex::arrow::ExecuteArrowExt;
     use vortex::file::OpenOptionsSessionExt;
     use vortex_session::VortexSession;
 
@@ -1068,10 +1068,9 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     let mut ids_in_file = Vec::new();
     while let Some(chunk) = stream.next().await {
         let mut execution = session.create_execution_ctx();
-        let arrow_session = execution.session().clone();
-        let arrow = arrow_session
-            .arrow()
-            .execute_arrow(chunk.expect("read Vortex rows"), None, &mut execution)
+        let arrow = chunk
+            .expect("read Vortex rows")
+            .execute_arrow(None, &mut execution)
             .expect("convert the Vortex rows");
         let batch = RecordBatch::from(arrow.as_struct().clone());
         let id = batch
