@@ -214,7 +214,7 @@ impl DataSink for WriteBackDataSink {
             ))
         })?;
 
-        self.refresher.set_initial_load_completed(true);
+        self.refresher.set_written_directly();
         // Marked here, not at plan time: a write-back write is refused unless it is
         // in a transaction, and that is decided when this sink executes, so the
         // planner cannot know yet whether the table will change. This is the
