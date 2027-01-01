@@ -938,13 +938,16 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
     let mut full = false;
     let mut gather = Duration::ZERO;
     let mut last_group = 0;
+    let mut deferred = None;
     // Keep the remaining encoded size across segment boundaries. Even a
     // zero-length payload occupies a frame header.
     let mut waiting_bytes = 0usize;
     loop {
         // Poll for a pending stop even if a prior append left a full
         // group waiting, for example at a segment boundary.
-        let mut next = if waiting.is_empty() || full {
+        let mut next = if deferred.is_some() {
+            deferred.take()
+        } else if waiting.is_empty() || full {
             let command = commands.recv_timeout(WITNESS_AFTER).or_else(|idle| {
                 gather = Duration::ZERO;
                 if failed.is_none()
@@ -1017,10 +1020,17 @@ fn write<S: Storage>(mut engine: Engine<S>, commands: &mpsc::Receiver<Command>, 
                 }
                 (Command::Release(seq), _) => {
                     engine.release_through(seq);
-                    // When space was already available, yield to pending
-                    // writes so a stream of releases cannot starve them.
-                    // Otherwise inspect the next queued command.
+                    // A release can land between two queued exports. Keep
+                    // them in one group without waiting for another export
+                    // or letting a stream of releases starve pending writes.
                     if !full && !waiting.is_empty() {
+                        if waiting_bytes < engine.max_group_bytes() {
+                            next = commands.try_recv().ok();
+                            if matches!(next, Some(Command::Append(..))) {
+                                continue;
+                            }
+                            deferred = next;
+                        }
                         break;
                     }
                     full = false;
