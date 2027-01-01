@@ -870,31 +870,34 @@ impl Runtime {
         Ok(connector)
     }
 
-    /// Builds the connector of an edited `ds` if initializing `accelerator` deletes the
-    /// files the registered table reads, so an edit that cannot load leaves that table
-    /// whole. `None` when nothing is deleted, or when the accelerator refuses `ds`, which
-    /// its initialization reports: building a connector can start work of its own.
+    /// Whether initializing the accelerator of an edited `ds` deletes the files that
+    /// its registered table reads.
+    fn recreates_serving_acceleration(&self, ds: &Dataset) -> bool {
+        ds.acceleration.as_ref().is_some_and(|acceleration| {
+            acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
+        }) && self.df.table_exists(&ds.name)
+    }
+
+    /// Builds the connector of an edited `ds` before its acceleration is recreated, so an
+    /// edit that cannot load leaves the serving table whole. Returns the connector to load
+    /// with, or `None` for a sink: it takes its schema from the stored acceleration, so it
+    /// is built again once that is gone.
     async fn connector_before_recreate(
         &self,
         ds: &Arc<Dataset>,
-        accelerator: &dyn data_accelerator_api::DataAccelerator,
     ) -> Result<Option<Arc<dyn DataConnector>>> {
-        if !ds.acceleration.as_ref().is_some_and(|acceleration| {
-            acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
-        }) || !self.df.table_exists(&ds.name)
-            || accelerator.validate_init(ds.as_ref()).await.is_err()
-        {
-            return Ok(None);
-        }
         self.dataset_loads.attempting(&ds.name);
-        self.get_dataconnector_from_dataset(Arc::clone(ds))
-            .await
-            .map(Some)
-            .map_err(|err| {
+        match self.get_dataconnector_from_dataset(Arc::clone(ds)).await {
+            Ok(connector) => Ok((!runtime_acceleration::acceleration::is_sink_connector(
+                ds.source(),
+            ))
+            .then_some(connector)),
+            Err(err) => {
                 let err = self.report_connector_failure(ds, err);
                 tracing::error!("Unable to update dataset {}: {err}", ds.name);
-                err
-            })
+                Err(err)
+            }
+        }
     }
 
     /// Reports a dataset's connector construction failure and returns the error to
@@ -1128,6 +1131,7 @@ impl Runtime {
         // resolver hook in `datafusion::create_logical_plan` will
         // trigger `ensure_ready` on first reference.
         if bootstrap_status.is_none()
+            && !bootstrap_status.has_connector()
             && self.is_deferral_eligible(&ds)
             && let Some(deferred_schema) = self.try_static_schema_for_dataset(&ds).await
         {
@@ -4900,27 +4904,41 @@ impl Runtime {
                     }
                 }
 
-                let connector = match initialized_for {
-                    InitializedFor::Edit => {
-                        match self
-                            .connector_before_recreate(&ds, accelerator.as_ref())
-                            .await
-                        {
-                            Ok(connector) => connector,
-                            Err(err) => return (ds.name.clone(), Err(err)),
-                        }
-                    }
-                    InitializedFor::Load => None,
+                // A connector can start work of its own when it is built, so the
+                // accelerator accepts the edit first.
+                let recreates_serving = matches!(initialized_for, InitializedFor::Edit)
+                    && self.recreates_serving_acceleration(&ds);
+                let validated = if recreates_serving {
+                    accelerator.validate_init(ds.as_ref()).await
+                } else {
+                    Ok(())
                 };
-
-                let initialized = match claim {
-                    Some(claim) => {
-                        df.initialize_claimed_accelerator(Arc::clone(&ds), accelerator, claim)
-                            .await
+                let mut connector = None;
+                let initialized = match validated {
+                    Err(source) => {
+                        Err(crate::datafusion::Error::AcceleratorInitialization { source })
                     }
-                    None => {
-                        df.initialize_accelerator(Arc::clone(&ds), accelerator)
-                            .await
+                    Ok(()) => {
+                        if recreates_serving {
+                            connector = match self.connector_before_recreate(&ds).await {
+                                Ok(connector) => connector,
+                                Err(err) => return (ds.name.clone(), Err(err)),
+                            };
+                        }
+                        match claim {
+                            Some(claim) => {
+                                df.initialize_claimed_accelerator(
+                                    Arc::clone(&ds),
+                                    accelerator,
+                                    claim,
+                                )
+                                .await
+                            }
+                            None => {
+                                df.initialize_accelerator(Arc::clone(&ds), accelerator)
+                                    .await
+                            }
+                        }
                     }
                 };
                 match initialized.map_err(|error| match error {
@@ -8943,6 +8961,8 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
     #[derive(Debug, Default)]
     struct RecordingAccelerator {
         initialized: std::sync::atomic::AtomicBool,
+        /// Makes the next `validate_init` fail, and only that one.
+        fails_validation: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingAccelerator {
@@ -8953,6 +8973,19 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
     #[async_trait::async_trait]
     impl data_accelerator_api::DataAccelerator for RecordingAccelerator {
+        async fn validate_init(
+            &self,
+            _source: &dyn AccelerationSource,
+        ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if self
+                .fails_validation
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("the test accelerator refuses this once".into());
+            }
+            Ok(())
+        }
+
         async fn stored_replica_table(
             &self,
             _source: &dyn runtime_acceleration::AccelerationSource,
@@ -9476,6 +9509,22 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             .ctx
             .register_table(ds.name.clone(), empty_table())
             .expect("to register the serving table");
+
+        // Refused before the connector is built. Validated again, the accelerator would
+        // accept the edit.
+        accelerator
+            .fails_validation
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            runtime
+                .initialize_accelerators(std::slice::from_ref(&ds), None, InitializedFor::Edit)
+                .await
+                .remove(&ds.name)
+                .expect("a result for the edit")
+                .is_err()
+        );
+        assert!(!accelerator.was_initialized(), "nothing was deleted");
+        assert_eq!(builds.available_permits(), 1, "and no connector was built");
 
         let bootstrap = runtime
             .initialize_accelerators(std::slice::from_ref(&ds), None, InitializedFor::Edit)

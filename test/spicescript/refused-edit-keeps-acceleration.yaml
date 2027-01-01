@@ -88,3 +88,20 @@ steps:
     eventually: 15s
   - query: SELECT id, v FROM untouched ORDER BY id
     expect: { rows: [['1', a1], ['2', a2]] }
+
+  # A sink stores no rows of the source it replaces, and takes the schema of its first write.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: sink:untouched
+            name: untouched
+            access: read_write
+            acceleration: { enabled: true, engine: cayenne, mode: file_create }
+  - assert-log: { contains: 'Dataset untouched registered .sink:untouched' }
+    eventually: 15s
+  - flight-put:
+      dataset: untouched
+      columns: [{ other: Int64 }]
+      rows: [[7]]
+  - query: SELECT * FROM untouched
+    expect: { rows: [['7']] }

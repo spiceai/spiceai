@@ -1272,6 +1272,13 @@ impl AcceleratorBootstrap {
         }
     }
 
+    /// Whether [`Self::take_connector`] has a connector to give.
+    pub(crate) fn has_connector(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.state.lock().connector.is_some())
+    }
+
     /// Takes the connector of [`Self::keep_connector`], which only one load uses.
     pub(crate) fn take_connector(&self) -> Option<Arc<dyn DataConnector>> {
         self.owner
