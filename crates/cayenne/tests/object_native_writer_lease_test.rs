@@ -6329,6 +6329,65 @@ async fn a_drop_replaces_a_dataset_while_its_consumer_is_declined() {
     }
 }
 
+/// A drop that writes a dataset alone, while another dataset keeps their
+/// consumer declined here, is cancelled with its commit on its way. No renewal
+/// takes that dataset over here, so the log settles the commit itself: it
+/// serves the dataset again, and the drop can no longer land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_drop_of_a_declined_consumers_dataset_settles_its_commit() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let units = cayenne::metastore::object_native::WriteUnits::default()
+        .with_consumer("postgres slot shared", &["orders", "audit"]);
+    let a = Node::start(&store, "a", units).await;
+    for dataset in ["orders", "audit"] {
+        a.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("A creates the copy");
+    }
+    wait_for(LEASE * 2, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+
+    // The drop takes the log over, and then commits.
+    let head = a.catalog.dataset_log("orders").expect("a log").join("head");
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    requests.arm(
+        Op::Cas,
+        move |path: &Path| {
+            path == &head && writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        },
+        Fault::Stall,
+    );
+    let catalog = Arc::clone(&a.catalog);
+    let drop = tokio::spawn(async move { catalog.drop_table("orders").await });
+    let late = requests.wait_held(None).await;
+    drop.abort();
+    assert!(
+        drop.await
+            .expect_err("the drop is cancelled")
+            .is_cancelled()
+    );
+
+    wait_for(Duration::from_secs(15), "A serves orders again", || {
+        !a.catalog.is_reading_back("orders")
+    })
+    .await;
+    requests
+        .deliver(late)
+        .await
+        .expect_err("the drop can no longer land");
+    a.catalog
+        .get_table("orders")
+        .await
+        .expect("orders was not dropped");
+}
+
 /// A drop of a dataset another instance writes is still refused while its
 /// consumer is declined here: that instance holds the dataset's own lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6822,6 +6881,15 @@ async fn lose_a_commit_in_flight(
     lose_the_commit_of(write, instance, head, head_down).await
 }
 
+/// The rows `table` answers with a second given, `None` when it does not.
+async fn rows_answered(table: Arc<dyn TableProvider>) -> Option<usize> {
+    let count = async { SessionContext::new().read_table(table)?.count().await };
+    tokio::time::timeout(Duration::from_secs(1), count)
+        .await
+        .ok()?
+        .ok()
+}
+
 /// Run `write` on `instance`, and lose the answer to its commit while the
 /// commit is still on its way, with the head unreadable while `head_down`.
 /// Returns the write and the held commit, once the dataset reads its state back.
@@ -6867,6 +6935,11 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
     let b = Instance::start_with_config(&objects, "b", LEASE, None, quick_retries()).await;
     b.open_table(&data_url).await;
     let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+    // A table opened again beside the one that writes, as a query planned
+    // before a reload reads it: no write of its own holds its scans.
+    let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
+    a.open_table(&data_url).await;
+    assert_eq!(rows_answered(Arc::clone(&earlier)).await, Some(10));
 
     let of_head = head.clone();
     b.requests
@@ -6890,6 +6963,11 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
     assert!(
         !write.is_finished(),
         "A's write learned an outcome while its commit could still land"
+    );
+    assert_eq!(
+        rows_answered(earlier).await,
+        None,
+        "A answers a query without rows that can still land"
     );
     assert!(a.native.is_reading_back(TABLE));
 
@@ -7012,6 +7090,9 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
         let head = a.native.dataset_log(TABLE).expect("a log").join("head");
         let before = a.head_generation(&objects).await;
         let (count, sum) = expected(1..=10);
+        let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
+        a.open_table(&data_url).await;
+        assert_eq!(rows_answered(Arc::clone(&earlier)).await, Some(10));
 
         a.requests
             .gate_reads(|path: &Path| path.as_ref().contains("/leases/"));
@@ -7027,6 +7108,11 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
         assert!(
             a.native.is_reading_back(TABLE),
             "lands={lands}: the dataset serves a state the UPDATE can still change"
+        );
+        assert_eq!(
+            rows_answered(earlier).await,
+            None,
+            "lands={lands}: a query answers rows the UPDATE can still change"
         );
         assert_eq!(a.head_generation(&objects).await, before, "lands={lands}");
 
