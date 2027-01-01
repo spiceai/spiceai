@@ -58,22 +58,31 @@ pub async fn scan_source(
     let sendable: Vec<Expr> = for_source.iter().flatten().cloned().collect();
     let mut support = filter_support(source, &sendable)?.into_iter();
     let mut pushed = Vec::with_capacity(filters.len());
-    let mut residual = Vec::new();
+    // Applied to the source's rows before and after the cast to the table's types.
+    let mut before_cast = Vec::new();
+    let mut after_cast = Vec::new();
     for (filter, sent) in filters.iter().zip(for_source) {
-        let support = sent
-            .as_ref()
-            .and_then(|_| support.next())
+        let Some(sent) = sent else {
+            after_cast.push(filter.clone());
+            continue;
+        };
+        let support = support
+            .next()
             .unwrap_or(TableProviderFilterPushDown::Unsupported);
         if support != TableProviderFilterPushDown::Exact {
-            residual.push(filter.clone());
+            before_cast.push(sent.clone());
         }
         if support != TableProviderFilterPushDown::Unsupported {
-            pushed.extend(sent);
+            pushed.push(sent);
         }
     }
 
     let mut fields = output_schema.fields().to_vec();
-    for column in residual.iter().flat_map(Expr::column_refs) {
+    for column in before_cast
+        .iter()
+        .chain(&after_cast)
+        .flat_map(Expr::column_refs)
+    {
         if !fields.iter().any(|field| *field.name() == column.name) {
             let index = table_schema.index_of(&column.name)?;
             fields.push(Arc::clone(&table_schema.fields()[index]));
@@ -92,11 +101,13 @@ pub async fn scan_source(
         output_schema.metadata().clone(),
     ));
 
-    let limit_in_source = limit.filter(|_| residual.is_empty());
+    let limit_in_source = limit.filter(|_| before_cast.is_empty() && after_cast.is_empty());
     let plan = source
         .scan(state, Some(&projection), &pushed, limit_in_source)
         .await?;
-    let plan = wrap_with_filter(cast_to(plan, read_schema), state, &residual)?;
+    let plan = cast_to(plan, Arc::new(source_schema.project(&projection)?));
+    let plan = wrap_with_filter(plan, state, &before_cast)?;
+    let plan = wrap_with_filter(cast_to(plan, read_schema), state, &after_cast)?;
     let plan = cast_to(plan, output_schema);
     if limit_in_source == limit {
         return Ok(plan);
