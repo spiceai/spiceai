@@ -174,8 +174,8 @@ pub enum RefreshOnStartup {
     Always,
     /// Keep the refresh schedule across restarts: refresh at startup only when there
     /// is no existing acceleration, when `refresh_check_interval` has elapsed since its
-    /// last refresh, or when a `refresh_cron` time has passed since then. The refresh runs in the background while an existing
-    /// acceleration serves queries.
+    /// last refresh, or when a `refresh_cron` time has passed since then. The refresh
+    /// runs in the background while an existing acceleration serves queries.
     #[default]
     Auto,
 }

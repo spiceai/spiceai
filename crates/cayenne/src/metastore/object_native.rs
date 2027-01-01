@@ -208,7 +208,7 @@ struct UnresolvedAttempt {
 /// dropped, and each scope learns it ([`crate::catalog::ScopeChanges`]).
 struct Unconfirmed {
     scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
-    why: crate::catalog::Dropped,
+    message: String,
     /// The commit's prepared attempt, whose outcome the history the log reads
     /// back tells without sending it again; `None` before it is prepared and
     /// once it is known not to have landed.

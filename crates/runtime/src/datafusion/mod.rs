@@ -6992,9 +6992,9 @@ impl DataFusion {
             .await?;
 
         // Engine DDL committed; persist the canonical schema (keeping the stored
-        // refresh_sql and refresh time) so restarts classify against the evolved schema. An acceleration
-        // no refresh has loaded (a `sink`) records the schema alone, so the evolution
-        // does not turn its record into a load.
+        // refresh_sql and refresh time) so restarts classify against the evolved
+        // schema. An acceleration no refresh has loaded (a `sink`) records the schema
+        // alone, so the evolution does not turn its record into a load.
         if checkpoint.exists().await {
             checkpoint.set_schema(&plan.evolved_schema).await?;
         } else {

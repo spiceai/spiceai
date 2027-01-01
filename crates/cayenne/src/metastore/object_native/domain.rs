@@ -3022,8 +3022,7 @@ impl Inner {
             &format!(
                 "{} read its state back from what committed, so a change that had not committed was not saved; retry it.",
                 subject(&self.dataset)
-            )
-            .into(),
+            ),
         );
         next.outcomes = std::mem::take(&mut self.outcomes);
     }
@@ -3084,25 +3083,25 @@ impl Inner {
     /// so the scopes are told in the same step that installs that history.
     pub(super) fn drop_unconfirmed(&mut self, message: String, carried_landed: bool) {
         let unconfirmed = self.unconfirmed.take();
-        let pending_why = unconfirmed
+        let pending_message = unconfirmed
             .as_ref()
-            .map_or_else(|| message.into(), |unconfirmed| unconfirmed.why.clone());
+            .map_or(message, |unconfirmed| unconfirmed.message.clone());
         // The writes waiting on those changes learn it too, each with the
         // same error ([`super::group_commit::BufferOutcomes`]).
         let mut dropped = Vec::new();
         for buffer in std::mem::take(&mut self.pending) {
             dropped.extend(buffer.ids);
             for scope in buffer.scopes {
-                scope.dropped_by(&pending_why);
+                scope.dropped_by(&pending_message);
             }
         }
-        self.outcomes.failed(dropped, &pending_why);
+        self.outcomes.failed(dropped, &pending_message);
         let Some(unconfirmed) = unconfirmed else {
             return;
         };
         if !carried_landed {
             for scope in unconfirmed.scopes {
-                scope.dropped_by(&unconfirmed.why);
+                scope.dropped_by(&unconfirmed.message);
             }
         }
     }
