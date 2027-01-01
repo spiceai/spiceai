@@ -17,24 +17,70 @@ limitations under the License.
 use bb8::CustomizeConnection;
 use bb8_oracle::OracleConnectionManager;
 use oracle::{Connection, Connector};
+use parking_lot::Mutex;
 use snafu::ResultExt;
 use std::sync::Arc;
+use std::time::Instant;
+use util::single_line;
 
-use crate::oracle::{ConnectionSnafu, OracleInitSnafu};
+use crate::oracle::{ConnectionSnafu, OracleInitSnafu, TaskJoinSnafu};
 
 #[derive(Debug)]
 pub struct OracleConnectionPool {
     pool: bb8::Pool<OracleConnectionManager>,
+    last_error: LastConnectionError,
+}
+
+/// The pool's last connection error, for any caller, unless it has opened a connection since. The
+/// pool retries until the caller's wait ends, and then reports only that the wait timed out.
+#[derive(Debug, Clone, Default)]
+struct LastConnectionError(Arc<Mutex<Option<(Instant, String)>>>);
+
+impl bb8::ErrorSink<bb8_oracle::Error> for LastConnectionError {
+    fn sink(&self, error: bb8_oracle::Error) {
+        let reason = match error {
+            bb8_oracle::Error::Database(e) => e
+                .db_error()
+                .map_or_else(|| e.to_string(), |db| db.message().to_string()),
+            bb8_oracle::Error::Panic(e) => e.to_string(),
+        };
+        *self.0.lock() = Some((Instant::now(), reason));
+    }
+
+    fn boxed_clone(&self) -> Box<dyn bb8::ErrorSink<bb8_oracle::Error>> {
+        Box::new(self.clone())
+    }
+}
+
+impl LastConnectionError {
+    fn clear(&self) {
+        *self.0.lock() = None;
+    }
+
+    /// The error for a wait that began at `started` and ended without a connection. An error from
+    /// before the wait may be from an earlier outage, so it is not given as the reason.
+    fn explain(&self, started: Instant, error: bb8::RunError<bb8_oracle::Error>) -> super::Error {
+        if !matches!(error, bb8::RunError::TimedOut) {
+            return super::Error::ConnectionPoolError {
+                source: error.into(),
+            };
+        }
+        match &*self.0.lock() {
+            Some((at, reason)) if *at >= started => super::Error::ConnectionTimedOut {
+                reason: single_line(reason).trim_end_matches('.').to_string(),
+            },
+            _ => super::Error::NoConnectionAvailable,
+        }
+    }
 }
 
 impl OracleConnectionPool {
     pub async fn get(&self) -> super::Result<bb8::PooledConnection<'_, OracleConnectionManager>> {
-        let conn = self
-            .pool
+        let started = Instant::now();
+        self.pool
             .get()
             .await
-            .map_err(|err| super::Error::ConnectionPoolError { source: err.into() })?;
-        Ok(conn)
+            .map_err(|err| self.last_error.explain(started, err))
     }
 
     /// Like [`get`](Self::get) but returns a `'static` connection (tied to an
@@ -44,16 +90,18 @@ impl OracleConnectionPool {
     pub async fn get_owned(
         &self,
     ) -> super::Result<bb8::PooledConnection<'static, OracleConnectionManager>> {
+        let started = Instant::now();
         self.pool
             .get_owned()
             .await
-            .map_err(|err| super::Error::ConnectionPoolError { source: err.into() })
+            .map_err(|err| self.last_error.explain(started, err))
     }
 }
 
 #[derive(Debug)]
 pub struct SetTimezoneCustomizer {
     pub timezone: String,
+    last_error: LastConnectionError,
 }
 
 #[async_trait::async_trait]
@@ -68,6 +116,7 @@ impl CustomizeConnection<Arc<Connection>, bb8_oracle::Error> for SetTimezoneCust
         // of the connection) so every pool acquire doesn't stall the async
         // runtime thread.
         let conn = Arc::clone(conn);
+        let last_error = self.last_error.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 conn.execute(&sql, &[])
@@ -77,7 +126,9 @@ impl CustomizeConnection<Arc<Connection>, bb8_oracle::Error> for SetTimezoneCust
             .await
             // A join failure (task panic/cancel) maps to the pool's dedicated
             // `Panic` variant.
-            .map_err(bb8_oracle::Error::Panic)?
+            .map_err(bb8_oracle::Error::Panic)??;
+            last_error.clear();
+            Ok(())
         })
     }
 }
@@ -186,19 +237,65 @@ pub async fn connect(
         params.connect_string.clone(),
     );
 
-    // verify connection to an Oracle server
-    let _ = connector.connect().context(ConnectionSnafu)?;
+    // Verify the connection. The driver blocks its thread for as long as the server takes to answer.
+    let first = connector.clone();
+    tokio::task::spawn_blocking(move || first.connect().map(drop))
+        .await
+        .context(TaskJoinSnafu)?
+        .context(ConnectionSnafu)?;
 
+    let last_error = LastConnectionError::default();
     let manager = OracleConnectionManager::from_connector(connector);
 
     let pool = bb8::Pool::builder()
         // Spice uses UTC timezone for timestamp data. Set preferred timezone for automated datatype conversion to correctly handle TIMESTAMP WITH LOCAL TIME ZONE data types
         .connection_customizer(Box::new(SetTimezoneCustomizer {
             timezone: "UTC".to_string(),
+            last_error: last_error.clone(),
         }))
+        .error_sink(Box::new(last_error.clone()))
         .build(manager)
         .await
         .map_err(|err| super::Error::ConnectionPoolError { source: err.into() })?;
 
-    Ok(OracleConnectionPool { pool })
+    Ok(OracleConnectionPool { pool, last_error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bb8::{ErrorSink, RunError};
+    use std::time::Duration;
+
+    #[test]
+    fn a_timeout_gives_only_a_reason_from_the_same_wait_and_after_the_last_connection() {
+        let last_error = LastConnectionError::default();
+        let started = Instant::now();
+        let busy = "No connection to the Oracle server was available within 30 seconds. The server may have stopped answering, or running queries may hold all of the connections. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle";
+        assert_eq!(
+            last_error.explain(started, RunError::TimedOut).to_string(),
+            busy
+        );
+
+        last_error.sink(bb8_oracle::Error::Database(oracle::Error::new(
+            oracle::ErrorKind::OciError,
+            "ORA-12541: Cannot connect.\nHelp: https://docs.oracle.com/error-help/db/ora-12541/",
+        )));
+        assert_eq!(
+            last_error.explain(started, RunError::TimedOut).to_string(),
+            "Failed to connect to the Oracle server within 30 seconds. Check that the server is running and that the connection parameters are correct. For details, visit: https://spiceai.org/docs/components/data-connectors/oracle. The last connection error in that time: ORA-12541: Cannot connect. Help: https://docs.oracle.com/error-help/db/ora-12541/"
+        );
+
+        let later = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            last_error.explain(later, RunError::TimedOut).to_string(),
+            busy
+        );
+
+        last_error.clear();
+        assert_eq!(
+            last_error.explain(started, RunError::TimedOut).to_string(),
+            busy
+        );
+    }
 }

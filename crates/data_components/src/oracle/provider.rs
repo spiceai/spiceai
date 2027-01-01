@@ -38,12 +38,10 @@ use crate::RefreshableCatalogProvider;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("Failed to get connection from Oracle pool: {source}"))]
-    ConnectionFailed {
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
+    #[snafu(display("{source}"))]
+    ConnectionFailed { source: super::Error },
 
-    #[snafu(display("Failed to execute Oracle query: {source}"))]
+    #[snafu(display("Failed to read the schemas and tables of the Oracle database: {source}"))]
     QueryFailed { source: oracle::Error },
 
     #[snafu(display("Failed to create Oracle table provider: {source}"))]
@@ -154,12 +152,7 @@ impl OracleCatalogProvider {
         // lazy row fetches block the calling thread. Run them on the blocking
         // pool (with an owned `'static` connection) so catalog refresh doesn't
         // stall the async runtime thread.
-        let pooled = self
-            .pool
-            .get_owned()
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-            .context(ConnectionFailedSnafu)?;
+        let pooled = self.pool.get_owned().await.context(ConnectionFailedSnafu)?;
 
         let names = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
             let rows = pooled
@@ -297,12 +290,7 @@ impl OracleSchemaProvider {
         // lazy row fetches block the calling thread. Run them on the blocking
         // pool (with an owned `'static` connection) so catalog refresh doesn't
         // stall the async runtime thread.
-        let pooled = self
-            .pool
-            .get_owned()
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-            .context(ConnectionFailedSnafu)?;
+        let pooled = self.pool.get_owned().await.context(ConnectionFailedSnafu)?;
 
         // Own the bind param before moving into the blocking closure.
         let schema_name = self.schema_name.clone();
