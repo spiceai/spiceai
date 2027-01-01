@@ -474,17 +474,24 @@ impl PreparedDeletionPublish {
     /// for on `catalog`: from here until [`Self::mark_catalog_committed`], a
     /// drop removes only the files that commit did not name, and a drop before
     /// the commit returned sets `outcome_unknown`, the table's mark that it must
-    /// reload from its catalog before it works again.
+    /// reload from its catalog before it works again. A held change has not
+    /// reached the catalog log; its owner either hands over the whole change
+    /// later or drops it without a commit, so its delete cannot set that mark.
     pub(crate) fn catalog_commit_started(
         &mut self,
         catalog: &Arc<dyn MetadataCatalog>,
         table_id: &str,
         outcome_unknown: Option<&Arc<AtomicBool>>,
     ) {
+        let outcome_unknown = if crate::catalog::held_changes().is_some() {
+            None
+        } else {
+            outcome_unknown.map(Arc::clone)
+        };
         self.commit_in_flight = Some(DeleteCommitInFlight {
             catalog: Arc::clone(catalog),
             table_id: table_id.to_string(),
-            outcome_unknown: outcome_unknown.map(Arc::clone),
+            outcome_unknown,
         });
     }
 
