@@ -1966,7 +1966,8 @@ impl QueryResultsCacheProvider {
     /// [`Self::cache_is_enabled_for_plan`], except that a bound LATERAL table
     /// function is cached when `names_its_tables` answers `true` for it: the
     /// call itself names every table it reads (a search call names the table
-    /// it searches), and the caller records them with the result.
+    /// it searches), and the caller records them with the result. A volatile
+    /// one (the function, or an argument of the call) is never cached.
     #[must_use]
     pub fn cache_is_enabled_for_plan_naming(
         &self,
@@ -2000,7 +2001,9 @@ impl QueryResultsCacheProvider {
         names_its_tables: &dyn Fn(&TableFunctionApply) -> bool,
     ) -> bool {
         if let Some(apply) = TableFunctionApply::from_plan(node) {
-            return names_its_tables(apply);
+            // The volatility walk reads a node's expressions, which for a bound
+            // function are its per-row arguments, not the call.
+            return !apply.function.is_volatile && names_its_tables(apply);
         }
         match node {
             LogicalPlan::TableScan(source, ..) => {
@@ -3983,6 +3986,12 @@ mod tests {
     /// `input` with the table function `function` bound to each of its rows, as
     /// `FROM input CROSS JOIN LATERAL function(...)` is planned.
     fn lateral_call(function: &str, input: LogicalPlan) -> LogicalPlan {
+        bound_call(function, input, false)
+    }
+
+    /// As [`lateral_call`], with the call's volatility: whether two runs of it
+    /// over the same rows can differ.
+    fn bound_call(function: &str, input: LogicalPlan, is_volatile: bool) -> LogicalPlan {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::logical_expr::table_function::BoundTableFunction;
 
@@ -3995,7 +4004,7 @@ mod tests {
             function: BoundTableFunction {
                 source: Arc::new(BoundRows(rows)),
                 arguments: Vec::new(),
-                is_volatile: false,
+                is_volatile,
             },
             preserve_unmatched: false,
             predicate: None,
@@ -4045,6 +4054,32 @@ mod tests {
         assert!(
             !cache_provider.cache_is_enabled_for_plan_naming(&both, &names),
             "one call of two names its tables"
+        );
+    }
+
+    /// A volatile table function bound to the rows of a `LATERAL` input is not
+    /// cached, even when the call names every table it reads: two runs of it
+    /// can return different rows, as a `rerank` of searches does.
+    #[tokio::test]
+    async fn test_cache_is_disabled_for_a_volatile_lateral_table_function() {
+        let cache_provider =
+            QueryResultsCacheProvider::try_new(&SQLResultsCacheConfig::default(), Box::new([]))
+                .expect("valid cache provider");
+        let customers = parse_sql_to_logical_plan("SELECT * FROM customer").await;
+        let names = |apply: &TableFunctionApply| apply.function_name == "names_its_table";
+
+        let stable = bound_call("names_its_table", customers.clone(), false);
+        assert!(
+            cache_provider.cache_is_enabled_for_plan_naming(&stable, &names),
+            "premise: the same call is cached when it is not volatile"
+        );
+        let volatile = bound_call("names_its_table", customers.clone(), true);
+        assert!(!cache_provider.cache_is_enabled_for_plan_naming(&volatile, &names));
+        assert!(!cache_provider.cache_is_enabled_for_plan_naming(&volatile, &|_| true));
+        let over_a_volatile_call = bound_call("names_its_table", volatile, false);
+        assert!(
+            !cache_provider.cache_is_enabled_for_plan_naming(&over_a_volatile_call, &names),
+            "a call that is not volatile, over one that is"
         );
     }
 

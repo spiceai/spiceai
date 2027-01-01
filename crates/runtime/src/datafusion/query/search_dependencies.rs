@@ -23,7 +23,8 @@ limitations under the License.
 //! call as written. `rrf` and `rerank` are planned as `Temporary` scans, which are never
 //! cached, except after `LATERAL`, where they too are a [`TableFunctionApply`] that holds
 //! the searches they fuse or rerank as arguments. A `LATERAL` call is cached only when
-//! it names every table it reads ([`lateral_call_names_its_tables`]).
+//! it names every table it reads ([`lateral_call_names_its_tables`]) and is not
+//! volatile, which a `rerank` is.
 
 use std::collections::HashSet;
 use std::sync::Arc;
