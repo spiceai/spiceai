@@ -153,7 +153,48 @@ pub(crate) struct QueryServers {
     link: Arc<ServerLink>,
     /// Carries the library's configuration, which planning reads.
     planning: SessionState,
+    load: Load,
     test: TestSplit,
+}
+
+/// What this server runs at a time.
+struct Load {
+    queries: Option<Places>,
+    /// The parts of other servers' queries. Counted apart: a query waits for its
+    /// parts, so a part must not wait for a query to end.
+    parts: Places,
+}
+
+/// How many of `all` are taken says how many run.
+struct Places {
+    free: Arc<Semaphore>,
+    all: usize,
+}
+
+impl Load {
+    /// As many parts at once as queries.
+    fn new(queries: Option<(Arc<Semaphore>, usize)>) -> Self {
+        let queries = queries.map(|(free, all)| Places { free, all });
+        let all = queries
+            .as_ref()
+            .map_or(Semaphore::MAX_PERMITS, |queries| queries.all);
+        Self {
+            queries,
+            parts: Places {
+                free: Arc::new(Semaphore::new(all)),
+                all,
+            },
+        }
+    }
+
+    /// Whether `cores` are taken by others than the query being planned, which has
+    /// its place by now. The other servers, which share the load, are then likely
+    /// as busy, and a split query takes more CPU time than one that is not.
+    fn is_full(&self, cores: usize) -> bool {
+        let running =
+            |places: &Places| places.all - places.free.available_permits().min(places.all);
+        self.queries.as_ref().map_or(1, running) + running(&self.parts) > cores
+    }
 }
 
 /// See [`TEST_SPLIT_ENV`].
@@ -185,12 +226,17 @@ impl QueryServers {
     ) -> Result<(Self, Worker)> {
         let build = HeaderValue::from_str(build)
             .map_err(|source| DataFusionError::External(Box::new(source)))?;
-        let worker = worker(rt, build.clone());
+        let df = &rt.df;
+        let load = Load::new(
+            df.query_admission_semaphore()
+                .zip(df.query_admission_limit()),
+        );
+        let parts_of_others = worker(rt, build.clone(), Some(Arc::clone(&load.parts.free)));
         let servers = Self {
             listed,
             link: Arc::new(ServerLink {
                 runtime: Arc::downgrade(rt),
-                worker: worker.clone(),
+                worker: worker(rt, build.clone(), None),
                 this_server: parse_url(endpoint)?,
                 build,
                 channels: Arc::new(ServerChannels {
@@ -203,13 +249,14 @@ impl QueryServers {
             planning: SessionStateBuilder::new()
                 .with_config(distributed(SessionConfig::new())?)
                 .build(),
+            load,
             test: match std::env::var(TEST_SPLIT_ENV).as_deref() {
                 Ok("off") => TestSplit::Off,
                 Ok("always") => TestSplit::Always,
                 _ => TestSplit::Unset,
             },
         };
-        Ok((servers, worker))
+        Ok((servers, parts_of_others))
     }
 
     /// `plan` split over the servers, and its parts, or `None` when it runs here
@@ -219,7 +266,8 @@ impl QueryServers {
         plan: &Arc<dyn ExecutionPlan>,
         engine: &dyn DataAccelerator,
     ) -> Result<Option<(Arc<dyn ExecutionPlan>, Arc<Parts>)>> {
-        if self.test == TestSplit::Off {
+        let full = || self.load.is_full(cpu_budget::cpu_budget().cores());
+        if self.test == TestSplit::Off || self.test == TestSplit::Unset && full() {
             return Ok(None);
         }
         let Some(mut servers) = Servers::of(
@@ -402,17 +450,13 @@ fn distributed(config: SessionConfig) -> Result<SessionConfig> {
         .with_distributed_dynamic_filter_collection(false)
 }
 
-/// The service that runs this server's part of other servers' queries, in the
-/// session its own queries have. It runs as many parts at once as the server runs
-/// queries, and counts them apart: a query waits for its parts, so a part must
-/// not wait for a query to end.
-fn worker(rt: &Arc<Runtime>, build: HeaderValue) -> Worker {
+/// Runs this server's parts of queries in the session its own queries have, each
+/// once it has one of `places`, if given.
+fn worker(rt: &Arc<Runtime>, build: HeaderValue, places: Option<Arc<Semaphore>>) -> Worker {
     let runtime = Arc::downgrade(rt);
-    let at_once = rt.df.query_admission_limit();
-    let places = Arc::new(Semaphore::new(at_once.unwrap_or(Semaphore::MAX_PERMITS)));
     Worker::from_session_builder(move |query: WorkerQueryContext| {
         let state = from_same_build(&query.headers, &build)
-            .and_then(|()| part_session(&runtime, &places, query));
+            .and_then(|()| part_session(&runtime, places.as_ref(), query));
         async move { state }
     })
     .with_runtime_env(rt.df.ctx.runtime_env())
@@ -430,7 +474,7 @@ fn from_same_build(headers: &HeaderMap, build: &HeaderValue) -> Result<()> {
 
 fn part_session(
     runtime: &Weak<Runtime>,
-    places: &Arc<Semaphore>,
+    places: Option<&Arc<Semaphore>>,
     query: WorkerQueryContext,
 ) -> Result<SessionState> {
     let Some(runtime) = runtime.upgrade() else {
@@ -444,7 +488,7 @@ fn part_session(
     options.optimizer = state.config_options().optimizer.clone();
     let cpu_runtime = runtime.df.cpu_runtime().cloned();
     let cpu_runtime = cpu_runtime.unwrap_or_else(Handle::current);
-    let places = Arc::clone(places);
+    let places = places.cloned();
     let engine = runtime.df.accelerator_engine.clone();
     let config = config
         .with_distributed_user_codec_arc(SpicePhysicalCodec::without_ballista(Arc::clone(&runtime)))
@@ -456,7 +500,7 @@ fn part_session(
             Ok(WorkerPlanRewriteEventResponse::new(Arc::new(PartExec {
                 input: part,
                 cpu_runtime: cpu_runtime.clone(),
-                places: Arc::clone(&places),
+                places: places.clone(),
             })))
         });
     Ok(builder
@@ -726,14 +770,14 @@ fn split_or_alone(
     Box::pin(RecordBatchStreamAdapter::new(schema, rows))
 }
 
-/// Runs `input`, a part of a query, once it has one of `places`, and on the
+/// Runs `input`, a part of a query, once it has one of `places`, if given, on the
 /// runtime of this server's own queries: its rows are read by the task that serves
 /// the connection, which must not scan or aggregate.
 #[derive(Debug)]
 struct PartExec {
     input: Arc<dyn ExecutionPlan>,
     cpu_runtime: Handle,
-    places: Arc<Semaphore>,
+    places: Option<Arc<Semaphore>>,
 }
 
 impl DisplayAs for PartExec {
@@ -781,7 +825,7 @@ impl ExecutionPlan for PartExec {
         Ok(Arc::new(Self {
             input,
             cpu_runtime: self.cpu_runtime.clone(),
-            places: Arc::clone(&self.places),
+            places: self.places.clone(),
         }))
     }
 
@@ -803,11 +847,14 @@ impl ExecutionPlan for PartExec {
         let mut stream = RecordBatchReceiverStreamBuilder::new(self.schema(), 2);
         let rows = stream.tx();
         let input = Arc::clone(&self.input);
-        let places = Arc::clone(&self.places);
+        let places = self.places.clone();
         stream.spawn_on(
             async move {
-                // Only a closed semaphore gives none, and this one never closes.
-                let _place = places.acquire_owned().await.ok();
+                let _place = match places {
+                    // Fails once it is closed, which it never is.
+                    Some(places) => places.acquire_owned().await.ok(),
+                    None => None,
+                };
                 let mut input = input.execute(partition, context)?;
                 while let Some(batch) = input.next().await {
                     let failed = batch.is_err();
@@ -925,13 +972,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_server_is_full_when_others_take_its_cores() {
+        let admitted = Arc::new(Semaphore::new(16));
+        let load = Load::new(Some((Arc::clone(&admitted), 16)));
+        let this_query = Arc::clone(&admitted).try_acquire_owned();
+        let others = Arc::clone(&admitted).try_acquire_many_owned(3);
+        assert!(!load.is_full(4));
+        let part = Arc::clone(&load.parts.free).try_acquire_owned();
+        assert!(load.is_full(4));
+        drop(others);
+        assert!(!load.is_full(4));
+        drop((this_query, part));
+
+        let unlimited = Load::new(None);
+        let parts = Arc::clone(&unlimited.parts.free).try_acquire_many_owned(3);
+        assert!(!unlimited.is_full(4));
+        let part = Arc::clone(&unlimited.parts.free).try_acquire_owned();
+        assert!(unlimited.is_full(4));
+        drop((parts, part));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_part_waits_for_a_place_and_gives_it_back() {
         let places = Arc::new(Semaphore::new(1));
         let part = PartExec {
             input: Arc::new(PlaceholderRowExec::new(batch(0).schema())),
             cpu_runtime: Handle::current(),
-            places: Arc::clone(&places),
+            places: Some(Arc::clone(&places)),
         };
         let other_part = Arc::clone(&places).acquire_owned().await.expect("a place");
         let mut rows = part.execute(0, Arc::default()).expect("the part runs");
