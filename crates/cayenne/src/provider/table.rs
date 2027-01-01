@@ -178,7 +178,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
@@ -223,6 +225,39 @@ const POST_WRITE_MAINTENANCE_DEBOUNCE_IN_LOCATION: Duration = Duration::from_sec
 /// `compaction_lock` was held; doubles up to the maximum below.
 const MANIFEST_REBUILD_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
 const MANIFEST_REBUILD_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+/// How long the second small-file pass in a row to lose to a concurrent change
+/// waits for its retry. Each further one doubles it.
+const LOST_PASS_RETRY_MIN_DELAY: Duration = Duration::from_secs(1);
+const LOST_PASS_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// Retries of the small-file passes a concurrent change aborted
+/// ([`CayenneTableProvider::retry_small_file_pass_after_concurrent_change`]).
+#[derive(Debug, Default)]
+struct LostSmallFilePass {
+    /// The running pass lost. Set and taken while it holds the compaction lock.
+    lost: AtomicBool,
+    /// Passes lost since one last committed.
+    in_a_row: AtomicU32,
+    /// A retry is waiting for its delay.
+    waiting: AtomicBool,
+}
+
+impl LostSmallFilePass {
+    /// How long the retry waits after `in_a_row` lost passes, the last of which
+    /// ran for `ran`: not at all after one, and at least as long as the pass ran
+    /// after more, so retries alone never keep passes running back to back.
+    /// Writes and the periodic tick ask for passes regardless.
+    fn delay(in_a_row: u32, ran: Duration) -> Duration {
+        let Some(doublings) = in_a_row.checked_sub(2) else {
+            return Duration::ZERO;
+        };
+        LOST_PASS_RETRY_MIN_DELAY
+            .saturating_mul(1_u32.checked_shl(doublings).unwrap_or(u32::MAX))
+            .min(LOST_PASS_RETRY_MAX_DELAY)
+            .max(ran)
+    }
+}
 pub(super) const OBJECT_STORE_MOVE_CONCURRENCY: usize = 16;
 /// How long [`CayenneTableProvider::evolve_schema_live`] and
 /// [`CayenneTableProvider::promote_warm_to_cold`] wait for in-flight
@@ -5198,6 +5233,8 @@ pub struct CayenneTableProvider {
     /// to back. Set too by a pass that found nothing to merge but ended the wait
     /// of a file it was not offered ([`Self::returned_files`]).
     small_file_pass_follows: Arc<AtomicBool>,
+    /// Retries small-file passes that lost to a concurrent change.
+    lost_small_file_pass: Arc<LostSmallFilePass>,
     /// Files whose position deletes changed during the last subset encode. The next
     /// pick tries the other files once, so repeated deletes cannot block their merge.
     subset_delete_collisions: Arc<ParkingMutex<HashSet<String>>>,
@@ -19827,6 +19864,7 @@ impl CayenneTableProvider {
             small_file_pass_declined_at: Arc::new(AtomicU64::new(0)),
             small_files_owing_no_pass: Arc::new(AtomicUsize::new(0)),
             small_file_pass_follows: Arc::new(AtomicBool::new(false)),
+            lost_small_file_pass: Arc::default(),
             subset_delete_collisions: Arc::default(),
             in_place_layout_pace: Arc::default(),
             returned_files: Arc::default(),
@@ -23053,6 +23091,7 @@ impl CayenneTableProvider {
             small_file_pass_declined_at: Arc::clone(&self.small_file_pass_declined_at),
             small_files_owing_no_pass: Arc::clone(&self.small_files_owing_no_pass),
             small_file_pass_follows: Arc::clone(&self.small_file_pass_follows),
+            lost_small_file_pass: Arc::clone(&self.lost_small_file_pass),
             subset_delete_collisions: Arc::clone(&self.subset_delete_collisions),
             in_place_layout_pace: Arc::clone(&self.in_place_layout_pace),
             returned_files: Arc::clone(&self.returned_files),
@@ -33473,6 +33512,52 @@ impl CayenneTableProvider {
         true
     }
 
+    /// Ask for another small-file pass once this one releases the compaction lock:
+    /// it lost to a change that landed while it ran, and a delete asks for no
+    /// pass, so without this the picked files wait for the next write (#18475).
+    fn retry_small_file_pass_after_concurrent_change(&self) {
+        self.lost_small_file_pass
+            .lost
+            .store(true, Ordering::Release);
+    }
+
+    /// Schedule the write-driven pass after `delay`, unless one already waits.
+    /// Closing maintenance ends the wait. The drain does not wait for it: it
+    /// only claims a pass, which the drain does wait for.
+    fn schedule_lost_pass_retry(&self, delay: Duration) {
+        struct Waiting(Arc<LostSmallFilePass>);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                self.0.waiting.store(false, Ordering::Release);
+            }
+        }
+        if delay.is_zero() {
+            self.schedule_post_write_compaction();
+            return;
+        }
+        if self
+            .lost_small_file_pass
+            .waiting
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let waiting = Waiting(Arc::clone(&self.lost_small_file_pass));
+        let table = self.clone_for_write();
+        let mut closed = self.maintenance_close.subscribe();
+        // On the runtime a pass would run on: the caller's may stop being driven
+        // before the delay ends. Dropped unrun, the task ends the wait.
+        super::compaction::try_spawn_compaction(self.maintenance_runtime.as_ref(), async move {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                _ = closed.wait_for(|closed| *closed) => return,
+            }
+            // Before the pass can lose, so that its own retry is not turned away.
+            drop(waiting);
+            table.schedule_post_write_compaction();
+        });
+    }
+
     /// The small-file pass of [`Self::compact_current_snapshot_small_files`], run
     /// holding the compaction lock: its outcome pauses the pass or ends a pause
     /// before the lock is released, so a later pass's outcome cannot be
@@ -33499,9 +33584,23 @@ impl CayenneTableProvider {
         // backlog drains without waiting for the next write or tick. Any other pass
         // asks for none. Taken while the lock is held, so the signal is this pass's
         // own.
+        let lost = self.lost_small_file_pass.lost.swap(false, Ordering::AcqRel);
+        if matches!(outcome, Ok(true)) {
+            self.lost_small_file_pass
+                .in_a_row
+                .store(0, Ordering::Release);
+        }
         if outcome.is_ok() && self.small_file_pass_follows.swap(false, Ordering::AcqRel) {
             drop(compaction_guard);
             self.schedule_post_write_compaction();
+        } else if lost && outcome.is_ok() {
+            let in_a_row = self
+                .lost_small_file_pass
+                .in_a_row
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            drop(compaction_guard);
+            self.schedule_lost_pass_retry(LostSmallFilePass::delay(in_a_row, started.elapsed()));
         }
         outcome
     }
@@ -33744,7 +33843,7 @@ impl CayenneTableProvider {
                 }
                 Ok(false) => {
                     // Subset aborted (a concurrent delete of a file it picked, or a
-                    // replacement, say); the next trigger picks again.
+                    // replacement, say); its retry or the next trigger picks again.
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::SubsetCurrent,
@@ -33753,7 +33852,7 @@ impl CayenneTableProvider {
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = self.table_metadata.table_name.as_str(),
-                        "Subset small-file rewrite no-op; will retry on next trigger"
+                        "Subset small-file rewrite committed nothing"
                     );
                     return Ok(false);
                 }
@@ -34796,6 +34895,9 @@ impl CayenneTableProvider {
                 table = self.table_metadata.table_name.as_str(),
                 "Aborting subset small-file rewrite: the snapshot no longer names a file it listed"
             );
+            if flat {
+                self.retry_small_file_pass_after_concurrent_change();
+            }
             return Ok(false);
         };
         // The rows the catalog records for the picked files, which their merge must
@@ -35803,6 +35905,7 @@ impl CayenneTableProvider {
                 table,
                 "Aborting subset small-file rewrite: the snapshot no longer names a file it merged"
             );
+            self.retry_small_file_pass_after_concurrent_change();
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
             return Ok(false);
@@ -35934,6 +36037,7 @@ impl CayenneTableProvider {
         };
         if self.get_current_snapshot_id() != source_snapshot_id {
             lost("a replacement of the snapshot landed during the encode");
+            self.retry_small_file_pass_after_concurrent_change();
             drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
@@ -35975,6 +36079,7 @@ impl CayenneTableProvider {
                 .map(|(name, _)| name.to_owned())
                 .collect();
             lost("a delete of a file it picked landed during the encode");
+            self.retry_small_file_pass_after_concurrent_change();
             drop(writers);
             self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                 .await;
@@ -36017,6 +36122,9 @@ impl CayenneTableProvider {
                 let reloaded = self
                     .reload_deletes_unless_sealed(guards, rows_listed, picked_names, &no_carried)
                     .await;
+                if matches!(reloaded, Ok(false)) {
+                    self.retry_small_file_pass_after_concurrent_change();
+                }
                 self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                     .await;
                 return reloaded;
@@ -36112,6 +36220,7 @@ impl CayenneTableProvider {
                         "Aborting subset small-file rewrite committed in place: a concurrent \
                          change took one of its inputs"
                     );
+                    self.retry_small_file_pass_after_concurrent_change();
                     self.cleanup_failed_compaction_snapshot(new_snapshot_id)
                         .await;
                     return Ok(false);
@@ -40041,6 +40150,9 @@ impl CayenneTableProvider {
                     return Ok(true);
                 }
                 Ok(false) => {
+                    self.lost_small_file_pass
+                        .lost
+                        .store(false, Ordering::Release);
                     maintenance_metrics::track_compaction(
                         table_name,
                         CompactionKind::SubsetCurrent,
