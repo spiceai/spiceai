@@ -1,4 +1,30 @@
 {
+  "time-unit-comparison": [
+    {
+      "run": "time-unit-comparison",
+      "who": "default",
+      "key": "query: SELECT arrow_cast('12:34:56', 'Time32(Second)') > TIME '12:00:00' AS r",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot infer common argument type for comparison operation Time32(s) > Time64(ns): Cannot infer common argument type for comparison operation Time32(s) > Time64(ns)",
+      "group": "datafusion"
+    },
+    {
+      "run": "time-unit-comparison",
+      "who": "default",
+      "key": "query: SELECT arrow_cast('12:34:56', 'Time32(Millisecond)') > TIME '12:00:00' AS r",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot infer common argument type for comparison operation Time32(ms) > Time64(ns): Cannot infer common argument type for comparison operation Time32(ms) > Time64(ns)",
+      "group": "datafusion"
+    },
+    {
+      "run": "time-unit-comparison",
+      "who": "default",
+      "key": "query: SELECT arrow_cast('12:34:56', 'Time64(Microsecond)') > TIME '12:00:00' AS r",
+      "kind": "error",
+      "signature": "Spice rejected the query: Query execution failed. Cannot infer common argument type for comparison operation Time64(µs) > Time64(ns): Cannot infer common argument type for comparison operation Time64(µs) > Time64(ns)",
+      "group": "datafusion"
+    }
+  ],
   "null-safe-correlated-aggregates": [
     {
       "run": "null-safe-correlated-aggregates",

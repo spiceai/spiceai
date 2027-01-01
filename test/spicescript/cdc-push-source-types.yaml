@@ -1,0 +1,96 @@
+name: cdc-push-source-types
+duration: 5s
+description: >
+  A time or timestamp in an Avro change event pushed to `POST /v1/datasets/{name}/cdc` is stored as the
+  instant its Avro type gives it, whatever unit the column counts in: `time-millis` in a `time` column holds
+  the same time of day as `time-micros` in one, and so do timestamps, alone and in arrays. The rows expected
+  are the clock times the events were written from: 12:34:56.789 and 12:34:56.789012, and
+  2026-11-18 21:00:00.123 and 21:00:00.123456. A value that is no time for a `time` column, or whose schema
+  says it is text for a `numeric` one, is refused and stores nothing: `1234` and `Infinity`, which Debezium
+  sends under `decimal.handling.mode=string` and for a double, are also the base64 of other decimals.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-push-source-types
+  datasets:
+    - from: cdc:one
+      name: one
+      columns:
+        - { name: id, type: bigint }
+        - { name: tm, type: 'time' }
+        - { name: tu, type: 'time' }
+        - { name: sm, type: 'Timestamp(Microsecond)' }
+        - { name: su, type: 'Timestamp(Microsecond)' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: cdc:many
+      name: many
+      columns:
+        - { name: id, type: bigint }
+        - { name: tm, type: 'time[]' }
+        - { name: tu, type: 'time[]' }
+        - { name: sm, type: 'List<Timestamp(Microsecond)>' }
+        - { name: su, type: 'List<Timestamp(Microsecond)>' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: cdc:dec
+      name: dec
+      columns:
+        - { name: id, type: bigint }
+        - { name: n, type: 'numeric(10, 0)' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+
+steps:
+  - start: {}
+  - http:
+      path: /v1/datasets/one/cdc
+      method: POST
+      headers:
+        content-type: application/avro
+        x-avro-schema: '{"type":"record","name":"Envelope","fields":[{"name":"after","type":{"type":"record","name":"Value","fields":[{"name":"id","type":"long"},{"name":"tm","type":["null",{"type":"int","logicalType":"time-millis"}]},{"name":"tu","type":["null",{"type":"long","logicalType":"time-micros"}]},{"name":"sm","type":["null",{"type":"long","logicalType":"timestamp-millis"}]},{"name":"su","type":["null",{"type":"long","logicalType":"timestamp-micros"}]}]}},{"name":"op","type":"string"}]}'
+      body-hex: 0202aab2992b02a898b1bed10202f6d3ac87be680280d9efb4e9a4b0060263
+    expect: { status: 200 }
+  - query: SELECT CAST(tm AS text), CAST(tu AS text), CAST(sm AS text), CAST(su AS text) FROM one
+    expect: { rows: [['12:34:56.789', '12:34:56.789012', '2026-11-18T21:00:00.123', '2026-11-18T21:00:00.123456']] }
+    eventually: 5s
+  - http:
+      path: /v1/datasets/many/cdc
+      method: POST
+      headers:
+        content-type: application/avro
+        x-avro-schema: '{"type":"record","name":"Envelope","fields":[{"name":"after","type":{"type":"record","name":"Value","fields":[{"name":"id","type":"long"},{"name":"tm","type":{"type":"array","items":["null",{"type":"int","logicalType":"time-millis"}]}},{"name":"tu","type":{"type":"array","items":["null",{"type":"long","logicalType":"time-micros"}]}},{"name":"sm","type":{"type":"array","items":["null",{"type":"long","logicalType":"timestamp-millis"}]}},{"name":"su","type":{"type":"array","items":["null",{"type":"long","logicalType":"timestamp-micros"}]}}]}},{"name":"op","type":"string"}]}'
+      body-hex: 020402aab2992b00000402a898b1bed10200000402f6d3ac87be680000040280d9efb4e9a4b00600000263
+    expect: { status: 200 }
+  - query: SELECT CAST(tm[1] AS text), CAST(tu[1] AS text), CAST(sm[1] AS text), CAST(su[1] AS text), array_length(tm), array_length(tu), array_length(sm), array_length(su), tm[2] IS NULL AS n FROM many
+    expect: { rows: [['12:34:56.789', '12:34:56.789012', '2026-11-18T21:00:00.123', '2026-11-18T21:00:00.123456', 2, 2, 2, 2, true]] }
+    eventually: 5s
+  - http:
+      path: /v1/datasets/one/cdc
+      method: POST
+      headers:
+        content-type: application/avro
+        x-avro-schema: '{"type":"record","name":"Envelope","fields":[{"name":"after","type":{"type":"record","name":"Value","fields":[{"name":"id","type":"long"},{"name":"tm","type":{"type":"long","logicalType":"timestamp-millis"}}]}},{"name":"op","type":"string"}]}'
+      body-hex: 04d00f0263
+    expect: { status: 400, body-contains: "carries a timestamp for it" }
+  - http:
+      path: /v1/datasets/dec/cdc
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"schema":{"type":"struct","fields":[{"type":"struct","optional":true,"field":"after","fields":[{"type":"int64","optional":false,"field":"id"},{"type":"int64","optional":true,"field":"n"}]}]},"payload":{"after":{"id":1,"n":1234},"op":"c"}}'
+    expect: { status: 200 }
+  - http:
+      path: /v1/datasets/dec/cdc
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"schema":{"type":"struct","fields":[{"type":"struct","optional":true,"field":"after","fields":[{"type":"int64","optional":false,"field":"id"},{"type":"string","optional":true,"field":"n"}]}]},"payload":{"after":{"id":2,"n":"1234"},"op":"c"}}'
+    expect: { status: 400, body-contains: 'carries a string for it' }
+  - http:
+      path: /v1/datasets/dec/cdc
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"schema":{"type":"struct","fields":[{"type":"struct","optional":true,"field":"after","fields":[{"type":"int64","optional":false,"field":"id"},{"type":"double","optional":true,"field":"n"}]}]},"payload":{"after":{"id":3,"n":"Infinity"},"op":"c"}}'
+    expect: { status: 400, body-contains: 'carries a string for it' }
+  - query: SELECT id, CAST(n AS text) FROM dec
+    expect: { rows: [[1, '1234']] }
+    eventually: 5s
+  - query: SELECT id FROM one
+    expect: { rows: [[1]] }

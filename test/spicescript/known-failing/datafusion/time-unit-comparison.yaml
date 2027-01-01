@@ -1,0 +1,30 @@
+# Known failing: DataFusion finds no common type for two times of different
+# units, so comparing a `time` column stored in seconds, milliseconds or
+# microseconds with a `TIME` literal (nanoseconds) is refused with "Cannot
+# infer common argument type for comparison operation". `CAST(column AS time)`
+# works around it.
+# Move this script to test/spicescript/ once it passes.
+name: time-unit-comparison
+duration: 4s
+description: >
+  A time compares with a `TIME` literal by its time of day, whatever unit it is
+  stored in, as PostgreSQL compares `time(3)` with `time`.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: time-unit-comparison
+
+steps:
+  - start: {}
+  # Controls: the literal's own unit, and the workaround.
+  - query: SELECT arrow_cast('12:34:56', 'Time64(Nanosecond)') > TIME '12:00:00' AS r
+    expect: { rows: [[true]] }
+  - query: SELECT CAST(arrow_cast('12:34:56', 'Time32(Millisecond)') AS time) > TIME '12:00:00' AS r
+    expect: { rows: [[true]] }
+  - query: SELECT arrow_cast('12:34:56', 'Time32(Second)') > TIME '12:00:00' AS r
+    expect: { rows: [[true]] }
+  - query: SELECT arrow_cast('12:34:56', 'Time32(Millisecond)') > TIME '12:00:00' AS r
+    expect: { rows: [[true]] }
+  - query: SELECT arrow_cast('12:34:56', 'Time64(Microsecond)') > TIME '12:00:00' AS r
+    expect: { rows: [[true]] }

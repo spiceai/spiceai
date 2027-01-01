@@ -1,0 +1,239 @@
+name: debezium-kafka-types
+duration: 34s
+description: >
+  Columns whose type a Debezium dataset infers from the change events' schema
+  hold what PostgreSQL holds: `time(3)` beside `time`, `numeric` of more than
+  38 digits, and arrays of dates, times, timestamps, numbers and bytes. Each
+  type has a table of its own, read from the snapshot, after inserts, updates
+  and deletes, and after spiced restarts. A `time[]` holds milliseconds, all
+  that Debezium sends of one. These datasets declare no columns. One more
+  declares `time` columns: Debezium sends `time(3)` as milliseconds and `time`
+  as microseconds, and both load as the time of day PostgreSQL holds. Its
+  `numeric(20, 4)` source loads the same values into a `numeric(30, 6)` column.
+
+sources:
+  src: { kind: postgres }
+  # Two listeners: Debezium, in a container, reaches the broker as
+  # host.docker.internal; spiced, on the host, as 127.0.0.1.
+  kafka:
+    kind: docker
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.6
+    ports: [9092, 19092]
+    command: [redpanda, start, --smp, '1', --overprovisioned, --node-id, '0', --mode, dev-container,
+      --kafka-addr, 'internal://0.0.0.0:9092,external://0.0.0.0:19092',
+      --advertise-kafka-addr, 'internal://host.docker.internal:${port.9092},external://127.0.0.1:${port.19092}']
+    ready: rpk cluster health | grep -E 'Healthy:.+true'
+  # One Debezium Server per instance, each with its own slot, publication,
+  # offsets and topic.
+  dbz:
+    kind: docker
+    image: quay.io/debezium/server:3.1
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: debezium-kafka-types
+  datasets:
+    - from: debezium:${sources.src.namespace}.public.tm
+      name: tm
+      params: &kafka
+        kafka_bootstrap_servers: 127.0.0.1:${sources.kafka.port.19092}
+        kafka_security_protocol: plaintext
+      acceleration: &file { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: debezium:${sources.src.namespace}.public.wide
+      name: wide
+      params: *kafka
+      acceleration: *file
+    - from: debezium:${sources.src.namespace}.public.dates
+      name: dates
+      params: *kafka
+      acceleration: *file
+    - from: debezium:${sources.src.namespace}.public.times
+      name: times
+      params: *kafka
+      acceleration: *file
+    - from: debezium:${sources.src.namespace}.public.stamps
+      name: stamps
+      params: *kafka
+      acceleration: *file
+    - from: debezium:${sources.src.namespace}.public.nums
+      name: nums
+      params: *kafka
+      acceleration: *file
+    - from: debezium:${sources.src.namespace}.public.bins
+      name: bins
+      params: *kafka
+      acceleration: *file
+    - from: debezium:${sources.src.namespace}.public.declared
+      name: declared
+      params: *kafka
+      columns:
+        - { name: id, type: bigint }
+        - { name: ms, type: time }
+        - { name: us, type: time }
+        - { name: n, type: "numeric(30, 6)" }
+      acceleration: *file
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE tm (id bigint PRIMARY KEY, ms time(3), s time(0), us time, need time(3) NOT NULL);
+        INSERT INTO tm VALUES
+          (1, '12:34:56.789', '12:34:56', '12:34:56.789012', '00:00:00.001'),
+          (2, '00:00:00', '00:00:00', '00:00:00', '23:59:59.999'),
+          (3, NULL, NULL, NULL, '12:00:00');
+        CREATE TABLE declared (id bigint PRIMARY KEY, ms time(3), us time, n numeric(20, 4));
+        INSERT INTO declared VALUES (1, '12:34:56.789', '12:34:56.789012', 12.3456), (2, '00:00:00.001', '00:00:00.000001', -0.0001), (3, NULL, NULL, NULL);
+        CREATE TABLE wide (id bigint PRIMARY KEY, n50 numeric(50, 10), n76 numeric(76, 0), n39 numeric(39, 39), n38 numeric(38, 2));
+        INSERT INTO wide VALUES
+          (1, 1234567890123456789012345678901234567890.0123456789, 9999999999999999999999999999999999999999999999999999999999999999999999999999, 0.123456789012345678901234567890123456789, 123456789012345678901234567890123456.78),
+          (2, -1234567890123456789012345678901234567890.0123456789, -9999999999999999999999999999999999999999999999999999999999999999999999999999, -0.999999999999999999999999999999999999999, -0.01),
+          (3, 0, 0, 0, 0),
+          (4, -1, -1, 0.5, 1),
+          (5, NULL, NULL, NULL, NULL);
+        CREATE TABLE dates (id bigint PRIMARY KEY, v date[]);
+        INSERT INTO dates VALUES (1, '{2026-11-18,1969-12-31,NULL}'), (2, '{}'), (3, NULL);
+        CREATE TABLE times (id bigint PRIMARY KEY, v time[]);
+        INSERT INTO times VALUES (1, '{12:34:56.789012,00:00:00,NULL}'), (2, '{}'), (3, NULL);
+        CREATE TABLE stamps (id bigint PRIMARY KEY, v timestamp[], z timestamptz[]);
+        INSERT INTO stamps VALUES
+          (1, '{2026-11-18 21:00:00.123456,1969-12-31 23:59:59.999999,NULL}', '{2026-11-18 21:00:00.123456+00,1969-12-31 23:59:59+00,NULL}'),
+          (2, '{}', '{}'), (3, NULL, NULL);
+        CREATE TABLE nums (id bigint PRIMARY KEY, v numeric(10, 2)[], w numeric(50, 10)[], x numeric[]);
+        INSERT INTO nums VALUES
+          (1, '{1.25,-99999999.99,NULL}', '{1234567890123456789012345678901234567890.0123456789,-1,NULL}', '{0.00000000000000000001,-123.45,7,NULL}'),
+          (2, '{}', '{}', '{}'), (3, NULL, NULL, NULL);
+        CREATE TABLE bins (id bigint PRIMARY KEY, v bytea[]);
+        INSERT INTO bins VALUES (1, ARRAY['\x00ff10'::bytea, ''::bytea, NULL]), (2, '{}'), (3, NULL);
+  # Debezium first, so the topic and its schema exist when spiced starts.
+  - source-exec:
+      dbz: >-
+        mkdir -p /tmp/${sources.src.namespace};
+        cd /debezium;
+        DEBEZIUM_SINK_TYPE=kafka
+        DEBEZIUM_SINK_KAFKA_PRODUCER_BOOTSTRAP_SERVERS=${sources.dbz.host_from_container}:${sources.kafka.port.9092}
+        DEBEZIUM_SINK_KAFKA_PRODUCER_KEY_SERIALIZER=org.apache.kafka.common.serialization.StringSerializer
+        DEBEZIUM_SINK_KAFKA_PRODUCER_VALUE_SERIALIZER=org.apache.kafka.common.serialization.StringSerializer
+        DEBEZIUM_SOURCE_CONNECTOR_CLASS=io.debezium.connector.postgresql.PostgresConnector
+        DEBEZIUM_SOURCE_OFFSET_STORAGE_FILE_FILENAME=/tmp/${sources.src.namespace}/offsets.dat
+        DEBEZIUM_SOURCE_OFFSET_FLUSH_INTERVAL_MS=0
+        DEBEZIUM_SOURCE_DATABASE_HOSTNAME=${sources.dbz.host_from_container}
+        DEBEZIUM_SOURCE_DATABASE_PORT=${sources.src.params.pg_port}
+        DEBEZIUM_SOURCE_DATABASE_USER=${sources.src.params.pg_user}
+        DEBEZIUM_SOURCE_DATABASE_PASSWORD=${sources.src.params.pg_pass}
+        DEBEZIUM_SOURCE_DATABASE_DBNAME=${sources.src.params.pg_db}
+        DEBEZIUM_SOURCE_TOPIC_PREFIX=${sources.src.namespace}
+        DEBEZIUM_SOURCE_TABLE_INCLUDE_LIST=public.tm,public.wide,public.dates,public.times,public.stamps,public.nums,public.bins,public.declared
+        DEBEZIUM_SOURCE_PLUGIN_NAME=pgoutput
+        DEBEZIUM_SOURCE_SLOT_NAME=dbz_${sources.src.namespace}
+        DEBEZIUM_SOURCE_PUBLICATION_NAME=dbz_${sources.src.namespace}
+        DEBEZIUM_FORMAT_VALUE=json
+        DEBEZIUM_FORMAT_KEY=json
+        QUARKUS_HTTP_PORT=${instance.port}
+        QUARKUS_LOG_FILE_ENABLE=false
+        nohup /debezium/run.sh > /proc/1/fd/1 2>&1 < /dev/null &
+  - source-query: { kafka: "rpk topic list | awk '{ print $1 }' | grep -cxE '${sources.src.namespace}[.]public[.](tm|wide|dates|times|stamps|nums|bins|declared)'" }
+    expect: { rows: [['8']] }
+    eventually: 60s
+  - start: {}
+  - query: SELECT * FROM tm
+    eventually: 60s
+  - query: SELECT * FROM wide
+    comparison: exact
+    eventually: 60s
+  - query: SELECT * FROM dates
+    eventually: 60s
+  # Debezium drops the microseconds of `time[]` elements: it sends 45296789000 for 12:34:56.789012.
+  - query: SELECT * FROM times
+    oracle-sql: &times SELECT id, CASE WHEN v IS NOT NULL THEN ARRAY(SELECT date_trunc('milliseconds', e::interval)::time FROM unnest(v) WITH ORDINALITY AS u(e, n) ORDER BY n) END AS v FROM times
+    eventually: 60s
+  - query: SELECT * FROM stamps
+    eventually: 60s
+  - query: SELECT * FROM nums
+    comparison: exact
+    eventually: 60s
+  - query: SELECT * FROM bins
+    eventually: 60s
+  - query: SELECT * FROM declared
+    comparison: exact
+    eventually: 60s
+  # The stored values answer a filter as PostgreSQL's do.
+  # The cast is for known-failing/datafusion/time-unit-comparison.yaml.
+  - query: SELECT id FROM tm WHERE CAST(ms AS time) > TIME '12:00:00'
+  - query: SELECT id FROM wide WHERE n50 < 0
+
+  - source-exec:
+      src: |
+        INSERT INTO tm VALUES (4, '23:59:59.999', '23:59:59', '23:59:59.999999', '01:02:03.004');
+        UPDATE tm SET ms = '01:00:00.5', need = '00:00:00' WHERE id = 3;
+        UPDATE tm SET ms = NULL WHERE id = 1;
+        DELETE FROM tm WHERE id = 2;
+        INSERT INTO declared VALUES (4, '23:59:59.999', '23:59:59.999999', 9999999999999999.9999);
+        UPDATE declared SET ms = '01:00:00.5', us = '01:00:00.5', n = 7 WHERE id = 3;
+        DELETE FROM declared WHERE id = 2;
+        INSERT INTO wide VALUES (6, 42.5, 170141183460469231731687303715884105728, 0.000000000000000000000000000000000000001, 7);
+        UPDATE wide SET n50 = -n50, n76 = 12 WHERE id = 1;
+        DELETE FROM wide WHERE id = 2;
+        INSERT INTO dates VALUES (4, '{0001-01-01,9999-12-31}');
+        UPDATE dates SET v = '{2000-02-29}' WHERE id = 2;
+        DELETE FROM dates WHERE id = 3;
+        INSERT INTO times VALUES (4, '{23:59:59.999999}');
+        UPDATE times SET v = '{01:02:03}' WHERE id = 2;
+        DELETE FROM times WHERE id = 3;
+        INSERT INTO stamps VALUES (4, '{1900-01-01 00:00:00.5,2200-01-01 00:00:00}', '{2026-06-01 12:00:00+05:30}');
+        UPDATE stamps SET v = '{2000-02-29 12:34:56}' WHERE id = 2;
+        DELETE FROM stamps WHERE id = 3;
+        INSERT INTO nums VALUES (4, '{0,0.01}', '{0,0.0000000001}', '{0}');
+        UPDATE nums SET v = '{7}', w = '{-0.5}', x = '{0.5}' WHERE id = 2;
+        DELETE FROM nums WHERE id = 3;
+        INSERT INTO bins VALUES (4, ARRAY['\xdeadbeef'::bytea]);
+        UPDATE bins SET v = ARRAY['\x01'::bytea] WHERE id = 2;
+        DELETE FROM bins WHERE id = 3;
+  - query: SELECT * FROM tm
+    eventually: 60s
+  - query: SELECT * FROM wide
+    comparison: exact
+    eventually: 60s
+  - query: SELECT * FROM dates
+    eventually: 60s
+  - query: SELECT * FROM times
+    oracle-sql: *times
+    eventually: 60s
+  - query: SELECT * FROM stamps
+    eventually: 60s
+  - query: SELECT * FROM nums
+    comparison: exact
+    eventually: 60s
+  - query: SELECT * FROM bins
+    eventually: 60s
+  - query: SELECT * FROM declared
+    comparison: exact
+    eventually: 60s
+
+  - restart: {}
+  - query: SELECT * FROM tm
+    eventually: 60s
+  - query: SELECT * FROM wide
+    comparison: exact
+    eventually: 60s
+  - query: SELECT * FROM dates
+    eventually: 60s
+  - query: SELECT * FROM times
+    oracle-sql: *times
+    eventually: 60s
+  - query: SELECT * FROM stamps
+    eventually: 60s
+  - query: SELECT * FROM nums
+    comparison: exact
+    eventually: 60s
+  - query: SELECT * FROM bins
+    eventually: 60s
+  - query: SELECT * FROM declared
+    comparison: exact
+    eventually: 60s
