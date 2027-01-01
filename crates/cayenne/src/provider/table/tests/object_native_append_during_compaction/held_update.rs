@@ -697,6 +697,77 @@ async fn a_held_update_cancelled_before_its_hand_over_publishes_no_snapshot() {
 /// fences: `Ok` when it would have been served.
 type SeenAtRelease = Arc<parking_lot::Mutex<Option<std::result::Result<(), String>>>>;
 
+/// A committed UPDATE still publishing after its caller disconnects keeps the
+/// replaced provider admitted until its replacement has loaded its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_update_keeps_its_committed_publisher_admitted_during_handover() {
+    use crate::provider::update_exec::AFTER_HELD_COMMIT;
+
+    let placed = Placed::seeded("held_update_publish_handover").await;
+    let (arrived, paused) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    AFTER_HELD_COMMIT.lock().insert(
+        placed.name.to_string(),
+        Box::pin(async move {
+            let _ = arrived.send(());
+            let _ = resume.await;
+        }),
+    );
+    let ctx = SessionContext::new();
+    let plan = placed
+        .provider
+        .update(
+            &ctx.state(),
+            vec![("v".to_string(), datafusion::prelude::lit(-1_i64))],
+            vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64))],
+        )
+        .await
+        .expect("plan the UPDATE");
+    let update = tokio::spawn(collect(plan, ctx.task_ctx()));
+    tokio::time::timeout(Duration::from_secs(30), paused)
+        .await
+        .expect("the committed publisher reaches its pause")
+        .expect("the publisher reports its pause");
+    update.abort();
+    assert!(
+        update
+            .await
+            .expect_err("the UPDATE caller was cancelled")
+            .is_cancelled(),
+        "the client disconnected while publication was paused"
+    );
+    let admitted = placed.provider.admitted_writes_running();
+    let pins = placed.provider.snapshot_dir_pins();
+    let waits_for_publisher = pins.hand_over.on_wait_for_writes();
+    let replacement_ctx = SessionContext::new();
+    let builder = Placed::builder(
+        &placed.bucket,
+        &placed.data_url,
+        Arc::clone(placed.provider.catalog()),
+        &replacement_ctx,
+    )
+    .with_snapshot_dir_pins(pins);
+    let name = placed.name;
+    let replacement = tokio::spawn(async move { builder.open(name).await });
+    let waited = tokio::time::timeout(Duration::from_millis(500), waits_for_publisher).await;
+    release.send(()).expect("resume the publisher");
+    let reopened = tokio::time::timeout(Duration::from_secs(30), replacement)
+        .await
+        .expect("the replacement opens after publication")
+        .expect("the replacement task finishes")
+        .expect("the replacement loads the committed table");
+    assert_eq!(admitted, 1, "the detached publisher keeps write admission");
+    assert!(
+        matches!(waited, Ok(Ok(()))),
+        "the replacement waited for publication: {waited:?}"
+    );
+    let mut expected = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    for (_, value) in expected.iter_mut().take(10) {
+        *value = -1;
+    }
+    assert_eq!(sorted_rows(&reopened).await, expected);
+}
+
 /// A held UPDATE cancelled while the head write of its handed-over change is
 /// unanswered marks the table's outcome unknown before it releases the scan
 /// fences: the first scan the release lets through is refused until the

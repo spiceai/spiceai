@@ -36,7 +36,8 @@ fn searched_table(provider: &dyn TableProvider) -> Option<TableReference> {
     if let Some(provider) = provider.downcast_ref::<SearchQueryProvider>() {
         return provider.searched_table();
     }
-    crate::embeddings::udtf::searched_table(provider)
+    runtime_search::full_text_udtf::native_search_source(provider)
+        .or_else(|| crate::embeddings::udtf::searched_table(provider))
 }
 
 /// The table set a results-cache entry for `plan` records: `input_tables` and the
