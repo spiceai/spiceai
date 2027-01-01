@@ -125,7 +125,7 @@ steps:
             setsid perl -MIO::Socket::INET -e '
               $SIG{PIPE} = $SIG{CHLD} = "IGNORE";
               $s = IO::Socket::INET->new(LocalPort => 5999, Listen => 9, ReuseAddr => 1) or die $!;
-              while ($c = $s->accept) { if (fork) { close $c; next } chomp($f = <$c>); if (open(F, "<", "/tmp/$f.json")) { print $c $_ while <F> } exit }
+              while ($c = $s->accept) { $pid = fork; if ($pid or !defined $pid) { close $c; next } chomp($f = <$c>); if (open(F, "<", "/tmp/$f.json")) { print $c $_ while <F> } exit }
             ' > /tmp/serve.log 2>&1 < /dev/null &
             perl -MIO::Socket::INET -e '
               for (1..100) { exit 0 if IO::Socket::INET->new("127.0.0.1:5999"); select(undef, undef, undef, 0.1) }
@@ -146,7 +146,7 @@ steps:
         set -e
         for t in region nation supplier customer part partsupp facts orders lineitem; do
           rpk topic create ${sources.src.namespace}_$t -p 3
-          bash /tmp/${sources.src.namespace}.sh $t $t
+          timeout 120 bash /tmp/${sources.src.namespace}.sh $t $t
         done
   - start: {}
 
@@ -174,7 +174,7 @@ steps:
   - source-exec:
       src: |
         set -e
-        for t in orders lineitem; do bash /tmp/${sources.src.namespace}.sh "$t"_late $t; done
+        for t in orders lineitem; do timeout 120 bash /tmp/${sources.src.namespace}.sh "$t"_late $t; done
   - query: >-
       SELECT count(*) AS n, count(DISTINCT o_orderkey) AS keys, sum(o_totalprice) AS price FROM orders
     comparison: exact
@@ -185,7 +185,7 @@ steps:
     comparison: exact
     eventually: 60s
 
-  # The corpus can miss a lost or repeated row in the small tables, so each is read in full.
+  # The corpus can miss a lost, repeated or changed row, so each table is also read in full.
   - query: SELECT * FROM region ORDER BY r_regionkey
     comparison: exact
   - query: SELECT * FROM nation ORDER BY n_nationkey
@@ -197,6 +197,10 @@ steps:
   - query: SELECT * FROM part ORDER BY p_partkey
     comparison: exact
   - query: SELECT * FROM partsupp ORDER BY ps_partkey, ps_suppkey
+    comparison: exact
+  - query: SELECT * FROM orders ORDER BY o_orderkey
+    comparison: exact
+  - query: SELECT * FROM lineitem ORDER BY l_orderkey, l_linenumber
     comparison: exact
 
   - corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
