@@ -1,0 +1,83 @@
+name: cayenne-aborted-compaction-retried
+duration: 20s
+description: >
+  A Cayenne table with no primary key compacts its small files after a delete
+  aborts the pass that picked them, with no further write.
+sources:
+  src: { kind: postgres }
+  # Every store response 100 ms late, so each delete holds the table's write lock
+  # for longer than the gap to the next.
+  slow-lake: { kind: rustfs, latency: 100ms }
+variants:
+  object-native-s3-slow:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state:
+          location: s3://${sources.slow-lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.slow-lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.slow-lake.key}
+            s3_secret: ${sources.slow-lake.secret}
+            allow_http: 'true'
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-aborted-compaction-retried
+  datasets:
+    - from: postgres:public.events_src
+      name: events
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        params:
+          cayenne_compaction_trigger_files: '8'
+          cayenne_target_file_size_mb: '1'
+          # No periodic pass, which would merge the files without a retry.
+          cayenne_compaction_background_interval_ms: '0'
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+steps:
+  - source-exec: { src: "CREATE TABLE events_src (id bigint, v bigint)" }
+  - start: {}
+  # Seven small files, one short of the trigger.
+  - spice-exec: "INSERT INTO events SELECT CAST((${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
+    times: 7
+  # Each delete takes one row of each of the seven. They overlap, so one always
+  # holds the table's write lock when a pass reaches its commit, and aborts it.
+  - background: { id: deletes, concurrency: 4, query: "DELETE FROM events WHERE v = ${round}" }
+  - query: SELECT count(*) < 14000 AS deleting FROM events
+    expect: { rows: [['true']] }
+    eventually: 30s
+  # The eighth file triggers a pass over all of them. No delete takes its rows.
+  - spice-exec: INSERT INTO events SELECT CAST(14000 + value AS BIGINT) AS id, CAST(2000 + value AS BIGINT) AS v FROM generate_series(1, 2000)
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: events, kind: subset_current, outcome: aborted_concurrent_change }
+      above: 0
+      timeout: 30s
+  - stop-background: deletes
+  # The aborted pass is retried with no further write.
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: events, kind: subset_current, outcome: committed }
+      above: 0
+      timeout: 30s
+  # The deletes took the rows of v = 1 to some n from the seven files, and no others.
+  - query: SELECT count(*) = 7 * count(DISTINCT v) AS whole, min(v) + count(DISTINCT v) = 2001 AS prefix, min(v) BETWEEN 2 AND 1000 AS deleted FROM events WHERE v <= 2000
+    expect: { rows: [['true', 'true', 'true']] }
+  - spice-exec: DELETE FROM events WHERE v <= 1000
+  - source-exec:
+      src:
+        - INSERT INTO events_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(1, 14000) g WHERE (g - 1) % 2000 + 1 > 1000
+        - INSERT INTO events_src SELECT 14000 + g, 2000 + g FROM generate_series(1, 2000) g
+  - query: SELECT id, v FROM events ORDER BY id
+    oracle-sql: SELECT id, v FROM events_src ORDER BY id

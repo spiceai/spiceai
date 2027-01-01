@@ -1,0 +1,64 @@
+name: otlp-ingest-wal-update-insert-error
+duration: 9s
+description: >
+  A replacement file write that fails after an UPDATE stages its delete must
+  leave the previously acknowledged OTLP row live and durable.
+sources:
+  disk: { kind: sqlite }
+variants:
+  staged:
+    env:
+      SPICE_TEST_CAYENNE_UPDATE_HOOK: enabled
+      SPICE_TEST_CAYENNE_UPDATE_PAUSE: 'after_delete:5000'
+    datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: '0' } } } }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-ingest-wal-update-insert-error
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${instance.dir}/state/' }
+  datasets:
+    - from: otlp:logs
+      name: otel_logs
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
+steps:
+  - start: {}
+  - background: { id: first, otlp-logs: { exports: 1, records: 1 } }
+  - stop-background: first
+  - query: SELECT body = 'staged/first/1/0' AS exact_body FROM otel_logs
+    expect: { rows: [['true']] }
+  - http:
+      path: /v1/sql
+      method: POST
+      body: "UPDATE otel_logs SET body = body || body WHERE body = 'staged/first/1/0'"
+      background: update
+    expect: { status: 400, body-contains: 'Permission denied' }
+  - assert-log: { contains: 'Holding UPDATE at after_delete for 5000ms for a test' }
+    eventually: 5s
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/block-otlp-update-data.py '${instance.dir}' block"
+  - stop-background: update
+  - source-exec:
+      disk: ".shell python3 test/spicescript/seed/block-otlp-update-data.py '${instance.dir}' restore"
+  - query: SELECT body = 'staged/first/1/0' AS exact_body FROM otel_logs
+    expect: { rows: [['true']] }
+    eventually: 10s
+  - background: { id: after, otlp-logs: { exports: 1, records: 1 } }
+  - stop-background: after
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['staged/after/1/0'], ['staged/first/1/0']] }
+  - http:
+      path: /v1/sql
+      method: POST
+      body: "UPDATE otel_logs SET body = 'after_updated' WHERE body = 'staged/after/1/0'"
+    expect: { status: 200 }
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['after_updated'], ['staged/first/1/0']] }
+  - restart: {}
+  - query: SELECT body FROM otel_logs ORDER BY body
+    expect: { rows: [['after_updated'], ['staged/first/1/0']] }
+    eventually: 10s
