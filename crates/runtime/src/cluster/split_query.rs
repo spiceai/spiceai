@@ -897,10 +897,16 @@ mod tests {
     use datafusion::physical_expr::ScalarFunctionExpr;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::limit::LocalLimitExec;
-    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
     use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion_datasource::memory::MemorySourceConfig;
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
+
+    /// A plan that returns one row.
+    fn one_row() -> Arc<dyn ExecutionPlan> {
+        let row = batch(1);
+        MemorySourceConfig::try_new_exec(&[vec![row.clone()]], row.schema(), None).expect("a plan")
+    }
 
     fn rows(answers: Vec<Result<i64>>) -> SendableRecordBatchStream {
         let batches: Vec<_> = answers
@@ -1018,7 +1024,7 @@ mod tests {
     async fn a_part_without_a_place_fails_and_the_query_can_run_alone() {
         let places = Arc::new(Semaphore::new(1));
         let part = PartExec {
-            input: Arc::new(PlaceholderRowExec::new(batch(0).schema())),
+            input: one_row(),
             cpu_runtime: Handle::current(),
             places: Some(Arc::clone(&places)),
         };
@@ -1073,7 +1079,7 @@ mod tests {
             .await
             .expect("a plan");
         let this_part = worker_that_runs(PartExec {
-            input: Arc::new(PlaceholderRowExec::new(schema)),
+            input: one_row(),
             cpu_runtime: Handle::current(),
             places: None,
         });
@@ -1099,14 +1105,12 @@ mod tests {
     /// Without an error the query would return an answer without its rows.
     #[tokio::test]
     async fn a_part_that_panics_on_another_server_fails() {
-        let schema = batch(0).schema();
-        let one_row = Arc::new(PlaceholderRowExec::new(Arc::clone(&schema)));
         let part = |input| PartExec {
             input,
             cpu_runtime: Handle::current(),
             places: None,
         };
-        let (rows, _) = rows_of_two_servers(part(Arc::clone(&one_row) as _)).await;
+        let (rows, _) = rows_of_two_servers(part(one_row())).await;
         assert_eq!(rows.expect("both parts"), 2);
 
         let panics = create_udf(
@@ -1116,9 +1120,10 @@ mod tests {
             Volatility::Volatile,
             Arc::new(|_| panic!("a bad page")),
         );
+        let schema = one_row().schema();
         let panics = ScalarFunctionExpr::try_new(Arc::new(panics), vec![], &schema, Arc::default())
             .expect("a function");
-        let panics = ProjectionExec::try_new([(Arc::new(panics) as _, "n".to_string())], one_row)
+        let panics = ProjectionExec::try_new([(Arc::new(panics) as _, "n".to_string())], one_row())
             .expect("a projection");
         let (rows, parts) = rows_of_two_servers(part(Arc::new(panics))).await;
         let failed = rows.expect_err("the panic");
