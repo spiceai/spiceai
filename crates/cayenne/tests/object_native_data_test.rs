@@ -8272,6 +8272,9 @@ async fn a_keyless_update_cancelled_with_its_landed_head_write_unanswered_is_rea
                     .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
             });
             if landed_data {
+                // Before the abort: the recovery it starts writes the head too,
+                // and a rule still armed would hold that write for good.
+                setup.faults.clear_rules();
                 update.abort();
                 cancelled_unanswered = true;
                 break;
@@ -8279,7 +8282,6 @@ async fn a_keyless_update_cancelled_with_its_landed_head_write_unanswered_is_rea
             setup.faults.respond(held).expect("answer the head write");
             after_held = Some(held);
         }
-        setup.faults.clear_rules();
         assert!(
             cancelled_unanswered,
             "{label}: the UPDATE's record landed while its head write was held"
