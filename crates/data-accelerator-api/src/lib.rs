@@ -73,8 +73,8 @@ pub use planning::{
     LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
 pub use store::{
-    AcceleratedStore, EngineTransaction, PublishOutcome, StageBatchAs, StagedAppend, StagedBatch,
-    StagedBatchForm, StagedRowsBound, TransactionCommitError,
+    AcceleratedStore, EngineTransaction, MergeCommitOutcome, PublishOutcome, StageBatchAs,
+    StagedAppend, StagedBatch, StagedBatchForm, StagedRowsBound, TransactionCommitError,
 };
 
 pub mod keep_first;
@@ -600,6 +600,19 @@ pub enum StoredReplicaTableError {
     Storage {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+}
+
+/// [`DataAccelerator::init`] could not drop a shared acceleration for
+/// `mode: file_create`, because another instance writes it. Nothing was changed:
+/// initializing the dataset again drops it once this instance writes it
+/// ([`WriterRole::writes`]).
+#[derive(Debug, Snafu)]
+#[snafu(display(
+    "Dataset '{dataset}' ({engine}) is written by another Spice instance, so `mode: file_create` cannot replace its copy yet. This instance loads the dataset once the other instance stops writing it."
+))]
+pub struct RecreateAwaitsWriter {
+    pub dataset: String,
+    pub engine: &'static str,
 }
 
 /// Which instance writes an acceleration shared with other instances, and
@@ -1196,6 +1209,32 @@ pub trait DataAccelerator: Send + Sync {
     /// which drops it then. No default, so every engine states which it is;
     /// a wrapper forwards it.
     fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool;
+
+    /// Whether the executors of a cluster share `source`'s acceleration through
+    /// one location, each able to serve any of its partitions: one executor
+    /// writes all of it ([`Self::writer_role`]) and the others serve it as
+    /// replicas. A scheduler then reads each partition from a ready executor
+    /// with a filter for that partition, and an executor keeps the dataset's
+    /// `partition_by` instead of loading its assigned partitions into a table
+    /// of its own. `false` when each executor keeps the partitions assigned to
+    /// it in an acceleration only it reads.
+    ///
+    /// Decided from the configuration alone, so a scheduler, which opens no
+    /// acceleration, decides it as its executors do. No default, so every
+    /// engine states which it is; a wrapper forwards it.
+    fn executors_share(&self, source: &dyn AccelerationSource) -> bool;
+
+    /// The state `source`'s acceleration keeps in `runtime.state.location`,
+    /// decided before it opens: the runtime declares it to the location's
+    /// startup check, whose log line names it, before any dataset opens the
+    /// location. Empty when it keeps nothing there, including when the answer
+    /// cannot be decided; the dataset's load reports that error.
+    ///
+    /// No default, so every engine states what it keeps; a wrapper forwards it.
+    async fn location_state(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Vec<runtime_state_location::StateFeature>;
 
     /// The identity of the location through which `source`'s acceleration is
     /// shared with other instances, when it is: the same for every instance on

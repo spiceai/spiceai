@@ -8832,6 +8832,61 @@ async fn soon<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("timed out waiting for this: {what}"))
 }
 
+#[tokio::test]
+async fn a_write_lock_waiter_precedes_batches_queued_during_a_staged_round() {
+    soon("the waiter and both rounds finish", async {
+        let store = StalledStore::new("staged_lock_queue", VortexConfig::default()).await;
+        let provider = store.provider();
+        let first = [
+            rows_batch(provider, &[1], "a", 1, Some(STAGED_AT)).await,
+            rows_batch(provider, &[2], "b", 1, Some(STAGED_AT)).await,
+            rows_batch(provider, &[3], "c", 1, Some(STAGED_AT)).await,
+        ]
+        .map(StagedBatch::encode);
+        let later = rows_batch(provider, &[4], "a", 2, Some(STAGED_AT)).await;
+
+        store.hold_next(HeldAt::HeadWrite).await;
+        let held = store.commit_together_until_held(&first).await;
+        // Poll once to put the waiter in the lock's FIFO before the next batch.
+        let mut waiter = std::pin::pin!(provider.write_lock_arc().lock_owned());
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let table = provider.clone_for_write();
+        let next = tokio::spawn(async move { table.commit_staged_files(later).await });
+        while provider.staged_commits.queued() == 0 {
+            tokio::task::yield_now().await;
+        }
+        store
+            .faults
+            .deliver(held.request)
+            .await
+            .expect("write the first head");
+        store
+            .faults
+            .respond(held.request)
+            .expect("answer the first round");
+
+        let guard = waiter.await;
+        assert_eq!(
+            provider.staged_commits.queued(),
+            1,
+            "a task from the first round must not take the later batch ahead of the waiter"
+        );
+        drop(guard);
+        for answer in held.answers().await {
+            assert_eq!(
+                answer.expect("first round"),
+                StagedCommit::Committed { rows: 1 }
+            );
+        }
+        assert_eq!(
+            next.await.expect("later task").expect("later commit"),
+            StagedCommit::Committed { rows: 1 }
+        );
+        store.expect_rows(&[1, 2, 3, 4], "after both rounds").await;
+    })
+    .await;
+}
+
 /// Queries that start while a round of batches carrying their rows commits
 /// answer from the rows committed before it, wherever the store holds the
 /// commit, and the round's rows appear once it commits, each once.
@@ -12185,4 +12240,308 @@ async fn a_replica_stages_rows_whatever_its_own_count_of_the_write_buffer() {
         rows_of([10, 11, 12, 20, 21, 22, 30, 31, 40, 41, 42]),
         "every row reads back once"
     );
+}
+
+/// Staged batches of a table that indexes a column for full-text search: the
+/// stager builds the runs over its batch's files, the declaration carries
+/// them, and the publisher commits them in the record that names the files.
+mod text_runs {
+    use super::*;
+    use crate::full_text_index::FullTextWrite;
+
+    fn text_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+        ]))
+    }
+
+    /// A keyless table that indexes `body`, in the object-native location of
+    /// an in-memory store, and a replica of it that stages batches.
+    struct Indexed {
+        writer: Arc<CayenneTableProvider>,
+        replica: CayenneTableProvider,
+    }
+
+    impl Indexed {
+        async fn new(name: &'static str, ctx: &SessionContext) -> Self {
+            let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let catalog = open_catalog(&bucket).await;
+            let data_url = format!(
+                "s3://bucket/{}/{}/data",
+                catalog.datasets_prefix(),
+                new_dataset_folder(name)
+            );
+            let writer = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+                .with_object_store(Fixture::store_config(&bucket, &data_url))
+                .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+                .create(CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: text_schema(),
+                    primary_key: Vec::new(),
+                    on_conflict: None,
+                    base_path: data_url.clone(),
+                    partition_column: None,
+                    vortex_config: Fixture::staging_every_append(VortexConfig::default()),
+                })
+                .await
+                .expect("create the indexed table");
+            let data_url = writer.table_path_str().to_string();
+            let replica_catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+                Arc::clone(&bucket),
+                ObjectStorePath::from(CATALOG_PREFIX),
+                LOCATION,
+                NativeCatalogConfig {
+                    access: Access::Replica,
+                    ..NativeCatalogConfig::default()
+                },
+            )
+            .await
+            .expect("open the replica's catalog");
+            replica_catalog
+                .init()
+                .await
+                .expect("init the replica's catalog");
+            // A runtime of its own, as another instance has: the replica's
+            // uploads then go through its own store, which a non-writer gates.
+            let replica_ctx = SessionContext::new();
+            let replica = CayenneTableProviderBuilder::new(
+                Arc::new(replica_catalog),
+                replica_ctx.runtime_env(),
+            )
+            .with_object_store(Fixture::store_config(&bucket, &data_url))
+            .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+            .open(name)
+            .await
+            .expect("open the replica's table");
+            assert!(
+                replica.serves_from_writer(),
+                "precondition: the replica does not write the table"
+            );
+            Self {
+                writer: Arc::new(writer),
+                replica,
+            }
+        }
+
+        /// Stage `rows` on the replica as batch `number` of `slice`, and the
+        /// declaration it sends.
+        async fn stage(&self, rows: &[(i64, &str)], slice: &str, number: u64) -> Vec<u8> {
+            let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+            let bodies: Vec<&str> = rows.iter().map(|(_, body)| *body).collect();
+            let batch = RecordBatch::try_new(
+                text_schema(),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from(ids)) as arrow::array::ArrayRef,
+                    Arc::new(arrow::array::StringArray::from(bodies)),
+                ],
+            )
+            .expect("a batch of documents");
+            let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                text_schema(),
+                futures::stream::iter(vec![Ok(batch)]),
+            ));
+            self.replica
+                .stage_append_files(
+                    stream,
+                    StagedBatchId {
+                        slice: slice.to_string(),
+                        number,
+                    },
+                )
+                .await
+                .expect("stage the batch")
+                .encode()
+        }
+
+        async fn commit(&self, bytes: &[u8]) -> crate::provider::Result<StagedCommit> {
+            self.writer
+                .commit_staged_files(StagedBatch::decode(bytes).expect("decode the batch"))
+                .await
+        }
+
+        /// The names of the full-text runs the writer's catalog holds, sorted.
+        async fn committed_runs(&self) -> Vec<String> {
+            let mut runs: Vec<String> = self
+                .writer
+                .catalog()
+                .list_index_runs(self.writer.table_id())
+                .await
+                .expect("list the index runs")
+                .into_iter()
+                .filter(|run| crate::full_text_index::owns_index_key(&run.index_key))
+                .map(|run| run.run_name)
+                .collect();
+            runs.sort();
+            runs
+        }
+
+        /// The ids of the rows whose `body` matches `query`, sorted.
+        async fn matching(&self, ctx: &SessionContext, query: &str) -> Vec<i64> {
+            let matches = self
+                .writer
+                .local_text_match(query)
+                .expect("plan a native text match");
+            let mut ids: Vec<i64> = ctx
+                .read_table(matches)
+                .expect("read the matches")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run the match")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("id is Int64")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    }
+
+    fn declared_runs(bytes: &[u8]) -> Vec<String> {
+        let mut names: Vec<String> = StagedBatch::decode(bytes)
+            .expect("decode")
+            .text_runs
+            .into_iter()
+            .map(|run| run.run_name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A batch staged as data files on another instance declares the runs
+    /// its stager built over them; the publisher commits them with the files,
+    /// and a native text search finds the batch's rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_of_files_commits_with_the_runs_its_stager_built() {
+        let ctx = SessionContext::new();
+        let table = Indexed::new("staged_text_runs", &ctx).await;
+        let bytes = table
+            .stage(&[(1, "red apple"), (2, "blue sky"), (3, "red car")], "s", 1)
+            .await;
+        let declared = declared_runs(&bytes);
+        assert!(!declared.is_empty(), "the stager built runs");
+        assert_eq!(
+            table.commit(&bytes).await.expect("commit"),
+            StagedCommit::Committed { rows: 3 }
+        );
+        assert_eq!(table.committed_runs().await, declared);
+        assert_eq!(table.matching(&ctx, "red").await, vec![1, 3]);
+        assert_eq!(table.matching(&ctx, "sky").await, vec![2]);
+    }
+
+    /// A batch sent again after it committed is answered as committed, and
+    /// its runs are registered once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_resent_batch_registers_its_runs_once() {
+        let ctx = SessionContext::new();
+        let table = Indexed::new("staged_text_runs_resent", &ctx).await;
+        let bytes = table
+            .stage(&[(1, "red apple"), (2, "blue sky")], "s", 1)
+            .await;
+        assert_eq!(
+            table.commit(&bytes).await.expect("commit"),
+            StagedCommit::Committed { rows: 2 }
+        );
+        let runs = table.committed_runs().await;
+        assert_eq!(
+            table.commit(&bytes).await.expect("commit again"),
+            StagedCommit::AlreadyCommitted { position: 1 }
+        );
+        assert_eq!(table.committed_runs().await, runs);
+        assert_eq!(table.matching(&ctx, "red").await, vec![1]);
+    }
+
+    /// Runs that do not cover exactly a batch's files are refused with
+    /// nothing committed: here, another batch's runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn runs_over_other_files_are_refused() {
+        let ctx = SessionContext::new();
+        let table = Indexed::new("staged_text_runs_other", &ctx).await;
+        let first = table.stage(&[(1, "red apple")], "s", 1).await;
+        let other = table.stage(&[(2, "blue sky")], "t", 1).await;
+        let mut swapped = StagedBatch::decode(&first).expect("decode");
+        swapped.text_runs = StagedBatch::decode(&other).expect("decode").text_runs;
+        let error = table
+            .commit(&swapped.encode())
+            .await
+            .expect_err("runs over another batch's files are refused");
+        assert!(
+            matches!(&error, Error::StagedBatchRefused { reason, .. }
+                if reason.contains("which is not one of its files")),
+            "{error}"
+        );
+        assert_eq!(table.committed_runs().await, Vec::<String>::new());
+        assert_eq!(
+            table
+                .commit(&first)
+                .await
+                .expect("commit with its own runs"),
+            StagedCommit::Committed { rows: 1 }
+        );
+    }
+
+    /// The writer checks the coverage a batch declares, reading nothing:
+    /// runs that leave a file uncovered, cover a file twice, disagree with a
+    /// file's rows or with their own row count, or are of another index are
+    /// refused with nothing committed; the batch as staged then commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn declared_coverage_that_does_not_match_the_files_is_refused() {
+        let ctx = SessionContext::new();
+        let table = Indexed::new("staged_text_runs_coverage", &ctx).await;
+        let bytes = table
+            .stage(&[(1, "red apple"), (2, "blue sky")], "s", 1)
+            .await;
+        let staged = || StagedBatch::decode(&bytes).expect("decode");
+        let refuse = |batch: StagedBatch, expected: &'static str| {
+            let table = &table;
+            async move {
+                let error = table
+                    .commit(&batch.encode())
+                    .await
+                    .expect_err("the batch is refused");
+                assert!(
+                    matches!(&error, Error::StagedBatchRefused { reason, .. } | Error::StagedBatchConflict { reason, .. }
+                        if reason.contains(expected)),
+                    "{expected}: {error}"
+                );
+            }
+        };
+
+        let mut none = staged();
+        none.text_runs.clear();
+        refuse(none, "is covered by none of its full-text runs").await;
+
+        let mut twice = staged();
+        let copy = twice.text_runs[0].clone();
+        twice.text_runs.push(copy);
+        refuse(twice, "or is covered by another of its runs").await;
+
+        let mut rows = staged();
+        rows.text_runs[0].files[0].rows += 1;
+        refuse(rows, "which its statistics do not hold").await;
+
+        let mut total = staged();
+        total.text_runs[0].row_count += 1;
+        refuse(total, "declares 3 row(s) and covers 2").await;
+
+        let mut other_index = staged();
+        other_index.text_runs[0].index_key = "fts-v1-other".to_string();
+        refuse(other_index, "for another analysis of column 'body'").await;
+
+        assert_eq!(table.committed_runs().await, Vec::<String>::new());
+        assert_eq!(
+            table.commit(&bytes).await.expect("commit as staged"),
+            StagedCommit::Committed { rows: 2 }
+        );
+        assert_eq!(table.matching(&ctx, "sky").await, vec![2]);
+    }
 }

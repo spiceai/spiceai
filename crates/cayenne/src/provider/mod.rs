@@ -100,6 +100,7 @@ pub(crate) mod hand_over;
 pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
+pub(crate) mod key_vector_spans;
 pub(crate) mod left_keys;
 pub(crate) mod lookup_index;
 pub(crate) mod maintenance;
@@ -190,17 +191,18 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
+pub use staged_files::merged_snapshot::{HandedOutMerge, MergedSnapshot};
 pub use staged_files::{
     StageAs, StagedBatch, StagedBatchId, StagedCommit, StagedFile, StagedRows, StagedRowsBound,
-    check_test_settings as check_staged_test_settings,
+    StagedTextRun, StagedTextRunFile, check_test_settings as check_staged_test_settings,
 };
 pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
     BeforeBatch, CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder,
     FileDeletionHold, IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath,
-    LookupIndexSnapshotHold, PartlyVisibleBatch, PreparedAppendSnapshotPublish, ScanViewReuse,
-    SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
+    LookupIndexSnapshotHold, MergeCommitOutcome, PartlyVisibleBatch, PreparedAppendSnapshotPublish,
+    ScanViewReuse, SnapshotDirPins, TextQueryHold, replica_lags, sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -352,6 +354,17 @@ pub enum Error {
     #[snafu(display("Table '{table}' may be in an inconsistent state: {message}"))]
     IncompleteWrite { table: String, message: String },
 
+    /// An UPDATE whose change committed, after which making it visible on
+    /// this instance failed. The table refuses work until it is reloaded from
+    /// its catalog, and the statement must not run again.
+    #[snafu(display(
+        "Failed to show the committed UPDATE of dataset '{table}' to queries: {source}. The UPDATE committed, so do not run it again. The dataset reloads before it serves queries again. Report this at https://github.com/spiceai/spiceai/issues"
+    ))]
+    UpdateCommittedUnpublished {
+        table: String,
+        source: tokio::task::JoinError,
+    },
+
     /// A transaction across datasets whose outcome Spice could not learn: it
     /// committed on all of them or on none. The message names the datasets,
     /// what each refuses until Spice learns the outcome, and the cause.
@@ -392,6 +405,13 @@ pub enum Error {
         rows: u64,
         reason: String,
     },
+
+    /// A merge that one instance runs for the dataset's writer failed, or what
+    /// they sent each other of it cannot be read.
+    #[snafu(display(
+        "Failed to merge files of dataset '{table}' on an instance that does not write it: {reason}"
+    ))]
+    HandedOutMerge { table: String, reason: String },
 
     /// Bytes that are not a staged batch this build can read.
     #[snafu(display(

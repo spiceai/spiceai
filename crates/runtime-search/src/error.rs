@@ -66,6 +66,11 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    #[snafu(display(
+        "No cached result for this search: the request set 'Cache-Control: only-if-cached', so the search was not run."
+    ))]
+    NotCached {},
+
     #[snafu(display("Data source {} does not contain any embedding columns", data_source.to_string()))]
     NoEmbeddingColumns { data_source: TableReference },
 
