@@ -1,0 +1,145 @@
+name: replica-ready-after-first-load
+duration: 16s
+description: >
+  A read replica of a replicated copy starts while the writer's first load of a
+  dataset is still running, and that dataset's table is already in the copy. The
+  replica must not be ready, or answer from the dataset, until the first load has
+  arrived. A dataset whose first load found no rows is served, and a replica that
+  restarts without its writer serves what its copy holds.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  writer: {}
+  replica:
+    spicepod:
+      runtime: { state: { location: 's3://${sources.lake.shared_bucket}/copy' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: replica-ready-after-first-load
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/writer
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration: &full { enabled: true, engine: cayenne, mode: file, refresh_mode: full }
+    - from: postgres:public.no_rows
+      name: no_rows
+      params: ${sources.src.params}
+      acceleration: *full
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  query-timeout: 5s
+
+steps:
+  # 1. The writer has created both tables. The source holds its first read of
+  # items until the gate opens, so only no_rows has been loaded.
+  - source-exec:
+      src: |
+        CREATE TABLE base AS SELECT i AS id FROM generate_series(1, 1000) i;
+        CREATE TABLE gate (opened bool);
+        CREATE FUNCTION wait_for_gate() RETURNS bool LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+          WHILE NOT EXISTS (SELECT 1 FROM gate) LOOP PERFORM pg_sleep(0.1); END LOOP;
+          RETURN true;
+        END $$;
+        CREATE VIEW items AS SELECT b.id FROM (SELECT wait_for_gate() AS opened OFFSET 0) g, base b WHERE g.opened;
+        CREATE TABLE no_rows (id bigint);
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - assert-objects: { source: lake, prefix: writer/cayenne/v1/datasets/items-, contains: /head, min: 1 }
+    eventually: 20s
+    only: writer
+  - query: &no_rows SELECT count(*) AS n FROM no_rows
+    expect: { rows: [['0']] }
+    eventually: 5s
+    only: writer
+  # A complete pass first: without the location's own record, the instance that
+  # starts on the copy would take it for a new location and write there.
+  - source-exec: { lake: 'replicate writer copy' }
+    only: writer
+  - background: { id: replicate, every: 500ms, source-exec: { lake: 'replicate writer copy' } }
+    only: writer
+
+  # 2. The replica serves the dataset that loaded no rows, and not the other.
+  - start: { ready: false }
+    only: replica
+  - assert-log:
+      count: { 'State location ''s3://shared/copy'' is a copy of ''s3://shared/writer'', so this instance is a read replica': 1 }
+    eventually: 5s
+    only: replica
+  - query: *no_rows
+    expect: { rows: [['0']] }
+    eventually: 10s
+    only: replica
+  - http: &ready { path: /v1/ready, method: GET }
+    expect: { status: 503 }
+    consistently: 3s
+    only: replica
+  - query: &items SELECT count(*) AS n FROM items
+    expect-error: items
+    only: replica
+
+  # 3. The first load is committed and has not been replicated.
+  - stop-background: replicate
+    only: writer
+  - http: *ready
+    expect: { status: 503 }
+    only: writer
+  - source-exec: { src: INSERT INTO gate VALUES (true) }
+    only: writer
+  - wait-ready: { timeout: 45s }
+    only: writer
+  - query: *items
+    expect: { rows: [['1000']] }
+    only: writer
+  - http: *ready
+    expect: { status: 503 }
+    consistently: 3s
+    only: replica
+  - query: *items
+    expect-error: items
+    only: replica
+
+  # 4. Once it has arrived, the replica is ready with every row.
+  - background: { id: replicate-load, every: 500ms, source-exec: { lake: 'replicate writer copy' } }
+    only: writer
+  - http: *ready
+    expect: { status: 200 }
+    eventually: 10s
+    only: replica
+  - stop-background: replicate-load
+    only: writer
+  - query: *items
+    expect: { rows: [['1000']] }
+    only: replica
+
+  # 5. A replica that restarts needs neither the writer nor the source.
+  - stop: {}
+    only: writer
+  - restart: {}
+    only: replica
+  - query: *items
+    expect: { rows: [['1000']] }
+    only: replica
+  - query: *no_rows
+    expect: { rows: [['0']] }
+    only: replica
