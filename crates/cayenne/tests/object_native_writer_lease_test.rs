@@ -345,6 +345,34 @@ impl Instance {
             .expect("register");
     }
 
+    /// Open the table again as the accelerator does on a reload: the new table
+    /// replaces the registered one.
+    async fn reload_table(&self, data_url: &str) {
+        let replaced = self.ctx.table_provider(TABLE).await.expect("the table");
+        let pins = replaced
+            .downcast_ref::<CayenneTableProvider>()
+            .expect("a Cayenne table")
+            .snapshot_dir_pins();
+        let table = self
+            .builder(data_url)
+            .with_snapshot_dir_pins(pins)
+            .open(TABLE)
+            .await
+            .expect("open the table");
+        let _ = self.ctx.deregister_table(TABLE);
+        self.ctx
+            .register_table(TABLE, Arc::new(table))
+            .expect("register");
+    }
+
+    /// The data files `bytes` names that the dataset's committed head does not.
+    async fn files_not_in_head(&self, objects: &Arc<dyn ObjectStore>, bytes: &[u8]) -> usize {
+        let head = self.native.dataset_log(TABLE).expect("a log").join("head");
+        let head = objects.get(&head).await.expect("read the head");
+        let head = crate::common::data_files(&head.bytes().await.expect("the head's bytes"));
+        crate::common::data_files(bytes).difference(&head).count()
+    }
+
     async fn insert(&self, first: i64, last: i64) -> datafusion::error::Result<()> {
         self.ctx
             .sql(&format!(
@@ -7040,14 +7068,14 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
     let a =
         Arc::new(Instance::start_with_config(&objects, "a", LEASE, None, quick_retries()).await);
     let data_url = a.create().await;
-    // The table another one replaced, as a query planned before a reload reads
-    // it: no write of its own holds its scans. It is not read before the
-    // commit is lost, so it has no answer to give again within its lag. The
-    // first write of the table opened again commits a change of its own first,
-    // so it comes before the one that loses its commit.
+    a.insert(1, 5).await.expect("A writes");
+    // The table a reload replaced, as a query planned before it reads it.
     let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
-    a.open_table(&data_url).await;
-    a.insert(1, 10).await.expect("A writes");
+    a.reload_table(&data_url).await;
+    // A reloaded table commits a change of its own before its first data
+    // commit, so this write comes before the one that loses its commit.
+    a.insert(6, 10).await.expect("A writes");
+    assert_eq!(rows_answered(Arc::clone(&earlier)).await, Some(10));
     let b = Instance::start_with_config(&objects, "b", LEASE, None, quick_retries()).await;
     b.open_table(&data_url).await;
     let head = a.native.dataset_log(TABLE).expect("a log").join("head");
@@ -7057,6 +7085,8 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
         .arm(Op::Cas, move |path: &Path| path == &of_head, Fault::Hold);
     let head_down = Arc::default();
     let (write, late) = lose_a_commit_in_flight(&a, &head, &head_down).await;
+    let held = a.requests.held_bytes(late).expect("the held commit");
+    assert_eq!(a.files_not_in_head(&objects, &held).await, 1);
     for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put, Op::Cas] {
         a.requests
             .fail_while(op, |path: &Path| path.as_ref().contains("/leases/"));
@@ -7199,14 +7229,14 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
             Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await,
         );
         let data_url = a.create().await;
-        // As in
-        // `a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_fences_it`.
-        let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
-        a.open_table(&data_url).await;
         a.insert(1, 10).await.expect("A writes");
         let head = a.native.dataset_log(TABLE).expect("a log").join("head");
         let before = a.head_generation(&objects).await;
         let (count, sum) = expected(1..=10);
+        // The table a reload replaced, as a query planned before it reads it.
+        let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
+        a.reload_table(&data_url).await;
+        assert_eq!(rows_answered(Arc::clone(&earlier)).await, Some(10));
 
         a.requests
             .gate_reads(|path: &Path| path.as_ref().contains("/leases/"));
@@ -7216,6 +7246,8 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
             async move { a.increment_five().await }
         };
         let (update, late) = lose_the_commit_of(update, &a, &head, &head_down).await;
+        let held = a.requests.held_bytes(late).expect("the held commit");
+        assert_eq!(a.files_not_in_head(&objects, &held).await, 1);
         head_down.store(false, std::sync::atomic::Ordering::SeqCst);
         // Long enough for the log to read the head and ask for its takeover.
         tokio::time::sleep(Duration::from_millis(500)).await;

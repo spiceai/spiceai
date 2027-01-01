@@ -864,6 +864,25 @@ pub fn table_builder_on_store(
     CayenneTableProviderBuilder::new(catalog, runtime_env).with_object_store(config)
 }
 
+/// The names of the data files `bytes` names.
+#[must_use]
+pub fn data_files(bytes: &[u8]) -> std::collections::BTreeSet<Vec<u8>> {
+    const EXTENSION: &[u8] = b".vortex";
+    bytes
+        .windows(EXTENSION.len())
+        .enumerate()
+        .filter(|(_, window)| *window == EXTENSION)
+        .map(|(end, _)| {
+            let stem = bytes[..end]
+                .iter()
+                .rev()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+                .count();
+            bytes[end - stem..end].to_vec()
+        })
+        .collect()
+}
+
 impl TestFixture {
     /// Create a new test fixture with the specified backend
     pub async fn new(backend: BackendType) -> Result<Self, Box<dyn std::error::Error>> {

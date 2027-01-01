@@ -4201,24 +4201,6 @@ mod data_path {
                 .collect())
         }
 
-        /// The names of the data files `bytes` names.
-        fn data_files(bytes: &[u8]) -> std::collections::BTreeSet<Vec<u8>> {
-            const EXTENSION: &[u8] = b".vortex";
-            bytes
-                .windows(EXTENSION.len())
-                .enumerate()
-                .filter(|(_, window)| *window == EXTENSION)
-                .map(|(end, _)| {
-                    let stem = bytes[..end]
-                        .iter()
-                        .rev()
-                        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
-                        .count();
-                    bytes[end - stem..end].to_vec()
-                })
-                .collect()
-        }
-
         /// The head write that carries the next data commit: it names a data
         /// file no head named before. The head repeats its recent records, and
         /// a table opened again commits a change of its own before its first
@@ -4229,7 +4211,9 @@ mod data_path {
         ) -> impl Fn(&Path, &object_store::PutPayload) -> bool + Send + Sync + 'static {
             let head = head.clone();
             move |path, payload| {
-                path == &head && !data_files(&bytes::Bytes::from(payload.clone())).is_subset(&known)
+                path == &head
+                    && !crate::common::data_files(&bytes::Bytes::from(payload.clone()))
+                        .is_subset(&known)
             }
         }
 
@@ -4323,7 +4307,7 @@ mod data_path {
                     .into_iter()
                     .filter(|request| request.path == self.head)
                     .filter_map(|request| request.payload)
-                    .flat_map(|payload| data_files(&bytes::Bytes::from(payload)))
+                    .flat_map(|payload| crate::common::data_files(&bytes::Bytes::from(payload)))
                     .collect();
                 self.faults
                     .arm_put(Op::Cas, carries_new_data(&self.head, known), Fault::Stall);
