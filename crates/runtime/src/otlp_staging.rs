@@ -103,9 +103,10 @@ limitations under the License.
 //! sending later batches and starts a new slice, in which the exports of a
 //! batch it was staging then are staged again. Once a lane observes dataset
 //! retirement, it starts no retry, stops waiting for uncertain sends already
-//! underway, and refuses definitely uncommitted batches. A batch
-//! that cannot be staged fails its exports, and the lane's next batch takes
-//! its number.
+//! underway, and refuses definitely uncommitted batches. A table reopened
+//! because the dataset's writer changed retires no lane: its batches wait for
+//! the new writer. A batch that cannot be staged fails its exports, and the
+//! lane's next batch takes its number.
 //!
 //! Each stager is observed at every metrics collection, labelled by
 //! `dataset` and `signal`: `otlp_staging_lanes_active` (lanes holding a
@@ -456,12 +457,17 @@ pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
 /// when it stopped. Called once the dataset's table is registered and before the dataset is
 /// ready.
 ///
+/// `writer_changed` says that the table reopens the committed state of the one before it in
+/// the other role. A batch sent again is then still known by its slice and number, so the
+/// dataset's lanes go on, and their exports wait for the writer, which may be this instance now.
+///
 /// # Errors
 ///
 /// Returns why the log could not be opened.
 pub(crate) async fn replay_ingest_log(
     df: &Arc<DataFusion>,
     table: &TableReference,
+    writer_changed: bool,
 ) -> Result<bool, String> {
     let provider = df
         .get_accelerated_table_provider(&staged_name(table))
@@ -477,7 +483,11 @@ pub(crate) async fn replay_ingest_log(
     }
     // The table is new: a log that an export opened while the table before it was going
     // away is closed, and opened for this one.
-    close_ingest_log(df, table).await;
+    if writer_changed {
+        close_attached_logs(df, stagers_for_table(df, table)).await;
+    } else {
+        close_ingest_log(df, table).await;
+    }
     let name = staged_name(table);
     let home = staged_ingest::ingest_log(df, &name, store.signal)
         .await?
@@ -586,6 +596,11 @@ pub(crate) async fn close_ingest_log(df: &DataFusion, table: &TableReference) {
         stager.stopping.cancel();
         stager.changed.notify_waiters();
     }
+    close_attached_logs(df, stagers).await;
+}
+
+/// Closes the ingest logs `stagers` have open for `df`, leaving their lanes as they are.
+async fn close_attached_logs(df: &DataFusion, stagers: Vec<Arc<Stager>>) {
     for stager in stagers {
         let log = match &*stager.log.read().await {
             LogState::Attached(log) if log.commits_to(df) => Arc::clone(log),
@@ -4664,6 +4679,73 @@ mod tests {
         new_logs.stopping.cancel();
         new_traces.stopping.cancel();
         unrelated.stopping.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_change_of_writer_keeps_the_lanes_of_a_dataset() {
+        let directory = tempfile::tempdir().expect("state location");
+        let mut dataset = spicepod::component::dataset::Dataset::new("otlp:logs", "events");
+        dataset.access = spicepod::component::access::AccessMode::ReadWrite;
+        dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+            enabled: true,
+            engine: Some("cayenne".into()),
+            mode: Some(spicepod::acceleration::Mode::File),
+            refresh_mode: Some(spicepod::acceleration::RefreshMode::Append),
+            ..spicepod::acceleration::Acceleration::default()
+        });
+        let mut app = app::AppBuilder::new("writer_change")
+            .with_dataset(dataset)
+            .build();
+        app.runtime
+            .params
+            .insert("cayenne_vnext".into(), "enabled".into());
+        app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+            location: url::Url::from_directory_path(directory.path())
+                .expect("state URL")
+                .to_string(),
+            params: None,
+        });
+        let runtime = Arc::new(crate::Runtime::builder().with_app(app).build().await);
+        Arc::clone(&runtime).set_components_initializing().await;
+        Arc::clone(&runtime).load_datasets().await;
+        let df = runtime.datafusion();
+        let table = TableReference::bare("events");
+        assert!(stages(&df, &table).await, "premise: its exports are staged");
+        let lanes = stager(&df, &table, OtlpSignal::Logs);
+        let traces = stager(&df, &table, OtlpSignal::Traces);
+
+        let before = df.capture_table_instance(&table).await;
+        let (changes, requests) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(crate::Runtime::reload_on_writer_changes(
+            Arc::downgrade(&runtime),
+            requests,
+        ));
+        changes
+            .send(crate::datafusion::WriterRoleChange::Dataset(table.clone()))
+            .expect("the reload loop runs");
+        let ready = Some(crate::status::ComponentStatus::Ready);
+        let reopened = test_framework::utils::wait_until_true(Duration::from_secs(60), || async {
+            !df.table_instance_is_current(&before).await
+                && df.runtime_status().get_dataset_status(&table) == ready
+        })
+        .await;
+        assert!(reopened, "premise: the change of writer reopens the table");
+        for (kept, signal) in [(&lanes, OtlpSignal::Logs), (&traces, OtlpSignal::Traces)] {
+            assert!(
+                !kept.stopping.is_cancelled(),
+                "the lanes still send the batches that wait for the new writer"
+            );
+            assert!(Arc::ptr_eq(kept, &stager(&df, &table, signal)));
+        }
+
+        replay_ingest_log(&df, &table, false)
+            .await
+            .expect("a new table opens its log");
+        assert!(
+            lanes.stopping.is_cancelled() && traces.stopping.is_cancelled(),
+            "a table of another definition retires the lanes"
+        );
+        runtime.status.mark_shutdown();
     }
 
     #[tokio::test]
