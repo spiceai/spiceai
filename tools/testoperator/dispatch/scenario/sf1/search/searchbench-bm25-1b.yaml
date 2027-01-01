@@ -1,0 +1,15 @@
+# BM25 top-k search bench at 1b rows: the 21 queries of `search/searchbench_bm25.yaml` on the
+# 997,785,600 rows of `s3://benchmarks/searchbench/otel_logs_1b/`, with the native Cayenne index.
+# No scheduled run dispatches it. Seed the data once with `searchbench_seed_data.yml`
+# (sizes: 1b), then dispatch it by hand:
+#   testoperator dispatch tools/testoperator/dispatch/scenario/sf1/search/searchbench-bm25-1b.yaml \
+#     --workflow bench --schedule manual
+schedule: manual
+tests:
+  bench:
+    - spicepod_path: search/hippodrome/otel_logs_1b-full_text_search-cayenne[file]-object-native.yaml
+      query_set: scenario
+      scenario_query_file: search/searchbench_bm25.yaml
+      runner_type: spiceai-dev-xlarge-runners
+      ready_wait: 7200
+      validate_results: false

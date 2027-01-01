@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::LazyLock;
+use vortex::VortexSessionDefault;
 use vortex::error::VortexResult;
+use vortex::session::VortexSession;
 
+/// Shared by scalar conversions and the cast probes that run without a scan session.
+static CONVERSION_SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
+
+#[cfg(test)]
+mod cast_stats;
 pub(crate) mod exprs;
 mod scalars;
 pub(crate) mod schema;

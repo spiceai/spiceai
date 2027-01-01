@@ -283,6 +283,7 @@ impl FileBasedDeletionSink {
                 break;
             };
             // Delete the file from the object store. This does not invalidate the listing table cache; cache invalidation is handled separately.
+            crate::provider::finish_when_dropped::commit_may_start();
             match object_store.delete(&meta.location).await {
                 Ok(()) => {
                     total_rows = total_rows.saturating_add(rows);

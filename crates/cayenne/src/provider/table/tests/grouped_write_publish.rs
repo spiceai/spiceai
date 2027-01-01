@@ -16,11 +16,13 @@ limitations under the License.
 
 //! A grouped inline write releases `write_lock` before its group commits and
 //! publishes. What it committed is published even when its caller is dropped
-//! in that window, and the entry it hands the inline cache at its publish is
-//! the one the readers would build.
+//! in that window, the entry it hands the inline cache at its publish is the
+//! one the readers would build, and an UPDATE or DELETE that starts in that
+//! window loses none of its rows.
 
 use super::*;
 
+use datafusion::prelude::lit;
 use tokio::sync::Notify;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -217,4 +219,140 @@ async fn a_key_delete_published_above_a_parked_append_hides_its_row() {
         vec![1, 2, 4],
         "the delete published above the append hides its row of key 3"
     );
+}
+
+/// The `(id, value)` rows of a full scan, sorted.
+async fn scan_rows(provider: &CayenneTableProvider) -> Vec<(i64, i64)> {
+    use arrow::array::AsArray;
+    let ctx = SessionContext::new();
+    let plan = provider
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("scan plan");
+    let mut rows = Vec::new();
+    for batch in collect(plan, ctx.task_ctx()).await.expect("scanned") {
+        let column = |index: usize| {
+            batch
+                .column(index)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        };
+        rows.extend(column(0).into_iter().zip(column(1)));
+    }
+    rows.sort_unstable();
+    rows
+}
+
+/// `UPDATE … SET value = value + 100 WHERE id >= 1`.
+fn spawn_update(provider: &CayenneTableProvider) -> tokio::task::JoinHandle<()> {
+    let provider = provider.clone_for_write();
+    tokio::spawn(async move {
+        let ctx = SessionContext::new();
+        let plan = provider
+            .update(
+                &ctx.state(),
+                vec![("value".to_string(), col("value") + lit(100_i64))],
+                vec![col("id").gt_eq(lit(1_i64))],
+            )
+            .await
+            .expect("update plan");
+        collect(plan, ctx.task_ctx()).await.expect("updated");
+    })
+}
+
+/// An UPDATE that starts while an append of matching rows waits to publish
+/// changes those rows. It does not remove them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_beside_a_parked_append_keeps_the_appended_rows() {
+    let (provider, _dir, _ctx) = grouped_inline_table("update_beside_append", false).await;
+    insert_batch(&provider, id_value_batch(schema(), &[1], &[1])).await;
+
+    let (parked, resume) = park_next_inline_publish(&provider);
+    let insert = spawn_insert(&provider, &[2, 3]);
+    tokio::time::timeout(STEP_TIMEOUT, parked.notified())
+        .await
+        .expect("premise: the write committed and reached its publish");
+    let mut update = spawn_update(&provider);
+    // Long enough for an UPDATE that does not wait to finish.
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut update).await;
+    resume.notify_one();
+    insert.await.expect("insert finished");
+    match early {
+        Ok(done) => done,
+        Err(_) => update.await,
+    }
+    .expect("update finished");
+
+    assert_eq!(
+        scan_rows(&provider).await,
+        vec![(1, 101), (2, 102), (3, 103)]
+    );
+}
+
+/// A DELETE that starts while an append waits to publish removes only the
+/// rows its predicate is true for, appended ones included, and the append's
+/// publish does not bring them back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_beside_a_parked_append_removes_only_matching_rows() {
+    let (provider, _dir, _ctx) = grouped_inline_table("delete_beside_append", false).await;
+    insert_batch(&provider, id_value_batch(schema(), &[1], &[1])).await;
+
+    let (parked, resume) = park_next_inline_publish(&provider);
+    let insert = spawn_insert(&provider, &[2, 3]);
+    tokio::time::timeout(STEP_TIMEOUT, parked.notified())
+        .await
+        .expect("premise: the write committed and reached its publish");
+    let mut delete = {
+        let provider = provider.clone_for_write();
+        tokio::spawn(async move {
+            let ctx = SessionContext::new();
+            let plan = provider
+                .delete_from(&ctx.state(), vec![col("id").eq(lit(2_i64))])
+                .await
+                .expect("delete plan");
+            collect(plan, ctx.task_ctx()).await.expect("deleted");
+        })
+    };
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut delete).await;
+    resume.notify_one();
+    insert.await.expect("insert finished");
+    match early {
+        Ok(done) => done,
+        Err(_) => delete.await,
+    }
+    .expect("delete finished");
+
+    assert_eq!(scan_rows(&provider).await, vec![(1, 1), (3, 3)]);
+}
+
+/// While a scope that may write again holds an unpublished inline write, an
+/// UPDATE waits without `write_lock`, which that scope's next write needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_waits_for_an_unsealed_scope_without_the_write_lock() {
+    const SCOPE: u64 = u64::MAX;
+    let (provider, _dir, _ctx) = grouped_inline_table("update_beside_scope", false).await;
+    insert_batch(&provider, id_value_batch(schema(), &[1], &[1])).await;
+
+    let held = provider.hold_unpublished(SCOPE, UnpublishedKind::Publish);
+    let watching = provider.held_publishes.receiver_count();
+    let update = spawn_update(&provider);
+    let deadline = Instant::now() + STEP_TIMEOUT;
+    while provider.held_publishes.receiver_count() == watching {
+        assert!(Instant::now() < deadline, "the UPDATE waits for the scope");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for _ in 0..20 {
+        let lock = tokio::time::timeout(STEP_TIMEOUT, provider.write_lock_arc().lock_owned());
+        drop(lock.await.expect("the UPDATE leaves the write lock free"));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!update.is_finished(), "the UPDATE waits for the scope");
+    held.release();
+    tokio::time::timeout(STEP_TIMEOUT, update)
+        .await
+        .expect("the UPDATE runs once the scope has published")
+        .expect("update finished");
+
+    assert_eq!(scan_rows(&provider).await, vec![(1, 101)]);
 }
