@@ -333,7 +333,7 @@ fn merge_after_each_read(table: Arc<CayenneTableProvider>, merges: Arc<AtomicU64
 }
 
 /// A reload reads again for each merge that lands beside it, and ends once none does:
-/// it holds the write lock, so nothing adds a snapshot to merge.
+/// it holds the write lock, so no append adds a snapshot to merge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_ends_after_merges_replaced_each_of_its_reads() {
     let name = "reload_across_merges";
@@ -364,4 +364,111 @@ async fn a_reload_ends_after_merges_replaced_each_of_its_reads() {
     .await
     .expect("the catalog's snapshots");
     assert_eq!(**table.protected_snapshots.load(), kept);
+}
+
+/// A checkpoint that flushes only deletes publishes them without a snapshot. A reload that
+/// read the deletes before it must not publish what it read over them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_beside_a_checkpoint_of_deletes_brings_no_deleted_row_back() {
+    beside_a_checkpoint_of_deletes("reload_beside_deletes", false).await;
+}
+
+/// The same for the recovery of a commit whose publication was cut short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_beside_a_checkpoint_of_deletes_brings_no_deleted_row_back() {
+    beside_a_checkpoint_of_deletes("recovery_beside_deletes", true).await;
+}
+
+async fn beside_a_checkpoint_of_deletes(name: &str, recovers: bool) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let catalog = Arc::new(
+        CayenneCatalog::new(format!("sqlite://{}", dir.path().join("c.db").display()))
+            .expect("a catalog"),
+    ) as Arc<dyn MetadataCatalog>;
+    catalog.init().await.expect("init the catalog");
+    let ctx = SessionContext::new();
+    let schema = upsert(0..1, 0).schema();
+    let table = Arc::new(
+        CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: dir.path().join("data").to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    cdc_durability: crate::metadata::CdcDurability::Memory,
+                    cdc_mem_tier_shards: 1,
+                    deletion_mode: DeletionMode::Key,
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table"),
+    );
+    table.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+    table
+        .write_cdc_append_stream(upsert(7..9, 70), &ctx.task_ctx())
+        .await
+        .expect("the rows")
+        .finish()
+        .await
+        .expect("the rows");
+    table.checkpoint_mem_tier().await.expect("store the rows");
+    table
+        .write_cdc_append_stream(upsert(7..8, 71), &ctx.task_ctx())
+        .await
+        .expect("an update in memory")
+        .finish()
+        .await
+        .expect("an update in memory");
+    table
+        .write_cdc_delete_keys_in_memory(&int64_id_batch(&[7]))
+        .await
+        .expect("a delete")
+        .expect("premise: the delete stays in memory");
+    assert_eq!(scan_id_values(&table).await, [(8, 70)], "premise: deleted");
+
+    let protected = table.protected_snapshot_ids();
+    let checkpointed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = if recovers {
+        &table.test_recovery_before_publish_hook
+    } else {
+        &table.test_reload_before_publish_hook
+    };
+    *hook.lock() = Some(Box::new({
+        let (table, checkpointed) = (Arc::clone(&table), Arc::clone(&checkpointed));
+        move || {
+            Box::pin(async move {
+                let rows = within(
+                    "the checkpoint ends beside the reload",
+                    table.checkpoint_mem_tier(),
+                )
+                .await
+                .expect("the checkpoint");
+                assert_eq!(rows, 0, "premise: it flushed only deletes");
+                checkpointed.store(true, Ordering::Release);
+            })
+        }
+    }));
+    let reload = async {
+        if recovers {
+            let _write = table.write_lock_arc().lock_owned().await;
+            table.publish_recovered_protected_snapshots().await
+        } else {
+            table.refresh(&table).await
+        }
+    };
+    within("the reload ends", reload).await.expect("the reload");
+    assert!(checkpointed.load(Ordering::Acquire), "premise: it ran");
+    assert_eq!(
+        table.protected_snapshot_ids(),
+        protected,
+        "premise: the checkpoint added no snapshot"
+    );
+    assert_eq!(scan_id_values(&table).await, [(8, 70)]);
 }

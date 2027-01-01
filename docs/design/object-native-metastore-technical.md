@@ -2430,10 +2430,12 @@ their own (decision D2). The sweeps run in the writer's process.
   from before it reads the catalog until it has published what it read, as
   does a writer's recovery of a commit whose in-memory publication was cut
   short. The reload and the recovery publish what they read only if memory's
-  protected snapshots have not changed since they read them, and otherwise
-  read them again. Otherwise a merge that committed and published in between would
-  have the snapshots it retired put back in memory, and scans would read
-  them after their files are deleted at T.
+  protected snapshots and deletes have not changed since they read them, and
+  otherwise read them again. Otherwise a merge that committed and published in
+  between would have the snapshots it retired put back in memory, and scans
+  would read them after their files are deleted at T; and the deletes of a
+  checkpoint that published in between would be lost from memory, and the rows
+  they deleted would show again.
   The release is due once no holder is below c. Scans and
   views listed at c or later never hold the release, so a steady query load
   does not defer it. A release with no commit, of a retired snapshot directory

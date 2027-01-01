@@ -1831,7 +1831,7 @@ async fn random_writes_beside_replica_bakes(name: &'static str, inline_max_rows:
         pair.assert_rows().await;
     }
     println!("{name}: {bakes} bakes, {others} other merges");
-    assert!(bakes > 0);
+    assert!(bakes > 0 && others > 0);
 }
 
 async fn random_write(pair: &mut Pair, rng: &mut SplitMix, v: i64) {
@@ -2355,7 +2355,8 @@ async fn random_writes_beside_several_merges_keep_every_row() {
         let (first, second) = tokio::join!(run(first), run(second));
         returned.extend(first.into_iter().chain(second));
         most_out = most_out.max(returned.len());
-        while returned.len() > 2 || (!returned.is_empty() && rng.range(0, 2) == 0) {
+        let keeps = if round < 23 { 2 } else { 0 };
+        while returned.len() > keeps || (!returned.is_empty() && rng.range(0, 2) == 0) {
             let at = rng.range(0, i64::try_from(returned.len()).expect("a few"));
             let (bake, merged) = returned.swap_remove(usize::try_from(at).expect("in range"));
             match pair.commit(&merged).await {

@@ -65,6 +65,7 @@ steps:
   - *sums
   - source-exec: { src: DELETE FROM lines WHERE id = 900002 }
   - *sums
+  - wait-metric: { name: cayenne_inline_cache_batches, labels: { table: lines }, above: 0, timeout: 30s }
 
   # Fifteen transactions of 2,000 updates, a second apart so that each is a write
   # of its own: 30,000 deletes.

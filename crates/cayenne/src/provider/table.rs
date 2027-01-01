@@ -53080,10 +53080,11 @@ impl CayenneTableProvider {
             table: self.table_metadata.table_name.clone(),
             message: format!("Failed to reload {what} during refresh: {error}"),
         };
-        // A merge or bake can replace snapshots meanwhile, as for
-        // `publish_recovered_visibility`: the read is then taken again.
+        // A merge or bake can replace snapshots meanwhile, and a checkpoint publish
+        // deletes, as for `publish_recovered_visibility`: the read is then taken again.
         loop {
             let read_against = self.protected_snapshots.load_full();
+            let deletes_against = self.pk_deletion_strategy.held();
             let staged_deletes = self.staged_key_deletes.committed();
             let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
                 &self.table_metadata.table_id,
@@ -53114,7 +53115,9 @@ impl CayenneTableProvider {
 
             // A merge reads the deletes and the oldest unpublished one under it.
             let _fence = self.listing_fence.write().await;
-            if !Arc::ptr_eq(&read_against, &*self.protected_snapshots.load()) {
+            if !Arc::ptr_eq(&read_against, &*self.protected_snapshots.load())
+                || !self.pk_deletion_strategy.still_holds(&deletes_against)
+            {
                 continue;
             }
             self.left_keys().note_unknown();
@@ -53520,7 +53523,8 @@ impl CayenneTableProvider {
         // A merge may commit and publish between the catalog read and the
         // publish below. Storing the read then would bring back the snapshots
         // the merge retired, whose files the sweep deletes, so the read is
-        // taken again whenever memory's protected snapshots changed after it.
+        // taken again whenever memory's protected snapshots changed after it. So
+        // can a checkpoint that flushes only deletes, which adds no snapshot.
         let (
             fresh_strategy,
             fresh_protected_snapshots,
@@ -53530,6 +53534,7 @@ impl CayenneTableProvider {
             _fence,
         ) = loop {
             let read_against = self.protected_snapshots.load_full();
+            let deletes_against = self.pk_deletion_strategy.held();
             let staged_deletes = self.staged_key_deletes.committed();
             let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
                 &self.table_metadata.table_id,
@@ -53572,7 +53577,9 @@ impl CayenneTableProvider {
             };
 
             let fence = self.listing_fence.write().await;
-            if Arc::ptr_eq(&read_against, &*self.protected_snapshots.load()) {
+            if Arc::ptr_eq(&read_against, &*self.protected_snapshots.load())
+                && self.pk_deletion_strategy.still_holds(&deletes_against)
+            {
                 break (
                     fresh_strategy,
                     fresh_protected_snapshots,

@@ -27,6 +27,7 @@ use super::deletion_index::{DeletionIndex, KeyDeletionIndex};
 use super::{Error, Result};
 use arc_swap::ArcSwap;
 use roaring::{RoaringBitmap, RoaringTreemap};
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -247,6 +248,13 @@ pub(crate) enum PkDeletionStrategyWithCache {
     },
 }
 
+/// The deletes a [`PkDeletionStrategyWithCache`] held at one time, to tell later
+/// whether it holds others.
+pub(crate) struct HeldDeletes {
+    keys: Arc<dyn Any + Send + Sync>,
+    positions: Arc<PositionBitmap>,
+}
+
 impl PkDeletionStrategyWithCache {
     /// Construct a position-based strategy with an empty cache.
     #[must_use]
@@ -400,6 +408,31 @@ impl PkDeletionStrategyWithCache {
 
     /// Refresh this cache from a freshly-loaded source.
     ///
+    /// The deletes held now: any publish or prune replaces one of them.
+    pub(crate) fn held(&self) -> HeldDeletes {
+        let keys: Arc<dyn Any + Send + Sync> = match self {
+            Self::PositionBased {
+                cached_deleted_row_ids,
+            } => cached_deleted_row_ids.load_full(),
+            Self::Int64Pk {
+                deletion_snapshot, ..
+            } => deletion_snapshot.load_full(),
+            Self::RowConverterBased {
+                deletion_snapshot, ..
+            } => deletion_snapshot.load_full(),
+        };
+        HeldDeletes {
+            keys,
+            positions: self.position_cache().load_full(),
+        }
+    }
+
+    /// Whether the deletes are still the ones in `held`.
+    pub(crate) fn still_holds(&self, held: &HeldDeletes) -> bool {
+        let now = self.held();
+        Arc::ptr_eq(&now.keys, &held.keys) && Arc::ptr_eq(&now.positions, &held.positions)
+    }
+
     /// Atomically swaps each `ArcSwap` cell to the snapshot held by `source`. Concurrent
     /// readers see either the old or the new value but never an in-between state.
     /// Position deletes equal to the held ones keep their `Arc`: scans and cached

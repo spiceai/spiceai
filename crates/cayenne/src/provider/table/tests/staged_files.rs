@@ -4673,6 +4673,10 @@ async fn only_a_keyed_tables_write_waits_for_its_full_width() {
         // A write into an empty table is a bulk load, which has its own rules.
         insert_batch(provider, id_value_batch_for_range(schema(), 0, 1)).await;
         crate::provider::write_budget::set_global_encode_concurrency(4);
+        // The time the same write takes with nothing to wait for.
+        let start = std::time::Instant::now();
+        insert_batch(provider, id_value_batch_for_range(schema(), 1, rows)).await;
+        let unhindered = start.elapsed();
         let held = crate::provider::write_budget::acquire_encode_permits(
             1,
             crate::provider::delta_encoding::WriteClass::Maintenance,
@@ -4682,7 +4686,7 @@ async fn only_a_keyed_tables_write_waits_for_its_full_width() {
         .await
         .expect("the budget is installed");
         let start = std::time::Instant::now();
-        insert_batch(provider, id_value_batch_for_range(schema(), 1, rows)).await;
+        insert_batch(provider, id_value_batch_for_range(schema(), 1 + rows, rows)).await;
         let elapsed = start.elapsed();
         drop(held);
         assert_eq!(
@@ -4696,12 +4700,12 @@ async fn only_a_keyed_tables_write_waits_for_its_full_width() {
             "premise: the write into {name} asks for 4 permits"
         );
         assert_eq!(
-            elapsed >= DELTA_FULL_WIDTH_WAIT,
+            elapsed > unhindered + DELTA_FULL_WIDTH_WAIT / 2,
             waits,
-            "the write into {name} took {elapsed:?}"
+            "the write into {name} took {elapsed:?}, and {unhindered:?} with every permit free"
         );
         let found = collect_id_value_pairs(&ctx, provider, name).await;
-        let expected: Vec<(i64, i64)> = (0..=rows).map(|id| (id, id * 10)).collect();
+        let expected: Vec<(i64, i64)> = (0..=2 * rows).map(|id| (id, id * 10)).collect();
         assert!(found == expected, "{name} holds every row once");
     }
 }
