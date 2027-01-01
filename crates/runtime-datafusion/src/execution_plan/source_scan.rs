@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -50,17 +51,24 @@ pub async fn scan_source(
     output_schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let source_schema = source.schema();
+    let for_source: Vec<Option<Expr>> = filters
+        .iter()
+        .map(|filter| filter_for_source(filter, &source_schema, table_schema))
+        .collect::<Result<_>>()?;
+    let sendable: Vec<Expr> = for_source.iter().flatten().cloned().collect();
+    let mut support = filter_support(source, &sendable)?.into_iter();
     let mut pushed = Vec::with_capacity(filters.len());
     let mut residual = Vec::new();
-    for (filter, mut support) in filters.iter().zip(filter_support(source, filters)?) {
-        if !reads_the_same_values(filter, &source_schema, table_schema) {
-            support = TableProviderFilterPushDown::Unsupported;
-        }
-        if support != TableProviderFilterPushDown::Unsupported {
-            pushed.push(filter.clone());
-        }
+    for (filter, sent) in filters.iter().zip(for_source) {
+        let support = sent
+            .as_ref()
+            .and_then(|_| support.next())
+            .unwrap_or(TableProviderFilterPushDown::Unsupported);
         if support != TableProviderFilterPushDown::Exact {
             residual.push(filter.clone());
+        }
+        if support != TableProviderFilterPushDown::Unsupported {
+            pushed.extend(sent);
         }
     }
 
@@ -101,18 +109,50 @@ pub async fn scan_source(
     Ok(Arc::new(GlobalLimitExec::new(plan, 0, limit)))
 }
 
-/// Whether each column `filter` reads has the same type in both schemas. The literals in `filter`
-/// have the table's types, and a source can refuse to compare `Utf8` with `Utf8View`.
-fn reads_the_same_values(filter: &Expr, source: &Schema, table: &Schema) -> bool {
-    filter.column_refs().iter().all(|column| {
+/// `filter`, written for the table's types, as the source can compare it: `None` when a column has
+/// another type in the source. Text types hold the same values, but a source can refuse to compare
+/// `Utf8` with a `Utf8View` literal, and some choose what to read by such a filter, so the literals
+/// get the source's text type.
+fn filter_for_source(filter: &Expr, source: &Schema, table: &Schema) -> Result<Option<Expr>> {
+    let mut text = None;
+    let mut differs = false;
+    for column in filter.column_refs() {
         let (Ok(source), Ok(table)) = (
             source.field_with_name(&column.name),
             table.field_with_name(&column.name),
         ) else {
-            return false;
+            return Ok(None);
         };
-        source.data_type() == table.data_type()
-    })
+        let (source, table) = (source.data_type(), table.data_type());
+        if source != table && !(source.is_string() && table.is_string()) {
+            return Ok(None);
+        }
+        differs |= source != table;
+        if source.is_string() && text.replace(source).is_some_and(|other| other != source) {
+            return Ok(None);
+        }
+    }
+    let (true, Some(text)) = (differs, text) else {
+        return Ok((!differs).then(|| filter.clone()));
+    };
+    // The type of their result does not follow the literals.
+    if filter.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::Cast(_) | Expr::TryCast(_) | Expr::ScalarFunction(_)
+        ))
+    })? {
+        return Ok(None);
+    }
+    filter
+        .clone()
+        .transform(|expr| match expr {
+            Expr::Literal(value, metadata) if value.data_type().is_string() => Ok(
+                Transformed::yes(Expr::Literal(value.cast_to(text)?, metadata)),
+            ),
+            expr => Ok(Transformed::no(expr)),
+        })
+        .map(|rewritten| Some(rewritten.data))
 }
 
 fn cast_to(plan: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
@@ -148,7 +188,7 @@ mod tests {
     use datafusion::catalog::MemTable;
     use datafusion::common::ScalarValue;
     use datafusion::datasource::TableType;
-    use datafusion::prelude::{SessionContext, col, lit};
+    use datafusion::prelude::{SessionContext, cast, col, lit};
     use parking_lot::Mutex;
 
     type Handed = (Vec<String>, Option<usize>);
@@ -272,7 +312,17 @@ mod tests {
                 vec![even().to_string()],
             ),
             // The source holds `status` as `Utf8`, and the filter compares `Utf8View`.
-            (TableProviderFilterPushDown::Exact, open(), vec![]),
+            (
+                TableProviderFilterPushDown::Inexact,
+                open(),
+                vec![col("status").eq(lit("open")).to_string()],
+            ),
+            (
+                TableProviderFilterPushDown::Exact,
+                cast(col("status"), DataType::Utf8View)
+                    .eq(lit(ScalarValue::Utf8View(Some("open".to_string())))),
+                vec![],
+            ),
         ] {
             let source = source(support);
             let filters = [filter];
