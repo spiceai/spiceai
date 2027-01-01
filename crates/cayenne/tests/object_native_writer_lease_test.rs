@@ -6366,7 +6366,9 @@ async fn a_cancelled_drop_of_a_declined_consumers_dataset_settles_its_commit() {
     );
     let catalog = Arc::clone(&a.catalog);
     let drop = tokio::spawn(async move { catalog.drop_table("orders").await });
-    let late = requests.wait_held(None).await;
+    let late = tokio::time::timeout(Duration::from_secs(15), requests.wait_held(None))
+        .await
+        .expect("the drop sends its commit");
     drop.abort();
     assert!(
         drop.await
@@ -6890,6 +6892,15 @@ async fn rows_answered(table: Arc<dyn TableProvider>) -> Option<usize> {
         .ok()
 }
 
+/// Wait until `table` answers `rows` rows.
+async fn wait_for_rows(table: &Arc<dyn TableProvider>, rows: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while rows_answered(Arc::clone(table)).await != Some(rows) {
+        assert!(Instant::now() < deadline, "the table answers {rows} rows");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Run `write` on `instance`, and lose the answer to its commit while the
 /// commit is still on its way, with the head unreadable while `head_down`.
 /// Returns the write and the held commit, once the dataset reads its state back.
@@ -6965,7 +6976,7 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
         "A's write learned an outcome while its commit could still land"
     );
     assert_eq!(
-        rows_answered(earlier).await,
+        rows_answered(Arc::clone(&earlier)).await,
         None,
         "A answers a query without rows that can still land"
     );
@@ -6986,6 +6997,7 @@ async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_f
     // must not refuse it as if its rows had not been saved.
     let error = outcome.expect_err("A cannot acknowledge the write");
     assert!(error.to_string().contains("is unknown"), "{error}");
+    wait_for_rows(&earlier, 20).await;
     b.insert_once_writer(&data_url, 21, 30).await;
     assert_eq!(b.count_and_sum().await, expected(1..=30));
     a.open_table(&data_url).await;
@@ -7110,7 +7122,7 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
             "lands={lands}: the dataset serves a state the UPDATE can still change"
         );
         assert_eq!(
-            rows_answered(earlier).await,
+            rows_answered(Arc::clone(&earlier)).await,
             None,
             "lands={lands}: a query answers rows the UPDATE can still change"
         );
@@ -7138,6 +7150,7 @@ async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land
                 .await
                 .expect_err("the commit can no longer land");
         }
+        wait_for_rows(&earlier, 10).await;
         a.open_table(&data_url).await;
         let applied = if lands { 5 } else { 0 };
         assert_eq!(

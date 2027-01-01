@@ -119,8 +119,7 @@ impl Domain {
         let mut inner = self.inner.take().await;
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
-        inner.become_writer(Some(generation)).await?;
-        inner.settles = settles;
+        inner.become_writer(Some(generation), settles).await?;
         self.name_unit_writer();
         Ok(!was_writer)
     }
@@ -3115,7 +3114,12 @@ impl Inner {
     /// head's generation so the previous writer's next commit fails, then
     /// replays what committed. Data writes stay as they are; whoever holds the
     /// writer lease opens them.
-    async fn become_writer(&mut self, generation: Option<u64>) -> CatalogResult<()> {
+    /// `settles` holds from the first commit, which may resolve a transaction.
+    async fn become_writer(
+        &mut self,
+        generation: Option<u64>,
+        settles: Settles,
+    ) -> CatalogResult<()> {
         let mut config = self.config;
         config.access = Access::Writer;
         let carried = self.carried_attempt();
@@ -3134,6 +3138,7 @@ impl Inner {
         let mut writer = writer;
         writer.data_writes = self.data_writes.clone();
         writer.retake = self.retake.clone();
+        writer.settles = settles;
         writer.revision = self.revision + 1;
         // The takeover moved the head to a new generation, so a commit whose
         // outcome is unknown can no longer land, and the history it replayed
