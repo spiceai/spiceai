@@ -65,6 +65,7 @@ const INGEST_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
 const QUERY_TENANT_SALT: u64 = 0xbf58_476d_1ce4_e5b9;
 const FRESHNESS_TENANT_SALT: u64 = 0x94d0_49bb_1331_11eb;
 const SEARCH_PROBE_TENANT_SALT: u64 = 0xd6e8_feb8_6659_fd93;
+const BLOCK_SALT: u64 = 0xa076_1d64_78bd_642f;
 
 /// Query families, in the order metrics and summaries list them. `search` runs only with
 /// `--search-table`.
@@ -102,6 +103,8 @@ impl TenantDistribution {
 struct TenantPool {
     column: String,
     distribution: TenantDistribution,
+    blocks: usize,
+    tenants: usize,
     names: Vec<String>,
     zipf_cdf: Vec<f64>,
 }
@@ -114,6 +117,9 @@ struct TenantScope<'a> {
 
 impl TenantPool {
     fn from_args(args: &ScenarioArgs) -> Result<Option<Self>> {
+        if args.tenant_blocks == 0 {
+            anyhow::bail!("--tenant-blocks must be at least 1");
+        }
         if args.tenants == 0 {
             return Ok(None);
         }
@@ -121,10 +127,14 @@ impl TenantPool {
         if col != "scope_name" {
             anyhow::bail!("Unsupported --tenant-column '{col}'; supported values: scope_name");
         }
-        let width = args.tenants.to_string().len().max(2);
-        let names: Vec<String> = (1..=args.tenants)
-            .map(|i| format!("tenant-{i:0width$}"))
-            .collect();
+        let total = args
+            .tenants
+            .checked_mul(args.tenant_blocks)
+            .context("--tenants × --tenant-blocks is too large")?;
+        let width = total.to_string().len().max(2);
+        let names: Vec<String> = (1..=total).map(|i| format!("tenant-{i:0width$}")).collect();
+        // With one Zipf distribution across all blocks, the busiest tenant's
+        // volume would grow as we scale traffic and tenant count together.
         let mut zipf_cdf = Vec::with_capacity(args.tenants);
         let mut sum = 0.0f64;
         for rank in 1..=args.tenants {
@@ -145,6 +155,8 @@ impl TenantPool {
         Ok(Some(Self {
             column: col.to_string(),
             distribution: args.tenant_distribution,
+            blocks: args.tenant_blocks,
+            tenants: args.tenants,
             names,
             zipf_cdf,
         }))
@@ -161,11 +173,17 @@ impl TenantPool {
             TenantDistribution::Zipf => {
                 #[expect(clippy::cast_precision_loss, reason = "53-bit uniform mantissa")]
                 let u = ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-                let idx = self
+                let rank = self
                     .zipf_cdf
                     .partition_point(|&c| c <= u)
-                    .min(self.names.len() - 1);
-                &self.names[idx]
+                    .min(self.tenants - 1);
+                #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+                let block = if self.blocks > 1 {
+                    (splitmix64(h ^ BLOCK_SALT) % self.blocks as u64) as usize
+                } else {
+                    0
+                };
+                &self.names[block * self.tenants + rank]
             }
         }
     }
@@ -183,6 +201,13 @@ fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+/// Which SQL queries the scenario's query loop sends (`--query-mix`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum QueryMix {
+    LogAnalytics,
+    Fts,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -345,6 +370,14 @@ pub struct ScenarioArgs {
     #[arg(long, env = "SCENARIO_SEARCH_TABLE", default_value = "")]
     pub search_table: String,
 
+    /// The SQL query mix. `log-analytics` runs `LIKE` counts, group-bys and fetches over
+    /// `otel_logs`, plus `text_search` of `--search-table` when it is set. `fts` runs only
+    /// `text_match` counts, group-bys and fetches over `--search-table`, in the shapes of the
+    /// Hippodrome log search queries (`test/scenario/search/hippodrome.yaml`), and before any load
+    /// fails the run if `EXPLAIN` shows a query that the full-text index does not answer.
+    #[arg(long, value_enum, default_value = "log-analytics")]
+    pub query_mix: QueryMix,
+
     /// Spice HTTP endpoints the search probes poll, comma-separated, such as the per-pod DNS
     /// names of a headless Service. Defaults to `--http-endpoint`.
     #[arg(long, env = "SCENARIO_SEARCH_HTTP_ENDPOINT", value_delimiter = ',')]
@@ -450,9 +483,15 @@ pub struct ScenarioArgs {
     #[arg(long, default_value_t = false)]
     pub synthetic_fallback: bool,
 
-    /// Number of simulated tenants (`0` disables multi-tenant scoping).
+    /// Number of simulated tenants per block (`0` disables multi-tenant scoping).
     #[arg(long, env = "SCENARIO_TENANTS", default_value_t = 0)]
     pub tenants: usize,
+
+    /// Number of independent copies of the `--tenants` population. Tenant IDs span
+    /// `tenants × blocks`. Each block gets an equal share of traffic with the same
+    /// distribution, so the largest tenant's volume stays fixed as traffic scales with blocks.
+    #[arg(long, env = "TENANT_BLOCKS", default_value_t = 1)]
+    pub tenant_blocks: usize,
 
     /// `otel_logs` column used to carry tenant identity when `--tenants > 0`.
     #[arg(long, env = "SCENARIO_TENANT_COLUMN", default_value = "scope_name")]
@@ -577,6 +616,7 @@ struct Headline {
     unit_cores: f64,
     unit_memory_gib: f64,
     tenants: usize,
+    tenant_blocks: usize,
     #[serde(skip_serializing_if = "String::is_empty")]
     tenant_column: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -806,6 +846,9 @@ struct ScenarioCorpusRing {
     services: Vec<String>,
     high_terms: Vec<String>,
     low_terms: Vec<String>,
+    /// Common two-word and four-word runs of body words, for phrase queries.
+    phrases: Vec<String>,
+    long_phrases: Vec<String>,
     synthetic: bool,
 }
 
@@ -815,6 +858,10 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
     let ramp_steps_mib = parse_ramp_steps(&args.ramp_steps_mib)?;
     fixed_soak_rate(args)?;
     validate_search_table(&args.search_table)?;
+    anyhow::ensure!(
+        args.query_mix != QueryMix::Fts || !args.search_table.is_empty(),
+        "--query-mix fts needs --search-table"
+    );
     let tenant_pool = TenantPool::from_args(args)?;
     let cfg = ScenarioConfig {
         args: args.clone(),
@@ -1262,7 +1309,11 @@ impl WindowCounters {
             per_family.insert(fam, QueryStat::new(fam));
         }
         let mut per_query = BTreeMap::new();
-        for spec in SCENARIO_QUERY_MIX.iter().chain(SEARCH_QUERY_MIX) {
+        for spec in SCENARIO_QUERY_MIX
+            .iter()
+            .chain(SEARCH_QUERY_MIX)
+            .chain(FTS_QUERY_MIX)
+        {
             per_query.insert(spec.name, QueryStat::new(spec.family));
         }
         Self {
@@ -2570,12 +2621,710 @@ const SEARCH_QUERY_MIX: &[QuerySpec] = &[
 
 /// The queries a run sends: the log-analytics mix, plus the full-text searches with
 /// `--search-table`.
-fn query_mix(args: &ScenarioArgs) -> Vec<QuerySpec> {
-    let mut mix = SCENARIO_QUERY_MIX.to_vec();
-    if !args.search_table.is_empty() {
-        mix.extend_from_slice(SEARCH_QUERY_MIX);
+/// Time windows of the windowed `fts` queries: the Hippodrome queries' `6 hours` and
+/// `30 minutes`, scaled down to a run that holds at most a few hours of logs.
+const FTS_WIDE_WINDOW: &str = "1 hour";
+const FTS_NARROW_WINDOW: &str = "15 minutes";
+
+/// `text_match(body, '<query>')`, the boolean full-text predicate that reads the index.
+fn text_match(query: &str) -> String {
+    format!("text_match(body, '{}')", sql_str_lit(query))
+}
+
+fn since(window: &str) -> String {
+    format!(" AND timestamp >= now() - INTERVAL '{window}'")
+}
+
+fn fts_count(table: &str, scope: Option<TenantScope<'_>>, query: &str, and: &str) -> String {
+    let tp = tenant_where_prefix(scope);
+    let m = text_match(query);
+    format!("SELECT count(*) AS cnt FROM {table} WHERE {tp}{m}{and}")
+}
+
+/// `SELECT <keys>, count(*) ... GROUP BY <keys>` followed by `tail` (an `ORDER BY` or nothing).
+fn fts_group_by(
+    table: &str,
+    scope: Option<TenantScope<'_>>,
+    keys: &str,
+    query: &str,
+    and: &str,
+    tail: &str,
+) -> String {
+    let tp = tenant_where_prefix(scope);
+    let m = text_match(query);
+    format!("SELECT {keys}, count(*) AS cnt FROM {table} WHERE {tp}{m}{and} GROUP BY {keys}{tail}")
+}
+
+fn fts_minute_histogram(table: &str, scope: Option<TenantScope<'_>>, query: &str) -> String {
+    let tp = tenant_where_prefix(scope);
+    let m = text_match(query);
+    format!(
+        "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM {table} WHERE {tp}{m} GROUP BY minute ORDER BY minute"
+    )
+}
+
+/// Up to 100 matching rows, newest first when `newest_first`. `query` empty fetches without a
+/// full-text condition.
+fn fts_fetch(
+    table: &str,
+    scope: Option<TenantScope<'_>>,
+    query: &str,
+    and: &str,
+    newest_first: bool,
+) -> String {
+    let tp = tenant_where_prefix(scope);
+    let cols = fetch_select_cols(scope);
+    let cond = if query.is_empty() {
+        // Keeps `WHERE <tenant> AND ...` valid with no full-text condition.
+        "true".to_string()
+    } else {
+        text_match(query)
+    };
+    let order = if newest_first {
+        " ORDER BY timestamp DESC"
+    } else {
+        ""
+    };
+    format!("SELECT {cols} FROM {table} WHERE {tp}{cond}{and}{order} LIMIT 100")
+}
+
+fn service_is(v: &ScenarioCorpusRing, seq: u64) -> String {
+    format!(
+        " AND service_name = '{}'",
+        sql_str_lit(pick(&v.services, seq))
+    )
+}
+
+/// `+a +b ...`: every term.
+fn all_of(terms: &[&str]) -> String {
+    terms
+        .iter()
+        .map(|t| format!("+{t}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `+(a b ...)`: at least one term.
+fn any_of(terms: &[&str]) -> String {
+    format!("+({})", terms.join(" "))
+}
+
+/// At least two of four terms, as a disjunction of the six pairs.
+fn two_of_four(t: [&str; 4]) -> String {
+    t.iter()
+        .enumerate()
+        .flat_map(|(i, a)| t[i + 1..].iter().map(move |b| format!("(+{a} +{b})")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn phrase(p: &str) -> String {
+    format!("\"{p}\"")
+}
+
+/// Regexes on the index's terms, which are lowercased and may be stemmed. Each keeps the start of
+/// a corpus term, which stemming leaves alone, except the suffix regex.
+fn regex_prefix(t: &str) -> String {
+    format!("body:/{}.*/", t.get(..4).unwrap_or(t))
+}
+
+fn regex_infix(t: &str) -> String {
+    format!("body:/.*{}.*/", t.get(1..4).unwrap_or(t))
+}
+
+fn regex_suffix(t: &str) -> String {
+    format!(
+        "body:/.*{}/",
+        t.get(t.len().saturating_sub(3)..).unwrap_or(t)
+    )
+}
+
+fn regex_one_char_wildcard(t: &str) -> String {
+    match (t.get(..1), t.get(2..4)) {
+        (Some(first), Some(rest)) => format!("body:/{first}.{rest}.*/"),
+        _ => regex_prefix(t),
     }
-    mix
+}
+
+fn hi(v: &ScenarioCorpusRing, seq: u64) -> &str {
+    pick(&v.high_terms, seq)
+}
+
+fn lo(v: &ScenarioCorpusRing, seq: u64) -> &str {
+    pick(&v.low_terms, seq)
+}
+
+/// `--query-mix fts`: the shapes of the Hippodrome log search queries
+/// (`test/scenario/search/hippodrome.yaml`) as `text_match` over `--search-table`, with terms,
+/// phrases and services from the replayed corpus, each scoped to one tenant. Counts are half the
+/// mix, group-bys and fetches a quarter each, as in the log-analytics mix. The comments give the
+/// Hippodrome query each one follows.
+const FTS_QUERY_MIX: &[QuerySpec] = &[
+    // Counts (50%)
+    QuerySpec {
+        name: "fts_count_term_hi",
+        family: "count",
+        weight: 3, // Q01
+        build: |seq, v, scope, table| fts_count(table, scope, hi(v, seq), ""),
+    },
+    QuerySpec {
+        name: "fts_count_term_lo",
+        family: "count",
+        weight: 3, // Q02
+        build: |seq, v, scope, table| fts_count(table, scope, lo(v, seq), ""),
+    },
+    QuerySpec {
+        name: "fts_count_and_2",
+        family: "count",
+        weight: 3, // Q03
+        build: |seq, v, scope, table| {
+            fts_count(table, scope, &all_of(&[hi(v, seq), hi(v, seq + 1)]), "")
+        },
+    },
+    QuerySpec {
+        name: "fts_count_and_4",
+        family: "count",
+        weight: 2, // Q04
+        build: |seq, v, scope, table| {
+            fts_count(
+                table,
+                scope,
+                &all_of(&[hi(v, seq), hi(v, seq + 1), hi(v, seq + 2), lo(v, seq)]),
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_count_or_2",
+        family: "count",
+        weight: 3, // Q06
+        build: |seq, v, scope, table| {
+            fts_count(table, scope, &any_of(&[hi(v, seq), hi(v, seq + 1)]), "")
+        },
+    },
+    QuerySpec {
+        name: "fts_count_or_4",
+        family: "count",
+        weight: 2, // Q07
+        build: |seq, v, scope, table| {
+            fts_count(
+                table,
+                scope,
+                &any_of(&[hi(v, seq), hi(v, seq + 1), lo(v, seq), lo(v, seq + 1)]),
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_count_or_8",
+        family: "count",
+        weight: 2, // Q08
+        build: |seq, v, scope, table| {
+            let t: Vec<&str> = (0..8).map(|i| lo(v, seq + i)).collect();
+            fts_count(table, scope, &any_of(&t), "")
+        },
+    },
+    QuerySpec {
+        name: "fts_count_two_of_four",
+        family: "count",
+        weight: 2, // Q09
+        build: |seq, v, scope, table| {
+            fts_count(
+                table,
+                scope,
+                &two_of_four([hi(v, seq), hi(v, seq + 1), hi(v, seq + 2), lo(v, seq)]),
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_count_phrase_2",
+        family: "count",
+        weight: 3, // Q10
+        build: |seq, v, scope, table| fts_count(table, scope, &phrase(pick(&v.phrases, seq)), ""),
+    },
+    QuerySpec {
+        name: "fts_count_phrase_4",
+        family: "count",
+        weight: 3, // Q11, Q12
+        build: |seq, v, scope, table| {
+            fts_count(table, scope, &phrase(pick(&v.long_phrases, seq)), "")
+        },
+    },
+    QuerySpec {
+        name: "fts_count_phrase_or_term",
+        family: "count",
+        weight: 2, // Q14
+        build: |seq, v, scope, table| {
+            fts_count(
+                table,
+                scope,
+                &format!("{} {}", phrase(pick(&v.long_phrases, seq)), hi(v, seq)),
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_count_phrase_and_term",
+        family: "count",
+        weight: 2, // Q15
+        build: |seq, v, scope, table| {
+            fts_count(
+                table,
+                scope,
+                &format!("+{} +{}", phrase(pick(&v.long_phrases, seq)), hi(v, seq)),
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_count_regex_prefix",
+        family: "count",
+        weight: 3, // Q16-Q18, Q20, Q21, Q25
+        build: |seq, v, scope, table| fts_count(table, scope, &regex_prefix(hi(v, seq)), ""),
+    },
+    QuerySpec {
+        name: "fts_count_regex_one_char",
+        family: "count",
+        weight: 2, // Q19
+        build: |seq, v, scope, table| {
+            fts_count(table, scope, &regex_one_char_wildcard(hi(v, seq)), "")
+        },
+    },
+    QuerySpec {
+        name: "fts_count_regex_suffix",
+        family: "count",
+        weight: 2, // Q26
+        build: |seq, v, scope, table| fts_count(table, scope, &regex_suffix(hi(v, seq)), ""),
+    },
+    QuerySpec {
+        name: "fts_count_regex_infix",
+        family: "count",
+        weight: 2, // Q27
+        build: |seq, v, scope, table| fts_count(table, scope, &regex_infix(lo(v, seq)), ""),
+    },
+    QuerySpec {
+        name: "fts_count_and_not",
+        family: "count",
+        weight: 2, // Q28
+        build: |seq, v, scope, table| {
+            fts_count(
+                table,
+                scope,
+                &format!("+{} -{}", hi(v, seq), hi(v, seq + 1)),
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_count_or_not",
+        family: "count",
+        weight: 2, // Q29
+        build: |seq, v, scope, table| {
+            fts_count(
+                table,
+                scope,
+                &format!("{} -{}", any_of(&[hi(v, seq), hi(v, seq + 1)]), lo(v, seq)),
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_count_term_window",
+        family: "count",
+        weight: 3, // Q30
+        build: |seq, v, scope, table| fts_count(table, scope, hi(v, seq), &since(FTS_WIDE_WINDOW)),
+    },
+    QuerySpec {
+        name: "fts_count_term_service_window",
+        family: "count",
+        weight: 2, // Q31
+        build: |seq, v, scope, table| {
+            fts_count(
+                table,
+                scope,
+                hi(v, seq),
+                &format!("{}{}", service_is(v, seq), since(FTS_WIDE_WINDOW)),
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_count_or_8_window",
+        family: "count",
+        weight: 2, // Q32
+        build: |seq, v, scope, table| {
+            let t: Vec<&str> = (0..8).map(|i| lo(v, seq + i)).collect();
+            fts_count(table, scope, &any_of(&t), &since(FTS_WIDE_WINDOW))
+        },
+    },
+    // Group-bys (25%). `service_name` stands in for Hippodrome's `ScopeName`, which is the
+    // tenant here.
+    QuerySpec {
+        name: "fts_groupby_severity_or",
+        family: "groupby",
+        weight: 3, // Q54
+        build: |seq, v, scope, table| {
+            fts_group_by(
+                table,
+                scope,
+                "severity_text",
+                &any_of(&[hi(v, seq), hi(v, seq + 1)]),
+                "",
+                " ORDER BY cnt DESC",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_severity_term",
+        family: "groupby",
+        weight: 3, // Q55
+        build: |seq, v, scope, table| {
+            fts_group_by(
+                table,
+                scope,
+                "severity_text",
+                lo(v, seq),
+                "",
+                " ORDER BY cnt DESC",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_severity_and_unordered",
+        family: "groupby",
+        weight: 2, // Q56
+        build: |seq, v, scope, table| {
+            fts_group_by(
+                table,
+                scope,
+                "severity_text",
+                &all_of(&[hi(v, seq), hi(v, seq + 1)]),
+                "",
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_service_or_top20",
+        family: "groupby",
+        weight: 3, // Q57
+        build: |seq, v, scope, table| {
+            fts_group_by(
+                table,
+                scope,
+                "service_name",
+                &any_of(&[hi(v, seq), hi(v, seq + 1)]),
+                "",
+                " ORDER BY cnt DESC LIMIT 20",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_service_regex",
+        family: "groupby",
+        weight: 2, // Q58
+        build: |seq, v, scope, table| {
+            fts_group_by(
+                table,
+                scope,
+                "service_name",
+                &regex_prefix(hi(v, seq)),
+                "",
+                " ORDER BY cnt DESC LIMIT 20",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_service_or_unordered",
+        family: "groupby",
+        weight: 2, // Q60
+        build: |seq, v, scope, table| {
+            fts_group_by(
+                table,
+                scope,
+                "service_name",
+                &any_of(&[hi(v, seq), hi(v, seq + 1)]),
+                "",
+                "",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_minute_term",
+        family: "groupby",
+        weight: 2, // Q61, Q65
+        build: |seq, v, scope, table| fts_minute_histogram(table, scope, hi(v, seq)),
+    },
+    QuerySpec {
+        name: "fts_groupby_minute_and",
+        family: "groupby",
+        weight: 2, // Q62
+        build: |seq, v, scope, table| {
+            fts_minute_histogram(table, scope, &all_of(&[hi(v, seq), hi(v, seq + 1)]))
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_minute_phrase",
+        family: "groupby",
+        weight: 2, // Q63
+        build: |seq, v, scope, table| {
+            fts_minute_histogram(table, scope, &phrase(pick(&v.long_phrases, seq)))
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_minute_or_3",
+        family: "groupby",
+        weight: 2, // Q64
+        build: |seq, v, scope, table| {
+            fts_minute_histogram(
+                table,
+                scope,
+                &any_of(&[hi(v, seq), hi(v, seq + 1), lo(v, seq)]),
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_severity_term_service",
+        family: "groupby",
+        weight: 1, // Q66
+        build: |seq, v, scope, table| {
+            fts_group_by(
+                table,
+                scope,
+                "severity_text",
+                hi(v, seq),
+                &service_is(v, seq),
+                " ORDER BY cnt DESC",
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_groupby_severity_service_or",
+        family: "groupby",
+        weight: 1, // Q67
+        build: |seq, v, scope, table| {
+            fts_group_by(
+                table,
+                scope,
+                "severity_text, service_name",
+                &any_of(&[hi(v, seq), hi(v, seq + 1)]),
+                "",
+                " ORDER BY cnt DESC LIMIT 20",
+            )
+        },
+    },
+    // Recent fetches (25%), newest first and then unordered.
+    QuerySpec {
+        name: "fts_fetch_and_service",
+        family: "fetch",
+        weight: 2, // Q68
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &all_of(&[hi(v, seq), hi(v, seq + 1)]),
+                &format!("{}{}", service_is(v, seq), since(FTS_NARROW_WINDOW)),
+                true,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_or_severity",
+        family: "fetch",
+        weight: 2, // Q69
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &any_of(&[hi(v, seq), hi(v, seq + 1), lo(v, seq)]),
+                &format!(" AND severity_number >= 13{}", since(FTS_NARROW_WINDOW)),
+                true,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_term",
+        family: "fetch",
+        weight: 2, // Q70
+        build: |seq, v, scope, table| {
+            fts_fetch(table, scope, hi(v, seq), &since(FTS_WIDE_WINDOW), true)
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_phrase",
+        family: "fetch",
+        weight: 2, // Q71
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &phrase(pick(&v.long_phrases, seq)),
+                &since(FTS_WIDE_WINDOW),
+                true,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_term_service",
+        family: "fetch",
+        weight: 2, // Q72
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                lo(v, seq),
+                &format!("{}{}", service_is(v, seq), since(FTS_NARROW_WINDOW)),
+                true,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_service_tail",
+        family: "fetch",
+        weight: 1, // Q73, no full-text condition
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                "",
+                &format!("{}{}", service_is(v, seq), since(FTS_NARROW_WINDOW)),
+                true,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_regex",
+        family: "fetch",
+        weight: 2, // Q74
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &regex_prefix(hi(v, seq)),
+                &since(FTS_WIDE_WINDOW),
+                true,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_or_3",
+        family: "fetch",
+        weight: 2, // Q75
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &any_of(&[hi(v, seq), lo(v, seq), lo(v, seq + 1)]),
+                &since(FTS_NARROW_WINDOW),
+                true,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_and_service_unordered",
+        family: "fetch",
+        weight: 2, // Q76
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &all_of(&[hi(v, seq), hi(v, seq + 1)]),
+                &format!("{}{}", service_is(v, seq), since(FTS_NARROW_WINDOW)),
+                false,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_or_severity_unordered",
+        family: "fetch",
+        weight: 2, // Q77
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &any_of(&[hi(v, seq), hi(v, seq + 1), lo(v, seq)]),
+                &format!(" AND severity_number >= 13{}", since(FTS_NARROW_WINDOW)),
+                false,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_term_unordered",
+        family: "fetch",
+        weight: 2, // Q78
+        build: |seq, v, scope, table| {
+            fts_fetch(table, scope, hi(v, seq), &since(FTS_WIDE_WINDOW), false)
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_phrase_unordered",
+        family: "fetch",
+        weight: 1, // Q79
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &phrase(pick(&v.long_phrases, seq)),
+                &since(FTS_WIDE_WINDOW),
+                false,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_term_service_unordered",
+        family: "fetch",
+        weight: 1, // Q80
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                lo(v, seq),
+                &format!("{}{}", service_is(v, seq), since(FTS_NARROW_WINDOW)),
+                false,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_regex_unordered",
+        family: "fetch",
+        weight: 1, // Q82
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &regex_prefix(hi(v, seq)),
+                &since(FTS_WIDE_WINDOW),
+                false,
+            )
+        },
+    },
+    QuerySpec {
+        name: "fts_fetch_or_3_unordered",
+        family: "fetch",
+        weight: 1, // Q83
+        build: |seq, v, scope, table| {
+            fts_fetch(
+                table,
+                scope,
+                &any_of(&[hi(v, seq), lo(v, seq), lo(v, seq + 1)]),
+                &since(FTS_NARROW_WINDOW),
+                false,
+            )
+        },
+    },
+];
+
+fn query_mix(args: &ScenarioArgs) -> Vec<QuerySpec> {
+    match args.query_mix {
+        QueryMix::LogAnalytics => {
+            let mut mix = SCENARIO_QUERY_MIX.to_vec();
+            if !args.search_table.is_empty() {
+                mix.extend_from_slice(SEARCH_QUERY_MIX);
+            }
+            mix
+        }
+        QueryMix::Fts => FTS_QUERY_MIX.to_vec(),
+    }
 }
 
 struct WeightedPicker {
@@ -2968,6 +3717,9 @@ async fn run_benchmark(
         None
     };
     let row_ledger = row_verify.as_ref().map(|(_, _, ledger)| Arc::clone(ledger));
+    if cfg.args.query_mix == QueryMix::Fts {
+        require_text_match_from_index(cfg, ring, &sql_client).await?;
+    }
 
     let res_attrs = resource_attributes(&cfg.args);
 
@@ -3563,10 +4315,10 @@ async fn run_benchmark(
         eprintln!("warn: final OTLP metrics push failed: {err}");
     }
 
-    let searched = !cfg.args.search_table.is_empty();
+    let active_mix = query_mix(&cfg.args);
     let mut families = BTreeMap::new();
     for (&name, st) in &soak_win.per_family {
-        if name == "search" && !searched {
+        if !active_mix.iter().any(|spec| spec.family == name) {
             continue;
         }
         let snap = st.hist.snapshot();
@@ -3585,7 +4337,7 @@ async fn run_benchmark(
 
     let mut queries = BTreeMap::new();
     for (&name, st) in &soak_win.per_query {
-        if st.family == "search" && !searched {
+        if !active_mix.iter().any(|spec| spec.name == name) {
             continue;
         }
         let snap = st.hist.snapshot();
@@ -3663,7 +4415,8 @@ async fn run_benchmark(
         units: cfg.args.units,
         unit_cores: cfg.args.unit_cores,
         unit_memory_gib: cfg.args.unit_memory_gib,
-        tenants: cfg.args.tenants,
+        tenants: cfg.tenant_pool.as_ref().map_or(0, |p| p.names.len()),
+        tenant_blocks: cfg.args.tenant_blocks,
         tenant_column,
         tenant_distribution,
         cross_tenant_leaks: metrics.total_cross_tenant_leaks(),
@@ -4533,6 +5286,85 @@ async fn count_table_rows(
     count_rows_within(client, endpoint, read_key, sql, ROW_COUNT_TIMEOUT).await
 }
 
+/// Fails unless the full-text index answers every `text_match` query of the mix. When it does,
+/// the optimizer removes the `text_match(...)` call from the plan and scans the index. When it
+/// does not, the call stays in a filter that builds an in-memory index for every batch: the
+/// results are the same, but the run would not measure the index.
+async fn require_text_match_from_index(
+    cfg: &ScenarioConfig,
+    ring: &ScenarioCorpusRing,
+    client: &reqwest::Client,
+) -> Result<()> {
+    let tenant = cfg
+        .tenant_pool
+        .as_ref()
+        .map(|p| (p.column.as_str(), p.pick(0, QUERY_TENANT_SALT)));
+    let scope = tenant.map(|(column, tenant)| TenantScope { column, tenant });
+    let timeout = Duration::from_secs(cfg.args.query_timeout_seconds.max(1));
+    let mut checked = 0usize;
+    let mut not_from_index = Vec::new();
+    for spec in query_mix(&cfg.args) {
+        let sql = build_scenario_sql(&spec, 0, ring, scope, &cfg.args.search_table)?;
+        if !sql.contains(TEXT_MATCH_CALL) {
+            continue;
+        }
+        let plan = explain_within(
+            client,
+            &cfg.args.http_endpoint,
+            &cfg.read_key,
+            &sql,
+            timeout,
+        )
+        .await
+        .with_context(|| format!("EXPLAIN of query {} failed: {sql}", spec.name))?;
+        checked += 1;
+        if plan.contains(TEXT_MATCH_CALL) {
+            not_from_index.push(spec.name);
+        }
+    }
+    anyhow::ensure!(
+        not_from_index.is_empty(),
+        "the full-text index of {} does not answer text_match in {} of {checked} queries ({}): \
+         their plans still call text_match, which builds an index per batch",
+        cfg.args.search_table,
+        not_from_index.len(),
+        not_from_index.join(", ")
+    );
+    eprintln!(
+        "text_match: the full-text index of {} answers all {checked} queries",
+        cfg.args.search_table
+    );
+    Ok(())
+}
+
+/// What a plan shows while `text_match` is still a filter call, not an index scan.
+const TEXT_MATCH_CALL: &str = "text_match(";
+
+/// The `EXPLAIN` output of `sql`, as the response body text.
+async fn explain_within(
+    client: &reqwest::Client,
+    endpoint: &str,
+    read_key: &str,
+    sql: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
+    let mut req = client
+        .post(url)
+        .timeout(timeout)
+        .header("Content-Type", "text/plain")
+        .header("Cache-Control", "no-cache")
+        .body(format!("EXPLAIN {sql}"));
+    if !read_key.is_empty() {
+        req = req.header("X-API-Key", read_key);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    anyhow::ensure!(status.is_success(), "HTTP {status}: {body}");
+    Ok(body)
+}
+
 /// Runs a `count(*) AS n` query that must answer within `timeout`.
 async fn count_rows_within(
     client: &reqwest::Client,
@@ -5118,10 +5950,11 @@ async fn load_corpus_from_s3(
         services: Vec::new(),
         high_terms: Vec::new(),
         low_terms: Vec::new(),
+        phrases: Vec::new(),
+        long_phrases: Vec::new(),
         synthetic: false,
     };
-    let mut svc_counts: HashMap<String, u64> = HashMap::new();
-    let mut term_counts: HashMap<String, u64> = HashMap::new();
+    let mut vocab = VocabularyCounts::default();
 
     for entry in ordered {
         if ring.total_raw_bytes >= max_raw_bytes && !ring.frames.is_empty() {
@@ -5135,20 +5968,10 @@ async fn load_corpus_from_s3(
             .with_context(|| format!("Failed to fetch s3://{}/{key}", cfg.args.corpus_s3_bucket))?
             .bytes()
             .await?;
-        append_compressed_chunk(
-            &entry,
-            &compressed,
-            max_raw_bytes,
-            &mut ring,
-            &mut svc_counts,
-            &mut term_counts,
-        )?;
+        append_compressed_chunk(&entry, &compressed, max_raw_bytes, &mut ring, &mut vocab)?;
     }
 
-    let (services, high_terms, low_terms) = finalize_vocabulary(&svc_counts, &term_counts);
-    ring.services = services;
-    ring.high_terms = high_terms;
-    ring.low_terms = low_terms;
+    vocab.finalize_into(&mut ring);
     Ok(ring)
 }
 
@@ -5173,10 +5996,11 @@ where
         services: Vec::new(),
         high_terms: Vec::new(),
         low_terms: Vec::new(),
+        phrases: Vec::new(),
+        long_phrases: Vec::new(),
         synthetic: false,
     };
-    let mut svc_counts: HashMap<String, u64> = HashMap::new();
-    let mut term_counts: HashMap<String, u64> = HashMap::new();
+    let mut vocab = VocabularyCounts::default();
 
     for entry in ordered {
         if ring.total_raw_bytes >= max_raw_bytes && !ring.frames.is_empty() {
@@ -5184,20 +6008,10 @@ where
         }
         validate_rel_path(&entry.path)?;
         let compressed = fetch(&entry.path)?;
-        append_compressed_chunk(
-            &entry,
-            &compressed,
-            max_raw_bytes,
-            &mut ring,
-            &mut svc_counts,
-            &mut term_counts,
-        )?;
+        append_compressed_chunk(&entry, &compressed, max_raw_bytes, &mut ring, &mut vocab)?;
     }
 
-    let (services, high_terms, low_terms) = finalize_vocabulary(&svc_counts, &term_counts);
-    ring.services = services;
-    ring.high_terms = high_terms;
-    ring.low_terms = low_terms;
+    vocab.finalize_into(&mut ring);
     Ok(ring)
 }
 
@@ -5206,8 +6020,7 @@ fn append_compressed_chunk(
     compressed: &[u8],
     max_raw_bytes: u64,
     ring: &mut ScenarioCorpusRing,
-    svc_counts: &mut HashMap<String, u64>,
-    term_counts: &mut HashMap<String, u64>,
+    vocab: &mut VocabularyCounts,
 ) -> Result<()> {
     if !entry.sha256.is_empty() {
         let mut h = Sha256::new();
@@ -5226,7 +6039,7 @@ fn append_compressed_chunk(
     let frames = decode_frames(&uncompressed)
         .with_context(|| format!("decode frames failed for {}", entry.path))?;
     for f in frames {
-        observe_vocabulary(&f.template, svc_counts, term_counts);
+        vocab.observe(&f.template);
         ring.total_rows += f.rows;
         ring.total_raw_bytes += f.raw_bytes;
         ring.frames.push(f);
@@ -5388,39 +6201,60 @@ fn any_value_len(val: Option<&AnyValue>) -> usize {
     }
 }
 
-fn observe_vocabulary(
-    req: &ExportLogsServiceRequest,
-    svc_counts: &mut HashMap<String, u64>,
-    term_counts: &mut HashMap<String, u64>,
-) {
-    const SAMPLE_BUDGET: usize = 32;
-    for rl in &req.resource_logs {
-        let svc = rl
-            .resource
-            .as_ref()
-            .and_then(|r| {
-                r.attributes.iter().find_map(|kv| {
-                    if kv.key == "service.name" {
-                        match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
-                            Some(any_value::Value::StringValue(s)) => Some(s.as_str()),
-                            _ => None,
+/// Services, search terms and phrases counted over a sample of the corpus's records.
+#[derive(Default)]
+struct VocabularyCounts {
+    services: HashMap<String, u64>,
+    terms: HashMap<String, u64>,
+    phrases: HashMap<String, u64>,
+    long_phrases: HashMap<String, u64>,
+}
+
+impl VocabularyCounts {
+    fn observe(&mut self, req: &ExportLogsServiceRequest) {
+        const SAMPLE_BUDGET: usize = 32;
+        for rl in &req.resource_logs {
+            let svc = rl
+                .resource
+                .as_ref()
+                .and_then(|r| {
+                    r.attributes.iter().find_map(|kv| {
+                        if kv.key == "service.name" {
+                            match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                                Some(any_value::Value::StringValue(s)) => Some(s.as_str()),
+                                _ => None,
+                            }
+                        } else {
+                            None
                         }
-                    } else {
-                        None
-                    }
+                    })
                 })
-            })
-            .unwrap_or("");
-        for sl in &rl.scope_logs {
-            if !svc.is_empty() && !sl.log_records.is_empty() {
-                *svc_counts.entry(svc.to_string()).or_insert(0) += sl.log_records.len() as u64;
-            }
-            for lr in sl.log_records.iter().take(SAMPLE_BUDGET) {
-                if let Some(any_value::Value::StringValue(body)) =
-                    lr.body.as_ref().and_then(|b| b.value.as_ref())
-                {
-                    for tok in extract_safe_tokens(body) {
-                        *term_counts.entry(tok).or_insert(0) += 1;
+                .unwrap_or("");
+            for sl in &rl.scope_logs {
+                if !svc.is_empty() && !sl.log_records.is_empty() {
+                    *self.services.entry(svc.to_string()).or_insert(0) +=
+                        sl.log_records.len() as u64;
+                }
+                for lr in sl.log_records.iter().take(SAMPLE_BUDGET) {
+                    if let Some(any_value::Value::StringValue(body)) =
+                        lr.body.as_ref().and_then(|b| b.value.as_ref())
+                    {
+                        for tok in extract_safe_tokens(body) {
+                            *self.terms.entry(tok).or_insert(0) += 1;
+                        }
+                        let words = phrase_words(body);
+                        for (len, counts) in [(2, &mut self.phrases), (4, &mut self.long_phrases)] {
+                            for run in words.windows(len).filter(|w| w.iter().all(Option::is_some))
+                            {
+                                let phrase = run
+                                    .iter()
+                                    .flatten()
+                                    .map(String::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                *counts.entry(phrase).or_insert(0) += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -5472,44 +6306,85 @@ fn is_good_search_token(s: &str) -> bool {
     )
 }
 
-fn finalize_vocabulary(
-    svc_counts: &HashMap<String, u64>,
-    term_counts: &HashMap<String, u64>,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut svcs: Vec<(&String, u64)> = svc_counts
-        .iter()
-        .filter(|(k, _)| !k.is_empty() && !k.contains(['\'', '"', '\\', ';', '%']))
-        .map(|(k, &v)| (k, v))
-        .collect();
-    svcs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    let mut services: Vec<String> = svcs.into_iter().take(16).map(|(k, _)| k.clone()).collect();
-    if services.is_empty() {
-        services.push("spiced".to_string());
-    }
-
-    let mut terms: Vec<(&String, u64)> = term_counts.iter().map(|(k, &v)| (k, v)).collect();
-    terms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    let mut high_terms: Vec<String> = terms.iter().take(12).map(|(k, _)| (*k).clone()).collect();
-    let mut low_terms = Vec::new();
-    if terms.len() > 20 {
-        for (k, _) in terms.iter().skip(terms.len() / 2).take(12) {
-            low_terms.push((*k).clone());
+impl VocabularyCounts {
+    fn finalize_into(self, ring: &mut ScenarioCorpusRing) {
+        let mut svcs: Vec<(&String, u64)> = self
+            .services
+            .iter()
+            .filter(|(k, _)| !k.is_empty() && !k.contains(['\'', '"', '\\', ';', '%']))
+            .map(|(k, &v)| (k, v))
+            .collect();
+        svcs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let mut services: Vec<String> = svcs.into_iter().take(16).map(|(k, _)| k.clone()).collect();
+        if services.is_empty() {
+            services.push("spiced".to_string());
         }
+
+        let mut terms: Vec<(&String, u64)> = self.terms.iter().map(|(k, &v)| (k, v)).collect();
+        terms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let mut high_terms: Vec<String> =
+            terms.iter().take(12).map(|(k, _)| (*k).clone()).collect();
+        let mut low_terms = Vec::new();
+        if terms.len() > 20 {
+            for (k, _) in terms.iter().skip(terms.len() / 2).take(12) {
+                low_terms.push((*k).clone());
+            }
+        }
+        if high_terms.is_empty() {
+            high_terms = ["runtime", "query", "dataset", "refresh"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        }
+        if low_terms.is_empty() {
+            low_terms = ["timeout", "error", "failed", "evicted"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        }
+        let phrases = most_common(&self.phrases, 12)
+            .unwrap_or_else(|| vec![format!("{} {}", high_terms[0], low_terms[0])]);
+        let long_phrases = most_common(&self.long_phrases, 12).unwrap_or_else(|| phrases.clone());
+        ring.services = services;
+        ring.high_terms = high_terms;
+        ring.low_terms = low_terms;
+        ring.phrases = phrases;
+        ring.long_phrases = long_phrases;
     }
-    if high_terms.is_empty() {
-        high_terms = ["runtime", "query", "dataset", "refresh"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-    }
-    if low_terms.is_empty() {
-        low_terms = ["timeout", "error", "failed", "evicted"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-    }
-    (services, high_terms, low_terms)
 }
+
+/// The `n` most frequent keys, most frequent first, or `None` when there are none.
+fn most_common(counts: &HashMap<String, u64>, n: usize) -> Option<Vec<String>> {
+    let mut sorted: Vec<(&String, u64)> = counts.iter().map(|(k, &v)| (k, v)).collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let top: Vec<String> = sorted.into_iter().take(n).map(|(k, _)| k.clone()).collect();
+    (!top.is_empty()).then_some(top)
+}
+
+/// The leading words of `body` split as a full-text tokenizer would, lowercased. A word a phrase
+/// may not contain is `None`: one with digits, outside 3..=24 letters, or an English stop word,
+/// which an index may drop.
+fn phrase_words(body: &str) -> Vec<Option<String>> {
+    const MAX_WORDS: usize = 64;
+    body.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(MAX_WORDS)
+        .map(|w| {
+            let w = w.to_ascii_lowercase();
+            let usable = (3..=24).contains(&w.len())
+                && w.bytes().all(|b| b.is_ascii_alphabetic())
+                && !ENGLISH_STOP_WORDS.contains(&w.as_str());
+            usable.then_some(w)
+        })
+        .collect()
+}
+
+/// Lucene's English stop words.
+const ENGLISH_STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it",
+    "no", "not", "of", "on", "or", "such", "that", "the", "their", "then", "there", "these",
+    "they", "this", "to", "was", "will", "with",
+];
 
 fn clone_for_replay(
     frame: &ReplayFrame,
@@ -5621,6 +6496,8 @@ fn build_synthetic_ring() -> ScenarioCorpusRing {
             .into_iter()
             .map(String::from)
             .collect(),
+        phrases: vec!["refresh dataset".to_string()],
+        long_phrases: vec!["failed refresh dataset query".to_string()],
         synthetic: true,
     }
 }
@@ -5947,6 +6824,18 @@ mod tests {
             return (StatusCode::BAD_REQUEST, "missing no-cache".to_string());
         }
         lock_unpoisoned(&st.seen_queries).push(body.clone());
+        if let Some(sql) = body.strip_prefix("EXPLAIN ") {
+            // A table named `*_unindexed` has no full-text index, so text_match stays a filter.
+            let plan = if sql.contains("_unindexed") {
+                "Filter: text_match(t.body, Utf8(\\\"q\\\"))"
+            } else {
+                "TableScan: t"
+            };
+            return (
+                StatusCode::OK,
+                format!("[{{\"plan_type\":\"logical_plan\",\"plan\":\"{plan}\"}}]"),
+            );
+        }
         if body.contains("search-probe ") {
             let probe_body = body
                 .split("body = '")
@@ -6282,6 +7171,7 @@ mod tests {
             freshness_interval_seconds: 1,
             freshness_timeout_seconds: 5,
             search_table: String::new(),
+            query_mix: QueryMix::LogAnalytics,
             search_http_endpoint: Vec::new(),
             search_probe_interval_seconds: 1,
             search_probe_timeout_seconds: 5,
@@ -6306,6 +7196,7 @@ mod tests {
             ring_mib: 16,
             synthetic_fallback: false,
             tenants: 0,
+            tenant_blocks: 1,
             tenant_column: "scope_name".to_string(),
             tenant_distribution: TenantDistribution::Zipf,
         };
@@ -6687,6 +7578,136 @@ mod tests {
 
     /// Nearest-rank percentiles over 1..=95 ms plus 5 timed-out probes (100 in all): rank
     /// ceil(q * 100). Ranks up to 95 are observed values; above that the value is unknown.
+    #[test]
+    fn fts_mix_matches_text_on_the_search_table_for_one_tenant() -> Result<()> {
+        let weight = |family: &str| -> usize {
+            FTS_QUERY_MIX
+                .iter()
+                .filter(|s| s.family == family)
+                .map(|s| s.weight)
+                .sum()
+        };
+        assert_eq!(
+            (weight("count"), weight("groupby"), weight("fetch")),
+            (50, 25, 25)
+        );
+        let names: HashSet<&str> = FTS_QUERY_MIX.iter().map(|s| s.name).collect();
+        assert_eq!(names.len(), FTS_QUERY_MIX.len(), "query names are unique");
+
+        let ring = build_synthetic_ring();
+        let scope = TenantScope {
+            column: "scope_name",
+            tenant: "tenant-07",
+        };
+        for spec in FTS_QUERY_MIX {
+            for seq in 0..16 {
+                let sql = build_scenario_sql(spec, seq, &ring, Some(scope), "otel_logs_fts")?;
+                assert!(
+                    sql.contains(" FROM otel_logs_fts WHERE scope_name = 'tenant-07' AND "),
+                    "{}: {sql}",
+                    spec.name
+                );
+                assert!(!sql.contains(" LIKE "), "{}: {sql}", spec.name);
+                assert_eq!(
+                    sql.contains("text_match(body, '"),
+                    spec.name != "fts_fetch_service_tail",
+                    "{}: {sql}",
+                    spec.name
+                );
+                if spec.family == "fetch" {
+                    assert!(
+                        sql.starts_with("SELECT timestamp, scope_name,"),
+                        "{} must project scope_name for leak checks: {sql}",
+                        spec.name
+                    );
+                }
+            }
+        }
+        let mut args = base_scenario_config(String::new(), String::new(), 1, 2).args;
+        args.search_table = "otel_logs_fts".to_string();
+        assert!(query_mix(&args).iter().all(|s| !s.name.starts_with("fts_")));
+        args.query_mix = QueryMix::Fts;
+        assert_eq!(query_mix(&args).len(), FTS_QUERY_MIX.len());
+        Ok(())
+    }
+
+    #[test]
+    fn fts_query_strings_follow_the_tantivy_syntax() {
+        assert_eq!(all_of(&["failed", "order"]), "+failed +order");
+        assert_eq!(any_of(&["error", "failed"]), "+(error failed)");
+        assert_eq!(
+            two_of_four(["a", "b", "c", "d"]),
+            "(+a +b) (+a +c) (+a +d) (+b +c) (+b +d) (+c +d)"
+        );
+        assert_eq!(phrase("place order"), "\"place order\"");
+        assert_eq!(regex_prefix("charge"), "body:/char.*/");
+        assert_eq!(regex_infix("connect"), "body:/.*onn.*/");
+        assert_eq!(regex_suffix("connection"), "body:/.*ion/");
+        assert_eq!(regex_one_char_wildcard("cache"), "body:/c.ch.*/");
+        assert_eq!(text_match("it's"), "text_match(body, 'it''s')");
+    }
+
+    #[test]
+    fn phrases_skip_stop_words_numbers_and_short_words() {
+        let words = phrase_words("Failed to place order 42 times for user-id");
+        let words: Vec<Option<&str>> = words.iter().map(Option::as_deref).collect();
+        assert_eq!(
+            words,
+            [
+                Some("failed"),
+                None,
+                Some("place"),
+                Some("order"),
+                None,
+                Some("times"),
+                None,
+                Some("user"),
+                None
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fts_mix_needs_the_index_to_answer_text_match() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        let mut cfg = base_scenario_config(srv.grpc_ep.clone(), srv.http_ep.clone(), 1, 2);
+        cfg.args.query_mix = QueryMix::Fts;
+        cfg.args.search_probe_interval_seconds = 0;
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+
+        cfg.args.search_table = "otel_logs_unindexed".to_string();
+        let err = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new()))
+            .await
+            .expect_err("text_match answered per batch fails the run");
+        assert!(
+            err.to_string().contains("does not answer text_match"),
+            "{err:#}"
+        );
+        assert!(
+            lock_unpoisoned(&srv.seen_queries)
+                .iter()
+                .all(|q| q.starts_with("EXPLAIN ") || !q.contains("text_match")),
+            "no text_match query runs before the check passes"
+        );
+
+        cfg.args.search_table = "otel_logs_fts".to_string();
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        assert!(!headline.queries.is_empty());
+        assert!(headline.queries.keys().all(|name| name.starts_with("fts_")));
+        assert!(!headline.families.contains_key("search"));
+        let seen = lock_unpoisoned(&srv.seen_queries);
+        let explained = seen
+            .iter()
+            .filter(|q| q.starts_with("EXPLAIN ") && q.contains("FROM otel_logs_fts "))
+            .count();
+        assert_eq!(explained, FTS_QUERY_MIX.len() - 1);
+        assert!(seen.iter().all(|q| !q.contains(" LIKE '%")));
+        Ok(())
+    }
+
     #[test]
     fn censored_percentiles_count_misses_as_slower_than_every_find() {
         let h = Histogram::new(1_000);
@@ -7475,6 +8496,70 @@ mod tests {
     }
 
     #[test]
+    fn tenant_pool_single_block_preserves_picks() -> Result<()> {
+        let mut args = base_scenario_config(String::new(), String::new(), 1, 1).args;
+        args.tenants = 32;
+        let zipf = TenantPool::from_args(&args)?.context("zipf pool")?;
+        args.tenant_distribution = TenantDistribution::Uniform;
+        let uniform = TenantPool::from_args(&args)?.context("uniform pool")?;
+
+        for (seq, salt, zipf_name, uniform_name) in [
+            (0, INGEST_TENANT_SALT, "tenant-03", "tenant-21"),
+            (42, QUERY_TENANT_SALT, "tenant-29", "tenant-22"),
+            (1, FRESHNESS_TENANT_SALT, "tenant-01", "tenant-27"),
+            (u64::MAX, SEARCH_PROBE_TENANT_SALT, "tenant-06", "tenant-32"),
+        ] {
+            assert_eq!(zipf.pick(seq, salt), zipf_name);
+            assert_eq!(uniform.pick(seq, salt), uniform_name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_pool_rejects_zero_blocks() -> Result<()> {
+        let args = ScenarioArgs::try_parse_from(["scenario", "--tenant-blocks", "0"])?;
+        let err = TenantPool::from_args(&args).expect_err("zero blocks must be rejected");
+        assert_eq!(err.to_string(), "--tenant-blocks must be at least 1");
+        Ok(())
+    }
+
+    #[test]
+    fn tenant_pool_splits_traffic_evenly_with_zipf_skew_in_each_block() -> Result<()> {
+        let mut args = base_scenario_config(String::new(), String::new(), 1, 1).args;
+        args.tenants = 32;
+        let single = TenantPool::from_args(&args)?.context("single block")?;
+        args.tenant_blocks = 3;
+        let blocked = TenantPool::from_args(&args)?.context("three blocks")?;
+
+        let mut counts = HashMap::new();
+        let mut single_top = 0u32;
+        for seq in 0..300_000 {
+            *counts
+                .entry(blocked.pick(seq, INGEST_TENANT_SALT))
+                .or_insert(0u32) += 1;
+            single_top += u32::from(single.pick(seq, INGEST_TENANT_SALT) == "tenant-01");
+        }
+        assert_eq!(counts.len(), 96);
+        let single_share = f64::from(single_top) / 300_000.0;
+        for first in [1, 33, 65] {
+            let total: u32 = (first..first + 32)
+                .map(|id| counts[format!("tenant-{id:02}").as_str()])
+                .sum();
+            assert!(
+                (98_000..=102_000).contains(&total),
+                "block starting at {first} got {total} picks"
+            );
+            let top = counts[format!("tenant-{first:02}").as_str()];
+            let share = f64::from(top) / f64::from(total);
+            assert!(
+                (share - single_share).abs() < 0.005,
+                "tenant {first} share {share} vs {single_share}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tenant_pool_zipf_and_uniform_and_column_validation() -> Result<()> {
         let mut cfg = base_scenario_config(
             "127.0.0.1:1".to_string(),
@@ -7562,7 +8647,8 @@ mod tests {
     async fn scenario_e2e_multi_tenant_scoping() -> Result<()> {
         let srv = start_mock_servers(true, 0).await?;
         let mut cfg = base_scenario_config(srv.grpc_ep, srv.http_ep, 1, 2);
-        cfg.args.tenants = 8;
+        cfg.args.tenants = 32;
+        cfg.args.tenant_blocks = 4;
         cfg.args.tenant_column = "scope_name".to_string();
         cfg.args.tenant_distribution = TenantDistribution::Zipf;
         cfg.args.query_qps = 20.0;
@@ -7573,7 +8659,8 @@ mod tests {
         srv.grpc_handle.abort();
         srv.http_handle.abort();
 
-        assert_eq!(headline.tenants, 8);
+        assert_eq!(headline.tenants, 128);
+        assert_eq!(headline.tenant_blocks, 4);
         assert_eq!(headline.tenant_column, "scope_name");
         assert_eq!(headline.tenant_distribution, "zipf");
         assert_eq!(headline.query_errors, 0);
@@ -7587,7 +8674,9 @@ mod tests {
         let scopes = lock_unpoisoned(&srv.seen_scopes);
         assert!(!scopes.is_empty());
         assert!(
-            scopes.iter().all(|s| s.starts_with("tenant-")),
+            scopes
+                .iter()
+                .all(|s| s.starts_with("tenant-") && s.len() == "tenant-001".len()),
             "unexpected scopes: {scopes:?}"
         );
         drop(scopes);

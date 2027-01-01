@@ -98,14 +98,18 @@ limitations under the License.
 //! definite or [`RESEND_DEADLINE`] passes since its first send, a deadline
 //! that bounds each send too, waits for a local commit included. Past it, or
 //! when it is refused, its exports fail as retryable and so do those of
-//! every later batch of its slice, which cannot commit after it: the lane
-//! stops sending them and starts a new slice, in which the exports of a batch
-//! it was staging then are staged again. A batch that cannot be staged fails
-//! its exports, and the lane's next batch takes its number.
+//! every later batch of its slice. If an outcome remains unknown, each affected
+//! exporter is told that a fresh retry may duplicate rows. The lane stops
+//! sending later batches and starts a new slice, in which the exports of a
+//! batch it was staging then are staged again. Once a lane observes dataset
+//! retirement, it starts no retry, stops waiting for uncertain sends already
+//! underway, and refuses definitely uncommitted batches. A batch
+//! that cannot be staged fails its exports, and the lane's next batch takes
+//! its number.
 //!
 //! Each stager is observed at every metrics collection, labelled by
 //! `dataset` and `signal`: `otlp_staging_lanes_active` (lanes holding a
-//! batch staging or sent and not yet answered, of [`MAX_LANES`]),
+//! batch staging or sent and not yet answered, including retiring generations),
 //! `otlp_staging_batches_in_flight` (of [`IN_FLIGHT`]), and the exports
 //! waiting for a lane as `otlp_staging_queue_exports`,
 //! `otlp_staging_queue_rows` and `otlp_staging_queue_bytes`. Lanes past the
@@ -127,8 +131,8 @@ limitations under the License.
 //! writer's failure and another instance's takeover resolve well within it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
@@ -254,6 +258,8 @@ const _: () = assert!(
 /// The exports a logs dataset's stager keeps, waiting or in a batch; past
 /// it an export waits to be queued.
 const KEPT_EXPORTS: usize = 2048;
+const STAGER_STOPPED_BEFORE_COMMIT: &str = "its stager stopped before the batch committed";
+const STAGER_STOPPED_BEFORE_SEND: &str = "its stager stopped before the export was sent";
 
 fn parse_count_and_millis(value: &str) -> Option<(u64, Duration)> {
     let (number, millis) = value.split_once(':')?;
@@ -291,6 +297,29 @@ static HOLD_SEND: LazyLock<Option<(u64, Duration)>> = LazyLock::new(|| {
     }
     hold
 });
+
+mod ingest_log;
+pub(crate) use ingest_log::logged;
+
+/// How long a dataset's answer that it keeps no ingest log, or the failure to open its log,
+/// stands before it is asked again.
+pub(crate) const LOG_RECHECK: Duration = Duration::from_secs(5);
+
+/// Whether a stager's dataset keeps an ingest log ([`ingest_log`]), as far as the stager knows.
+enum LogState {
+    Unknown,
+    /// It keeps none, as it answered at `at`: its exports are answered at their commit.
+    None {
+        at: tokio::time::Instant,
+    },
+    /// Its exports are answered at its log.
+    Attached(Arc<ingest_log::IngestLog>),
+    /// Its log could not be opened at `at`: its exports are refused.
+    Failed {
+        cause: String,
+        at: tokio::time::Instant,
+    },
+}
 
 /// [`HOLD_QUEUE_ENV`]: the exports waiting that end the hold, and the
 /// longest the oldest is held.
@@ -344,15 +373,10 @@ fn queue_held_until(
     (looked < until).then_some(until)
 }
 
-/// Stagers by the table they stage for and signal.
-type Stagers = HashMap<(ResolvedTableReference, OtlpSignal), Arc<Stager>>;
+/// Lanes send through the runtime that started them. Within that runtime,
+/// every spelling of the same table and signal must share one queue.
+type Stagers = HashMap<(String, ResolvedTableReference, OtlpSignal), Arc<Stager>>;
 
-/// The stagers of this process, by the table they stage for and signal. Each
-/// lives as long as the process.
-///
-/// Keyed by the resolved table, not by how a Spicepod spells it: the slice
-/// names of two stagers of one table and signal would repeat each other's,
-/// and the publisher would take a new batch for one it already committed.
 static STAGERS: LazyLock<parking_lot::Mutex<Stagers>> =
     LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
@@ -368,7 +392,7 @@ static GAUGES: LazyLock<Vec<ObservableGauge<u64>>> = LazyLock::new(|| {
                 let stagers: Vec<(OtlpSignal, Arc<Stager>)> = STAGERS
                     .lock()
                     .iter()
-                    .map(|((_, signal), stager)| (*signal, Arc::clone(stager)))
+                    .map(|((_, _, signal), stager)| (*signal, Arc::clone(stager)))
                     .collect();
                 for (signal, stager) in stagers {
                     observer.observe(
@@ -385,9 +409,7 @@ static GAUGES: LazyLock<Vec<ObservableGauge<u64>>> = LazyLock::new(|| {
     vec![
         gauge(
             "otlp_staging_lanes_active",
-            format!(
-                "Lanes of each staged OpenTelemetry dataset and signal holding a batch staging or sent and not yet answered (at most {MAX_LANES})."
-            ),
+            "Lanes of each staged OpenTelemetry dataset and signal holding a batch staging or sent and not yet answered, including retiring generations.".to_string(),
             |o| o.lanes_active,
         ),
         gauge(
@@ -429,11 +451,209 @@ pub(crate) async fn stages(df: &DataFusion, table: &TableReference) -> bool {
     staged_ingest::commits_staged_batches(df, &staged_name(table)).await
 }
 
+/// Opens the ingest log of `table`, when it is a dataset of OTLP exports that keeps one, and
+/// replays it: queries then read the exports this instance acknowledged and had not committed
+/// when it stopped. Called once the dataset's table is registered and before the dataset is
+/// ready.
+///
+/// # Errors
+///
+/// Returns why the log could not be opened.
+pub(crate) async fn replay_ingest_log(
+    df: &Arc<DataFusion>,
+    table: &TableReference,
+) -> Result<bool, String> {
+    let provider = df
+        .get_accelerated_table_provider(&staged_name(table))
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(store) = crate::otlp_datasets::connector_store(&provider) else {
+        df.fence_ingest_cache(table, false);
+        return Ok(false);
+    };
+    if !stages(df, table).await {
+        df.fence_ingest_cache(table, false);
+        return Ok(false);
+    }
+    // The table is new: a log that an export opened while the table before it was going
+    // away is closed, and opened for this one.
+    close_ingest_log(df, table).await;
+    let name = staged_name(table);
+    let home = staged_ingest::ingest_log(df, &name, store.signal)
+        .await?
+        .map(|(_, home)| home);
+    if let Some(home) = &home
+        && let Some(after) = home.follow_after
+    {
+        let held = Arc::clone(&home.held);
+        ingest_log::read_replica(home.clone(), after, name.clone()).await?;
+        staged_ingest::forget_cached_reads(df, &name).await;
+        held.finish_inspection(None);
+        return Ok(false);
+    }
+    let stager = stager(df, table, store.signal);
+    // A follower may have just refused an export. Its cached absence of
+    // a writer log (or a failed open) says nothing about this generation.
+    {
+        let mut state = stager.log.write().await;
+        if matches!(*state, LogState::None { .. } | LogState::Failed { .. }) {
+            *state = LogState::Unknown;
+        }
+    }
+    let attached = stager.ingest_log(df, store.signal).await?;
+    if let Some(error) = attached.as_ref().and_then(|log| log.unreadable()) {
+        return Err(error.to_string());
+    }
+    // Recheck the provider registration started with. A concurrent reopen
+    // can attach the stager to another table of the same dataset.
+    if let Some(home) = home {
+        home.held.ensure_writes_allowed()?;
+    }
+    // A local OTLP sink has no source load to wait for. Its installed table
+    // and acknowledged log are complete now; the registration guard publishes
+    // Ready only after this function returns successfully.
+    let ready = if df.runtime_status().dataset_read_replica(table).is_none() {
+        let accelerated = spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+            provider.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .ok_or_else(|| {
+            format!("the acceleration of dataset '{table}' is unavailable after replay")
+        })?;
+        accelerated.refresher().set_initial_load_completed(true);
+        true
+    } else {
+        false
+    };
+    df.fence_ingest_cache(table, false);
+    Ok(ready)
+}
+
+/// The stagers this runtime has started for `table`, including signals without a log.
+fn stagers_for_table(df: &DataFusion, table: &TableReference) -> Vec<Arc<Stager>> {
+    let resolved = crate::datafusion::resolve_table_reference(table.clone());
+    let session = df.ctx.session_id();
+    STAGERS
+        .lock()
+        .iter()
+        .filter(|((owner, name, _), _)| *owner == session && *name == resolved)
+        .map(|(_, stager)| Arc::clone(stager))
+        .collect()
+}
+
+async fn open_ingest_logs(
+    df: &DataFusion,
+    table: &TableReference,
+) -> Vec<(Arc<Stager>, Arc<ingest_log::IngestLog>)> {
+    let mut logs = Vec::new();
+    for stager in stagers_for_table(df, table) {
+        let log = match &*stager.log.read().await {
+            LogState::Attached(log) if log.commits_to(df) => Arc::clone(log),
+            _ => continue,
+        };
+        logs.push((stager, log));
+    }
+    logs
+}
+
+/// How long the removal of a dataset, or a change to its definition, waits for the exports
+/// acknowledged at its ingest log to be committed.
+const REMOVAL_COMMIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Waits until `table` has committed the exports acknowledged at its ingest log before this
+/// call, for up to [`REMOVAL_COMMIT_WAIT`]: a change to the dataset's definition and its
+/// removal come after the exports acknowledged before them. The ones that are not committed
+/// then stay in the log, which the dataset replays when it is next loaded.
+pub(crate) async fn commit_ingest_log_before_removal(df: &DataFusion, table: &TableReference) {
+    let deadline = tokio::time::Instant::now() + REMOVAL_COMMIT_WAIT;
+    for (stager, log) in open_ingest_logs(df, table).await {
+        if !log.committed_by(deadline).await {
+            tracing::debug!(
+                "Dataset '{}' is removed with acknowledged exports in its ingest log that were not committed in {REMOVAL_COMMIT_WAIT:?}; they are replayed when the dataset is next loaded",
+                stager.name
+            );
+        }
+    }
+}
+
+/// Closes the ingest log that `df` has open for `table`, whose table is gone or replaced. The
+/// exports it holds that are not committed stay in it.
+pub(crate) async fn close_ingest_log(df: &DataFusion, table: &TableReference) {
+    let stagers = stagers_for_table(df, table);
+    // Retire every stager before looking at attachments. A repair that was
+    // opening a log must finish before the attachment is inspected below.
+    for stager in &stagers {
+        stager.stopping.cancel();
+        stager.changed.notify_waiters();
+    }
+    for stager in stagers {
+        let log = match &*stager.log.read().await {
+            LogState::Attached(log) if log.commits_to(df) => Arc::clone(log),
+            _ => continue,
+        };
+        log.close().await;
+        stager.forget_log(log).await;
+    }
+}
+
+/// Waits until every dataset of this runtime that keeps an ingest log has committed the
+/// exports it acknowledged, or until `deadline`, then requests close for all logs and releases
+/// those already committed.
+/// Called at shutdown once no export arrives, so that a clean stop leaves every log empty and
+/// its directory free. Returns the datasets whose logs still hold acknowledged exports then:
+/// those are replayed at the next start.
+pub(crate) async fn commit_ingest_logs(
+    df: &DataFusion,
+    deadline: tokio::time::Instant,
+) -> Vec<String> {
+    let session = df.ctx.session_id();
+    let stagers: Vec<Arc<Stager>> = STAGERS
+        .lock()
+        .extract_if(|(owner, _, _), _| *owner == session)
+        .map(|(_, stager)| stager)
+        .collect();
+    // Once this runtime no longer takes requests, retire its lanes and
+    // fence repair tasks before looking up the last attachment.
+    for stager in &stagers {
+        stager.stopping.cancel();
+    }
+    let mut uncommitted = Vec::new();
+    for stager in stagers {
+        let log = match &*stager.log.read().await {
+            LogState::Attached(log) if log.commits_to(df) => Arc::clone(log),
+            _ => continue,
+        };
+        if log.committed_by(deadline).await {
+            if log.close().await {
+                log.release(&stager.name.get()).await;
+            } else {
+                uncommitted.push(stager.name.get());
+            }
+        } else {
+            let stopped = log.start_close();
+            let dataset = stager.name.get();
+            uncommitted.push(dataset.clone());
+            // The shutdown budget has elapsed. Observe the final sync without
+            // delaying shutdown. An in-flight send can retain the directory
+            // lock until its definite answer or deadline.
+            tokio::spawn(async move {
+                if let Err(error) = stopped.await.unwrap_or(Err(ingest_wal::Error::Closed)) {
+                    tracing::debug!(
+                        "The ingest log of dataset '{dataset}' could not record its last sync: {error}"
+                    );
+                }
+            });
+        }
+        stager.forget_log(log).await;
+    }
+    uncommitted
+}
+
 /// `table` as the text staged ingest takes a dataset by. Staged ingest reads its name as
 /// SQL, so the text is one that reads back as `table`: the name as it is displayed when
 /// that does, and with what SQL would fold or split in quotes otherwise. `"Mixed"` stays
 /// the table it is, and is never read as `mixed`, another table.
-fn staged_name(table: &TableReference) -> String {
+pub(crate) fn staged_name(table: &TableReference) -> String {
     let shown = table.to_string();
     if TableReference::parse_str(&shown) == *table {
         shown
@@ -449,11 +669,17 @@ struct Export {
     bytes: usize,
     /// Answered once the batch carrying the export is committed, or with why
     /// it was not stored (retryable).
-    stored: oneshot::Sender<Result<(), String>>,
+    stored: oneshot::Sender<Result<(), ExportFailure>>,
     /// Its place among the exports a stager keeps, until it is answered.
     _place: OwnedSemaphorePermit,
     /// When it was queued.
     arrived: tokio::time::Instant,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ExportFailure {
+    NotStored(String),
+    OutcomeUnknown(String),
 }
 
 impl Export {
@@ -466,13 +692,17 @@ impl Export {
 /// A dataset's lanes, and the exports waiting for them: see the module
 /// documentation.
 struct Stager {
+    /// Slice numbers restart at zero when a runtime starts, even when the
+    /// previous runtime sharing the process has committed to the same table.
+    id: uuid::Uuid,
+    stopping: tokio_util::sync::CancellationToken,
     /// The name its lanes stage and send batches under.
     name: DatasetName,
     /// Exports waiting for a lane.
     waiting: parking_lot::Mutex<Waiting>,
     /// Wakes every lane waiting, when an export is queued or a batch's
     /// [`Turn`] ends.
-    changed: Notify,
+    changed: Arc<Notify>,
     /// One permit per export the stager keeps, waiting or in a batch.
     places: Arc<Semaphore>,
     /// One permit per batch staging or sent and not yet answered
@@ -481,12 +711,16 @@ struct Stager {
     /// A moving average of how long the dataset's recent batches took to
     /// stage, in microseconds; 0 before the first.
     stage_micros: AtomicU64,
+    /// The dataset's ingest log, when it keeps one.
+    log: tokio::sync::RwLock<LogState>,
     /// Whether a lane has taken a batch, which ends [`HOLD_QUEUE_ENV`]'s hold
     /// for good, even when that batch fails to stage.
     took_batch: AtomicBool,
     /// Whether each lane holds a batch staging or sent and not yet answered,
     /// as the lane last saw itself: for the metrics alone.
     busy: [AtomicBool; MAX_LANES],
+    /// Earlier generations whose sends still count in the active-lane gauge.
+    prior_generations: Vec<Weak<Stager>>,
     /// Whether the dataset's lanes stage their batches as data files, as its
     /// writer takes none that carries its rows for now.
     rows_back_off: RowsBackOff,
@@ -668,9 +902,8 @@ impl Drop for Turn {
 ///
 /// # Errors
 ///
-/// `UNAVAILABLE` when the export was not stored, or may have been stored
-/// only by a batch whose outcome stayed unknown (see the module
-/// documentation); the exporter retries it.
+/// `UNAVAILABLE` when the export was not stored or its WAL append or batch
+/// commit has an unknown outcome (see the module documentation).
 pub(crate) async fn store_export(
     df: &Arc<DataFusion>,
     table: &TableReference,
@@ -687,18 +920,79 @@ pub(crate) async fn store_export(
                 "Failed to load the OpenTelemetry {name} dataset '{dataset}'; retry the export. Cause: {error}"
             ))
         })?;
+    let stager = stager(df, table, signal);
+    let stopped = || {
+        Status::unavailable(format!(
+            "The OpenTelemetry {name} export was not stored in dataset '{dataset}': its stager stopped; retry the export"
+        ))
+    };
+    let place = stager.admit().await.ok_or_else(stopped)?;
+    let not_stored = |cause: String| {
+        Status::unavailable(format!(
+            "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
+        ))
+    };
+    let recovery_status = async || {
+        // A former writer can retain a failed-open answer across a change of
+        // ownership. The current table's inspection gives the specific error.
+        if matches!(
+            df.runtime_status().get_dataset_status(table),
+            Some(crate::status::ComponentStatus::Error(_))
+        ) && let Ok(Some((_, home))) =
+            staged_ingest::ingest_log(df, &stager.name.get(), signal).await
+            && let Some(cause) = home.held.inspection_error()
+        {
+            return not_stored(cause);
+        }
+        match &*stager.log.read().await {
+            LogState::Attached(log) if let Some(error) = log.unreadable() => {
+                return Status::unavailable(error);
+            }
+            // A failed lookup may have raced an unloaded table. The current
+            // table's inspection, above, decides whether recovery has failed.
+            LogState::Unknown
+            | LogState::None { .. }
+            | LogState::Failed { .. }
+            | LogState::Attached(_) => {}
+        }
+        Status::unavailable(crate::otlp_datasets::recovery_pending_export_message(
+            signal, table,
+        ))
+    };
+    // Avoid starting a log lookup while registration still owes replay.
+    // A lookup already in flight may attach after replay; its append checks
+    // the installed table's write gate.
+    if df.runtime_status().dataset_recovery_pending(table) {
+        return Err(recovery_status().await);
+    }
+    let mut batches = batches;
+    if let Some(log) = stager.ingest_log(df, signal).await.map_err(not_stored)? {
+        if let Some(error) = log.unreadable() {
+            return Err(Status::unavailable(error));
+        }
+        // A cluster may replay a previous standalone writer's log. New
+        // exports still take the ordinary commit-and-wait path below.
+        if df.cluster_config.effective_role().is_none() {
+            // Cache invalidation parses its input as SQL, including quoted names.
+            let Some(whole) = log
+                .store(df, &stager.name.get(), batches)
+                .await
+                .map_err(|error| wal_store_error_status(name, &dataset, error))?
+            else {
+                return Ok(());
+            };
+            // Keep the admission permit until this whole export commits.
+            batches = whole;
+        }
+    }
+    // The log lookup can yield while a follower is promoted. Its
+    // earlier decision to stage must not outlive that registration.
+    if df.runtime_status().dataset_recovery_pending(table) {
+        return Err(recovery_status().await);
+    }
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     let (stored, answer) = oneshot::channel();
-    let stager = stager(df, table, signal);
-    let place = Arc::clone(&stager.places)
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            Status::unavailable(format!(
-                "The OpenTelemetry {name} export was not stored in dataset '{dataset}': its stager stopped; retry the export"
-            ))
-        })?;
     stager.queue(Export {
         batches,
         rows,
@@ -707,14 +1001,47 @@ pub(crate) async fn store_export(
         _place: place,
         arrived: tokio::time::Instant::now(),
     });
-    match answer.await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(cause)) => Err(Status::unavailable(format!(
+    match export_answer(answer.await) {
+        Ok(()) => Ok(()),
+        Err(ExportFailure::NotStored(cause)) => {
+            if (cause == STAGER_STOPPED_BEFORE_COMMIT || cause == STAGER_STOPPED_BEFORE_SEND)
+                && df.runtime_status().dataset_recovery_pending(table)
+            {
+                Err(recovery_status().await)
+            } else {
+                Err(not_stored(cause))
+            }
+        }
+        Err(ExportFailure::OutcomeUnknown(cause)) => {
+            Err(unknown_export_status(name, &dataset, &cause))
+        }
+    }
+}
+
+fn export_answer(
+    answer: Result<Result<(), ExportFailure>, oneshot::error::RecvError>,
+) -> Result<(), ExportFailure> {
+    answer.unwrap_or_else(|_| {
+        Err(ExportFailure::OutcomeUnknown(
+            "its stager stopped before answering the export".to_string(),
+        ))
+    })
+}
+
+fn unknown_export_status(name: &str, dataset: &str, cause: &str) -> Status {
+    Status::unavailable(format!(
+        "Failed to store OpenTelemetry {name} export in dataset '{dataset}' (cayenne): the outcome is unknown, so retrying may duplicate its rows. Cause: {cause}. Check `/v1/datasets?status=true` and the exported rows before retrying. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))
+}
+
+fn wal_store_error_status(name: &str, dataset: &str, error: ingest_log::StoreError) -> Status {
+    match error {
+        ingest_log::StoreError::NotStored(cause) => Status::unavailable(format!(
             "The OpenTelemetry {name} export was not stored in dataset '{dataset}'; retry the export. Cause: {cause}"
-        ))),
-        Err(_) => Err(Status::unavailable(format!(
-            "The OpenTelemetry {name} export was not stored in dataset '{dataset}': its stager stopped; retry the export"
-        ))),
+        )),
+        ingest_log::StoreError::OutcomeUnknown(cause) => {
+            unknown_export_status(name, dataset, &cause)
+        }
     }
 }
 
@@ -746,18 +1073,114 @@ impl Waiting {
     }
 }
 
+impl LogState {
+    /// The log `df`'s dataset commits, or that it keeps none: `None` while that is not known.
+    fn known(
+        &self,
+        df: &Arc<DataFusion>,
+    ) -> Option<Result<Option<Arc<ingest_log::IngestLog>>, String>> {
+        match self {
+            Self::Attached(log) if log.commits_to(df) => Some(Ok(Some(Arc::clone(log)))),
+            Self::None { at } if at.elapsed() < LOG_RECHECK => Some(Ok(None)),
+            Self::Failed { cause, at } if at.elapsed() < LOG_RECHECK => Some(Err(cause.clone())),
+            Self::Unknown | Self::Attached(_) | Self::None { .. } | Self::Failed { .. } => None,
+        }
+    }
+}
+
 impl Stager {
+    /// The dataset's ingest log, opened and replayed at the first call that finds the dataset
+    /// keeps one; `None` when it keeps none.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the log could not be opened.
+    async fn ingest_log(
+        self: &Arc<Self>,
+        df: &Arc<DataFusion>,
+        signal: OtlpSignal,
+    ) -> Result<Option<Arc<ingest_log::IngestLog>>, String> {
+        if let Some(known) = self.log.read().await.known(df) {
+            return known;
+        }
+        let mut state = self.log.write().await;
+        // A repair can race shutdown between forgetting the damaged log
+        // and acquiring this lock again. Never open a detached stager.
+        if self.stopping.is_cancelled() {
+            return Err(ingest_wal::Error::Closed.to_string());
+        }
+        if let Some(known) = state.known(df) {
+            return known;
+        }
+        // Close any stale attachment before taking the directory lock again.
+        if let LogState::Attached(log) = std::mem::replace(&mut *state, LogState::Unknown) {
+            log.close().await;
+        }
+        let at = tokio::time::Instant::now();
+        let attached = ingest_log::attach(df, self, signal).await;
+        *state = match &attached {
+            Ok(Some(log)) => LogState::Attached(Arc::clone(log)),
+            Ok(None) => LogState::None { at },
+            Err(cause) => LogState::Failed {
+                cause: cause.clone(),
+                at,
+            },
+        };
+        attached
+    }
+
+    /// Lets go of `log`, which is to be opened again: the next call for the dataset's log
+    /// opens it.
+    async fn forget_log(&self, log: Arc<ingest_log::IngestLog>) {
+        let mut state = self.log.write().await;
+        if matches!(&*state, LogState::Attached(attached) if Arc::ptr_eq(attached, &log)) {
+            *state = LogState::Unknown;
+        }
+        drop(log);
+    }
+
     fn new(table: &TableReference) -> Self {
         Self {
+            id: uuid::Uuid::new_v4(),
+            stopping: tokio_util::sync::CancellationToken::new(),
             name: DatasetName::new(table),
             waiting: parking_lot::Mutex::new(Waiting::default()),
-            changed: Notify::new(),
+            changed: Arc::new(Notify::new()),
             places: Arc::new(Semaphore::new(KEPT_EXPORTS)),
             turns: Arc::new(Semaphore::new(IN_FLIGHT)),
             stage_micros: AtomicU64::new(0),
             took_batch: AtomicBool::new(false),
             busy: std::array::from_fn(|_| AtomicBool::new(false)),
+            prior_generations: Vec::new(),
+            log: tokio::sync::RwLock::new(LogState::Unknown),
             rows_back_off: RowsBackOff::default(),
+        }
+    }
+
+    /// Old sends keep using the dataset's admission and in-flight budgets
+    /// while a replacement gets new lanes and a new slice identity.
+    fn replacing(table: &TableReference, old: &Arc<Self>) -> Self {
+        let mut replacement = Self::new(table);
+        replacement.changed = Arc::clone(&old.changed);
+        replacement.places = Arc::clone(&old.places);
+        replacement.turns = Arc::clone(&old.turns);
+        replacement.prior_generations = old
+            .prior_generations
+            .iter()
+            .filter(|generation| generation.strong_count() > 0)
+            .cloned()
+            .collect();
+        replacement.prior_generations.push(Arc::downgrade(old));
+        replacement
+    }
+
+    /// A retired generation releases callers still waiting for a place;
+    /// replacement generations continue to use the same bounded semaphore.
+    async fn admit(&self) -> Option<OwnedSemaphorePermit> {
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => None,
+            permit = Arc::clone(&self.places).acquire_owned() => permit.ok(),
         }
     }
 
@@ -768,12 +1191,21 @@ impl Stager {
             let waiting = self.waiting.lock();
             (waiting.exports.len(), waiting.rows, waiting.bytes)
         };
-        Observed {
-            lanes_active: self
+        let active = |stager: &Self| {
+            stager
                 .busy
                 .iter()
                 .filter(|busy| busy.load(Ordering::Relaxed))
-                .count() as u64,
+                .count() as u64
+        };
+        let prior_active: u64 = self
+            .prior_generations
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|generation| active(&generation))
+            .sum();
+        Observed {
+            lanes_active: active(self) + prior_active,
             batches_in_flight: IN_FLIGHT.saturating_sub(self.turns.available_permits()) as u64,
             queue_exports: queue_exports as u64,
             queue_rows: queue_rows as u64,
@@ -784,6 +1216,13 @@ impl Stager {
     fn queue(&self, export: Export) {
         {
             let mut waiting = self.waiting.lock();
+            // Check under the same lock the last lane takes before
+            // exiting. An export crossing retirement has not been sent.
+            if self.stopping.is_cancelled() {
+                drop(waiting);
+                answer([export], &retired_unsent_refusal());
+                return;
+            }
             waiting.rows += export.rows;
             waiting.bytes += export.bytes;
             waiting.exports.push_back(export);
@@ -806,16 +1245,22 @@ fn stager(df: &Arc<DataFusion>, table: &TableReference, signal: OtlpSignal) -> A
     // running the gauges' callbacks, which take `STAGERS`.
     LazyLock::force(&GAUGES);
     let key = (
+        df.ctx.session_id(),
         crate::datafusion::resolve_table_reference(table.clone()),
         signal,
     );
     let mut stagers = STAGERS.lock();
-    if let Some(stager) = stagers.get(&key) {
+    if let Some(stager) = stagers.get(&key)
+        && !stager.stopping.is_cancelled()
+    {
         stager.name.set(table);
         return Arc::clone(stager);
     }
     let runtime = df.ingest_runtime();
-    let stager = Arc::new(Stager::new(table));
+    let stager = Arc::new(match stagers.get(&key) {
+        Some(retired) => Stager::replacing(table, retired),
+        None => Stager::new(table),
+    });
     for lane in 0..MAX_LANES {
         runtime.spawn(run_lane(
             Arc::clone(df),
@@ -829,14 +1274,14 @@ fn stager(df: &Arc<DataFusion>, table: &TableReference, signal: OtlpSignal) -> A
     stager
 }
 
-/// The name of a lane's slice: this process's, never reused by another run
+/// The name of a lane's slice: this stager's, never reused by another run
 /// of the instance, whose batches would otherwise be taken for ones already
 /// committed.
-fn slice_name(signal: OtlpSignal, lane: usize, generation: u64) -> String {
+fn slice_name(id: uuid::Uuid, signal: OtlpSignal, lane: usize, generation: u64) -> String {
     format!(
         "otlp-{}-{}-{}-{lane}-{generation}",
         util::instance_id::instance_id(),
-        util::instance_id::process_id().simple(),
+        id.simple(),
         signal.name()
     )
 }
@@ -849,9 +1294,19 @@ enum Outcome {
     /// its rows for now
     /// ([`staged_ingest::Answer::publisher_takes_no_rows`]).
     Committed { writer_takes_no_rows: bool },
-    /// Refused, or of an outcome never learned by the deadline: its exports
-    /// fail, and so do those of the later batches of its slice.
+    /// Its writer answered that it had committed before this send, as for a
+    /// batch sent again after its first answer was lost.
+    CommittedBefore {
+        writer_takes_no_rows: bool,
+        position: u64,
+    },
+    /// Definitely refused: its exports fail, as do later batches of its slice.
     Failed(String),
+    /// A send may still commit after its exporter stops waiting.
+    Unknown(String),
+    /// Retirement stopped a definitely unsent ordinary retry. Log closure
+    /// can also stop an uncertain retry whose record remains in the log.
+    Stopped,
     /// It carried its rows, and its writer answered that it did not commit
     /// and never will as sent: its exports, and those of the later batches
     /// of its slice, are staged again as data files ([`not_committed`]).
@@ -867,8 +1322,18 @@ struct InFlight {
     heard_none_taken: u64,
     /// Sends the batch until its outcome is definite or the deadline passes.
     sending: JoinHandle<Outcome>,
+    /// Coordinates a send with retirement, so a definitely uncommitted
+    /// successor is refused even while its task waits to retry.
+    send_progress: Arc<AtomicU8>,
     _turn: Turn,
 }
+
+/// A send may start only after it moves `UNCOMMITTED` to `MAY_COMMIT`.
+/// Retirement closes `UNCOMMITTED` atomically, preventing a retry from
+/// starting after the lane decides that its exports were not committed.
+const SEND_UNCOMMITTED: u8 = 0;
+const SEND_MAY_COMMIT: u8 = 1;
+const SEND_RETIRED_UNCOMMITTED: u8 = 2;
 
 /// A batch a lane starts: its exports and its turn, with the form it is
 /// staged in and the count the lane keeps for its answer, both picked as the
@@ -972,6 +1437,13 @@ async fn run_lane(
         last_staged: None,
     };
     loop {
+        let retired = state.stager.stopping.is_cancelled();
+        if retired {
+            state.retire_unsent();
+            if state.in_flight.is_empty() {
+                return;
+            }
+        }
         // Every change to the lane's batches ends an iteration.
         state.stager.busy[state.index].store(
             state.staging.is_some() || !state.in_flight.is_empty(),
@@ -985,14 +1457,17 @@ async fn run_lane(
         changed.as_mut().enable();
         let room = state.has_room();
         let mut late_at = None;
-        if room {
+        if room && !retired {
             let looked = tokio::time::Instant::now();
             // Only a lane with batches unanswered needs it: one with none
             // takes whatever waits.
             let carried = if state.in_flight.is_empty() {
                 None
             } else {
-                state.carried_rows_bound().await
+                tokio::select! {
+                    () = stager.stopping.cancelled() => continue,
+                    bound = state.carried_rows_bound() => bound,
+                }
             };
             if let Some(batch) = state.take_batch(carried) {
                 state.start_staging(batch);
@@ -1011,9 +1486,10 @@ async fn run_lane(
         }
         tokio::select! {
             biased;
-            outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome),
+            () = stager.stopping.cancelled(), if !retired => {},
+            outcome = front_outcome(&mut state.in_flight) => state.answer_front(outcome).await,
             batch = staged_batch(&mut state.staging) => state.sent_staged(batch),
-            () = changed.as_mut(), if room => {}
+            () = changed.as_mut(), if room && !retired => {}
             () = sleep_until_late(late_at), if late_at.is_some() => {}
         }
     }
@@ -1151,7 +1627,7 @@ async fn front_outcome(in_flight: &mut VecDeque<InFlight>) -> Outcome {
     match in_flight.front_mut() {
         Some(batch) => (&mut batch.sending)
             .await
-            .unwrap_or_else(|error| Outcome::Failed(format!("its send stopped: {error}"))),
+            .unwrap_or_else(|error| Outcome::Unknown(format!("its send stopped: {error}"))),
         None => std::future::pending().await,
     }
 }
@@ -1169,6 +1645,18 @@ async fn staged_batch(
 }
 
 impl Lane {
+    fn retire_unsent(&mut self) {
+        // A staged file was not published, and queued exports were not sent.
+        let refusal = retired_unsent_refusal();
+        if let Some(staging) = self.staging.take() {
+            staging.task.abort();
+            answer(staging.exports, &refusal);
+        }
+        answer(self.waiting.drain(..), &refusal);
+        let queued = std::mem::take(&mut *self.stager.waiting.lock());
+        answer(queued.exports, &refusal);
+    }
+
     /// Whether the lane may stage another batch: one at a time, and at most
     /// [`DEPTH`] staging or sent and not yet answered. Which batch it then
     /// takes also depends on the batch ([`starts_batch`]).
@@ -1263,7 +1751,7 @@ impl Lane {
     }
 
     fn slice(&self) -> String {
-        slice_name(self.signal, self.index, self.generation)
+        slice_name(self.stager.id, self.signal, self.index, self.generation)
     }
 
     /// Start a new slice when the current one has gone [`SLICE_IDLE_ROLL`]
@@ -1352,6 +1840,7 @@ impl Lane {
                     number,
                     stage_as,
                     Some(signal),
+                    None,
                 ),
             )
             .await
@@ -1405,7 +1894,12 @@ impl Lane {
             Err(cause) => {
                 // Nothing of it was sent, and no later batch is staged: the
                 // next batch takes its number.
-                answer(exports, &Err(format!("staging its rows failed: {cause}")));
+                answer(
+                    exports,
+                    &Err(ExportFailure::NotStored(format!(
+                        "staging its rows failed: {cause}"
+                    ))),
+                );
                 return;
             }
         };
@@ -1414,6 +1908,7 @@ impl Lane {
         let slice = self.slice();
         let form = staged.form;
         let staged = staged.bytes;
+        let rows = exports.iter().map(|export| export.rows as u64).sum();
         tracing::debug!(
             "Staged batch {number} of staged slice '{slice}' of dataset '{}' {}",
             self.dataset,
@@ -1436,6 +1931,9 @@ impl Lane {
         let dataset = self.dataset.clone();
         let signal = self.signal;
         let committed = self.committed.subscribe();
+        let closed = self.stager.stopping.clone();
+        let send_progress = Arc::new(AtomicU8::new(SEND_UNCOMMITTED));
+        let sending_progress = Arc::clone(&send_progress);
         let sending = tokio::spawn(async move {
             if let Some((_, hold)) = held {
                 tracing::warn!(
@@ -1460,8 +1958,16 @@ impl Lane {
                     number,
                     encoded: staged,
                     form,
+                    rows,
                 },
-                RESEND_DEADLINE,
+                SendControl {
+                    deadline: RESEND_DEADLINE,
+                    closed: Some(closed),
+                    preserve_unknown: true,
+                    send_progress: Some(sending_progress),
+                    #[cfg(test)]
+                    retry_observed: None,
+                },
                 committed,
                 &out_of_order,
             )
@@ -1472,17 +1978,19 @@ impl Lane {
             exports,
             heard_none_taken,
             sending,
+            send_progress,
             _turn: turn,
         });
     }
 
     /// The first batch sent and not yet answered has ended with `outcome`:
-    /// answer its exports. When it failed, so do the later batches of its
-    /// slice, which cannot commit after it, and the lane starts a new slice.
+    /// answer its exports. A definite refusal fails later batches, which
+    /// cannot commit after it. An uncertain outcome marks them uncertain too.
+    /// The lane then starts a new slice.
     /// When its writer took none of the rows it carried, its exports and
     /// those of the slice's later batches are answered by neither: they
     /// wait, first, to be staged again as data files in a new slice.
-    fn answer_front(&mut self, outcome: Outcome) {
+    async fn answer_front(&mut self, outcome: Outcome) {
         let Some(InFlight {
             number,
             exports,
@@ -1492,9 +2000,35 @@ impl Lane {
         else {
             return;
         };
+        if self.stager.stopping.is_cancelled() {
+            let definite_failure = match &outcome {
+                Outcome::Committed { .. }
+                | Outcome::CommittedBefore { .. }
+                | Outcome::Unknown(_) => None,
+                Outcome::Failed(cause) | Outcome::StageAgainAsFiles(cause) => Some(cause.clone()),
+                Outcome::Stopped => Some(STAGER_STOPPED_BEFORE_COMMIT.to_string()),
+            };
+            if let Some(cause) = definite_failure {
+                answer(exports, &Err(ExportFailure::NotStored(cause)));
+                // The writer cannot commit a later batch of this slice past
+                // its definitely uncommitted predecessor.
+                let successor_failure = Err(ExportFailure::NotStored(
+                    "an earlier batch of its staged slice was not committed".to_string(),
+                ));
+                for later in self.in_flight.drain(..) {
+                    later.sending.abort();
+                    answer(later.exports, &successor_failure);
+                }
+                return;
+            }
+        }
         let cause = match outcome {
             Outcome::Committed {
                 writer_takes_no_rows,
+            }
+            | Outcome::CommittedBefore {
+                writer_takes_no_rows,
+                ..
             } => {
                 self.committed.send_replace(number);
                 if writer_takes_no_rows {
@@ -1530,18 +2064,124 @@ impl Lane {
                 self.new_slice();
                 return;
             }
+            Outcome::Unknown(cause) => {
+                // A committed later batch proves that every preceding batch
+                // of this slice committed. Read completed sends to preserve
+                // both that proof and any definite refusal; an unresolved
+                // send remains uncertain when this slice ends.
+                let mut completed = Vec::new();
+                for later in &mut self.in_flight {
+                    if later.sending.is_finished() {
+                        let outcome = (&mut later.sending).await.unwrap_or_else(|error| {
+                            Outcome::Unknown(format!("its send stopped: {error}"))
+                        });
+                        completed.push((later.number, outcome));
+                    }
+                }
+                let committed_through = completed
+                    .iter()
+                    .filter_map(|(number, outcome)| match outcome {
+                        Outcome::Committed { .. } => Some(*number),
+                        Outcome::CommittedBefore { position, .. } => Some((*number).max(*position)),
+                        _ => None,
+                    })
+                    .max();
+                let mut first_failure = completed
+                    .iter()
+                    .filter(|(number, _)| committed_through.is_none_or(|through| *number > through))
+                    .filter_map(|(number, outcome)| match outcome {
+                        Outcome::Failed(cause) | Outcome::StageAgainAsFiles(cause) => {
+                            Some((*number, cause.clone()))
+                        }
+                        Outcome::Stopped => {
+                            Some((*number, STAGER_STOPPED_BEFORE_COMMIT.to_string()))
+                        }
+                        _ => None,
+                    })
+                    .min_by_key(|(number, _)| *number);
+                let proved = |batch: u64| committed_through.is_some_and(|known| batch <= known);
+                let committed = Ok(());
+                let unknown_front = Err(ExportFailure::OutcomeUnknown(cause.clone()));
+                answer(
+                    exports,
+                    if proved(number) {
+                        &committed
+                    } else {
+                        &unknown_front
+                    },
+                );
+                let unknown_successor = Err(ExportFailure::OutcomeUnknown(format!(
+                    "an earlier batch of its staged slice may still commit. Cause: {cause}"
+                )));
+                for later in self.in_flight.drain(..) {
+                    let definitely_unsent = !proved(later.number)
+                        && self.stager.stopping.is_cancelled()
+                        && later
+                            .send_progress
+                            .compare_exchange(
+                                SEND_UNCOMMITTED,
+                                SEND_RETIRED_UNCOMMITTED,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                            .is_ok();
+                    later.sending.abort();
+                    if definitely_unsent {
+                        let refusal_cause = match &first_failure {
+                            Some((failed, cause)) if *failed == later.number => cause.clone(),
+                            Some((failed, _)) if *failed < later.number => {
+                                "an earlier batch of its staged slice was not committed".to_string()
+                            }
+                            _ => STAGER_STOPPED_BEFORE_COMMIT.to_string(),
+                        };
+                        if first_failure
+                            .as_ref()
+                            .is_none_or(|(failed, _)| later.number < *failed)
+                        {
+                            first_failure = Some((later.number, refusal_cause.clone()));
+                        }
+                        answer(later.exports, &Err(ExportFailure::NotStored(refusal_cause)));
+                        continue;
+                    }
+                    let outcome = if proved(later.number) {
+                        &committed
+                    } else if let Some((failed, cause)) = &first_failure
+                        && later.number >= *failed
+                    {
+                        let refusal = Err(ExportFailure::NotStored(if later.number == *failed {
+                            cause.clone()
+                        } else {
+                            "an earlier batch of its staged slice was not committed".to_string()
+                        }));
+                        answer(later.exports, &refusal);
+                        continue;
+                    } else if let Some((_, Outcome::Unknown(cause))) =
+                        completed.iter().find(|(number, _)| *number == later.number)
+                    {
+                        let own_unknown = Err(ExportFailure::OutcomeUnknown(cause.clone()));
+                        answer(later.exports, &own_unknown);
+                        continue;
+                    } else {
+                        &unknown_successor
+                    };
+                    answer(later.exports, outcome);
+                }
+                self.new_slice();
+                return;
+            }
             Outcome::Failed(cause) => cause,
+            Outcome::Stopped => STAGER_STOPPED_BEFORE_COMMIT.to_string(),
         };
-        answer(exports, &Err(cause.clone()));
+        answer(exports, &Err(ExportFailure::NotStored(cause.clone())));
         let slice = self.slice();
         for later in self.in_flight.drain(..) {
             later.sending.abort();
             answer(
                 later.exports,
-                &Err(format!(
+                &Err(ExportFailure::NotStored(format!(
                     "batch {number} of its staged slice '{slice}', before batch {} that carried it, was not committed, so neither was this one. Cause: {cause}",
                     later.number
-                )),
+                ))),
             );
         }
         self.new_slice();
@@ -1577,9 +2217,16 @@ impl Lane {
     }
 }
 
+/// A queued or staged export that retirement proved was never sent.
+fn retired_unsent_refusal() -> Result<(), ExportFailure> {
+    Err(ExportFailure::NotStored(
+        STAGER_STOPPED_BEFORE_SEND.to_string(),
+    ))
+}
+
 /// Answer every export of a batch. An exporter that stopped waiting is told
 /// nothing.
-fn answer(exports: Vec<Export>, answer: &Result<(), String>) {
+fn answer(exports: impl IntoIterator<Item = Export>, answer: &Result<(), ExportFailure>) {
     for export in exports {
         let _ = export.stored.send(answer.clone());
     }
@@ -1618,6 +2265,29 @@ struct StagedBatch {
     number: u64,
     encoded: Vec<u8>,
     form: StagedBatchForm,
+    rows: u64,
+}
+
+struct SendControl {
+    deadline: Duration,
+    closed: Option<tokio_util::sync::CancellationToken>,
+    /// Ordinary lanes report an ambiguous send as unknown on retirement.
+    /// A closing log keeps its uncertain batch for replay instead.
+    preserve_unknown: bool,
+    /// Present for a lane whose retirement must fence a definitely unsent retry.
+    send_progress: Option<Arc<AtomicU8>>,
+    #[cfg(test)]
+    retry_observed: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl SendControl {
+    /// A retryable no-commit reply makes this batch safe to fail on retirement,
+    /// unless an earlier send of it may still commit.
+    fn mark_uncommitted(&self) {
+        if let Some(progress) = &self.send_progress {
+            progress.store(SEND_UNCOMMITTED, Ordering::SeqCst);
+        }
+    }
 }
 
 /// How a batch staged in `form` ends when its writer answers, for `cause`,
@@ -1631,68 +2301,158 @@ fn not_committed(form: StagedBatchForm, cause: String) -> Outcome {
     }
 }
 
+fn unresolved_send_impact(preserve_unknown: bool, unknown: bool) -> &'static str {
+    if !preserve_unknown {
+        "remain in the ingest log for automatic recovery; do not resend these acknowledged exports"
+    } else if unknown {
+        "were not acknowledged; a commit may still finish, and retrying their exports may duplicate rows"
+    } else {
+        "were not stored; retry their exports"
+    }
+}
+
 /// Sends the staged `batch` until its outcome is definite
 /// or `deadline` passes after the first send, a deadline that bounds each
 /// send too; out of order, it is sent again once `committed` reaches its
-/// predecessor, or after [`RESEND_PAUSE`].
+/// predecessor, or after [`RESEND_PAUSE`]. Closing an ingest log stops retry
+/// pauses, but does not interrupt a logged send underway. An ordinary stager
+/// stops waiting for an unresolved send on retirement, reporting it as unknown
+/// without sending it to a replacement dataset.
 async fn send_until_definite(
     df: Arc<DataFusion>,
     dataset: DatasetName,
     signal: OtlpSignal,
     batch: StagedBatch,
-    deadline: Duration,
+    control: SendControl,
     mut committed: watch::Receiver<u64>,
     logged_out_of_order: &AtomicBool,
 ) -> Outcome {
+    let close_outcome = |unknown: Option<&String>| {
+        if control.preserve_unknown
+            && let Some(cause) = unknown
+        {
+            Outcome::Unknown(cause.clone())
+        } else {
+            Outcome::Stopped
+        }
+    };
+    let stopping = async {
+        if let Some(closed) = &control.closed {
+            closed.cancelled().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(stopping);
     let StagedBatch {
         slice,
         number,
         encoded: staged,
         form,
+        rows,
     } = batch;
     let started = tokio::time::Instant::now();
-    let deadline = started + deadline;
-    let give_up = |cause: String| {
+    let deadline = started + control.deadline;
+    let give_up = |cause: String, unknown: bool| {
+        let impact = unresolved_send_impact(control.preserve_unknown, unknown);
         tracing::warn!(
-            "Gave up sending batch {number} of staged slice '{slice}' of dataset '{dataset}' after {}s, so its OpenTelemetry {}, and those of the slice's later batches, were refused as retryable; the batch may still commit, and a retried export may then be stored twice. Cause: {cause}",
+            "Failed to resolve batch {number} of staged slice '{slice}' of dataset '{dataset}' after {}s, so its OpenTelemetry {}, and those of the slice's later batches, {impact}. Cause: {cause}",
             started.elapsed().as_secs(),
             exports_noun(signal)
         );
-        Outcome::Failed(cause)
+        if unknown {
+            Outcome::Unknown(cause)
+        } else {
+            Outcome::Failed(cause)
+        }
     };
     let mut resent = false;
+    let mut outcome_unknown: Option<String> = None;
     loop {
+        if control
+            .closed
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return close_outcome(outcome_unknown.as_ref());
+        }
         // A send may wait on its own (for a local commit's turn, or for a
         // writer's answer): the deadline bounds it, and once the batch may
         // have been sent its outcome is unknown, as a commit already started
         // may still finish.
-        let Ok(sent) = tokio::time::timeout_at(
-            deadline,
-            staged_ingest::send(&df, &dataset.get(), &staged, Some(signal)),
-        )
-        .await
-        else {
+        if let Some(progress) = &control.send_progress
+            && progress
+                .compare_exchange(
+                    SEND_UNCOMMITTED,
+                    SEND_MAY_COMMIT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err_and(|state| state == SEND_RETIRED_UNCOMMITTED)
+        {
+            return close_outcome(outcome_unknown.as_ref());
+        }
+        let dataset_name = dataset.get();
+        let sent = tokio::select! {
+            biased;
+            () = &mut stopping, if control.preserve_unknown => {
+                let cause = outcome_unknown.get_or_insert_with(|| {
+                    "its stager stopped while its send was unresolved; a commit may still finish"
+                        .to_string()
+                });
+                return close_outcome(Some(cause));
+            }
+            sent = tokio::time::timeout_at(
+                deadline,
+                staged_ingest::send(&df, &dataset_name, &staged, Some(signal)),
+            ) => sent,
+        };
+        let Ok(sent) = sent else {
             return give_up(
                 "its send was not answered by the deadline, and a commit it started may still finish"
                     .to_string(),
+                true,
             );
         };
         let writer_takes_no_rows = sent
             .as_ref()
             .is_ok_and(|answer| answer.publisher_takes_no_rows);
+        let forwarded = sent.as_ref().is_ok_and(|answer| answer.forwarded);
         let cause = match sent.map(|answer| answer.sent) {
-            Ok(Sent::Committed { .. } | Sent::AlreadyCommitted { .. }) => {
+            Ok(Sent::Committed { .. }) => {
+                if forwarded {
+                    staged_ingest::count_forwarded(&dataset.get(), signal, rows);
+                }
                 return Outcome::Committed {
                     writer_takes_no_rows,
                 };
             }
+            Ok(Sent::AlreadyCommitted { position }) => {
+                if forwarded {
+                    staged_ingest::count_forwarded(&dataset.get(), signal, rows);
+                }
+                return Outcome::CommittedBefore {
+                    writer_takes_no_rows,
+                    position,
+                };
+            }
             Ok(Sent::Refused { reason }) => {
+                if let Some(earlier) = outcome_unknown {
+                    return Outcome::Unknown(format!(
+                        "an earlier send may still commit. Cause: {earlier}; a later send was refused: {reason}"
+                    ));
+                }
                 return not_committed(form, format!("its writer refused it: {reason}"));
             }
             // Nothing committed: the exports of a batch of files are refused
             // as retryable, and their retry stages the rows again against
             // the dataset as it is.
             Ok(Sent::Conflict { reason }) => {
+                if let Some(earlier) = outcome_unknown {
+                    return Outcome::Unknown(format!(
+                        "an earlier send may still commit. Cause: {earlier}; a later send conflicted: {reason}"
+                    ));
+                }
                 return not_committed(
                     form,
                     format!(
@@ -1703,6 +2463,9 @@ async fn send_until_definite(
             Ok(Sent::OutOfOrder { position, reason }) => {
                 // An earlier batch of the slice has not committed yet: sent
                 // again once the lane learns it has, or after a pause.
+                if outcome_unknown.is_none() {
+                    control.mark_uncommitted();
+                }
                 if !logged_out_of_order.swap(true, Ordering::Relaxed) {
                     tracing::debug!(
                         "Batch {number} of staged slice '{slice}' of dataset '{dataset}' reached its writer before batch {} of the slice committed, so it is sent again behind it; logged once per lane",
@@ -1713,7 +2476,10 @@ async fn send_until_definite(
                     deadline.min(tokio::time::Instant::now() + RESEND_PAUSE),
                 );
                 if *committed.borrow() + 1 >= number {
-                    pause.await;
+                    tokio::select! {
+                        () = pause => {}
+                        () = &mut stopping => return close_outcome(outcome_unknown.as_ref()),
+                    }
                 } else {
                     let predecessor = async {
                         if committed
@@ -1727,21 +2493,50 @@ async fn send_until_definite(
                     tokio::select! {
                         () = pause => {}
                         () = predecessor => {}
+                        () = &mut stopping => return close_outcome(outcome_unknown.as_ref()),
                     }
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    return give_up(reason);
+                    return give_up(
+                        outcome_unknown.clone().unwrap_or(reason),
+                        outcome_unknown.is_some(),
+                    );
                 }
                 continue;
             }
-            Err(
-                error @ (staged_ingest::Error::NotSent { .. }
-                | staged_ingest::Error::OutcomeUnknown { .. }),
-            ) => error.to_string(),
-            Err(error) => return Outcome::Failed(error.to_string()),
+            Err(error @ staged_ingest::Error::NotSent { .. }) => {
+                if outcome_unknown.is_none() {
+                    control.mark_uncommitted();
+                }
+                error.to_string()
+            }
+            Err(staged_ingest::Error::OutcomeUnknown { cause, .. }) => {
+                let cause = format!("its staged batch outcome is unknown: {cause}");
+                outcome_unknown.get_or_insert_with(|| cause.clone());
+                cause
+            }
+            Err(error @ staged_ingest::Error::ClusterChannelRequired { .. }) => {
+                return if let Some(earlier) = outcome_unknown {
+                    Outcome::Unknown(format!(
+                        "an earlier send may still commit. Cause: {earlier}; a later send failed: {error}"
+                    ))
+                } else {
+                    Outcome::Failed(error.to_string())
+                };
+            }
         };
         if tokio::time::Instant::now() >= deadline {
-            return give_up(cause);
+            return give_up(
+                outcome_unknown.clone().unwrap_or(cause),
+                outcome_unknown.is_some(),
+            );
+        }
+        if control
+            .closed
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return close_outcome(outcome_unknown.as_ref());
         }
         if !resent {
             resent = true;
@@ -1749,10 +2544,20 @@ async fn send_until_definite(
                 "Sending batch {number} of staged slice '{slice}' of dataset '{dataset}' again until its outcome is known; its OpenTelemetry {} wait. Cause: {cause}",
                 exports_noun(signal)
             );
+            #[cfg(test)]
+            if let Some(observed) = &control.retry_observed {
+                observed.notify_one();
+            }
         }
-        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RESEND_PAUSE)).await;
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RESEND_PAUSE)) => {}
+            () = &mut stopping => return close_outcome(outcome_unknown.as_ref()),
+        }
         if tokio::time::Instant::now() >= deadline {
-            return give_up(cause);
+            return give_up(
+                outcome_unknown.clone().unwrap_or(cause),
+                outcome_unknown.is_some(),
+            );
         }
     }
 }
@@ -1763,6 +2568,56 @@ mod tests {
     use crate::staged_ingest::PUBLISHER_MAX_WAITING_COMMITS;
     use crate::staged_ingest::tests::{instance, quiet_listener};
     use futures::FutureExt;
+
+    #[test]
+    fn an_acknowledged_ingest_log_batch_does_not_advise_exporter_retry() {
+        let wal_impact = "remain in the ingest log for automatic recovery; do not resend these acknowledged exports";
+        assert_eq!(unresolved_send_impact(false, false), wal_impact);
+        assert_eq!(unresolved_send_impact(false, true), wal_impact);
+        assert_eq!(
+            unresolved_send_impact(true, false),
+            "were not stored; retry their exports"
+        );
+        assert_eq!(
+            unresolved_send_impact(true, true),
+            "were not acknowledged; a commit may still finish, and retrying their exports may duplicate rows"
+        );
+    }
+
+    #[test]
+    fn a_failed_wal_write_reports_an_unknown_outcome_instead_of_a_definite_refusal() {
+        let unknown = wal_store_error_status(
+            "log",
+            "otel_logs",
+            ingest_log::StoreError::OutcomeUnknown("segment write failed".into()),
+        );
+        assert_eq!(unknown.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            unknown.message(),
+            "Failed to store OpenTelemetry log export in dataset 'otel_logs' (cayenne): the outcome is unknown, so retrying may duplicate its rows. Cause: segment write failed. Check `/v1/datasets?status=true` and the exported rows before retrying. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+        let refused = wal_store_error_status(
+            "log",
+            "otel_logs",
+            ingest_log::StoreError::NotStored("admission closed".into()),
+        );
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            refused.message(),
+            "The OpenTelemetry log export was not stored in dataset 'otel_logs'; retry the export. Cause: admission closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_export_answer_does_not_claim_that_the_send_was_refused() {
+        let (sender, receiver) = oneshot::channel::<Result<(), ExportFailure>>();
+        drop(sender);
+        let outcome = export_answer(receiver.await);
+        assert!(
+            matches!(outcome, Err(ExportFailure::OutcomeUnknown(_))),
+            "a sender may stop after its writer commits"
+        );
+    }
 
     /// A stager for [`take`] alone: no lanes.
     fn empty_stager() -> Arc<Stager> {
@@ -1786,7 +2641,7 @@ mod tests {
     fn awaited_export(
         stager: &Stager,
         rows: usize,
-    ) -> (Export, oneshot::Receiver<Result<(), String>>) {
+    ) -> (Export, oneshot::Receiver<Result<(), ExportFailure>>) {
         let (stored, answer) = oneshot::channel();
         let export = Export {
             batches: Vec::new(),
@@ -2293,6 +3148,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn shutdown_retires_only_the_lanes_of_its_own_session() {
+        let left = idle_lane(&empty_stager()).await.df;
+        let right = idle_lane(&empty_stager()).await.df;
+        let name = TableReference::bare("same_name");
+        let signal = OtlpSignal::Logs;
+        let left_queue = stager(&left, &name, signal);
+        let right_queue = stager(&right, &name, signal);
+        assert_ne!(
+            slice_name(left_queue.id, signal, 0, 0),
+            slice_name(right_queue.id, signal, 0, 0)
+        );
+        let retired = Arc::downgrade(&left_queue);
+        drop(left_queue);
+        let stopped = commit_ingest_logs(&left, tokio::time::Instant::now()).await;
+        assert!(stopped.is_empty(), "{stopped:?}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while retired.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all the first session's lanes must drop their queue");
+        assert!(Arc::ptr_eq(&right_queue, &stager(&right, &name, signal)));
+        assert!(!right_queue.stopping.is_cancelled());
+        let stopped = commit_ingest_logs(&right, tokio::time::Instant::now()).await;
+        assert!(stopped.is_empty(), "{stopped:?}");
+        assert!(right_queue.stopping.is_cancelled());
+        let (late, answer) = awaited_export(&right_queue, 1);
+        right_queue.queue(late);
+        assert_eq!(right_queue.observe().queue_exports, 0);
+        assert_eq!(
+            answer
+                .await
+                .expect("a stopped queue refuses the late export"),
+            Err(ExportFailure::NotStored(
+                "its stager stopped before the export was sent".to_string()
+            ))
+        );
+    }
+
     /// A batch of `lane` sent and never answered.
     fn unanswered(lane: &mut Lane, stager: &Arc<Stager>) {
         unanswered_with(lane, stager, vec![export(stager, 1)]);
@@ -2311,8 +3207,26 @@ mod tests {
             exports,
             heard_none_taken: stager.rows_back_off.read().1,
             sending: tokio::spawn(std::future::pending()),
+            send_progress: Arc::new(AtomicU8::new(SEND_MAY_COMMIT)),
             _turn: turn,
         });
+    }
+
+    #[tokio::test]
+    async fn a_send_task_that_stops_without_an_answer_has_an_unknown_outcome() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        unanswered_with(&mut lane, &stager, vec![export(&stager, 1)]);
+        let front = lane.in_flight.front_mut().expect("a batch is sending");
+        front.sending.abort();
+        front.sending = tokio::spawn(async { panic!("injected send task failure") });
+        assert!(
+            matches!(
+                front_outcome(&mut lane.in_flight).await,
+                Outcome::Unknown(_)
+            ),
+            "a stopped send may have reached its writer"
+        );
     }
 
     /// While a batch of its slice is unanswered, a lane leaves the exports
@@ -2380,7 +3294,7 @@ mod tests {
     fn answered_export(
         stager: &Stager,
         rows: usize,
-    ) -> (Export, oneshot::Receiver<Result<(), String>>) {
+    ) -> (Export, oneshot::Receiver<Result<(), ExportFailure>>) {
         let (stored, answer) = oneshot::channel();
         (
             Export {
@@ -2469,11 +3383,14 @@ mod tests {
                 Outcome::Committed {
                     writer_takes_no_rows: true,
                 }
-            });
+            })
+            .await;
             assert_eq!(early.stage_as(), StageBatchAs::Files, "after {how}");
-            early.answer_front(Outcome::Committed {
-                writer_takes_no_rows: false,
-            });
+            early
+                .answer_front(Outcome::Committed {
+                    writer_takes_no_rows: false,
+                })
+                .await;
             assert_eq!(
                 early_answer.try_recv(),
                 Ok(Ok(())),
@@ -2497,10 +3414,13 @@ mod tests {
             unanswered_with(&mut late, &stager, vec![export]);
             late.answer_front(Outcome::Committed {
                 writer_takes_no_rows: true,
-            });
-            early.answer_front(Outcome::Committed {
-                writer_takes_no_rows: false,
-            });
+            })
+            .await;
+            early
+                .answer_front(Outcome::Committed {
+                    writer_takes_no_rows: false,
+                })
+                .await;
             assert_eq!(
                 early.stage_as(),
                 StageBatchAs::Files,
@@ -2509,13 +3429,15 @@ mod tests {
             // `late`'s last batch started before that second one too.
             late.answer_front(Outcome::Committed {
                 writer_takes_no_rows: false,
-            });
+            })
+            .await;
             assert_eq!(late.stage_as(), StageBatchAs::Files, "after {how}");
             let (export, _last_answer) = answered_export(&stager, 15);
             unanswered_with(&mut late, &stager, vec![export]);
             late.answer_front(Outcome::Committed {
                 writer_takes_no_rows: false,
-            });
+            })
+            .await;
             for lane in [&early, &late] {
                 assert_eq!(
                     lane.stage_as(),
@@ -2567,7 +3489,8 @@ mod tests {
         lane.answer_front(not_committed(
             StagedBatchForm::Rows,
             "its writer refused it: it declares 30 row(s) in no file".to_string(),
-        ));
+        ))
+        .await;
         assert!(lane.in_flight.is_empty(), "no batch of the slice is left");
         assert_eq!(
             lane.waiting
@@ -2610,11 +3533,13 @@ mod tests {
             exports,
             heard_none_taken: stager.rows_back_off.read().1,
             sending: tokio::spawn(std::future::pending()),
+            send_progress: Arc::new(AtomicU8::new(SEND_MAY_COMMIT)),
             _turn: turn,
         });
         lane.answer_front(Outcome::Committed {
             writer_takes_no_rows: false,
-        });
+        })
+        .await;
         for answer in [
             &mut first_answer,
             &mut second_answer,
@@ -2643,7 +3568,8 @@ mod tests {
         lane.answer_front(not_committed(
             StagedBatchForm::Rows,
             "its writer refused it: the dataset's write buffer is behind its flushes".to_string(),
-        ));
+        ))
+        .await;
         assert_eq!(lane.stage_as(), StageBatchAs::Files);
         for (commit, writer_takes_no_rows, form) in [
             (1, true, StageBatchAs::Files),
@@ -2665,11 +3591,13 @@ mod tests {
                 exports,
                 heard_none_taken: stager.rows_back_off.read().1,
                 sending: tokio::spawn(std::future::pending()),
+                send_progress: Arc::new(AtomicU8::new(SEND_MAY_COMMIT)),
                 _turn: turn,
             });
             lane.answer_front(Outcome::Committed {
                 writer_takes_no_rows,
-            });
+            })
+            .await;
             assert_eq!(
                 other.stage_as(),
                 form,
@@ -2692,10 +3620,13 @@ mod tests {
         lane.answer_front(not_committed(
             StagedBatchForm::Files,
             "its writer refused it: no".to_string(),
-        ));
+        ))
+        .await;
         assert_eq!(
             refused_answer.try_recv(),
-            Ok(Err("its writer refused it: no".to_string())),
+            Ok(Err(ExportFailure::NotStored(
+                "its writer refused it: no".to_string()
+            ))),
             "a refused batch of files fails its exports"
         );
         assert!(lane.waiting.is_empty());
@@ -2861,8 +3792,15 @@ mod tests {
                     number: 1,
                     encoded: b"declaration".to_vec(),
                     form: StagedBatchForm::Files,
+                    rows: 1,
                 },
-                SHORT_DEADLINE,
+                SendControl {
+                    deadline: SHORT_DEADLINE,
+                    closed: None,
+                    preserve_unknown: true,
+                    send_progress: None,
+                    retry_observed: None,
+                },
                 watching,
                 &AtomicBool::new(false),
             ),
@@ -2880,7 +3818,7 @@ mod tests {
         };
         assert_eq!(
             outcome,
-            Outcome::Failed(
+            Outcome::Unknown(
                 "its send was not answered by the deadline, and a commit it started may still finish"
                     .to_string()
             )
@@ -2921,5 +3859,906 @@ mod tests {
         let url = format!("http://{}", quiet.local_addr().expect("listener address"));
         let df = Arc::new(instance(&["--allow-insecure-connections"], "silent", &url).await);
         assert_gave_up_at_the_deadline(send_with_short_deadline(df).await);
+    }
+
+    #[tokio::test]
+    async fn retiring_a_send_waiting_for_its_writer_releases_the_exporter() {
+        let quiet = quiet_listener().await;
+        let url = format!("http://{}", quiet.local_addr().expect("listener address"));
+        let df =
+            Arc::new(instance(&["--allow-insecure-connections"], "silent-retirement", &url).await);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let sending_closed = closed.clone();
+        let (_committed, watching) = watch::channel(0);
+        let sending = tokio::spawn(async move {
+            send_until_definite(
+                df,
+                DatasetName::new(&TableReference::bare("ev")),
+                OtlpSignal::Logs,
+                StagedBatch {
+                    slice: "s".to_string(),
+                    number: 1,
+                    encoded: b"declaration".to_vec(),
+                    form: StagedBatchForm::Files,
+                    rows: 1,
+                },
+                SendControl {
+                    deadline: Duration::from_secs(10),
+                    closed: Some(sending_closed),
+                    preserve_unknown: true,
+                    send_progress: None,
+                    retry_observed: None,
+                },
+                watching,
+                &AtomicBool::new(false),
+            )
+            .await
+        });
+        let (_connection, _) = tokio::time::timeout(Duration::from_secs(2), quiet.accept())
+            .await
+            .expect("the send reaches its writer")
+            .expect("the writer accepts the connection");
+        closed.cancel();
+        let outcome = tokio::time::timeout(Duration::from_millis(100), sending)
+            .await
+            .expect("retirement stops waiting for the writer")
+            .expect("the sending task finishes");
+        assert!(
+            matches!(outcome, Outcome::Unknown(_)),
+            "the writer may still commit after the send stops waiting"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_an_ingest_log_stops_retries_for_a_removed_dataset() {
+        let df = Arc::new(
+            instance(
+                &["--allow-insecure-connections"],
+                util::instance_id::instance_id(),
+                "http://unused",
+            )
+            .await,
+        );
+        let dataset = DatasetName::new(&TableReference::bare("TelemetryEvents"));
+        let (_committed, watching) = watch::channel(0);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let retry_observed = Arc::new(tokio::sync::Notify::new());
+        let sending_closed = closed.clone();
+        let sending_observed = Arc::clone(&retry_observed);
+        let sending = tokio::spawn(async move {
+            send_until_definite(
+                df,
+                dataset,
+                OtlpSignal::Logs,
+                StagedBatch {
+                    slice: "s".to_string(),
+                    number: 1,
+                    encoded: b"declaration".to_vec(),
+                    form: StagedBatchForm::Files,
+                    rows: 1,
+                },
+                SendControl {
+                    deadline: Duration::from_secs(10),
+                    closed: Some(sending_closed),
+                    preserve_unknown: false,
+                    send_progress: None,
+                    retry_observed: Some(sending_observed),
+                },
+                watching,
+                &AtomicBool::new(false),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), retry_observed.notified())
+            .await
+            .expect("a removed dataset makes the send enter its retry pause");
+        closed.cancel();
+        let outcome = tokio::time::timeout(Duration::from_millis(100), sending)
+            .await
+            .expect("closing stops the retry pause")
+            .expect("the sending task finishes");
+        assert_eq!(outcome, Outcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn retiring_a_lane_refuses_a_batch_before_its_first_send() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (export, answer) = awaited_export(&stager, 1);
+        stager.queue(export);
+        let (exports, turn) = take(&stager, 0, &mut VecDeque::new()).expect("queued export");
+        let staged = data_accelerator_api::StagedBatch {
+            bytes: b"declaration".to_vec(),
+            form: StagedBatchForm::Files,
+        };
+        let finished = staged.clone();
+        lane.staging = Some(Staging {
+            generation: 0,
+            number: 1,
+            started: tokio::time::Instant::now(),
+            exports,
+            heard_none_taken: 0,
+            task: tokio::spawn(async move { Ok(finished) }),
+            turn,
+        });
+        lane.sent_staged(Ok(staged));
+        stager.stopping.cancel();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(100),
+            front_outcome(&mut lane.in_flight),
+        )
+        .await
+        .expect("a retired lane stops its retry before the 500ms pause");
+        lane.answer_front(outcome).await;
+        assert_eq!(
+            answer.await.expect("the retired stager refuses the export"),
+            Err(ExportFailure::NotStored(
+                "its stager stopped before the batch committed".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn retiring_an_ordinary_lane_preserves_an_unknown_send() {
+        let publisher = instance(
+            &["--allow-insecure-connections"],
+            "publisher",
+            "http://unused",
+        )
+        .await;
+        let listener = quiet_listener().await;
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("publisher address")
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let serving = tokio::spawn(crate::cluster::serve_publisher(
+            Arc::new(publisher),
+            listener,
+            shutdown.clone(),
+        ));
+        let df = Arc::new(instance(&["--allow-insecure-connections"], "publisher", &url).await);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match staged_ingest::send(&df, "ev", b"declaration", Some(OtlpSignal::Logs)).await {
+                    Err(staged_ingest::Error::OutcomeUnknown { .. }) => break,
+                    Err(staged_ingest::Error::NotSent { .. }) => tokio::task::yield_now().await,
+                    other => panic!("expected the publisher's unknown reply, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("publisher reaches the client");
+
+        let (_committed, watching) = watch::channel(0);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let sending_closed = closed.clone();
+        let sending_observed = Arc::clone(&observed);
+        let sending = tokio::spawn(async move {
+            send_until_definite(
+                df,
+                DatasetName::new(&TableReference::bare("ev")),
+                OtlpSignal::Logs,
+                StagedBatch {
+                    slice: "s".to_string(),
+                    number: 1,
+                    encoded: b"declaration".to_vec(),
+                    form: StagedBatchForm::Files,
+                    rows: 1,
+                },
+                SendControl {
+                    deadline: Duration::from_secs(1),
+                    closed: Some(sending_closed),
+                    preserve_unknown: true,
+                    send_progress: None,
+                    retry_observed: Some(sending_observed),
+                },
+                watching,
+                &AtomicBool::new(false),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), observed.notified())
+            .await
+            .expect("the first send has an unknown outcome");
+        closed.cancel();
+        let outcome = tokio::time::timeout(Duration::from_millis(100), sending)
+            .await
+            .expect("retirement ends the retry pause")
+            .expect("the sending task finishes");
+        assert!(matches!(outcome, Outcome::Unknown(_)), "{outcome:?}");
+        shutdown.cancel();
+        serving
+            .await
+            .expect("publisher service exits")
+            .expect("publisher serves");
+    }
+
+    #[tokio::test]
+    async fn a_committed_successor_proves_an_uncertain_retired_batch() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        let successor = lane.in_flight.get_mut(1).expect("a successor is sending");
+        successor.sending.abort();
+        successor.sending = tokio::spawn(async {
+            Outcome::Committed {
+                writer_takes_no_rows: false,
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !successor.sending.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the successor committed");
+        stager.stopping.cancel();
+        lane.answer_front(Outcome::Unknown("its writer may still commit".to_string()))
+            .await;
+        assert_eq!(first_answer.await.expect("front batch is proved"), Ok(()));
+        assert_eq!(second_answer.await.expect("later batch committed"), Ok(()));
+        assert!(lane.in_flight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pending_successor_does_not_prove_an_uncertain_retired_batch() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        stager.stopping.cancel();
+        lane.answer_front(Outcome::Unknown("the first reply was lost".to_string()))
+            .await;
+        assert_eq!(
+            first_answer.await.expect("first export receives an answer"),
+            Err(ExportFailure::OutcomeUnknown(
+                "the first reply was lost".to_string()
+            ))
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), second_answer)
+                .await
+                .expect("the pending successor is answered")
+                .expect("the pending successor has an outcome"),
+            Err(ExportFailure::OutcomeUnknown(
+                "an earlier batch of its staged slice may still commit. Cause: the first reply was lost"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_lane_refuses_a_successor_whose_send_never_started() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        let successor = lane.in_flight.back_mut().expect("the successor was staged");
+        successor.sending.abort();
+        let send_progress = Arc::new(AtomicU8::new(SEND_UNCOMMITTED));
+        successor.send_progress = Arc::clone(&send_progress);
+        successor.sending = tokio::spawn(async move {
+            if send_progress
+                .compare_exchange(
+                    SEND_UNCOMMITTED,
+                    SEND_MAY_COMMIT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                Outcome::Stopped
+            } else {
+                std::future::pending().await
+            }
+        });
+        stager.stopping.cancel();
+        lane.answer_front(Outcome::Unknown("the first reply was lost".to_string()))
+            .await;
+        assert!(matches!(
+            first_answer.await.expect("front export receives an answer"),
+            Err(ExportFailure::OutcomeUnknown(_))
+        ));
+        assert_eq!(
+            second_answer
+                .await
+                .expect("unsent export receives a refusal"),
+            Err(ExportFailure::NotStored(
+                "its stager stopped before the batch committed".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_lane_refuses_a_successor_after_a_definite_not_sent_reply() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        let successor = lane.in_flight.back_mut().expect("the successor was staged");
+        successor.sending.abort();
+        let send_progress = Arc::new(AtomicU8::new(SEND_UNCOMMITTED));
+        successor.send_progress = Arc::clone(&send_progress);
+        let sending_progress = Arc::clone(&send_progress);
+        let df = Arc::new(
+            instance(
+                &["--allow-insecure-connections"],
+                util::instance_id::instance_id(),
+                "http://unused",
+            )
+            .await,
+        );
+        let retry_observed = Arc::new(tokio::sync::Notify::new());
+        let sending_observed = Arc::clone(&retry_observed);
+        let closed = stager.stopping.clone();
+        let (_committed, watching) = watch::channel(0);
+        successor.sending = tokio::spawn(async move {
+            send_until_definite(
+                df,
+                DatasetName::new(&TableReference::bare("TelemetryEvents")),
+                OtlpSignal::Logs,
+                StagedBatch {
+                    slice: "unsent-successor".to_string(),
+                    number: 2,
+                    encoded: b"declaration".to_vec(),
+                    form: StagedBatchForm::Files,
+                    rows: 1,
+                },
+                SendControl {
+                    deadline: Duration::from_secs(10),
+                    closed: Some(closed),
+                    preserve_unknown: true,
+                    send_progress: Some(sending_progress),
+                    retry_observed: Some(sending_observed),
+                },
+                watching,
+                &AtomicBool::new(false),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), retry_observed.notified())
+            .await
+            .expect("the real send returns a definite NotSent response");
+        assert_eq!(send_progress.load(Ordering::SeqCst), SEND_UNCOMMITTED);
+        stager.stopping.cancel();
+        lane.answer_front(Outcome::Unknown("the first reply was lost".to_string()))
+            .await;
+        assert!(matches!(
+            first_answer.await.expect("front export receives an answer"),
+            Err(ExportFailure::OutcomeUnknown(_))
+        ));
+        assert_eq!(
+            second_answer
+                .await
+                .expect("unsent export receives a refusal"),
+            Err(ExportFailure::NotStored(
+                "its stager stopped before the batch committed".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fenced_unsent_successor_refuses_later_batches_of_its_slice() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        let (third, third_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        unanswered_with(&mut lane, &stager, vec![third]);
+        lane.in_flight
+            .get_mut(1)
+            .expect("the second batch is in flight")
+            .send_progress
+            .store(SEND_UNCOMMITTED, Ordering::SeqCst);
+        stager.stopping.cancel();
+        lane.answer_front(Outcome::Unknown("the first reply was lost".to_string()))
+            .await;
+        assert!(matches!(
+            first_answer.await.expect("front export receives an answer"),
+            Err(ExportFailure::OutcomeUnknown(_))
+        ));
+        assert!(matches!(
+            second_answer
+                .await
+                .expect("unsent export receives an answer"),
+            Err(ExportFailure::NotStored(_))
+        ));
+        assert_eq!(
+            third_answer.await.expect("later export receives a refusal"),
+            Err(ExportFailure::NotStored(
+                "an earlier batch of its staged slice was not committed".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_lane_reports_an_unknown_front_and_successor() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        lane.answer_front(Outcome::Unknown("the first send may commit".to_string()))
+            .await;
+        assert_eq!(
+            first_answer.await.expect("front export receives an answer"),
+            Err(ExportFailure::OutcomeUnknown(
+                "the first send may commit".to_string()
+            ))
+        );
+        assert_eq!(
+            second_answer.await.expect("successor receives an answer"),
+            Err(ExportFailure::OutcomeUnknown(
+                "an earlier batch of its staged slice may still commit. Cause: the first send may commit".to_string()
+            ))
+        );
+        assert!(lane.in_flight.is_empty());
+        assert_eq!(lane.generation, 1, "the next batch uses a new slice");
+    }
+
+    #[tokio::test]
+    async fn a_completed_successor_proves_an_uncertain_front_committed() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        let (third, third_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        unanswered_with(&mut lane, &stager, vec![third]);
+        let successor = lane.in_flight.get_mut(2).expect("a successor is sending");
+        successor.sending.abort();
+        successor.sending = tokio::spawn(async {
+            Outcome::Committed {
+                writer_takes_no_rows: false,
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !successor.sending.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the successor committed");
+        lane.answer_front(Outcome::Unknown("the first reply was lost".to_string()))
+            .await;
+        assert_eq!(
+            first_answer.await.expect("front export is answered"),
+            Ok(())
+        );
+        assert_eq!(
+            second_answer.await.expect("predecessor is answered"),
+            Ok(())
+        );
+        assert_eq!(third_answer.await.expect("successor is answered"), Ok(()));
+        assert_eq!(stager.turns.available_permits(), IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn a_completed_unknown_successor_keeps_its_own_cause_after_a_commit_proof() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        let (third, third_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        unanswered_with(&mut lane, &stager, vec![third]);
+        let committed = lane
+            .in_flight
+            .get_mut(1)
+            .expect("the second batch is sending");
+        committed.sending.abort();
+        committed.sending = tokio::spawn(async {
+            Outcome::CommittedBefore {
+                writer_takes_no_rows: false,
+                position: 2,
+            }
+        });
+        let unknown = lane
+            .in_flight
+            .get_mut(2)
+            .expect("the third batch is sending");
+        unknown.sending.abort();
+        unknown.sending =
+            tokio::spawn(async { Outcome::Unknown("third send timed out".to_string()) });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lane
+                .in_flight
+                .iter()
+                .skip(1)
+                .any(|batch| !batch.sending.is_finished())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both later outcomes are ready");
+        stager.stopping.cancel();
+        lane.answer_front(Outcome::Unknown("the first reply was lost".to_string()))
+            .await;
+        assert_eq!(first_answer.await.expect("front batch was proved"), Ok(()));
+        assert_eq!(second_answer.await.expect("second batch committed"), Ok(()));
+        assert_eq!(
+            third_answer.await.expect("third batch keeps its own cause"),
+            Err(ExportFailure::OutcomeUnknown(
+                "third send timed out".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_definite_successor_refusal_stays_definite_behind_an_unknown_front() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        let (third, third_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        unanswered_with(&mut lane, &stager, vec![third]);
+        let successor = lane.in_flight.get_mut(1).expect("a successor is sending");
+        successor.sending.abort();
+        successor.sending = tokio::spawn(async { Outcome::Failed("writer refused".to_string()) });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !successor.sending.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the refusal is ready");
+        lane.answer_front(Outcome::Unknown("the first reply was lost".to_string()))
+            .await;
+        assert_eq!(
+            first_answer.await.expect("first export receives an answer"),
+            Err(ExportFailure::OutcomeUnknown(
+                "the first reply was lost".to_string()
+            ))
+        );
+        assert_eq!(
+            second_answer
+                .await
+                .expect("refused export receives an answer"),
+            Err(ExportFailure::NotStored("writer refused".to_string()))
+        );
+        assert_eq!(
+            third_answer.await.expect("later export receives an answer"),
+            Err(ExportFailure::NotStored(
+                "an earlier batch of its staged slice was not committed".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_unsent_successor_keeps_its_failure_cause_on_retirement() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (first, first_answer) = awaited_export(&stager, 1);
+        let (second, second_answer) = awaited_export(&stager, 1);
+        let (third, third_answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![first]);
+        unanswered_with(&mut lane, &stager, vec![second]);
+        unanswered_with(&mut lane, &stager, vec![third]);
+        let successor = lane.in_flight.get_mut(1).expect("a successor is sending");
+        successor.sending.abort();
+        successor.sending =
+            tokio::spawn(async { Outcome::Failed("writer unavailable before send".to_string()) });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !successor.sending.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the definite failure is ready");
+        successor
+            .send_progress
+            .store(SEND_UNCOMMITTED, Ordering::SeqCst);
+        stager.stopping.cancel();
+        lane.answer_front(Outcome::Unknown("the first reply was lost".to_string()))
+            .await;
+        assert!(matches!(
+            first_answer.await.expect("front export receives an answer"),
+            Err(ExportFailure::OutcomeUnknown(_))
+        ));
+        assert_eq!(
+            second_answer
+                .await
+                .expect("failed export receives an answer"),
+            Err(ExportFailure::NotStored(
+                "writer unavailable before send".to_string()
+            ))
+        );
+        assert_eq!(
+            third_answer.await.expect("later export receives an answer"),
+            Err(ExportFailure::NotStored(
+                "an earlier batch of its staged slice was not committed".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_stopped_send_refuses_its_export_and_rolls_its_slice() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (export, answer) = awaited_export(&stager, 1);
+        unanswered_with(&mut lane, &stager, vec![export]);
+        lane.answer_front(Outcome::Stopped).await;
+        assert_eq!(
+            answer.await.expect("a stopped send receives a refusal"),
+            Err(ExportFailure::NotStored(
+                "its stager stopped before the batch committed".to_string()
+            ))
+        );
+        assert!(lane.in_flight.is_empty());
+        assert_eq!(lane.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn a_definitely_uncommitted_retired_batch_refuses_its_successors() {
+        for (outcome, first_cause) in [
+            (
+                Outcome::Stopped,
+                "its stager stopped before the batch committed",
+            ),
+            (
+                Outcome::Failed("writer refused".to_string()),
+                "writer refused",
+            ),
+            (
+                Outcome::StageAgainAsFiles("writer took no rows".to_string()),
+                "writer took no rows",
+            ),
+        ] {
+            let stager = empty_stager();
+            let mut lane = idle_lane(&stager).await;
+            let (first, first_answer) = awaited_export(&stager, 1);
+            let (second, second_answer) = awaited_export(&stager, 1);
+            unanswered_with(&mut lane, &stager, vec![first]);
+            unanswered_with(&mut lane, &stager, vec![second]);
+            assert_eq!(lane.in_flight.len(), 2);
+            assert_eq!(stager.turns.available_permits(), IN_FLIGHT - 2);
+            stager.stopping.cancel();
+            lane.answer_front(outcome).await;
+            assert_eq!(lane.in_flight.len(), 0);
+            assert_eq!(stager.turns.available_permits(), IN_FLIGHT);
+            assert_eq!(
+                first_answer
+                    .await
+                    .expect("first exporter receives a refusal"),
+                Err(ExportFailure::NotStored(first_cause.to_string()))
+            );
+            assert_eq!(
+                second_answer.await.expect("successor receives a refusal"),
+                Err(ExportFailure::NotStored(
+                    "an earlier batch of its staged slice was not committed".to_string()
+                ))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_dataset_releases_exports_waiting_for_an_ordinary_lane() {
+        let stager = empty_stager();
+        let lane = idle_lane(&stager).await;
+        let (export, answer) = awaited_export(&stager, 1);
+        stager.queue(export);
+        stager.stopping.cancel();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_lane(
+                Arc::clone(&lane.df),
+                lane.dataset,
+                OtlpSignal::Logs,
+                0,
+                Arc::clone(&stager),
+            ),
+        )
+        .await
+        .expect("the retired lane exits without taking queued exports");
+        assert_eq!(stager.observe().queue_exports, 0);
+        assert!(
+            !stager.took_batch.load(Ordering::Relaxed),
+            "queued exports must not be staged after removal"
+        );
+        assert_eq!(
+            answer
+                .await
+                .expect("the retired stager refuses the queued export"),
+            Err(ExportFailure::NotStored(
+                "its stager stopped before the export was sent".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn retirement_refuses_staging_and_waiting_exports_that_were_not_sent() {
+        let stager = empty_stager();
+        let mut lane = idle_lane(&stager).await;
+        let (staging_export, staging_answer) = awaited_export(&stager, 1);
+        stager.queue(staging_export);
+        let (exports, turn) =
+            take(&stager, 0, &mut VecDeque::new()).expect("staging takes an export");
+        lane.staging = Some(Staging {
+            generation: 0,
+            number: 1,
+            started: tokio::time::Instant::now(),
+            exports,
+            heard_none_taken: 0,
+            task: tokio::spawn(std::future::pending()),
+            turn,
+        });
+        let (owned_export, owned_answer) = awaited_export(&stager, 1);
+        lane.waiting.push_back(owned_export);
+        let (queued_export, queued_answer) = awaited_export(&stager, 1);
+        stager.queue(queued_export);
+        stager.stopping.cancel();
+        lane.retire_unsent();
+        let refusal = Err(ExportFailure::NotStored(
+            "its stager stopped before the export was sent".to_string(),
+        ));
+        for answer in [staging_answer, owned_answer, queued_answer] {
+            assert_eq!(
+                answer.await.expect("an unsent export gets a refusal"),
+                refusal
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queueing_across_retirement_refuses_an_unsent_export() {
+        let stager = empty_stager();
+        let (export, answer) = awaited_export(&stager, 1);
+        stager.stopping.cancel();
+        stager.queue(export);
+        assert_eq!(
+            answer.await.expect("the stager refuses the export"),
+            Err(ExportFailure::NotStored(
+                "its stager stopped before the export was sent".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_dataset_retires_its_stagers_before_a_repair_can_reopen() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let df = Arc::new(instance(&["--allow-insecure-connections"], &id, "http://unused").await);
+        let table = TableReference::bare("TelemetryEvents");
+        let other = TableReference::bare("OtherEvents");
+        let logs = stager(&df, &table, OtlpSignal::Logs);
+        let traces = stager(&df, &table, OtlpSignal::Traces);
+        let unrelated = stager(&df, &other, OtlpSignal::Logs);
+
+        close_ingest_log(&df, &table).await;
+        assert!(logs.stopping.is_cancelled(), "logs repair is fenced");
+        assert!(traces.stopping.is_cancelled(), "traces repair is fenced");
+        assert!(
+            !unrelated.stopping.is_cancelled(),
+            "another dataset keeps its lanes"
+        );
+
+        let new_logs = stager(&df, &table, OtlpSignal::Logs);
+        let new_traces = stager(&df, &table, OtlpSignal::Traces);
+        assert!(!Arc::ptr_eq(&logs, &new_logs), "logs get a new generation");
+        assert!(
+            !Arc::ptr_eq(&traces, &new_traces),
+            "traces get a new generation"
+        );
+        assert!(
+            Arc::ptr_eq(&unrelated, &stager(&df, &other, OtlpSignal::Logs)),
+            "the unrelated dataset keeps its generation"
+        );
+        new_logs.stopping.cancel();
+        new_traces.stopping.cancel();
+        unrelated.stopping.cancel();
+    }
+
+    #[tokio::test]
+    async fn replacement_stager_shares_admission_limits_with_retiring_sends() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let df = Arc::new(instance(&["--allow-insecure-connections"], &id, "http://unused").await);
+        let table = TableReference::bare("TelemetryEvents");
+        let old = stager(&df, &table, OtlpSignal::Logs);
+        let held_places = Arc::clone(&old.places)
+            .try_acquire_many_owned(u32::try_from(KEPT_EXPORTS).expect("bounded places"))
+            .expect("all old admission places are free");
+        let held_turn = Turn {
+            permit: Some(
+                Arc::clone(&old.turns)
+                    .try_acquire_many_owned(u32::try_from(IN_FLIGHT).expect("bounded turns"))
+                    .expect("all old batch turns are free"),
+            ),
+            stager: Arc::clone(&old),
+        };
+
+        close_ingest_log(&df, &table).await;
+        let replacement = stager(&df, &table, OtlpSignal::Logs);
+        assert_eq!(
+            replacement.places.available_permits(),
+            0,
+            "old exports keep the shared admission budget"
+        );
+        assert_eq!(
+            replacement.turns.available_permits(),
+            0,
+            "old sends keep the shared in-flight budget"
+        );
+
+        let woken = replacement.changed.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        drop(held_turn);
+        tokio::time::timeout(Duration::from_secs(1), woken)
+            .await
+            .expect("a retiring send wakes the replacement's lanes");
+        drop(held_places);
+        assert_eq!(replacement.places.available_permits(), KEPT_EXPORTS);
+        assert_eq!(replacement.turns.available_permits(), IN_FLIGHT);
+        replacement.stopping.cancel();
+    }
+
+    #[tokio::test]
+    async fn retired_generation_releases_admission_waiters_without_closing_shared_places() {
+        let table = TableReference::bare("TelemetryEvents");
+        let old = Arc::new(Stager::new(&table));
+        let held = Arc::clone(&old.places)
+            .try_acquire_many_owned(u32::try_from(KEPT_EXPORTS).expect("bounded places"))
+            .expect("all places are free");
+        let replacement = Stager::replacing(&table, &old);
+        let mut old_waiter = tokio::spawn({
+            let old = Arc::clone(&old);
+            async move { old.admit().await }
+        });
+        let mut new_waiter = tokio::spawn(async move { replacement.admit().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut old_waiter)
+                .await
+                .is_err(),
+            "old generation initially waits for a place"
+        );
+        old.stopping.cancel();
+        let old_admission = tokio::time::timeout(Duration::from_secs(1), old_waiter)
+            .await
+            .expect("retirement releases its waiter")
+            .expect("admission task finishes");
+        assert!(old_admission.is_none(), "retired request took a place");
+        assert_eq!(old.places.available_permits(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut new_waiter)
+                .await
+                .is_err(),
+            "replacement waits while the old batch holds all places"
+        );
+        drop(held);
+        let new_admission = tokio::time::timeout(Duration::from_secs(1), new_waiter)
+            .await
+            .expect("a place becomes available")
+            .expect("replacement admission finishes")
+            .expect("replacement takes a place");
+        assert_eq!(new_admission.num_permits(), 1);
+    }
+
+    #[test]
+    fn retired_generation_stays_in_the_active_lanes_gauge_until_its_send_finishes() {
+        let table = TableReference::bare("TelemetryEvents");
+        let old = Arc::new(Stager::new(&table));
+        old.busy[0].store(true, Ordering::Relaxed);
+        let replacement = Stager::replacing(&table, &old);
+        assert_eq!(replacement.observe().lanes_active, 1);
+        old.busy[0].store(false, Ordering::Relaxed);
+        assert_eq!(replacement.observe().lanes_active, 0);
     }
 }

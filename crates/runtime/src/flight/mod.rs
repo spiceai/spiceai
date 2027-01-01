@@ -1097,7 +1097,8 @@ pub(crate) fn handle_datafusion_error(e: &DataFusionError) -> Status {
                             "Acceleration not ready; loading initial data for {dataset_name}"
                         ))
                     }
-                    SpiceExternalError::PartitionsUnavailable { message } => {
+                    SpiceExternalError::PartitionsUnavailable { message }
+                    | SpiceExternalError::IngestLogUnreadable { message } => {
                         Status::unavailable(message)
                     }
                     SpiceExternalError::SchemaChangedDuringPlanning { .. } => {

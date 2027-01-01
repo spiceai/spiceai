@@ -274,6 +274,12 @@ impl<
     H: Hasher + Send + Sync + 'static,
 > TabledCacheProvider<V> for SimpleCache<V, T, H>
 {
+    fn set_external_writer(&self, _table: &TableReference, _external: bool) {
+        // Plans re-read their providers at execution. Discard plans held at
+        // this transition; this provider never serves cached results.
+        self.cache.invalidate_all();
+    }
+
     async fn invalidate_for_table(&self, table_ref: TableReference) -> Result<()> {
         let table_name = crate::invalidated_table_name(&table_ref);
         // The matching entries are removed, and their values dropped by the eviction listener,

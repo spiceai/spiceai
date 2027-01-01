@@ -34,7 +34,7 @@ use vortex::array::validity::Validity;
 use vortex::array::{IntoArray, VortexSessionExecute};
 use vortex::buffer::Buffer;
 use vortex::dtype::{DType, Nullability, PType};
-use vortex::expr::{list_contains, lit, not, root};
+use vortex::expr::{ArrayExprExt, list_contains, lit, not, root};
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 

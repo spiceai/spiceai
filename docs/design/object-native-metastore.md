@@ -49,6 +49,12 @@ runs unchanged on a local directory.
   bucket. It is for development, testing and getting started: its state
   survives a process crash or kill, with no promise for an OS crash, a power
   loss or the loss of the disk.
+- **Local OpenTelemetry ingest.** A local writer can acknowledge append-only
+  telemetry once its local ingest log has synced and the rows are readable.
+  It commits those rows and their source position together. On restart it
+  replays the suffix beyond that position before reporting ready. The
+  [ingest log protocol](object-native-metastore-technical.md#local-ingest-log)
+  describes recovery and the feature check for older readers.
 - **The data moves too.** Today a file-mode dataset keeps its Vortex and
   deletion files on the instance's disk, or in S3 Express where configured.
   Here every file a commit references is in the destination before the
@@ -242,8 +248,8 @@ is a syntactic lint in CI: it fails when a cited run does not exist, or when a
 paragraph claims model checking in one of the few phrases it recognizes and
 cites no run. It cannot tell that an uncited sentence rests on the
 model, so review still has to. The
-merge queue runs the quick set of runs when the model changes, and the trunk
-tests run them all. A change to the protocol updates this design and the model
+trunk tests run every run twice a day; the merge queue runs none, so dispatch
+`cayenne_object_native.yml` on a branch that changes the model. A change to the protocol updates this design and the model
 together.
 
 ## Scopes
@@ -327,6 +333,11 @@ promotion run on any node.
 operational limit, and it needs much less than many writers do. Maintenance records only rewrite files and draw no
 new sequence numbers (decision L4), so with one ingest writer they need no
 key footprints and no answer to decision C6 (model: `remote-maintenance*`).
+
+**Built:** the writer hands merges of protected snapshots to other instances and
+commits what they return in its next commit, so those merges leave its CPU and
+I/O without racing its commits.
+*Details:* [Merges the writer hands out](object-native-metastore-technical.md#merges-the-writer-hands-out).
 
 **Delivers:**
 
@@ -435,6 +446,15 @@ directory each write is flushed before it returns. Committing every CDC burst
 would cost a dataset about 20 head writes per second; a 2 s cadence costs 0.5,
 and 60 s one a minute. The single writer keeps today's local visibility:
 buffered writes are queryable on the writing node once applied.
+
+Local file-backed OpenTelemetry exports have a separate durability
+boundary. The dataset syncs each export to its ingest log before
+acknowledgement and keeps it until the table publishes its files and
+checkpoint together. An export larger than a log record instead waits
+for a single staged commit. A reader on the same directory combines that checkpoint with the
+remaining records, including while the writer is down. This requires no
+external checkpoint service and provides no protection against loss of
+the directory. See the [ingest protocol](object-native-metastore-technical.md#local-ingest-log).
 
 - *Option: publish at commit.* No read sees an uncommitted value, at the cost
   of up to one commit interval plus the CAS of freshness on the ingesting node

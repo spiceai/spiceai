@@ -75,7 +75,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::{ObjectMeta, ObjectStore};
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::dtype::Nullability;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_session::VortexSession;
@@ -904,12 +904,12 @@ impl PartitionStream for ReadBack {
                             return Ok(None);
                         }
                         let mut ctx = session.create_execution_ctx();
-                        let array = session
-                            .arrow()
-                            .execute_arrow(chunk, Some(&this.stored), &mut ctx)
-                            .map_err(|e| {
-                                datafusion_common::DataFusionError::External(Box::new(e))
-                            })?;
+                        let array =
+                            chunk
+                                .execute_arrow(Some(&this.stored), &mut ctx)
+                                .map_err(|e| {
+                                    datafusion_common::DataFusionError::External(Box::new(e))
+                                })?;
                         let stored = RecordBatch::from(array.as_struct_opt().ok_or_else(|| {
                             datafusion_common::DataFusionError::Internal(format!(
                                 "{}: read back did not return a struct",
@@ -1505,7 +1505,7 @@ async fn sample_cut_points(
                 continue;
             }
             let mut ctx = session.create_execution_ctx();
-            sampled.push(session.arrow().execute_arrow(chunk, None, &mut ctx).ok()?);
+            sampled.push(chunk.execute_arrow(None, &mut ctx).ok()?);
         }
     }
     let refs: Vec<&dyn arrow::array::Array> = sampled.iter().map(AsRef::as_ref).collect();

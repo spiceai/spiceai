@@ -53,7 +53,7 @@ use spicepod::metric::Metrics;
 use tokio::runtime::Handle;
 use tokio::select;
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -990,8 +990,9 @@ pub struct Refresher {
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector` and `CachingAccelerationScanExec`.
     accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
-    /// Shared with the drain so it waits only for this generation's refresh saves.
-    pub(super) refresh_write: Arc<Mutex<()>>,
+    /// Saves and the drain are exclusive. Sibling copies can take their
+    /// initial snapshots concurrently, ordered against this generation's saves.
+    pub(super) refresh_write: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// The bootstrap status from dataset initialization.
     bootstrap_status: BootstrapStatus,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -1615,6 +1616,7 @@ impl Refresher {
         let checkpoint_schema =
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
+        let full_refresh = matches!(acceleration_refresh_mode, AccelerationRefreshMode::Full(_));
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
             (AccelerationRefreshMode::Disabled, _) => {
                 // No refresh will checkpoint this acceleration, so its schema is recorded
@@ -1745,8 +1747,21 @@ impl Refresher {
                 .with_in_flight_revalidations(Arc::clone(in_flight_revalidations));
         }
 
-        let mut refresh_task_runner =
-            refresh_task_runner.build_with_refresh_write(Arc::clone(&self.refresh_write));
+        // The completion loop owns the handoff. Cancelling the loop must
+        // release the parent even if the child provider is still referenced.
+        let initial_copy = self
+            .synchronize_with
+            .as_ref()
+            .filter(|_| full_refresh)
+            .map(|copy| {
+                Arc::new(super::refresh_task::InitialCopy::new(
+                    &copy.refresher().refresh_write,
+                ))
+            });
+        let mut refresh_task_runner = refresh_task_runner.build_with_refresh_write(
+            Arc::clone(&self.refresh_write),
+            initial_copy.as_ref().map(Arc::downgrade),
+        );
 
         let (start_refresh, mut on_refresh_complete) = refresh_task_runner.start()?;
         // Handle for the refresh-completion handler below: cache invalidation
@@ -1918,6 +1933,9 @@ impl Refresher {
                         tracing::debug!("Starting scheduled refresh");
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, None)).await {
+                            if refresh_status.is_shutdown() {
+                                return;
+                            }
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
@@ -1952,13 +1970,17 @@ impl Refresher {
                         // already running cannot claim.
                         let request_id = issue_refresh_request(refresh_completion.as_ref());
                         if let Err(err) = start_refresh.send((request_id, overrides_opt)).await {
+                            if refresh_status.is_shutdown() {
+                                return;
+                            }
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
                     Some((request_id, res)) = on_refresh_complete.recv() => {
                         tracing::debug!("Received refresh task completion callback for request {request_id}: {res:?}");
 
-                        let refresh_succeeded = res.is_ok();
+                        let interrupted = matches!(res, Ok(RefreshOutcome::Interrupted));
+                        let refresh_succeeded = res.is_ok() && !interrupted;
                         // A copy can fail after the parent and other copies committed.
                         // Invalidate their derived caches even on that failure.
                         // An `UpToDate` refresh wrote nothing, so cached results stay valid.
@@ -2002,7 +2024,9 @@ impl Refresher {
                                     .await;
                                 }
                             },
-                            retry_is_scheduled(
+                            // Waiters see an interrupted refresh as they see one that
+                            // shutdown aborts: unanswered until the table is dropped.
+                            interrupted || retry_is_scheduled(
                                 refresh_check_interval,
                                 synchronize_with.is_none(),
                             ),
@@ -2045,6 +2069,8 @@ impl Refresher {
                                 .refresher()
                                 .add_synchronized_table(synchronize_with.clone())
                                 .await;
+                            // A later parent save will now select this copy.
+                            drop(initial_copy);
                             return;
                         }
 
@@ -2156,7 +2182,7 @@ impl Refresher {
         let refresh_completion = self.refresh_completion.clone();
         let refresh_write = Arc::clone(&self.refresh_write);
         let changes_task = async move {
-            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write);
+            let refresh_task = refresh_task_builder.build_with_refresh_write(refresh_write, None);
             if let Err(err) = refresh_task
                 .start_changes_stream(
                     refresh,
@@ -2234,7 +2260,8 @@ pub(crate) fn get_timestamp(time: SystemTime) -> i128 {
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
     matches!(
         result,
-        Ok(RefreshOutcome::Refreshed) | Err(super::Error::RefreshFailedAfterCommit { .. })
+        Ok(RefreshOutcome::Refreshed | RefreshOutcome::Interrupted)
+            | Err(super::Error::RefreshFailedAfterCommit { .. })
     )
 }
 
@@ -2249,8 +2276,9 @@ fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) ->
 /// `RefreshTask::signal_dataset_ready`.
 ///
 /// A failed refresh does not publish the ready flag and does not record a
-/// successful completion. If `retry_scheduled` is true
-/// (`refresh_check_interval` will fire again), no outcome is recorded so
+/// successful completion. If `leave_unanswered` is true
+/// (`refresh_check_interval` will fire again, or shutdown interrupted the
+/// refresh), no outcome is recorded so
 /// warmup does not claim the once-only replay on a transient error. A
 /// one-shot failure records a terminal-failure outcome so warmup and the
 /// ready-hold do not wait forever, without answering success waiters (hot
@@ -2260,13 +2288,13 @@ async fn after_refresh_task_completed(
     initial_load_completed: &AtomicBool,
     invalidate: impl std::future::Future<Output = ()>,
     record_done: impl std::future::Future<Output = ()>,
-    retry_scheduled: bool,
+    leave_unanswered: bool,
 ) {
     invalidate.await;
     if refresh_succeeded {
         initial_load_completed.store(true, Ordering::Relaxed);
         record_done.await;
-    } else if !retry_scheduled {
+    } else if !leave_unanswered {
         record_done.await;
     }
 }
@@ -2703,6 +2731,7 @@ mod tests {
         exists_value: bool,
         last_checkpoint_time: Option<SystemTime>,
         stored_refresh_sql: Option<String>,
+        checkpoints: std::sync::atomic::AtomicUsize,
     }
 
     impl MockCheckpointer {
@@ -2714,6 +2743,7 @@ mod tests {
                 exists_value,
                 last_checkpoint_time,
                 stored_refresh_sql: None,
+                checkpoints: 0.into(),
             })
         }
 
@@ -2726,6 +2756,7 @@ mod tests {
                 exists_value,
                 last_checkpoint_time,
                 stored_refresh_sql,
+                checkpoints: 0.into(),
             })
         }
     }
@@ -2741,7 +2772,7 @@ mod tests {
             _schema: &SchemaRef,
             _refresh_sql: Option<&str>,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            // Not needed for this test
+            self.checkpoints.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -2999,6 +3030,9 @@ mod tests {
         assert!(refresh_result_changed_accelerator(&Ok(
             RefreshOutcome::Refreshed
         )));
+        assert!(refresh_result_changed_accelerator(&Ok(
+            RefreshOutcome::Interrupted
+        )));
         assert!(!refresh_result_changed_accelerator(&Ok(
             RefreshOutcome::UpToDate
         )));
@@ -3125,6 +3159,52 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn refresh_scheduler_stops_after_the_runner_drains_at_shutdown() {
+        for (manual, shutdown) in [(false, false), (true, false), (false, true), (true, true)] {
+            let status = status::RuntimeStatus::new();
+            let mut refresh = Refresh::new(RefreshMode::Full);
+            if !manual {
+                refresh = refresh.check_interval(Duration::from_secs(1));
+            }
+            let (mut refresher, completion, trigger, scheduler) =
+                started_refresher(Arc::clone(&status), refresh).await;
+            assert_eq!(
+                timeout(Duration::from_secs(5), completion.any().wait())
+                    .await
+                    .expect("initial load completes"),
+                crate::accelerated::refresh_completion::RefreshCompletionOutcome::Answered
+            );
+
+            if shutdown {
+                status.mark_shutdown();
+            }
+            let mut tasks = Arc::get_mut(&mut refresher)
+                .expect("unique refresher")
+                .take_background_tasks();
+            let runner = tasks.pop().expect("refresh runner");
+            runner.abort();
+            assert!(runner.await.expect_err("runner was aborted").is_cancelled());
+
+            if manual {
+                trigger.send(None).await.expect("trigger reaches scheduler");
+            }
+            let mut scheduler = scheduler.expect("scheduler");
+            let result = timeout(Duration::from_secs(2), &mut scheduler).await;
+            if shutdown {
+                result
+                    .expect("the scheduler stops when the runner has drained")
+                    .expect("the scheduler exits normally");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "a live scheduler must keep accepting triggers"
+                );
+                scheduler.abort();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn interval_refreshes_continue_while_a_trigger_waits_out_its_jitter() {
         let (_refresher, completion, trigger, handle) = started_refresher(
@@ -3244,7 +3324,7 @@ mod tests {
         async fn scan(
             &self,
             state: &dyn Session,
-            projection: Option<&Vec<usize>>,
+            projection: Option<&[usize]>,
             filters: &[datafusion_expr::Expr],
             limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -3256,6 +3336,244 @@ mod tests {
                 }
             }
             self.inner.scan(state, projection, filters, limit).await
+        }
+    }
+
+    /// Where the first load of a [`FailingSource`] fails.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LoadFails {
+        Never,
+        /// The source cannot be read.
+        Acquiring,
+        /// The source fails after its first rows, as they are written.
+        Writing,
+    }
+
+    #[derive(Debug)]
+    struct FailingSource {
+        schema: SchemaRef,
+        fails: LoadFails,
+    }
+
+    impl datafusion::physical_plan::streaming::PartitionStream for FailingSource {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(
+            &self,
+            _ctx: Arc<datafusion::execution::TaskContext>,
+        ) -> datafusion::execution::SendableRecordBatchStream {
+            let rows = RecordBatch::try_new(
+                Arc::clone(&self.schema),
+                vec![Arc::new(StringArray::from(vec!["1970-01-01"]))],
+            )
+            .expect("source batch builds");
+            let mut items = vec![Ok(rows)];
+            if self.fails == LoadFails::Writing {
+                items.push(Err(datafusion::error::DataFusionError::Execution(
+                    "the source went away".to_string(),
+                )));
+            }
+            Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    futures::stream::iter(items),
+                ),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl TableProvider for FailingSource {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&[usize]>,
+            filters: &[datafusion_expr::Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            if self.fails == LoadFails::Acquiring {
+                return Err(datafusion::error::DataFusionError::Execution(
+                    "the source refused the read".to_string(),
+                ));
+            }
+            datafusion::catalog::streaming::StreamingTable::try_new(
+                Arc::clone(&self.schema),
+                vec![Arc::new(Self {
+                    schema: Arc::clone(&self.schema),
+                    fails: self.fails,
+                })],
+            )?
+            .scan(state, projection, filters, limit)
+            .await
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Waiters {
+        Unanswered,
+        Answered,
+        ToldItFailed,
+    }
+
+    /// What a first load left behind.
+    #[derive(Debug, PartialEq, Eq)]
+    struct FirstLoad {
+        initial_load_completed: bool,
+        checkpoints: usize,
+        waiters: Waiters,
+        dataset_error: bool,
+        stored_rows: usize,
+    }
+
+    /// Runs a first load that the runtime's shutdown overtakes, if `shutdown`.
+    async fn first_load(fails: LoadFails, shutdown: bool) -> FirstLoad {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "time_in_string",
+            DataType::Utf8,
+            false,
+        )]));
+        let open = watch::Sender::new(false);
+        let entered = watch::Sender::new(0);
+        let mut entered_rx = entered.subscribe();
+        let source = GatedSource {
+            inner: Arc::new(FailingSource {
+                schema: Arc::clone(&schema),
+                fails,
+            }),
+            open: open.clone(),
+            entered,
+        };
+        let accelerator =
+            Arc::new(MemTable::try_new(schema, vec![vec![]]).expect("accelerator table builds"))
+                as Arc<dyn TableProvider>;
+        let checkpointer = Arc::new(MockCheckpointer {
+            exists_value: false,
+            last_checkpoint_time: None,
+            stored_refresh_sql: None,
+            checkpoints: 0.into(),
+        });
+        let status = status::RuntimeStatus::new();
+        let dataset = TableReference::bare("first_load");
+        let completion = RefreshCompletion::new();
+        let mut refresher = Refresher::new(
+            Arc::clone(&status),
+            dataset.clone(),
+            Arc::new(FederatedTable::new_unchecked(Arc::new(source))),
+            None,
+            Arc::new(RwLock::new(
+                Refresh::new(RefreshMode::Full).with_retry(false, None),
+            )),
+            Arc::clone(&accelerator),
+            None,
+            None,
+            Handle::current(),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+        );
+        refresher.with_refresh_completion(completion.clone());
+        refresher.checkpointer(Some(Arc::clone(&checkpointer) as _));
+        let (_trigger, receiver) = mpsc::channel::<Option<RefreshOverrides>>(1);
+        let _refresh = refresher
+            .start(AccelerationRefreshMode::Full(receiver))
+            .await
+            .expect("refresh task starts");
+        timeout(
+            Duration::from_secs(30),
+            entered_rx.wait_for(|scans| *scans > 0),
+        )
+        .await
+        .expect("the first load reads the source")
+        .expect("the source outlives the scan");
+        if shutdown {
+            status.mark_shutdown();
+        }
+        open.send_replace(true);
+        // The clock is paused, so this returns once the load has settled.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        let stored_rows = SessionContext::new()
+            .read_table(accelerator)
+            .expect("the acceleration reads")
+            .count()
+            .await
+            .expect("the acceleration counts");
+        FirstLoad {
+            initial_load_completed: refresher.initial_load_completed(),
+            checkpoints: checkpointer.checkpoints.load(Ordering::SeqCst),
+            waiters: match (completion.has_recorded(), completion.has_terminal_failure()) {
+                (false, false) => Waiters::Unanswered,
+                (true, false) => Waiters::Answered,
+                (false, true) => Waiters::ToldItFailed,
+                (true, true) => panic!("a load both completed and failed"),
+            },
+            dataset_error: status
+                .get_dataset_status(&dataset)
+                .is_some_and(|status| status.is_error()),
+            stored_rows,
+        }
+    }
+
+    /// A first load that fails while the runtime shuts down did not complete. If it
+    /// were checkpointed, the next start would serve the empty table as loaded.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_load_that_fails_during_shutdown_is_not_complete() {
+        for fails in [LoadFails::Acquiring, LoadFails::Writing] {
+            assert_eq!(
+                first_load(fails, true).await,
+                FirstLoad {
+                    initial_load_completed: false,
+                    checkpoints: 0,
+                    waiters: Waiters::Unanswered,
+                    // A failed write sets the status whether or not the runtime is
+                    // shutting down.
+                    dataset_error: fails == LoadFails::Writing,
+                    stored_rows: 0,
+                },
+                "{fails:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_load_that_fails_while_running_is_reported() {
+        for fails in [LoadFails::Acquiring, LoadFails::Writing] {
+            assert_eq!(
+                first_load(fails, false).await,
+                FirstLoad {
+                    initial_load_completed: false,
+                    checkpoints: 0,
+                    waiters: Waiters::ToldItFailed,
+                    dataset_error: true,
+                    stored_rows: 0,
+                },
+                "{fails:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_load_that_lands_during_shutdown_is_complete() {
+        for shutdown in [true, false] {
+            assert_eq!(
+                first_load(LoadFails::Never, shutdown).await,
+                FirstLoad {
+                    initial_load_completed: true,
+                    checkpoints: 1,
+                    waiters: Waiters::Answered,
+                    dataset_error: false,
+                    stored_rows: 1,
+                },
+                "shutdown: {shutdown}"
+            );
         }
     }
 

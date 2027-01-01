@@ -87,7 +87,7 @@ fn bench_in_list_pruning(c: &mut Criterion) {
         // A scan filter converts as a predicate, which is the form that keeps the
         // bare `list_contains` and its falsifier.
         let vortex_expr = convertor
-            .convert_predicate(df_expr.as_ref())
+            .convert_predicate(df_expr.as_ref(), &schema)
             .expect("convert");
         let bound = vortex_expr.bind(&scope).expect("bind");
         bound
@@ -118,7 +118,7 @@ fn bench_in_list_pruning(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("convert", list_len), &list_len, |b, _| {
             b.iter(|| {
                 convertor
-                    .convert_predicate(df_expr.as_ref())
+                    .convert_predicate(df_expr.as_ref(), &schema)
                     .expect("convert")
             });
         });

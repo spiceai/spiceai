@@ -22,6 +22,7 @@ limitations under the License.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use snafu::ResultExt;
 use tokio_postgres::NoTls;
@@ -294,6 +295,7 @@ pub async fn setup_shared_member(
                 // neither ahead of the source nor behind what the slot can
                 // stream, and is resumed on.
                 let current_wal_lsn = current_wal_lsn(&client).await?;
+                make_streamable(&client).await;
                 let slot = ensure_slot(&client, params, &history).await?;
                 let slot_restart_lsn = read_slot_restart_lsn(&client, &params.slot_name).await?;
                 let previous_slot_name = previous_slot;
@@ -942,7 +944,61 @@ async fn advance_slot_for_rebootstrap(
     }
 }
 
-/// The server's current WAL insert position.
+/// The source's current WAL position, with the time just before it was read:
+/// every change durably committed at the source before then is at or below it.
+/// `None` if the source takes longer than `timeout` to answer.
+///
+/// Unless it is at or below `streamed`, the server is asked to make it streamable
+/// (see [`make_streamable`]). That is not waited for, as the wait would count as
+/// lag.
+pub async fn read_source_head(
+    params: &ReplicationParams,
+    streamed: u64,
+    timeout: Duration,
+) -> Result<Option<(u64, Instant)>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let Ok(connected) = tokio::time::timeout_at(deadline, connect_setup(params)).await else {
+        return Ok(None);
+    };
+    let (client, conn_task) = connected?;
+    let read_at = Instant::now();
+    if let Ok(lsn) = tokio::time::timeout_at(deadline, current_wal_lsn(&client)).await {
+        let lsn = lsn?;
+        if lsn > streamed {
+            tokio::spawn(async move {
+                if tokio::time::timeout(timeout, make_streamable(&client))
+                    .await
+                    .is_err()
+                {
+                    conn_task.abort();
+                }
+            });
+        }
+        return Ok(Some((lsn, read_at)));
+    }
+    // Dropping the client does not close a connection with a query that is
+    // still unanswered.
+    conn_task.abort();
+    Ok(None)
+}
+
+/// Have the server soon stream past any WAL position read before this call.
+///
+/// `PostgreSQL` writes and flushes WAL up to a page boundary, which can be
+/// inside a record. `pg_current_wal_lsn()` is then past the last record a
+/// replication connection can be sent, and stays so until the rest of the record
+/// is flushed: up to 15 s later on a server where nothing commits. The commit of
+/// a transaction that has an id but no changes is a record past that position,
+/// and has the WAL writer flush up to it without this session waiting for it.
+async fn make_streamable(client: &tokio_postgres::Client) {
+    if let Err(error) = client.query_one("SELECT txid_current()", &[]).await {
+        tracing::debug!(
+            "Could not commit an empty transaction at the PostgreSQL source, so datasets that are loading may become ready later: {error}"
+        );
+    }
+}
+
+/// The server's current WAL write position.
 async fn current_wal_lsn(client: &tokio_postgres::Client) -> Result<u64> {
     let row = client
         .query_one("SELECT pg_current_wal_lsn()::text", &[])

@@ -20,7 +20,7 @@ use chrono::DateTime;
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::TimeUnit;
 use datafusion::common::Result;
-use datafusion::logical_expr::{Expr, SortExpr};
+use datafusion::logical_expr::{Expr, Operator, SortExpr};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, WindowFrameBound};
 use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::{
@@ -34,10 +34,10 @@ use super::duckdb::ordered_aggregate_to_sql;
 /// [`ordered_aggregate_to_sql`] renders.
 ///
 /// `DuckDBDialect` takes scalar renderings but has no seam for an aggregate one, so
-/// this wraps it, forwarding every other [`Dialect`] method to the inner dialect.
-/// **Every** method is forwarded explicitly: inheriting a trait default here would
-/// silently unparse `DuckDB` SQL as if it were the generic dialect, changing quoting,
-/// casts and interval rendering with no error anywhere.
+/// this wraps it, forwarding every other [`Dialect`] method to the inner dialect except
+/// `binary_operator_to_sql`. **Every** method is written out: inheriting a trait default
+/// here would silently unparse `DuckDB` SQL as if it were the generic dialect, changing
+/// quoting, casts and interval rendering with no error anywhere.
 pub(crate) struct SpiceDuckDBDialect {
     inner: DuckDBDialect,
 }
@@ -48,7 +48,7 @@ impl SpiceDuckDBDialect {
     }
 }
 
-/// Every `Dialect` method is forwarded explicitly, and the lint keeps it that way.
+/// Every `Dialect` method is written out, and the lint keeps it that way.
 ///
 /// An unlisted method falls back to the *trait default*, which is the generic
 /// rendering rather than `DuckDB`'s — so a method added upstream would silently
@@ -205,6 +205,26 @@ impl Dialect for SpiceDuckDBDialect {
 
     fn string_concat_to_sql(&self, lhs: ast::Expr, rhs: ast::Expr) -> Option<ast::Expr> {
         self.inner.string_concat_to_sql(lhs, rhs)
+    }
+
+    fn is_datafusion(&self) -> bool {
+        self.inner.is_datafusion()
+    }
+
+    fn array_function_is_equivalent(&self, func_name: &str, args: &[Expr]) -> bool {
+        self.inner.array_function_is_equivalent(func_name, args)
+    }
+
+    fn supports_any_over_nested_arrays(&self) -> bool {
+        self.inner.supports_any_over_nested_arrays()
+    }
+
+    /// `DuckDB` is sent `^` and the regex operators as they are written.
+    fn binary_operator_to_sql(
+        &self,
+        _op: Operator,
+    ) -> Option<fn(ast::Expr, ast::Expr) -> ast::Expr> {
+        None
     }
 
     fn requires_explicit_comparison_coercion(&self) -> bool {

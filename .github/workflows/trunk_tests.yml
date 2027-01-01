@@ -22,17 +22,22 @@ name: Trunk tests
 # - the DuckDB scripts again on each older DuckDB release;
 # - test/spicescript/live, against real providers.
 #
+# It also runs test suites that are not required to merge, which neither pull requests nor
+# the merge queue run: the WAL suite (object_store_wal.yml), the chDB lane
+# (correctness_chdb.yml), Elasticsearch (integration_elasticsearch.yml) and the Helm chart
+# (helm-lint.yml).
+#
 # It also checks `spiced` with only its default features (`default-features`),
 # the configuration `make install` builds and no merge-queue job compiles.
 #
-# It tests the binaries the merge queue already built for that commit (E2E Test
+# It tests the binaries the push already built for that commit (E2E Test
 # CI's build_linux_x86_64 and build_linux_x86_64_cli), and builds them only when
 # no run still holds them.
 # It retests HEAD even when an earlier run already tested it: a repeat that
 # fails points at a flake or the environment rather than a commit.
 #
-# On demand it runs against the Linux build of an E2E Test CI push or
-# merge_group run of trunk or a release branch, with the scripts of the commit
+# On demand it runs against the Linux build of an E2E Test CI push
+# run of trunk or a release branch, with the scripts of the commit
 # that run built (`gh workflow run trunk_tests.yml -f run_id=<run>`). A pull
 # request's run is refused: its author built that spiced and wrote those
 # scripts, and these jobs have id-token: write on the self-hosted runners. A
@@ -82,6 +87,7 @@ jobs:
       sha: ${{ steps.build.outputs.sha }}
       build_run: ${{ steps.build.outputs.run }}
       github_tests: ${{ steps.github_tests.outputs.run }}
+      wal_since: ${{ steps.wal.outputs.since }}
     steps:
       # Before anything of a run is downloaded or checked out; see the action for the rules.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,7 +162,7 @@ jobs:
               sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/trunk" -q .sha)
             fi
             run=""
-            # A run of the branch under test, or of its merge queue: a run of another ref with the
+            # A push or an older queue run that retained binaries: a run of another ref with the
             # same commit used that ref's caches and store keys.
             own="${BRANCH:-trunk}"
             for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/e2e_test_ci.yml/runs?head_sha=$sha&per_page=20" \
@@ -208,6 +214,28 @@ jobs:
             echo "::error::Could not check whether ${SHA:0:12} has integration_github.yml: $out"
             exit 1
           fi
+
+      # Not the last green run of this whole workflow: an unrelated failure would then repeat
+      # the WAL suite's spiceio leg, which leaves records on the NAS that nothing may remove.
+      # The step, not its job: the job also passes when the leg was left out. With no pass in
+      # the last 14 runs (a week) `since` is empty and the leg runs.
+      - name: Find the last commit whose WAL suite passed on spiceio
+        id: wal
+        if: inputs.branch == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          since=""
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/trunk_tests.yml/runs?event=schedule&branch=trunk&status=completed&per_page=14" \
+            -q '.workflow_runs[] | "\(.id) \(.head_sha)"')
+          while read -r id sha; do
+            [ -n "$id" ] || continue
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --paginate \
+              -q '.jobs[] | select(.name == "Object Store WAL / WAL E2E (macOS)") | .steps[]? | select(.name == "Run the WAL suite against spiceio" and .conclusion == "success") | .number')
+            if [ -n "$passed" ]; then since="$sha"; break; fi
+          done <<<"$runs"
+          echo "since=$since" >> "$GITHUB_OUTPUT"
 
       - name: Record the commit range
         env:
@@ -378,7 +406,6 @@ jobs:
 
   # The metastore model's `all` set with its controls, and the object-native
   # data-path suites on every store at full depth (cayenne_object_native.yml).
-  # The merge queue runs its quick set.
   cayenne-object-native:
     name: Cayenne object-native
     needs: resolve
@@ -386,6 +413,46 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
       set: all
+    permissions:
+      contents: read
+
+  # The WAL suite on every store (object_store_wal.yml).
+  object-store-wal:
+    name: Object Store WAL
+    needs: resolve
+    uses: ./.github/workflows/object_store_wal.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+      since: ${{ needs.resolve.outputs.wal_since }}
+    permissions:
+      contents: read
+    secrets: inherit
+
+  chdb:
+    name: chDB
+    needs: resolve
+    uses: ./.github/workflows/correctness_chdb.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+    permissions:
+      contents: read
+      id-token: write  # RustFS credentials for the build cache
+
+  elasticsearch:
+    name: Elasticsearch
+    needs: resolve
+    uses: ./.github/workflows/integration_elasticsearch.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+    permissions:
+      contents: read
+
+  helm-lint:
+    name: Helm chart
+    needs: resolve
+    uses: ./.github/workflows/helm-lint.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
     permissions:
       contents: read
 
@@ -548,7 +615,7 @@ jobs:
     environment: secret-free
     name: Trunk tests
     if: ${{ !cancelled() }}
-    needs: [resolve, build, spicescript, models, github, github-live, cayenne-object-native, nextest, default-features]
+    needs: [resolve, build, spicescript, models, github, github-live, cayenne-object-native, object-store-wal, chdb, elasticsearch, helm-lint, nextest, default-features]
     runs-on: spiceai-dev-runners
     timeout-minutes: 5
     permissions:

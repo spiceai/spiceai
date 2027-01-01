@@ -82,6 +82,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [AWS RDS Aurora (MySQL Compatible)](https://github.com/spiceai/cookbook/blob/trunk/mysql/rds-aurora/README.md)
      - [ ] [AWS RDS PostgreSQL](https://github.com/spiceai/cookbook/blob/trunk/postgres/rds/README.md)
      - [ ] [Azure Blob Storage (ABFS)](https://github.com/spiceai/cookbook/blob/trunk/abfs/README.md)
+     - [ ] [Azure Cosmos DB](https://github.com/spiceai/cookbook/blob/trunk/cosmosdb/README.md)
      - [ ] [Clickhouse](https://github.com/spiceai/cookbook/blob/trunk/clickhouse/README.md)
      - [ ] [Databricks](https://github.com/spiceai/cookbook/blob/trunk/databricks/README.md)
      - [ ] [Delta Lake](https://github.com/spiceai/cookbook/blob/trunk/delta-lake/README.md)
@@ -141,6 +142,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [DuckLake Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/ducklake/README.md)
      - [ ] [MSSQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/mssql/README.md)
      - [ ] [MySQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/mysql/README.md)
+     - [ ] [Oracle Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/oracle/README.md)
      - [ ] [PostgreSQL Catalog](https://github.com/spiceai/cookbook/blob/trunk/catalogs/postgres/README.md)
      - [ ] [PostgreSQL Catalog CDC](https://github.com/spiceai/cookbook/blob/trunk/catalogs/postgres-cdc/README.md)
 
