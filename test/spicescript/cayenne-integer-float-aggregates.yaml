@@ -1,5 +1,5 @@
 name: cayenne-integer-float-aggregates
-duration: 4s
+duration: 5s
 description: >
   Whole-table SUM and AVG over BIGINT values converted to DOUBLE agree
   with a scan that converts each value first, including after updates
