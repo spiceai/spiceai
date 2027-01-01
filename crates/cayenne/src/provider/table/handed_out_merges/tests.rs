@@ -1805,7 +1805,11 @@ async fn random_writes_beside_replica_bakes(name: &'static str, inline_max_rows:
     };
     let mut pair = Pair::laid_out(name, 2, config).await;
     let (mut bakes, mut others) = (0, 0);
-    for round in 0..12 {
+    // Some seeds need more rounds to reach both kinds of merge.
+    for round in 0..60 {
+        if round >= 12 && bakes > 0 && others > 0 {
+            break;
+        }
         for step in 0..rng.range(1, 4) {
             random_write(&mut pair, &mut rng, round * 10 + step).await;
         }
@@ -2330,7 +2334,7 @@ async fn random_writes_beside_several_merges_keep_every_row() {
     let mut pair = Pair::configured("handed_out_several_random", 2, config).await;
     let mut returned: Vec<(bool, MergedSnapshot)> = Vec::new();
     let (mut bakes, mut others, mut most_out) = (0, 0, 0);
-    for round in 0..24 {
+    for round in 0..80 {
         for step in 0..rng.range(1, 5) {
             random_write(&mut pair, &mut rng, round * 10 + step).await;
         }
@@ -2355,7 +2359,8 @@ async fn random_writes_beside_several_merges_keep_every_row() {
         let (first, second) = tokio::join!(run(first), run(second));
         returned.extend(first.into_iter().chain(second));
         most_out = most_out.max(returned.len());
-        let keeps = if round < 23 { 2 } else { 0 };
+        let last = round >= 23 && bakes > 0 && others > 0 && most_out > 1;
+        let keeps = if last { 0 } else { 2 };
         while returned.len() > keeps || (!returned.is_empty() && rng.range(0, 2) == 0) {
             let at = rng.range(0, i64::try_from(returned.len()).expect("a few"));
             let (bake, merged) = returned.swap_remove(usize::try_from(at).expect("in range"));
@@ -2365,6 +2370,9 @@ async fn random_writes_beside_several_merges_keep_every_row() {
                 outcome => assert_eq!(outcome, MergeCommitOutcome::Overtaken),
             }
             pair.assert_rows().await;
+        }
+        if last {
+            break;
         }
     }
     println!("{bakes} bakes, {others} other merges, {most_out} out at once");
