@@ -327,17 +327,22 @@ async fn stored_types_vortex_rejects_are_filtered_after_decoding() -> anyhow::Re
             json("Body"),
             Field::new("Nested", nested.data_type().clone(), false),
             Field::new("Raw", DataType::Utf8, true),
+            Field::new("Plain", DataType::Utf8View, true),
         ])),
         vec![
             Arc::new(Int64Array::from_iter_values(0..3)),
             docs,
             Arc::new(nested),
             Arc::new(StringArray::from(vec![Some("X"), None, Some("abc")])),
+            cast(
+                &StringArray::from(vec![Some("P"), Some("Q"), None]),
+                &DataType::Utf8View,
+            )?,
         ],
     )?;
     let session = tables(
         batch,
-        r#"COPY (SELECT "RowId", "Body", "Nested", arrow_cast("Raw", 'Binary') AS "Raw"
+        r#"COPY (SELECT "RowId", "Body", "Nested", arrow_cast("Raw", 'Binary') AS "Raw", "Plain"
             FROM memory_rows) TO '/text/' STORED AS vortex"#,
     )
     .await?;
@@ -349,7 +354,7 @@ async fn stored_types_vortex_rejects_are_filtered_after_decoding() -> anyhow::Re
         r#"ends_with("Body", 'X"}')"#,
         r#"strpos("Body", 'X') = 7"#,
         r#"CAST(strpos("Nested"['doc'], 'X') AS BIGINT) + 1 = 8"#,
-        r#"(CASE WHEN "RowId" = 0 THEN "Body" ELSE lower("Raw") END) LIKE '%X%'"#,
+        r#"(CASE WHEN "RowId" = 0 THEN "Body" ELSE lower("Plain") END) LIKE '%X%'"#,
         r#"lower("Raw") = 'x'"#,
         r#"contains("Raw", 'b')"#,
     ] {

@@ -128,6 +128,13 @@ impl BoundFilters {
     /// still wants a dropped entry binds a new tree.
     const CAPACITY: usize = 64;
 
+    /// Whether `predicate` binds to `dtype`. Adds no entry: the scan may still bind another
+    /// predicate, and an unused one would push out a tree that open scans share.
+    fn accepts(&self, predicate: Expression, dtype: &DType) -> bool {
+        let key = (predicate, dtype.clone());
+        self.entries.read().bindings.contains_key(&key) || key.0.bind(dtype).is_ok()
+    }
+
     fn bind(
         &self,
         predicate: Expression,
@@ -562,7 +569,7 @@ impl FileOpener for VortexOpener {
                                 &this_file_schema,
                             )?;
                             Ok(predicate.is_none_or(|predicate| {
-                                bound_filters.bind(predicate, vxf.dtype(), &session).is_ok()
+                                bound_filters.accepts(predicate, vxf.dtype())
                             }))
                         })
                     }) {
