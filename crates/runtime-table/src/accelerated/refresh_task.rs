@@ -9990,7 +9990,7 @@ mod publication_tests {
             self.out_at_each_plan.lock().push((self.out_of_the_cache)());
             let fails = self
                 .failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok();
