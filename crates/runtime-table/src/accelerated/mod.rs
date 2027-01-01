@@ -467,6 +467,7 @@ pub struct AcceleratedTable {
     replica_writer: Option<tokio::sync::watch::Receiver<Option<Arc<str>>>>,
     read_replica_of: Option<Arc<str>>,
     initial_snapshot: parking_lot::Mutex<Option<refresh::InitialSnapshot>>,
+    initial_load_record: parking_lot::Mutex<Option<InitialLoadRecord>>,
     changes_drain: std::sync::OnceLock<runtime_acceleration::change_sink::Publication>,
     zero_results_action: ZeroResultsAction,
     ready_state: ReadyState,
@@ -670,8 +671,7 @@ async fn stop_refresh_when_writes_stop(
 const STOPPED_REFRESH_RELOAD_RETRY: Duration = Duration::from_secs(5);
 
 /// How often a replica checks whether the instance that writes its
-/// acceleration has loaded it, and the writer whether its initial load has
-/// completed.
+/// acceleration has loaded it, and the writer retries recording that it has.
 const SHARED_LOAD_POLL: Duration = Duration::from_secs(1);
 
 /// How often a replica repeats the same warning about following its writer's
@@ -717,6 +717,7 @@ async fn wait_for_writer_load(
     };
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
+        refresher.await_index_replay(false);
         mark_ready();
         revision
     } else {
@@ -727,14 +728,18 @@ async fn wait_for_writer_load(
         // Only indexes layered over a deferred source can attach later; follow
         // them once that source resolves to a real provider.
         if !source_pending || !refresher.resolve_deferred_source().await {
+            refresher.await_index_replay(false);
             return;
         }
         source_pending = false;
         refresher.prepare_replica_indexes();
         if !refresher.has_replica_following_indexes() {
+            refresher.await_index_replay(false);
             return;
         }
-        catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await
+        let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
+        refresher.await_index_replay(false);
+        revision
     };
 
     // Set when a source that was pending resolves, and kept until a replay
@@ -802,15 +807,15 @@ async fn catch_up_replica_indexes(
 
 /// Record, once this instance has loaded an acceleration other instances
 /// share, that its initial load completed, so they serve the dataset from it.
+/// Records nothing once `writes` says another instance writes it.
 async fn record_initial_load(
     initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
+    writes: tokio::sync::watch::Receiver<bool>,
     refresher: Arc<refresh::Refresher>,
     dataset_name: TableReference,
 ) {
-    while !refresher.initial_load_completed() {
-        tokio::time::sleep(SHARED_LOAD_POLL).await;
-    }
-    loop {
+    refresher.wait_for_initial_load().await;
+    while *writes.borrow() {
         let recorded = match initial_load.get().await {
             Ok(Some(_)) => return,
             Ok(None) => initial_load.upsert("loaded").await,
@@ -827,6 +832,41 @@ async fn record_initial_load(
                 tokio::time::sleep(SHARED_LOAD_POLL).await;
             }
         }
+    }
+}
+
+/// How long a closing table waits for its completed initial load to be recorded.
+const INITIAL_LOAD_RECORD_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The task running [`record_initial_load`]. Unlike the table's other tasks, it
+/// may finish while the table closes: a read replica of a copy does not serve the
+/// dataset until it finds the record, and only the writer can write it.
+struct InitialLoadRecord {
+    task: JoinHandle<()>,
+    writes: tokio::sync::watch::Receiver<bool>,
+    refresher: Arc<refresh::Refresher>,
+}
+
+impl InitialLoadRecord {
+    /// Waits for the record of a completed initial load, and stops the task.
+    /// Call it once the refresh has stopped, so no load completes afterwards.
+    async fn finish(mut self) {
+        let owed = self.refresher.loaded() && *self.writes.borrow();
+        if owed
+            && tokio::time::timeout(INITIAL_LOAD_RECORD_CLOSE_TIMEOUT, &mut self.task)
+                .await
+                .is_ok()
+        {
+            return;
+        }
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for InitialLoadRecord {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -1898,8 +1938,10 @@ impl Builder {
             }
             handlers.push(refresh_handle);
         }
+        let mut initial_load_record = None;
         match &self.shared {
             Some(SharedAcceleration::Replica { initial_load, .. }) => {
+                refresher.await_index_replay(true);
                 handlers.push(tokio::spawn(wait_for_writer_load(
                     Arc::clone(initial_load),
                     Arc::clone(&refresher),
@@ -1908,12 +1950,21 @@ impl Builder {
                     kind,
                 )));
             }
-            Some(SharedAcceleration::Writer { initial_load, .. }) => {
-                handlers.push(tokio::spawn(record_initial_load(
-                    Arc::clone(initial_load),
-                    Arc::clone(&refresher),
-                    self.dataset_name.clone(),
-                )));
+            Some(SharedAcceleration::Writer {
+                initial_load,
+                writes,
+                ..
+            }) => {
+                initial_load_record = Some(InitialLoadRecord {
+                    task: tokio::spawn(record_initial_load(
+                        Arc::clone(initial_load),
+                        writes.clone(),
+                        Arc::clone(&refresher),
+                        self.dataset_name.clone(),
+                    )),
+                    writes: writes.clone(),
+                    refresher: Arc::clone(&refresher),
+                });
             }
             Some(SharedAcceleration::ReadReplica { .. }) | None => {}
         }
@@ -2115,6 +2166,7 @@ impl Builder {
                 _ => None,
             },
             initial_snapshot: parking_lot::Mutex::new(initial_snapshot),
+            initial_load_record: parking_lot::Mutex::new(initial_load_record),
             changes_drain: std::sync::OnceLock::new(),
             zero_results_action: self.zero_results_action,
             ready_state: self.ready_state,
@@ -2268,6 +2320,7 @@ impl AcceleratedTable {
                     handler.abort();
                 }
                 let initial_snapshot = self.initial_snapshot.lock().take();
+                let initial_load_record = self.initial_load_record.lock().take();
                 let dataset = self.dataset_name.clone();
                 let synchronized = (self.refresh_mode == RefreshMode::Caching)
                     .then(|| self.synchronized_with.clone())
@@ -2288,6 +2341,9 @@ impl AcceleratedTable {
                                 "Failed to stop change ingestion for dataset '{dataset}': {error}"
                             )));
                         }
+                    }
+                    if let Some(record) = initial_load_record {
+                        record.finish().await;
                     }
                     // A save can outlive its refresh runner. The replacement must
                     // see its commit before deciding which rows to append.
@@ -2666,6 +2722,17 @@ impl AcceleratedTable {
             | ScanReadiness::Scheduler
             | ScanReadiness::ReadyStateFallback => None,
         }
+    }
+
+    /// The error a search would fail with: that of a scan, or, on an instance that
+    /// joined the writer, until its search indexes hold the rows a scan returns.
+    #[must_use]
+    pub fn search_not_ready_error(&self) -> Option<DataFusionError> {
+        self.not_ready_error().or_else(|| {
+            self.refresher()
+                .search_indexes_behind()
+                .then(|| self.acceleration_not_ready_error())
+        })
     }
 
     fn acceleration_not_ready_error(&self) -> DataFusionError {
@@ -4273,6 +4340,8 @@ impl Retention {
 mod construction_tests;
 #[cfg(test)]
 mod drain_tests;
+#[cfg(test)]
+mod replica_index_tests;
 
 #[cfg(test)]
 mod replica_refresh_message_tests {
