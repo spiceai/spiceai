@@ -29,10 +29,9 @@ limitations under the License.
 //! the memory-mode overwrite stores its rows and publishes straight after:
 //! until then a search can miss a row a scan returns. A segmented append commits once per
 //! segment and suspends the slot for its whole write (see
-//! [`data_publication_api::PublicationSlot::suspend`]). So does an UPDATE
-//! committed as one held change, whose writes may run again after a refused
-//! attempt: a set prepared for the refused attempt would be abandoned while a
-//! later attempt commits the rows.
+//! [`data_publication_api::PublicationSlot::suspend`]). A write inside an
+//! UPDATE committed as one held change prepares nothing either (see
+//! [`prepare`]): it may run again after a refused attempt.
 
 use data_publication_api::{PrepareError, PreparedSet, PublicationSlot};
 use datafusion_common::DataFusionError;
@@ -44,6 +43,14 @@ use datafusion_common::DataFusionError;
 /// A participant that cannot prepare fails the write before it commits, with
 /// the error the runtime reports when an index cannot finalize a write.
 pub(crate) async fn prepare(slot: &PublicationSlot) -> super::Result<PreparedSet> {
+    // A write inside a held change runs again when its owner's commit is
+    // refused, while the slot hands its participants out once: a set prepared
+    // for the refused attempt would be abandoned, and the attempt that commits
+    // would find nothing attached. Such a write prepares nothing, whichever of
+    // its tasks asks, and what is attached is left to the write that attached it.
+    if crate::catalog::held_changes().is_some() {
+        return Ok(PreparedSet::default());
+    }
     slot.prepare()
         .await
         .map_err(|error| super::Error::DataFusion {
