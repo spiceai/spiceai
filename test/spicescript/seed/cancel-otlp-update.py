@@ -30,13 +30,22 @@ request = Request(
     data=f"UPDATE {table} SET body = body || body WHERE body = body".encode(),
     method="POST",
 )
+
+
+def http_outcome(response, status):
+    try:
+        return f"http:{status}:{response.read().decode()}"
+    except (TimeoutError, socket.timeout):
+        return f"http:{status}:body-timeout"
+
+
 try:
     with urlopen(request, timeout=60 if mode == "worker" else 1) as response:
-        outcome = f"http:{response.status}:{response.read().decode()}"
+        outcome = http_outcome(response, response.status)
 except (TimeoutError, socket.timeout):
     outcome = "timeout"
 except HTTPError as error:
-    outcome = f"http:{error.code}:{error.read().decode()}"
+    outcome = http_outcome(error, error.code)
 except ConnectionError as error:
     outcome = f"transport:{type(error).__name__}:{error}"
 except URLError as error:
