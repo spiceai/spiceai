@@ -124,11 +124,12 @@ impl ConjunctCaches {
         inner: Arc<dyn LayoutReader>,
         pushed: &[PhysicalExprRef],
         convertor: &dyn ExpressionConvertor,
+        schema: &arrow_schema::Schema,
         rewrite: impl Fn(PhysicalExprRef) -> DFResult<PhysicalExprRef>,
     ) -> DFResult<Arc<dyn LayoutReader>> {
         let bind = |adapted: &PhysicalExprRef| -> DFResult<_> {
             let bound = convertor
-                .convert_predicate(adapted.as_ref())?
+                .convert_predicate(adapted.as_ref(), schema)?
                 .bind(inner.dtype())
                 .map_err(|e| {
                     exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}")
@@ -195,6 +196,19 @@ struct CachingReader {
     caches: Vec<BoundConjunct>,
 }
 
+impl CachingReader {
+    fn cache_of(&self, expr: &BoundExpression) -> Option<&BoundConjunct> {
+        self.caches
+            .iter()
+            .find(|cache| &cache.bound == expr)
+            .or_else(|| {
+                self.caches
+                    .iter()
+                    .find(|cache| cache.optimized.as_ref() == Some(expr))
+            })
+    }
+}
+
 /// Read the requested split from a shared bitmap. `Selection::IncludeRoaring`
 /// takes ownership, which would copy the entire file bitmap per byte split.
 fn positions_mask(
@@ -218,6 +232,7 @@ fn positions_mask(
     Ok(Mask::from_buffer(bits.freeze()))
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl LayoutReader for CachingReader {
     fn name(&self) -> &Arc<str> {
         self.inner.name()
@@ -253,6 +268,23 @@ impl LayoutReader for CachingReader {
         self.inner.pruning_evaluation(range, expr, mask)
     }
 
+    fn can_prune_file(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        self.inner.can_prune_file(expr)
+    }
+
+    fn split_pruning_evaluation(
+        &self,
+        range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+    ) -> VortexResult<MaskFuture> {
+        self.inner.split_pruning_evaluation(range, expr, mask)
+    }
+
+    fn split_pruning_is_statistics(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        self.inner.split_pruning_is_statistics(expr)
+    }
+
     fn filter_evaluation(
         &self,
         range: &Range<u64>,
@@ -261,17 +293,7 @@ impl LayoutReader for CachingReader {
     ) -> VortexResult<MaskFuture> {
         // The split task supplies a ready mask *after* row selection, zone
         // pruning and earlier conjuncts. An unresolved input is not coverage.
-        let (Some(cache), Some(input)) = (
-            self.caches
-                .iter()
-                .find(|cache| &cache.bound == expr)
-                .or_else(|| {
-                    self.caches
-                        .iter()
-                        .find(|cache| cache.optimized.as_ref() == Some(expr))
-                }),
-            mask.peek(),
-        ) else {
+        let (Some(cache), Some(input)) = (self.cache_of(expr), mask.peek()) else {
             return self.inner.filter_evaluation(range, expr, mask);
         };
         let len = input.len();
@@ -434,7 +456,8 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
         {
             return Ok(None);
         }
-        let Some(predicate) = make_vortex_predicate(self.expr_convertor.as_ref(), &[conjunct])?
+        let Some(predicate) =
+            make_vortex_predicate(self.expr_convertor.as_ref(), &[conjunct], &this_file_schema)?
         else {
             return Ok(None);
         };

@@ -2635,9 +2635,12 @@ impl Runtime {
         let task_history = tokio::spawn({
             let self_clone = Arc::clone(&self);
             async move {
-                if let Err(err) = self_clone.init_task_history().await {
+                if let Err(err) = Arc::clone(&self_clone).init_task_history().await {
                     tracing::warn!("Creating internal task history table: {err}");
                 }
+                // The table has no status before it is built, so readiness cannot wait for it by
+                // its status. Without the table (disabled, or it failed) the runtime still serves.
+                self_clone.status.release_ready_for_components();
             }
         });
 
@@ -2874,6 +2877,20 @@ impl Runtime {
         if unfinished_sources > 0 {
             tracing::warn!(
                 "Shutdown waited {shutdown_timeout:?} for {unfinished_sources} change-data-capture source(s) to record how far their accelerations were advanced, and gave up; each dataset on those sources will be rebuilt from its source on the next start rather than resumed"
+            );
+        }
+
+        // No export arrives now. The exports acknowledged at a dataset's ingest log are
+        // committed before its acceleration closes, so a clean stop leaves the log empty;
+        // what is not committed when the wait ends is replayed at the next start.
+        let uncommitted = otlp_staging::commit_ingest_logs(
+            &self.df,
+            tokio::time::Instant::now() + shutdown_timeout.saturating_sub(start_time.elapsed()),
+        )
+        .await;
+        if !uncommitted.is_empty() {
+            tracing::debug!(
+                "Shutdown waited {shutdown_timeout:?} for the ingest logs of {uncommitted:?} to be committed; the next start replays them"
             );
         }
 
