@@ -266,7 +266,9 @@ impl DataConnectorFactory for MySQLFactory {
                 DataConnectorError::InvalidConfigurationNoSource {
                     dataconnector: "mysql".to_string(),
                     connector_component: params.component.clone(),
-                    message: error.to_string(),
+                    message: error
+                        .showing_value(|name, value| params.parameters.display_value(name, value))
+                        .to_string(),
                 }
             })?;
             let param_map = params.parameters.to_secret_map();
@@ -370,6 +372,8 @@ fn resolve_pool_settings(params: &ConnectorParams) -> pool::Result<PoolSettings>
             pool_max: params.user_set("pool_max"),
             connection_max_lifetime: params.user_set("connection_max_lifetime"),
             connection_string: params.parameters.get("connection_string").expose().ok(),
+            tcp_port: params.parameters.get("tcp_port").expose().ok(),
+            sslmode: params.parameters.get("sslmode").expose().ok(),
         },
         Some(if is_changes_mode {
             CHANGES_MODE_POOL

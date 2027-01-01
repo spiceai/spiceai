@@ -103,6 +103,8 @@ impl CatalogConnector for MySQLCatalog {
                     .get("connection_string")
                     .expose()
                     .ok(),
+                tcp_port: self.params.parameters.get("tcp_port").expose().ok(),
+                sslmode: self.params.parameters.get("sslmode").expose().ok(),
                 ..PoolParams::default()
             },
             None,
@@ -110,7 +112,9 @@ impl CatalogConnector for MySQLCatalog {
         .map_err(|error| super::Error::InvalidConfigurationNoSource {
             connector: PREFIX.to_string(),
             connector_component: connector_component.clone(),
-            message: error.to_string(),
+            message: error
+                .showing_value(|name, value| self.params.parameters.display_value(name, value))
+                .to_string(),
         })?;
 
         let pool = pool::connect(
@@ -182,7 +186,6 @@ impl MySQLCatalog {
         params: &ConnectorParams,
     ) -> std::result::Result<mysql_async::Pool, Box<dyn std::error::Error + Send + Sync>> {
         use secrecy::ExposeSecret;
-        use std::io;
 
         let secret_map = params.parameters.to_secret_map();
         let ssl_opts = Self::metadata_pool_ssl_opts_from_params(&secret_map)?;
@@ -210,14 +213,8 @@ impl MySQLCatalog {
             || "localhost".to_string(),
             |s| s.expose_secret().to_string(),
         );
-        let port = secret_map.get("tcp_port").map_or(Ok(3306_u16), |s| {
-            s.expose_secret().parse::<u16>().map_err(|e| {
-                Box::new(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Invalid tcp_port '{}': {e}", s.expose_secret()),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-        })?;
+        let port =
+            pool::parse_tcp_port(secret_map.get("tcp_port").map(ExposeSecret::expose_secret))?;
         let db = secret_map
             .get("db")
             .map_or_default(|s| s.expose_secret().to_string());
@@ -255,7 +252,7 @@ impl MySQLCatalog {
 
         let ssl_mode = secret_map.get("sslmode").map_or_else(
             || "required".to_string(),
-            |s| s.expose_secret().to_lowercase(),
+            |s| s.expose_secret().trim().to_lowercase(),
         );
         if ssl_mode != "disabled" && ssl_mode != "required" && ssl_mode != "preferred" {
             return Err(Box::new(io::Error::new(

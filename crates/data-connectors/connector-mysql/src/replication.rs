@@ -703,7 +703,7 @@ fn build_mysql_opts(params: &Parameters) -> Result<Opts, String> {
     };
 
     let sslmode = optional_string(params, "sslmode")
-        .map_or_else(|| "required".to_string(), |s| s.to_lowercase());
+        .map_or_else(|| "required".to_string(), |s| s.trim().to_lowercase());
     match sslmode.as_str() {
         "disabled" | "required" | "preferred" => {}
         other => {
@@ -1155,6 +1155,15 @@ mod tests {
         let err = replication_params_from_connector_params(&params, "orders")
             .expect_err("unparseable duration must error");
         assert!(err.contains("ready_lag"), "got: {err}");
+    }
+
+    #[test]
+    fn sslmode_is_read_without_case_or_surrounding_whitespace() {
+        for sslmode in [" Disabled ", "PREFERRED\n", "Required"] {
+            let params = params_with(&[("host", "localhost"), ("sslmode", sslmode)]);
+            replication_params_from_connector_params(&params, "orders")
+                .unwrap_or_else(|err| panic!("{sslmode:?}: {err}"));
+        }
     }
 
     #[test]
