@@ -1563,25 +1563,46 @@ fn gives_up_soon() -> NativeCatalogConfig {
     }
 }
 
-/// A settle whose answer is lost may have removed the inline rows. Whether it did or
-/// not, a flush after it and a small write after that leave every row visible.
+/// A settle whose answer is lost may have removed the inline rows. Queries go on while
+/// the store answers nothing. Whether it did or not, a flush or a bake after it and a
+/// small write after that leave every row visible, and no deleted row comes back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settle_of_unknown_outcome_hides_no_later_row() {
-    for (name, lands) in [("settle_lost_landed", true), ("settle_lost", false)] {
-        let mut pair = Pair::with_inline_rows(name, gives_up_soon()).await;
+    for (name, lands, bake) in [
+        ("settle_lost_landed_flush", true, false),
+        ("settle_lost_flush", false, false),
+        ("settle_lost_landed_bake", true, true),
+        ("settle_lost_bake", false, true),
+    ] {
+        // No size-tier merge, which would take the snapshots before the bake.
+        let pair = Pair::with_inline_rows_merging_at(name, gives_up_soon(), 1_000_000);
+        let mut pair = pair.await;
         pair.key_delete(10_000..10_006).await;
+        // A bake keeps the deletes of the newest snapshots.
+        for batch in 9..15 {
+            pair.upsert(batch * 50, batch * 50 + 99, batch).await;
+        }
         pair.drain_writes_maintenance().await;
         // The read caches the view of the inline rows that the flush could take.
         pair.assert_rows().await;
         let table = Arc::clone(&pair.writer.table);
+        let expected: Vec<(i64, i64)> = pair.expected.iter().map(|(id, v)| (*id, *v)).collect();
         pair.lose_answers(lands);
         let error = table.drop_hidden_inline_rows().await;
         let error = error.expect_err("no definite answer").to_string();
         assert!(error.contains("The outcome of this change"), "{error}");
+        assert_eq!(pair.writer.rows(name).await, expected, "in the outage");
         pair.answer_again().await;
         let left = if lands { 0 } else { 6 };
-        assert_eq!(pair.inline_rows().await, left, "lands: {lands}");
+        assert_eq!(pair.inline_rows().await, left, "{name}");
 
+        if bake {
+            table.handed_out_merges.lock().last_asked = None;
+            let held = pair.deletes_held();
+            pair.trigger().await;
+            assert!(pair.deletes_held() < held, "{name}: the bake prunes");
+            pair.assert_rows().await;
+        }
         table.checkpoint_inlined_data().await.expect("flush");
         pair.upsert(20_000, 20_000, 9).await;
         assert_eq!(pair.inline_rows().await, 1, "the write is inline");

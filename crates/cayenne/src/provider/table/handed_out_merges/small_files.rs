@@ -408,8 +408,12 @@ impl CayenneTableProvider {
                 .compaction_backoff
                 .record::<()>(&Ok(*outcome == CompactionOutcome::Committed), started),
         }
-        track(*ended.as_ref().unwrap_or(&CompactionOutcome::Failed));
         drop(own);
+        if matches!(ended, Ok(CompactionOutcome::DeclinedNotConfigured)) {
+            // The pass that runs instead records how it ends.
+            return Ok(None);
+        }
+        track(*ended.as_ref().unwrap_or(&CompactionOutcome::Failed));
         let outcome = ended?;
         let committed = outcome == CompactionOutcome::Committed;
         let lost = self.lost_small_file_pass.lost.swap(false, Ordering::AcqRel)
@@ -417,10 +421,7 @@ impl CayenneTableProvider {
         if let Some(delay) = self.next_small_file_pass(committed, lost, started.elapsed()) {
             self.schedule_lost_pass_retry(delay);
         }
-        Ok(match outcome {
-            CompactionOutcome::DeclinedNotConfigured => None,
-            _ => Some(committed),
-        })
+        Ok(Some(committed))
     }
 
     async fn run_own_small_file_merge(&self) -> Result<CompactionOutcome> {

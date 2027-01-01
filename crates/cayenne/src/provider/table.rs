@@ -1268,7 +1268,9 @@ impl CayenneCdcWrite {
             {
                 prepared.retain_files_for_wal_recovery();
                 // A refused change is not buffered, so these deletes never commit.
-                prepared.release_staged_key_delete();
+                if prepared.release_staged_key_delete() {
+                    table.pending_delete_left();
+                }
                 return Err(Error::Catalog { source });
             }
             // A later write of the scope reads this one from the writer view:
@@ -4734,6 +4736,9 @@ pub struct CayenneTableProvider {
     /// No key tombstone at or below this sequence hides an inline row
     /// ([`Self::settle_inline_rows`]). Not durable: a reload starts from the floor.
     inline_rows_settled_through: Arc<AtomicI64>,
+    /// Set by a settle that may have removed rows of the cached inline view, until
+    /// [`Self::drop_unconfirmed_inlined_view`].
+    inlined_view_unconfirmed: Arc<ParkingMutex<bool>>,
     /// The spans of the live key deletion vectors whose keys hold more than one
     /// delete sequence. A bake prunes the deletion index only at a cutoff that
     /// splits none of them ([`KeyVectorSpans`]).
@@ -19972,6 +19977,7 @@ impl CayenneTableProvider {
             protected_snapshots: Arc::new(ArcSwap::from_pointee(protected_snapshots)),
             pruned_delete_sequence: Arc::new(AtomicI64::new(0)),
             inline_rows_settled_through: Arc::new(AtomicI64::new(i64::MIN)),
+            inlined_view_unconfirmed: Arc::default(),
             key_vector_spans: Arc::new(ParkingMutex::new(key_vector_spans)),
             reclaim_yield_inputs,
             protected_snapshot_age_warning_keys: Arc::new(ParkingMutex::new(
@@ -23235,6 +23241,7 @@ impl CayenneTableProvider {
             protected_snapshots: Arc::clone(&self.protected_snapshots),
             pruned_delete_sequence: Arc::clone(&self.pruned_delete_sequence),
             inline_rows_settled_through: Arc::clone(&self.inline_rows_settled_through),
+            inlined_view_unconfirmed: Arc::clone(&self.inlined_view_unconfirmed),
             key_vector_spans: Arc::clone(&self.key_vector_spans),
             reclaim_yield_inputs: Arc::clone(&self.reclaim_yield_inputs),
             protected_snapshot_age_warning_keys: Arc::clone(
@@ -38925,6 +38932,25 @@ impl CayenneTableProvider {
             .map_or(i64::MAX, |sequence| sequence.saturating_sub(1)))
     }
 
+    /// Drops the cached inline view after a settle of unknown outcome, before a flush
+    /// counts the rows the settle may have removed. Queries are served from it until
+    /// then: no row it shows was removed, and a rebuild would fail while the catalog
+    /// cannot be read.
+    async fn drop_unconfirmed_inlined_view(&self) -> CatalogResult<()> {
+        if !*self.inlined_view_unconfirmed.lock() {
+            return Ok(());
+        }
+        self.catalog
+            .get_inlined_data_stats(&self.table_metadata.table_id)
+            .await?;
+        let mut unconfirmed = self.inlined_view_unconfirmed.lock();
+        if *unconfirmed {
+            self.bump_inlined_structural_epoch();
+            *unconfirmed = false;
+        }
+        Ok(())
+    }
+
     /// [`Self::inline_rows_floor`] for this table's own passes: at least the
     /// sequence its inline rows are settled through ([`Self::settle_inline_rows`]).
     async fn settled_inline_rows_floor(&self) -> CatalogResult<i64> {
@@ -39203,9 +39229,7 @@ impl CayenneTableProvider {
         self.run_test_post_inline_commit_hook().await;
         awaiting_publish.release();
         let committed = committed.map_err(|source| {
-            // It may have landed: a flush must not count the rows of a cached entry
-            // that is gone.
-            self.bump_inlined_structural_epoch();
+            *self.inlined_view_unconfirmed.lock() = true;
             outcome.settle();
             Error::Catalog { source }
         })?;
@@ -64117,6 +64141,7 @@ impl CayenneTableProvider {
             }
         );
         self.wait_for_held_publishes().await?;
+        self.drop_unconfirmed_inlined_view().await?;
         let structural_epoch = self.inlined_structural_epoch.load(Ordering::Acquire);
         let view_refused = !self.pool_admits_newer_inline_payload().await?;
         let capture = match self
