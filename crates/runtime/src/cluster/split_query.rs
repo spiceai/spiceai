@@ -142,7 +142,7 @@ impl QueryPlanner for SplitQueryPlanner {
         let Some((split, parts)) = servers.split(&plan, self.engine.as_ref()).await? else {
             return Ok(plan);
         };
-        servers.run(split, plan, parts)
+        Ok(servers.run(split, plan, parts))
     }
 }
 
@@ -296,13 +296,13 @@ impl QueryServers {
         split: Arc<dyn ExecutionPlan>,
         alone: Arc<dyn ExecutionPlan>,
         parts: Arc<Parts>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(SplitQueryExec {
+    ) -> Arc<dyn ExecutionPlan> {
+        Arc::new(SplitQueryExec {
             input: one_partition(split),
             alone: one_partition(alone),
             parts,
             link: Arc::clone(&self.link),
-        }))
+        })
     }
 }
 
@@ -1004,7 +1004,9 @@ mod tests {
         let other_part = Arc::clone(&places).acquire_owned().await.expect("a place");
         let mut rows = part.execute(0, Arc::default()).expect("the part runs");
         let minute = Duration::from_mins(1);
-        assert!(tokio::time::timeout(minute, rows.next()).await.is_err());
+        tokio::time::timeout(minute, rows.next())
+            .await
+            .expect_err("the part waits");
         drop(other_part);
         assert!(matches!(rows.next().await, Some(Ok(rows)) if rows.num_rows() == 1));
         assert!(rows.next().await.is_none());
