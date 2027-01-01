@@ -33,7 +33,7 @@ use object_store::{
 #[derive(Debug)]
 pub(super) struct ReadStore {
     inner: LocalFileSystem,
-    sections: BTreeMap<Path, Range<u64>>,
+    sections: BTreeMap<Path, (Range<u64>, AtomicU64)>,
     length_bytes: AtomicU64,
 }
 
@@ -41,7 +41,10 @@ impl ReadStore {
     pub(super) fn new(inner: LocalFileSystem, sections: BTreeMap<Path, Range<u64>>) -> Self {
         Self {
             inner,
-            sections,
+            sections: sections
+                .into_iter()
+                .map(|(path, section)| (path, (section, AtomicU64::new(0))))
+                .collect(),
             length_bytes: AtomicU64::new(0),
         }
     }
@@ -50,15 +53,38 @@ impl ReadStore {
         self.length_bytes.swap(0, Ordering::Relaxed)
     }
 
+    /// These fixtures fit inside the default header read. Each search with
+    /// a fresh cache reads every tracked section once in that prefix. Check
+    /// that independently of the payload reads the query issues afterwards.
+    pub(super) fn take_payload_bytes(&self) -> u64 {
+        let mut prefix = 0;
+        for (path, (section, bytes)) in &self.sections {
+            let read = bytes.swap(0, Ordering::Relaxed);
+            assert_eq!(
+                read,
+                section.end - section.start,
+                "prefix coverage of {path}"
+            );
+            prefix += read;
+        }
+        self.take_length_bytes()
+            .checked_sub(prefix)
+            .expect("prefix is part of the total")
+    }
+
     fn account(&self, path: &Path, ranges: impl IntoIterator<Item = Range<u64>>) {
-        if let Some(section) = self.sections.get(path) {
+        if let Some((section, prefix_bytes)) = self.sections.get(path) {
             let bytes = ranges
                 .into_iter()
                 .map(|range| {
-                    section
+                    let overlap = section
                         .end
                         .min(range.end)
-                        .saturating_sub(section.start.max(range.start))
+                        .saturating_sub(section.start.max(range.start));
+                    if range.start == 0 {
+                        prefix_bytes.fetch_add(overlap, Ordering::Relaxed);
+                    }
+                    overlap
                 })
                 .sum();
             self.length_bytes.fetch_add(bytes, Ordering::Relaxed);

@@ -485,7 +485,7 @@ async fn term_only_queries_read_no_positions() {
             .len(),
         10
     );
-    assert_eq!(store.take_length_bytes(), 0, "scored terms");
+    assert_eq!(store.take_payload_bytes(), 0, "scored terms");
     assert_eq!(
         match_rows(
             &store,
@@ -497,7 +497,7 @@ async fn term_only_queries_read_no_positions() {
         .await,
         [5, 200]
     );
-    assert_eq!(store.take_length_bytes(), 0, "matched terms");
+    assert_eq!(store.take_payload_bytes(), 0, "matched terms");
     // The counter sees positions when a phrase reads them: the whole slices of "red" and
     // "blue", in the same request as their rows.
     assert_eq!(
@@ -511,7 +511,7 @@ async fn term_only_queries_read_no_positions() {
         .await,
         [5, 200]
     );
-    assert!(store.take_length_bytes() > 0, "phrase");
+    assert!(store.take_payload_bytes() > 0, "phrase");
 }
 
 #[tokio::test]
@@ -543,7 +543,7 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
         .await,
         [200]
     );
-    assert_eq!(store.take_length_bytes(), 2 * 128);
+    assert_eq!(store.take_payload_bytes(), 2 * 128);
     // Read with its rows, the whole slice is read once.
     assert_eq!(
         match_rows(
@@ -556,7 +556,7 @@ async fn phrases_read_only_the_positions_blocks_with_candidates() {
         .await,
         [200]
     );
-    assert_eq!(store.take_length_bytes(), 2 * 300);
+    assert_eq!(store.take_payload_bytes(), 2 * 300);
 }
 
 #[tokio::test]
@@ -830,10 +830,10 @@ async fn maxscore_keeps_exact_top_k_and_skips_file_length_reads() {
         "\"red blue\"",
     ] {
         let exhaustive = execute(&store, &runs, &snapshot, query, max_hits).await;
-        let exhaustive_bytes = store.take_length_bytes();
+        let exhaustive_bytes = store.take_payload_bytes();
         assert!(exhaustive.len() >= 3, "non-vacuous top-k case {query}");
         let limited = execute(&store, &runs, &snapshot, query, 3).await;
-        let limited_bytes = store.take_length_bytes();
+        let limited_bytes = store.take_payload_bytes();
         assert_eq!(limited, exhaustive[..3], "{query}");
         if query == "red blue" {
             assert_eq!(
@@ -1270,7 +1270,7 @@ async fn a_file_left_out_of_the_snapshot_reads_no_postings() {
             .await,
             expected
         );
-        assert_eq!(store.take_length_bytes() > 0, reads_b);
+        assert_eq!(store.take_payload_bytes() > 0, reads_b);
     }
 }
 

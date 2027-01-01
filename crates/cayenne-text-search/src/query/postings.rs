@@ -92,8 +92,8 @@ enum TermUse {
     Expansions,
     /// As a set of live rows.
     Rows,
-    /// As live rows and postings with frequencies and positions, for a score or a phrase.
-    Postings,
+    /// Scores need frequencies, but only phrases also need positions.
+    Postings { positions: bool },
 }
 
 /// How a search uses each query term.
@@ -109,8 +109,9 @@ impl TermUses {
         let positions = phrase_terms(plan);
         let uses = (0..plan.terms.len())
             .map(|term| {
-                if positions.contains(&term) || (scoring == Scoring::Scored && leaves[term]) {
-                    TermUse::Postings
+                let positions = positions.contains(&term);
+                if positions || (scoring == Scoring::Scored && leaves[term]) {
+                    TermUse::Postings { positions }
                 } else if leaves[term] {
                     TermUse::Rows
                 } else {
@@ -453,7 +454,7 @@ pub(super) async fn plan_reads(
                     let lists = &entry.as_ref()?.listings;
                     let list = &lists[lists.binary_search_by_key(&id, |list| list.file_id).ok()?];
                     let positions = &list.positions_bytes;
-                    let eager = uses.uses[term] == TermUse::Postings
+                    let eager = matches!(uses.uses[term], TermUse::Postings { positions: true })
                         && positions.end - positions.start <= eager_positions_bytes;
                     Some(ListingRead {
                         term,
@@ -644,7 +645,7 @@ fn decode_file(read: FileRead, buffers: &[Bytes], shape: &DecodeShape) -> Result
             let listing = &requested[index];
             let term = listing.term;
             let bytes = rows_buffers.get(index).context(OverflowSnafu)?;
-            let (rows, uniform_frequency) = if uses.uses[term] == TermUse::Postings {
+            let (rows, uniform_frequency) = if matches!(uses.uses[term], TermUse::Postings { .. }) {
                 let eager_positions = if listing.eager {
                     let bytes = eager_buffers[index].context(OverflowSnafu)?;
                     Some((listing.positions.start, bytes.clone()))
