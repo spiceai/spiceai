@@ -146,8 +146,12 @@ steps:
 
   # A restarts keeping small batches inline, with a flush due at one stored
   # byte: its buffer is behind while an entry waits, and caught up when none
-  # does. Its first export has it write the dataset again.
-  - restart: { patch: { datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: null, cayenne_inline_flush_max_bytes: '1' } } } } } }
+  # does. It is killed so that it writes the dataset again: a killed writer's
+  # lease stays in its name until it lapses, 20 s after the kill at the
+  # earliest, and A takes it back at once when it returns. A graceful stop
+  # releases the lease, and B or C takes it for good if one of them looks
+  # (every 10 s) before A is back.
+  - restart: { kill: KILL, patch: { datasets: { otel_logs: { acceleration: { params: { cayenne_inline_max_rows: null, cayenne_inline_flush_max_bytes: '1' } } } } } }
     only: a
   - background: { id: again, otlp-logs: { exports: 1, records: 10 } }
     only: a
