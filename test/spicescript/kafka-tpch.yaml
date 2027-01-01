@@ -117,13 +117,19 @@ steps:
             END LOOP;
           END $do$
         # Serves those files to the Kafka container, which has no PostgreSQL client. Instances
-        # that share the container share the first one's server.
+        # that share the container share the first one's server. The shell reads its input first:
+        # PostgreSQL fails with a broken pipe when the program exits before the row is written.
         - |
           COPY (SELECT 1) TO PROGRAM $sh$
+            cat > /dev/null
             setsid perl -MIO::Socket::INET -e '
               $s = IO::Socket::INET->new(LocalPort => 5999, Listen => 9, ReuseAddr => 1) or die $!;
               while ($c = $s->accept) { chomp($f = <$c>); open(F, "<", "/tmp/$f.json") or next; print $c $_ while <F>; close F; close $c }
             ' > /tmp/serve.log 2>&1 < /dev/null &
+            perl -MIO::Socket::INET -e '
+              for (1..100) { exit 0 if IO::Socket::INET->new("127.0.0.1:5999"); select(undef, undef, undef, 0.1) }
+              die "no file server on port 5999"
+            '
           $sh$
   - source-exec:
       src: |
