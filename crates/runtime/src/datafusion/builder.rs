@@ -44,7 +44,7 @@ use datafusion::{
     catalog::{CatalogProvider, MemoryCatalogProvider},
     execution::{
         DiskManager, FunctionRegistry, SessionStateBuilder,
-        disk_manager::{DEFAULT_MAX_TEMP_DIRECTORY_SIZE, DiskManagerMode},
+        disk_manager::DiskManagerMode,
         object_store::ObjectStoreRegistry,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
@@ -127,7 +127,6 @@ pub struct DataFusionBuilder {
     results_cache_warmer: Option<super::query::ResultsCacheWarmer>,
     runtime_state_location: Option<String>,
     spill_compression: Option<SpillCompression>,
-    spill_limit: Option<u64>,
     cluster_config: Option<Arc<ResolvedClusterConfig>>,
     metrics: Option<Metrics>,
     io_runtime: Handle,
@@ -267,7 +266,6 @@ impl DataFusionBuilder {
             results_cache_warmer: None,
             runtime_state_location: None,
             spill_compression: None,
-            spill_limit: None,
             cluster_config: None,
             metrics: None,
             io_runtime,
@@ -407,13 +405,6 @@ impl DataFusionBuilder {
     #[must_use]
     pub fn spill_compression(mut self, spill_compression: Option<SpiceSpillCompression>) -> Self {
         self.spill_compression = spill_compression.map(spill_codec);
-        self
-    }
-
-    /// Sets the total spill space in bytes. `None` keeps `DataFusion`'s default.
-    #[must_use]
-    pub fn spill_limit(mut self, spill_limit: Option<u64>) -> Self {
-        self.spill_limit = spill_limit;
         self
     }
 
@@ -607,12 +598,11 @@ impl DataFusionBuilder {
     /// Resolve the spill filesystem and create the working directory off the async executor.
     pub(crate) async fn build_async(self) -> Result<DataFusion, Box<super::Error>> {
         let directory = self.temp_directory.clone();
-        let ceiling = self.spill_ceiling();
         // Carry the startup subscriber to the blocking thread for the capacity warning.
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let manager = tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatch, || {
-                spill_disk_manager(directory.as_deref(), ceiling)
+                spill_disk_manager(directory.as_deref())
             })
         })
         .await
@@ -630,13 +620,9 @@ impl DataFusionBuilder {
     /// Panics if spill storage, functions or schemas cannot be initialized.
     #[must_use]
     pub fn build(self) -> DataFusion {
-        let manager = spill_disk_manager(self.temp_directory.as_deref(), self.spill_ceiling())
+        let manager = spill_disk_manager(self.temp_directory.as_deref())
             .unwrap_or_else(|error| panic!("{error}"));
         self.build_with_disk_manager(manager)
-    }
-
-    fn spill_ceiling(&self) -> u64 {
-        self.spill_limit.unwrap_or(DEFAULT_MAX_TEMP_DIRECTORY_SIZE)
     }
 
     fn build_with_disk_manager(self, disk_manager: Arc<DiskManager>) -> DataFusion {
@@ -1698,27 +1684,22 @@ pub(crate) fn spill_codec(compression: SpiceSpillCompression) -> SpillCompressio
 
 // Leave a fifth of the space available at startup for other writers, including
 // the dataset itself when it shares the volume.
-fn spill_limit(available: u64, ceiling: u64) -> u64 {
-    ceiling.min(available - available.div_ceil(5))
+fn spill_limit(available: u64) -> u64 {
+    available - available.div_ceil(5)
 }
 
 fn spill_path(directory: Option<&str>) -> std::path::PathBuf {
     directory.map_or_else(std::env::temp_dir, std::path::PathBuf::from)
 }
 
-fn spill_disk_manager(
-    directory: Option<&str>,
-    ceiling: u64,
-) -> Result<Arc<DiskManager>, Box<super::Error>> {
+fn spill_disk_manager(directory: Option<&str>) -> Result<Arc<DiskManager>, Box<super::Error>> {
     let path = spill_path(directory);
     let mut builder = DiskManager::builder();
     let space = path
         .to_str()
         .and_then(data_accelerator_api::storage::disk_space_bytes);
     if let Some((available, _)) = space {
-        builder.set_max_temp_directory_size(spill_limit(available, ceiling));
-    } else {
-        builder.set_max_temp_directory_size(ceiling);
+        builder.set_max_temp_directory_size(spill_limit(available));
     }
     if directory.is_some() {
         builder.set_mode(DiskManagerMode::Directories(vec![path.clone()]));
@@ -1730,7 +1711,7 @@ fn spill_disk_manager(
             source,
         })?;
     if space.is_none() {
-        tracing::warn!(path = %path.display(), limit_bytes = ceiling, "Could not determine available spill space, using the configured spill limit without headroom");
+        tracing::warn!(path = %path.display(), "Could not determine available spill space, keeping the DataFusion default limit");
     }
     Ok(Arc::new(manager))
 }
@@ -2593,17 +2574,15 @@ mod tests {
     }
 
     #[test]
-    fn spill_limit_leaves_headroom_and_never_exceeds_the_ceiling() {
-        let default = super::DEFAULT_MAX_TEMP_DIRECTORY_SIZE;
-        assert_eq!(super::spill_limit(0, default), 0);
-        assert_eq!(
-            super::spill_limit(2 * 1024 * 1024 * 1024, default),
-            1_717_986_918
-        );
-        assert_eq!(super::spill_limit(u64::MAX, default), default);
+    fn spill_limit_leaves_a_fifth_of_available_space() {
+        assert_eq!(super::spill_limit(0), 0);
+        assert_eq!(super::spill_limit(2 * 1024 * 1024 * 1024), 1_717_986_918);
         let tib = 1024_u64.pow(4);
-        assert_eq!(super::spill_limit(2 * tib, tib / 2), tib / 2);
-        assert_eq!(super::spill_limit(tib, 2 * tib), tib - tib.div_ceil(5));
+        assert_eq!(super::spill_limit(2 * tib), 1_759_218_604_441);
+        assert_eq!(
+            super::spill_limit(u64::MAX),
+            u64::MAX - u64::MAX.div_ceil(5)
+        );
     }
 
     #[tokio::test]

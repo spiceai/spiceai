@@ -1471,11 +1471,9 @@ mod version_tests {
         let yaml = r"
             memory_limit: 512MiB
             spill_compression: lz4_frame
-            spill_limit: 500GiB
         ";
         let query: component::runtime::Query = yaml::from_str(yaml).expect("Should parse Query");
         assert_eq!(query.memory_limit, Some("512MiB".to_string()));
-        assert_eq!(query.spill_limit, Some("500GiB".to_string()));
         assert_eq!(
             query.spill_compression,
             Some(component::runtime::SpillCompression::Lz4Frame)

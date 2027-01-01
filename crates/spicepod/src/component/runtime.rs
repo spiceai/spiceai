@@ -1684,12 +1684,6 @@ pub struct Query {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill_compression: Option<SpillCompression>,
 
-    /// Maximum disk space that spilled data can use in total, for example
-    /// `500GiB`. Defaults to 100 GiB. The runtime never uses more than 80% of
-    /// the space available in `temp_directory` at startup.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spill_limit: Option<String>,
-
     /// Overrides `DataFusion`'s local query target partition count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_partitions: Option<usize>,
