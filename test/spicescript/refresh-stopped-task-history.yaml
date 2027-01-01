@@ -1,0 +1,106 @@
+name: refresh-stopped-task-history
+duration: 119s
+description: >
+  A refresh that is stopped while it reads its source gets an error in its
+  runtime.task_history row, whether a newer refresh replaces it or its instance
+  loses the dataset's writer lease because the state location does not answer.
+  Refreshes that complete get none.
+
+sources:
+  src: { kind: postgres, shared: true }
+  # The instance reaches the state location through the proxy; stopping the
+  # store takes the proxy with it, so connections are refused.
+  lake: { kind: rustfs, latency: 1ms }
+
+matrix:
+  ends: [replaced, lease-lapsed]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-stopped-task-history
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_jitter_enabled: false
+
+steps:
+  # A read of `items` takes `seconds` and returns the version of the time it began.
+  - source-exec:
+      src: |
+        CREATE TABLE source_state (version int NOT NULL, seconds int NOT NULL);
+        INSERT INTO source_state VALUES (1, 0);
+        CREATE VIEW items AS
+          SELECT i::bigint AS id, s.version
+          FROM (SELECT version, pg_sleep(seconds) AS slept FROM source_state OFFSET 0) s,
+               generate_series(1, 1000) AS i;
+  - start: {}
+  - query: &versions SELECT version, count(*) AS n FROM items GROUP BY version
+    expect: { rows: [['1', '1000']] }
+    eventually: 30s
+
+  # The refresh is reading the source, and any later read returns at once.
+  - source-exec: { src: 'UPDATE source_state SET version = 2, seconds = 115' }
+  - refresh: { dataset: items, wait: false }
+  - source-query: { src: "SELECT count(*) > 0 AS reading FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep'" }
+    expect: { rows: [['t']] }
+    eventually: 30s
+  - source-exec: { src: 'UPDATE source_state SET seconds = 0' }
+
+  - refresh: { dataset: items, wait: false }
+    when: { ends: replaced }
+  - query: *versions
+    expect: { rows: [['2', '1000']] }
+    eventually: 30s
+    when: { ends: replaced }
+
+  - stop-source: lake
+    when: { ends: lease-lapsed }
+  - assert-log: { contains: "Dataset 'items' \\(cayenne\\) could not renew its writer lease before it could lapse" }
+    eventually: 40s
+    when: { ends: lease-lapsed }
+  # A renewal up to one lease (30 s) late is taken without stopping the refresh.
+  - sleep: 35s
+    when: { ends: lease-lapsed }
+  - start-source: lake
+    when: { ends: lease-lapsed }
+
+  - query: >-
+      SELECT count(*) AS n FROM runtime.task_history
+      WHERE task = 'acceleration_refresh' AND input = 'items'
+        AND error_message LIKE '%stopped before it finished%'
+    expect: { rows: [['1']] }
+    eventually: 30s
+  # The first load, and the refresh that replaced the stopped one.
+  - query: >-
+      SELECT count(*) AS n FROM runtime.task_history
+      WHERE task = 'acceleration_refresh' AND input = 'items'
+        AND error_message IS NULL
+    expect: { rows: [['2']] }
+    eventually: 30s
+    when: { ends: replaced }
+  - query: >-
+      SELECT count(*) AS n FROM runtime.task_history
+      WHERE task = 'acceleration_refresh' AND input = 'items'
+        AND error_message IS NULL
+    expect: { rows: [['1']] }
+    eventually: 30s
+    when: { ends: lease-lapsed }

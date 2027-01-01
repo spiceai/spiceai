@@ -267,6 +267,22 @@ impl RefreshOutcome {
     }
 }
 
+/// The `task_history` spans of a refresh that has no result yet. When it ends without one,
+/// its rows say so rather than report a refresh that succeeded.
+struct UnfinishedRefresh<'a>(&'a [Span]);
+
+impl Drop for UnfinishedRefresh<'_> {
+    fn drop(&mut self) {
+        for span in self.0 {
+            tracing::error!(
+                target: "task_history",
+                parent: span,
+                "The refresh was stopped before it finished, so its rows may not be saved. This instance stopped writing the dataset or shut down, a newer refresh replaced it, the dataset was reloaded or removed, or the refresh panicked."
+            );
+        }
+    }
+}
+
 pub struct RefreshTaskBuilder {
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
@@ -954,6 +970,7 @@ impl RefreshTask {
             .iter()
             .last()
             .unwrap_or_else(|| unreachable!("There is always at least one span"));
+        let mut unfinished = UnfinishedRefresh(&spans);
         let result = retry(retry_strategy, || async {
             // Limit parallel refreshes via a semaphore. The permit covers one attempt, so a
             // refresh waiting out a retry backoff does not hold back other datasets.
@@ -992,11 +1009,16 @@ impl RefreshTask {
         })
         .instrument(span.clone())
         .await;
+        let failure = terminal_refresh_error(&result, self.runtime_status.is_shutdown());
+        if failure.is_some() || result.as_ref().is_ok_and(|outcome| outcome.completed()) {
+            unfinished.0 = &[];
+        }
+        drop(unfinished);
 
         // Log any failure that ended the loop. Generation-change is counted
         // here so a recovered 412 is silent; other errors were counted above
         // on each attempt so unbounded retries stay visible.
-        if let Some(e) = terminal_refresh_error(&result, self.runtime_status.is_shutdown()) {
+        if let Some(e) = failure {
             tracing::error!(
                 "Failed to refresh {} {}: {e}",
                 self.component_type(),
@@ -7052,6 +7074,100 @@ mod tests {
             .expect("stuck waiting on source")
             .expect("replacement");
         assert_eq!(event_values(&stored).await, event_values(&source).await);
+    }
+
+    /// Keeps the messages of the errors written to `task_history`.
+    #[derive(Clone, Default)]
+    struct TaskErrors(Arc<parking_lot::Mutex<Vec<String>>>);
+
+    impl TaskErrors {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock())
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TaskErrors {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            if event.metadata().target() == "task_history"
+                && *event.metadata().level() == tracing::Level::ERROR
+            {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0.lock().push(message.0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_ends_without_a_result_says_so_in_task_history() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let errors = TaskErrors::default();
+        // With a single dispatcher, a test on another thread that is the first to reach one of
+        // these events would turn it off for this test too.
+        let _second_dispatcher =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(errors.clone()));
+        let stopped = "The refresh was stopped before it finished";
+        let source = event_memory(event_rows(1..=2));
+        let stored = event_memory(event_rows(1..=1));
+        let task = event_task(&source, &stored);
+
+        let _unfinished = drop_while_reading(&task).await;
+        let recorded = errors.take();
+        assert!(
+            matches!(&recorded[..], [error] if error.starts_with(stopped)),
+            "dropped while it read its source: {recorded:?}"
+        );
+
+        task.run(event_append()).await.expect("replacement");
+        assert_eq!(errors.take(), Vec::<String>::new(), "completed");
+
+        // A mode that cannot run fails, whether or not the runtime is shutting down.
+        let failing = Refresh::new(RefreshMode::Disabled);
+        let error = task.run(failing.clone()).await.expect_err("cannot run");
+        assert_eq!(errors.take(), vec![error.to_string()], "failed");
+
+        task.runtime_status.mark_shutdown();
+        task.run(failing).await.expect_err("cannot run");
+        let recorded = errors.take();
+        assert!(
+            matches!(&recorded[..], [error] if error.starts_with(stopped)),
+            "failed while the runtime shuts down: {recorded:?}"
+        );
+
+        // A write that fails during shutdown is no error, but no result either.
+        let unwritable = Arc::new(datafusion::datasource::empty::EmptyTable::new(
+            source.schema(),
+        )) as Arc<dyn TableProvider>;
+        let task = event_task(&source, &unwritable);
+        task.runtime_status.mark_shutdown();
+        assert_eq!(
+            task.run(event_append()).await.expect("no error"),
+            RefreshOutcome::Interrupted
+        );
+        let recorded = errors.take();
+        assert!(
+            matches!(&recorded[..], [error] if error.starts_with(stopped)),
+            "interrupted while the runtime shuts down: {recorded:?}"
+        );
     }
 
     #[tokio::test]
