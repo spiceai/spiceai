@@ -29,7 +29,7 @@ use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::GreedyMemoryPool;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
@@ -240,10 +240,14 @@ async fn unresolvable_or_empty_sort_columns_keep_every_row() {
 }
 
 fn bounded_context(pool_bytes: usize, reservation: usize) -> Arc<TaskContext> {
+    context_with(Arc::new(GreedyMemoryPool::new(pool_bytes)), reservation)
+}
+
+fn context_with(pool: Arc<dyn MemoryPool>, reservation: usize) -> Arc<TaskContext> {
     let mut config = SessionConfig::new();
     config.options_mut().execution.sort_spill_reservation_bytes = reservation;
     let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_bytes)))
+        .with_memory_pool(pool)
         .build_arc()
         .expect("runtime");
     Arc::new(
@@ -290,7 +294,7 @@ async fn memory_already_held_counts_against_the_sort_width() {
     assert_eq!(max_sort_partitions(&ctx), 1);
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
     assert!(
-        !plan_text(&plan).contains("SortPreservingMergeExec"),
+        plan_text(&plan).contains("CoalescePartitionsExec"),
         "with most of the pool held elsewhere, the partitions sort as one:\n{}",
         plan_text(&plan)
     );
@@ -314,7 +318,7 @@ async fn a_roomy_pool_sorts_every_partition_separately() {
     let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
     let text = plan_text(&plan);
     assert!(
-        text.contains("SortPreservingMergeExec") && !text.contains("CoalescePartitionsExec"),
+        text.contains("ReservedMergeExec") && !text.contains("CoalescePartitionsExec"),
         "every partition fits, so each is sorted and they are merged:\n{text}"
     );
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
@@ -336,6 +340,7 @@ async fn a_tight_pool_sorts_all_partitions_as_one() {
     let text = plan_text(&plan);
     assert!(
         text.contains("CoalescePartitionsExec")
+            && !text.contains("ReservedMergeExec")
             && !text.contains("SortPreservingMergeExec")
             && !text.contains("RepartitionExec"),
         "five partitions do not fit two sorts, so they are sorted as one:\n{text}"
@@ -399,4 +404,208 @@ async fn already_ordered_partitions_are_only_merged() {
         "ordered partitions need a merge and no sort:\n{text}"
     );
     assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// Partitions of about 10 MiB and four batches of output each, whose rows
+/// interleave in key order.
+fn interleaved(partitions: i64) -> Vec<Vec<Row>> {
+    let payload = "x".repeat(300);
+    (0..partitions)
+        .map(|p| {
+            (0..30_000)
+                .rev()
+                .map(|i| (Some(i * partitions + p), format!("{payload}-{p}-{i}")))
+                .collect()
+        })
+        .collect()
+}
+
+/// Take all that is free in `held`'s pool.
+fn take_the_rest(held: &datafusion::execution::memory_pool::MemoryReservation) {
+    let mut step = 1024 * MIB;
+    while step > 0 {
+        while held.try_grow(step).is_ok() {}
+        step /= 2;
+    }
+}
+
+/// Another consumer takes every free byte while the merge of separate sorts
+/// runs, and one more past the pool's limit, as a write's sort may. The merge cannot spill, so it needs memory nobody else can take. Each
+/// partition is one input batch, so that its sort needs no more memory by then.
+/// Regression test for #17602.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_finishes_when_the_pool_fills_while_it_runs() {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+    let parts = interleaved(4);
+    let pool = 2 * 4 * (MIB + SORT_PARTITION_WORKING_BYTES);
+    let ctx = bounded_context(pool, MIB);
+    let plan = sort_plan(source(&parts, 30_000), &["k".to_string()], &ctx).expect("plan builds");
+    assert!(!plan_text(&plan).contains("CoalescePartitionsExec"));
+    let mut stream = execute_stream(plan, Arc::clone(&ctx)).expect("plan executes");
+    let held = MemoryConsumer::new("concurrent rewrite").register(ctx.memory_pool());
+    let mut overcommitted = false;
+    let mut keys = Vec::new();
+    while let Some(batch) = stream.try_next().await.expect("the merge finishes") {
+        take_the_rest(&held);
+        if ctx.memory_pool().reserved() == pool {
+            held.grow(1);
+            overcommitted = true;
+        }
+        let column = batch.column(0).as_any().downcast_ref::<Int64Array>();
+        keys.extend(column.expect("int64 key").values().iter().copied());
+    }
+    assert!(held.size() > 0, "the pool was filled");
+    assert!(overcommitted, "and taken past its limit");
+    assert_eq!(keys, (0..120_000).collect::<Vec<i64>>());
+    drop((stream, held));
+    assert_eq!(ctx.memory_pool().reserved(), 0);
+}
+
+/// A pool that fills between planning and execution has no room for separate
+/// sorts and their merge, so the partitions are sorted as one: also where the
+/// merge's memory (40 MiB) would fit and leave the sorts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_that_fills_before_the_sorts_start_sorts_as_one() {
+    use datafusion::execution::memory_pool::{MemoryConsumer, PeakRecordingPool};
+    let parts = partitions();
+    let pool = 2 * 5 * (MIB + SORT_PARTITION_WORKING_BYTES);
+    for free in [20, 39, 40, 41, 200] {
+        let peak = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            pool,
+        ))));
+        let ctx = context_with(Arc::clone(&peak) as _, MIB);
+        let plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
+        assert!(plan_text(&plan).contains("ReservedMergeExec"));
+        let held = MemoryConsumer::new("concurrent rewrite").register(ctx.memory_pool());
+        held.try_grow(pool - free * MIB).expect("room to hold");
+        let stream = execute_stream(Arc::clone(&plan), Arc::clone(&ctx)).expect("plan executes");
+        assert_eq!(
+            ctx.memory_pool().reserved(),
+            held.size(),
+            "{free} MiB free: one sort has read nothing yet, and no merge holds memory"
+        );
+        assert_eq!(
+            peak.peak_reserved(),
+            held.size(),
+            "{free} MiB free: the merge took memory it had no use for"
+        );
+        drop(stream);
+        assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
+        drop(held);
+        assert_eq!(ctx.memory_pool().reserved(), 0);
+    }
+}
+
+/// A merge of batches too wide for its reservation is refused memory a full
+/// pool does not have: it fails, and never takes the pool past its limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_of_wide_batches_stays_within_the_pool() {
+    use datafusion::execution::memory_pool::{MemoryConsumer, PeakRecordingPool};
+    let limit = 2 * 4 * (MIB + SORT_PARTITION_WORKING_BYTES);
+    let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+        limit,
+    ))));
+    let ctx = context_with(Arc::clone(&pool) as _, MIB);
+    let payload = "x".repeat(2_500);
+    let parts: Vec<Vec<Row>> = (0..4)
+        .map(|p| {
+            (0..20_000)
+                .map(|i| (Some(i * 4 + p), payload.clone()))
+                .collect()
+        })
+        .collect();
+    let plan = sort_plan(source(&parts, 20_000), &["k".to_string()], &ctx).expect("plan builds");
+    let mut stream = execute_stream(plan, Arc::clone(&ctx)).expect("plan executes");
+    let held = MemoryConsumer::new("concurrent rewrite").register(ctx.memory_pool());
+    let error = loop {
+        match stream.try_next().await {
+            Ok(Some(_)) => take_the_rest(&held),
+            Ok(None) => panic!("the merge needs more than the pool has left"),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(
+            error.find_root(),
+            datafusion::error::DataFusionError::ResourcesExhausted(_)
+        ),
+        "{error}"
+    );
+    assert_eq!(pool.peak_reserved(), limit);
+}
+
+/// The physical optimizer does not trade a sort by more columns above the merge
+/// for a merge by fewer: rows with equal keys in two partitions stay in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_optimized_plan_keeps_a_finer_sort_above_the_merge() {
+    let parts: Vec<Vec<Row>> = ["d", "b", "c", "a"]
+        .map(|tag| {
+            (0..500)
+                .map(|i| (Some(i % 5), format!("{tag}-{i:03}")))
+                .collect()
+        })
+        .into();
+    let ctx = bounded_context(4 * 4 * (MIB + SORT_PARTITION_WORKING_BYTES), MIB);
+    let merged = sort_plan(source(&parts, 100), &["k".to_string()], &ctx).expect("plan builds");
+    let by = |name| PhysicalSortExpr {
+        expr: col(name, &schema()).expect("column"),
+        options: arrow::compute::SortOptions::new(false, false),
+    };
+    let finer = LexOrdering::new([by("k"), by("payload")]).expect("not empty");
+    let mut plan: Arc<dyn ExecutionPlan> = Arc::new(
+        datafusion::physical_plan::sorts::sort::SortExec::new(finer, merged),
+    );
+    for rule in datafusion::physical_optimizer::optimizer::PhysicalOptimizer::default().rules {
+        plan = rule
+            .optimize(plan, ctx.session_config().options())
+            .expect("rule applies");
+    }
+    let mut expected: Vec<Row> = parts.into_iter().flatten().collect();
+    expected.sort();
+    assert_eq!(run(plan, &ctx).await, expected);
+}
+
+/// The physical optimizer keeps the sorts under the merge that needs them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_optimized_plan_still_orders_its_rows() {
+    let parts = partitions();
+    let ctx = bounded_context(4 * 5 * (MIB + SORT_PARTITION_WORKING_BYTES), MIB);
+    let mut plan = sort_plan(source(&parts, 250), &["k".to_string()], &ctx).expect("plan builds");
+    let options = ctx.session_config().options();
+    for rule in datafusion::physical_optimizer::optimizer::PhysicalOptimizer::default().rules {
+        plan = rule.optimize(plan, options).expect("rule applies");
+    }
+    let text = plan_text(&plan);
+    assert!(
+        text.contains("ReservedMergeExec") && text.contains("SortExec"),
+        "{text}"
+    );
+    assert_ordered(&parts, &run(plan, &ctx).await, asc_nulls_last);
+}
+
+/// Two merges share one pool: each returns its own rows, and one dropped half
+/// read returns its memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merges_that_share_a_pool_keep_their_own_rows_and_return_their_memory() {
+    let (first, second) = (partitions(), interleaved(4));
+    let ctx = bounded_context(4 * 5 * (MIB + SORT_PARTITION_WORKING_BYTES), MIB);
+    let columns = ["k".to_string()];
+    let plan = |parts: &[Vec<Row>]| sort_plan(source(parts, 500), &columns, &ctx).expect("plan");
+    let mut dropped = execute_stream(plan(&second), Arc::clone(&ctx)).expect("plan executes");
+    let a_batch = dropped.try_next().await.expect("stream succeeds");
+    assert!(a_batch.is_some_and(|batch| batch.num_rows() > 0));
+    let (a, b) = tokio::join!(run(plan(&first), &ctx), run(plan(&second), &ctx));
+    assert_ordered(&first, &a, asc_nulls_last);
+    assert_ordered(&second, &b, asc_nulls_last);
+    assert!(ctx.memory_pool().reserved() >= 32 * MIB, "still reserved");
+    drop(dropped);
+    for _ in 0..1_000 {
+        if ctx.memory_pool().reserved() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{} bytes are still held", ctx.memory_pool().reserved());
 }

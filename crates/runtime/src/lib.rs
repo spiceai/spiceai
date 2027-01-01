@@ -881,14 +881,17 @@ pub struct Runtime {
     /// (`file_format: snapshot`), which building those datasets needs.
     snapshot_sources: Arc<component::dataset::snapshot_source::SnapshotSourceRegistry>,
 
-    /// The startup check of `runtime.state.location`, when it is set.
-    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
+    /// The startup check of `runtime.state.location`, when it is set. A cluster
+    /// executor starts without its Spicepod and installs the check when the
+    /// scheduler's Spicepod arrives, so it is set at most once after build.
+    state_location_check: state_location::SharedCheck,
 
     /// Whether `runtime.params.cayenne_vnext` is `enabled`: shared
     /// accelerations then keep their state in `runtime.state.location`, and
     /// an instance that does not write such a dataset stages its writes for
-    /// the instance that does.
-    cayenne_vnext: bool,
+    /// the instance that does. A cluster executor learns it with the
+    /// scheduler's Spicepod.
+    cayenne_vnext: Arc<std::sync::atomic::AtomicBool>,
     /// The `runtime.zero_data_retention` this process started with. A reload does not change it.
     zero_data_retention: spicepod::component::runtime::ZeroDataRetention,
 }
@@ -1116,10 +1119,18 @@ impl Runtime {
         Arc::clone(&self.accelerator_engine_registry)
     }
 
+    /// Records whether `runtime.params.cayenne_vnext` is `enabled`, from the
+    /// Spicepod a cluster executor receives from its scheduler.
+    pub(crate) fn set_cayenne_vnext(&self, enabled: bool) {
+        self.cayenne_vnext
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
     /// Whether `runtime.params.cayenne_vnext` is `enabled`, so file
     /// accelerations keep their state in the object-native metastore.
     pub(crate) fn cayenne_vnext(&self) -> bool {
         self.cayenne_vnext
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether this instance serves `PublisherService` on its internal port,
@@ -1135,10 +1146,10 @@ impl Runtime {
     }
 
     pub(crate) fn serves_publisher(&self) -> bool {
-        self.cayenne_vnext
+        self.cayenne_vnext()
             && staged_ingest::serves_publisher(
                 &self.df.cluster_config,
-                self.state_location_check.is_some(),
+                self.state_location_check.get().is_some(),
             )
     }
 
@@ -1146,12 +1157,12 @@ impl Runtime {
     /// when it serves `PublisherService` ([`Self::serves_publisher`]).
     #[must_use]
     pub fn publisher_endpoint(&self) -> Option<String> {
-        if !self.cayenne_vnext {
+        if !self.cayenne_vnext() {
             return None;
         }
         staged_ingest::internal_endpoint(
             &self.df.cluster_config,
-            self.state_location_check.is_some(),
+            self.state_location_check.get().is_some(),
         )
     }
 
@@ -1159,7 +1170,7 @@ impl Runtime {
     pub(crate) fn state_location_check(
         &self,
     ) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
-        self.state_location_check.as_ref()
+        self.state_location_check.get()
     }
 
     /// The engines of the snapshot sources this runtime has resolved.
@@ -1570,6 +1581,16 @@ impl Runtime {
             return Ok(());
         }
 
+        // On a copy the executors share, this executor already serves every
+        // partition: the assignment only routes reads here, so nothing loads.
+        if let Some((declared, is_view)) =
+            self.datafusion().executors_shared_table(&table_ref).await
+        {
+            let instance = self.datafusion().capture_table_instance(&table_ref).await;
+            self.acknowledge_shared_partitions(&table, declared, is_view, instance, assignments);
+            return Ok(());
+        }
+
         // This path runs only in executor partitioned mode, so the table is
         // always partition-scoped: wrap in `Some`. An empty result here means no
         // partition is assigned to this executor, which resolves to a `false`
@@ -1688,6 +1709,61 @@ impl Runtime {
         }
 
         Ok(())
+    }
+
+    /// Reports to the schedulers that this executor serves the partitions of
+    /// `table` it is assigned, once the dataset or view (`is_view`) declared
+    /// as `declared`, a copy the cluster's executors share, is ready: from then
+    /// on it serves any partition of the copy, so the report needs no load of
+    /// its own. Nothing is reported when the table is no longer `instance` by
+    /// then: a table that replaced it reports its own load.
+    fn acknowledge_shared_partitions(
+        &self,
+        table: &ResolvedTableReference,
+        declared: TableReference,
+        is_view: bool,
+        instance: crate::datafusion::TableInstance,
+        assignments: &PartitionAssignments,
+    ) {
+        let Some(broadcaster) = self.executor_outbound_broadcaster() else {
+            return;
+        };
+        let table_name = table.to_string();
+        let partition_expr_bytes: Vec<Vec<u8>> = assignments
+            .get(table)
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name));
+        // Dropping the guard ends the load, including when the dataset never
+        // becomes ready before shutdown.
+        let load = broadcaster.start_load(&table_name);
+        let status = Arc::clone(&self.status);
+        let df = self.datafusion();
+        tokio::spawn(async move {
+            let ready = if is_view {
+                status.wait_for_view_ready(&declared).await
+            } else {
+                status.wait_for_dataset_ready(&declared).await
+            };
+            if ready == runtime_status::WaitOutcome::ShuttingDown {
+                return;
+            }
+            if !df.table_instance_is_current(&instance).await {
+                tracing::debug!(
+                    "{table_name} was removed or rebuilt before it was ready; not broadcasting PartitionsLoaded."
+                );
+                return;
+            }
+            let sent = broadcaster
+                .broadcast_partitions_loaded(
+                    table_name.clone(),
+                    partition_expr_bytes,
+                    load.load_sequence(),
+                )
+                .await;
+            tracing::debug!(
+                "Broadcast PartitionsLoaded for {table_name}, whose copy the executors share, to {sent} scheduler(s)"
+            );
+            drop(load);
+        });
     }
 
     /// Periodically drives moka housekeeping so invalidation predicates and
@@ -2338,11 +2414,27 @@ impl Runtime {
 
     /// Fails when the startup check refuses `runtime.state.location`, which
     /// stops startup. Otherwise resolves once the check passes, or at shutdown.
+    ///
+    /// A cluster executor installs its check only once the scheduler's Spicepod
+    /// arrives, so it waits for one until shutdown.
     async fn state_location_refusal(&self) -> Result<()> {
-        let Some(check) = &self.state_location_check else {
-            return Ok(());
-        };
         let shutdown = self.status.shutdown_token();
+        let awaits_check = matches!(
+            self.df.cluster_config.effective_role(),
+            Some(config::ClusterRole::Executor)
+        );
+        let check = loop {
+            if let Some(check) = self.state_location_check.get() {
+                break check;
+            }
+            if !awaits_check {
+                return Ok(());
+            }
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                () = shutdown.cancelled() => return Ok(()),
+            }
+        };
         tokio::select! {
             refused = check.finished() => match refused {
                 Some(reason) => StateLocationRefusedSnafu { reason: reason.to_string() }.fail(),
@@ -2524,6 +2616,10 @@ impl Runtime {
 
         Arc::clone(&self).set_components_initializing().await;
 
+        // Before any catalog or dataset loads: catalog loads can retry
+        // indefinitely, and the state location's log line waits for this.
+        self.declare_location_state().await;
+
         Arc::clone(&self).start_extensions().await;
 
         // Installed before anything can write: the forwarders resolve a table's
@@ -2539,9 +2635,12 @@ impl Runtime {
         let task_history = tokio::spawn({
             let self_clone = Arc::clone(&self);
             async move {
-                if let Err(err) = self_clone.init_task_history().await {
+                if let Err(err) = Arc::clone(&self_clone).init_task_history().await {
                     tracing::warn!("Creating internal task history table: {err}");
                 }
+                // The table has no status before it is built, so readiness cannot wait for it by
+                // its status. Without the table (disabled, or it failed) the runtime still serves.
+                self_clone.status.release_ready_for_components();
             }
         });
 
@@ -2778,6 +2877,20 @@ impl Runtime {
         if unfinished_sources > 0 {
             tracing::warn!(
                 "Shutdown waited {shutdown_timeout:?} for {unfinished_sources} change-data-capture source(s) to record how far their accelerations were advanced, and gave up; each dataset on those sources will be rebuilt from its source on the next start rather than resumed"
+            );
+        }
+
+        // No export arrives now. The exports acknowledged at a dataset's ingest log are
+        // committed before its acceleration closes, so a clean stop leaves the log empty;
+        // what is not committed when the wait ends is replayed at the next start.
+        let uncommitted = otlp_staging::commit_ingest_logs(
+            &self.df,
+            tokio::time::Instant::now() + shutdown_timeout.saturating_sub(start_time.elapsed()),
+        )
+        .await;
+        if !uncommitted.is_empty() {
+            tracing::debug!(
+                "Shutdown waited {shutdown_timeout:?} for the ingest logs of {uncommitted:?} to be committed; the next start replays them"
             );
         }
 

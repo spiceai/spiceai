@@ -38,6 +38,8 @@ mod crash_report;
 mod dependency_logging;
 #[cfg(unix)]
 mod dependency_trust;
+#[cfg(unix)]
+mod exit_with_blocking_work;
 #[cfg(feature = "odbc")]
 mod odbc_driver_path;
 #[cfg(unix)]
