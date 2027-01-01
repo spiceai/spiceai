@@ -85,10 +85,12 @@ impl ObjectStoreContext {
 }
 
 pub(crate) fn get_prefix(url: &Url) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-    match url.scheme() {
+    match runtime_object_store::registry::source_scheme(url.scheme()) {
         "ftp" | "sftp" => Ok(PathBuf::from(url.path())),
         _ => {
-            let (_, obj_prefix) = object_store::parse_url(url)?;
+            let source_scheme = runtime_object_store::registry::source_scheme(url.scheme());
+            let source_url = runtime_object_store::registry::replace_scheme(url, source_scheme)?;
+            let (_, obj_prefix) = object_store::parse_url(&source_url)?;
             let obj_prefix_path = PathBuf::from(&obj_prefix.to_string()); // Convert to std::path::PathBuf
             Ok(obj_prefix_path)
         }
@@ -153,6 +155,18 @@ mod tests {
         let (prefix, regex) = parse_prefix_and_regex(&url, Some("txt".to_string()))?;
         assert_eq!(prefix, "/path/to/file");
         assert_eq!(regex, Some(r"^.*\txt$".to_string()));
+
+        let url =
+            Url::parse("s3+spice-5b2262617265222c2274657874225d-aa://bucket/path/to/file.txt")?;
+        let (prefix, regex) = parse_prefix_and_regex(&url, None)?;
+        assert_eq!(prefix, "path/to/");
+        assert_eq!(regex, Some("file.txt".to_string()));
+
+        let url =
+            Url::parse("ftp+spice-5b2262617265222c2274657874225d-aa://localhost/path/to/file.txt")?;
+        let (prefix, regex) = parse_prefix_and_regex(&url, None)?;
+        assert_eq!(prefix, "/path/to/");
+        assert_eq!(regex, Some("file.txt".to_string()));
         Ok(())
     }
 

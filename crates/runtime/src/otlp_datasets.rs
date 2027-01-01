@@ -684,6 +684,19 @@ pub fn load_failed_message(signal: OtlpSignal, table: &TableReference) -> String
     )
 }
 
+/// Retryable refusal while a dataset still owes replay of acknowledged exports.
+#[must_use]
+pub(crate) fn recovery_pending_export_message(
+    signal: OtlpSignal,
+    table: &TableReference,
+) -> String {
+    format!(
+        "The OpenTelemetry {} export was not stored in dataset '{}': its acknowledged ingest log has not been recovered. Retry after recovery; the dataset status names the cause. See: {OTLP_DOCS}",
+        signal.name(),
+        table.to_quoted_string()
+    )
+}
+
 /// W5, for a signal dataset that failed to load, which holds its signal's exports back.
 #[must_use]
 pub fn refused_while_failed_message(signal: OtlpSignal, table: &TableReference) -> String {
@@ -743,12 +756,23 @@ pub(crate) async fn loaded_targets(
     targets: Vec<StoreTarget>,
     once_tracer: &OnceTracer,
 ) -> Result<Vec<StoreTarget>, String> {
+    // Registration may temporarily remove a table after an ingest-log open
+    // fails. Routing runs before `store_export`, but the recovery barrier
+    // still holds until this table's acknowledged log has been replayed.
+    let recovery_pending = |table: &TableReference| {
+        runtime
+            .and_then(Weak::upgrade)
+            .is_some_and(|runtime| runtime.status().dataset_recovery_pending(table))
+    };
     match readiness(
         targets,
         |table| engine.is_writable(table),
         |table| load_failed(runtime, table),
     ) {
         Readiness::Ready(targets) => with_table_columns(engine, signal, targets).await,
+        Readiness::NotLoaded { table, .. } if recovery_pending(&table) => {
+            Err(recovery_pending_export_message(signal, &table))
+        }
         Readiness::NotLoaded {
             table,
             failed: false,
@@ -1304,7 +1328,7 @@ impl SignalStore {
                 .await
                 {
                     tracing::warn!(
-                        "Failed to store OpenTelemetry {name} in dataset '{}' through a staged batch, so the export was refused and the exporter will retry it. Cause: {}",
+                        "Failed to store OpenTelemetry {name} in dataset '{}' through a staged batch, so the exporter received an error and may retry it. Cause: {}",
                         table.to_quoted_string(),
                         status.message()
                     );

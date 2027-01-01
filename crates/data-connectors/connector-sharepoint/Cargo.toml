@@ -5,6 +5,7 @@ version.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
+autotests = false
 description = "SharePoint data connector for Spice.ai runtime"
 
 [dependencies]
@@ -46,7 +47,11 @@ url.workspace = true
 sharepoint-mock-host = ["graph-rs-sdk/test-util"]
 
 [dev-dependencies]
-runtime = { path = "../../runtime" }
+graph-rs-sdk = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [lints]
 workspace = true
