@@ -65,8 +65,9 @@ steps:
     expect: { rows: [[1, open, x], [2, closed, x], [3, null, x], [4, closed, x], [5, open, x]] }
   - query: SELECT id FROM subset WHERE status = 'open' ORDER BY id
     expect: { rows: [[1], [5]] }
-  - query: SELECT id FROM subset WHERE status = 'closed' AND id > 2 LIMIT 1
-    expect: { rows: [[4]] }
+  # Two rows match and the first row does not, so a limit that is ignored, or applied before the filter, shows.
+  - query: SELECT count(*) AS n FROM (SELECT id FROM subset WHERE status = 'closed' LIMIT 1)
+    expect: { rows: [[1]] }
   - query: SELECT count(*) AS n, max(status) AS m FROM subset WHERE status IS NOT NULL
     expect: { rows: [[4, open]] }
   - query: SELECT count(*) AS n FROM subset
