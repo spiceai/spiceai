@@ -58,16 +58,19 @@ use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::expr::BoundExpression;
+use vortex::expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
 use vortex::io::VortexReadAt;
 use vortex::layout::LayoutReader;
 use vortex::layout::layouts::FilterArrayPin;
+use vortex::layout::layouts::indexed::IndexSession;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::mask::Mask;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
+use vortex::session::SessionExt;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
@@ -166,6 +169,108 @@ fn open_surviving_range() -> bool {
         return enabled;
     }
     *ENABLED
+}
+
+fn open_prune_per_condition() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("SPICED_TEST_OPEN_PRUNE_PER_CONDITION").as_deref() != Ok("0")
+    });
+    #[cfg(test)]
+    if let Some(enabled) = tests::PER_CONDITION.get() {
+        return enabled;
+    }
+    *ENABLED
+}
+
+static OPEN_PRUNE_CONDITIONS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    let counter = global::meter("cayenne")
+        .u64_counter("cayenne_open_prune_conditions_total")
+        .with_description(
+            "Filter conditions evaluated or skipped during per-condition pruning at open.",
+        )
+        .build();
+    for outcome in ["evaluated", "skipped"] {
+        counter.add(0, &[KeyValue::new("outcome", outcome)]);
+    }
+    counter
+});
+
+/// Keep the whole predicate when an index can prune independently of zone statistics
+/// or when splitting could short-circuit a rewrite error the reader would report.
+fn open_pruning_conditions(
+    session: &VortexSession,
+    predicate: &BoundExpression,
+) -> Option<Vec<BoundExpression>> {
+    if !open_prune_per_condition()
+        || session
+            .get_opt::<IndexSession>()
+            .is_some_and(|indexes| indexes.registry().read(|registered| !registered.is_empty()))
+    {
+        return None;
+    }
+
+    let mut conditions = Vec::new();
+    let mut skipped = 0;
+    // An OR must be falsifiable as a whole, even if one of its branches has statistics.
+    for expr in bound_conjuncts(predicate) {
+        match expr.falsify(session) {
+            Ok(Some(_)) => conditions.push(expr),
+            Ok(None) => skipped += 1,
+            Err(_) => return None,
+        }
+    }
+    if skipped > 0 {
+        OPEN_PRUNE_CONDITIONS.add(skipped, &[KeyValue::new("outcome", "skipped")]);
+    }
+    // A sort-key equality can avoid building block readers for most of the other columns.
+    conditions.sort_by_key(|expr| expr.as_opt::<Binary>() != Some(&VortexOperator::Eq));
+    Some(conditions)
+}
+
+/// Only the scan range can shrink here. The scan still applies the full filter.
+async fn prune_at_open(
+    reader: &dyn LayoutReader,
+    session: &VortexSession,
+    predicate: &BoundExpression,
+    mut range: Range<u64>,
+) -> DFResult<Option<Range<u64>>> {
+    let len = usize::try_from(range.end - range.start)
+        .map_err(|_| exec_datafusion_err!("Vortex split row range exceeds usize"))?;
+    let mut mask = Mask::new_true(len);
+    let Some(conditions) = open_pruning_conditions(session, predicate) else {
+        let pruned = evaluate_open_pruning(reader, &range, predicate, mask).await?;
+        return Ok(pruned
+            .first()
+            .zip(pruned.last())
+            .map(|(first, last)| range.start + first as u64..range.start + last as u64 + 1));
+    };
+
+    for condition in conditions {
+        OPEN_PRUNE_CONDITIONS.add(1, &[KeyValue::new("outcome", "evaluated")]);
+        let pruned = evaluate_open_pruning(reader, &range, &condition, mask.clone()).await?;
+        mask = mask & &pruned;
+        let (Some(first), Some(last)) = (mask.first(), mask.last()) else {
+            return Ok(None);
+        };
+        range = range.start + first as u64..range.start + last as u64 + 1;
+        mask = mask.slice(first..=last);
+    }
+    Ok((!range.is_empty()).then_some(range))
+}
+
+async fn evaluate_open_pruning(
+    reader: &dyn LayoutReader,
+    range: &Range<u64>,
+    predicate: &BoundExpression,
+    mask: Mask,
+) -> DFResult<Mask> {
+    #[cfg(test)]
+    tests::record_open_pruning(predicate, range);
+    reader
+        .pruning_evaluation(range, predicate, mask)
+        .map_err(|e| exec_datafusion_err!("Failed to build Vortex zone pruning: {e}"))?
+        .await
+        .map_err(|e| exec_datafusion_err!("Failed to evaluate Vortex zone pruning: {e}"))
 }
 
 fn record_open_range(before: u64, kept: u64) {
@@ -680,11 +785,11 @@ impl FileOpener for VortexOpener {
                 // inherits the whole file's statistics, so `FilePruner` above cannot
                 // separate them; only the zone map can.
                 //
-                // `pruning_evaluation` returns a mask whose false lanes are *proven*
-                // false for the expression, so an all-false mask is a sound skip. The
-                // zone map it reads is memoized on the layout reader, which
-                // `layout_readers` shares with every other split of this file, so the
-                // read happens once per file rather than once per split.
+                // The pruning mask's false lanes are *proven* false for the expression,
+                // so a file with no surviving row is a sound skip. The zone map it
+                // reads is memoized on the layout reader, which `layout_readers` shares
+                // with every other split of this file, so the read happens once per
+                // file rather than once per split.
                 //
                 // The same proof trims the range to its first and last surviving row:
                 // in a file sorted by the filtered column the matches are one slice,
@@ -693,31 +798,21 @@ impl FileOpener for VortexOpener {
                     let prune_range = row_range
                         .clone()
                         .unwrap_or_else(|| 0..layout_reader.row_count());
-                    let prune_len = usize::try_from(prune_range.end - prune_range.start)
-                        .map_err(|_| exec_datafusion_err!("Vortex split row range exceeds usize"))?;
-                    let pruned = layout_reader
-                        .pruning_evaluation(&prune_range, predicate, Mask::new_true(prune_len))
-                        .map_err(|e| {
-                            exec_datafusion_err!("Failed to build Vortex zone pruning: {e}")
-                        })?
-                        .await
-                        .map_err(|e| {
-                            exec_datafusion_err!("Failed to evaluate Vortex zone pruning: {e}")
-                        })?;
-                    if pruned.all_false() {
+                    let Some(range) = prune_at_open(
+                        layout_reader.as_ref(),
+                        &session,
+                        predicate,
+                        prune_range.clone(),
+                    )
+                    .await? else {
                         return Ok(stream::empty().boxed());
-                    }
+                    };
 
                     let before = prune_range.end - prune_range.start;
                     let mut kept = before;
-                    if open_surviving_range() && !pruned.all_true()
-                        && let (Some(first), Some(last)) = (pruned.first(), pruned.last())
-                    {
-                        let range = prune_range.start + first as u64..prune_range.start + last as u64 + 1;
-                        if range != prune_range {
-                            kept = range.end - range.start;
-                            row_range = Some(range);
-                        }
+                    if open_surviving_range() && range != prune_range {
+                        kept = range.end - range.start;
+                        row_range = Some(range);
                     }
                     record_open_range(before, kept);
                 }
@@ -1490,6 +1585,20 @@ mod tests {
         pub(super) static SURVIVING_RANGE: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
+    type PruningCalls = Vec<(BoundExpression, Range<u64>)>;
+
+    thread_local! {
+        pub(super) static PER_CONDITION: Cell<Option<bool>> = const { Cell::new(None) };
+        static PRUNING_CALLS: Cell<Option<PruningCalls>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record_open_pruning(predicate: &BoundExpression, range: &Range<u64>) {
+        if let Some(mut calls) = PRUNING_CALLS.take() {
+            calls.push((predicate.clone(), range.clone()));
+            PRUNING_CALLS.set(Some(calls));
+        }
+    }
+
     /// Called from `VortexOpener::open` immediately before a scan is built.
     pub(super) fn record_scan_built(range: Option<Range<u64>>) {
         SCAN_RANGE.set(range);
@@ -1811,17 +1920,373 @@ mod tests {
         Ok(())
     }
 
+    const ZONE_ROWS: u64 = 8192;
+
+    async fn write_tenant_file(
+        store: &Arc<dyn ObjectStore>,
+        tenants: u64,
+        zones_per_tenant: u64,
+    ) -> anyhow::Result<(SchemaRef, PartitionedFile, VortexFile)> {
+        use datafusion::arrow::array::UInt64Array;
+        use vortex::array::stream::ArrayStreamAdapter;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("TenantId", DataType::UInt64, false),
+            Field::new("EventTime", DataType::UInt64, false),
+            Field::new("Body", DataType::Utf8, false),
+        ]));
+        let dtype = SESSION.arrow().from_arrow_schema(&schema)?;
+        let batch_schema = Arc::clone(&schema);
+        let zone_len = usize::try_from(ZONE_ROWS)?;
+        let batches = stream::iter(0..tenants * zones_per_tenant).map(move |zone| {
+            let start = zone % zones_per_tenant * ZONE_ROWS;
+            let bodies = StringArray::from_iter_values((0..ZONE_ROWS).map(|row| {
+                let id = zone * (ZONE_ROWS / 2) + row / 2;
+                let marker = if id.is_multiple_of(4) { "abcx" } else { "defg" };
+                format!("{marker}{}", format!("{id:016x}").repeat(16))
+            }));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&batch_schema),
+                vec![
+                    Arc::new(UInt64Array::from(vec![zone / zones_per_tenant; zone_len])),
+                    Arc::new(UInt64Array::from_iter_values(start..start + ZONE_ROWS)),
+                    Arc::new(bodies),
+                ],
+            )
+            .map_err(|e| vortex_err!("{e}"))?;
+            SESSION
+                .arrow()
+                .from_arrow_record_batch(batch, &batch_schema)
+        });
+        let path = "tenant.vortex";
+        let mut write = ObjectStoreWrite::new(Arc::clone(store), &Path::from(path)).await?;
+        let summary = SESSION
+            .write_options()
+            .write(&mut write, ArrayStreamAdapter::new(dtype, batches))
+            .await?;
+        write.shutdown().await?;
+        let file = PartitionedFile::new(path, summary.size());
+        let vxf = SESSION
+            .open_options()
+            .open_object_store(store, file.object_meta.location.clone())
+            .await?;
+        Ok((schema, file, vxf))
+    }
+
+    fn body_layout(vxf: &VortexFile) -> anyhow::Result<(usize, usize, usize)> {
+        let root = vxf.footer().layout();
+        let body = root
+            .child_names()
+            .zip(root.children()?)
+            .find(|(name, _)| name.as_ref() == "Body")
+            .expect("text column")
+            .1;
+        let data = body.children()?.into_iter().next().expect("zoned data");
+        assert_eq!(data.encoding_id().as_ref(), "vortex.chunked");
+        let mut nodes = 0;
+        let mut dictionaries = 0;
+        for node in body.depth_first_traversal() {
+            nodes += 1;
+            dictionaries += usize::from(node?.encoding_id().as_ref() == "vortex.dict");
+        }
+        Ok((data.nchildren(), nodes, dictionaries))
+    }
+
+    fn projected_ids(batches: &[RecordBatch]) -> impl Iterator<Item = u64> {
+        use datafusion::arrow::datatypes::UInt64Type;
+
+        batches.iter().flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+    }
+
+    #[tokio::test]
+    async fn open_prunes_tenant_before_time_and_skips_undecidable_text() -> anyhow::Result<()> {
+        use VortexOperator::{Eq, Gte, Lt};
+        use vortex::array::scalar_fn::fns::like::Like;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let (schema, file, vxf) = write_tenant_file(&store, 4, 4).await?;
+        let (chunks, _, _) = body_layout(&vxf)?;
+        assert!(
+            chunks > 1,
+            "expected a multi-block Body, got {chunks} chunks"
+        );
+        let tenant = ident("TenantId").eq(lit(2_u64));
+        let lower = ident("EventTime").gt_eq(lit(ZONE_ROWS));
+        let upper = ident("EventTime").lt(lit(3 * ZONE_ROWS));
+        let full = 0..16 * ZONE_ROWS;
+        let slice = 8 * ZONE_ROWS..12 * ZONE_ROWS;
+        let times = ZONE_ROWS..3 * ZONE_ROWS;
+        for prefix in [false, true] {
+            let text = ident("Body").like(lit(if prefix { "abc%" } else { "%x%" }));
+            let predicate = if prefix {
+                text.and(lower.clone())
+                    .and(upper.clone())
+                    .and(tenant.clone())
+            } else {
+                tenant
+                    .clone()
+                    .and(lower.clone())
+                    .and(upper.clone())
+                    .and(text)
+            };
+            let filter = logical2physical(&predicate, &schema);
+            let mut opener = make_opener(
+                Arc::clone(&store),
+                TableSchema::from(Arc::clone(&schema)),
+                Some(filter),
+            );
+            opener.projection = ProjectionExprs::from_indices(&[1], &schema);
+            opener.has_output_ordering = true;
+            let mut expected = vec![(Some(Eq), full.clone())];
+            if prefix {
+                expected.push((None, slice.clone()));
+            }
+            expected.extend([
+                (Some(Gte), slice.clone()),
+                (Some(Lt), 9 * ZONE_ROWS..12 * ZONE_ROWS),
+            ]);
+            for enabled in [false, true] {
+                PER_CONDITION.set(Some(enabled));
+                SURVIVING_RANGE.set(Some(true));
+                PRUNING_CALLS.set(Some(Vec::new()));
+                let batches = opener
+                    .open(file.clone())?
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                let calls = PRUNING_CALLS.take().expect("pruning trace");
+                let rows = projected_ids(&batches).collect_vec();
+                assert_eq!(rows, times.clone().filter(|row| row % 8 < 2).collect_vec());
+                assert_eq!(SCAN_RANGE.take(), Some(9 * ZONE_ROWS..11 * ZONE_ROWS));
+                if enabled {
+                    let trace = calls
+                        .into_iter()
+                        .map(|(expr, range)| {
+                            assert!(expr.is::<Binary>() || expr.is::<Like>());
+                            (expr.as_opt::<Binary>().copied(), range)
+                        })
+                        .collect_vec();
+                    assert_eq!(trace, expected, "prefix={prefix}");
+                } else {
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].1, full);
+                    let conditions = bound_conjuncts(&calls[0].0);
+                    assert_eq!(conditions.len(), 4);
+                    assert!(conditions.iter().any(BoundExpression::is::<Like>));
+                }
+            }
+        }
+
+        PER_CONDITION.set(Some(true));
+        // The text branch can match in any tenant, so the OR cannot prune on equality alone.
+        let either = tenant.or(ident("Body").like(lit("%x%")));
+        let filter = logical2physical(&either, &schema);
+        let mut opener = make_opener(store, TableSchema::from(schema), Some(filter));
+        opener.has_output_ordering = true;
+        PRUNING_CALLS.set(Some(Vec::new()));
+        let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(PRUNING_CALLS.take(), Some(vec![]));
+        assert_eq!(SCAN_RANGE.take(), None);
+        let rows = projected_ids(&batches);
+        let expected = full
+            .filter(|id| slice.contains(id) || id % 8 < 2)
+            .map(|id| id / (4 * ZONE_ROWS));
+        assert!(rows.eq(expected));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_preserves_rewrite_errors_even_when_equality_excludes_file() -> anyhow::Result<()>
+    {
+        use vortex::array::scalar_fn::{ScalarFnId, ScalarFnVTable, fns::like::Like};
+        use vortex::expr::stats::{StatsSessionExt, rewrite::StatsRewriteRule};
+
+        #[derive(Debug)]
+        struct FailedRewrite;
+        impl StatsRewriteRule for FailedRewrite {
+            fn scalar_fn_id(&self) -> ScalarFnId {
+                Like.id()
+            }
+
+            fn falsify(
+                &self,
+                _: &BoundExpression,
+                _: &VortexSession,
+            ) -> VortexResult<Option<BoundExpression>> {
+                Err(vortex_err!("injected LIKE rewrite failure"))
+            }
+        }
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "rewrite.vortex";
+        let (schema, size) =
+            write_keyed(Arc::clone(&store), path, "KeyId", vec![Some(1), Some(2)]).await?;
+        let predicate = ident("KeyId").eq(lit(9_i64)).and(col("p").like(lit("%x%")));
+        let filter = logical2physical(&predicate, &schema);
+        let mut opener = make_opener(store, TableSchema::from(schema), Some(filter));
+        opener.session = VortexSession::default();
+        opener.session.stats().register_rewrite(FailedRewrite);
+        for enabled in [false, true] {
+            PER_CONDITION.set(Some(enabled));
+            let result = opener.open(PartitionedFile::new(path, size))?.await;
+            let Err(error) = result else {
+                anyhow::bail!("missing reader rewrite error with per_condition={enabled}");
+            };
+            assert!(
+                error.to_string().contains("injected LIKE rewrite failure"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn process_cpu_us() -> u128 {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: the output buffer is writable and only read after a successful call.
+        let result = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+        assert_eq!(
+            result,
+            0,
+            "getrusage failed: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: getrusage initialized the buffer.
+        let usage = unsafe { usage.assume_init() };
+        [usage.ru_utime, usage.ru_stime]
+            .into_iter()
+            .map(|time| {
+                u128::try_from(time.tv_sec).expect("nonnegative seconds") * 1_000_000
+                    + u128::try_from(time.tv_usec).expect("nonnegative microseconds")
+            })
+            .sum()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "release measurement of open-time zone pruning and complete scans"]
+    async fn measure_open_prune_per_condition() -> anyhow::Result<()> {
+        use std::time::Instant;
+
+        const TENANTS: u64 = 64;
+        const ZONES: u64 = 6;
+        const TENANT: u64 = 32;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let (schema, file, vxf) = write_tenant_file(&store, TENANTS, ZONES).await?;
+        let (chunks, nodes, dictionaries) = body_layout(&vxf)?;
+        println!(
+            "tenants={TENANTS} rows={} bytes={} Body chunks={chunks} nodes={nodes} dictionaries={dictionaries}",
+            vxf.row_count(),
+            file.object_meta.size
+        );
+        assert!(chunks >= 300, "need several hundred text blocks");
+        SURVIVING_RANGE.set(Some(true));
+        for text in [true, false] {
+            let mut predicate = ident("TenantId")
+                .eq(lit(TENANT))
+                .and(ident("EventTime").gt_eq(lit(ZONE_ROWS)))
+                .and(ident("EventTime").lt(lit(3 * ZONE_ROWS)));
+            if text {
+                predicate = predicate.and(ident("Body").like(lit("%x%")));
+            }
+            let filter = logical2physical(&predicate, &schema);
+            let bound = DefaultExpressionConvertor::default()
+                .convert_predicate(filter.as_ref())?
+                .bind(vxf.dtype())?;
+            let mut opener = make_opener(
+                Arc::clone(&store),
+                TableSchema::from(Arc::clone(&schema)),
+                Some(filter),
+            );
+            opener.projection = ProjectionExprs::from_indices(&[1], &schema);
+            opener.has_output_ordering = true;
+            let start = (TENANT * ZONES + 1) * ZONE_ROWS;
+            let expected = (ZONE_ROWS..3 * ZONE_ROWS)
+                .filter(|row| !text || row % 8 < 2)
+                .collect_vec();
+
+            // Bracket the enabled arm with two independent baseline samples to expose noise.
+            let mut samples: [[Vec<u128>; 4]; 3] = Default::default();
+            for round in 0..=500 {
+                for arm in [0, 1, 2, 2, 1, 0] {
+                    PER_CONDITION.set(Some(arm == 1));
+                    // Use a fresh reader for every probe so no open inherits cached block readers.
+                    let reader = vxf.layout_reader()?;
+                    let cpu = process_cpu_us();
+                    let wall = Instant::now();
+                    let range =
+                        prune_at_open(reader.as_ref(), &SESSION, &bound, 0..vxf.row_count())
+                            .await?;
+                    let prune_wall = wall.elapsed().as_micros();
+                    let prune_cpu = process_cpu_us() - cpu;
+                    assert_eq!(range, Some(start..start + 2 * ZONE_ROWS));
+                    drop(reader);
+
+                    let cpu = process_cpu_us();
+                    let wall = Instant::now();
+                    let batches = opener
+                        .open(file.clone())?
+                        .await?
+                        .try_collect::<Vec<_>>()
+                        .await?;
+                    let scan_wall = wall.elapsed().as_micros();
+                    let scan_cpu = process_cpu_us() - cpu;
+                    let rows = projected_ids(&batches);
+                    assert!(rows.eq(expected.iter().copied()));
+                    if round > 0 {
+                        for (series, value) in samples[arm]
+                            .iter_mut()
+                            .zip([prune_wall, prune_cpu, scan_wall, scan_cpu])
+                        {
+                            series.push(value);
+                        }
+                    }
+                }
+            }
+            println!(
+                "text={text} rows_per_scan={} us_per_open as mean/p99: arm n prune_wall prune_cpu scan_wall scan_cpu",
+                expected.len()
+            );
+            for (name, series) in ["off", "on", "off_repeat"].into_iter().zip(samples) {
+                let n = series[0].len();
+                let [pw, pc, sw, sc] = series.map(|mut times| {
+                    times.sort_unstable();
+                    let mean = times.iter().sum::<u128>() / n as u128;
+                    format!("{mean}/{}", times[(n * 99).div_ceil(100) - 1])
+                });
+                println!("{name} {n} {pw} {pc} {sw} {sc}");
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RangeCase {
+        Middle,
+        SelectionAndLimit,
+        BothEnds,
+        CrossColumnOr,
+        NoMatch,
+    }
+
     #[rstest]
-    #[case::middle(false, false)]
-    #[case::selection_and_limit(false, true)]
-    #[case::both_ends(true, false)]
+    #[case::middle(RangeCase::Middle)]
+    #[case::selection_and_limit(RangeCase::SelectionAndLimit)]
+    #[case::both_ends(RangeCase::BothEnds)]
+    #[case::cross_column_or(RangeCase::CrossColumnOr)]
+    #[case::no_match(RangeCase::NoMatch)]
     #[tokio::test]
     async fn surviving_range_preserves_matching_rows(
-        #[case] both_ends: bool,
-        #[case] limited: bool,
+        #[case] case: RangeCase,
     ) -> anyhow::Result<()> {
         use datafusion::arrow::array::UInt64Array;
-        use datafusion::arrow::datatypes::UInt64Type;
 
         // Each key occupies one default zone. Row IDs distinguish matches within a key.
         const ZONE: u64 = 8192;
@@ -1840,12 +2305,39 @@ mod tests {
             ],
         )?;
         let size = write_arrow_to_vortex(Arc::clone(&store), path, batch).await?;
-        let predicate = if both_ends {
-            ident("KeyId")
-                .eq(lit(0_u64))
-                .or(ident("KeyId").eq(lit(15_u64)))
-        } else {
-            ident("KeyId").eq(lit(8_u64))
+        let first = 8 * ZONE;
+        let middle = ident("KeyId").eq(lit(8_u64));
+        let either = middle.clone().or(ident("RowId").lt(lit(ZONE)));
+        let (predicate, narrowed, expected): (_, _, Vec<u64>) = match case {
+            RangeCase::Middle | RangeCase::SelectionAndLimit => (
+                middle.and(ident("RowId").lt(lit(10 * ZONE))),
+                Some(first..first + ZONE),
+                if case == RangeCase::SelectionAndLimit {
+                    vec![first + 1, first + 3, first + 4]
+                } else {
+                    (first..first + ZONE).collect()
+                },
+            ),
+            RangeCase::BothEnds => (
+                ident("KeyId")
+                    .eq(lit(0_u64))
+                    .or(ident("KeyId").eq(lit(15_u64))),
+                None,
+                (0..ZONE).chain(ROWS - ZONE..ROWS).collect(),
+            ),
+            RangeCase::CrossColumnOr => (
+                either,
+                Some(0..first + ZONE),
+                (0..ZONE).chain(first..first + ZONE).collect(),
+            ),
+            // Only the hole between the two matching zones is inside these bounds.
+            RangeCase::NoMatch => (
+                either
+                    .and(ident("RowId").gt_eq(lit(ZONE)))
+                    .and(ident("RowId").lt(lit(first))),
+                None,
+                vec![],
+            ),
         };
         let table = TableSchema::from(Arc::clone(&schema));
         let filter = logical2physical(&predicate, table.table_schema());
@@ -1853,7 +2345,7 @@ mod tests {
         opener.has_output_ordering = true;
         opener.projection = ProjectionExprs::from_indices(&[1], &schema);
         let mut file = PartitionedFile::new(path, size);
-        let first = 8 * ZONE;
+        let limited = case == RangeCase::SelectionAndLimit;
         if limited {
             // A nonzero byte split exercises file-relative selections and cached boundaries.
             file = PartitionedFile::new_with_range(
@@ -1879,14 +2371,8 @@ mod tests {
             opener.limit = Some(3);
         }
 
-        let expected: Vec<_> = if limited {
-            vec![first + 1, first + 3, first + 4]
-        } else if both_ends {
-            (0..ZONE).chain(ROWS - ZONE..ROWS).collect()
-        } else {
-            (first..first + ZONE).collect()
-        };
-        for enabled in [false, true] {
+        for (enabled, per_condition) in [false, true].into_iter().cartesian_product([false, true]) {
+            PER_CONDITION.set(Some(per_condition));
             SURVIVING_RANGE.set(Some(enabled));
             take_scans_built();
             let batches = opener
@@ -1895,20 +2381,23 @@ mod tests {
                 .try_collect::<Vec<_>>()
                 .await?;
             SURVIVING_RANGE.set(None);
-            assert_eq!(take_scans_built(), 1);
-            let range = if enabled && !both_ends {
-                Some(first..first + ZONE)
-            } else if limited {
-                Some(4 * ZONE..12 * ZONE)
+            PER_CONDITION.set(None);
+            assert_eq!(take_scans_built(), usize::from(case != RangeCase::NoMatch));
+            let range = if enabled {
+                narrowed.clone()
             } else {
-                None
+                limited.then_some(4 * ZONE..12 * ZONE)
             };
-            assert_eq!(SCAN_RANGE.take(), range, "enabled={enabled}");
-            let mut rows = Vec::new();
-            for batch in batches {
-                rows.extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
-            }
-            assert_eq!(rows, expected, "enabled={enabled}");
+            assert_eq!(
+                SCAN_RANGE.take(),
+                range,
+                "enabled={enabled}, per_condition={per_condition}"
+            );
+            let rows = projected_ids(&batches).collect_vec();
+            assert_eq!(
+                rows, expected,
+                "enabled={enabled}, per_condition={per_condition}"
+            );
         }
         Ok(())
     }
