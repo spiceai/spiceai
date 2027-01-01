@@ -543,6 +543,8 @@ pub(crate) struct WritePolicy {
     /// (`MAX_BUFFERED_PARTITION_BYTES` divided by this), so the pass holds no
     /// more than one write would.
     pub(crate) side_by_side_writes: usize,
+    /// The caller already cut a sorted stream at a file boundary.
+    pub(crate) single_file: bool,
 }
 
 /// Which commit registers the lookup runs a write observes.
@@ -579,6 +581,7 @@ impl WritePolicy {
         sort_input_bytes: None,
         marks_unsketched: true,
         side_by_side_writes: 1,
+        single_file: false,
     };
 
     /// The append of a refresh, written as one, into a table that holds rows. It
@@ -621,6 +624,7 @@ impl WritePolicy {
         sort_input_bytes: None,
         marks_unsketched: false,
         side_by_side_writes: 1,
+        single_file: false,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -636,6 +640,7 @@ impl WritePolicy {
         sort_input_bytes: None,
         marks_unsketched: false,
         side_by_side_writes: 1,
+        single_file: false,
     };
 
     /// This policy, for a write of new rows: its files are committed as

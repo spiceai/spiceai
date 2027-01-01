@@ -2336,6 +2336,40 @@ impl Trio {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_merge_on_a_replica_recuts_compressed_files_before_commit() {
+    let trio = Trio::with_batches("wide_replica", 10).await;
+    let writer = &trio.writer.table;
+    let files = writer
+        .list_snapshot_files_with_sizes(&writer.get_current_snapshot_id())
+        .await
+        .expect("list inputs");
+    let smallest = files.iter().map(|(_, size)| *size).min().expect("input");
+    let target = smallest * 2;
+    for instance in [&trio.writer, &trio.others[0]] {
+        instance
+            .table
+            .context
+            .test_wide_last_merge
+            .store(true, Ordering::Relaxed);
+        instance
+            .table
+            .context
+            .set_compaction_picker(4, i64::try_from(target).expect("small target"));
+    }
+    let merge = trio.hand_out().await.expect("a Mid merge");
+    assert_eq!(input_names(&merge).len(), 4);
+    let tiers = writer.context.compaction_picker_config().tiers;
+    assert_eq!(tiers.last_merge_files(merge.input_bytes()), 2);
+    let merged = trio.merge(0, &merge).await;
+    // The tiny inputs mostly hold footers. Two cuts would both fall below the floor.
+    assert_eq!(merged.outputs.len(), 1);
+    assert_eq!(merged.rows_written, 40);
+    assert_eq!(trio.commit(&merged).await, MergeCommitOutcome::Committed);
+    assert_eq!(trio.files().await.len(), 7);
+    trio.assert_rows().await;
+}
+
 fn input_names(merge: &HandedOutMerge) -> BTreeSet<String> {
     merge
         .inputs

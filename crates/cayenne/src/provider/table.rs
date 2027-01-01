@@ -32,6 +32,7 @@ limitations under the License.
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
 mod handed_out_merges;
+mod last_merge;
 mod native_fts_demo;
 pub use handed_out_merges::MergeCommitOutcome;
 pub use native_fts_demo::TextQueryHold;
@@ -7631,6 +7632,7 @@ impl MemTierCheckpointGuards {
 /// What the encode half of a subset rewrite reads and where it writes
 /// ([`CayenneTableProvider::encode_subset_rewrite`]).
 struct SubsetEncode<'a> {
+    tier: super::compaction::Tier,
     picked_files: CapturedSnapshotFiles,
     picked_bytes: u64,
     /// The rows the catalog records for the picked files, which their merge must
@@ -20562,6 +20564,7 @@ impl CayenneTableProvider {
             sort_input_bytes,
             marks_unsketched,
             side_by_side_writes,
+            single_file,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -20853,6 +20856,11 @@ impl CayenneTableProvider {
                 Some(config) => Arc::new(self.context.file_format().with_write_shard(config)),
                 None => Arc::clone(self.context.file_format()),
             },
+        };
+        let write_format = if single_file {
+            Arc::new(write_format.without_size_rolling())
+        } else {
+            write_format
         };
         let write_format = if self
             .dataset_storage
@@ -32761,7 +32769,15 @@ impl CayenneTableProvider {
             number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
-        let candidate = self.with_position_deleted_files(candidate, pick_from);
+        // Extra files named by deletes can belong to a different hour. Their
+        // vectors stay with the unpicked files until those files are merged.
+        let candidate =
+            if cfg.tiers.wide_last_merge && candidate.tier == super::compaction::Tier::Mid {
+                telemetry::cayenne::track_last_merge(telemetry::cayenne::LastMergeOutcome::Picked);
+                candidate
+            } else {
+                self.with_position_deleted_files(candidate, pick_from)
+            };
         let candidate = self.pick_within_one_merge(candidate, pick_from);
         if candidate
             .paths
@@ -32996,7 +33012,8 @@ impl CayenneTableProvider {
     ///
     /// A partitioned table decides whether to merge from its files that can merge
     /// ([`files_that_can_merge`]), as an unpartitioned table with those files
-    /// would: keys that each hold fewer small files than would trigger a merge on
+    /// would, except that a wide Mid merge qualifies and runs within one key.
+    /// Keys that each hold fewer small files than would trigger a merge on
     /// their own still merge once the table as a whole holds enough. A key's lone
     /// file never counts. A table keyed by time holds one in each closed hour, and
     /// they would keep a tier qualified, so every pass would merge the current
@@ -33695,6 +33712,7 @@ impl CayenneTableProvider {
         //    the destination alongside the carried files, in merge groups.
         let encoded = self
             .encode_subset_rewrite(SubsetEncode {
+                tier: candidate.tier,
                 picked_files,
                 picked_bytes: candidate.total_bytes,
                 picked_row_count,
@@ -34266,6 +34284,7 @@ impl CayenneTableProvider {
     /// error the caller discards what was written.
     async fn encode_subset_rewrite(&self, pass: SubsetEncode<'_>) -> Result<SubsetEncoded> {
         let SubsetEncode {
+            tier,
             picked_files,
             picked_bytes,
             picked_row_count,
@@ -34303,7 +34322,9 @@ impl CayenneTableProvider {
         // writer, which keeps the sorted stream in order across the files it rolls. A
         // partitioned table's merge keeps its order under either shape: its write splits rows
         // by key in one sink, which keeps each key's rows in arrival order.
-        let one_writer = append_only || sorted_run_output;
+        let tiers = self.context.compaction_picker_config().tiers;
+        let wide = tiers.wide_last_merge && tier == super::compaction::Tier::Mid;
+        let one_writer = wide || append_only || sorted_run_output;
         // One writer encodes about a core's worth of input a second, whatever the pass
         // picked, so a large pick is split into groups of whole files, each merged and
         // encoded on its own writer, side by side, into this pass's snapshot. Each group
@@ -34344,13 +34365,15 @@ impl CayenneTableProvider {
             } else {
                 1
             };
-            let min_group_bytes = self.context.compaction_picker_config().tiers.mid_max_bytes;
+            // Small merges keep the same splitting floor as the settled bound moves.
+            let min_group_bytes = tiers.target_file_size / 2;
             #[cfg(test)]
             let (max_groups, min_group_bytes) = match self.test_merge_groups.load(Ordering::Acquire)
             {
                 0 => (max_groups, min_group_bytes),
                 forced => (forced, 0),
             };
+            let max_groups = tiers.max_groups(tier, max_groups);
             if self.partition_key.is_some() {
                 let keys: Vec<Option<Arc<[String]>>> =
                     picked_files.files.iter().map(file_partition_tags).collect();
@@ -34438,21 +34461,20 @@ impl CayenneTableProvider {
         } else {
             None
         };
-        let planned = match grouped {
-            Some(planned) => Ok(planned),
-            None => {
-                self.plan_subset_merge_groups(
-                    &state,
-                    scan_snapshot_id,
-                    &scan_ordering,
-                    &order,
-                    std::slice::from_ref(&picked_files),
-                )
-                .await
-            }
+        let plan_whole = || {
+            self.plan_subset_merge_groups(
+                &state,
+                scan_snapshot_id,
+                &scan_ordering,
+                &order,
+                std::slice::from_ref(&picked_files),
+            )
         };
-        #[cfg_attr(not(test), expect(unused_mut, reason = "a test drops a planned group"))]
-        let (mut to_write, deletion_plans, key_deletions) = planned?;
+        let planned = match grouped {
+            Some(planned) => planned,
+            None => plan_whole().await?,
+        };
+        let (mut to_write, mut deletion_plans, mut key_deletions) = planned;
         #[cfg(test)]
         self.test_last_merge_group_count
             .store(to_write.len(), Ordering::Release);
@@ -34493,32 +34515,107 @@ impl CayenneTableProvider {
         };
         let target_file_size = self.context.target_file_size_bytes();
         let task_ctx = state.task_ctx();
-        // Every group's write runs to its end before any error is returned: a write
-        // dropped mid-file could leave its writer finishing files in the snapshot
-        // while the error path below removes it.
-        let write_results = futures::future::join_all(to_write.iter().map(|plan| {
-            let task_ctx = Arc::clone(&task_ctx);
-            async move {
-                let stream = datafusion_physical_plan::execute_stream(Arc::clone(plan), task_ctx)
-                    .map_err(|source| Error::DataFusion { source })?;
-                self.write_to_snapshot(
-                    stream,
-                    target_file_size,
-                    new_snapshot_id,
-                    target_partitions,
-                    estimated_bytes,
-                    write_policy,
+        let rows_written = if wide {
+            let mut count = tiers.last_merge_files(picked_bytes);
+            let mut rows = picked_row_count.map(|n| n.saturating_sub(positions_applied));
+            // Without a manifest count, or with a key filter, count the live
+            // rows first. Replan to keep deletion accounting per execution.
+            if count > 1 && (rows.is_none() || key_deletions) {
+                let stream = datafusion_physical_plan::execute_stream(
+                    Arc::clone(&deletion_plans[0]),
+                    Arc::clone(&task_ctx),
                 )
-                .await
+                .map_err(|source| Error::DataFusion { source })?;
+                rows = Some(
+                    stream
+                        .try_fold(0_u64, |total, batch| async move {
+                            Ok(total.saturating_add(batch.num_rows() as u64))
+                        })
+                        .await
+                        .map_err(|source| Error::DataFusion { source })?,
+                );
+                (to_write, deletion_plans, key_deletions) = plan_whole().await?;
             }
-        }))
-        .await;
+            loop {
+                let stream = datafusion_physical_plan::execute_stream(
+                    Arc::clone(&to_write[0]),
+                    Arc::clone(&task_ctx),
+                )
+                .map_err(|source| Error::DataFusion { source })?;
+                let (written, files) = self
+                    .write_last_merge(
+                        stream,
+                        new_snapshot_id,
+                        write_policy,
+                        rows.unwrap_or_default(),
+                        count,
+                    )
+                    .await?;
+                let bytes = files.iter().map(|(_, size)| *size).sum::<u64>();
+                if files.len() <= 1 || files.iter().all(|(_, size)| *size >= tiers.mid_max_bytes) {
+                    telemetry::cayenne::track_last_merge_io(
+                        (picked_bytes, picked_files.files.len()),
+                        (bytes, files.len()),
+                    );
+                    break written;
+                }
+                // Compression can shrink even an equal share below the floor.
+                // Discard only this attempt's unpublished files before recutting.
+                if count <= 1 {
+                    return Err(Error::Internal {
+                        table: self.table_name().to_owned(),
+                        message: "A single last-merge cut produced multiple undersized files"
+                            .to_string(),
+                    });
+                }
+                if self.data_in_object_native_location() {
+                    // A replica never deletes uploads. The orphan sweep takes them.
+                    self.uncommitted_files.drop_files(
+                        new_snapshot_id,
+                        files.iter().filter_map(|(path, _)| path.filename()),
+                    );
+                } else {
+                    self.remove_snapshot_files(
+                        new_snapshot_id,
+                        files.into_iter().map(|(path, _)| path).collect(),
+                    )
+                    .await?;
+                }
+                count = (count - 1).min(tiers.last_merge_files(bytes));
+                rows = Some(written);
+                (to_write, deletion_plans, key_deletions) = plan_whole().await?;
+                telemetry::cayenne::track_last_merge(telemetry::cayenne::LastMergeOutcome::Recut);
+            }
+        } else {
+            // Every group's write runs to its end before any error is returned: a write
+            // dropped mid-file could leave its writer finishing files in the snapshot
+            // while the error path below removes it.
+            let write_results = futures::future::join_all(to_write.iter().map(|plan| {
+                let task_ctx = Arc::clone(&task_ctx);
+                async move {
+                    let stream =
+                        datafusion_physical_plan::execute_stream(Arc::clone(plan), task_ctx)
+                            .map_err(|source| Error::DataFusion { source })?;
+                    self.write_to_snapshot(
+                        stream,
+                        target_file_size,
+                        new_snapshot_id,
+                        target_partitions,
+                        estimated_bytes,
+                        write_policy,
+                    )
+                    .await
+                }
+            }))
+            .await;
 
-        let mut rows_written: u64 = 0;
-        for result in write_results {
-            let (rows, _ops, _stats) = result?;
-            rows_written = rows_written.saturating_add(rows);
-        }
+            let mut rows_written: u64 = 0;
+            for result in write_results {
+                let (rows, _ops, _stats) = result?;
+                rows_written = rows_written.saturating_add(rows);
+            }
+            rows_written
+        };
         let rows_deleted_by_filters = deletion_plans
             .iter()
             .map(rows_deleted_by)

@@ -333,6 +333,35 @@ impl CayenneTableProvider {
         }))
     }
 
+    // A wide pick never adds files outside its tier. Recover the tier
+    // from the existing file list so the hand-out format stays unchanged.
+    fn handed_out_tier(&self, merge: &HandedOutMerge) -> Tier {
+        let tiers = self.context.compaction_picker_config().tiers;
+        if tiers.wide_last_merge
+            && merge.current_files
+            && merge
+                .inputs
+                .iter()
+                .flat_map(|input| &input.files)
+                .all(|file| Tier::classify(file.size, &tiers) == Some(Tier::Mid))
+        {
+            Tier::Mid
+        } else {
+            Tier::Small
+        }
+    }
+
+    /// The writer and the instance running the merge use the same claim window.
+    #[must_use]
+    pub fn claim_for_merge(&self, merge: &HandedOutMerge) -> std::time::Duration {
+        let claim = self.handed_out_merge_claim(merge.input_bytes());
+        if self.handed_out_tier(merge) == Tier::Mid {
+            claim.max(std::time::Duration::from_mins(3))
+        } else {
+            claim
+        }
+    }
+
     /// Chooses and holds small files for an instance that asks for a merge.
     pub(super) async fn hand_out_small_files(
         &self,
@@ -356,7 +385,7 @@ impl CayenneTableProvider {
             bytes = picked.bytes,
             "Handed out a small-file merge to another instance"
         );
-        let expires_at = Instant::now() + self.handed_out_merge_claim(picked.bytes);
+        let expires_at = Instant::now() + self.claim_for_merge(&merge);
         self.handed_out_merges.lock().assigned.insert(
             merge.id.clone(),
             Assigned {
@@ -469,6 +498,7 @@ impl CayenneTableProvider {
         let rows_deleted: u64 = applied_deletes.values().sum();
         let encoded = self
             .encode_subset_rewrite(SubsetEncode {
+                tier: self.handed_out_tier(merge),
                 picked_files: files,
                 picked_bytes: input.files.iter().map(|file| file.size).sum(),
                 picked_row_count: Some(rows),

@@ -180,7 +180,7 @@ impl AcceleratedStore for CayenneStore {
     fn merge_needs(&self, merge: &[u8]) -> Result<MergeNeeds, BoxError> {
         let merge = cayenne::HandedOutMerge::from_bytes(self.0.table_name(), merge)?;
         Ok(MergeNeeds {
-            claimed_for: self.0.handed_out_merge_claim(merge.input_bytes()),
+            claimed_for: self.0.claim_for_merge(&merge),
             bytes: merge.input_bytes(),
             bake: merge.is_bake(),
         })

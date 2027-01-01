@@ -432,6 +432,10 @@ pub(crate) fn compaction_runtime_env() -> Option<Arc<RuntimeEnv>> {
     COMPACTION_RUNTIME_ENV.read().clone()
 }
 
+static WIDE_LAST_MERGE: LazyLock<bool> = LazyLock::new(|| {
+    !cfg!(test) && std::env::var("SPICED_TEST_WIDE_LAST_MERGE").as_deref() != Ok("0")
+});
+
 /// Tier thresholds derived from `target_vortex_file_size_mb`.
 ///
 /// `small_max_bytes` = `target_vortex_file_size_bytes` / 4 — anything below
@@ -445,22 +449,57 @@ pub(crate) fn compaction_runtime_env() -> Option<Arc<RuntimeEnv>> {
 /// the target, most often below it, so a full file is usually at least half the
 /// target and a merge of such files would only rewrite them into as many files
 /// again.
+///
+/// With wide last merges, the Mid tier waits for four targets per partition
+/// and settles files at three quarters of the target to narrow their key ranges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompactionTiers {
     pub small_max_bytes: u64,
     pub mid_max_bytes: u64,
     pub target_file_size: u64,
+    pub wide_last_merge: bool,
 }
 
 impl CompactionTiers {
     #[must_use]
     pub(crate) fn from_target_file_size_bytes(target_file_size_bytes: u64) -> Self {
-        // A misconfigured target of 0 still produces deterministic tiers.
+        Self::with_wide_last_merge(target_file_size_bytes, *WIDE_LAST_MERGE)
+    }
+
+    pub(crate) fn with_wide_last_merge(target_file_size_bytes: u64, wide_last_merge: bool) -> Self {
+        let half = target_file_size_bytes / 2;
         Self {
             small_max_bytes: target_file_size_bytes / 4,
-            mid_max_bytes: target_file_size_bytes / 2,
+            mid_max_bytes: if wide_last_merge {
+                target_file_size_bytes - target_file_size_bytes.div_ceil(4)
+            } else {
+                half
+            },
             target_file_size: target_file_size_bytes,
+            wide_last_merge,
         }
+    }
+
+    pub(crate) fn max_groups(self, tier: Tier, available: usize) -> usize {
+        if self.wide_last_merge && tier == Tier::Mid {
+            1
+        } else {
+            available
+        }
+    }
+
+    fn mid_threshold(self) -> u64 {
+        if self.wide_last_merge {
+            self.merge_bytes()
+        } else {
+            self.target_file_size
+        }
+    }
+
+    // A pick limited by memory or the requesting instance may not fill every cut.
+    pub(crate) fn last_merge_files(self, bytes: u64) -> u64 {
+        let near_target = bytes.div_ceil(self.target_file_size.max(1));
+        near_target.min(bytes / self.mid_max_bytes.max(1)).max(1)
     }
 
     /// Files below this size, a sixteenth of the Small tier's bound (4 MiB at
@@ -611,6 +650,12 @@ pub(crate) fn mergeable_files_of_key<P>(
         }
     }
     key_merge_files(&mut small, Tier::Small, tiers);
+    if tiers.wide_last_merge
+        && !mid.is_empty()
+        && mid.iter().map(|f| f.size_bytes).sum::<u64>() < tiers.merge_bytes()
+    {
+        telemetry::cayenne::track_last_merge(telemetry::cayenne::LastMergeOutcome::Waiting);
+    }
     key_merge_files(&mut mid, Tier::Mid, tiers);
     small.append(&mut mid);
     small
@@ -1063,13 +1108,11 @@ fn pick_from_bucket<P: Clone>(
     // of data (`>= small_max_bytes`). This is much more responsive to file
     // count than requiring `small_max * trigger_files` total bytes.
     //
-    // For Mid we keep the higher `target_file_size` threshold because those
-    // files are already closer to the target size and the goal is more about
-    // reaching good file sizes.
+    // Mid can wait for a full merge to spread the sorted rows over several files.
     let tier_total_bytes: u64 = bucket.iter().map(|entry| entry.size_bytes).sum();
     let byte_threshold = match tier {
         Tier::Small => cfg.tiers.small_max_bytes,
-        Tier::Mid => cfg.tiers.target_file_size,
+        Tier::Mid => cfg.tiers.mid_threshold(),
     };
     if tier_total_bytes < byte_threshold {
         return None;
@@ -1148,6 +1191,19 @@ pub(crate) fn pick_keyed_candidates<P>(
         .collect();
     groups.sort_by_key(|(bytes, files)| (std::cmp::Reverse(files.len()), *bytes));
     let max_files = max_files.max(2).min(cfg.max_merge_files.max(2));
+    if tier == Tier::Mid && cfg.tiers.wide_last_merge {
+        // The file trigger and priority are table-wide, but only one
+        // partition's bytes can fill a sorted last merge.
+        let (_, mut files) = groups
+            .into_iter()
+            .find(|(bytes, _)| *bytes >= cfg.tiers.merge_bytes())?;
+        files.truncate(mid_merge_len(&files, &cfg.tiers).min(max_files));
+        return Some(CompactionCandidate {
+            tier,
+            total_bytes: files.iter().map(|file| file.size_bytes).sum(),
+            paths: files.into_iter().map(|file| file.path).collect(),
+        });
+    }
     // At least two files of the first eligible key fit regardless of their bytes.
     let unbounded_files = cfg.pick_files().min(max_files);
     let mut fallback = None;
@@ -2196,6 +2252,121 @@ mod tests {
             .collect()
     }
 
+    fn last_merge_cfg(wide: bool) -> CompactionPickerConfig {
+        let mut cfg = CompactionPickerConfig::new(4, 32, 256 * 1024 * 1024);
+        cfg.tiers = CompactionTiers::with_wide_last_merge(cfg.tiers.target_file_size, wide);
+        cfg
+    }
+
+    #[test]
+    fn last_merge_waits_for_four_targets() {
+        const MIB: u64 = 1024 * 1024;
+        let files = entries(&[100 * MIB, 100 * MIB, 100 * MIB, 100 * MIB, 112 * MIB]);
+        let old = pick_candidates(files.clone(), &last_merge_cfg(false)).expect("one target");
+        assert_eq!((old.tier, old.total_bytes), (Tier::Mid, 512 * MIB));
+        assert!(pick_candidates(files, &last_merge_cfg(true)).is_none());
+    }
+
+    #[test]
+    fn last_merge_keeps_one_group_with_cpu_headroom() {
+        const MIB: u64 = 1024 * 1024;
+        let sizes = [100 * MIB; 10];
+        let groups = |wide, tier| {
+            let tiers = last_merge_cfg(wide).tiers;
+            merge_group_ranges(
+                &sizes,
+                tiers.max_groups(tier, 2),
+                tiers.target_file_size / 2,
+            )
+        };
+        assert_eq!(groups(false, Tier::Mid), vec![0..5, 5..10]);
+        assert_eq!(groups(true, Tier::Small), vec![0..5, 5..10]);
+        let mid = groups(true, Tier::Mid);
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0], 0..10);
+    }
+
+    #[test]
+    fn last_merge_qualifies_and_picks_within_one_hour() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = last_merge_cfg(true);
+        let hour = |name, count| {
+            vec![
+                FileEntry {
+                    path: name,
+                    size_bytes: 100 * MIB
+                };
+                count
+            ]
+        };
+        let pick =
+            |groups| pick_keyed_candidates(groups, Tier::Mid, 32, cfg.tiers.merge_bytes(), &cfg);
+        assert!(pick(vec![hour("A", 6), hour("B", 6)]).is_none());
+        let keyed = pick(vec![hour("A", 6), hour("B", 11)]).expect("one full hour");
+        let plain = pick_candidates(hour("B", 11), &cfg).expect("one full merge");
+        for candidate in [keyed, plain] {
+            assert_eq!(candidate.paths, vec!["B"; 10]);
+            assert_eq!(
+                (candidate.tier, candidate.total_bytes),
+                (Tier::Mid, 1000 * MIB)
+            );
+        }
+    }
+
+    #[test]
+    fn last_merge_keeps_the_table_wide_file_trigger() {
+        const MIB: u64 = 1024 * 1024;
+        let mut cfg = last_merge_cfg(true);
+        cfg.trigger_files = 8;
+        let groups = [0, 1].map(|hour| {
+            (0..6)
+                .map(|id| FileEntry {
+                    path: (hour, id),
+                    size_bytes: 180 * MIB,
+                })
+                .collect::<Vec<_>>()
+        });
+        let trigger =
+            pick_candidates(groups.iter().flatten().cloned(), &cfg).expect("twelve Mid files");
+        let pick = pick_keyed_candidates(
+            groups,
+            trigger.tier,
+            trigger.paths.len(),
+            trigger.total_bytes,
+            &cfg,
+        )
+        .expect("each key has a full merge");
+        assert_eq!(pick.paths, [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]);
+        assert_eq!(pick.total_bytes, 900 * MIB);
+    }
+
+    #[test]
+    fn last_merge_settles_at_three_quarters() {
+        const MIB: u64 = 1024 * 1024;
+        let tiers = last_merge_cfg(true).tiers;
+        assert_eq!(
+            Tier::classify(150 * MIB, &last_merge_cfg(false).tiers),
+            None
+        );
+        for size in [150 * MIB, 192 * MIB - 1] {
+            assert_eq!(Tier::classify(size, &tiers), Some(Tier::Mid));
+        }
+        assert_eq!(Tier::classify(192 * MIB, &tiers), None);
+    }
+
+    #[test]
+    fn last_merge_cuts_equal_files_above_the_floor() {
+        const MIB: u64 = 1024 * 1024;
+        let tiers = last_merge_cfg(true).tiers;
+        let files = tiers.last_merge_files(1000 * MIB);
+        assert_eq!(files, 4);
+        assert_eq!(1000 * MIB / files, 250 * MIB);
+        for mib in 1..=1024 {
+            let count = tiers.last_merge_files(mib * MIB);
+            assert!(count == 1 || mib * MIB / count >= 192 * MIB);
+        }
+    }
+
     /// Helper: target file size of 256 MiB, matching the default.
     fn default_cfg() -> CompactionPickerConfig {
         CompactionPickerConfig::new(8, 32, 256 * 1024 * 1024)
@@ -2800,6 +2971,7 @@ mod tests {
             small_max_bytes: 10,
             mid_max_bytes: 100,
             target_file_size: 20,
+            wide_last_merge: false,
         };
         let cfg = CompactionPickerConfig {
             trigger_files: 2,

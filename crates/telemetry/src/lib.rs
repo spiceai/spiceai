@@ -1038,6 +1038,62 @@ pub mod cayenne {
             .add(1, &[KeyValue::new("outcome", outcome)]);
     }
 
+    #[derive(Debug, Clone, Copy)]
+    pub enum LastMergeOutcome {
+        Waiting,
+        Picked,
+        Recut,
+    }
+
+    impl LastMergeOutcome {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Waiting => "waiting",
+                Self::Picked => "picked",
+                Self::Recut => "recut",
+            }
+        }
+    }
+
+    pub fn track_last_merge(outcome: LastMergeOutcome) {
+        use LastMergeOutcome::{Picked, Recut, Waiting};
+
+        static OUTCOMES: OnceLock<Counter<u64>> = OnceLock::new();
+        let counter = OUTCOMES.get_or_init(|| {
+            let counter = operational_meter()
+                .u64_counter("cayenne_last_merge_total")
+                .with_description("Mid-tier merge decisions and recuts by outcome.")
+                .build();
+            for outcome in [Waiting, Picked, Recut] {
+                counter.add(0, &[KeyValue::new("outcome", outcome.label())]);
+            }
+            counter
+        });
+        counter.add(1, &[KeyValue::new("outcome", outcome.label())]);
+    }
+
+    pub fn track_last_merge_io(input: (u64, usize), output: (u64, usize)) {
+        static BYTES: OnceLock<Counter<u64>> = OnceLock::new();
+        static FILES: OnceLock<Counter<u64>> = OnceLock::new();
+        let bytes = BYTES.get_or_init(|| {
+            operational_meter()
+                .u64_counter("cayenne_last_merge_bytes_total")
+                .with_description("Encoded bytes read and produced by Mid-tier merges.")
+                .build()
+        });
+        let files = FILES.get_or_init(|| {
+            operational_meter()
+                .u64_counter("cayenne_last_merge_files_total")
+                .with_description("Files read and produced by Mid-tier merges.")
+                .build()
+        });
+        for (kind, (size, count)) in [("input", input), ("output", output)] {
+            let labels = [KeyValue::new("kind", kind)];
+            bytes.add(size, &labels);
+            files.add(u64::try_from(count).unwrap_or(u64::MAX), &labels);
+        }
+    }
+
     pub fn track_sort_check(table: &str, outcome: &'static str) {
         static CHECKS: OnceLock<Counter<u64>> = OnceLock::new();
         CHECKS

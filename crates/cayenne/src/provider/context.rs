@@ -45,6 +45,8 @@ const BAKE_FUTILE_PRUNE_DIVISOR: usize = 100;
 /// reads when working with partitioned datasets.
 #[derive(Debug)]
 pub struct CayenneContext {
+    #[cfg(test)]
+    pub(crate) test_wide_last_merge: std::sync::atomic::AtomicBool,
     /// Shared Vortex format for reading and writing data files.
     vortex_format: Arc<VortexFormat>,
     /// Configuration for encoding, compression, and file sizing.
@@ -331,6 +333,8 @@ impl CayenneContext {
                 }),
         );
         Arc::new(Self {
+            #[cfg(test)]
+            test_wide_last_merge: std::sync::atomic::AtomicBool::new(false),
             vortex_format,
             config: config.clone(),
             dataset: dataset.to_string(),
@@ -699,11 +703,21 @@ impl CayenneContext {
         // the tier thresholds. `u64::MAX` is a safe fallback because the
         // picker only ever asks "is bucket size < threshold".
         let target_bytes = u64::try_from(self.target_file_size_bytes()).unwrap_or(u64::MAX);
-        super::compaction::CompactionPickerConfig::new(
+        let cfg = super::compaction::CompactionPickerConfig::new(
             self.live_actuators.compaction_trigger_files(),
             self.config.compaction_max_files_per_pick,
             target_bytes,
-        )
+        );
+        #[cfg(test)]
+        let cfg = super::compaction::CompactionPickerConfig {
+            tiers: super::compaction::CompactionTiers::with_wide_last_merge(
+                target_bytes,
+                self.test_wide_last_merge
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            ..cfg
+        };
+        cfg
     }
 
     /// Deletion-index size (live PK tombstone count) at or above which the

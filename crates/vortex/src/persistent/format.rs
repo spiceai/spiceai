@@ -853,6 +853,14 @@ impl VortexFormat {
         }
     }
 
+    /// Keep caller-defined file boundaries when the input is already split.
+    #[must_use]
+    pub fn without_size_rolling(&self) -> Self {
+        let mut format = self.clone();
+        format.opts.target_file_size_mb = 0;
+        format
+    }
+
     /// Returns a format whose writes hold every file's rows in `order`: each
     /// row is checked as it is written, a row out of order fails the write, and
     /// each file's footer records the order (see

@@ -3559,6 +3559,166 @@ async fn placed_grouped_fixture(name: &str, sort_columns: Vec<String>) -> (Place
     (placed, listed)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_merge_single_file_preserves_write_encoding() {
+    use crate::provider::delta_encoding::WritePolicy;
+
+    let placed = PlacedTable::create("single_file_encoding", one_file_per_append()).await;
+    let batch = RecordBatch::try_new(
+        id_value_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..4096)),
+            Arc::new(StringArray::from_iter_values(
+                ["east", "west"].into_iter().cycle().take(4096),
+            )),
+        ],
+    )
+    .expect("ordered ids and a repeating string column");
+    let write = async |policy: WritePolicy| {
+        let before = placed.data_objects().await;
+        let stream = RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch.clone())]),
+        );
+        let (rows, _, _) = placed
+            .provider
+            .write_to_snapshot(
+                Box::pin(stream),
+                256 * 1024 * 1024,
+                &uuid::Uuid::now_v7().to_string(),
+                1,
+                None,
+                policy,
+            )
+            .await
+            .expect("write one batch");
+        assert_eq!(rows, 4096);
+        let after = placed.data_objects().await;
+        let paths = after.difference(&before).collect::<Vec<_>>();
+        assert_eq!(paths.len(), 1);
+        placed
+            .bucket
+            .get(&ObjectStorePath::from(paths[0].as_str()))
+            .await
+            .expect("read the output file")
+            .bytes()
+            .await
+            .expect("read the encoded bytes")
+    };
+
+    // Cover both the default maintenance format and light encoding with a dictionary.
+    for policy in [WritePolicy::MAINTENANCE_SERIAL, WritePolicy::DELTA] {
+        let normal = write(policy).await;
+        let single = write(WritePolicy {
+            single_file: true,
+            ..policy
+        })
+        .await;
+        assert!(!normal.is_empty());
+        assert_eq!(normal.len(), single.len(), "{policy:?}");
+        assert!(normal == single, "encoded bytes differ for {policy:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_merge_persists_four_disjoint_sorted_ranges() {
+    const NAME: &str = "wide_sorted_ranges";
+    const ROWS: i64 = 81_920;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("TenantId", DataType::Int64, false),
+        Field::new("Value", DataType::Int64, false),
+    ]));
+    let placed = PlacedTable::with_schema(
+        NAME,
+        VortexConfig {
+            sort_columns: vec!["TenantId".to_string()],
+            // Mid files are themselves maintenance outputs, encoded at full level.
+            delta_encoding: crate::metadata::DeltaEncoding::Level(
+                crate::metadata::DELTA_ENCODING_FULL_LEVEL,
+            ),
+            ..one_file_per_append()
+        },
+        Arc::clone(&schema),
+    )
+    .await;
+    let provider = &placed.provider;
+    // Every input spans all four ranges. A high-entropy payload keeps
+    // file sizes proportional to rows even after sorting.
+    for run in 0..10 {
+        let ids = (run..ROWS).step_by(10);
+        let values = ids.clone().map(|id| {
+            let hash = hash_index::hash_key_128(&id.to_le_bytes()).to_le_bytes();
+            i64::from_le_bytes(hash[..8].try_into().expect("low half"))
+        });
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids)),
+                Arc::new(Int64Array::from_iter_values(values)),
+            ],
+        )
+        .expect("interleaved run");
+        insert_batch(provider, batch).await;
+    }
+    let listed = list_current(provider).await;
+    assert_eq!(listed.files.len(), 10);
+    let mut pick = whole_set(&listed.files);
+    pick.tier = crate::provider::compaction::Tier::Mid;
+    let target = i64::try_from(pick.total_bytes.div_ceil(4)).expect("fixture size");
+    provider.context.set_compaction_picker(4, target);
+    provider
+        .context
+        .test_wide_last_merge
+        .store(true, Ordering::Relaxed);
+    provider.test_merge_groups.store(2, Ordering::Release);
+    assert!(rewrite_subset(provider, &pick, &listed).await);
+    assert_eq!(
+        provider.test_last_merge_group_count.load(Ordering::Acquire),
+        1
+    );
+    let files = provider
+        .catalog()
+        .get_snapshot_files(provider.table_id(), &provider.get_current_snapshot_id())
+        .await
+        .expect("merged files");
+    assert_eq!(
+        files.len(),
+        4,
+        "target {target}, inputs {:?}, outputs {:?}",
+        listed.files,
+        files.iter().map(|f| f.file_size_bytes).collect::<Vec<_>>()
+    );
+    let mut ranges = Vec::new();
+    for file in files {
+        assert_eq!(file.row_count, ROWS / 4);
+        assert!(file.file_size_bytes >= target * 3 / 4);
+        let stats = file.recorded_statistics.expect("recorded bounds");
+        let restored = crate::stats::restore_persisted_statistics(&stats.blob, &schema, stats.rows)
+            .expect("read bounds");
+        let key = &restored.statistics.column_statistics[0];
+        let (Some(ScalarValue::Int64(Some(min))), Some(ScalarValue::Int64(Some(max)))) =
+            (key.min_value.get_value(), key.max_value.get_value())
+        else {
+            panic!("missing tenant bounds")
+        };
+        ranges.push((*min, *max));
+    }
+    ranges.sort_unstable();
+    assert_eq!(
+        ranges,
+        [
+            (0, 20_479),
+            (20_480, 40_959),
+            (40_960, 61_439),
+            (61_440, 81_919)
+        ]
+    );
+    assert_eq!(
+        placed.ids_after_reopen(NAME).await,
+        (0..ROWS).collect::<Vec<_>>()
+    );
+}
+
 /// On a placed table, whose catalog records each picked file's rows, a grouped
 /// pass's groups together write exactly the rows no delete hides, so the pass
 /// passes its row check and commits: every live row once, now and after a reopen.

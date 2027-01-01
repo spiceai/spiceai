@@ -166,13 +166,13 @@ impl ExecutionPlan for StreamingExec {
     }
 }
 
-/// Cap for one [`ChunkedSource`] chunk. Boundaries are batch-granular in both
-/// modes, so a chunk may overshoot its cap by up to one batch — give the cap
-/// headroom below any hard limit.
+/// Chunk boundaries are batch-granular unless an exact row count is requested.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ChunkCap {
     /// End the chunk once it has emitted at least this many rows.
     Rows(usize),
+    /// Split the boundary batch so a sequence of files has no short tail.
+    ExactRows(usize),
     /// End the chunk once it has emitted at least this many bytes, measured by
     /// [`RecordBatch::get_array_memory_size`]. A sliced batch reports its full
     /// shared buffers, which errs toward *smaller* chunks — the conservative
@@ -183,13 +183,13 @@ pub(crate) enum ChunkCap {
 impl ChunkCap {
     fn limit(self) -> usize {
         match self {
-            ChunkCap::Rows(limit) | ChunkCap::Bytes(limit) => limit,
+            ChunkCap::Rows(limit) | ChunkCap::ExactRows(limit) | ChunkCap::Bytes(limit) => limit,
         }
     }
 
     fn measure(self, batch: &RecordBatch) -> usize {
         match self {
-            ChunkCap::Rows(_) => batch.num_rows(),
+            ChunkCap::Rows(_) | ChunkCap::ExactRows(_) => batch.num_rows(),
             ChunkCap::Bytes(_) => batch.get_array_memory_size(),
         }
     }
@@ -211,7 +211,7 @@ impl ChunkCap {
 /// `parking_lot::Mutex` (never held across `.await`).
 pub(crate) struct ChunkedSource {
     schema: SchemaRef,
-    inner: Mutex<Option<DFStream>>,
+    inner: Mutex<Option<(DFStream, Option<RecordBatch>)>>,
     /// `true` while a minted [`ChunkStream`] is alive (see CONTRACT above).
     chunk_active: AtomicBool,
 }
@@ -220,7 +220,7 @@ impl ChunkedSource {
     pub(crate) fn new(schema: SchemaRef, stream: DFStream) -> Arc<Self> {
         Arc::new(Self {
             schema,
-            inner: Mutex::new(Some(stream)),
+            inner: Mutex::new(Some((stream, None))),
             chunk_active: AtomicBool::new(false),
         })
     }
@@ -270,11 +270,22 @@ impl Stream for ChunkStream {
             return Poll::Ready(None);
         }
         let mut guard = this.source.inner.lock();
-        let Some(inner) = guard.as_mut() else {
+        let Some((inner, remainder)) = guard.as_mut() else {
             return Poll::Ready(None);
         };
-        match inner.poll_next_unpin(cx) {
-            Poll::Ready(Some(Ok(batch))) => {
+        let next = match remainder.take() {
+            Some(batch) => Poll::Ready(Some(Ok(batch))),
+            None => inner.poll_next_unpin(cx),
+        };
+        match next {
+            Poll::Ready(Some(Ok(mut batch))) => {
+                if let ChunkCap::ExactRows(limit) = this.cap {
+                    let left = limit - this.consumed;
+                    if batch.num_rows() > left {
+                        *remainder = Some(batch.slice(left, batch.num_rows() - left));
+                        batch = batch.slice(0, left);
+                    }
+                }
                 this.consumed = this.consumed.saturating_add(this.cap.measure(&batch));
                 Poll::Ready(Some(Ok(batch)))
             }
@@ -590,6 +601,22 @@ mod tests {
 
     fn test_task_ctx() -> Arc<TaskContext> {
         SessionContext::new().task_ctx()
+    }
+
+    #[tokio::test]
+    async fn last_merge_slices_across_batches_in_order() {
+        let schema = id_schema();
+        let batches = vec![id_batch(&schema, 0, 736), id_batch(&schema, 736, 264)];
+        let source = ChunkedSource::new(Arc::clone(&schema), source_stream(&schema, batches));
+        for start in [0, 250, 500, 750] {
+            let ids = drain_ids(source.next_chunk(ChunkCap::ExactRows(250))).await;
+            assert_eq!(ids, (start..start + 250).collect::<Vec<_>>());
+        }
+        assert!(
+            drain_ids(source.next_chunk(ChunkCap::ExactRows(1)))
+                .await
+                .is_empty()
+        );
     }
 
     /// Splits past the cap; rows preserved exactly once and in order, no chunk
