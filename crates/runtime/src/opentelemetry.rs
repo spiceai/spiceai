@@ -62,6 +62,9 @@ use tonic::Status;
 use tonic::async_trait;
 
 use crate::Runtime;
+use crate::component::access::AccessMode;
+use crate::component::dataset::Dataset;
+use crate::datafusion::resolve_table_reference;
 use crate::opentelemetry_store::{
     MAX_STORE_BATCH_ROWS, MAX_STORE_BATCH_STRING_BYTES, MAX_STORE_EXPORT_STRING_BYTES, StoreExport,
 };
@@ -562,6 +565,32 @@ impl Service {
         Ok(data_points_count)
     }
 
+    /// Whether `table`, which takes no writes now, is a dataset of the Spicepod that will once
+    /// it is loaded. It is not loaded during startup and while it is opened again. A read
+    /// replica never takes writes.
+    async fn is_loading(&self, table: &TableReference) -> bool {
+        let Some(runtime) = self.runtime.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let Some(app) = runtime.read_app().await else {
+            return false;
+        };
+        if runtime
+            .datafusion()
+            .refuse_read_replica_write(table)
+            .is_err()
+        {
+            return false;
+        }
+        let table = resolve_table_reference(table.clone());
+        app.datasets.iter().any(|dataset| {
+            AccessMode::from(dataset.access.clone()).allows_write()
+                && !runtime.rejects(&dataset.name)
+                && Dataset::parse_table_reference(&dataset.name)
+                    .is_ok_and(|name| resolve_table_reference(name) == table)
+        })
+    }
+
     /// One attempt at ingesting a metric: build its batch against the stored schema, add any
     /// new columns the batch carries to the table, then write it.
     async fn try_write_metric(
@@ -575,6 +604,12 @@ impl Service {
         // Check this before the schema lookup and the batch build, so an export carrying
         // metrics with no dataset costs no more than the check.
         if !self.datafusion.is_writable(&table_ref) {
+            if self.is_loading(&table_ref).await {
+                tracing::debug!(
+                    "OpenTelemetry export refused: dataset {metric} is not loaded, so {data_points_count} data point(s) wait for a retry"
+                );
+                return MetricWriteOutcome::Failed;
+            }
             warn_once!(
                 self.once_tracer,
                 "No writable dataset defined for metric {}, skipping",
@@ -649,11 +684,12 @@ impl Service {
                 Ok(None) => {
                     // The columns were not added, so let the write reject the batch.
                 }
+                // A change that is refused for good is `Ok(None)`; a retry may get past an error.
                 Err(e) => {
                     tracing::warn!(
                         "Failed to evolve schema for OpenTelemetry metric {metric}: {e}"
                     );
-                    return MetricWriteOutcome::Rejected;
+                    return MetricWriteOutcome::Failed;
                 }
             }
         }
@@ -3573,6 +3609,46 @@ mod tests {
             "a failed write is retryable, not an invalid export"
         );
         assert_eq!(engine.rows_written(), 0);
+    }
+
+    /// A dataset that takes writes but is not loaded, as while it is opened again, is worth a
+    /// retry. A dataset without write access and a metric without a dataset are not.
+    #[tokio::test]
+    async fn a_metric_whose_dataset_is_not_loaded_asks_the_exporter_to_retry() {
+        let dataset = |name: &str, access| {
+            let mut dataset = spicepod::component::dataset::Dataset::new("sink", name);
+            dataset.access = access;
+            dataset
+        };
+        let app = app::AppBuilder::new("not_loaded")
+            .with_dataset(dataset(
+                "svc_requests",
+                spicepod::component::access::AccessMode::ReadWrite,
+            ))
+            .with_dataset(dataset(
+                "svc_latency",
+                spicepod::component::access::AccessMode::Read,
+            ))
+            .build();
+        let runtime = Arc::new(Runtime::builder().with_app(app).build().await);
+        let engine = Arc::new(FakeQueryEngine::unregistered().writable_only(&[]));
+        let service = build_metrics_service(
+            Arc::clone(&engine) as Arc<dyn QueryEngine>,
+            Some(Arc::downgrade(&runtime)),
+        );
+
+        for (metric, code) in [
+            ("svc_requests", tonic::Code::Unavailable),
+            ("svc_latency", tonic::Code::InvalidArgument),
+            ("svc_unknown", tonic::Code::InvalidArgument),
+        ] {
+            let request = otlp_request(vec![otlp_metric(metric, Some(gauge(1.0)))]);
+            let status = local_operator()
+                .scope(service.export(Request::new(request)))
+                .await
+                .expect_err("nothing was stored");
+            assert_eq!(status.code(), code, "{metric}");
+        }
     }
 
     /// Once another metric of the export is written, a retry would store it twice in a table

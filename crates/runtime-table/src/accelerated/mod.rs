@@ -2285,6 +2285,7 @@ impl AcceleratedTable {
                 let shared_writes = self.shared_writes.clone();
                 let accelerator = Arc::clone(&self.accelerator);
                 let refresh_write = Arc::clone(&self.refresher.refresh_write);
+                let write_lock = Arc::clone(&self.accelerator_write_mutex);
                 let runtime_status = Arc::clone(self.refresher.runtime_status());
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 self.io_runtime.spawn(async move {
@@ -2298,10 +2299,12 @@ impl AcceleratedTable {
                             )));
                         }
                     }
-                    // A save can outlive its refresh runner. The replacement must
-                    // see its commit before deciding which rows to append.
+                    // A save and a checkpoint can outlive their refresh runner. The
+                    // replacement must see their commits before deciding which rows to
+                    // append and changing the schema.
                     if !runtime_status.is_shutdown() {
                         drop(refresh_write.lock().await);
+                        write_lock.checkpoint_ended().await;
                     }
                     // A started initial-load snapshot reads this generation's
                     // storage, so it finishes before that storage closes.

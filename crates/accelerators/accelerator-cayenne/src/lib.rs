@@ -4839,6 +4839,133 @@ impl CayenneAccelerator {
         };
         !*writing.borrow() && holder.borrow().as_deref() == Some(util::instance_id::instance_id())
     }
+
+    /// What [`DataAccelerator::evolve_table_schema`] stores for `plan`, or `None` when the
+    /// stored schema already holds the change. Stores nothing.
+    async fn schema_to_store(
+        &self,
+        table_name: &str,
+        source: &dyn AccelerationSource,
+        plan: &arrow_tools::schema_evolution::WideningPlan,
+    ) -> Result<Option<SchemaToStore>, Box<dyn std::error::Error + Send + Sync>> {
+        use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+
+        let acceleration = source.acceleration().ok_or_else(|| {
+            Box::new(Error::AccelerationNotEnabled {
+                dataset: Arc::from(source.name().to_string()),
+            }) as Box<dyn std::error::Error + Send + Sync>
+        })?;
+
+        // A partitioned table keeps one Vortex table per partition, each with its
+        // own stored schema, and this method can only reach the parent catalog
+        // entry. Evolving the parent alone would report success while every
+        // partition still holds the old schema — so writes narrow-cast into them
+        // (silently losing precision) and the caller advances the dataset
+        // checkpoint past a change that was never applied, which makes every
+        // later restart classify source and checkpoint as identical and leaves
+        // the dataset permanently stuck. Refusing hands the change to the
+        // caller's fallback, which honors `mode: file_update` and
+        // `on_schema_change: drop_and_recreate` by recreating the table with the
+        // new schema.
+        //
+        // NOTE: this check belongs here and not in
+        // `engine_supports_in_place_evolution`, which `engine_supports_recreate`
+        // delegates to — excluding partitioned Cayenne there would also
+        // disqualify it from the recreate that makes this path work.
+        //
+        // A table that keeps its partitions itself, tagging each data file with
+        // its key, records its partition spec and has one schema: it evolves as an
+        // unpartitioned table does, with the columns its key reads kept at their
+        // type. Which layout a dataset has follows from its settings, so a dataset
+        // in child tables is refused before its metastore is opened.
+        self.ensure_supported_metastore(source).await?;
+        let metadata_dir = self.metadata_dir_for(Some(acceleration));
+        let metastore_type = self.metastore_type_for(source, &metadata_dir).await?;
+        let layout = partition_layout(
+            !acceleration.partition_by.is_empty(),
+            source.is_file_accelerated().then_some(metastore_type),
+        );
+        let refusal = || {
+            Box::new(Error::PartitionedEvolutionUnsupported {
+                dataset: Arc::from(source.name().to_string()),
+            })
+        };
+        if layout == PartitionLayout::ChildTables {
+            return Err(refusal());
+        }
+        let catalog = self
+            .get_or_create_catalog(&metadata_dir, metastore_type, source)
+            .await?
+            .catalog;
+        let table = catalog.get_table(table_name).await.boxed()?;
+        // A file-tag table records its key in the spec it was created with; without
+        // one, its files were never split by key.
+        if layout == PartitionLayout::FileTags && table.vortex_config.partition_spec.is_none() {
+            return Err(refusal());
+        }
+
+        // The metastore stores the Vortex-transformed schema (unsupported
+        // types may have been converted), so the evolved schema must go
+        // through the same transform before comparison/persistence.
+        let unsupported_type_action = Self::get_unsupported_type_action(source);
+        let evolved: SchemaRef = Arc::new(transform_schema_for_vortex(
+            plan.evolved_schema.as_ref(),
+            unsupported_type_action,
+        )?);
+
+        if table.schema.as_ref() == evolved.as_ref() {
+            return Ok(None);
+        }
+
+        // Re-classify against the STORED schema: re-applies the constraint
+        // guard (Cayenne persists typed PK row-encodings, and file tags computed
+        // at the partition columns' types, that cannot be widened in place) and
+        // rejects stale/foreign plans.
+        let constraint_columns = cayenne::metadata::constraint_columns(
+            &table.primary_key,
+            table.vortex_config.partition_spec.as_deref(),
+        );
+        let ctx = EvolutionContext {
+            constraint_columns: &constraint_columns,
+        };
+        match classify(&table.schema, &evolved, &ctx) {
+            SchemaEvolution::Widening(_) => {}
+            // Reorder/nullability-tighten-only: the stored schema stays canonical.
+            SchemaEvolution::Identical => return Ok(None),
+            SchemaEvolution::Incompatible { reason } => {
+                return Err(Box::new(Error::InvalidConfiguration {
+                    detail: Arc::from(format!(
+                        "Cannot evolve Cayenne schema for '{table_name}' in place: {reason}"
+                    )),
+                }));
+            }
+        }
+        // Only a table whose data is in the object-native location stores JSON
+        // key columns in its files.
+        if cayenne::metastore_layout::is_object_native_data_path(&table.path)
+            && let Some(column) =
+                cayenne::json_shred::added_stored_column_name(&table.schema, &evolved)
+        {
+            return Err(Box::new(Error::InvalidConfiguration {
+                detail: Arc::from(format!(
+                    "Cannot evolve Cayenne schema for '{table_name}' in place: {}",
+                    cayenne::json_shred::stored_column_name_refusal(column)
+                )),
+            }));
+        }
+        Ok(Some(SchemaToStore {
+            catalog,
+            table_id: table.table_id,
+            schema: evolved,
+        }))
+    }
+}
+
+/// A schema change that passed every check, ready to be stored.
+struct SchemaToStore {
+    catalog: Arc<dyn cayenne::MetadataCatalog>,
+    table_id: String,
+    schema: SchemaRef,
 }
 
 #[async_trait]
@@ -6846,120 +6973,22 @@ impl DataAccelerator for CayenneAccelerator {
         source: &dyn AccelerationSource,
         plan: &arrow_tools::schema_evolution::WideningPlan,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
-
-        let acceleration = source.acceleration().ok_or_else(|| {
-            Box::new(Error::AccelerationNotEnabled {
-                dataset: Arc::from(source.name().to_string()),
-            }) as Box<dyn std::error::Error + Send + Sync>
-        })?;
-
-        // A partitioned table keeps one Vortex table per partition, each with its
-        // own stored schema, and this method can only reach the parent catalog
-        // entry. Evolving the parent alone would report success while every
-        // partition still holds the old schema — so writes narrow-cast into them
-        // (silently losing precision) and the caller advances the dataset
-        // checkpoint past a change that was never applied, which makes every
-        // later restart classify source and checkpoint as identical and leaves
-        // the dataset permanently stuck. Refusing hands the change to the
-        // caller's fallback, which honors `mode: file_update` and
-        // `on_schema_change: drop_and_recreate` by recreating the table with the
-        // new schema.
-        //
-        // NOTE: this check belongs here and not in
-        // `engine_supports_in_place_evolution`, which `engine_supports_recreate`
-        // delegates to — excluding partitioned Cayenne there would also
-        // disqualify it from the recreate that makes this path work.
-        //
-        // A table that keeps its partitions itself, tagging each data file with
-        // its key, records its partition spec and has one schema: it evolves as an
-        // unpartitioned table does, with the columns its key reads kept at their
-        // type. Which layout a dataset has follows from its settings, so a dataset
-        // in child tables is refused before its metastore is opened.
-        self.ensure_supported_metastore(source).await?;
-        let metadata_dir = self.metadata_dir_for(Some(acceleration));
-        let metastore_type = self.metastore_type_for(source, &metadata_dir).await?;
-        let layout = partition_layout(
-            !acceleration.partition_by.is_empty(),
-            source.is_file_accelerated().then_some(metastore_type),
-        );
-        let refusal = || {
-            Box::new(Error::PartitionedEvolutionUnsupported {
-                dataset: Arc::from(source.name().to_string()),
-            })
-        };
-        if layout == PartitionLayout::ChildTables {
-            return Err(refusal());
-        }
-        let catalog = self
-            .get_or_create_catalog(&metadata_dir, metastore_type, source)
-            .await?
-            .catalog;
-        let table = catalog.get_table(table_name).await.boxed()?;
-        // A file-tag table records its key in the spec it was created with; without
-        // one, its files were never split by key.
-        if layout == PartitionLayout::FileTags && table.vortex_config.partition_spec.is_none() {
-            return Err(refusal());
-        }
-
-        // The metastore stores the Vortex-transformed schema (unsupported
-        // types may have been converted), so the evolved schema must go
-        // through the same transform before comparison/persistence.
-        let unsupported_type_action = Self::get_unsupported_type_action(source);
-        let evolved: SchemaRef = Arc::new(transform_schema_for_vortex(
-            plan.evolved_schema.as_ref(),
-            unsupported_type_action,
-        )?);
-
-        if table.schema.as_ref() == evolved.as_ref() {
+        let Some(SchemaToStore {
+            catalog,
+            table_id,
+            schema,
+        }) = self.schema_to_store(table_name, source, plan).await?
+        else {
             return Ok(());
-        }
-
-        // Re-classify against the STORED schema: re-applies the constraint
-        // guard (Cayenne persists typed PK row-encodings, and file tags computed
-        // at the partition columns' types, that cannot be widened in place) and
-        // rejects stale/foreign plans.
-        let constraint_columns = cayenne::metadata::constraint_columns(
-            &table.primary_key,
-            table.vortex_config.partition_spec.as_deref(),
-        );
-        let ctx = EvolutionContext {
-            constraint_columns: &constraint_columns,
         };
-        match classify(&table.schema, &evolved, &ctx) {
-            SchemaEvolution::Widening(_) => {}
-            // Reorder/nullability-tighten-only: the stored schema stays canonical.
-            SchemaEvolution::Identical => return Ok(()),
-            SchemaEvolution::Incompatible { reason } => {
-                return Err(Box::new(Error::InvalidConfiguration {
-                    detail: Arc::from(format!(
-                        "Cannot evolve Cayenne schema for '{table_name}' in place: {reason}"
-                    )),
-                }));
-            }
-        }
-        // Only a table whose data is in the object-native location stores JSON
-        // key columns in its files.
-        if cayenne::metastore_layout::is_object_native_data_path(&table.path)
-            && let Some(column) =
-                cayenne::json_shred::added_stored_column_name(&table.schema, &evolved)
-        {
-            return Err(Box::new(Error::InvalidConfiguration {
-                detail: Arc::from(format!(
-                    "Cannot evolve Cayenne schema for '{table_name}' in place: {}",
-                    cayenne::json_shred::stored_column_name_refusal(column)
-                )),
-            }));
-        }
-
         if plan.reinterprets_stored_bounds() {
             catalog
-                .update_table_schema_dropping_statistics(&table.table_id, &evolved)
+                .update_table_schema_dropping_statistics(&table_id, &schema)
                 .await
                 .boxed()?;
         } else {
             catalog
-                .update_table_schema(&table.table_id, &evolved)
+                .update_table_schema(&table_id, &schema)
                 .await
                 .boxed()?;
         }
@@ -6969,6 +6998,26 @@ impl DataAccelerator for CayenneAccelerator {
             plan.describe()
         );
         Ok(())
+    }
+
+    async fn schema_evolution_refusal(
+        &self,
+        table_name: &str,
+        source: &dyn AccelerationSource,
+        plan: &arrow_tools::schema_evolution::WideningPlan,
+    ) -> Option<Box<dyn std::error::Error + Send + Sync>> {
+        self.schema_to_store(table_name, source, plan)
+            .await
+            .err()
+            .filter(|error| {
+                matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(
+                        Error::PartitionedEvolutionUnsupported { .. }
+                            | Error::InvalidConfiguration { .. }
+                    )
+                )
+            })
     }
 
     async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -13825,6 +13874,11 @@ mod tests {
             message.contains("drop_and_recreate") && message.contains("file_update"),
             "the refusal must point at the settings that rebuild the table, got: {message}"
         );
+        let refusal = CayenneAccelerator::new()
+            .schema_evolution_refusal("users", &partitioned, &plan)
+            .await
+            .expect("the refusal is known before the table is stopped");
+        assert_eq!(refusal.to_string(), message);
 
         // The unpartitioned path is untouched: it still reaches the metastore,
         // which is what the refusal above must not pre-empt. `users` was never
@@ -13838,6 +13892,13 @@ mod tests {
                 .to_string()
                 .contains("partitioned acceleration"),
             "an unpartitioned table must not take the partitioned refusal, got: {unpartitioned_error}"
+        );
+        assert!(
+            CayenneAccelerator::new()
+                .schema_evolution_refusal("users", &build(Vec::new()), &plan)
+                .await
+                .is_none(),
+            "a failure that can pass is no refusal"
         );
     }
 

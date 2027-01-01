@@ -94,6 +94,21 @@ async fn reload_drain_does_not_wait_for_a_streaming_insert() {
 }
 
 #[tokio::test]
+async fn reload_drain_waits_for_a_checkpoint() {
+    let (table, _accelerator, write_lock) = table().await;
+    let checkpoint = write_lock.begin_checkpoint().await;
+    let drain = table.begin_changes_drain();
+    tokio::time::timeout(Duration::from_millis(100), drain.wait())
+        .await
+        .expect_err("reload must wait for the checkpoint");
+    drop(checkpoint);
+    tokio::time::timeout(WAIT, drain.wait())
+        .await
+        .expect("the drain ends")
+        .expect("drain");
+}
+
+#[tokio::test]
 async fn change_sink_drain_joins_producer_and_retains_accepted_write() {
     tokio::time::timeout(WAIT, async {
         let (mut table, accelerator, write_lock) = table().await;
