@@ -25,6 +25,7 @@ limitations under the License.
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -69,7 +70,7 @@ use url::Url;
 use super::datafusion::codec::spice_physical_codec::SpicePhysicalCodec;
 use super::scheduler_registry::SchedulerPeers;
 use crate::Runtime;
-use parts::{FailedServers, PATIENCE, Parts, PartsExec};
+use parts::{FailedServers, NO_PLACE, PATIENCE, Parts, PartsExec};
 
 mod parts;
 
@@ -278,7 +279,10 @@ impl QueryServers {
             return Ok(None);
         };
         servers.always = self.test == TestSplit::Always;
-        let Some(split) = engine.split_over_servers(plan, &servers)? else {
+        let split = servers.with_files(&self.link.this_server, |servers| {
+            engine.split_over_servers(plan, servers)
+        })?;
+        let Some(split) = split else {
             return Ok(None);
         };
         tracing::debug!("Split a query over {} servers", servers.list.len());
@@ -348,6 +352,8 @@ struct Servers {
 struct Server {
     url: Url,
     seed: u64,
+    /// Whether the query reads a file there.
+    has_files: AtomicBool,
 }
 
 impl Servers {
@@ -368,7 +374,15 @@ impl Servers {
                     url = this_server.clone();
                 }
                 let seed = XxHash3_64::oneshot(entry.scheduler_id.as_bytes());
-                Some((entry.build_version.as_str(), Server { url, seed }))
+                let has_files = AtomicBool::default();
+                Some((
+                    entry.build_version.as_str(),
+                    Server {
+                        url,
+                        seed,
+                        has_files,
+                    },
+                ))
             })
             .collect();
         servers
@@ -379,6 +393,31 @@ impl Servers {
             list: servers.into_iter().map(|(_, server)| server).collect(),
             always: false,
         })
+    }
+}
+
+impl Servers {
+    /// What `split` makes of a query over those servers that read a file of it,
+    /// and `this_server`, which reads the rows that are in no file yet. A server
+    /// without files could only delay or fail the query. `None` unless two are left.
+    fn with_files<T>(
+        &mut self,
+        this_server: &Url,
+        split: impl Fn(&Self) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let over_all = split(self)?;
+        let listed = self.list.len();
+        self.list.retain(|server| {
+            server.has_files.load(Ordering::Relaxed) || server.url == *this_server
+        });
+        if over_all.is_none() || self.list.len() == listed {
+            return Ok(over_all);
+        }
+        if self.list.len() < 2 {
+            return Ok(None);
+        }
+        // Each file stays where it is (see `home`), so no server is left without.
+        split(self)
     }
 }
 
@@ -399,7 +438,10 @@ impl ServerSplit for Servers {
             .iter()
             .enumerate()
             .max_by_key(|(_, server)| score(file, server.seed))
-            .map_or(0, |(index, _)| index)
+            .map_or(0, |(index, server)| {
+                server.has_files.store(true, Ordering::Relaxed);
+                index
+            })
     }
 
     fn shares(
@@ -852,9 +894,7 @@ impl ExecutionPlan for PartExec {
         let part = async move {
             let _place = match places.map(Semaphore::try_acquire_owned) {
                 Some(Err(_)) => {
-                    return resources_err!(
-                        "This instance already runs as many parts of other instances' queries as it may"
-                    );
+                    return resources_err!("{NO_PLACE}");
                 }
                 place => place.and_then(Result::ok),
             };
@@ -899,6 +939,7 @@ mod tests {
     use datafusion::physical_plan::limit::LocalLimitExec;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion_datasource::memory::MemorySourceConfig;
+    use std::collections::HashSet;
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
 
@@ -1029,12 +1070,14 @@ mod tests {
             places: Some(Arc::clone(&places)),
         };
         let other_part = Arc::clone(&places).try_acquire_owned();
-        let (rows, parts) = rows_of_two_servers(part.clone()).await;
+        let (rows, parts, failed) = rows_of_two_servers(part.clone()).await;
         let refused = rows.expect_err("no place");
         assert!(!parts.alone_fails_too(&refused), "{refused}");
+        parts.made_up_for(&refused);
+        assert!(!failed.contains(&parts.servers()[1]), "{refused}");
 
         drop(other_part);
-        let (rows, _) = rows_of_two_servers(part).await;
+        let (rows, ..) = rows_of_two_servers(part).await;
         assert_eq!(rows.expect("both parts"), 2);
         assert_eq!(places.available_permits(), 1);
     }
@@ -1056,7 +1099,9 @@ mod tests {
 
     /// A query over this server, whose part returns one row, and another that
     /// runs `part`: how many rows it returns.
-    async fn rows_of_two_servers(part: PartExec) -> (Result<usize>, Arc<Parts>) {
+    async fn rows_of_two_servers(
+        part: PartExec,
+    ) -> (Result<usize>, Arc<Parts>, Arc<FailedServers>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let address = listener.local_addr().expect("an address");
         tokio::spawn(
@@ -1066,7 +1111,8 @@ mod tests {
         );
         let url = |address: &str| parse_url(&format!("http://{address}")).expect("a URL");
         let (this, other) = (url("this:1"), url(&address.to_string()));
-        let parts = Parts::new(vec![this.clone(), other], this.clone(), Arc::default());
+        let failed = Arc::default();
+        let parts = Parts::new(vec![this.clone(), other], this.clone(), Arc::clone(&failed));
 
         let schema = batch(0).schema();
         let leaf = Arc::new(EmptyExec::new(Arc::clone(&schema)));
@@ -1099,7 +1145,7 @@ mod tests {
             Err(failed) => Err(failed),
         };
         let rows = rows.map(|batches| batches.iter().map(RecordBatch::num_rows).sum());
-        (rows, parts)
+        (rows, parts, failed)
     }
 
     /// Without an error the query would return an answer without its rows.
@@ -1110,7 +1156,7 @@ mod tests {
             cpu_runtime: Handle::current(),
             places: None,
         };
-        let (rows, _) = rows_of_two_servers(part(one_row())).await;
+        let (rows, ..) = rows_of_two_servers(part(one_row())).await;
         assert_eq!(rows.expect("both parts"), 2);
 
         let panics = create_udf(
@@ -1125,7 +1171,7 @@ mod tests {
             .expect("a function");
         let panics = ProjectionExec::try_new([(Arc::new(panics) as _, "n".to_string())], one_row())
             .expect("a projection");
-        let (rows, parts) = rows_of_two_servers(part(Arc::new(panics))).await;
+        let (rows, parts, _) = rows_of_two_servers(part(Arc::new(panics))).await;
         let failed = rows.expect_err("the panic");
         assert!(failed.to_string().contains("a bad page"), "{failed}");
         assert!(!parts.alone_fails_too(&failed));
@@ -1223,6 +1269,7 @@ mod tests {
         let list = (0..count).map(|server| Server {
             url: self::server(&format!("server-{server}")),
             seed: XxHash3_64::oneshot(format!("server-{server}").as_bytes()),
+            has_files: AtomicBool::default(),
         });
         Servers {
             list: list.collect(),
@@ -1237,6 +1284,28 @@ mod tests {
         assert!(servers.worth(SPLIT_COST + Duration::from_micros(10)));
         servers.always = true;
         assert!(servers.worth(Duration::ZERO));
+    }
+
+    /// The files stay where they were, so each server finds its own in its cache.
+    #[test]
+    fn a_server_without_files_gets_no_part() {
+        let homes = |servers: &Servers| {
+            ["1.vortex", "2.vortex"].map(|file| servers.list[servers.home(file)].url.clone())
+        };
+        let with_files = homes(&servers_named(8));
+        let this_server = server("server-0");
+        let mut servers = servers_named(8);
+        let split = servers.with_files(&this_server, |servers| Ok(Some(homes(servers))));
+        assert_eq!(split.expect("a split"), Some(with_files.clone()));
+        let asked: HashSet<_> = servers.list.into_iter().map(|server| server.url).collect();
+        assert_eq!(
+            asked,
+            with_files.iter().cloned().chain([this_server]).collect()
+        );
+
+        let only_here = servers_named(8)
+            .with_files(&with_files[0], |servers| Ok(Some(servers.home("1.vortex"))));
+        assert_eq!(only_here.expect("a split"), None);
     }
 
     /// A server that joins takes its files from the others and moves none

@@ -55,6 +55,10 @@ const REST: Duration = Duration::from_millis(DEFAULT_TTL_MS);
 /// that stopped answering is.
 pub(super) const PATIENCE: Duration = KEEP_ALIVE_INTERVAL.saturating_add(KEEP_ALIVE_TIMEOUT);
 
+/// The failure of a part that another server has no place for.
+pub(super) const NO_PLACE: &str =
+    "This instance already runs as many parts of other instances' queries as it may";
+
 /// The servers that failed a part lately, and until when each gets none.
 #[derive(Debug, Default)]
 pub(super) struct FailedServers(Mutex<HashMap<Url, Instant>>);
@@ -86,8 +90,8 @@ pub(super) struct Parts {
     servers: Vec<Url>,
     this_server: Url,
     failed_servers: Arc<FailedServers>,
-    /// How parts of other servers failed, each with its server if that is at fault:
-    /// one that had no memory or no place left is not.
+    /// How parts of other servers failed, each with its server unless that only had
+    /// no place for it.
     failures: Mutex<Vec<(Option<Url>, String)>>,
     progress: watch::Sender<Progress>,
 }
@@ -143,7 +147,7 @@ impl Parts {
         if is_of_the_connection(error) {
             self.failed_servers.add(server, &failure);
         }
-        let at_fault = (!out_of_memory(error)).then(|| server.clone());
+        let at_fault = (!had_no_place(error)).then(|| server.clone());
         self.failures.lock().push((at_fault, failure));
     }
 
@@ -253,6 +257,11 @@ fn is_of_the_query(error: &DataFusionError) -> bool {
 
 fn out_of_memory(error: &DataFusionError) -> bool {
     matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
+}
+
+/// Whether the server ran as many parts as it may. It will have a place soon.
+fn had_no_place(error: &DataFusionError) -> bool {
+    matches!(error.find_root(), DataFusionError::ResourcesExhausted(reason) if reason.starts_with(NO_PLACE))
 }
 
 /// Whether the server was not reached or its connection broke. What a server
@@ -424,7 +433,7 @@ mod tests {
             parts.failed(part, &full);
             assert_eq!(parts.alone_fails_too(&full), alone_fails_too);
             parts.made_up_for(&full);
-            assert!(!failed.contains(&server("b")));
+            assert_eq!(failed.contains(&server("b")), part == 1);
         }
     }
 
