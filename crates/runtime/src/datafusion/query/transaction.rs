@@ -354,6 +354,13 @@ async fn prepare_transaction(
             .statement_to_plan(statement)
             .await
             .map_err(TransactionError::Plan)?;
+        #[cfg(feature = "adbc")]
+        if crate::datafusion::ducklake_ddl::changes_ducklake(&plan, session.catalog_list().as_ref())
+        {
+            return Err(TransactionError::Rejected(
+                "transactions do not support CREATE or DROP in a DuckLake catalog, because they cannot be undone. Run the statement outside the transaction".to_string(),
+            ));
+        }
         // A read-only body (`None`) contributes no write ref; a write target
         // must be a valid v1 transaction table (`Err` → rejected).
         if let Some(result) = classify_transaction_write(&plan) {

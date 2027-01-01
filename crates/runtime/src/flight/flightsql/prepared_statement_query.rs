@@ -671,6 +671,11 @@ fn convert_jdbc_parameter_placeholders(query: &str) -> Result<Cow<'_, str>, Erro
 
     let mut visitor = ConvertJdbcPlaceholdersVisitor::new();
     visitor.visit_statement(&mut statement);
+    // The `?` is in a comment, name or string. The parser leaves some words, such as the
+    // `TEMPORARY` of a `CREATE SCHEMA`, out of the statement, so the client's text is kept.
+    if visitor.next_placeholder == 1 {
+        return Ok(Cow::Borrowed(query));
+    }
 
     Ok(Cow::Owned(statement.to_string()))
 }
@@ -1119,6 +1124,16 @@ mod tests {
         assert_eq!(
             convert_jdbc_parameter_placeholders(input).expect("should not fail"),
             expected
+        );
+    }
+
+    #[test]
+    fn test_question_mark_outside_a_placeholder_keeps_the_text() {
+        // Printed from the parsed statement, this would create a schema that is not temporary.
+        let input = "CREATE TEMPORARY SCHEMA rw.\"batch?\"";
+        assert_eq!(
+            convert_jdbc_parameter_placeholders(input).expect("should not fail"),
+            input
         );
     }
 

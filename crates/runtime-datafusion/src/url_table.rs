@@ -884,6 +884,12 @@ impl DynamicUrlCatalogProvider {
     pub fn new(inner: Arc<dyn CatalogProvider>, factory: Arc<SpiceUrlTableFactory>) -> Self {
         Self { inner, factory }
     }
+
+    /// The catalog provider this one wraps.
+    #[must_use]
+    pub fn inner(&self) -> &Arc<dyn CatalogProvider> {
+        &self.inner
+    }
 }
 
 impl CatalogProvider for DynamicUrlCatalogProvider {

@@ -1855,7 +1855,16 @@ impl Query {
                         tracker = tracker.map(|t| t.writes(writes));
                         // What the prepared statement may do is decided when it runs:
                         // the access of its tables can have changed since PREPARE.
-                        if let Err(e) = validate_sql_query_operations(prepared, &ctx.df) {
+                        let allowed = validate_sql_query_operations(prepared, &ctx.df);
+                        // The catalog can have been another one at PREPARE.
+                        #[cfg(feature = "adbc")]
+                        let allowed = allowed.and_then(|()| {
+                            super::ducklake_ddl::refuse_prepared(
+                                prepared,
+                                ctx.df.ctx.state_ref().read().catalog_list().as_ref(),
+                            )
+                        });
+                        if let Err(e) = allowed {
                             let e = find_datafusion_root(e);
                             handle_error!(
                                 tracker,

@@ -1,0 +1,68 @@
+name: ducklake-catalog-outage
+duration: 240s
+tags: [long]
+description: >
+  A DuckLake catalog whose metadata database is down when Spice starts loads by
+  itself once the database answers. When the database stops later, the catalog
+  keeps listing its tables and says in the log that it could not refresh, and a
+  query fails instead of returning no rows. After it returns, the same Spice
+  process serves the lake's rows, and tables and rows added since.
+
+sources:
+  lake: { kind: ducklake }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: ducklake-catalog-outage
+  catalogs:
+    - from: ducklake
+      name: dl
+      params: ${sources.lake.params}
+
+steps:
+  - source-exec:
+      lake: |
+        CREATE TABLE t (id INTEGER, v VARCHAR);
+        INSERT INTO t VALUES (1, 'one'), (2, NULL), (3, 'three');
+
+  # The database is down when Spice first starts.
+  - stop-source: lake
+  - start: { ready: false }
+  - http: { path: /v1/ready }
+    expect: { status: 503 }
+    consistently: 5s
+  - query: SELECT id, v FROM dl.main.t
+    expect-error: not found
+  - start-source: lake
+  # The wait between tries grows for as long as the database is down.
+  - query: SELECT id, v FROM dl.main.t
+    expect: { rows: [['1', one], ['2', null], ['3', three]] }
+    eventually: 240s
+
+  # It stops while the catalog is loaded, for longer than one refresh.
+  - stop-source: lake
+  # Not asked before, so no cached result can answer it. The text is DuckDB's own,
+  # so a query that hangs until the runner gives up does not pass.
+  - query: SELECT max(id) FROM dl.main.t
+    expect-error: Unable to connect to Postgres
+  - assert-log: { contains: ["Failed to refresh catalog 'dl'"] }
+    eventually: 150s
+  - query: SELECT table_name FROM information_schema.tables WHERE table_catalog = 'dl' AND table_schema = 'main'
+    expect: { rows: [[t]] }
+
+  # It comes back changed. Spice is not restarted.
+  - start-source: lake
+  - source-exec:
+      lake: |
+        UPDATE t SET v = 'uno' WHERE id = 1;
+        DELETE FROM t WHERE id = 3;
+        INSERT INTO t VALUES (4, 'four');
+        CREATE TABLE added (id INTEGER, v VARCHAR);
+        INSERT INTO added VALUES (1, 'new'), (2, NULL);
+  - query: SELECT v, id FROM dl.main.t
+    expect: { rows: [[uno, '1'], [null, '2'], [four, '4']] }
+    eventually: 60s
+  - query: SELECT id, v FROM dl.main.added
+    expect: { rows: [['1', new], ['2', null]] }
+    eventually: 150s

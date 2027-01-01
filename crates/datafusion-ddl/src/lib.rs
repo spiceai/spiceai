@@ -52,7 +52,9 @@ pub use extension_store::{
     CreateTableStatementExtension, DatasetOptions, DdlExtensionStore, SharedDdlExtensionStore,
     new_shared_store, parse_acceleration_options, parse_dataset_options, parse_ddl_table_options,
 };
-pub use handler::{CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropTableParams};
+pub use handler::{
+    CatalogDdlHandler, CreateSchemaParams, CreateTableParams, DropSchemaParams, DropTableParams,
+};
 pub use helpers::{
     ddl_output_schema, extract_primary_key_columns, has_ddl_extensions, is_ddl_enabled,
     parse_qualified_schema_name,

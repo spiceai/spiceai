@@ -22,7 +22,7 @@ limitations under the License.
 //! Write mechanism:
 //! 1. Bridges async `RecordBatchStream` to sync via an mpsc channel
 //! 2. Bulk ingests into a temporary staging table through ADBC
-//! 3. Executes `INSERT INTO <table> SELECT * FROM temp.main.<stage>` in the same transaction
+//! 3. Executes `INSERT INTO <table> (<columns>) SELECT <columns> FROM temp.main.<stage>` in the same transaction
 //! 4. Drops the staging table and commits (or rolls back on error)
 
 use std::borrow::Cow;
@@ -30,11 +30,11 @@ use std::fmt::{self, Debug};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{DuckLakePool, execute_sql};
+use super::{DuckLakePool, execute_sql, query_connection_strings};
 use adbc_core::options::{IngestMode, OptionConnection, OptionStatement};
 use adbc_core::{Connection as _, Optionable as _, Statement as _};
 use arrow::array::{Array as _, RecordBatch, RecordBatchReader};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::TableReference;
@@ -60,6 +60,7 @@ pub struct DuckDbFederatedTableWriter {
     read_provider: Arc<dyn TableProvider>,
     pool: Arc<DuckLakePool>,
     table_reference: TableReference,
+    listed_sql: Option<String>,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -77,11 +78,16 @@ impl DuckDbFederatedTableWriter {
     /// Extracts the `FederatedTableSource` from `read_provider` (if present)
     /// and re-wraps the writer in a `FederatedTableProviderAdaptor` so the
     /// federation optimizer can still detect it.
+    ///
+    /// `listed_sql` returns a row while the table has exactly the name a catalog listed.
+    /// `DuckDB` ignores the case of a name, so a write could otherwise reach a table that the
+    /// catalog leaves out. It is `None` for a name a user wrote, which can be in any case.
     #[must_use]
     pub fn create(
         read_provider: Arc<dyn TableProvider>,
         pool: Arc<DuckLakePool>,
         table_reference: &TableReference,
+        listed_sql: Option<String>,
         write_lock: Arc<Mutex<()>>,
     ) -> Arc<dyn TableProvider> {
         let fed_source = read_provider
@@ -92,6 +98,7 @@ impl DuckDbFederatedTableWriter {
             read_provider,
             pool,
             table_reference: table_reference.clone(),
+            listed_sql,
             write_lock,
         });
 
@@ -189,6 +196,7 @@ impl TableProvider for DuckDbFederatedTableWriter {
             pool: Arc::clone(&self.pool),
             table_reference: self.table_reference.clone(),
             schema: self.schema(),
+            listed_sql: self.listed_sql.clone(),
             write_lock: Arc::clone(&self.write_lock),
             insert_op: op,
         };
@@ -231,10 +239,25 @@ impl TableProvider for DuckDbFederatedTableWriter {
     }
 }
 
+/// Whether both schemas have the same columns, by name and type, in any order.
+fn same_columns(a: &Schema, b: &Schema) -> bool {
+    fn columns(schema: &Schema) -> Vec<(&str, &DataType)> {
+        let mut columns: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|field| (field.name().as_str(), field.data_type()))
+            .collect();
+        columns.sort_unstable_by_key(|(name, _)| *name);
+        columns
+    }
+    columns(a) == columns(b)
+}
+
 struct DuckDbFederatedDataSink {
     pool: Arc<DuckLakePool>,
     table_reference: TableReference,
     schema: SchemaRef,
+    listed_sql: Option<String>,
     write_lock: Arc<Mutex<()>>,
     insert_op: InsertOp,
 }
@@ -269,7 +292,18 @@ impl DataSink for DuckDbFederatedDataSink {
         let pool = Arc::clone(&self.pool);
         let table_ref_quoted = self.table_reference.to_quoted_string();
         let insert_op = self.insert_op;
+        let table_reference = self.table_reference.clone();
+        let planned = Arc::clone(&self.schema);
+        let listed_sql = self.listed_sql.clone();
         let schema = data.schema();
+        // By name: another writer can recreate the table with its columns in another order.
+        let columns = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| format!("\"{}\"", field.name().replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
 
         // Channel to bridge async RecordBatch stream → sync DuckDB write
         let (batch_tx, batch_rx) = mpsc::channel::<RecordBatch>(100);
@@ -279,8 +313,8 @@ impl DataSink for DuckDbFederatedDataSink {
         // from a dropped sender (e.g. stream error after partial data).
         let (commit_tx, commit_rx) = oneshot::channel::<()>();
 
-        let write_handle: JoinHandle<datafusion::common::Result<u64>> =
-            tokio::task::spawn_blocking(move || {
+        let write_handle: JoinHandle<datafusion::common::Result<u64>> = tokio::task::spawn_blocking(
+            move || {
                 // Keep the write lock in the blocking task too: cancelling the
                 // async producer must not release it before rollback completes.
                 let _write_guard = _write_guard;
@@ -306,6 +340,27 @@ impl DataSink for DuckDbFederatedDataSink {
                         .map_err(|_| super::Error::StreamTerminated {
                             table: table_ref_quoted.clone(),
                         })?;
+                    if let Some(sql) = listed_sql
+                        && query_connection_strings(connection, &sql)?.is_empty()
+                    {
+                        return Err(super::Error::NoLongerListed {
+                            table: table_ref_quoted.clone(),
+                        }
+                        .into());
+                    }
+                    // DuckDB casts to the types a recreated table has, which can round a value,
+                    // and fills a column it added with NULL.
+                    let live = connection.get_table_schema(
+                        table_reference.catalog(),
+                        table_reference.schema(),
+                        table_reference.table(),
+                    )?;
+                    if !same_columns(&planned, &live) {
+                        return Err(super::Error::ColumnsChanged {
+                            table: table_ref_quoted.clone(),
+                        }
+                        .into());
+                    }
                     if insert_op == InsertOp::Overwrite {
                         execute_sql(connection, &format!("DELETE FROM {table_ref_quoted}"))?;
                     }
@@ -339,7 +394,7 @@ impl DataSink for DuckDbFederatedDataSink {
                     execute_sql(
                         connection,
                         &format!(
-                            "INSERT INTO {table_ref_quoted} SELECT * FROM temp.main.\"{stage}\""
+                            "INSERT INTO {table_ref_quoted} ({columns}) SELECT {columns} FROM temp.main.\"{stage}\""
                         ),
                     )?;
                     execute_sql(connection, &format!("DROP TABLE temp.main.\"{stage}\""))?;
@@ -352,7 +407,8 @@ impl DataSink for DuckDbFederatedDataSink {
                         .map_err(|source| DataFusionError::External(Box::new(source)))?;
                 }
                 result.map_err(DataFusionError::External)
-            });
+            },
+        );
 
         // Feed batches from the async stream into the sync channel.
         // If the stream yields an error, we must still await the blocking task

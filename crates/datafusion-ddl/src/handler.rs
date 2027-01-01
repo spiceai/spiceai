@@ -65,6 +65,15 @@ pub struct DropTableParams {
     pub if_exists: bool,
 }
 
+/// Parameters for [`CatalogDdlHandler::drop_schema_exec`].
+#[derive(Debug, Clone)]
+pub struct DropSchemaParams {
+    pub catalog_name: String,
+    pub schema_name: String,
+    pub if_exists: bool,
+    pub cascade: bool,
+}
+
 /// Parameters for [`CatalogDdlHandler::create_schema_exec`].
 #[derive(Debug, Clone)]
 pub struct CreateSchemaParams {
@@ -78,8 +87,8 @@ pub struct CreateSchemaParams {
 /// Catalog-specific DDL handler.
 ///
 /// Implementations know how to create [`ExecutionPlan`]s for
-/// `CREATE TABLE` / `DROP TABLE` / `CREATE SCHEMA` on a particular catalog
-/// backend (Cayenne, Iceberg, …).
+/// `CREATE TABLE` / `DROP TABLE` / `CREATE SCHEMA` / `DROP SCHEMA` on a
+/// particular catalog backend (Cayenne, Iceberg, `DuckLake`, …).
 ///
 /// Handlers are paired with [`DdlAnalyzerRule`] (one per handler) and a shared
 /// stateless [`DdlExtensionPlanner`]. They do **not** need to know about
@@ -168,4 +177,25 @@ pub trait CatalogDdlHandler: fmt::Debug + Send + Sync {
         catalog_list: Arc<dyn CatalogProviderList>,
         session_state: &SessionState,
     ) -> DFResult<Arc<dyn ExecutionPlan>>;
+
+    /// Produce an [`ExecutionPlan`] that drops the described schema.
+    ///
+    /// The default refuses the statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the handler does not support the statement or the schema
+    /// cannot be dropped.
+    fn drop_schema_exec(
+        &self,
+        params: DropSchemaParams,
+        _catalog_list: Arc<dyn CatalogProviderList>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        Err(DataFusionError::NotImplemented(format!(
+            "Failed to drop schema '{}.{}' ({}): DROP SCHEMA is not supported in this catalog.",
+            params.catalog_name,
+            params.schema_name,
+            self.name()
+        )))
+    }
 }

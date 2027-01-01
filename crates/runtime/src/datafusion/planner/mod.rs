@@ -333,7 +333,51 @@ pub async fn create_logical_plan_from_statement(
         }
     }
 
-    plan_retaining_float_spellings(statement, session).await
+    #[cfg(feature = "adbc")]
+    let (create_table, unsupported_clause) = match &statement {
+        Statement::Statement(sql_statement) => (
+            match sql_statement.as_ref() {
+                SQLStatement::CreateTable(table) => Some(table.clone()),
+                _ => None,
+            },
+            super::ducklake_ddl::unsupported_statement_clause(
+                sql_statement,
+                sql,
+                session.config().options().sql_parser.dialect.as_ref(),
+            ),
+        ),
+        _ => (None, None),
+    };
+    #[cfg(feature = "adbc")]
+    let created_schema = super::ducklake_ddl::created_schema_name(&statement).filter(|_| {
+        !session
+            .config()
+            .options()
+            .sql_parser
+            .enable_ident_normalization
+    });
+    let plan = plan_retaining_float_spellings(statement, session).await?;
+    #[cfg(feature = "adbc")]
+    let plan = super::ducklake_ddl::with_schema_name(
+        plan,
+        created_schema,
+        session.catalog_list().as_ref(),
+    );
+    #[cfg(feature = "adbc")]
+    super::ducklake_ddl::refuse_unsupported(
+        &plan,
+        unsupported_clause.as_deref(),
+        session.catalog_list().as_ref(),
+    )?;
+    #[cfg(feature = "adbc")]
+    if let Some(table) = create_table {
+        return super::ducklake_ddl::with_declared_columns(
+            plan,
+            &table,
+            session.catalog_list().as_ref(),
+        );
+    }
+    Ok(plan)
 }
 
 /// `session.statement_to_plan`, with the spellings of number tokens the planned

@@ -359,6 +359,7 @@ impl DataConnector for DuckLake {
             read_provider,
             Arc::clone(&self.pool),
             &table_ref,
+            None,
             self.pool.write_lock(),
         )))
     }

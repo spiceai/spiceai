@@ -22,10 +22,13 @@ limitations under the License.
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use super::{DuckLakePool, query_strings};
+use super::{DuckLakePool, execute_sql, query_connection_strings, query_strings};
 use crate::adbc_database::AdbcDatabase;
 use crate::catalog_filter::TableSelector;
 use crate::skipped_table::SkippedTable;
+use adbc_core::options::OptionConnection;
+use adbc_core::{Connection as _, Optionable as _};
+use arrow::datatypes::{DataType, Schema, TimeUnit};
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::common::TableReference;
@@ -34,7 +37,7 @@ use datafusion::sql::unparser::dialect::Dialect;
 use datafusion_table_providers::adbc::AdbcTableFactory;
 use datafusion_table_providers::util::supported_functions::FunctionSupport;
 use snafu::prelude::*;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::writer::DuckDbFederatedTableWriter;
 use crate::RefreshableCatalogProvider;
@@ -93,6 +96,11 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    #[snafu(display("{source}"))]
+    TableNotOpened {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     #[snafu(display("Failed to get DuckDB connection: {source}"))]
     ConnectionFailed {
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -111,6 +119,44 @@ pub enum Error {
 
     #[snafu(display("Cannot drop non-empty schema '{schema_name}' without cascade"))]
     SchemaNotEmpty { schema_name: String },
+
+    #[snafu(display(
+        "the name `{name}` holds a double quote, which is not supported. Choose a name without one"
+    ))]
+    UnsupportedName { name: String },
+
+    #[snafu(display("DuckDB keeps the name `{name}` for its own tables. Choose another name"))]
+    ReservedSchemaName { name: String },
+
+    #[snafu(display("schema '{schema_name}' already exists"))]
+    SchemaAlreadyExists { schema_name: String },
+
+    #[snafu(display("schema '{schema_name}' does not exist"))]
+    SchemaNotFound { schema_name: String },
+
+    #[snafu(display("table '{schema_name}.{table_name}' does not exist"))]
+    TableNotFound {
+        table_name: String,
+        schema_name: String,
+    },
+
+    #[snafu(display(
+        "the catalog's `include` and `exclude` patterns leave out '{schema_name}.{table_name}'. Choose a name they select, or change them"
+    ))]
+    TableNotSelected {
+        table_name: String,
+        schema_name: String,
+    },
+
+    #[snafu(display(
+        "schema '{schema_name}' is not empty: it holds {count} table(s) or view(s). Drop them first"
+    ))]
+    SchemaHasTables { schema_name: String, count: usize },
+
+    #[snafu(display(
+        "column '{column}' has type {data_type}, which Spice cannot create in a DuckLake table. Declare another type, or create the table with DuckDB"
+    ))]
+    UnsupportedColumnType { column: String, data_type: DataType },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -139,6 +185,16 @@ pub struct DuckLakeCatalogProvider {
     /// serializing here avoids wasting blocking threads that would just wait on `DuckDB`'s
     /// internal write lock.
     write_lock: Arc<Mutex<()>>,
+    /// Held while the lists of schemas and tables change, so that a refresh that listed the
+    /// lake before a table was created does not replace the list that has it. Taken before
+    /// `write_lock`.
+    listing_lock: Arc<Mutex<()>>,
+}
+
+/// Held while a `CREATE` or `DROP` statement runs. See [`DuckLakeCatalogProvider::lock_for_ddl`].
+pub struct DdlLock {
+    _listing: OwnedMutexGuard<()>,
+    _write: OwnedMutexGuard<()>,
 }
 
 impl std::fmt::Debug for DuckLakeCatalogProvider {
@@ -222,6 +278,7 @@ impl DuckLakeCatalogProvider {
             ddl_enabled,
             selector,
             write_lock,
+            listing_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -239,6 +296,7 @@ impl DuckLakeCatalogProvider {
 
     /// Refreshes the catalog by querying the attached `DuckLake` database for schemas and tables.
     async fn refresh_schemas(&self) -> Result<()> {
+        let _listing = self.listing_lock.lock().await;
         let pool = Arc::clone(&self.pool);
         let catalog_name = self.catalog_name.clone();
 
@@ -254,17 +312,7 @@ impl DuckLakeCatalogProvider {
 
         let mut schemas = HashMap::new();
         for schema_name in schema_names {
-            let schema_provider = DuckLakeSchemaProvider::new(
-                self.name.clone(),
-                Arc::clone(&self.pool),
-                Arc::clone(&self.duckdb_factory),
-                self.catalog_name.clone(),
-                schema_name.clone(),
-                self.writable,
-                self.ddl_enabled,
-                self.selector.clone(),
-                Arc::clone(&self.write_lock),
-            );
+            let schema_provider = self.schema_provider(schema_name.clone());
             schema_provider.refresh().await?;
             schemas.insert(schema_name, Arc::new(schema_provider));
         }
@@ -279,6 +327,432 @@ impl DuckLakeCatalogProvider {
 
         Ok(())
     }
+
+    fn schema_provider(&self, schema_name: String) -> DuckLakeSchemaProvider {
+        DuckLakeSchemaProvider::new(
+            self.name.clone(),
+            Arc::clone(&self.pool),
+            Arc::clone(&self.duckdb_factory),
+            self.catalog_name.clone(),
+            schema_name,
+            self.writable,
+            self.ddl_enabled,
+            self.selector.clone(),
+            Arc::clone(&self.write_lock),
+        )
+    }
+
+    fn listed_schema(&self, schema_name: &str) -> Result<Arc<DuckLakeSchemaProvider>> {
+        let guard = match self.schemas.read() {
+            Ok(guard) => guard,
+            Err(e) => e.into_inner(),
+        };
+        guard
+            .get(schema_name)
+            .cloned()
+            .context(SchemaNotFoundSnafu { schema_name })
+    }
+
+    /// Waits for the writes and refreshes that a `CREATE` or `DROP` statement must not run
+    /// beside. A query cancelled while it waits here changes nothing.
+    pub async fn lock_for_ddl(&self) -> DdlLock {
+        DdlLock {
+            _listing: Arc::clone(&self.listing_lock).lock_owned().await,
+            _write: Arc::clone(&self.write_lock).lock_owned().await,
+        }
+    }
+
+    /// Creates a table in the lake with `columns` and lists it. Returns whether it was
+    /// created: `false` when it exists and `if_not_exists` is set.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog does not allow DDL, does not list the schema or would
+    /// not list the table, if a column's type cannot be stored, or if `DuckDB` refuses the
+    /// statement.
+    pub async fn create_table(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        columns: &Schema,
+        if_not_exists: bool,
+        _lock: &DdlLock,
+    ) -> Result<bool> {
+        ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
+        ensure!(
+            self.selector.selects_table(schema_name, table_name),
+            TableNotSelectedSnafu {
+                table_name,
+                schema_name
+            }
+        );
+        ensure_supported_name(table_name)?;
+        let columns = columns
+            .fields()
+            .iter()
+            .map(|field| {
+                ensure_supported_name(field.name())?;
+                let sql_type =
+                    column_type_sql(field.data_type()).context(UnsupportedColumnTypeSnafu {
+                        column: field.name(),
+                        data_type: field.data_type().clone(),
+                    })?;
+                let not_null = if field.is_nullable() { "" } else { " NOT NULL" };
+                Ok(format!("{} {sql_type}{not_null}", quoted(field.name())))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+
+        let schema = self.listed_schema(schema_name)?;
+        let mut created = !self
+            .table_exists(schema_name, table_name, Case::Ignored)
+            .await?;
+        ensure!(
+            created || if_not_exists,
+            TableAlreadyExistsSnafu {
+                table_name,
+                schema_name
+            }
+        );
+        if created {
+            let ran = self
+                .execute_if_listed(
+                    self.schemas_sql(),
+                    schema_name,
+                    format!(
+                        "CREATE TABLE {} ({columns})",
+                        self.quoted_table(schema_name, table_name)
+                    ),
+                )
+                .await;
+            match ran {
+                Ok(ran) => ensure!(ran, SchemaNotFoundSnafu { schema_name }),
+                Err(error) => {
+                    // Another writer can create the table after the check above.
+                    created = false;
+                    if !if_not_exists
+                        || !self
+                            .table_exists(schema_name, table_name, Case::Ignored)
+                            .await?
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        // A table another writer created may not be listed yet, or with other columns.
+        if created
+            || self
+                .table_exists(schema_name, table_name, Case::Exact)
+                .await?
+        {
+            let provider = schema.load_table(table_name).await?;
+            schema.list_table(table_name.to_string(), provider);
+        }
+        Ok(created)
+    }
+
+    /// Drops a table from the lake and from the catalog's list. Returns whether it was
+    /// dropped: `false` when it does not exist and `if_exists` is set.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog does not allow DDL, or if `DuckDB` refuses the
+    /// statement.
+    pub async fn drop_table(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        if_exists: bool,
+        _lock: &DdlLock,
+    ) -> Result<bool> {
+        ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
+        // A table the patterns leave out is not in the catalog, so it is not dropped.
+        let mut exists = false;
+        if self.selector.selects_table(schema_name, table_name) {
+            let dropped = self
+                .execute_if_listed(
+                    self.tables_sql(schema_name),
+                    table_name,
+                    format!("DROP TABLE {}", self.quoted_table(schema_name, table_name)),
+                )
+                .await;
+            match dropped {
+                Ok(dropped) => exists = dropped,
+                // Another writer can drop the table first.
+                Err(error) => {
+                    if !if_exists
+                        || self
+                            .table_exists(schema_name, table_name, Case::Exact)
+                            .await?
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+            if let Ok(schema) = self.listed_schema(schema_name) {
+                schema.unlist_table(table_name);
+            }
+        }
+        ensure!(
+            exists || if_exists,
+            TableNotFoundSnafu {
+                table_name,
+                schema_name
+            }
+        );
+        Ok(exists)
+    }
+
+    /// Creates a schema in the lake and lists it. Returns whether it was created: `false`
+    /// when it exists and `if_not_exists` is set.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog does not allow DDL, or if `DuckDB` refuses the
+    /// statement.
+    pub async fn create_schema(
+        &self,
+        schema_name: &str,
+        if_not_exists: bool,
+        _lock: &DdlLock,
+    ) -> Result<bool> {
+        ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
+        ensure_supported_name(schema_name)?;
+        // A refresh leaves these schemas out, so what is created in one could not be read.
+        ensure!(
+            !["information_schema", "pg_catalog"]
+                .iter()
+                .any(|reserved| reserved.eq_ignore_ascii_case(schema_name)),
+            ReservedSchemaNameSnafu { name: schema_name }
+        );
+        let mut created = !self.schema_exists(schema_name, Case::Ignored).await?;
+        ensure!(
+            created || if_not_exists,
+            SchemaAlreadyExistsSnafu { schema_name }
+        );
+        if created
+            && let Err(error) = self
+                .execute(format!("CREATE SCHEMA {}", self.quoted_schema(schema_name)))
+                .await
+        {
+            created = false;
+            if !if_not_exists || !self.schema_exists(schema_name, Case::Ignored).await? {
+                return Err(error);
+            }
+        }
+        if created
+            || (self.listed_schema(schema_name).is_err()
+                && self.schema_exists(schema_name, Case::Exact).await?)
+        {
+            let schema = self.schema_provider(schema_name.to_string());
+            schema.refresh().await?;
+            let mut guard = match self.schemas.write() {
+                Ok(guard) => guard,
+                Err(e) => e.into_inner(),
+            };
+            guard.insert(schema_name.to_string(), Arc::new(schema));
+        }
+        Ok(created)
+    }
+
+    /// Drops an empty schema from the lake and from the catalog's list. Returns whether it
+    /// was dropped: `false` when it does not exist and `if_exists` is set.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog does not allow DDL, if the schema holds a table or
+    /// view, also one the catalog's patterns leave out, or if `DuckDB` refuses the statement.
+    pub async fn drop_schema(
+        &self,
+        schema_name: &str,
+        if_exists: bool,
+        _lock: &DdlLock,
+    ) -> Result<bool> {
+        ensure!(self.ddl_enabled, DdlNotAllowedSnafu);
+        let mut exists = self.schema_exists(schema_name, Case::Exact).await?;
+        if exists {
+            let tables = self.query(self.tables_sql(schema_name)).await?;
+            ensure!(
+                tables.is_empty(),
+                SchemaHasTablesSnafu {
+                    schema_name,
+                    count: tables.len()
+                }
+            );
+            let dropped = self
+                .execute_if_listed(
+                    self.schemas_sql(),
+                    schema_name,
+                    format!("DROP SCHEMA {}", self.quoted_schema(schema_name)),
+                )
+                .await;
+            match dropped {
+                Ok(dropped) => exists = dropped,
+                Err(error) => {
+                    exists = self.schema_exists(schema_name, Case::Exact).await?;
+                    if exists || !if_exists {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        {
+            let mut guard = match self.schemas.write() {
+                Ok(guard) => guard,
+                Err(e) => e.into_inner(),
+            };
+            guard.remove(schema_name);
+        }
+        ensure!(exists || if_exists, SchemaNotFoundSnafu { schema_name });
+        Ok(exists)
+    }
+
+    async fn table_exists(&self, schema_name: &str, table_name: &str, case: Case) -> Result<bool> {
+        let tables = self.query(self.tables_sql(schema_name)).await?;
+        Ok(tables.iter().any(|table| case.matches(table, table_name)))
+    }
+
+    async fn schema_exists(&self, schema_name: &str, case: Case) -> Result<bool> {
+        let schemas = self.query(self.schemas_sql()).await?;
+        Ok(schemas
+            .iter()
+            .any(|schema| case.matches(schema, schema_name)))
+    }
+
+    fn tables_sql(&self, schema_name: &str) -> String {
+        format!(
+            "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {}",
+            literal(&self.catalog_name),
+            literal(schema_name)
+        )
+    }
+
+    fn schemas_sql(&self) -> String {
+        format!(
+            "SELECT schema_name FROM information_schema.schemata WHERE catalog_name = {}",
+            literal(&self.catalog_name)
+        )
+    }
+
+    fn quoted_schema(&self, schema_name: &str) -> String {
+        format!("{}.{}", quoted(&self.catalog_name), quoted(schema_name))
+    }
+
+    fn quoted_table(&self, schema_name: &str, table_name: &str) -> String {
+        format!("{}.{}", self.quoted_schema(schema_name), quoted(table_name))
+    }
+
+    async fn query(&self, sql: String) -> Result<Vec<String>> {
+        let pool = Arc::clone(&self.pool);
+        tokio::task::spawn_blocking(move || query_strings(&pool, &sql))
+            .await
+            .map_err(|e| Error::ConnectionFailed {
+                source: Box::new(e),
+            })?
+            .context(QueryFailedSnafu)
+    }
+
+    /// Runs `sql` if `names_sql` returns exactly `name`, and returns whether it did.
+    /// `DuckDB` ignores the case of a name, so without one transaction around both, it would
+    /// change what another writer created in between under a name in another case.
+    async fn execute_if_listed(&self, names_sql: String, name: &str, sql: String) -> Result<bool> {
+        let pool = Arc::clone(&self.pool);
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = pool.connect()?;
+            let connection = &mut connection;
+            connection.set_option(OptionConnection::AutoCommit, "false".into())?;
+            let exists = query_connection_strings(connection, &names_sql)?.contains(&name);
+            if exists {
+                execute_sql(connection, &sql)?;
+                connection.commit()?;
+            }
+            Ok(exists)
+        })
+        .await
+        .map_err(|e| Error::ConnectionFailed {
+            source: Box::new(e),
+        })?
+        .context(QueryFailedSnafu)
+    }
+
+    async fn execute(&self, sql: String) -> Result<()> {
+        let pool = Arc::clone(&self.pool);
+        tokio::task::spawn_blocking(move || {
+            execute_sql(&mut pool.connect()?, &sql)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::ConnectionFailed {
+            source: Box::new(e),
+        })?
+        .context(QueryFailedSnafu)
+    }
+}
+
+/// How a name is looked up. `DuckDB` refuses to create a name that differs from another only
+/// in the case of ASCII letters, while Spice finds a table or schema by its exact name.
+#[derive(Clone, Copy)]
+enum Case {
+    Exact,
+    Ignored,
+}
+
+impl Case {
+    fn matches(self, a: &str, b: &str) -> bool {
+        match self {
+            Self::Exact => a == b,
+            Self::Ignored => a.eq_ignore_ascii_case(b),
+        }
+    }
+}
+
+fn ensure_supported_name(name: &str) -> Result<()> {
+    ensure!(!name.contains('"'), UnsupportedNameSnafu { name });
+    Ok(())
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The `DuckDB` type that holds every value of a column that `CREATE TABLE` declares, or
+/// `None`. Nanoseconds have none: `DuckLake` stores them only without a time zone, and a filter
+/// on such a column reaches `DuckDB` in microseconds.
+fn column_type_sql(data_type: &DataType) -> Option<String> {
+    let name = match data_type {
+        DataType::Boolean => "BOOLEAN",
+        DataType::Int8 => "TINYINT",
+        DataType::Int16 => "SMALLINT",
+        DataType::Int32 => "INTEGER",
+        DataType::Int64 => "BIGINT",
+        DataType::UInt8 => "UTINYINT",
+        DataType::UInt16 => "USMALLINT",
+        DataType::UInt32 => "UINTEGER",
+        DataType::UInt64 => "UBIGINT",
+        DataType::Float32 => "FLOAT",
+        DataType::Float64 => "DOUBLE",
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "VARCHAR",
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BLOB",
+        DataType::Date32 => "DATE",
+        DataType::Time64(TimeUnit::Microsecond) => "TIME",
+        DataType::Timestamp(TimeUnit::Second, None) => "TIMESTAMP_S",
+        DataType::Timestamp(TimeUnit::Millisecond, None) => "TIMESTAMP_MS",
+        DataType::Timestamp(TimeUnit::Microsecond, None) => "TIMESTAMP",
+        DataType::Timestamp(
+            TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
+            Some(_),
+        ) => "TIMESTAMPTZ",
+        DataType::Decimal128(precision, scale) if *scale >= 0 => {
+            return Some(format!("DECIMAL({precision}, {scale})"));
+        }
+        DataType::List(item) | DataType::LargeList(item) => {
+            return column_type_sql(item.data_type()).map(|item| format!("{item}[]"));
+        }
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 impl CatalogProvider for DuckLakeCatalogProvider {
@@ -533,40 +1007,8 @@ impl DuckLakeSchemaProvider {
                 continue;
             }
 
-            // Create a fully qualified table reference for the DuckLake table
-            let table_ref = TableReference::full(
-                self.catalog_name.clone(),
-                self.schema_name.clone(),
-                table_name.clone(),
-            );
-
-            // Use the DuckDB table factory to get a read provider, then wrap with
-            // DuckDbFederatedTableWriter when writable. The writer properly
-            // handles multi-part table references (catalog.schema.table) in SQL generation.
-            let provider_result = self
-                .duckdb_factory
-                .factory
-                .as_ref()
-                .ok_or_else(|| Error::ConnectionFailed {
-                    source: Box::new(super::Error::Closed),
-                })?
-                .table_provider(
-                    table_ref.clone(),
-                    Some(Arc::clone(&self.duckdb_factory.dialect)),
-                )
-                .await;
-            match provider_result {
+            match self.load_table(&table_name).await {
                 Ok(provider) => {
-                    let provider: Arc<dyn TableProvider> = if self.writable {
-                        DuckDbFederatedTableWriter::create(
-                            provider,
-                            Arc::clone(&self.pool),
-                            &table_ref,
-                            Arc::clone(&self.write_lock),
-                        )
-                    } else {
-                        provider
-                    };
                     tables.insert(table_name, provider);
                 }
                 Err(e) => {
@@ -594,6 +1036,61 @@ impl DuckLakeSchemaProvider {
         }
 
         Ok(())
+    }
+
+    /// Opens a table of the lake.
+    async fn load_table(&self, table_name: &str) -> Result<Arc<dyn TableProvider>> {
+        let table_ref = TableReference::full(
+            self.catalog_name.clone(),
+            self.schema_name.clone(),
+            table_name,
+        );
+        let provider = self
+            .duckdb_factory
+            .factory
+            .as_ref()
+            .ok_or_else(|| Error::ConnectionFailed {
+                source: Box::new(super::Error::Closed),
+            })?
+            .table_provider(
+                table_ref.clone(),
+                Some(Arc::clone(&self.duckdb_factory.dialect)),
+            )
+            .await
+            .context(TableNotOpenedSnafu)?;
+        if !self.writable {
+            return Ok(provider);
+        }
+        // The writer handles multi-part table references (catalog.schema.table) in the SQL
+        // it generates.
+        Ok(DuckDbFederatedTableWriter::create(
+            provider,
+            Arc::clone(&self.pool),
+            &table_ref,
+            Some(format!(
+                "SELECT table_name FROM information_schema.tables WHERE table_catalog = {} AND table_schema = {} AND table_name = {}",
+                literal(&self.catalog_name),
+                literal(&self.schema_name),
+                literal(table_name)
+            )),
+            Arc::clone(&self.write_lock),
+        ))
+    }
+
+    fn list_table(&self, table_name: String, provider: Arc<dyn TableProvider>) {
+        let mut guard = match self.tables.write() {
+            Ok(guard) => guard,
+            Err(e) => e.into_inner(),
+        };
+        guard.insert(table_name, provider);
+    }
+
+    fn unlist_table(&self, table_name: &str) {
+        let mut guard = match self.tables.write() {
+            Ok(guard) => guard,
+            Err(e) => e.into_inner(),
+        };
+        guard.remove(table_name);
     }
 }
 

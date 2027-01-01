@@ -159,6 +159,16 @@ pub fn validate_sql_query_operations(
         LogicalPlan::Statement(stmt) => {
             // Allow PREPARE, EXECUTE, and DEALLOCATE statements using enum pattern matching
             match stmt {
+                // A transaction refuses these statements, and could not see one that is prepared.
+                #[cfg(feature = "adbc")]
+                Statement::Prepare(prepare)
+                    if super::ducklake_ddl::changes_ducklake(
+                        &prepare.input,
+                        df.ctx.state_ref().read().catalog_list().as_ref(),
+                    ) =>
+                {
+                    plan_err!("{}", super::ducklake_ddl::PREPARED)
+                }
                 Statement::Prepare(_) | Statement::Execute(_) | Statement::Deallocate(_) => {
                     Ok(TreeNodeRecursion::Continue)
                 }

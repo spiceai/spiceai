@@ -375,9 +375,7 @@ async fn decode_parameterized_request(
         (Arc::unwrap_or_clone(plan), TemplateSource::Cached)
     } else {
         let plan = lower_plan(&parameterized.template, &session).await?;
-        if let Some(key) = plan_key.as_ref()
-            && !matches!(plan, LogicalPlan::Ddl(_))
-        {
+        if let Some(key) = plan_key.as_ref() {
             datafusion.cache_plan_planned_in(&session, key, &plan).await;
         }
         (plan, TemplateSource::Decoded)

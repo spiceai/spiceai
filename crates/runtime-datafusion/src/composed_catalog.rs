@@ -68,7 +68,8 @@ impl ComposedCatalogProvider {
     }
 
     /// Returns `true` if `name` is an internal schema name.
-    fn is_internal_schema(name: &str) -> bool {
+    #[must_use]
+    pub fn is_internal_schema(name: &str) -> bool {
         INTERNAL_SCHEMA_NAMES.contains(&name)
     }
 }

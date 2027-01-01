@@ -171,6 +171,8 @@ pub use runtime_datafusion::composed_catalog;
 // through here.
 pub(crate) use runtime_datafusion::error;
 pub use runtime_table::filter_converter;
+#[cfg(feature = "adbc")]
+pub mod ducklake_ddl;
 pub mod flight_session_extension;
 pub mod iceberg_ddl;
 pub mod job_executor_context_extension;
@@ -8871,14 +8873,10 @@ impl DataFusion {
 
         let (plan, placeholders) = self.create_logical_plan(session, sql, parameters).await?;
 
-        // A plan is not cached when it holds substituted table-function parameters,
-        // or when it is DDL: planning `CREATE TABLE` stores its `WITH` and
-        // `PARTITION BY` options for the analyzer, which takes them when the plan is
-        // analyzed, so a cached plan would run without them.
+        // A plan is not cached when it holds substituted table-function parameters.
         if placeholders == TableFunctionPlaceholders::Absent
             && let Some(cache) = plans_cache
             && let Some(cache_key) = cache_key_opt
-            && !matches!(plan, LogicalPlan::Ddl(_))
         {
             tracing::trace!("caching plan for {sql}");
             self.put_plan_planned_in(cache.as_ref(), session, cache_key, &plan)
@@ -8910,6 +8908,12 @@ impl DataFusion {
         key: &RawCacheKey,
         plan: &LogicalPlan,
     ) {
+        // Planning DDL checks what its plan leaves out, and stores the `WITH` and
+        // `PARTITION BY` options of a `CREATE TABLE` for the analyzer, which takes them. A
+        // cached plan would run without either, also from inside a `PREPARE` or `EXPLAIN`.
+        if holds_ddl(plan) {
+            return;
+        }
         let generation = session
             .config()
             .get_extension::<PlansGeneration>()
@@ -10456,6 +10460,10 @@ async fn clear_recreated_acceleration_state(
     Ok(())
 }
 
+fn holds_ddl(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::Ddl(_)) || plan.inputs().into_iter().any(holds_ddl)
+}
+
 #[cfg(test)]
 mod scheduler_write_refusal_tests {
     use super::*;
@@ -11847,6 +11855,43 @@ mod tests {
             1,
             "a plan from a session copied after a clear is cached"
         );
+    }
+
+    #[tokio::test]
+    async fn a_statement_that_holds_ddl_is_not_cached() {
+        let runtime = RuntimeBuilder::new().build().await;
+        let df = Arc::new(
+            DataFusion::builder(
+                status::RuntimeStatus::new(),
+                runtime.accelerator_engine_registry(),
+                Handle::current(),
+            )
+            .with_caching(Arc::new(Caching::new().with_plans_cache(Arc::new(
+                SimpleCache::new(
+                    512,
+                    Duration::from_hours(1),
+                    std::hash::BuildHasherDefault::<twox_hash::XxHash3_64>::default(),
+                ),
+            ))))
+            .build(),
+        );
+        let session = df.ctx.state();
+        let cache = df.plans_cache_provider().expect("the plans cache");
+
+        for (sql, cached) in [
+            ("DROP TABLE a.b.c", 0),
+            ("PREPARE gone AS DROP TABLE a.b.c", 0),
+            ("EXPLAIN ANALYZE DROP TABLE a.b.c", 0),
+            ("EXPLAIN SELECT 1", 1),
+        ] {
+            let key =
+                CacheKey::Query(sql, None).as_raw_key(Box::new(std::hash::DefaultHasher::new()));
+            df.get_or_create_logical_plan(&session, Some(&key), sql, None)
+                .await
+                .expect("logical plan");
+            cache.checkpoint().await;
+            assert_eq!(cache.item_count().await, cached, "{sql}");
+        }
     }
 
     /// Each plan of a `CREATE TABLE` stores its options for the analyzer, which takes

@@ -215,6 +215,14 @@ pub enum Error {
     #[snafu(display("Stream terminated before all data was sent to {table}; rolling back"))]
     StreamTerminated { table: String },
     #[snafu(display(
+        "Failed to write to {table}: another client changed its columns after Spice read them. Nothing was written. Retry once Spice has read the table again: a catalog does at its next refresh, a dataset when Spice restarts"
+    ))]
+    ColumnsChanged { table: String },
+    #[snafu(display(
+        "Failed to write to {table}: another client dropped or renamed it after Spice listed it. Nothing was written. The catalog lists the current tables at its next refresh"
+    ))]
+    NoLongerListed { table: String },
+    #[snafu(display(
         "Failed to read the DuckLake metadata connection string: as a {} connection string, it has {reason}. Correct `ducklake_connection_string`. For details, visit: https://spiceai.org/docs/components/data-connectors/ducklake#connection-string-formats",
         match database {
             MetadataDatabase::Postgres => "PostgreSQL",
