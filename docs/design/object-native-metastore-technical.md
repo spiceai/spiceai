@@ -3699,7 +3699,10 @@ Replicating data, and the state one way, works with a single writer
   the copy and does not connect to the datasets' sources. It creates or
   deletes nothing, takes no lease, and runs no recovery or collector.
   A replica opens a dataset's log on its first lookup. A dataset whose head
-  has not arrived stays unready while other datasets open. A copy holds no
+  has not arrived stays unready while other datasets open, and so does one whose
+  head has arrived without the writer's record of a completed initial load
+  (`spice_sys_initial_load`), which the writer commits to the dataset's log
+  after the load. A copy holds no
   cold-tier files because the writer refuses `cayenne_datalake_location` with
   a state location.
 - **Read and served positions.** The read position is the newest commit whose

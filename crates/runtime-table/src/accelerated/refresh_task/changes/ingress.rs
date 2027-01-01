@@ -16,7 +16,6 @@ limitations under the License.
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -31,7 +30,7 @@ use runtime_acceleration::change_sink::{
 };
 use runtime_metrics::acceleration as metrics;
 use runtime_status as status;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, watch};
 
 use super::{
     ApplyContext, CdcConfig, RefreshTask, SourceDurabilityObserver, StreamErrorType,
@@ -180,7 +179,7 @@ impl RefreshTask {
         changes_stream: ChangesStream,
         caching: Option<Weak<Caching>>,
         refresh_completion: Option<RefreshCompletion>,
-        initial_load_completed: Arc<AtomicBool>,
+        initial_load_completed: Arc<watch::Sender<bool>>,
     ) -> crate::accelerated::Result<()> {
         let dataset_name = self.dataset_name.clone();
         let labels = self.dataset_metric_labels.clone();
