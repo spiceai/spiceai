@@ -1,0 +1,117 @@
+name: object-native-unknown-commit-reload
+duration: 236s
+description: >
+  A write to a dataset whose state is in object storage loses the answer to its
+  commit, and the dataset's state then can't be read for longer than the write
+  waits to learn whether it committed. The write reports that its outcome is
+  unknown and the dataset refuses queries and writes. Once the state can be
+  read again, the dataset reloads by itself, in the same process, and serves
+  exactly the committed rows: with the write's when the store had applied its
+  commit, without them when the commit never reached it.
+
+sources:
+  lake: { kind: rustfs }
+  # What must be stored, written by the script beside each write.
+  want: { kind: postgres }
+
+matrix:
+  commit: [lost, refused]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-unknown-commit-reload
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.fault_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: sink:items
+      name: items
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        params: { cayenne_inline_max_rows: '0' }
+
+defaults:
+  expect: { oracle: want }
+  # The write retries its commit for about a minute, then waits a minute to
+  # learn its outcome.
+  query-timeout: 240s
+
+steps:
+  - start: {}
+  # The sink's first write gives it its schema.
+  - flight-put:
+      dataset: items
+      columns: [{ id: Int64 }, { v: Int64 }]
+      rows: [[0, 0]]
+  - spice-exec: INSERT INTO items SELECT value, value * 10 FROM generate_series(1, 100)
+  - source-exec:
+      want: |
+        CREATE TABLE items (id bigint, v bigint);
+        INSERT INTO items SELECT i, i * 10 FROM generate_series(0, 100) AS i;
+  - query: SELECT * FROM items
+
+  # Only the dataset's head fails: its writer lease renews and its data files
+  # upload throughout.
+  - source-exec:
+      lake: fail-writes /datasets/items- /head ${matrix.commit}
+  - flight-exec: INSERT INTO items SELECT value, value * 10 FROM generate_series(101, 150)
+    expect-error: writes and queries are refused until the dataset reloads
+  - query: SELECT * FROM items
+    expect-error: an earlier write could not confirm whether it committed
+  - spice-exec: INSERT INTO items VALUES (999, 999)
+    expect-error: Dataset 'items' (cayenne) accepts no change
+
+  # From here until the dataset is back, every answer it gives is complete: ids
+  # 0 to 100, and to 150 when the store applied the commit.
+  - background:
+      id: reads
+      query: SELECT count(*) AS n, sum(id) AS ids FROM items
+      every: 20ms
+      expect: { n: 151, ids: 11325 }
+    when: { commit: lost }
+  - background:
+      id: reads
+      query: SELECT count(*) AS n, sum(id) AS ids FROM items
+      every: 20ms
+      expect: { n: 101, ids: 5050 }
+    when: { commit: refused }
+  - source-exec:
+      lake: clear-fault
+  - source-exec:
+      want: INSERT INTO items SELECT i, i * 10 FROM generate_series(101, 150) AS i
+    when: { commit: lost }
+  - query: SELECT * FROM items
+    eventually: 90s
+  - stop-background:
+      id: reads
+      allow: [an earlier write could not confirm whether it committed]
+  # It was opened again, and by the process that lost the answer.
+  - assert-log:
+      count: { 'Dataset items registered': '>=2', 'Starting runtime': 1 }
+  # The dataset accepts writes again, each stored once. It serves queries a
+  # moment before its writer lease lets it write, and a write refused then says
+  # to retry it.
+  - http:
+      method: POST
+      path: /v1/sql
+      body: INSERT INTO items SELECT value, value * 10 FROM generate_series(201, 220)
+    expect: { status: 200 }
+    eventually: 60s
+  - source-exec:
+      want: INSERT INTO items SELECT i, i * 10 FROM generate_series(201, 220) AS i
+  - query: SELECT * FROM items
+  # What it serves is what is stored.
+  - restart: {}
+  - query: SELECT * FROM items

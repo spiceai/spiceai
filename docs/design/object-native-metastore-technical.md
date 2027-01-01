@@ -374,13 +374,32 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
   replayed; any other finding, the head still at version V included, reopens
   the log, taking it over at a new generation so that a copy of the attempt
   still in flight fails its condition, and replays what committed. Under a
-  writer lease, the log follows what committed and the lease takes it over
-  again at a new generation, which settles the attempt the same way. Catalog
-  reads on that node wait for the resolution meanwhile, for up to a minute
-  (`READ_BACK_WAIT`), and the write learns its outcome from it (see
-  *Consistency* in the direction document). Model:
-  `unknown-outcome-wait-2-exhaust`; resuming without moving the head lets a
-  copy still in flight land afterwards: `unknown-outcome-no-fence-2-exhaust`.
+  writer lease, the dataset asks its lease to renew as soon as the head can be
+  read (such requests are served at least a second apart, since a takeover can
+  end with an unknown outcome again), and that renewal takes every dataset of
+  the lease over at a new
+  generation, which settles the attempt the same way. The state read before
+  that takeover settles nothing: a copy of the attempt can still land, so the
+  dataset serves none of it, to queries that follow the head included. An
+  instance that loses the lease meanwhile serves the committed state only once
+  that state shows the attempt landed, or the head has moved off version V. One
+  that hands the lease over, shuts down, or writes the dataset for one operation
+  while its unit is declined moves the head to its next generation itself, since
+  no other instance may be there to: before it releases the lease, or once the
+  location answers. It writes nothing at that generation, and moves the head
+  only from the generation it wrote it at, so it never fences a later writer. A
+  next writer whose lease was granted the same generation takes a later one at
+  its next renewal. Catalog reads on that node wait for the resolution
+  meanwhile, for up to a minute (`READ_BACK_WAIT`), and the write learns its
+  outcome from it (see *Consistency* in the direction document). Model:
+  `unknown-outcome-wait-2-exhaust`, and `unknown-outcome-lease-2-exhaust` under
+  a lease; resuming without moving the head lets a copy still in flight land
+  afterwards: `unknown-outcome-no-fence-2-exhaust` and
+  `unknown-outcome-lease-no-bump-2-exhaust`; a write that reads the state from
+  before the takeover finds its commit absent, and the commit then lands:
+  `unknown-outcome-lease-early-read-2-exhaust`; a takeover that goes on from
+  that state misses the commit:
+  `unknown-outcome-lease-stale-takeover-2-exhaust`.
 - **Evidence expires at the horizon.** Checkpoints keep each accepted attempt
   id with the store time of the batch that first carried it, and drop ids
   older than the evidence horizon, which bounds their size. Past it, resolution
@@ -1911,10 +1930,11 @@ write, the object-native placement did not show the file. The same test counted
     the log, with every hold released, changed nothing anywhere: its uploads
     are orphans and the table is not reloaded. Any other unfinished UPDATE (its
     record handed over, or a hold not released) marks its outcome unknown: the
-    table refuses queries until it reloads from the head. This cancellation
-    rule requires a catalog that holds the two legs as one change; a local
-    SQLite catalog finishes a split update after client disconnect once its
-    delete commits, even when its data path resembles an object-native path.
+    table refuses queries until it reloads from the head, once the record can no
+    longer land. This cancellation rule requires a catalog that holds the two
+    legs as one change; a local SQLite catalog finishes a split update after
+    client disconnect once its delete commits, even when its data path resembles
+    an object-native path.
     A committed change's detached publisher carries its own write admission,
     taken before the commit while the caller is admitted. A replacement table
     provider waits for that publisher to finish before opening over its pins.
@@ -2046,13 +2066,13 @@ generation, the applied vectors retired. Refused as lost, it drops the outputs:
 the guard ran on the writer's state before anything was sent, so no copy of
 the record can land. Any other failure is an unknown outcome, even a refusal
 that follows a lost answer.
-An unknown outcome is read back once the log has recovered: the recovery takes
-the log over at a new generation, so no copy of the record still in flight can
-land after the read. The record landed if the head names the outputs; it did
-not if the head still names every input, and the pass then deletes its
-outputs, which the head does not name. Anything else (outputs and inputs both
-gone, as when a later replace by another writer retired the outputs) leaves
-the table reloading from its catalog, with the outputs kept.
+An unknown outcome is read back once the log has recovered: the recovery, or
+the writer lease's takeover, moves the head to a new generation, so no copy of
+the record still in flight can land after the read. The record landed if the
+head names the outputs; it did not if the head still names every input, and the
+pass then deletes its outputs, which the head does not name. Anything else
+(outputs and inputs both gone, as when a later replace by another writer retired
+the outputs) leaves the table reloading from its catalog, with the outputs kept.
 
 **With a primary key.** The deletes of such a table name keys, not files. A scan
 hides a row of the current snapshot when any key tombstone names its key, so a

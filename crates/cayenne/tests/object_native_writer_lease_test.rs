@@ -139,6 +139,24 @@ impl Instance {
         lease: Duration,
         uploads: Option<Arc<RecordedUploads>>,
     ) -> Self {
+        Self::start_with_config(
+            objects,
+            identity,
+            lease,
+            uploads,
+            NativeCatalogConfig::default(),
+        )
+        .await
+    }
+
+    /// As [`Self::start_with_uploads`], with `config` for all but the access.
+    async fn start_with_config(
+        objects: &Arc<dyn ObjectStore>,
+        identity: &'static str,
+        lease: Duration,
+        uploads: Option<Arc<RecordedUploads>>,
+        config: NativeCatalogConfig,
+    ) -> Self {
         let requests = Arc::new(FaultStore::new(Arc::clone(objects)));
         let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
         let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
@@ -151,7 +169,7 @@ impl Instance {
                     identity: Some(identity),
                     process: Some(unique_process()),
                 }),
-                ..NativeCatalogConfig::default()
+                ..config
             },
         )
         .await
@@ -327,11 +345,49 @@ impl Instance {
             .expect("register");
     }
 
+    /// Open the table again as the accelerator does on a reload: the new table
+    /// replaces the registered one.
+    async fn reload_table(&self, data_url: &str) {
+        let replaced = self.ctx.table_provider(TABLE).await.expect("the table");
+        let pins = replaced
+            .downcast_ref::<CayenneTableProvider>()
+            .expect("a Cayenne table")
+            .snapshot_dir_pins();
+        let table = self
+            .builder(data_url)
+            .with_snapshot_dir_pins(pins)
+            .open(TABLE)
+            .await
+            .expect("open the table");
+        let _ = self.ctx.deregister_table(TABLE);
+        self.ctx
+            .register_table(TABLE, Arc::new(table))
+            .expect("register");
+    }
+
+    /// The data files `bytes` names that the dataset's committed head does not.
+    async fn files_not_in_head(&self, objects: &Arc<dyn ObjectStore>, bytes: &[u8]) -> usize {
+        let head = self.native.dataset_log(TABLE).expect("a log").join("head");
+        let head = objects.get(&head).await.expect("read the head");
+        let head = crate::common::data_files(&head.bytes().await.expect("the head's bytes"));
+        crate::common::data_files(bytes).difference(&head).count()
+    }
+
     async fn insert(&self, first: i64, last: i64) -> datafusion::error::Result<()> {
         self.ctx
             .sql(&format!(
                 "INSERT INTO {TABLE} SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"
             ))
+            .await?
+            .collect()
+            .await
+            .map(|_| ())
+    }
+
+    /// Add 1 to `v` of ids 1 to 5.
+    async fn increment_five(&self) -> datafusion::error::Result<()> {
+        self.ctx
+            .sql(&format!("UPDATE {TABLE} SET v = v + 1 WHERE id <= 5"))
             .await?
             .collect()
             .await
@@ -350,25 +406,7 @@ impl Instance {
     }
 
     async fn count_and_sum(&self) -> (i64, i64) {
-        let batches = self
-            .ctx
-            .sql(&format!(
-                "SELECT count(*), coalesce(sum(v), 0) FROM {TABLE}"
-            ))
-            .await
-            .expect("plan")
-            .collect()
-            .await
-            .expect("execute");
-        let value = |column: usize| {
-            batches[0]
-                .column(column)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("Int64")
-                .value(0)
-        };
-        (value(0), value(1))
+        count_and_sum_in(&self.ctx).await
     }
 
     /// Requests that changed the location: writes and deletes, lease objects
@@ -6399,6 +6437,67 @@ async fn a_drop_replaces_a_dataset_while_its_consumer_is_declined() {
     }
 }
 
+/// A drop that writes a dataset alone, while another dataset keeps their
+/// consumer declined here, is cancelled with its commit on its way. No renewal
+/// takes that dataset over here, so the log settles the commit itself: it
+/// serves the dataset again, and the drop can no longer land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_drop_of_a_declined_consumers_dataset_settles_its_commit() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let requests = Arc::new(FaultStore::new(Arc::clone(&objects)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let units = cayenne::metastore::object_native::WriteUnits::default()
+        .with_consumer("postgres slot shared", &["orders", "audit"]);
+    let a = Node::start(&store, "a", units).await;
+    for dataset in ["orders", "audit"] {
+        a.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("A creates the copy");
+    }
+    wait_for(LEASE * 2, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+
+    // The drop takes the log over, and then commits.
+    let head = a.catalog.dataset_log("orders").expect("a log").join("head");
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    requests.arm(
+        Op::Cas,
+        move |path: &Path| {
+            path == &head && writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        },
+        Fault::Stall,
+    );
+    let catalog = Arc::clone(&a.catalog);
+    let drop = tokio::spawn(async move { catalog.drop_table("orders").await });
+    let late = tokio::time::timeout(Duration::from_secs(15), requests.wait_held(None))
+        .await
+        .expect("the drop sends its commit");
+    drop.abort();
+    assert!(
+        drop.await
+            .expect_err("the drop is cancelled")
+            .is_cancelled()
+    );
+
+    wait_for(Duration::from_secs(15), "A serves orders again", || {
+        !a.catalog.is_reading_back("orders")
+    })
+    .await;
+    requests
+        .deliver(late)
+        .await
+        .expect_err("the drop can no longer land");
+    a.catalog
+        .get_table("orders")
+        .await
+        .expect("orders was not dropped");
+}
+
 /// A drop of a dataset another instance writes is still refused while its
 /// consumer is declined here: that instance holds the dataset's own lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6867,4 +6966,416 @@ async fn two_live_processes_of_one_identity_log_one_error_naming_the_state_locat
         errors[0]
     );
     drop((first, second));
+}
+
+/// `config` with few, short retries, so a commit whose outcome is unknown
+/// reaches its recovery quickly, and a write that waits for the recovery
+/// however long a test holds it back.
+fn quick_retries() -> NativeCatalogConfig {
+    NativeCatalogConfig {
+        publish_attempts: 2,
+        retry_delay: Duration::from_millis(10),
+        ..NativeCatalogConfig::default()
+    }
+}
+
+/// `instance` writes ids 11 to 20 to its table of ids 1 to 10, and the answer
+/// to its commit is lost ([`lose_the_commit_of`]).
+async fn lose_a_commit_in_flight(
+    instance: &Arc<Instance>,
+    head: &Path,
+    head_down: &Arc<std::sync::atomic::AtomicBool>,
+) -> (tokio::task::JoinHandle<datafusion::error::Result<()>>, u64) {
+    let writer = Arc::clone(instance);
+    let write = async move { writer.insert(11, 20).await };
+    lose_the_commit_of(write, instance, head, head_down).await
+}
+
+/// The rows `table` answers with a second given, `None` when it does not.
+async fn rows_answered(table: Arc<dyn TableProvider>) -> Option<usize> {
+    let count = async { SessionContext::new().read_table(table)?.count().await };
+    tokio::time::timeout(Duration::from_secs(1), count)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The count of the table's rows in `ctx` and the sum of `v`.
+async fn count_and_sum_in(ctx: &SessionContext) -> (i64, i64) {
+    let batches = ctx
+        .sql(&format!(
+            "SELECT count(*), coalesce(sum(v), 0) FROM {TABLE}"
+        ))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("execute");
+    let value = |column: usize| {
+        batches[0]
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64")
+            .value(0)
+    };
+    (value(0), value(1))
+}
+
+/// The count of `table`'s rows and the sum of `v`.
+async fn count_and_sum_of(table: &Arc<dyn TableProvider>) -> (i64, i64) {
+    let ctx = SessionContext::new();
+    ctx.register_table(TABLE, Arc::clone(table))
+        .expect("register");
+    count_and_sum_in(&ctx).await
+}
+
+/// Wait until `table` answers `rows` rows.
+async fn wait_for_rows(table: &Arc<dyn TableProvider>, rows: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while rows_answered(Arc::clone(table)).await != Some(rows) {
+        assert!(Instant::now() < deadline, "the table answers {rows} rows");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Run `write` on `instance`, and lose the answer to its commit while the
+/// commit is still on its way, with the head unreadable while `head_down`.
+/// Returns the write and the held commit, once the dataset reads its state back.
+async fn lose_the_commit_of(
+    write: impl Future<Output = datafusion::error::Result<()>> + Send + 'static,
+    instance: &Arc<Instance>,
+    head: &Path,
+    head_down: &Arc<std::sync::atomic::AtomicBool>,
+) -> (tokio::task::JoinHandle<datafusion::error::Result<()>>, u64) {
+    let of_head = head.clone();
+    instance
+        .requests
+        .arm(Op::Cas, move |path: &Path| path == &of_head, Fault::Stall);
+    let write = tokio::spawn(write);
+    let late = instance.requests.wait_held(None).await;
+    head_down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (of_head, down) = (head.clone(), Arc::clone(head_down));
+    instance.requests.fail_while(Op::Get, move |path: &Path| {
+        path == &of_head && down.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    instance
+        .requests
+        .drop_response(late)
+        .expect("lose the answer");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !instance.native.is_reading_back(TABLE) {
+        assert!(Instant::now() < deadline, "the commit's outcome is unknown");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (write, late)
+}
+
+/// A loses the answer to a commit and then its lease. B holds the lease but
+/// has not moved the head yet, so the commit can still land: A must not answer
+/// that it is absent. It then lands, and both instances serve its rows once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_fences_it() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a =
+        Arc::new(Instance::start_with_config(&objects, "a", LEASE, None, quick_retries()).await);
+    let data_url = a.create().await;
+    a.insert(1, 5).await.expect("A writes");
+    // The table a reload replaced, as a query planned before it reads it.
+    let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
+    a.reload_table(&data_url).await;
+    // A reloaded table commits a change of its own before its first data
+    // commit, so this write comes before the one that loses its commit.
+    a.insert(6, 10).await.expect("A writes");
+    assert_eq!(rows_answered(Arc::clone(&earlier)).await, Some(10));
+    let b = Instance::start_with_config(&objects, "b", LEASE, None, quick_retries()).await;
+    b.open_table(&data_url).await;
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+
+    let of_head = head.clone();
+    b.requests
+        .arm(Op::Cas, move |path: &Path| path == &of_head, Fault::Hold);
+    let head_down = Arc::default();
+    let (write, late) = lose_a_commit_in_flight(&a, &head, &head_down).await;
+    let commit = a.requests.held_bytes(late).expect("the held commit");
+    assert_eq!(a.files_not_in_head(&objects, &commit).await, 1);
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put, Op::Cas] {
+        a.requests
+            .fail_while(op, |path: &Path| path.as_ref().contains("/leases/"));
+    }
+    // B's first write to the head is its takeover, once A's lease lapsed.
+    let takeover = b.requests.wait_held(None).await;
+    a.requests.clear_rules();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while a.named_writer().as_deref() != Some("b") {
+        assert!(Instant::now() < deadline, "A never saw B hold the lease");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Several renewals and read-back retries, each of which reads the head.
+    tokio::time::sleep(LEASE).await;
+    assert!(
+        !write.is_finished(),
+        "A's write learned an outcome while its commit could still land: {:?}",
+        write.await
+    );
+    assert_eq!(
+        rows_answered(Arc::clone(&earlier)).await,
+        None,
+        "A answers a query without rows that can still land"
+    );
+    assert!(a.native.is_reading_back(TABLE));
+
+    a.requests.deliver(late).await.expect("the commit lands");
+    // The head moved, so this takeover fails and B's next one replays it.
+    b.requests
+        .deliver(takeover)
+        .await
+        .expect_err("B's takeover expects the head before the commit");
+    b.requests.respond(takeover).expect("answer B's takeover");
+    let outcome = tokio::time::timeout(Duration::from_secs(15), write)
+        .await
+        .expect("the write returns")
+        .expect("the write's task");
+    // A no longer writes the dataset, so it cannot acknowledge the write, and
+    // must not refuse it as if its rows had not been saved.
+    let error = outcome.expect_err("A cannot acknowledge the write");
+    assert!(error.to_string().contains("is unknown"), "{error}");
+    wait_for_rows(&earlier, 20).await;
+    b.insert_once_writer(&data_url, 21, 30).await;
+    assert_eq!(b.count_and_sum().await, expected(1..=30));
+    a.open_table(&data_url).await;
+    assert_eq!(a.count_and_sum().await, expected(1..=30));
+}
+
+/// The commit that stops listing a head feature loses its answer. Until it can
+/// no longer land, a request to list the feature is refused: the head this
+/// instance last read still lists it, but the commit can still remove it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_feature_is_not_reported_listed_while_its_removal_can_still_land() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let lease = Duration::from_mins(2);
+    let a =
+        Arc::new(Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await);
+    a.create().await;
+    let key = format!("spice_sys_head_features/{TABLE}");
+    let feature = object_store_occ::headlog::INGEST_LOG;
+    a.native
+        .set_head_feature(&key, feature, true)
+        .await
+        .expect("list the feature");
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+    a.requests
+        .gate_reads(|path: &Path| path.as_ref().contains("/leases/"));
+    let head_down = Arc::default();
+    let removal = {
+        let (a, key) = (Arc::clone(&a), key.clone());
+        async move {
+            a.native
+                .set_head_feature(&key, feature, false)
+                .await
+                .map_err(|error| datafusion::error::DataFusionError::External(Box::new(error)))
+        }
+    };
+    let (removal, late) = lose_the_commit_of(removal, &a, &head, &head_down).await;
+    let refused = a
+        .native
+        .set_head_feature(&key, feature, true)
+        .await
+        .expect_err("the feature's removal can still land");
+    assert!(
+        refused.to_string().contains("is reading its state back"),
+        "{refused}"
+    );
+    a.requests.deliver(late).await.expect("the removal lands");
+    head_down.store(false, std::sync::atomic::Ordering::SeqCst);
+    a.requests.open_reads();
+    let _removed = removal.await.expect("the removal's task");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while let Err(error) = a.native.set_head_feature(&key, feature, true).await {
+        assert!(Instant::now() < deadline, "A lists the feature: {error}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(a);
+    let reopened = Instance::start(&objects, "a", LEASE).await;
+    assert_eq!(
+        reopened.native.head_features(&key).await.expect("the head"),
+        vec![feature.to_string()]
+    );
+}
+
+/// A writer that shuts down with a commit whose outcome is unknown, and whose
+/// lease could not take the log over again, settles the commit before it goes:
+/// it can no longer land afterwards, when no other instance may be there to
+/// refuse it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_leaves_no_unknown_commit_that_can_still_land() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // Renewed at 20 s at the earliest, but for the renewal the unknown outcome
+    // asks for.
+    let lease = Duration::from_mins(1);
+    let a =
+        Arc::new(Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await);
+    a.create().await;
+    a.insert(1, 10).await.expect("A writes");
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+    let before = a.head_generation(&objects).await;
+
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put, Op::Cas] {
+        a.requests
+            .fail_while(op, |path: &Path| path.as_ref().contains("/leases/"));
+    }
+    let head_down: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let (write, late) = lose_a_commit_in_flight(&a, &head, &head_down).await;
+    head_down.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(a.native.is_reading_back(TABLE), "nothing took the log over");
+    assert_eq!(a.head_generation(&objects).await, before);
+
+    a.catalog.shutdown().await.expect("A shuts down");
+    a.requests
+        .deliver(late)
+        .await
+        .expect_err("the commit can no longer land");
+    let outcome = tokio::time::timeout(Duration::from_secs(15), write)
+        .await
+        .expect("the write returns")
+        .expect("the write's task")
+        .expect_err("the write did not commit");
+    assert!(outcome.to_string().contains("is unknown"), "{outcome}");
+}
+
+/// A log handed over while its location does not answer, with a commit whose
+/// outcome is unknown and no other instance to take it over, settles the commit
+/// once the location answers: it does not refuse queries for good, and the
+/// commit can no longer land after its write learned the outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_handed_over_while_unreachable_settles_its_unknown_commit() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let lease = Duration::from_mins(1);
+    let a =
+        Arc::new(Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await);
+    a.create().await;
+    a.insert(1, 10).await.expect("A writes");
+    let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+    let before = a.head_generation(&objects).await;
+
+    let head_down = Arc::default();
+    let (write, late) = lose_a_commit_in_flight(&a, &head, &head_down).await;
+    a.native.release_writer_leases().await;
+    assert!(!write.is_finished(), "the commit can still land");
+    assert_eq!(a.head_generation(&objects).await, before);
+
+    head_down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let error = tokio::time::timeout(Duration::from_secs(15), write)
+        .await
+        .expect("the write learns its outcome once the location answers")
+        .expect("the write's task")
+        .expect_err("the write did not commit");
+    assert!(error.to_string().contains("is unknown"), "{error}");
+    a.requests
+        .deliver(late)
+        .await
+        .expect_err("the commit can no longer land");
+    assert!(!a.native.is_reading_back(TABLE), "A serves the log again");
+    assert_eq!(a.head_generation(&objects).await, before + 1);
+}
+
+/// An UPDATE of a table without a primary key, which commits its removal and
+/// its new rows in one record, loses the answer to that commit. Until the
+/// writer lease takes the log over, the dataset serves nothing, since the
+/// commit can still land: an UPDATE run again on the rows from before it would
+/// be applied twice. Afterwards the table holds the UPDATE exactly when its
+/// commit landed, and a copy that arrives later is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_of_unknown_outcome_serves_nothing_until_it_can_no_longer_land() {
+    for lands in [false, true] {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        // Renewed at 40 s at the earliest, but for the renewal the unknown
+        // outcome asks for.
+        let lease = Duration::from_mins(2);
+        let a = Arc::new(
+            Instance::start_with_config(&objects, "a", lease, None, quick_retries()).await,
+        );
+        let data_url = a.create().await;
+        a.insert(1, 5).await.expect("A writes");
+        // As in
+        // `a_demoted_writer_waits_to_learn_an_unknown_commit_until_its_successor_fences_it`.
+        let earlier = a.ctx.table_provider(TABLE).await.expect("A's table");
+        a.reload_table(&data_url).await;
+        a.insert(6, 10).await.expect("A writes");
+        assert_eq!(rows_answered(Arc::clone(&earlier)).await, Some(10));
+        let head = a.native.dataset_log(TABLE).expect("a log").join("head");
+        let before = a.head_generation(&objects).await;
+        let (count, sum) = expected(1..=10);
+
+        a.requests
+            .gate_reads(|path: &Path| path.as_ref().contains("/leases/"));
+        let head_down: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let update = {
+            let a = Arc::clone(&a);
+            async move { a.increment_five().await }
+        };
+        let (update, late) = lose_the_commit_of(update, &a, &head, &head_down).await;
+        let commit = a.requests.held_bytes(late).expect("the held commit");
+        assert_eq!(a.files_not_in_head(&objects, &commit).await, 1);
+        head_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        // The log read the head, and the takeover it asked for waits at the gate.
+        tokio::time::timeout(Duration::from_secs(15), a.requests.wait_gated(1))
+            .await
+            .expect("the log asks for its takeover");
+        assert!(
+            a.native.is_reading_back(TABLE),
+            "lands={lands}: the dataset serves a state the UPDATE can still change"
+        );
+        assert_eq!(
+            rows_answered(Arc::clone(&earlier)).await,
+            None,
+            "lands={lands}: a query answers rows the UPDATE can still change"
+        );
+        assert_eq!(a.head_generation(&objects).await, before, "lands={lands}");
+
+        if lands {
+            a.requests.deliver(late).await.expect("the commit lands");
+        }
+        a.requests.open_reads();
+        let error = tokio::time::timeout(Duration::from_secs(30), update)
+            .await
+            .expect("the UPDATE returns")
+            .expect("the UPDATE's task")
+            .expect_err("nobody confirmed the commit")
+            .to_string();
+        assert!(error.contains("is unknown"), "lands={lands}: {error}");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while a.native.is_reading_back(TABLE) || a.head_generation(&objects).await == before {
+            assert!(Instant::now() < deadline, "lands={lands}: no takeover");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if !lands {
+            a.requests
+                .deliver(late)
+                .await
+                .expect_err("the commit can no longer land");
+        }
+        wait_for_rows(&earlier, 10).await;
+        let applied = if lands { 5 } else { 0 };
+        assert_eq!(
+            count_and_sum_of(&earlier).await,
+            (count, sum + applied),
+            "lands={lands}: the replaced table"
+        );
+        a.open_table(&data_url).await;
+        assert_eq!(
+            a.count_and_sum().await,
+            (count, sum + applied),
+            "lands={lands}"
+        );
+        a.insert_once_writer(&data_url, 11, 20).await;
+        a.increment_five().await.expect("A updates again");
+        let (count, sum) = expected(1..=20);
+        assert_eq!(
+            a.count_and_sum().await,
+            (count, sum + applied + 5),
+            "lands={lands}"
+        );
+    }
 }

@@ -44,6 +44,10 @@ limitations under the License.
 //! `start-source` starts it again in the store's new namespace and configures
 //! it afresh; `pause-source` freezes the store alone, leaving the proxy
 //! accepting connections that get no answer.
+//!
+//! `${sources.<name>.fault_endpoint}` reaches the store through a proxy in the
+//! harness ([`super::store_fault`]) that forwards everything until a script's
+//! `fail-writes` (in `source-exec`) names objects to fail.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -55,7 +59,10 @@ use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use serde_json::json;
 
-use super::{Source, TextResult};
+use super::{
+    Source, TextResult,
+    store_fault::{Fault, StoreFaults, Writes},
+};
 use crate::{
     docker::{Container, ContainerSpec, healthcheck},
     generate::{Dialect, TableSpec, WriteMode},
@@ -111,10 +118,18 @@ struct Proxy {
 pub struct ObjectStore {
     container: Container,
     proxy: Option<Proxy>,
+    /// The proxy behind `.fault_endpoint`.
+    faults: StoreFaults,
     /// Where part files are written before they are uploaded.
     staging: PathBuf,
     /// The secret key of [`USER`], this store's own (see [`store_secret`]).
     secret: String,
+}
+
+/// The endpoint of the store in `container`, which keeps its host port across a
+/// stop and start.
+fn store_endpoint(container: &Container) -> Result<String> {
+    Ok(format!("http://127.0.0.1:{}", container.host_port(9000)?))
 }
 
 impl ObjectStore {
@@ -129,9 +144,11 @@ impl ObjectStore {
         let Some(latency) = latency else {
             let container =
                 Container::start(spec(format!("spicescript-{run_id}-{name}"), &secret)).await?;
+            let faults = StoreFaults::start(store_endpoint(&container)?).await?;
             return Ok(Self {
                 container,
                 proxy: None,
+                faults,
                 staging,
                 secret,
             });
@@ -171,8 +188,10 @@ impl ObjectStore {
             alias: None,
         })
         .await?;
+        let faults = StoreFaults::start(store_endpoint(&container)?).await?;
         let store = Self {
             container,
+            faults,
             proxy: Some(Proxy {
                 container: proxy,
                 latency,
@@ -217,10 +236,7 @@ impl ObjectStore {
 
     /// The store itself, for the harness's own requests.
     fn endpoint(&self) -> Result<String> {
-        Ok(format!(
-            "http://127.0.0.1:{}",
-            self.container.host_port(9000)?
-        ))
+        store_endpoint(&self.container)
     }
 
     /// Where `spiced` reaches the store: through the proxy, when there is one.
@@ -503,6 +519,16 @@ enum ObjectCommand {
     DeletePrefix {
         prefix: String,
     },
+    /// Fail the writes, and then the reads, of some objects sent to
+    /// `.fault_endpoint`.
+    FailWrites {
+        contains: String,
+        suffix: String,
+        writes: Writes,
+        after: u64,
+    },
+    /// End `fail-writes`, which must have failed a write.
+    ClearFault,
     /// Enable or disable the `latency:` proxy in front of the store.
     Proxy {
         enabled: bool,
@@ -556,10 +582,28 @@ impl ObjectCommand {
             ["delete-prefix", prefix] => Self::DeletePrefix {
                 prefix: (*prefix).to_string(),
             },
+            ["fail-writes", contains, suffix, outcome, rest @ ..] => Self::FailWrites {
+                contains: (*contains).to_string(),
+                suffix: (*suffix).to_string(),
+                writes: match *outcome {
+                    "refused" => Writes::Refused,
+                    "lost" => Writes::Lost,
+                    other => bail!("`fail-writes` takes `refused` or `lost`, not `{other}`"),
+                },
+                after: match rest {
+                    [] => 0,
+                    [after] => after
+                        .strip_prefix("after=")
+                        .and_then(|count| count.parse().ok())
+                        .with_context(|| format!("Expected after=<count>, got '{after}'"))?,
+                    _ => bail!("Too many arguments to `fail-writes`"),
+                },
+            },
+            ["clear-fault"] => Self::ClearFault,
             ["proxy-disable"] => Self::Proxy { enabled: false },
             ["proxy-enable"] => Self::Proxy { enabled: true },
             _ => bail!(
-                "an object store runs `delete-first <prefix> <contains> [shared]`, `truncate-first <prefix> <contains>`, `copy <from-prefix> <to-prefix>`, `replicate <from-prefix> <to-prefix> [exclude=<substring>]…`, `delete-prefix <prefix>`, `proxy-disable` or `proxy-enable`, not `{line}`"
+                "an object store runs `delete-first <prefix> <contains> [shared]`, `truncate-first <prefix> <contains>`, `copy <from-prefix> <to-prefix>`, `replicate <from-prefix> <to-prefix> [exclude=<substring>]…`, `delete-prefix <prefix>`, `fail-writes <contains> <suffix> refused|lost [after=<count>]`, `clear-fault`, `proxy-disable` or `proxy-enable`, not `{line}`"
             ),
         })
     }
@@ -1125,6 +1169,7 @@ impl Source for ObjectStore {
         extra.insert("shared_bucket".into(), json!(SHARED_BUCKET));
         extra.insert("endpoint".into(), json!(endpoint));
         extra.insert("direct_endpoint".into(), json!(self.endpoint()?));
+        extra.insert("fault_endpoint".into(), json!(self.faults.endpoint()));
         extra.insert("key".into(), json!(USER));
         extra.insert("secret".into(), json!(self.secret));
         Ok(super::Namespace {
@@ -1190,6 +1235,21 @@ impl Source for ObjectStore {
                     ])
                     .await
                     .with_context(|| format!("Failed to delete '{prefix}'"))?;
+                }
+                ObjectCommand::FailWrites {
+                    contains,
+                    suffix,
+                    writes,
+                    after,
+                } => {
+                    self.faults
+                        .set(Fault::new(&bucket, &contains, &suffix, writes, after));
+                }
+                ObjectCommand::ClearFault => {
+                    anyhow::ensure!(
+                        self.faults.clear(&bucket),
+                        "no write failed since `fail-writes`: no instance given `.fault_endpoint` wrote an object it matches"
+                    );
                 }
                 ObjectCommand::Proxy { enabled } => {
                     if self.proxy.is_none() {
