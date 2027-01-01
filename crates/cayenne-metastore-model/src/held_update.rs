@@ -49,6 +49,13 @@
 //! UPDATE from applying twice. After a leaked hold the retry reads a table
 //! missing the matched row and must report success without applying the
 //! UPDATE.
+//!
+//! A successful head commit and publication to the writer's live table are
+//! separate events. The detached publisher remains admitted if its caller is
+//! cancelled; an opening replacement closes admission and waits until the
+//! publisher finishes, or marks the old view unknown and drops its fences.
+//! The `no-publisher-admission` control lets the replacement open during that
+//! gap and must violate the handover property.
 
 use stateright::{Model, Property};
 
@@ -88,6 +95,8 @@ pub enum Stage {
     Removed,
     /// Its record was handed to the log; the answer has not come back.
     HandedOver,
+    /// The head committed the UPDATE; the writer has not published its rows.
+    CommittedUnpublished,
     /// Finished: applied, refused or cancelled.
     Done,
 }
@@ -135,6 +144,16 @@ pub struct State {
     published: Rows,
     /// The outcome is marked unknown: queries are refused until a reload.
     marked: bool,
+    /// The detached publisher keeps the writer's admission until it finishes.
+    publisher_admitted: bool,
+    /// The UPDATE caller keeps its own admission until it finishes or disconnects.
+    caller_admitted: bool,
+    /// A replacement has closed the old provider's admission and waits.
+    takeover_waiting: bool,
+    /// The replacement finished opening over the same pins.
+    replacement_open: bool,
+    /// The client disconnected after the head commit.
+    client_cancelled: bool,
     /// Witnesses.
     cancelled_without_reload: bool,
     reloaded: bool,
@@ -153,8 +172,18 @@ pub enum Action {
     /// The UPDATE hands its record (in `two-commits`, the addition's) to the
     /// log.
     HandOver,
-    /// The log accepts the record and answers; the UPDATE publishes.
+    /// The log accepts the record and answers; the UPDATE has committed.
     Accept,
+    /// The detached task publishes the committed rows to the live table.
+    Publish,
+    /// The detached task stops before publishing and marks the view unknown.
+    PublisherDropped,
+    /// The client disconnects after the head commit; publication continues.
+    CancelCommitted,
+    /// An opening provider closes the old provider's write admission.
+    BeginTakeover,
+    /// The replacement finishes opening after admitted writes drain.
+    OpenReplacement,
     /// The record lands and the answer is lost.
     LostLanded,
     /// The answer is lost before the record lands; a copy is in flight.
@@ -188,6 +217,9 @@ impl Protocol {
     }
     fn two_commits(&self) -> bool {
         self.mode("two-commits")
+    }
+    fn models_publication_handover(&self) -> bool {
+        self.mode("held") || self.mode("no-publisher-admission")
     }
     /// Whether the mode runs an attempt over an unknown outcome.
     fn retries_past_unknown(&self) -> bool {
@@ -257,6 +289,7 @@ const NEVER_TORN: &str = "the head holds the rows before or after the UPDATE";
 const SERVES_THE_HEAD: &str = "a query served after the UPDATE answers the head";
 const NEVER_TWICE: &str = "the UPDATE applies at most once";
 const APPLIED_ONCE: &str = "an UPDATE that reports success applied once";
+const HANDOVER_WAITS: &str = "a replacement waits for committed UPDATE publication";
 
 fn never_torn(state: &State) -> bool {
     let rows = head(&state.log);
@@ -282,6 +315,10 @@ fn serves_the_head(state: &State) -> bool {
     served(state).is_none_or(|rows| rows == head(&state.log))
 }
 
+fn handover_waits(state: &State) -> bool {
+    !(state.replacement_open && state.stage == Stage::CommittedUnpublished)
+}
+
 impl Model for Protocol {
     type State = State;
     type Action = Action;
@@ -301,6 +338,11 @@ impl Model for Protocol {
             in_flight: Vec::new(),
             published: BEFORE,
             marked: false,
+            publisher_admitted: false,
+            caller_admitted: false,
+            takeover_waiting: false,
+            replacement_open: false,
+            client_cancelled: false,
             cancelled_without_reload: false,
             reloaded: false,
             applied: false,
@@ -339,7 +381,23 @@ impl Model for Protocol {
                     Action::CancelLeakingHold,
                 ]);
             }
+            Stage::CommittedUnpublished => {
+                actions.extend([Action::Publish, Action::PublisherDropped]);
+                if !state.client_cancelled {
+                    actions.push(Action::CancelCommitted);
+                }
+                if !state.takeover_waiting {
+                    actions.push(Action::BeginTakeover);
+                }
+            }
             Stage::Done => {}
+        }
+        if state.takeover_waiting
+            && !state.caller_admitted
+            && !state.publisher_admitted
+            && !state.replacement_open
+        {
+            actions.push(Action::OpenReplacement);
         }
         for i in 0..state.in_flight.len() {
             actions.extend([Action::Deliver(i), Action::Drop(i)]);
@@ -370,6 +428,7 @@ impl Model for Protocol {
                     return Some(state);
                 }
                 state.stage = Stage::Staged;
+                state.caller_admitted = self.models_publication_handover();
                 state.hold = true;
                 state.attempts += 1;
                 // The attempt reads the table as this instance sees it.
@@ -394,6 +453,7 @@ impl Model for Protocol {
                 // Nothing applied; the attempt's holds release, or one leaks.
                 state.reached_log = false;
                 state.hold = false;
+                state.caller_admitted = false;
                 if action == Action::RefuseLeakingHold {
                     state.leaked = true;
                 }
@@ -422,14 +482,43 @@ impl Model for Protocol {
             Action::Accept => {
                 state.log.push(record);
                 state.known = state.log.len();
-                state.published = head(&state.log);
                 state.hold = false;
+                if self.models_publication_handover() {
+                    state.stage = Stage::CommittedUnpublished;
+                    state.publisher_admitted = !self.mode("no-publisher-admission");
+                } else {
+                    state.published = head(&state.log);
+                    state.stage = Stage::Done;
+                    state.applied = true;
+                }
+            }
+            Action::Publish => {
+                state.published = head(&state.log);
+                state.caller_admitted = false;
+                state.publisher_admitted = false;
                 state.stage = Stage::Done;
                 state.applied = true;
+            }
+            Action::PublisherDropped => {
+                state.marked = true;
+                state.caller_admitted = false;
+                state.publisher_admitted = false;
+                state.stage = Stage::Done;
+            }
+            Action::CancelCommitted => {
+                state.client_cancelled = true;
+                state.caller_admitted = false;
+            }
+            Action::BeginTakeover => {
+                state.takeover_waiting = true;
+            }
+            Action::OpenReplacement => {
+                state.replacement_open = true;
             }
             Action::LostLanded => {
                 state.log.push(record);
                 state.hold = false;
+                state.caller_admitted = false;
                 self.end_unknown(&mut state);
                 if self.mode("retry-after-lost-answer") {
                     after_failed_attempt(&mut state, true);
@@ -438,6 +527,7 @@ impl Model for Protocol {
             Action::LostInFlight => {
                 state.in_flight.push((record, state.base));
                 state.hold = false;
+                state.caller_admitted = false;
                 self.end_unknown(&mut state);
                 if self.mode("retry-after-lost-answer") {
                     after_failed_attempt(&mut state, true);
@@ -450,6 +540,7 @@ impl Model for Protocol {
                     state.in_flight.push((record, state.base));
                 }
                 state.hold = false;
+                state.caller_admitted = false;
                 if action == Action::CancelLeakingHold {
                     state.leaked = true;
                 }
@@ -478,11 +569,12 @@ impl Model for Protocol {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        vec![
+        let mut properties = vec![
             Property::always(NEVER_TORN, |_, s: &State| never_torn(s)),
             Property::always(SERVES_THE_HEAD, |_, s: &State| serves_the_head(s)),
             Property::always(NEVER_TWICE, |_, s: &State| never_twice(s)),
             Property::always(APPLIED_ONCE, |_, s: &State| applied_once(s)),
+            Property::always(HANDOVER_WAITS, |_, s: &State| handover_waits(s)),
             Property::sometimes("the UPDATE applies", |_, s: &State| s.applied),
             Property::sometimes(
                 "a cancelled UPDATE that reached nothing ends without a reload",
@@ -503,6 +595,15 @@ impl Model for Protocol {
                     s.conflict && s.attempts == ATTEMPTS && !s.marked && head(&s.log) == BEFORE
                 },
             ),
-        ]
+        ];
+        if self.models_publication_handover() {
+            properties.push(Property::sometimes(
+                "a cancelled committed UPDATE publishes before replacement opens",
+                |_, s: &State| {
+                    s.client_cancelled && s.takeover_waiting && s.replacement_open && s.applied
+                },
+            ));
+        }
+        properties
     }
 }
