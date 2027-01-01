@@ -14,7 +14,9 @@ variants:
   # The refresh cannot succeed, so the dataset keeps answering from the source.
   before-load:
     datasets: { acc: { acceleration: { refresh_sql: 'SELECT id, a, b, bad FROM acc WHERE CAST(bad AS INT) > 0' } } }
-  loaded: {}
+  # Answers only from the accelerator.
+  loaded:
+    datasets: { acc: { ready_state: on_load } }
 
 spicepod:
   version: v1
@@ -44,6 +46,10 @@ steps:
           ) AS v(id, a, b, bad)
         ) TO '${instance.dir}/t.parquet' (FORMAT parquet);
   - start: { ready: false }
+  - wait-ready: { timeout: 60s }
+    only: loaded
+  - assert-log: { contains: [Loaded 3 rows .* for dataset acc] }
+    only: loaded
   - query: SELECT id, arrow_typeof(a) AS t, a, b FROM acc ORDER BY id
     expect: { rows: [['1', Utf8, 10 days, 2 days], ['2', Utf8, 1 days, 3 days], ['3', Utf8, 5 days, 4 days]] }
     eventually: 15s
