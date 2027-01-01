@@ -988,6 +988,20 @@ fn starts_batch(
     open < DEPTH || overdue || rows >= OPEN_ROWS || 2 * bytes >= FLUSH_BYTES
 }
 
+/// When the oldest export of `queue`, late `after` it arrived, starts a batch while `open`
+/// batches are open. `None` when lateness does not start one ([`starts_batch`]): a committer
+/// that woke for it would look again at once, without end.
+fn late_at(
+    queue: &VecDeque<Acknowledged>,
+    open: usize,
+    after: Duration,
+    carried: Option<StagedRowsBound>,
+) -> Option<tokio::time::Instant> {
+    let oldest = queue.front()?.at;
+    let (_, rows, bytes) = front_batch(queue);
+    starts_batch(open, rows, bytes, true, carried).then(|| oldest + after)
+}
+
 /// The log's records past `after` through `position`, as batch `number` of the committer's
 /// slice.
 struct Batch {
@@ -1131,10 +1145,13 @@ impl Committer {
         staged_ingest::staged_rows_bound(&self.df, &self.dataset.get(), Some(self.signal)).await
     }
 
-    fn late_at(&self) -> Option<tokio::time::Instant> {
-        let after = self.stager.late_after()?;
-        let oldest = self.log.pending.lock().queue.front()?.at;
-        Some(oldest + after)
+    fn late_at(&self, carried: Option<StagedRowsBound>) -> Option<tokio::time::Instant> {
+        late_at(
+            &self.log.pending.lock().queue,
+            self.open(),
+            self.stager.late_after()?,
+            carried,
+        )
     }
 
     fn take(&mut self, carried: Option<StagedRowsBound>) -> Option<Batch> {
@@ -1511,7 +1528,7 @@ impl Committer {
                     self.stage(batch);
                     continue;
                 }
-                late_at = self.late_at();
+                late_at = self.late_at(carried);
             }
             tokio::select! {
                 biased;
@@ -2156,6 +2173,33 @@ mod tests {
             !starts_batch(IN_FLIGHT, FLUSH_ROWS, FLUSH_BYTES, true, None),
             "never past the dataset's bound on open batches"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_committer_does_not_wake_for_a_late_export_that_starts_no_batch() {
+        let at = tokio::time::Instant::now();
+        let queue = VecDeque::from([Acknowledged {
+            record: 1,
+            schema: schema(),
+            batches: Vec::new(),
+            rows: 10,
+            bytes: 10,
+            at,
+        }]);
+        let after = Duration::from_millis(20);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let small = Some(StagedRowsBound {
+            max_rows: 100,
+            max_bytes: 1000,
+        });
+        assert_eq!(
+            late_at(&queue, 1, after, small),
+            None,
+            "it carries its rows, so it waits for the batch ahead of it"
+        );
+        assert_eq!(late_at(&queue, IN_FLIGHT, after, None), None);
+        assert_eq!(late_at(&queue, DEPTH, after, None), Some(at + after));
+        assert_eq!(late_at(&VecDeque::new(), DEPTH, after, None), None);
     }
 
     #[test]
