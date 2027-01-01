@@ -16,10 +16,10 @@ limitations under the License.
 
 //! What a write attached to a table's publication slot, such as an index's
 //! entries, beside an UPDATE that commits as one held change. The UPDATE's
-//! new rows stay inline here, a write that prepares what is attached. The
-//! UPDATE suspends the slot, so in each of its endings it prepares and
-//! abandons nothing, and the write that attached publishes it once, in its
-//! own flip.
+//! new rows stay inline here, a write that prepares what is attached. Inside
+//! the held change it prepares nothing, so in each of the UPDATE's endings
+//! nothing is prepared or abandoned, and the write that attached publishes it
+//! once, in its own flip.
 
 use super::*;
 use crate::provider::publication::recording::{self, Events, PREPARED, PUBLISHED_UNDER_THE_FENCE};

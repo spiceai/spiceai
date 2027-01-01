@@ -17,10 +17,11 @@ limitations under the License.
 //! What a write attached to a keyless table's publication slot, such as an
 //! index's entries, beside an UPDATE that commits as one held change. The
 //! UPDATE's replacement rows are a staged append here, a write that prepares
-//! what is attached. The UPDATE suspends the slot, so in each of its endings
-//! it prepares and abandons nothing, and the write that attached publishes it
-//! once, in its own flip. No compaction refuses an UPDATE of a keyless table:
-//! it waits for the write lock the UPDATE holds.
+//! what is attached. Inside the held change it prepares nothing, in whichever
+//! task it runs, so in each of the UPDATE's endings nothing is prepared or
+//! abandoned, and the write that attached publishes it once, in its own flip.
+//! No compaction refuses an UPDATE of a keyless table: it waits for the write
+//! lock the UPDATE holds.
 
 use super::*;
 use crate::provider::publication::recording::{self, PREPARED, PUBLISHED_UNDER_THE_FENCE};
@@ -82,6 +83,52 @@ async fn a_held_update_of_a_keyless_table_cancelled_leaves_what_is_attached() {
     assert_eq!(*events.lock(), UNTOUCHED, "after the cancelled UPDATE");
     write_of_the_attacher(&table).await;
     assert_eq!(*events.lock(), [PREPARED, PUBLISHED_UNDER_THE_FENCE]);
+}
+
+/// A held UPDATE of a keyless table cancelled while its replacement rows wait
+/// to commit leaves what is attached: the rows' commit runs on in a task of its
+/// own, after the UPDATE is gone, and still prepares nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_of_a_keyless_table_cancelled_while_its_rows_commit_leaves_what_is_attached()
+{
+    use crate::provider::append_commit::commit_pause;
+    let table = Keyless::seeded("held_update_attached_keyless_cancelled_mid_leg").await;
+    let (_attached, events) = recording::attach(&table.provider);
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    commit_pause::pause_before_commit(
+        table.provider.table_id(),
+        Box::new({
+            let release = Arc::clone(&release);
+            move || {
+                Box::pin(async move {
+                    let _ = reached_tx.send(());
+                    release.notified().await;
+                }) as futures::future::BoxFuture<'static, ()>
+            }
+        }),
+    );
+    let update = tokio::spawn(increment_first_ten(table.provider.clone_for_write()));
+    tokio::time::timeout(Duration::from_secs(30), reached_rx)
+        .await
+        .expect("the UPDATE's replacement rows reach their commit")
+        .expect("the pause signals before it waits");
+    update.abort();
+    assert!(
+        update
+            .await
+            .expect_err("the UPDATE was cancelled")
+            .is_cancelled(),
+        "the UPDATE ended by its cancellation"
+    );
+    // The rows' commit still holds the write lock the UPDATE handed it.
+    release.notify_one();
+    drop(
+        tokio::time::timeout(Duration::from_secs(30), table.provider.write_lock().lock())
+            .await
+            .expect("the rows' commit ends and lets the write lock go"),
+    );
+    recording::assert_left_attached(&table.provider, &events).await;
 }
 
 /// A held UPDATE of a keyless table that fails after its legs ran leaves what
