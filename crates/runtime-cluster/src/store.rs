@@ -24,7 +24,10 @@ limitations under the License.
 //! the same struct; the only difference is the scope passed at construction.
 
 use std::sync::Arc;
-use std::{collections::HashMap, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
 
 use datafusion::common::TableReference;
 use snafu::prelude::*;
@@ -33,7 +36,8 @@ use crate::cluster_state::{
     ClusterStateStore, MutateError, MutateOk, MutationOutcome, PartitionScope,
 };
 use crate::metadata::{
-    PartitionMetadata, PartitionValue, TablePartitionMetadata, normalized_table_name,
+    PartitionKey, PartitionMetadata, PartitionValue, TablePartitionMetadata, normalized_table_name,
+    partition_key,
 };
 
 #[derive(Debug, Snafu)]
@@ -559,7 +563,7 @@ impl PartitionStore {
     }
 
     /// Records one complete discovery of `table` in one cluster-document write:
-    /// creates the table's entry if it has none, adds each of `new` it does not
+    /// creates the table's entry if it has none, adds each of `found` it does not
     /// have yet, unassigned, and removes each of `removed`. A reader therefore
     /// sees either no entry or the discovered partition set, never an entry
     /// that lists only part of it.
@@ -574,7 +578,7 @@ impl PartitionStore {
         &self,
         table: &TableReference,
         partition_expressions: &[String],
-        new: &[PartitionValue],
+        found: &[PartitionValue],
         removed: &[PartitionValue],
     ) -> Result<DiscoveryChanges> {
         let key = normalized_table_name(table);
@@ -591,12 +595,13 @@ impl PartitionStore {
                     changes.created = true;
                     TablePartitionMetadata::new(table, now_ms, partition_expressions.to_vec())
                 });
-                for partition_value in new {
-                    if !metadata
-                        .partitions
-                        .iter()
-                        .any(|p| p.partition_value == *partition_value)
-                    {
+                let mut listed: HashSet<PartitionKey> = metadata
+                    .partitions
+                    .iter()
+                    .map(|p| partition_key(&p.partition_value))
+                    .collect();
+                for partition_value in found {
+                    if listed.insert(partition_key(partition_value)) {
                         metadata.add_partition(PartitionMetadata::new(partition_value.clone()));
                         changes.added += 1;
                     }
