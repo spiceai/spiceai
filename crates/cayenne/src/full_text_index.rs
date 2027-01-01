@@ -698,9 +698,17 @@ impl EarlyRuns {
 /// publication can encode them again.
 pub(crate) fn encode_observed(
     files: &[(String, Arc<ObservedFile>)],
-    pool: &Arc<dyn MemoryPool>,
+    memory: MemoryReservation,
 ) -> Result<(EncodedRun, MemoryReservation), FullTextError> {
-    let builders = files
+    let builders = observed_builders(files)?;
+    let run = cayenne_text_search::encode_files(builders).map_err(|error| error.to_string())?;
+    Ok((run, memory))
+}
+
+fn observed_builders(
+    files: &[(String, Arc<ObservedFile>)],
+) -> Result<Vec<(&str, &FileBuilder)>, FullTextError> {
+    files
         .iter()
         .map(|(name, file)| match &file.content {
             ObservedContent::Rows { builder, .. } => Ok((name.as_str(), builder)),
@@ -708,8 +716,35 @@ pub(crate) fn encode_observed(
                 "Full-text rows of '{name}' are in their own run already"
             )),
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    encode_builders(builders, pool)
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(Into::into)
+}
+
+/// Reserve the encoded form of a group while its analyzed rows still occupy the pool.
+/// The reservation moves through encoding and is released only after upload.
+pub(crate) fn reserve_observed(
+    files: &[(String, Arc<ObservedFile>)],
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<MemoryReservation, FullTextError> {
+    let builders = observed_builders(files)?;
+    let bytes = estimated_run_bytes(builders.iter().map(|(_, builder)| *builder))?;
+    let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
+    memory
+        .try_grow(bytes)
+        .map_err(|error| FullTextError::from_reservation(&error))?;
+    Ok(memory)
+}
+
+fn estimated_run_bytes<'a>(
+    builders: impl IntoIterator<Item = &'a FileBuilder>,
+) -> Result<usize, FullTextError> {
+    builders.into_iter().try_fold(0_usize, |bytes, builder| {
+        bytes.checked_add(builder.approx_bytes()).ok_or_else(|| {
+            FullTextError::OutOfMemory(
+                "Full-text run memory estimate exceeds addressable memory".to_owned(),
+            )
+        })
+    })
 }
 
 /// Encode analyzed rows, each under its file's final key, into one run.
@@ -720,13 +755,9 @@ fn encode_builders<'a>(
     let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
     // The encoded run is about the size of its builders.
     memory
-        .try_grow(
-            files
-                .clone()
-                .into_iter()
-                .map(|(_, builder)| builder.approx_bytes())
-                .sum(),
-        )
+        .try_grow(estimated_run_bytes(
+            files.clone().into_iter().map(|(_, builder)| builder),
+        )?)
         .map_err(|error| FullTextError::from_reservation(&error))?;
     let run = cayenne_text_search::encode_files(files).map_err(|error| error.to_string())?;
     Ok((run, memory))
@@ -931,5 +962,128 @@ mod tests {
         drop(run_memory);
         drop(file);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Each run fits beside the analyzed files, while two run reservations do not.
+    /// The uploaded runs must still cover the files in their original order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn grouped_runs_wait_for_memory_held_by_another_upload() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use object_store::ObjectStoreExt as _;
+
+        let config = Arc::new(FullTextWrite::for_local_search("body".to_owned()));
+        let rows: Vec<String> = (0..64).map(|row| format!("word{row:03}")).collect();
+        let text: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let sizing_pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let run_bytes = analyzed(&config, &sizing_pool, &text)
+            .builder
+            .approx_bytes();
+        let pool_bytes = run_bytes * 4 + run_bytes / 2;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
+        let groups: Vec<_> = (0..3)
+            .map(|index| {
+                let PendingFile { builder, memory } = analyzed(&config, &pool, &text);
+                vec![(
+                    format!("file{index}.vortex"),
+                    Arc::new(ObservedFile {
+                        rows: 64,
+                        content: ObservedContent::Rows {
+                            builder,
+                            _memory: memory,
+                        },
+                    }),
+                )]
+            })
+            .collect();
+        let held: Vec<_> = groups
+            .iter()
+            .flat_map(|group| group.iter().map(|(_, observed)| Arc::clone(observed)))
+            .collect();
+        assert_eq!(
+            pool.reserved(),
+            run_bytes * 3,
+            "all three analyzed files hold their reservations"
+        );
+
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let read_store = Arc::clone(&store);
+        let upload_pool = Arc::clone(&pool);
+        let root = Path::from("docs");
+        let read_root = root.clone();
+        let results = crate::provider::table::admit_full_text_groups(
+            groups,
+            &pool,
+            3,
+            "docs",
+            move |group, memory| {
+                let store = Arc::clone(&store);
+                let config = Arc::clone(&config);
+                let pool = Arc::clone(&upload_pool);
+                let root = root.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    let files: Vec<_> = group
+                        .iter()
+                        .map(|(name, observed)| (name.clone(), observed.rows))
+                        .collect();
+                    let (run, run_memory) =
+                        tokio::task::spawn_blocking(move || encode_observed(&group, memory))
+                            .await
+                            .map_err(|error| crate::provider::Error::Internal {
+                                table: "docs".to_owned(),
+                                message: format!("Full-text run encoding did not finish: {error}"),
+                            })?
+                            .map_err(|error| error.into_table_error("docs"))?;
+                    let record = index_run_record("docs", &config.column(), &run);
+                    upload(
+                        &store,
+                        &object_path(&root, &record),
+                        run.bytes,
+                        config.search_config().multipart,
+                    )
+                    .await
+                    .map_err(|source| crate::provider::Error::ObjectStore {
+                        operation: "write a full-text run",
+                        table: "docs".to_owned(),
+                        source,
+                    })?;
+                    assert_eq!(
+                        pool.reserved(),
+                        run_bytes * 4,
+                        "the encoded run stays reserved through its upload"
+                    );
+                    drop(run_memory);
+                    Ok::<_, crate::provider::Error>((record, files))
+                }
+            },
+        )
+        .await
+        .expect("all three runs fit when admitted in turn");
+
+        assert_eq!(results.len(), 3);
+        for (index, (record, files)) in results.into_iter().enumerate() {
+            assert_eq!(files, vec![(format!("file{index}.vortex"), 64)]);
+            assert_eq!(record.row_count, 64);
+            let bytes = read_store
+                .get(&object_path(&read_root, &record))
+                .await
+                .expect("read the uploaded run")
+                .bytes()
+                .await
+                .expect("read the run bytes");
+            assert_eq!(
+                record.size_bytes,
+                u64::try_from(bytes.len()).expect("run size fits in u64")
+            );
+        }
+        assert_eq!(
+            pool.reserved(),
+            run_bytes * 3,
+            "publication still holds the analyzed files"
+        );
+        drop(held);
+        assert_eq!(pool.reserved(), 0, "uploads release every reservation");
     }
 }
