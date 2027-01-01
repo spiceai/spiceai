@@ -41,7 +41,7 @@ use datafusion::physical_plan::{
 use futures::{FutureExt, Stream, StreamExt};
 use parking_lot::Mutex;
 use std::task::Poll;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::Instant;
 use url::Url;
 
@@ -98,6 +98,8 @@ pub(super) struct Parts {
     /// How parts of other servers failed, each with its server unless that was full.
     failures: Mutex<Vec<(Option<Url>, String)>>,
     progress: watch::Sender<Progress>,
+    /// The place of a query among those a full server gives away at once.
+    given_away: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,7 +108,8 @@ struct Progress {
     started: Option<Instant>,
     /// When the last part to end did.
     last_end: Instant,
-    this_server_ended: bool,
+    /// Whether this server's part ended, or any part when this server has none.
+    first_ended: bool,
 }
 
 impl Parts {
@@ -114,6 +117,7 @@ impl Parts {
         servers: Vec<Url>,
         this_server: Url,
         failed_servers: Arc<FailedServers>,
+        given_away: Option<OwnedSemaphorePermit>,
     ) -> Arc<Self> {
         let now = Instant::now();
         Arc::new(Self {
@@ -124,8 +128,9 @@ impl Parts {
             progress: watch::Sender::new(Progress {
                 started: None,
                 last_end: now,
-                this_server_ended: false,
+                first_ended: false,
             }),
+            given_away: Mutex::new(given_away),
         })
     }
 
@@ -136,7 +141,8 @@ impl Parts {
     fn ended(&self, part: usize) {
         self.progress.send_modify(|progress| {
             progress.last_end = Instant::now();
-            progress.this_server_ended |= self.servers.get(part) == Some(&self.this_server);
+            progress.first_ended |= self.servers.get(part) == Some(&self.this_server)
+                || !self.servers.contains(&self.this_server);
         });
     }
 
@@ -168,6 +174,11 @@ impl Parts {
     /// little says nothing about this one.
     pub(super) fn alone_fails_too(&self, error: &DataFusionError) -> bool {
         is_of_the_query(error) || out_of_memory(error) && self.failures.lock().is_empty()
+    }
+
+    /// Gives the query's place among those given away back: this server runs it.
+    pub(super) fn take_back(&self) {
+        drop(self.given_away.lock().take());
     }
 
     /// Notes that this server ran the query alone, after `error`: whatever the
@@ -214,9 +225,11 @@ impl Parts {
     }
 
     /// The failure of a part that has returned nothing since this was called.
-    /// Another server's part gets as long after this server's ended as running
-    /// the query alone may take: about what the parts that ended took, for
-    /// each server.
+    /// Another server's part gets as long after this server's ended, or after the
+    /// first one did when this server has none, as running the query alone may
+    /// take: about what the parts that ended took, for each server. Until then
+    /// nothing tells a part that hangs from a long one, unless its server stops
+    /// answering, which ends the connection.
     async fn overdue(self: Arc<Self>, part: usize) -> DataFusionError {
         let since = Instant::now();
         let mut progress = self.progress.subscribe();
@@ -224,7 +237,7 @@ impl Parts {
             let Progress {
                 started,
                 last_end,
-                this_server_ended,
+                first_ended,
             } = *progress.borrow_and_update();
             let servers = u32::try_from(self.servers.len()).unwrap_or(u32::MAX);
             let alone = last_end
@@ -232,7 +245,7 @@ impl Parts {
                 .saturating_mul(servers)
                 .max(PATIENCE);
             let late = async {
-                if this_server_ended {
+                if first_ended {
                     tokio::time::sleep_until(last_end.max(since) + alone).await;
                 } else {
                     std::future::pending::<()>().await;
@@ -241,7 +254,7 @@ impl Parts {
             tokio::select! {
                 () = late => {
                     return exec_datafusion_err!(
-                        "The instance at '{}' returned nothing for {} seconds after the others were done",
+                        "The instance at '{}' returned nothing for {} seconds while the query waited only for other instances",
                         self.servers.get(part).map_or("", Url::as_str),
                         alone.as_secs()
                     );
@@ -383,6 +396,7 @@ mod tests {
             ["this", "b", "c"].map(server).to_vec(),
             server("this"),
             Arc::clone(failed),
+            None,
         )
     }
 
@@ -399,12 +413,12 @@ mod tests {
     }
 
     /// When the first part failed, in seconds, or `None` when all ended.
-    async fn fails_after(parts: &Arc<Parts>, ends: [Option<u64>; 3]) -> Option<u64> {
+    async fn fails_after(parts: &Arc<Parts>, ends: &[Option<u64>]) -> Option<u64> {
         let started = Instant::now();
         let mut all = futures::stream::select_all(
-            ends.into_iter()
+            ends.iter()
                 .enumerate()
-                .map(|(part, end)| Arc::clone(parts).watch(part, rows(end)).boxed()),
+                .map(|(part, end)| Arc::clone(parts).watch(part, rows(*end)).boxed()),
         );
         while let Some(row) = all.next().await {
             if row.is_err() {
@@ -431,8 +445,22 @@ mod tests {
             ([Some(500), Some(1), None], Some(2_000)),
         ] {
             let parts = parts(&failed);
-            assert_eq!(fails_after(&parts, ends).await, fails, "{ends:?}");
+            assert_eq!(fails_after(&parts, &ends).await, fails, "{ends:?}");
             assert!(!failed.contains(&server("c")));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_part_is_given_up_long_after_the_first_when_this_server_has_none() {
+        for (ends, fails) in [
+            ([Some(40), Some(100)], None),
+            ([Some(1), None], Some(11)),
+            ([None, Some(40)], Some(120)),
+            ([Some(70), Some(100)], None),
+        ] {
+            let others = ["b", "c"].map(server).to_vec();
+            let parts = Parts::new(others, server("this"), Arc::default(), None);
+            assert_eq!(fails_after(&parts, &ends).await, fails, "{ends:?}");
         }
     }
 

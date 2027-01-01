@@ -168,6 +168,9 @@ struct Load {
     parts: Places,
     /// Held to count what runs and take a place as one step.
     starting: Mutex<()>,
+    /// This server's queries that only others read files for. More at once than it
+    /// takes parts itself would be refused.
+    given_away: Arc<Semaphore>,
 }
 
 /// How many of `all` are taken says how many run.
@@ -192,6 +195,7 @@ impl Load {
                 all,
             },
             starting: Mutex::default(),
+            given_away: Arc::new(Semaphore::new(cores)),
         }
     }
 
@@ -204,8 +208,8 @@ impl Load {
     }
 
     /// Whether the cores are taken by others than the query being planned, which has
-    /// its place by now. The other servers, which share the load, are then likely as
-    /// busy, and a split query takes more CPU time than one that is not.
+    /// its place by now. A full server reads no files for a query that the others
+    /// can split among them.
     fn is_full(&self) -> bool {
         self.running() + usize::from(self.queries.is_none()) > self.cores
     }
@@ -291,12 +295,18 @@ impl QueryServers {
         plan: &Arc<dyn ExecutionPlan>,
         engine: &dyn DataAccelerator,
     ) -> Result<Option<(Arc<dyn ExecutionPlan>, Arc<Parts>)>> {
-        if self.test == TestSplit::Off || self.test == TestSplit::Unset && self.load.is_full() {
+        if self.test == TestSplit::Off {
             return Ok(None);
         }
+        let full = self.test == TestSplit::Unset && self.load.is_full();
+        let given_away = Arc::clone(&self.load.given_away);
+        let Ok(given_away) = full.then(|| given_away.try_acquire_owned()).transpose() else {
+            return Ok(None);
+        };
         let Some(mut servers) = Servers::of(
             &*self.listed.read().await,
             &self.link.this_server,
+            full,
             &self.link.failed,
         ) else {
             return Ok(None);
@@ -313,6 +323,7 @@ impl QueryServers {
             servers.list.into_iter().map(|server| server.url).collect(),
             self.link.this_server.clone(),
             Arc::clone(&self.link.failed),
+            given_away,
         );
         let split = run_collection(split, &parts, &self.planning).await?;
         Ok(Some((split, parts)))
@@ -381,9 +392,15 @@ struct Server {
 
 impl Servers {
     /// The servers in `listed` that run the build `this_server` runs, which
-    /// alone is sure to read its plans, without those in `failed`. `None` unless
-    /// it and another are left.
-    fn of(listed: &SchedulerPeers, this_server: &Url, failed: &FailedServers) -> Option<Self> {
+    /// alone is sure to read its plans, without those in `failed` and, when it is
+    /// `full`, without itself. `None` unless two are left: with one, nothing would
+    /// tell a part that hangs from a slow one.
+    fn of(
+        listed: &SchedulerPeers,
+        this_server: &Url,
+        full: bool,
+        failed: &FailedServers,
+    ) -> Option<Self> {
         let address = |url: &Url| Some((url.host_str()?.to_string(), url.port_or_known_default()));
         let this_address = address(this_server)?;
         let mut build = None;
@@ -408,8 +425,11 @@ impl Servers {
                 ))
             })
             .collect();
-        servers
-            .retain(|(version, server)| Some(*version) == build && !failed.contains(&server.url));
+        servers.retain(|(version, server)| {
+            Some(*version) == build
+                && !failed.contains(&server.url)
+                && !(full && server.url == *this_server)
+        });
         servers.sort_by(|(_, a), (_, b)| a.url.cmp(&b.url));
         servers.dedup_by(|(_, a), (_, b)| a.url == b.url);
         (servers.len() > 1).then(|| Self {
@@ -421,8 +441,8 @@ impl Servers {
 
 impl Servers {
     /// What `split` makes of a query over those servers that read a file of it,
-    /// and `this_server`, which reads the rows that are in no file yet. A server
-    /// without files could only delay or fail the query. `None` unless two are left.
+    /// and `this_server` if it is one of them. Another server without files could
+    /// only delay or fail the query. `None` unless two are left.
     fn with_files<T>(
         &mut self,
         this_server: &Url,
@@ -826,6 +846,7 @@ fn split_or_alone(
         tracing::debug!(
             "A query split over several instances failed, so this instance runs it alone: {failed}"
         );
+        parts.take_back();
         let mut alone = alone()?;
         let first = alone.next().await.transpose()?;
         parts.made_up_for(&failed);
@@ -989,7 +1010,7 @@ mod tests {
     /// The parts of a query over this server and another.
     fn parts(failed: &Arc<FailedServers>) -> Arc<Parts> {
         let servers = ["this", "other"].map(server);
-        Parts::new(servers.to_vec(), server("this"), Arc::clone(failed))
+        Parts::new(servers.to_vec(), server("this"), Arc::clone(failed), None)
     }
 
     fn server(name: &str) -> Url {
@@ -1118,6 +1139,23 @@ mod tests {
         }
     }
 
+    /// Another query can be given away while one that came back runs here.
+    #[tokio::test]
+    async fn a_query_that_came_back_is_no_longer_given_away() {
+        let places = Arc::new(Semaphore::new(1));
+        let place = Arc::clone(&places).try_acquire_owned().ok();
+        let others = ["b", "c"].map(server).to_vec();
+        let parts = Parts::new(others, server("this"), Arc::default(), place);
+        assert_eq!(places.available_permits(), 0);
+        let came_back = DataFusionError::Execution("no place".to_string());
+        let alone = move || {
+            assert_eq!(places.available_permits(), 1);
+            Ok(rows(vec![Ok(7)]))
+        };
+        let answers = split_or_alone(batch(0).schema(), || Err(came_back), alone, parts);
+        assert_eq!(answers.collect::<Vec<_>>().await.len(), 1);
+    }
+
     #[tokio::test]
     async fn a_query_runs_alone_when_a_full_server_refuses_its_part() {
         let admitted = Arc::new(Semaphore::new(16));
@@ -1170,7 +1208,8 @@ mod tests {
         let url = |address: &str| parse_url(&format!("http://{address}")).expect("a URL");
         let (this, other) = (url("this:1"), url(&address.to_string()));
         let failed = Arc::default();
-        let parts = Parts::new(vec![this.clone(), other], this.clone(), Arc::clone(&failed));
+        let servers = vec![this.clone(), other];
+        let parts = Parts::new(servers, this.clone(), Arc::clone(&failed), None);
 
         let schema = batch(0).schema();
         let leaf = Arc::new(EmptyExec::new(Arc::clone(&schema)));
@@ -1288,8 +1327,8 @@ mod tests {
     fn a_query_is_split_over_listed_servers_of_the_same_build() {
         let this_server = parse_url("https://[::1]:50052").expect("a URL");
         let failed = Arc::default();
-        let servers = |entries: &[(&str, &str, &str)]| {
-            Servers::of(&listed(entries), &this_server, &failed).map(|servers| {
+        let servers_when = |full, entries: &[(&str, &str, &str)]| {
+            Servers::of(&listed(entries), &this_server, full, &failed).map(|servers| {
                 servers
                     .list
                     .iter()
@@ -1297,6 +1336,7 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
+        let servers = |entries: &[(&str, &str, &str)]| servers_when(false, entries);
         let (this, other) = (("a", "[::1]:50052", "1"), ("b", "b.internal:50052", "1"));
         assert_eq!(
             servers(&[this, other, ("c", "c.internal:50052", "2")]),
@@ -1306,11 +1346,21 @@ mod tests {
             ])
         );
         assert_eq!(servers(&[this]), None);
+        let third = ("c", "c.internal:50052", "1");
+        assert_eq!(
+            servers_when(true, &[this, other, third]),
+            Some(vec![
+                "https://b.internal:50052/".to_string(),
+                "https://c.internal:50052/".to_string()
+            ])
+        );
+        assert_eq!(servers_when(true, &[this, other]), None);
         let lost = DataFusionError::External(Box::new(tonic::Status::unavailable("gone")));
         let b = parse_url("https://b.internal:50052").expect("a URL");
-        Parts::new(vec![b], this_server.clone(), Arc::clone(&failed)).failed(0, &lost);
+        Parts::new(vec![b], this_server.clone(), Arc::clone(&failed), None).failed(0, &lost);
         assert_eq!(servers(&[this, other]), None);
-        assert_eq!(servers(&[other, ("c", "c.internal:50052", "1")]), None);
+        assert_eq!(servers_when(true, &[this, other, third]), None);
+        assert_eq!(servers(&[other, third]), None);
     }
 
     #[test]
