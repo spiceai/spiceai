@@ -92,11 +92,12 @@ steps:
   # A dataset no edit named still loads at its first query.
   - query: SELECT id, v FROM untouched ORDER BY id
     expect: { rows: [['1', a1], ['3', a3]] }
-  # `reader` still waits for its first query.
+  # `reader` still waits for its first query. A reload of a loaded `mode: memory` dataset counts
+  # it once more, so only the file modes have an exact count.
   - wait-metric: { name: dataset_active_count, labels: { engine: cayenne }, above: 3, timeout: 20s }
-    except: not_accelerated
+    only: [file, file_create]
   - wait-metric: { name: dataset_active_count, labels: { engine: cayenne }, below: 5, timeout: 20s }
-    except: not_accelerated
+    only: [file, file_create]
 
   # It becomes a reader of a dataset that the same edit adds, which waits for its first query too.
   - edit-spicepod:
