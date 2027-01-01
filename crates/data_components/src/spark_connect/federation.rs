@@ -20,22 +20,26 @@ use arrow::{array::RecordBatch, datatypes::SchemaRef};
 use async_stream::stream;
 use async_trait::async_trait;
 use datafusion::{
+    common::tree_node::{TreeNode, TreeNodeRecursion},
     error::{DataFusionError, Result as DataFusionResult},
     execution::SendableRecordBatchStream,
     physical_plan::stream::RecordBatchStreamAdapter,
-    sql::unparser::dialect::{CustomDialect, CustomDialectBuilder, Dialect},
+    sql::unparser::dialect::Dialect,
 };
 use datafusion_federation::sql::{SQLExecutor, SQLFederationProvider, SQLTableSource};
 use datafusion_federation::{FederatedTableProviderAdaptor, FederatedTableSource};
 use datafusion_table_providers::sql::sql_provider_datafusion::federation::holds_refused_array;
 use futures::Stream;
-use util::sql_string_literal::{BackslashEscapedStrings, QuoteEscape, refuse_variable_reference};
+use util::sql_string_literal::refuse_variable_reference;
 
 use crate::function_support::{FunctionSupport, contains_unsupported_functions};
 use crate::spark_connect::map_error_to_datafusion_err;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
 
-use super::{SparkConnect, SparkConnectTableProvider};
+use super::{
+    SparkConnect, SparkConnectTableProvider, dialect::spark_sql_dialect,
+    pushdown::columns_combine_the_same,
+};
 
 impl SparkConnectTableProvider {
     fn create_federated_table_source(self: Arc<Self>) -> Arc<dyn FederatedTableSource> {
@@ -144,18 +148,65 @@ fn spark_query_to_stream(
 fn spark_runs(plan: &LogicalPlan, function_support: &FunctionSupport) -> bool {
     !contains_unsupported_functions(plan, function_support).unwrap_or(true)
         && !holds_refused_array(plan, &spark_sql_dialect())
+        && inputs_combine_the_same(plan, function_support).unwrap_or(false)
 }
 
-fn spark_sql_dialect() -> BackslashEscapedStrings<CustomDialect> {
-    BackslashEscapedStrings::new(
-        CustomDialectBuilder::new()
-            .with_interval_style(datafusion::sql::unparser::dialect::IntervalStyle::SQLStandard)
-            .with_identifier_quote_style('`')
-            .with_utf8_cast_dtype(datafusion::sql::sqlparser::ast::DataType::String(None))
-            .with_large_utf8_cast_dtype(datafusion::sql::sqlparser::ast::DataType::String(None))
-            .build(),
-        QuoteEscape::Unicode,
-    )
+/// The two sides of an equijoin are separate expressions of the plan, so the check of
+/// each expression does not see that they are compared. The columns of a `UNION` are no
+/// expressions, and get one type for all its inputs. Two more nodes are refused here, as
+/// each holds only expressions that Spark takes elsewhere.
+fn inputs_combine_the_same(
+    plan: &LogicalPlan,
+    function_support: &FunctionSupport,
+) -> DataFusionResult<bool> {
+    let mut same = true;
+    plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::Join(join) => {
+                let scope = join.left.schema().join(join.right.schema())?;
+                same = join.on.iter().all(|(left, right)| {
+                    let compared = left.clone().eq(right.clone());
+                    function_support.supports_expression(&compared, Some(&scope))
+                });
+            }
+            LogicalPlan::Union(union) => {
+                same = union.inputs.iter().enumerate().all(|(i, left)| {
+                    union.inputs[i + 1..].iter().all(|right| {
+                        let (left, right) = (left.schema().fields(), right.schema().fields());
+                        left.iter().zip(right).all(|(left, right)| {
+                            columns_combine_the_same(
+                                left.data_type(),
+                                right.data_type(),
+                                function_support,
+                            )
+                        })
+                    })
+                });
+            }
+            // Spark has no `DISTINCT ON`.
+            LogicalPlan::Distinct(Distinct::On(_)) => same = false,
+            // Spark refuses `grouping` under a plain `GROUP BY`, where it is 0.
+            LogicalPlan::Aggregate(aggregate) => {
+                same = aggregate
+                    .group_expr
+                    .iter()
+                    .any(|expr| matches!(expr, Expr::GroupingSet(_)))
+                    || !aggregate.aggr_expr.iter().any(|expr| {
+                        expr.exists(|expr| {
+                            Ok(matches!(expr, Expr::AggregateFunction(call) if call.func.name() == "grouping"))
+                        })
+                        .unwrap_or(true)
+                    });
+            }
+            _ => {}
+        }
+        Ok(if same {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    })?;
+    Ok(same)
 }
 
 #[cfg(test)]
@@ -206,6 +257,85 @@ mod tests {
             assert_no_variable_reference_sent(send(plan));
         }
         send(&literal).expect("a string literal that holds ${ is sent");
+    }
+
+    /// Spark compares an integer with a text as integers, and Spice as texts.
+    #[test]
+    fn a_join_of_keys_of_two_types_is_not_sent() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::JoinType;
+        use datafusion::logical_expr::{LogicalPlanBuilder, table_scan};
+
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("n", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let join = |key: &str| {
+            let scan = |name| table_scan(Some(name), &schema, None);
+            let right = scan("r").and_then(LogicalPlanBuilder::build)?;
+            scan("l")?
+                .join(right, JoinType::Inner, (vec!["l.k"], vec![key]), None)?
+                .build()
+        };
+        let support = super::super::pushdown::function_support("UTC");
+        assert!(!spark_runs(&join("r.s").expect("a join"), &support));
+        assert!(spark_runs(&join("r.n").expect("a join"), &support));
+    }
+
+    /// Spark reads a text beside an integer as an integer, so `UNION` drops `'05'` for `5`.
+    #[test]
+    fn a_union_of_columns_of_two_types_is_not_sent() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, Union, col, table_scan};
+        use std::sync::Arc;
+
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("n", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let union = |columns: [&str; 3]| {
+            let inputs = columns.map(|column| {
+                table_scan(Some("t"), &schema, None)
+                    .and_then(|scan| scan.project([col(column).alias("x")]))
+                    .and_then(LogicalPlanBuilder::build)
+                    .map(Arc::new)
+                    .expect("an input")
+            });
+            LogicalPlan::Union(Union::try_new_with_loose_types(inputs.to_vec()).expect("a union"))
+        };
+        let support = super::super::pushdown::function_support("UTC");
+        assert!(spark_runs(&union(["k", "n", "k"]), &support));
+        for columns in [["s", "k", "k"], ["k", "k", "s"]] {
+            assert!(!spark_runs(&union(columns), &support), "{columns:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grouping_of_a_plain_group_and_distinct_on_are_not_sent() {
+        let context = datafusion::prelude::SessionContext::new();
+        context
+            .sql("CREATE TABLE e (id INT, v INT)")
+            .await
+            .expect("a table");
+        let support = super::super::pushdown::function_support("UTC");
+        for (sql, sent) in [
+            ("SELECT v, grouping(v), count(*) FROM e GROUP BY v", false),
+            (
+                "SELECT v, grouping(v), count(*) FROM e GROUP BY ROLLUP (v)",
+                true,
+            ),
+            ("SELECT v, count(*) FROM e GROUP BY v", true),
+            (
+                "SELECT DISTINCT ON (v) v, id FROM e ORDER BY v, id DESC",
+                false,
+            ),
+            ("SELECT DISTINCT v FROM e", true),
+        ] {
+            let plan = context.state().create_logical_plan(sql).await.expect(sql);
+            assert_eq!(spark_runs(&plan, &support), sent, "{sql}");
+        }
     }
 
     /// Spark has `= ANY` only over a subquery, so Spice evaluates one over an array.

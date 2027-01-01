@@ -1,0 +1,265 @@
+name: spark-connect-session
+duration: 45s
+description: >
+  A Spark server whose sessions are in Los Angeles, with ANSI mode off. A query
+  answers over the Spark table as over its accelerated copy, so neither setting
+  changes which rows come back, also after the server restarts in another zone.
+
+sources:
+  spark:
+    kind: docker
+    image: apache/spark:4.3.0
+    ports: [15002]
+    env:
+      SPARK_NO_DAEMONIZE: '1'
+      INIT: |
+        CREATE TABLE t (id INT, k INT, big INT, s STRING, dt DATE, f32 FLOAT, ts TIMESTAMP, tsn TIMESTAMP_NTZ,
+          a DECIMAL(10,2), amount DECIMAL(18,10), txt STRING) USING parquet;
+        INSERT INTO t VALUES
+          (1, 5, 2000000000, 'a', DATE'2024-01-07', CAST(1.5 AS FLOAT), TIMESTAMP'2024-03-01 12:34:56.123456Z',
+           TIMESTAMP_NTZ'2024-03-01 12:34:56.123456', 99999999.95, 60, '2024-01-07'),
+          (2, 7, 1, 'b', DATE'1969-12-31', CAST(2.5 AS FLOAT), TIMESTAMP'2024-03-01 20:00:00Z',
+           TIMESTAMP_NTZ'2024-03-01 20:00:00', 1.00, 1.0000000001, '2024-01-08'),
+          (3, -7, 1, 'c', DATE'1970-01-01', CAST(3.5 AS FLOAT), TIMESTAMP'2024-03-02 05:00:00Z',
+           TIMESTAMP_NTZ'2024-03-02 05:00:00', 2.00, 2, '1970-01-01T00:30:00+01:00');
+        CREATE TABLE autumn (id INT, ts TIMESTAMP) USING parquet;
+        CREATE TABLE greek (id INT, s STRING) USING parquet;
+        INSERT INTO greek VALUES (1, 'σ'), (2, 'ς'), (3, 'Σ'), (4, 'b%c'), (5, 'bXc');
+        INSERT INTO autumn VALUES (1, TIMESTAMP'2024-11-03 08:30:00Z'), (2, TIMESTAMP'2024-11-03 09:30:00Z');
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /tmp/w && cd /tmp/w
+        zone=America/Los_Angeles; [ ! -f loaded ] || zone=UTC
+        conf="--conf spark.sql.catalogImplementation=hive --conf spark.sql.session.timeZone=$zone --conf spark.sql.ansi.enabled=false --conf spark.sql.shuffle.partitions=2 --conf spark.ui.enabled=false"
+        if [ ! -f loaded ]; then
+          printf '%s\n' "$INIT" > init.sql
+          /opt/spark/bin/spark-sql $conf -f init.sql && touch loaded || exit 1
+        fi
+        exec /opt/spark/sbin/start-connect-server.sh $conf
+    ready: bash -c '</dev/tcp/127.0.0.1/15002'
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spark-connect-session
+  datasets:
+    - from: spark:default.t
+      name: t
+      params: &spark { spark_remote: 'sc://${sources.spark.host}:${sources.spark.port.15002}' }
+    - { from: 'spark:default.t', name: copy, params: *spark, acceleration: { enabled: true } }
+    - { from: 'spark:default.autumn', name: autumn, params: *spark }
+    - { from: 'spark:default.greek', name: greek, params: *spark }
+
+steps:
+  - start: { ready: false }
+  - query: SELECT id, k, s, a, amount FROM copy ORDER BY id
+    comparison: exact
+    eventually: 60s
+    expect: &all
+      rows:
+        - ['1', '5', a, '99999999.95', '60.0000000000']
+        - ['2', '7', b, '1.00', '1.0000000001']
+        - ['3', '-7', c, '2.00', '2.0000000000']
+  - query: SELECT id, k, s, a, amount FROM t ORDER BY id
+    comparison: exact
+    expect: *all
+
+  # The product does not fit in the 32 bits of `k`.
+  - query: SELECT id FROM copy WHERE k * 1000000000 > 0 ORDER BY id
+    expect: &positive { rows: [['1'], ['2']] }
+  - query: SELECT id FROM t WHERE k * 1000000000 > 0 ORDER BY id
+    expect: *positive
+  - explain: SELECT id FROM t WHERE k * 1000000000 > 0
+    contains: ['VirtualExecutionPlan name=SparkConnect', '* 1000000000L']
+    omits: [FilterExec]
+  - query: SELECT big * CASE WHEN id = 1 THEN 2 ELSE 1 END AS n FROM t WHERE id = 1
+    expect: { rows: [['4000000000']] }
+  - query: SELECT big * (k % 3) AS n FROM t WHERE id = 1
+    expect: { rows: [['4000000000']] }
+  - query: SELECT big * nullif(k, 0) AS n FROM t WHERE id = 1
+    expect: { rows: [['10000000000']] }
+  - query: SELECT id + 9223372036854775808 AS n FROM t WHERE id = 1
+    comparison: exact
+    expect: { rows: [['9223372036854775809']] }
+  # The sum of two INTs does not fit in one. Without ANSI mode Spark answers -294967296.
+  - query: SELECT big + big AS twice FROM copy WHERE id = 1
+    expect-error: verflow
+  - query: SELECT big + big AS twice FROM t WHERE id = 1
+    expect-error: verflow
+
+  # The shifted value does not fit in the 32 bits of `big` either.
+  - query: SELECT id FROM copy WHERE (big << 1) > 0 ORDER BY id
+    expect: &shifted { rows: [['1'], ['2'], ['3']] }
+  - query: SELECT id FROM t WHERE (big << 1) > 0 ORDER BY id
+    expect: *shifted
+  # As an integer, '05' is the 5 of the other input.
+  - query: SELECT '05' AS x FROM copy WHERE id = 1 UNION SELECT k AS x FROM copy WHERE id = 1
+    expect: &texts { rows: [['05'], ['5']] }
+  - query: SELECT '05' AS x FROM t WHERE id = 1 UNION SELECT k AS x FROM t WHERE id = 1
+    expect: *texts
+  - query: SELECT id, count(DISTINCT big) OVER () AS n FROM copy
+    expect: &distinct { rows: [['1', '2'], ['2', '2'], ['3', '2']] }
+  - query: SELECT id, count(DISTINCT big) OVER () AS n FROM t
+    expect: *distinct
+  - query: SELECT id FROM copy WHERE s ~ '^[ab]' ORDER BY id
+    expect: &matched { rows: [['1'], ['2']] }
+  - query: SELECT id FROM t WHERE s ~ '^[ab]' ORDER BY id
+    expect: *matched
+  # Intervals Spark cannot read, and one it can.
+  - query: SELECT tsn + INTERVAL '1 microsecond' AS x FROM t WHERE id = 1
+    expect: { rows: [['2024-03-01T12:34:56.123457']] }
+  - explain: SELECT tsn + INTERVAL '1 microsecond' AS x FROM t WHERE id = 1
+    contains: [ProjectionExec]
+  - query: SELECT tsn + INTERVAL '36 hours' AS x FROM t WHERE id = 1
+    expect: { rows: [['2024-03-03T00:34:56.123456']] }
+  - explain: SELECT tsn + INTERVAL '36 hours' AS x FROM t WHERE id = 1
+    contains: [ProjectionExec]
+  - query: SELECT tsn + INTERVAL '-1 hour' AS x FROM t WHERE id = 1
+    expect: { rows: [['2024-03-01T11:34:56.123456']] }
+  - explain: SELECT tsn + INTERVAL '-1 hour' AS x FROM t WHERE id = 1
+    contains: [ProjectionExec]
+  - query: SELECT tsn + INTERVAL '2 milliseconds' AS x FROM t WHERE id = 1
+    expect: { rows: [['2024-03-01T12:34:56.125456']] }
+  - explain: SELECT tsn + INTERVAL '2 milliseconds' AS x FROM t WHERE id = 1
+    contains: ['VirtualExecutionPlan name=SparkConnect', 'DAY TO SECOND']
+    omits: [ProjectionExec]
+
+  # 02:34:56 did not come on 2024-03-10.
+  - query: SELECT (ts - INTERVAL '2 hours') + INTERVAL '9 days' AS x FROM copy WHERE id = 1
+    expect-error: 'Timestamp out of range'
+  - query: SELECT (ts - INTERVAL '2 hours') + INTERVAL '9 days' AS x FROM t WHERE id = 1
+    expect-error: 'Timestamp out of range'
+  - query: SELECT id FROM greek WHERE s LIKE 'b\%c'
+    expect: { rows: [['4']] }
+  - query: SELECT id FROM t WHERE s LIKE '\a%'
+    expect: { rows: [['1']] }
+  - query: SELECT id, sum(big) OVER (ORDER BY big GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n FROM t WHERE id < 3 ORDER BY id
+    expect: { rows: [['1', '2000000001'], ['2', '1']] }
+  - query: SELECT id, count(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '12 hours' PRECEDING AND CURRENT ROW) AS n FROM t ORDER BY id
+    expect: { rows: [['1', '1'], ['2', '2'], ['3', '2']] }
+  - query: SELECT id FROM t WHERE f32 < 1e309 ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3']] }
+  - query: SELECT greatest(id) AS g, id, k, grouping(id, k) AS m FROM t WHERE id = 1 GROUP BY ROLLUP (id, k)
+    expect: { rows: [['1', '1', '5', '0'], ['1', '1', null, '1'], [null, null, null, '3']] }
+  - query: SELECT row_number() OVER () AS n FROM t
+    expect: { rows: [['1'], ['2'], ['3']] }
+  - query: SELECT id, lag(ts, 1, '2024-11-03 01:30:00') OVER (ORDER BY id) AS x FROM copy WHERE id = 1
+    expect: &default { rows: [['1', '2024-11-03T01:30:00-08:00']] }
+  - query: SELECT id, lag(ts, 1, '2024-11-03 01:30:00') OVER (ORDER BY id) AS x FROM t WHERE id = 1
+    expect: *default
+  # The last letter of a Greek word has a lower case of its own.
+  - query: SELECT id FROM greek WHERE s ILIKE 'σ' ORDER BY id
+    expect: { rows: [['1'], ['2'], ['3']] }
+
+  # 99999999.95 rounds to 100000000.0, one digit too many.
+  - query: SELECT id FROM copy WHERE CAST(a AS DECIMAL(9,1)) IS NULL
+    expect-error: 'too large to store in a Decimal128 of precision 9'
+  - query: SELECT id FROM t WHERE CAST(a AS DECIMAL(9,1)) IS NULL
+    expect-error: 'too large to store in a Decimal128 of precision 9'
+
+  # The REAL nearest to 0.15 is another DOUBLE than 0.15.
+  - query: SELECT id FROM copy WHERE CAST(f32 / CAST(10 AS REAL) AS DOUBLE) = 0.15
+    expect-empty: true
+  - query: SELECT id FROM t WHERE CAST(f32 / CAST(10 AS REAL) AS DOUBLE) = 0.15
+    expect-empty: true
+
+  # Spark gives a BIGINT 20 digits, and then has 9 left after the point.
+  - query: SELECT id FROM copy WHERE amount * CAST(2 AS BIGINT) > 2 AND id = 2
+    expect: &tenth { rows: [['2']] }
+  - query: SELECT id FROM t WHERE amount * CAST(2 AS BIGINT) > 2 AND id = 2
+    expect: *tenth
+  - query: SELECT id FROM t WHERE amount * 2 > 2 AND id = 2
+    expect: *tenth
+  - query: SELECT id FROM t WHERE amount * (id / CAST(2 AS INT)) > 1 ORDER BY id
+    expect: { rows: [['2'], ['3']] }
+  # 16777217.5 is 16777218 as a REAL.
+  - query: SELECT id FROM copy WHERE coalesce(f32, 0) + CAST(16777216 AS REAL) = CAST(16777218 AS REAL) ORDER BY id
+    expect: &real { rows: [['1'], ['2']] }
+  - query: SELECT id FROM t WHERE coalesce(f32, 0) + CAST(16777216 AS REAL) = CAST(16777218 AS REAL) ORDER BY id
+    expect: *real
+  # A nanosecond later than the value.
+  - query: SELECT id FROM copy WHERE tsn < '2024-03-01 12:34:56.123456001'
+    expect: &earlier { rows: [['1']] }
+  - query: SELECT id FROM t WHERE tsn < '2024-03-01 12:34:56.123456001'
+    expect: *earlier
+
+  # Spice reads a text with an offset in UTC, here 1969-12-31.
+  - query: SELECT id FROM copy WHERE dt = '1970-01-01T00:30:00+01:00'
+    expect: &before { rows: [['2']] }
+  - query: SELECT id FROM t WHERE dt = '1970-01-01T00:30:00+01:00'
+    expect: *before
+
+  - query: SELECT id FROM copy WHERE date_part('year', txt) = 1969
+    expect: &year { rows: [['3']] }
+  - query: SELECT id FROM t WHERE date_part('year', txt) = 1969
+    expect: *year
+  - query: SELECT CAST(dt + INTERVAL '1 day' AS VARCHAR) AS d FROM t WHERE id = 1
+    expect: { rows: [['2024-01-08']] }
+
+  # 01:30 came twice that night. PostgreSQL takes the second too.
+  - query: SELECT id FROM autumn WHERE ts = '2024-11-03 01:30:00'
+    expect: { rows: [['2']] }
+  - query: SELECT id FROM autumn WHERE ts = '2024-11-03 01:30'
+    expect: { rows: [['2']] }
+  - query: SELECT id FROM autumn WHERE ts = TIMESTAMP '2024-11-03 01:30:00'
+    expect: { rows: [['2']] }
+
+  # 20:00 in UTC is 12:00 in Los Angeles, the zone of the column.
+  - query: SELECT id FROM copy WHERE date_part('hour', ts) = 12
+    expect: &noon { rows: [['2']] }
+  - query: SELECT id FROM t WHERE date_part('hour', ts) = 12
+    expect: *noon
+  # A cast to a timestamp without a zone keeps the time in UTC.
+  - query: SELECT id FROM copy WHERE date_part('hour', CAST(ts AS TIMESTAMP(9))) = 12
+    expect: &utc { rows: [['1']] }
+  - query: SELECT id FROM t WHERE date_part('hour', CAST(ts AS TIMESTAMP(9))) = 12
+    expect: *utc
+  # A timestamp without a zone is read in the zone of the column it is compared with.
+  - query: SELECT id FROM copy WHERE ts >= TIMESTAMP '2024-03-01 12:30:00'
+    expect: &afternoon { rows: [['3']] }
+  - query: SELECT id FROM t WHERE ts >= TIMESTAMP '2024-03-01 12:30:00'
+    expect: *afternoon
+  - query: SELECT CAST(ts AS DATE) AS d FROM copy WHERE id = 3
+    expect: &day { rows: [['2024-03-01']] }
+  - query: SELECT CAST(ts AS DATE) AS d FROM t WHERE id = 3
+    expect: *day
+  - query: SELECT CAST(date_trunc('day', ts) AS VARCHAR) AS d FROM copy WHERE id = 3
+    expect: &midnight { rows: [['2024-03-01T00:00:00-08:00']] }
+  - query: SELECT CAST(date_trunc('day', ts) AS VARCHAR) AS d FROM t WHERE id = 3
+    expect: *midnight
+
+  # Values without a zone stay as they are.
+  - query: SELECT CAST(date_trunc('hour', tsn) AS VARCHAR) AS h, CAST(date_trunc('month', dt) AS VARCHAR) AS m FROM copy WHERE id = 1
+    expect: &local { rows: [['2024-03-01T12:00:00', '2024-01-01T00:00:00']] }
+  - query: SELECT CAST(date_trunc('hour', tsn) AS VARCHAR) AS h, CAST(date_trunc('month', dt) AS VARCHAR) AS m FROM t WHERE id = 1
+    expect: *local
+  - query: SELECT date_trunc('hour', tsn) AS h, date_trunc('month', dt) AS m, TIMESTAMP '2024-03-01 12:00:00' AS l FROM copy WHERE id = 1
+    expect: &typed { rows: [['2024-03-01T12:00:00', '2024-01-01T00:00:00', '2024-03-01T12:00:00']] }
+  - query: SELECT date_trunc('hour', tsn) AS h, date_trunc('month', dt) AS m, TIMESTAMP '2024-03-01 12:00:00' AS l FROM t WHERE id = 1
+    expect: *typed
+
+  # Spark still filters what it evaluates as Spice does.
+  - query: SELECT id FROM t WHERE amount * 2 > 100
+    expect: { rows: [['1']] }
+  - query: SELECT id FROM t WHERE a * 2 > 100
+    expect: { rows: [['1']] }
+  - explain: SELECT id FROM t WHERE a * 2 > 100
+    contains: ['VirtualExecutionPlan name=SparkConnect', '* 2L']
+    omits: [FilterExec]
+  - query: SELECT id FROM t WHERE t.k / 2 = 2 AND initcap(t.s) = 'A'
+    expect: { rows: [['1']] }
+  - explain: SELECT id FROM t WHERE t.k / 2 = 2 AND initcap(t.s) = 'A'
+    contains: ['DIV 2', initcap]
+
+  # The server comes back without the session, and with UTC as its time zone.
+  - stop-source: spark
+  - start-source: spark
+  - query: SELECT id FROM t WHERE date_part('hour', ts) = 12
+    eventually: 60s
+    expect: *noon
+  - query: SELECT big + big AS twice FROM t WHERE id = 1
+    expect-error: verflow
+  - query: SELECT date_trunc('hour', tsn) AS h, date_trunc('month', dt) AS m, TIMESTAMP '2024-03-01 12:00:00' AS l FROM t WHERE id = 1
+    expect: *typed

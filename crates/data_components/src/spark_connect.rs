@@ -29,6 +29,7 @@ use datafusion::common::{DFSchema, project_schema};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::TableProviderFilterPushDown;
+use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -40,20 +41,23 @@ use datafusion::{
     error::Result,
     logical_expr::Expr,
     physical_plan::ExecutionPlan,
-    sql::unparser::{Unparser, dialect::CustomDialectBuilder},
+    sql::unparser::Unparser,
 };
 use futures::Stream;
 use runtime_rate_control::RateController;
-use runtime_udfs_api::deny_spice_specific_functions;
 use spark_connect_rs::errors::SparkError;
 use spark_connect_rs::{SparkSession, SparkSessionBuilder, client::ChannelBuilder, functions::col};
 use tokio::sync::{Mutex, RwLock};
-use util::sql_string_literal::{BackslashEscapedStrings, QuoteEscape, refuse_variable_reference};
+use util::sql_string_literal::refuse_variable_reference;
 use uuid::Uuid;
 
 use std::error::Error;
 
+mod dialect;
 pub mod federation;
+mod pushdown;
+
+use dialect::spark_sql_dialect;
 
 /// Rebuildable Spark Connect session factory.
 ///
@@ -164,9 +168,8 @@ pub struct SparkConnect {
     inner: Arc<SparkConnectInner>,
     /// Which functions may be pushed into the SQL sent to Spark.
     ///
-    /// Defaults to the Spice deny-list rather than to "federate everything",
-    /// so a connector that forgets to set it is safe: the omission costs a
-    /// pushdown, not a query that Spark answers `[UNRESOLVED_ROUTINE]` to.
+    /// Holds the functions Spark evaluates as Spice does ([`pushdown`]). Any other
+    /// one costs a pushdown, not a wrong answer or an `[UNRESOLVED_ROUTINE]` error.
     /// Behind an `Arc` because `SparkConnect` is cloned per query and per
     /// partition, and the list it holds is one `String` per Spice function.
     function_support: Arc<FunctionSupport>,
@@ -183,6 +186,8 @@ struct SparkConnectInner {
     reconnect_lock: Mutex<()>,
     factory: SparkSessionFactory,
     join_push_down_context: String,
+    /// The time zone of the first session. Schemas and the pushdown policy follow from it.
+    time_zone: String,
     rate_controller: Option<Arc<RateController>>,
 }
 
@@ -210,9 +215,19 @@ impl SparkConnect {
         connection: &str,
         rate_controller: Option<Arc<RateController>>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let (factory, join_push_down_context) =
+        let (factory, mut join_push_down_context) =
             SparkSessionFactory::from_connection(connection, rate_controller.clone())?;
         let session = factory.build().await?;
+        let rate_controller_permit =
+            acquire_rate_controller_permit(rate_controller.as_ref()).await?;
+        let time_zone = session.conf().get(SESSION_TIME_ZONE, None).await?;
+        drop(rate_controller_permit);
+        let function_support = Arc::new(pushdown::function_support(&time_zone));
+        if !pushdown::is_utc(&time_zone) {
+            // One statement runs in one time zone.
+            join_push_down_context.push_str(";time_zone=");
+            join_push_down_context.push_str(&time_zone);
+        }
 
         Ok(Self {
             inner: Arc::new(SparkConnectInner {
@@ -220,9 +235,10 @@ impl SparkConnect {
                 reconnect_lock: Mutex::new(()),
                 factory,
                 join_push_down_context,
+                time_zone,
                 rate_controller,
             }),
-            function_support: deny_spice_specific_functions(),
+            function_support,
         })
     }
 
@@ -338,11 +354,26 @@ impl SparkConnect {
             acquire_rate_controller_permit(self.inner.rate_controller.as_ref())
                 .await
                 .map_err(SparkError::from_external_error)?;
-        let result = op(session).await;
+        let result = match self.apply_settings(&session).await {
+            Ok(()) => op(session).await,
+            Err(err) => Err(err),
+        };
         drop(rate_controller_permit);
         result
     }
+
+    /// Applied before every operation: a server that expired, evicted or lost the session
+    /// makes a new one for the same `session_id`, with its defaults and without an error.
+    async fn apply_settings(&self, session: &SparkSession) -> Result<(), SparkError> {
+        let mut conf = session.conf();
+        // Spark then fails, as Spice does, where it would otherwise wrap a number that
+        // overflows or answer NULL. It is the default from Spark 4.0.
+        conf.set("spark.sql.ansi.enabled", "true").await?;
+        conf.set(SESSION_TIME_ZONE, &self.inner.time_zone).await
+    }
 }
+
+const SESSION_TIME_ZONE: &str = "spark.sql.session.timeZone";
 
 /// Spark `[INVALID_HANDLE.SESSION_*]` error sub-classes raised when the
 /// server-side session backing this handle no longer exists.
@@ -483,15 +514,18 @@ impl TableProvider for SparkConnectTableProvider {
             // federate the plan only moves a denied predicate into the
             // `TableScan`, and `scan` then hands it to Spark anyway. Same
             // screen `SqlTable::supports_filters_pushdown` applies.
+            //
+            // `scan` gets the filter without the table's name, which `scope` lacks.
+            let filter = unnormalize_col((*filter).clone());
             if !self
                 .spark_connect
                 .function_support()
-                .supports(filter, scope.as_ref())
+                .supports(&filter, scope.as_ref())
             {
                 filter_push_down.push(TableProviderFilterPushDown::Unsupported);
                 continue;
             }
-            match expr_to_sql(filter) {
+            match expr_to_sql(&filter, &self.schema) {
                 Ok(_) => filter_push_down.push(TableProviderFilterPushDown::Exact),
                 Err(_) => filter_push_down.push(TableProviderFilterPushDown::Unsupported),
             }
@@ -560,7 +594,7 @@ impl SparkConnectExecutionPlan {
             projected_schema: Arc::clone(&projected_schema),
             filters: filters
                 .iter()
-                .map(expr_to_sql)
+                .map(|filter| expr_to_sql(filter, schema))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| DataFusionError::Execution(e.to_string()))?,
             limit,
@@ -574,17 +608,14 @@ impl SparkConnectExecutionPlan {
     }
 }
 
-fn expr_to_sql(expr: &Expr) -> DataFusionResult<String> {
-    // Spark Connect parses pushed-down filters as Spark SQL (see `DataFrame::filter` below), which
-    // quotes identifiers with backticks. `DefaultDialect` would emit double-quoted identifiers,
-    // which Spark interprets as string literals, breaking case-sensitive or keyword column refs.
-    let dialect = BackslashEscapedStrings::new(
-        CustomDialectBuilder::new()
-            .with_identifier_quote_style('`')
-            .build(),
-        QuoteEscape::Unicode,
-    );
-    let sql = Unparser::new(&dialect).expr_to_sql(expr)?.to_string();
+/// `schema` is the table's: the dialect writes a division by the type of its operands.
+fn expr_to_sql(expr: &Expr, schema: &SchemaRef) -> DataFusionResult<String> {
+    let dialect = spark_sql_dialect();
+    let schema = Arc::new(DFSchema::try_from(Arc::clone(schema))?);
+    let sql = Unparser::new(&dialect)
+        .with_schema(schema)
+        .expr_to_sql(expr)?
+        .to_string();
     refuse_variable_reference(&sql)?;
     Ok(sql)
 }
@@ -727,6 +758,10 @@ pub(super) async fn acquire_rate_controller_permit(
 mod tests {
     use super::*;
 
+    fn no_columns() -> SchemaRef {
+        Arc::new(arrow::datatypes::Schema::empty())
+    }
+
     #[test]
     fn pushed_filter_string_literals_read_back_as_their_value() {
         use util::sql_string_literal::test_support::{
@@ -734,7 +769,7 @@ mod tests {
         };
 
         assert_string_literals(
-            |expr| expr_to_sql(expr).expect("unparse"),
+            |expr| expr_to_sql(expr, &no_columns()).expect("unparse"),
             "`c`",
             UNICODE_QUOTE_LITERALS,
             read_spark,
@@ -749,9 +784,9 @@ mod tests {
 
         let (refused, literal) = variable_reference_filters();
         for filter in &refused {
-            assert_no_variable_reference_sent(expr_to_sql(filter));
+            assert_no_variable_reference_sent(expr_to_sql(filter, &no_columns()));
         }
-        expr_to_sql(&literal).expect("a string literal that holds ${ is sent");
+        expr_to_sql(&literal, &no_columns()).expect("a string literal that holds ${ is sent");
     }
 
     const TEST_CONNECTION: &str = "sc://dbc-abcd.cloud.databricks.com:443/;use_ssl=true;user_id=spice.ai;session_id=00000000-0000-0000-0000-000000000001;token=secret-token;x-databricks-cluster-id=cluster-123;user_agent=SpiceAI_OSS/1.0;";

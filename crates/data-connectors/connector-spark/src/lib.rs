@@ -44,13 +44,15 @@ use std::sync::Arc;
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display(
-        "Missing required Spark Remote, not available as secret or plaintext parameter"
+        "The `spark_remote` parameter is required. Set it to the address of a Spark Connect server, such as 'sc://<host>:15002'. See: https://spiceai.org/docs/components/data-connectors/spark"
     ))]
     MissingSparkRemote,
 
-    #[snafu(display("Endpoint {endpoint} is invalid: {source}"))]
+    // The value can hold a token, so the message must not quote it.
+    #[snafu(display(
+        "The `spark_remote` parameter is invalid. {source} See: https://spiceai.org/docs/components/data-connectors/spark"
+    ))]
     InvalidEndpoint {
-        endpoint: String,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
@@ -79,8 +81,7 @@ impl Spark {
         let Some(conn) = conn else {
             return MissingSparkRemoteSnafu.fail();
         };
-        SparkConnect::validate_connection_string(conn)
-            .context(InvalidEndpointSnafu { endpoint: conn })?;
+        SparkConnect::validate_connection_string(conn).context(InvalidEndpointSnafu)?;
         let spark = SparkConnect::from_connection(conn)
             .await
             .context(UnableToConstructSparkConnectSnafu)?;
@@ -122,17 +123,15 @@ impl DataConnectorFactory for SparkFactory {
             match Spark::new(params.parameters).await {
                 Ok(spark_connector) => Ok(Arc::new(spark_connector) as Arc<dyn DataConnector>),
                 Err(e) => match e {
-                    Error::MissingSparkRemote
-                    | Error::InvalidEndpoint {
-                        endpoint: _,
-                        source: _,
-                    } => Err(DataConnectorError::InvalidConfiguration {
-                        dataconnector: "spark".to_string(),
-                        connector_component: params.component.clone(),
-                        message: e.to_string(),
-                        source: e.into(),
+                    Error::MissingSparkRemote | Error::InvalidEndpoint { source: _ } => {
+                        Err(DataConnectorError::InvalidConfiguration {
+                            dataconnector: "spark".to_string(),
+                            connector_component: params.component.clone(),
+                            message: e.to_string(),
+                            source: e.into(),
+                        }
+                        .into())
                     }
-                    .into()),
                     Error::UnableToConstructSparkConnect { source } => {
                         Err(DataConnectorError::UnableToConnectInternal {
                             dataconnector: "spark".to_string(),
@@ -222,3 +221,37 @@ data_connector_api::register_data_connector!(
     CONNECTOR_NAME,
     SparkFactory
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn error_for(remote: &str) -> String {
+        let params = Parameters::new(
+            vec![("remote".to_string(), remote.to_string().into())],
+            "spark",
+            PARAMETERS,
+        );
+        Spark::new(params)
+            .await
+            .expect_err("the address cannot be read")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_address_is_named_and_not_quoted() {
+        for remote in [
+            "https://h.example:15002/;token=canary-token",
+            "sc://h.example/;token=canary-token",
+            "h.example;token=canary-token",
+        ] {
+            let message = error_for(remote).await;
+            assert!(!message.contains("canary-token"), "{message}");
+            assert!(!message.contains("h.example"), "{message}");
+            assert!(
+                message.starts_with("The `spark_remote` parameter is invalid. "),
+                "{message}"
+            );
+        }
+    }
+}

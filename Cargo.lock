@@ -5324,6 +5324,7 @@ dependencies = [
  "runtime-component",
  "runtime-parameters",
  "snafu",
+ "tokio",
 ]
 
 [[package]]
