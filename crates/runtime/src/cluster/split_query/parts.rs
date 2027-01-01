@@ -57,9 +57,9 @@ pub(super) const PATIENCE: Duration = KEEP_ALIVE_INTERVAL.saturating_add(KEEP_AL
 
 /// The failure of a part that another server has no place for.
 pub(super) const NO_PLACE: &str =
-    "This instance already runs as many parts of other instances' queries as it may";
+    "This instance already runs as many queries, and parts of other instances' queries, as it may";
 
-/// The servers that failed a part lately, and until when each gets none.
+/// The servers that failed or refused a part lately, and until when each gets none.
 #[derive(Debug, Default)]
 pub(super) struct FailedServers(Mutex<HashMap<Url, Instant>>);
 
@@ -71,11 +71,16 @@ impl FailedServers {
             .is_some_and(|until| Instant::now() < *until)
     }
 
-    fn add(&self, server: &Url, failure: &str) {
+    /// Whether `server` got parts until now.
+    fn rest(&self, server: &Url) -> bool {
         let now = Instant::now();
         let mut servers = self.0.lock();
         servers.retain(|_, until| now < *until);
-        if servers.insert(server.clone(), now + REST).is_none() {
+        servers.insert(server.clone(), now + REST).is_none()
+    }
+
+    fn add(&self, server: &Url, failure: &str) {
+        if self.rest(server) {
             tracing::warn!(
                 "The instance at '{server}' failed its part of a query, which another instance made up for. It gets no part of a query for {} seconds: {failure}",
                 REST.as_secs()
@@ -90,8 +95,7 @@ pub(super) struct Parts {
     servers: Vec<Url>,
     this_server: Url,
     failed_servers: Arc<FailedServers>,
-    /// How parts of other servers failed, each with its server unless that only had
-    /// no place for it.
+    /// How parts of other servers failed, each with its server unless that was full.
     failures: Mutex<Vec<(Option<Url>, String)>>,
     progress: watch::Sender<Progress>,
 }
@@ -144,10 +148,18 @@ impl Parts {
             return;
         }
         let failure = error.to_string();
-        if is_of_the_connection(error) {
+        let full = was_full(error);
+        if full {
+            if self.failed_servers.rest(server) {
+                tracing::debug!(
+                    "The instance at '{server}' is full. It gets no part of a query for {} seconds",
+                    REST.as_secs()
+                );
+            }
+        } else if is_of_the_connection(error) {
             self.failed_servers.add(server, &failure);
         }
-        let at_fault = (!had_no_place(error)).then(|| server.clone());
+        let at_fault = (!full).then(|| server.clone());
         self.failures.lock().push((at_fault, failure));
     }
 
@@ -259,8 +271,8 @@ fn out_of_memory(error: &DataFusionError) -> bool {
     matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 
-/// Whether the server ran as many parts as it may. It will have a place soon.
-fn had_no_place(error: &DataFusionError) -> bool {
+/// Whether the server refused the part because of what else it ran.
+fn was_full(error: &DataFusionError) -> bool {
     matches!(error.find_root(), DataFusionError::ResourcesExhausted(reason) if reason.starts_with(NO_PLACE))
 }
 

@@ -62,7 +62,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use tokio::runtime::Handle;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use twox_hash::XxHash3_64;
 use url::Url;
@@ -155,18 +155,23 @@ pub(crate) struct QueryServers {
     link: Arc<ServerLink>,
     /// Carries the library's configuration, which planning reads.
     planning: SessionState,
-    load: Load,
+    load: Arc<Load>,
     test: TestSplit,
 }
 
 /// What this server runs at a time.
+#[derive(Debug)]
 struct Load {
+    cores: usize,
     queries: Option<Places>,
     /// The parts of other servers' queries. They take no place from this server's.
     parts: Places,
+    /// Held to count what runs and take a place as one step.
+    starting: Mutex<()>,
 }
 
 /// How many of `all` are taken says how many run.
+#[derive(Debug)]
 struct Places {
     free: Arc<Semaphore>,
     all: usize,
@@ -174,27 +179,45 @@ struct Places {
 
 impl Load {
     /// As many parts at once as queries.
-    fn new(queries: Option<(Arc<Semaphore>, usize)>) -> Self {
+    fn new(cores: usize, queries: Option<(Arc<Semaphore>, usize)>) -> Self {
         let queries = queries.map(|(free, all)| Places { free, all });
         let all = queries
             .as_ref()
             .map_or(Semaphore::MAX_PERMITS, |queries| queries.all);
         Self {
+            cores,
             queries,
             parts: Places {
                 free: Arc::new(Semaphore::new(all)),
                 all,
             },
+            starting: Mutex::default(),
         }
     }
 
-    /// Whether `cores` are taken by others than the query being planned, which has
-    /// its place by now. The other servers, which share the load, are then likely
-    /// as busy, and a split query takes more CPU time than one that is not.
-    fn is_full(&self, cores: usize) -> bool {
+    /// How many queries and parts run here. Queries are counted only while their
+    /// number is limited.
+    fn running(&self) -> usize {
         let running =
             |places: &Places| places.all - places.free.available_permits().min(places.all);
-        self.queries.as_ref().map_or(1, running) + running(&self.parts) > cores
+        self.queries.as_ref().map_or(0, running) + running(&self.parts)
+    }
+
+    /// Whether the cores are taken by others than the query being planned, which has
+    /// its place by now. The other servers, which share the load, are then likely as
+    /// busy, and a split query takes more CPU time than one that is not.
+    fn is_full(&self) -> bool {
+        self.running() + usize::from(self.queries.is_none()) > self.cores
+    }
+
+    /// A place for a part of another server's query, or `None` when this one is
+    /// full: every row of the query would wait for that part.
+    fn place_for_part(&self) -> Option<OwnedSemaphorePermit> {
+        let _starting = self.starting.lock();
+        if self.running() >= self.cores {
+            return None;
+        }
+        Arc::clone(&self.parts.free).try_acquire_owned().ok()
     }
 }
 
@@ -228,11 +251,12 @@ impl QueryServers {
         let build = HeaderValue::from_str(build)
             .map_err(|source| DataFusionError::External(Box::new(source)))?;
         let df = &rt.df;
-        let load = Load::new(
+        let load = Arc::new(Load::new(
+            cpu_budget::cpu_budget().cores(),
             df.query_admission_semaphore()
                 .zip(df.query_admission_limit()),
-        );
-        let parts_of_others = worker(rt, build.clone(), Some(Arc::clone(&load.parts.free)));
+        ));
+        let parts_of_others = worker(rt, build.clone(), Some(Arc::clone(&load)));
         let servers = Self {
             listed,
             link: Arc::new(ServerLink {
@@ -267,8 +291,7 @@ impl QueryServers {
         plan: &Arc<dyn ExecutionPlan>,
         engine: &dyn DataAccelerator,
     ) -> Result<Option<(Arc<dyn ExecutionPlan>, Arc<Parts>)>> {
-        let full = || self.load.is_full(cpu_budget::cpu_budget().cores());
-        if self.test == TestSplit::Off || self.test == TestSplit::Unset && full() {
+        if self.test == TestSplit::Off || self.test == TestSplit::Unset && self.load.is_full() {
             return Ok(None);
         }
         let Some(mut servers) = Servers::of(
@@ -492,13 +515,13 @@ fn distributed(config: SessionConfig) -> Result<SessionConfig> {
         .with_distributed_dynamic_filter_collection(false)
 }
 
-/// Runs this server's parts of queries in the session its own queries have, no
-/// more at once than `places`, if given.
-fn worker(rt: &Arc<Runtime>, build: HeaderValue, places: Option<Arc<Semaphore>>) -> Worker {
+/// Runs this server's parts of queries in the session its own queries have, those
+/// of other servers' queries only while `load`, if given, has a place for them.
+fn worker(rt: &Arc<Runtime>, build: HeaderValue, load: Option<Arc<Load>>) -> Worker {
     let runtime = Arc::downgrade(rt);
     Worker::from_session_builder(move |query: WorkerQueryContext| {
         let state = from_same_build(&query.headers, &build)
-            .and_then(|()| part_session(&runtime, places.as_ref(), query));
+            .and_then(|()| part_session(&runtime, load.as_ref(), query));
         async move { state }
     })
     .with_runtime_env(rt.df.ctx.runtime_env())
@@ -516,7 +539,7 @@ fn from_same_build(headers: &HeaderMap, build: &HeaderValue) -> Result<()> {
 
 fn part_session(
     runtime: &Weak<Runtime>,
-    places: Option<&Arc<Semaphore>>,
+    load: Option<&Arc<Load>>,
     query: WorkerQueryContext,
 ) -> Result<SessionState> {
     let Some(runtime) = runtime.upgrade() else {
@@ -530,7 +553,7 @@ fn part_session(
     options.optimizer = state.config_options().optimizer.clone();
     let cpu_runtime = runtime.df.cpu_runtime().cloned();
     let cpu_runtime = cpu_runtime.unwrap_or_else(Handle::current);
-    let places = places.cloned();
+    let load = load.cloned();
     let engine = runtime.df.accelerator_engine.clone();
     let config = config
         .with_distributed_user_codec_arc(SpicePhysicalCodec::without_ballista(Arc::clone(&runtime)))
@@ -542,7 +565,7 @@ fn part_session(
             Ok(WorkerPlanRewriteEventResponse::new(Arc::new(PartExec {
                 input: part,
                 cpu_runtime: cpu_runtime.clone(),
-                places: places.clone(),
+                load: load.clone(),
             })))
         });
     Ok(builder
@@ -814,13 +837,13 @@ fn split_or_alone(
 
 /// Runs `input`, a part of a query, on the runtime of this server's own queries:
 /// its rows are read by the task that serves the connection, which must not scan
-/// or aggregate. Without a free place in `places`, if given, it fails at once and
-/// the other server runs the query alone: waiting would look like hanging.
+/// or aggregate. Without a place in `load`, if given, it fails at once and the
+/// other server runs the query alone: waiting would look like hanging.
 #[derive(Clone, Debug)]
 struct PartExec {
     input: Arc<dyn ExecutionPlan>,
     cpu_runtime: Handle,
-    places: Option<Arc<Semaphore>>,
+    load: Option<Arc<Load>>,
 }
 
 impl DisplayAs for PartExec {
@@ -868,7 +891,7 @@ impl ExecutionPlan for PartExec {
         Ok(Arc::new(Self {
             input,
             cpu_runtime: self.cpu_runtime.clone(),
-            places: self.places.clone(),
+            load: self.load.clone(),
         }))
     }
 
@@ -890,14 +913,12 @@ impl ExecutionPlan for PartExec {
         let mut stream = RecordBatchReceiverStreamBuilder::new(self.schema(), 2);
         let rows = stream.tx();
         let input = Arc::clone(&self.input);
-        let places = self.places.clone();
+        let load = self.load.clone();
         let part = async move {
-            let _place = match places.map(Semaphore::try_acquire_owned) {
-                Some(Err(_)) => {
-                    return resources_err!("{NO_PLACE}");
-                }
-                place => place.and_then(Result::ok),
-            };
+            let place = load.as_ref().map(|load| load.place_for_part());
+            if matches!(place, Some(None)) {
+                return resources_err!("{NO_PLACE}");
+            }
             let mut input = input.execute(partition, context)?;
             while let Some(batch) = input.next().await {
                 let failed = batch.is_err();
@@ -1043,43 +1064,80 @@ mod tests {
     #[test]
     fn a_server_is_full_when_others_take_its_cores() {
         let admitted = Arc::new(Semaphore::new(16));
-        let load = Load::new(Some((Arc::clone(&admitted), 16)));
+        let load = Load::new(4, Some((Arc::clone(&admitted), 16)));
         let this_query = Arc::clone(&admitted).try_acquire_owned();
         let others = Arc::clone(&admitted).try_acquire_many_owned(3);
-        assert!(!load.is_full(4));
+        assert!(!load.is_full());
         let part = Arc::clone(&load.parts.free).try_acquire_owned();
-        assert!(load.is_full(4));
+        assert!(load.is_full());
         drop(others);
-        assert!(!load.is_full(4));
+        assert!(!load.is_full());
         drop((this_query, part));
 
-        let unlimited = Load::new(None);
+        let unlimited = Load::new(4, None);
         let parts = Arc::clone(&unlimited.parts.free).try_acquire_many_owned(3);
-        assert!(!unlimited.is_full(4));
+        assert!(!unlimited.is_full());
         let part = Arc::clone(&unlimited.parts.free).try_acquire_owned();
-        assert!(unlimited.is_full(4));
+        assert!(unlimited.is_full());
         drop((parts, part));
     }
 
+    /// Its own queries and the parts of others' count alike, up to its cores.
+    #[test]
+    fn a_full_server_has_no_place_for_a_part() {
+        for (queries, places) in [(0, 4), (3, 1), (4, 0), (9, 0)] {
+            let admitted = Arc::new(Semaphore::new(16));
+            let load = Load::new(4, Some((Arc::clone(&admitted), 16)));
+            let running = Arc::clone(&admitted).try_acquire_many_owned(queries);
+            let parts: Vec<_> = std::iter::from_fn(|| load.place_for_part()).collect();
+            assert_eq!(parts.len(), places, "beside {queries} queries");
+            drop(running);
+            assert_eq!(load.place_for_part().is_some(), places < 4);
+        }
+        // Queries that are not limited are not counted.
+        let unlimited = Load::new(1, None);
+        let part = unlimited.place_for_part();
+        assert!(part.is_some() && unlimited.place_for_part().is_none());
+    }
+
+    #[test]
+    fn parts_that_arrive_at_once_take_every_free_core() {
+        let load = Load::new(4, Some((Arc::new(Semaphore::new(16)), 16)));
+        for _ in 0..300 {
+            let arrive = std::sync::Barrier::new(8);
+            let part = || {
+                arrive.wait();
+                load.place_for_part()
+            };
+            let parts = std::thread::scope(|threads| {
+                [(); 8]
+                    .map(|()| threads.spawn(part))
+                    .map(|part| part.join().expect("a part"))
+            });
+            assert_eq!(parts.iter().flatten().count(), 4);
+        }
+    }
+
     #[tokio::test]
-    async fn a_part_without_a_place_fails_and_the_query_can_run_alone() {
-        let places = Arc::new(Semaphore::new(1));
+    async fn a_query_runs_alone_when_a_full_server_refuses_its_part() {
+        let admitted = Arc::new(Semaphore::new(16));
+        let load = Arc::new(Load::new(2, Some((Arc::clone(&admitted), 16))));
         let part = PartExec {
             input: one_row(),
             cpu_runtime: Handle::current(),
-            places: Some(Arc::clone(&places)),
+            load: Some(Arc::clone(&load)),
         };
-        let other_part = Arc::clone(&places).try_acquire_owned();
+        let queries = Arc::clone(&admitted).try_acquire_many_owned(2);
         let (rows, parts, failed) = rows_of_two_servers(part.clone()).await;
         let refused = rows.expect_err("no place");
         assert!(!parts.alone_fails_too(&refused), "{refused}");
-        parts.made_up_for(&refused);
-        assert!(!failed.contains(&parts.servers()[1]), "{refused}");
+        assert!(failed.contains(&parts.servers()[1]), "{refused}");
 
-        drop(other_part);
-        let (rows, ..) = rows_of_two_servers(part).await;
+        drop(queries);
+        let (rows, _, failed) = rows_of_two_servers(part).await;
         assert_eq!(rows.expect("both parts"), 2);
-        assert_eq!(places.available_permits(), 1);
+        assert!(!failed.contains(&parts.servers()[1]));
+        assert_eq!(load.parts.free.available_permits(), 16);
     }
 
     /// Runs `part` for every part it is sent.
@@ -1127,7 +1185,7 @@ mod tests {
         let this_part = worker_that_runs(PartExec {
             input: one_row(),
             cpu_runtime: Handle::current(),
-            places: None,
+            load: None,
         });
         let channels = ServerChannels {
             tls: None,
@@ -1154,7 +1212,7 @@ mod tests {
         let part = |input| PartExec {
             input,
             cpu_runtime: Handle::current(),
-            places: None,
+            load: None,
         };
         let (rows, ..) = rows_of_two_servers(part(one_row())).await;
         assert_eq!(rows.expect("both parts"), 2);
