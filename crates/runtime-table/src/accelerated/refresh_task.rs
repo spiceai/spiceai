@@ -9927,4 +9927,268 @@ mod publication_tests {
             "no publication is left open"
         );
     }
+
+    /// An accelerator whose first `failures` writes read their whole input and then
+    /// fail as an upload the object store timed out on does, and whose later writes
+    /// store their rows. Each write waits for `release` once its input has ended,
+    /// after it says so on `input_ended`; each plan notes whether the table was out
+    /// of the cache when it was made.
+    struct FailsAfterItsInput {
+        inner: Arc<dyn TableProvider>,
+        failures: std::sync::atomic::AtomicUsize,
+        input_ended: Arc<Notify>,
+        release: Arc<Notify>,
+        out_of_the_cache: Box<dyn Fn() -> bool + Send + Sync>,
+        out_at_each_plan: Arc<parking_lot::Mutex<Vec<bool>>>,
+    }
+
+    impl std::fmt::Debug for FailsAfterItsInput {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FailsAfterItsInput").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for FailsAfterItsInput {
+        fn schema(&self) -> SchemaRef {
+            self.inner.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            self.inner.table_type()
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            self.inner.scan(state, projection, filters, limit).await
+        }
+
+        async fn insert_into(
+            &self,
+            state: &dyn Session,
+            input: Arc<dyn ExecutionPlan>,
+            insert_op: InsertOp,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            self.out_at_each_plan.lock().push((self.out_of_the_cache)());
+            let fails = self
+                .failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            let inner = self.inner.insert_into(state, input, insert_op).await?;
+            Ok(Arc::new(FailAfterInputExec {
+                inner,
+                fails,
+                input_ended: Arc::clone(&self.input_ended),
+                release: Arc::clone(&self.release),
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailAfterInputExec {
+        inner: Arc<dyn ExecutionPlan>,
+        fails: bool,
+        input_ended: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl DisplayAs for FailAfterInputExec {
+        fn fmt_as(
+            &self,
+            _t: DisplayFormatType,
+            f: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            write!(f, "FailAfterInputExec")
+        }
+    }
+
+    impl ExecutionPlan for FailAfterInputExec {
+        fn name(&self) -> &'static str {
+            "FailAfterInputExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.inner.properties()
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn PhysicalExpr>,
+            ) -> datafusion::error::Result<TreeNodeRecursion>,
+        ) -> datafusion::error::Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.inner]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            let inner = children.into_iter().next().ok_or_else(|| {
+                DataFusionError::Internal("FailAfterInputExec takes one child".to_string())
+            })?;
+            Ok(Arc::new(Self {
+                inner,
+                fails: self.fails,
+                input_ended: Arc::clone(&self.input_ended),
+                release: Arc::clone(&self.release),
+            }))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> datafusion::error::Result<SendableRecordBatchStream> {
+            let schema = self.inner.schema();
+            let input_ended = Arc::clone(&self.input_ended);
+            let release = Arc::clone(&self.release);
+            if !self.fails {
+                let held = futures::stream::once(async move {
+                    input_ended.notify_one();
+                    release.notified().await;
+                })
+                .filter_map(|()| async { None::<datafusion::error::Result<RecordBatch>> });
+                let stored = self.inner.execute(partition, context)?;
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    schema,
+                    stored.chain(held),
+                )));
+            }
+            // The write's input is the plan under the accelerator's own write.
+            let input = self.inner.children().into_iter().next().ok_or_else(|| {
+                DataFusionError::Internal("the accelerator's write has an input".to_string())
+            })?;
+            let mut input = input.execute(partition, context)?;
+            let failed = futures::stream::once(async move {
+                while let Some(batch) = input.next().await {
+                    batch?;
+                }
+                input_ended.notify_one();
+                release.notified().await;
+                Err(DataFusionError::External(Box::new(HttpError::new(
+                    HttpErrorKind::Timeout,
+                    std::io::Error::other("the store did not answer the upload"),
+                ))))
+            });
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, failed)))
+        }
+    }
+
+    /// A refresh whose write fails once its input has ended, with an error the
+    /// refresh tries again after (an upload the object store timed out on), ends
+    /// its publication with that attempt: the table is back in the caches when the
+    /// next attempt plans its write, which keeps it out again from the end of its
+    /// own input until it has returned. No attempt leaves it out for good.
+    #[tokio::test]
+    async fn a_refresh_whose_write_fails_and_is_tried_again_ends_its_publication_with_each_attempt()
+    {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let docs: HashSet<TableReference> = HashSet::from([TableReference::bare("docs")]);
+        let search =
+            cache::lru_cache::build_from_config::<CachedSearchResult>(&CacheConfig::default())
+                .expect("valid search cache")
+                .as_tabled_provider();
+        let caching = Arc::new(Caching::new().with_search_cache(Arc::clone(&search)));
+        let out_of_the_cache = {
+            let (search, docs) = (Arc::clone(&search), docs.clone());
+            move || search.tables_changed_since(&docs, std::time::Instant::now())
+        };
+        let (input_ended, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let out_at_each_plan = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let accelerator: Arc<dyn TableProvider> = Arc::new(FailsAfterItsInput {
+            inner: Arc::new(
+                data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("accelerator mem table should be created"),
+            ),
+            failures: std::sync::atomic::AtomicUsize::new(1),
+            input_ended: Arc::clone(&input_ended),
+            release: Arc::clone(&release),
+            out_of_the_cache: Box::new(out_of_the_cache.clone()),
+            out_at_each_plan: Arc::clone(&out_at_each_plan),
+        });
+        let source = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .expect("batch should be created");
+        let federated = Arc::new(FederatedTable::new_unchecked(Arc::new(
+            data_components::arrow::write::MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![source]],
+            )
+            .expect("federated mem table should be created"),
+        )
+            as Arc<dyn TableProvider>));
+        let task = Arc::new(
+            RefreshTaskBuilder::new(
+                runtime_status::RuntimeStatus::new(),
+                TableReference::bare("docs"),
+                federated,
+                None,
+                Arc::clone(&accelerator),
+                Handle::current(),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+            )
+            .with_caching(Some(Arc::downgrade(&caching)))
+            .build(),
+        );
+        let cached_before = std::time::Instant::now();
+
+        let refresh = tokio::spawn({
+            let task = Arc::clone(&task);
+            async move {
+                task.run(Refresh::new(RefreshMode::Full).with_retry(true, Some(2)))
+                    .await
+            }
+        });
+        within("the first attempt's input to end", input_ended.notified()).await;
+        assert!(
+            out_of_the_cache(),
+            "the first attempt keeps the table out of the cache once its input has ended"
+        );
+        release.notify_one();
+
+        within("the second attempt's input to end", input_ended.notified()).await;
+        assert_eq!(
+            *out_at_each_plan.lock(),
+            [false, false],
+            "no attempt found the table out of the cache when it planned its write: the failed one had ended its publication"
+        );
+        assert!(
+            search.tables_changed_since(&docs, cached_before),
+            "the failed attempt recorded its change: a search cached before it is not served"
+        );
+        assert!(
+            out_of_the_cache(),
+            "the second attempt keeps the table out of the cache once its input has ended"
+        );
+        release.notify_one();
+        within("the refresh to return", refresh)
+            .await
+            .expect("the refresh task should not panic")
+            .expect("the refresh succeeds on its second attempt");
+
+        assert_eq!(
+            row_count(&accelerator).await,
+            3,
+            "the second attempt stored the rows"
+        );
+        assert!(
+            !search
+                .tables_changed_since(&docs, std::time::Instant::now() + Duration::from_millis(1)),
+            "a search run after the refresh is cached again"
+        );
+    }
 }
