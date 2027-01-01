@@ -59,6 +59,8 @@ pub(crate) struct FileBasedDeletionResult {
     /// IDs of protected snapshots that were fully emptied
     /// (all files expired and deleted).
     pub emptied_snapshot_ids: Vec<String>,
+    /// Whether the main snapshot still holds files.
+    pub main_keeps_files: bool,
     /// Snapshot directory URLs where files were actually deleted.
     /// Used for targeted list-files cache invalidation.
     pub invalidated_snapshot_urls: Vec<String>,
@@ -503,10 +505,6 @@ impl FileBasedDeletionSink {
             }
         }
 
-        if !(main_scan.all_matched || main_scan.no_files) {
-            self.keep_one_protected_snapshot(&mut emptied_snapshot_ids);
-        }
-
         if total_deleted_rows == 0 {
             tracing::debug!(
                 table = %self.table_name,
@@ -517,6 +515,7 @@ impl FileBasedDeletionSink {
         Ok(FileBasedDeletionResult {
             total_deleted_rows,
             emptied_snapshot_ids,
+            main_keeps_files: !(main_scan.all_matched || main_scan.no_files),
             invalidated_snapshot_urls,
         })
     }
@@ -574,6 +573,10 @@ impl DeletionSink for FileBasedDeletionSink {
         // signal it; the sweep is throttled and will only reclaim orphaned DVs once enough
         // orphans accumulate (see `ORPHANED_DV_CLEANUP_MIN_FILES`).
         if !result.emptied_snapshot_ids.is_empty() {
+            if result.main_keeps_files {
+                self.replace_last_protected_snapshot(&result.emptied_snapshot_ids)
+                    .await?;
+            }
             self.cleanup_emptied_snapshots(&result.emptied_snapshot_ids)
                 .await;
             self.provider.schedule_orphan_dv_sweep();
@@ -611,20 +614,37 @@ impl FileBasedDeletionSink {
             })
     }
 
-    /// Takes one snapshot out of `emptied` when it names every protected snapshot.
+    /// Adds an empty protected snapshot when `emptied` names every one there is.
     ///
     /// A scan hides the main snapshot's superseded rows only beside a protected
     /// snapshot: with none left it takes a key's re-insert to be in the main
-    /// snapshot, and would show the version that the expired row replaced. The one
-    /// kept holds no file, and compaction folds it with the rest.
-    fn keep_one_protected_snapshot(&self, emptied: &mut Vec<String>) {
-        let protected = self.protected_snapshots.load();
+    /// snapshot, and would show the version that the expired row replaced.
+    /// Compaction folds the empty snapshot with the rest. It is a new one because a
+    /// rewrite that read an emptied snapshot aborts only if that snapshot is gone.
+    async fn replace_last_protected_snapshot(
+        &self,
+        emptied: &[String],
+    ) -> crate::provider::Result<()> {
+        let protected = self.protected_snapshots.load_full();
         if protected.keys().any(|id| !emptied.contains(id)) {
-            return;
+            return Ok(());
         }
-        if let Some((oldest, _)) = protected.iter().min_by_key(|(_, sequence)| **sequence) {
-            emptied.retain(|id| id != oldest);
-        }
+        let Some(sequence) = protected.values().min().copied() else {
+            return Ok(());
+        };
+        let snapshot_id = uuid::Uuid::now_v7().to_string();
+        self.provider
+            .ensure_local_snapshot_dir(&snapshot_id)
+            .await?;
+        self.catalog
+            .set_snapshot_sequence(&self.table_id, &snapshot_id, sequence, None)
+            .await?;
+        self.protected_snapshots.rcu(|current| {
+            let mut with_empty = (**current).clone();
+            with_empty.insert(snapshot_id.clone(), sequence);
+            Arc::new(with_empty)
+        });
+        Ok(())
     }
 
     /// Clean up protected snapshots that were fully emptied by file-based retention.

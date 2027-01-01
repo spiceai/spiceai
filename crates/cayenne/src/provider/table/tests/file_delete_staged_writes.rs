@@ -445,13 +445,13 @@ async fn position_compaction_keeps_one_row_for_a_key_a_staged_write_replaces() {
     let compacted = compacted
         .expect("compaction ends")
         .expect("compaction runs");
+    staged.finish().await.expect("the write publishes");
+    let rows = [(1, 1), (2, 1), (3, 1), (5, 1)];
+    assert_eq!(table.rows().await, rows);
     assert!(
         !compacted.expect("compaction"),
         "the pass is left to the next trigger"
     );
-    staged.finish().await.expect("the write publishes");
-    let rows = [(1, 1), (2, 1), (3, 1), (5, 1)];
-    assert_eq!(table.rows().await, rows);
     let compacted = table.provider.compact_current_snapshot_small_files().await;
     assert!(compacted.expect("compaction"), "the next pass compacts");
     assert_eq!(table.rows().await, rows);
@@ -500,4 +500,50 @@ async fn scheduled_retention_does_not_bring_back_a_replaced_row() {
         rows.push((9, 2));
         assert_eq!(table.rows().await, rows, "staging: {staging}: key 7 again");
     }
+}
+
+/// Retention removes the expired rows after a full rewrite read them and before it
+/// commits. The rewrite does not commit them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_does_not_bring_back_rows_retention_removed_meanwhile() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let catalog = catalog_in(&dir).await;
+    let table = Table::empty("file_delete_rewrite", &dir, &catalog, DeletionMode::Key).await;
+    let held = table.provider.hold_post_write_maintenance();
+    table.overwrite(&[(7, 0), (8, 0)]).await;
+    table.write(&[(3, EXPIRED), (7, EXPIRED)]).await;
+    let mut table = Arc::new(table);
+    let retention = Arc::clone(&table);
+    let deleted = Arc::new(ParkingMutex::new(None));
+    let outcome = Arc::clone(&deleted);
+    *table.provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let ended = ended(retention.start_delete(true)).await;
+            *outcome.lock() = Some(ended);
+        })
+    }));
+    let rewrite = table
+        .provider
+        .rewrite_current_snapshot_for_compaction()
+        .await;
+    assert_eq!(deleted.lock().take(), Some(Ok(2)), "premise: keys 3 and 7");
+    assert_eq!(table.rows().await, [(8, 0)]);
+    assert!(
+        !rewrite.expect("rewrite"),
+        "the pass is left to the next trigger"
+    );
+    let rewrite = table
+        .provider
+        .rewrite_current_snapshot_for_compaction()
+        .await;
+    assert!(rewrite.expect("rewrite"), "the next pass commits");
+    assert_eq!(table.rows().await, [(8, 0)]);
+    assert!(
+        table.provider.protected_snapshot_ids().is_empty(),
+        "the rewrite folded the empty snapshot"
+    );
+    drop(held);
+    let table = Arc::get_mut(&mut table).expect("the retention pass ended");
+    table.reopen().await;
+    assert_eq!(table.rows().await, [(8, 0)], "reopened");
 }
