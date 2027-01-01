@@ -107,6 +107,13 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// Another instance writes the dataset, so this one may not change it.
+    #[snafu(display("Invalid operation: {message}"))]
+    WrittenByAnotherInstance {
+        /// The refusal, naming the dataset
+        message: String,
+    },
+
     /// A read must wait for background reconciliation of an unknown commit.
     #[snafu(display("Invalid operation: {source}"))]
     StateRecoveryPending {
@@ -1989,7 +1996,7 @@ impl HeldChanges {
         self.stale.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn reached_log(&self) -> bool {
+    pub(crate) fn reached_log(&self) -> bool {
         self.reached_log.load(std::sync::atomic::Ordering::Acquire)
     }
 

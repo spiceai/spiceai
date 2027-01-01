@@ -409,6 +409,12 @@ impl Inner {
 
     /// [`send_commit`] with this log's own writer.
     async fn send(&mut self, record: &Record) -> Sent {
+        if let Err(error) = self.follow_head_features() {
+            return Sent::NotSaved {
+                cause: error.to_string(),
+                reopen: false,
+            };
+        }
         let Self {
             head: Head::Writer(writer),
             unconfirmed: Some(unconfirmed),
@@ -806,7 +812,8 @@ impl Inner {
 /// error's own, as its caller read it.
 fn refusal_message(error: &CatalogError) -> String {
     match error {
-        CatalogError::InvalidOperationNoSource { message } => message.clone(),
+        CatalogError::InvalidOperationNoSource { message }
+        | CatalogError::WrittenByAnotherInstance { message } => message.clone(),
         other => other.to_string(),
     }
 }

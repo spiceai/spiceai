@@ -1215,7 +1215,18 @@ impl ObjectNativeCatalog {
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
-        let dropped = domain.drop_table(name).await;
+        let dropped = async {
+            // A drop refused by the registry after this log committed it leaves the
+            // dataset registered without its table, and every query of it fails.
+            if own {
+                if !table_ids.is_empty() {
+                    domain.ensure_accepting().await?;
+                }
+                self.take_registry().await?;
+            }
+            domain.drop_table(name).await
+        }
+        .await;
         if alone {
             // Followed as a replica before the lease is handed back, so a log
             // the registry still names after a failed commit below is
@@ -1254,6 +1265,52 @@ impl ObjectNativeCatalog {
         let tables = domain.tables().await;
         self.routes.write().refresh(&domain, tables);
         Ok(dropped)
+    }
+
+    /// Wait until this instance writes the registry, asking the instance that writes
+    /// it for its lease each lease duration, as [`Self::wait_for_registration`] does.
+    /// Bounded by two lease durations: the lease of a holder that ended lapses by
+    /// then, and one that runs has had two requests.
+    /// # Errors
+    /// Returns [`CatalogError::WrittenByAnotherInstance`] when another instance still
+    /// writes the registry then, or the error of a registry that accepts no change.
+    async fn take_registry(&self) -> CatalogResult<()> {
+        let lease = self.lease_duration();
+        let started = tokio::time::Instant::now();
+        let deadline = started + lease * 2;
+        let mut next_request = started;
+        // Withdraws the requests when the wait ends, however it ends.
+        let mut requested = self
+            .registry
+            .unit
+            .as_ref()
+            .map(|unit| super::unit::HandoffRequested::new(Arc::clone(unit)));
+        loop {
+            let refused = match self.registry.ensure_accepting().await {
+                Err(refused @ CatalogError::WrittenByAnotherInstance { .. }) => refused,
+                accepting => return accepting,
+            };
+            let now = tokio::time::Instant::now();
+            let Some(requested) = requested.as_mut().filter(|_| now < deadline) else {
+                return Err(refused);
+            };
+            if now >= next_request {
+                // Bounded, so a stalled write does not hold the wait past its deadline.
+                let _ = tokio::time::timeout(lease / 6, requested.request()).await;
+                next_request = now + lease;
+            }
+            tokio::time::sleep((lease / 6).max(std::time::Duration::from_millis(50))).await;
+        }
+    }
+
+    /// The duration of the writer leases of this location.
+    fn lease_duration(&self) -> std::time::Duration {
+        match self.config.access {
+            super::Access::Leased(settings) => settings.duration,
+            super::Access::Writer | super::Access::Replica => {
+                super::LeaseSettings::default().duration
+            }
+        }
     }
 
     /// Drop the dataset another instance created as `name` after it dropped `domain`,
@@ -1331,6 +1388,31 @@ impl ObjectNativeCatalog {
         self.for_key(key)
             .set_sidecar_value_and_counters(key, ValueChange::Keep, counters)
             .await
+    }
+
+    /// List `feature` in the head of the dataset that `key` names (`<group>/<dataset>`), or
+    /// stop listing it, in a commit of its own. A build that does not know a listed feature
+    /// refuses the dataset, so that it does not serve the dataset without the state the feature
+    /// guards; see [`object_store_occ::headlog::KNOWN_FEATURES`].
+    /// # Errors
+    /// Returns an error on an instance that does not write the dataset, for a feature this
+    /// version does not read, and when the commit is not accepted.
+    pub async fn set_head_feature(
+        &self,
+        key: &str,
+        feature: &'static str,
+        listed: bool,
+    ) -> CatalogResult<()> {
+        self.for_key(key)
+            .set_head_feature(key, feature, listed)
+            .await
+    }
+
+    /// The features that the head of the dataset `key` names lists.
+    /// # Errors
+    /// Returns an error if the dataset's log cannot be read.
+    pub async fn head_features(&self, key: &str) -> CatalogResult<Vec<String>> {
+        self.for_key(key).head_features().await
     }
 
     /// Remove the counters `names` kept under `key` by
@@ -2173,12 +2255,7 @@ impl ObjectNativeCatalog {
     /// handoff interrupts on the holder is fenced, and starts again
     /// ([`Self::create_dataset_retrying`]).
     async fn wait_for_registration(&self, name: &str) -> CatalogResult<()> {
-        let lease = match self.config.access {
-            super::Access::Leased(settings) => settings.duration,
-            super::Access::Writer | super::Access::Replica => {
-                super::LeaseSettings::default().duration
-            }
-        };
+        let lease = self.lease_duration();
         let unit = self.registry.unit.clone();
         let started = tokio::time::Instant::now();
         // The registry's progress defers the request only this long, about
@@ -2821,6 +2898,65 @@ mod tests {
             Recreated::create(&restarted, live.clone()).await,
             (third_id, live, third)
         );
+    }
+
+    /// An instance drops a dataset only once it writes both the dataset and the
+    /// registry. It does not ask for the registry while another instance writes the
+    /// dataset. Then the instance that writes the registry hands it over when asked,
+    /// and while it cannot, the refused drop leaves the table as it is.
+    #[tokio::test]
+    async fn a_drop_changes_nothing_until_this_instance_writes_the_registry() {
+        use crate::catalog::MetadataCatalog;
+        for registry_writer_runs in [true, false] {
+            let location = Recreated::new();
+            let grace = std::time::Duration::from_millis(100);
+            let lease = std::time::Duration::from_secs(if registry_writer_runs { 2 } else { 60 });
+            let first = location.open_with("first", lease, grace).await;
+            Recreated::create(&first, Recreated::new_path(&first)).await;
+            let second = location
+                .open_with("second", std::time::Duration::from_secs(2), grace)
+                .await;
+            let orders = |catalog: &super::ObjectNativeCatalog| {
+                let log = catalog.routes.read().datasets.get("orders").cloned();
+                log.expect("the log of orders")
+            };
+            let refused = second.drop_table("orders").await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::CatalogError::WrittenByAnotherInstance { .. })
+                ),
+                "{refused:?}"
+            );
+            orders(&first).decline_lease().await;
+            let first = registry_writer_runs.then_some(first);
+            Recreated::wait_until(&orders(&second)).await;
+            assert_eq!(
+                second.registry.writer_generation().await,
+                None,
+                "precondition: the first instance writes the registry"
+            );
+
+            let dropped = second.drop_table("orders").await;
+            let stored = second.get_table("orders").await;
+            if registry_writer_runs {
+                assert!(matches!(dropped, Ok(true)), "{dropped:?}");
+                assert!(
+                    matches!(stored, Err(crate::CatalogError::TableNotFound { .. })),
+                    "{stored:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        dropped,
+                        Err(crate::CatalogError::WrittenByAnotherInstance { .. })
+                    ),
+                    "{dropped:?}"
+                );
+                assert_eq!(stored.expect("the table is kept").table_name, "orders");
+            }
+            drop(first);
+        }
     }
 
     /// The same while the dropped folder waits to be deleted: the create does

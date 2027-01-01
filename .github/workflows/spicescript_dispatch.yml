@@ -240,6 +240,9 @@ jobs:
       - name: Install SQLite CLI and ADBC driver
         uses: $/.github/actions/setup-sqlite-adbc
 
+      - name: Install the Oracle client
+        uses: $/.github/actions/setup-oracle-odpi
+
       - name: Authenticate the Hugging Face cache
         uses: $/.github/actions/hf-cache-auth
         with:
